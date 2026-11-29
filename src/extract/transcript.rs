@@ -24,33 +24,13 @@ pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
 pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<ExtractedDocument> {
     if options.mode == ExtractMode::Full || options.format == OutputFormat::Html {
         let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument {
-            title: None,
-            content,
-            truncated,
-            next_offset: None,
-            slice_origin: Default::default(),
-            warning: None,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
-        });
+        return Ok(ExtractedDocument::plain(None, content, truncated));
     }
 
     let cleaned = clean_transcript_text(body, options.format == OutputFormat::Markdown);
     let (content, truncated) = apply_format_limit(&cleaned, options.format, options.max_bytes);
 
-    Ok(ExtractedDocument {
-        title: None,
-        content,
-        truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning: None,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    })
+    Ok(ExtractedDocument::plain(None, content, truncated))
 }
 
 fn clean_transcript_text(body: &str, is_markdown: bool) -> String {

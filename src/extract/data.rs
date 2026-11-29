@@ -426,16 +426,24 @@ fn render_malformed_fallback(
         OutputFormat::Raw | OutputFormat::Axtree => excerpt.to_string(),
     };
 
-    ExtractedDocument {
-        title: None,
-        content,
-        truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning: Some(warning_kind.message(format)),
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
+    ExtractedDocument::plain(None, content, truncated)
+        .with_warning(Some(warning_kind.message(format)))
+}
+
+fn data_warning(
+    format: DataFormat,
+    input_too_large: bool,
+    partial_malformed: bool,
+    output_truncated: bool,
+) -> Option<String> {
+    if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message(format))
+    } else if partial_malformed {
+        Some(DataWarningKind::PartialMalformedSkipped.message(format))
+    } else if output_truncated {
+        Some(DataWarningKind::OutputTruncated.message(format))
+    } else {
+        None
     }
 }
 
@@ -488,25 +496,12 @@ fn render_full_mode(
     };
 
     truncated |= pretty_truncated || input_too_large;
-    let warning = if input_too_large {
-        Some(DataWarningKind::InputTooLarge.message(format))
-    } else if truncated {
-        Some(DataWarningKind::OutputTruncated.message(format))
-    } else {
-        None
-    };
-
-    ExtractedDocument {
-        title: None,
-        content,
+    ExtractedDocument::plain(None, content, truncated).with_warning(data_warning(
+        format,
+        input_too_large,
+        false,
         truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    }
+    ))
 }
 
 fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<String>, bool) {
@@ -937,25 +932,9 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
     }
 
     let truncated = w.any_truncated() || input_too_large;
-    let warning = if input_too_large {
-        Some(DataWarningKind::InputTooLarge.message(DataFormat::Json))
-    } else if w.truncated {
-        Some(DataWarningKind::OutputTruncated.message(DataFormat::Json))
-    } else {
-        None
-    };
-
-    ExtractedDocument {
-        title: None,
-        content: w.buf.trim_end().to_string(),
-        truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    }
+    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
+        data_warning(DataFormat::Json, input_too_large, false, w.truncated),
+    )
 }
 
 fn project_ndjson(
@@ -1025,27 +1004,14 @@ fn project_ndjson(
     }
 
     let truncated = w.any_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
-    let warning = if input_too_large {
-        Some(DataWarningKind::InputTooLarge.message(DataFormat::Ndjson))
-    } else if bad_lines > 0 {
-        Some(DataWarningKind::PartialMalformedSkipped.message(DataFormat::Ndjson))
-    } else if w.truncated {
-        Some(DataWarningKind::OutputTruncated.message(DataFormat::Ndjson))
-    } else {
-        None
-    };
-
-    ExtractedDocument {
-        title: None,
-        content: w.buf.trim_end().to_string(),
-        truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    }
+    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
+        data_warning(
+            DataFormat::Ndjson,
+            input_too_large,
+            bad_lines > 0,
+            w.truncated,
+        ),
+    )
 }
 
 fn project_delimited(
@@ -1207,27 +1173,9 @@ fn project_delimited(
         || total_rows > MAX_DATA_TABLE_ROWS
         || dropped_extra_cols
         || cell_truncated;
-    let warning = if input_too_large {
-        Some(DataWarningKind::InputTooLarge.message(format))
-    } else if had_parse_error {
-        Some(DataWarningKind::PartialMalformedSkipped.message(format))
-    } else if w.truncated {
-        Some(DataWarningKind::OutputTruncated.message(format))
-    } else {
-        None
-    };
-
-    ExtractedDocument {
-        title: None,
-        content: w.buf.trim_end().to_string(),
-        truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    }
+    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
+        data_warning(format, input_too_large, had_parse_error, w.truncated),
+    )
 }
 
 pub fn extract_structured_data(

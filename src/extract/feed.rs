@@ -47,17 +47,7 @@ pub fn extract_feed(
 ) -> Result<ExtractedDocument> {
     if options.mode == ExtractMode::Full || options.format == OutputFormat::Html {
         let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument {
-            title: None,
-            content,
-            truncated,
-            next_offset: None,
-            slice_origin: Default::default(),
-            warning: None,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
-        });
+        return Ok(ExtractedDocument::plain(None, content, truncated));
     }
 
     let parsed = if matches!(mime, Some("application/feed+json" | "application/json")) {
@@ -68,17 +58,7 @@ pub fn extract_feed(
 
     let Some(feed) = parsed else {
         let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument {
-            title: None,
-            content,
-            truncated,
-            next_offset: None,
-            slice_origin: Default::default(),
-            warning: None,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
-        });
+        return Ok(ExtractedDocument::plain(None, content, truncated));
     };
 
     let title = feed.title.clone();
@@ -90,32 +70,12 @@ pub fn extract_feed(
                 Some(max) => truncate_markdown(&compacted, max),
                 None => (compacted, false),
             };
-            Ok(ExtractedDocument {
-                title,
-                content,
-                truncated,
-                next_offset: None,
-                slice_origin: Default::default(),
-                warning: None,
-                resources: Vec::new(),
-                tools: Vec::new(),
-                ui_gates: Vec::new(),
-            })
+            Ok(ExtractedDocument::plain(title, content, truncated))
         }
         OutputFormat::Text => {
             let rendered = render_feed_text(&feed, page_url, options);
             let (content, truncated) = apply_utf8_limit(&rendered, options.max_bytes);
-            Ok(ExtractedDocument {
-                title,
-                content,
-                truncated,
-                next_offset: None,
-                slice_origin: Default::default(),
-                warning: None,
-                resources: Vec::new(),
-                tools: Vec::new(),
-                ui_gates: Vec::new(),
-            })
+            Ok(ExtractedDocument::plain(title, content, truncated))
         }
         OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
     }

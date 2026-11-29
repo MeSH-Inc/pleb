@@ -33,17 +33,7 @@ pub(crate) fn extract_native_markdown_with_bases(
 ) -> Result<ExtractedDocument> {
     if options.format == OutputFormat::Html {
         let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument {
-            title: None,
-            content,
-            truncated,
-            next_offset: None,
-            slice_origin: Default::default(),
-            warning: None,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
-        });
+        return Ok(ExtractedDocument::plain(None, content, truncated));
     }
 
     let frontmatter = parse_leading_frontmatter(body);
@@ -105,17 +95,7 @@ pub(crate) fn extract_native_markdown_with_bases(
                 Some(max) => truncate_markdown(&combined, max),
                 None => (combined, false),
             };
-            Ok(ExtractedDocument {
-                title,
-                content,
-                truncated,
-                next_offset: None,
-                slice_origin: Default::default(),
-                warning: None,
-                resources: Vec::new(),
-                tools: Vec::new(),
-                ui_gates: Vec::new(),
-            })
+            Ok(ExtractedDocument::plain(title, content, truncated))
         }
         OutputFormat::Text => {
             let plain_body = markdown_to_plain_text(&rewritten_body);
@@ -130,17 +110,7 @@ pub(crate) fn extract_native_markdown_with_bases(
                 plain_body
             };
             let (content, truncated) = apply_utf8_limit(&combined, options.max_bytes);
-            Ok(ExtractedDocument {
-                title,
-                content,
-                truncated,
-                next_offset: None,
-                slice_origin: Default::default(),
-                warning: None,
-                resources: Vec::new(),
-                tools: Vec::new(),
-                ui_gates: Vec::new(),
-            })
+            Ok(ExtractedDocument::plain(title, content, truncated))
         }
         OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
     }

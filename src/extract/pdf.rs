@@ -340,17 +340,8 @@ pub async fn extract_pdf_supervised_with_timeout(
         resp.content
     };
 
-    let mut doc = ExtractedDocument {
-        title: None,
-        content: raw_content,
-        truncated: resp.meta.truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning: resp.meta.warning_kind.map(|w| w.message().to_string()),
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
-    };
+    let mut doc = ExtractedDocument::plain(None, raw_content, resp.meta.truncated)
+        .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
 
     let has_slice_or_projection = options.max_bytes.is_some()
         || options.focus.is_some()

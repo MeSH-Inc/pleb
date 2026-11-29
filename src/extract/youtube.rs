@@ -132,12 +132,8 @@ pub fn extract_youtube_watch(
         title: Some(title),
         content,
         truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning: None,
         resources,
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
+        ..ExtractedDocument::default()
     })
 }
 

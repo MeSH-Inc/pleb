@@ -154,6 +154,22 @@ pub struct ExtractedDocument {
     pub ui_gates: Vec<UiGateDescriptor>,
 }
 
+impl ExtractedDocument {
+    pub(crate) fn plain(title: Option<String>, content: String, truncated: bool) -> Self {
+        Self {
+            title,
+            content,
+            truncated,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_warning(mut self, warning: Option<String>) -> Self {
+        self.warning = warning;
+        self
+    }
+}
+
 pub fn format_page_section(
     index: usize,
     total: usize,
@@ -190,9 +206,7 @@ pub fn wrap_raw_code_document(
         next_offset: proj.next_offset,
         slice_origin: proj.slice_origin,
         warning: proj.warning,
-        resources: Vec::new(),
-        tools: Vec::new(),
-        ui_gates: Vec::new(),
+        ..ExtractedDocument::default()
     }
 }
 
@@ -410,17 +424,7 @@ fn extract_document_parsed_inner(
 
     if is_passthrough_non_html(content_type) {
         let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument {
-            title: None,
-            content,
-            truncated,
-            next_offset: None,
-            slice_origin: Default::default(),
-            warning: None,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
-        });
+        return Ok(ExtractedDocument::plain(None, content, truncated));
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
@@ -469,12 +473,10 @@ fn extract_document_parsed_inner(
         title,
         content,
         truncated,
-        next_offset: None,
-        slice_origin: Default::default(),
-        warning: None,
         resources,
         tools,
         ui_gates,
+        ..ExtractedDocument::default()
     })
 }
 
