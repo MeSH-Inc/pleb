@@ -1,7 +1,7 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::crawl::{crawl, map, CrawlOptions, MapOptions};
+use pleb::crawl::{crawl, map, CrawlOptions, DocumentLeafKind, MapOptions, TraversalStopReason};
 use pleb::extract::{ExtractMode, ExtractOptions, OutputFormat};
 use pleb::fetch::{
     batch_exit_code, fetch_batch, fetch_document, fetch_raw, parse_batch_stdin, BatchFetchOptions,
@@ -3582,4 +3582,678 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         primary_attempts + 1
     );
     assert_eq!(cdp_hits.load(Ordering::SeqCst), 2);
+}
+
+struct MultiPageDocsFixture {
+    seed_url: String,
+    canonical_base: String,
+    origin_hits: Arc<AtomicUsize>,
+    pdf_hits: Arc<AtomicUsize>,
+    csv_hits: Arc<AtomicUsize>,
+}
+
+async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixture {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let pdf_hits = Arc::new(AtomicUsize::new(0));
+    let csv_hits = Arc::new(AtomicUsize::new(0));
+
+    let canonical_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canonical_base = format!("http://{}", canonical_listener.local_addr().unwrap());
+    let canonical_base_srv = canonical_base.clone();
+    let origin_hits_srv = Arc::clone(&origin_hits);
+    let pdf_hits_srv = Arc::clone(&pdf_hits);
+    let csv_hits_srv = Arc::clone(&csv_hits);
+
+    // Construct a >11 KiB multi-section HTML doc with late evidence past the 10 KiB default cap.
+    let mut long_sections = String::from(
+        "<html><head><title>Rate Limits Guide</title></head><body><main><h1>Rate Limits</h1>",
+    );
+    for idx in 1..=7 {
+        long_sections.push_str(&format!(
+            "<h2>Section {idx}: Standard Policy</h2><p>{}</p>",
+            format!("Standard rate limiting narrative for section {idx}. ").repeat(32)
+        ));
+    }
+    long_sections.push_str(
+        "<h2>Section 8: Burst Quota Recovery</h2>\
+         <p>Governing recovery token: RETRY_BUDGET_TOKEN=7741 after exponential backoff.</p>\
+         </main></body></html>",
+    );
+    let long_sections = Arc::new(long_sections);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = canonical_listener.accept().await else {
+                break;
+            };
+            let base = canonical_base_srv.clone();
+            let hits = Arc::clone(&origin_hits_srv);
+            let pdf_c = Arc::clone(&pdf_hits_srv);
+            let csv_c = Arc::clone(&csv_hits_srv);
+            let long_doc = Arc::clone(&long_sections);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                hits.fetch_add(1, Ordering::SeqCst);
+
+                let delay_ms = match (path, invert_delays) {
+                    ("/docs/alias-one", false) => 120,
+                    ("/docs/alias-one", true) => 5,
+                    ("/docs/alias-two", false) => 60,
+                    ("/docs/alias-two", true) => 90,
+                    ("/docs/dataset?view=prod", false) => 20,
+                    ("/docs/dataset?view=prod", true) => 130,
+                    ("/docs/dataset?view=staging", false) => 5,
+                    ("/docs/dataset?view=staging", true) => 70,
+                    _ => 0,
+                };
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+
+                let resp = match path {
+                    "/robots.txt" => http_response(
+                        "200 OK",
+                        "text/plain",
+                        format!(
+                            "User-agent: *\nDisallow: /docs/private\nSitemap: {base}/sitemap.xml\n"
+                        )
+                        .as_bytes(),
+                    ),
+                    "/sitemap.xml" => http_response(
+                        "200 OK",
+                        "application/xml",
+                        format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?>
+                            <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+                              <url><loc>{base}/docs/index</loc></url>
+                              <url><loc>{base}/docs/sitemap-only</loc></url>
+                              <url><loc>{base}/docs/spec.pdf</loc></url>
+                              <url><loc>{base}/docs/metrics.csv</loc></url>
+                              <url><loc>{base}/docs/private</loc></url>
+                            </urlset>"#
+                        )
+                        .as_bytes(),
+                    ),
+                    "/docs/index" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><head><title>Docs Index</title></head><body><main>\
+                          <h1>Documentation Index</h1>\
+                          <a href=\"/docs/alias-one\">Legacy Rate Limit Path</a>\
+                          <a href=\"/docs/alias-two?utm_source=nav\">Alternate Rate Limit Path</a>\
+                          <a href=\"/docs/dataset?view=prod\">Prod Dataset</a>\
+                          <a href=\"/docs/dataset/?view=prod&amp;utm_medium=banner\">Prod Dataset Duplicate</a>\
+                          <a href=\"/docs/dataset?view=staging\">Staging Dataset</a>\
+                          <a href=\"/docs/broken-404\">Broken 404</a>\
+                          <a href=\"/docs/broken-500\">Broken 500</a>\
+                          <a href=\"/docs/spec.pdf\">API Spec PDF</a>\
+                          <a href=\"/docs/metrics.csv\">Latency CSV</a>\
+                          <a href=\"/docs/private\">Private Guide</a>\
+                          <a href=\"https://external.example.com/outside\">External</a>\
+                          </main></body></html>",
+                    ),
+                    "/docs/alias-one" | "/docs/alias-two" => format!(
+                        "HTTP/1.1 301 Moved Permanently\r\nLocation: {base}/docs/rate-limits\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/docs/rate-limits" => {
+                        http_response("200 OK", "text/html; charset=utf-8", long_doc.as_bytes())
+                    }
+                    "/docs/dataset?view=prod" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><head><title>Prod Dataset</title></head><body><main><p>Prod cluster throughput: 9100 rps.</p></main></body></html>",
+                    ),
+                    "/docs/dataset?view=staging" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><head><title>Staging Dataset</title></head><body><main><p>Staging cluster throughput: 1200 rps.</p></main></body></html>",
+                    ),
+                    "/docs/sitemap-only" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><head><title>Sitemap Page</title></head><body><main><p>Discovered from sitemap.</p></main></body></html>",
+                    ),
+                    "/docs/spec.pdf" => {
+                        pdf_c.fetch_add(1, Ordering::SeqCst);
+                        http_response("200 OK", "application/pdf", b"%PDF-1.4\n%%EOF\n")
+                    }
+                    "/docs/metrics.csv" => {
+                        csv_c.fetch_add(1, Ordering::SeqCst);
+                        http_response("200 OK", "text/csv", b"region,p99_ms\nus-west,42\n")
+                    }
+                    "/docs/broken-500" => {
+                        http_response("500 Internal Server Error", "text/plain", b"server error")
+                    }
+                    _ => http_response("404 Not Found", "text/plain", b"missing"),
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    // Legacy seed origin redirects /start -> canonical_base/docs/index.
+    let seed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seed_base = format!("http://{}", seed_listener.local_addr().unwrap());
+    let redirect_target = format!("{canonical_base}/docs/index");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = seed_listener.accept().await else {
+                break;
+            };
+            let loc = redirect_target.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    MultiPageDocsFixture {
+        seed_url: format!("{seed_base}/start"),
+        canonical_base,
+        origin_hits,
+        pdf_hits,
+        csv_hits,
+    }
+}
+
+#[tokio::test]
+async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
+    let normal = spawn_multipage_docs_fixture(false).await;
+    let inverted = spawn_multipage_docs_fixture(true).await;
+
+    let run_crawl_and_map = |fixture: &MultiPageDocsFixture| {
+        let seed_url = fixture.seed_url.clone();
+        async move {
+            let state_dir = temp_state_dir();
+            let ctx = RuntimeContext::new(RuntimeConfig {
+                state_dir: state_dir.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                cef_timeout: Duration::from_secs(5),
+                no_web_bot_auth: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+            let crawl_res = crawl(
+                &ctx,
+                &seed_url,
+                CrawlOptions {
+                    max_depth: 1,
+                    max_pages: 10,
+                    respect_robots: true,
+                    path_filter: Some("/docs".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let map_res = map(
+                &ctx,
+                &seed_url,
+                MapOptions {
+                    limit: 50,
+                    use_sitemap: true,
+                    respect_robots: true,
+                    path_filter: Some("/docs".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            (crawl_res, map_res)
+        }
+    };
+
+    let (crawl_a, map_a) = run_crawl_and_map(&normal).await;
+    let (crawl_b, map_b) = run_crawl_and_map(&inverted).await;
+
+    // Zero PDF or CSV body downloads during inventory crawl + map.
+    assert_eq!(normal.pdf_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(normal.csv_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(inverted.pdf_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(inverted.csv_hits.load(Ordering::SeqCst), 0);
+    assert!(normal.origin_hits.load(Ordering::SeqCst) > 0);
+
+    // Crawl adopts canonical origin, deduplicates duplicate child aliases, preserves query-bearing
+    // datasets, records typed failures, and inventories PDF/CSV leaves without downloading them.
+    let canon = &normal.canonical_base;
+    let crawl_urls: Vec<&str> = crawl_a.pages.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(
+        crawl_urls,
+        vec![
+            format!("{canon}/docs/index"),
+            format!("{canon}/docs/rate-limits"),
+            format!("{canon}/docs/dataset?view=prod"),
+            format!("{canon}/docs/dataset?view=staging"),
+        ]
+    );
+    let rate_limits = &crawl_a.pages[1];
+    assert_eq!(
+        rate_limits.alias_urls,
+        vec![
+            format!("{canon}/docs/alias-one"),
+            format!("{canon}/docs/alias-two"),
+        ]
+    );
+    assert!(
+        rate_limits.truncated,
+        "default 10 KiB cap truncates late Section 8 evidence (Wave 1 baseline)"
+    );
+    assert!(!rate_limits.content.contains("RETRY_BUDGET_TOKEN=7741"));
+    assert_eq!(crawl_a.stop_reason, TraversalStopReason::FrontierExhausted);
+    assert_eq!(crawl_a.remaining_frontier, 0);
+    assert_eq!(crawl_a.pages_attempted, 8);
+    assert_eq!(crawl_a.failed_pages.len(), 3);
+    assert!(crawl_a
+        .failed_pages
+        .iter()
+        .any(|f| f.url.ends_with("/docs/broken-404") && f.kind == "http_error"));
+    assert!(crawl_a
+        .failed_pages
+        .iter()
+        .any(|f| f.url.ends_with("/docs/broken-500") && f.kind == "http_error"));
+    assert!(crawl_a
+        .failed_pages
+        .iter()
+        .any(|f| f.url.ends_with("/docs/private") && f.kind == "robots_disallowed"));
+    assert_eq!(crawl_a.document_leaves.len(), 2);
+    assert_eq!(crawl_a.document_leaves[0].kind, DocumentLeafKind::Pdf);
+    assert_eq!(
+        crawl_a.document_leaves[0].title.as_deref(),
+        Some("API Spec PDF")
+    );
+    assert_eq!(crawl_a.document_leaves[1].kind, DocumentLeafKind::Csv);
+    assert_eq!(
+        crawl_a.document_leaves[1].title.as_deref(),
+        Some("Latency CSV")
+    );
+
+    // Map adopts canonical seed origin, tracks sitemaps separately, deduplicates aliases, excludes
+    // failed/robots/cross-origin pages from `urls`, and inventories PDF/CSV leaves.
+    assert_eq!(map_a.seed_final_origin.as_deref(), Some(canon.as_str()));
+    assert_eq!(map_a.from_sitemap, 1);
+    assert_eq!(map_a.sitemaps_fetched, 1);
+    assert_eq!(map_a.stop_reason, TraversalStopReason::FrontierExhausted);
+    assert_eq!(
+        map_a.urls,
+        vec![
+            format!("{canon}/docs/dataset?view=prod"),
+            format!("{canon}/docs/dataset?view=staging"),
+            format!("{canon}/docs/index"),
+            format!("{canon}/docs/rate-limits"),
+            format!("{canon}/docs/sitemap-only"),
+        ]
+    );
+    assert_eq!(map_a.failed_pages.len(), 3);
+    assert_eq!(map_a.document_leaves.len(), 2);
+    assert_eq!(map_a.document_leaves[0].kind, DocumentLeafKind::Pdf);
+    assert_eq!(map_a.document_leaves[1].kind, DocumentLeafKind::Csv);
+
+    // Delay-inversion determinism: strip host port differences and assert identical crawl & map results.
+    let strip_host = |s: &str, host: &str| s.replace(host, "http://CANON");
+    let crawl_sig = |res: &pleb::crawl::CrawlResult, host: &str| {
+        (
+            res.pages
+                .iter()
+                .map(|p| {
+                    (
+                        strip_host(&p.url, host),
+                        p.alias_urls
+                            .iter()
+                            .map(|u| strip_host(u, host))
+                            .collect::<Vec<_>>(),
+                        p.depth,
+                        p.content_bytes,
+                        p.truncated,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            res.failed_pages
+                .iter()
+                .map(|f| (strip_host(&f.url, host), f.depth, f.kind.clone()))
+                .collect::<Vec<_>>(),
+            res.document_leaves
+                .iter()
+                .map(|l| (strip_host(&l.url, host), l.kind, l.title.clone(), l.depth))
+                .collect::<Vec<_>>(),
+            res.urls_discovered,
+            res.pages_attempted,
+            res.remaining_frontier,
+            res.stop_reason,
+        )
+    };
+    assert_eq!(
+        crawl_sig(&crawl_a, &normal.canonical_base),
+        crawl_sig(&crawl_b, &inverted.canonical_base),
+        "inverting child response delays must yield identical CrawlResult ordering and counters"
+    );
+
+    let map_sig = |res: &pleb::crawl::MapResult, host: &str| {
+        (
+            res.urls
+                .iter()
+                .map(|u| strip_host(u, host))
+                .collect::<Vec<_>>(),
+            res.failed_pages
+                .iter()
+                .map(|f| (strip_host(&f.url, host), f.depth, f.kind.clone()))
+                .collect::<Vec<_>>(),
+            res.document_leaves
+                .iter()
+                .map(|l| (strip_host(&l.url, host), l.kind, l.depth))
+                .collect::<Vec<_>>(),
+            res.from_sitemap,
+            res.pages_attempted,
+            res.sitemaps_fetched,
+            res.stop_reason,
+        )
+    };
+    assert_eq!(
+        map_sig(&map_a, &normal.canonical_base),
+        map_sig(&map_b, &inverted.canonical_base),
+        "inverting child response delays must yield identical MapResult ordering and counters"
+    );
+}
+
+#[tokio::test]
+async fn wave2_attempt_discovery_output_and_result_budgets() {
+    let hit_counter = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_counter);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hit_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                hits.fetch_add(1, Ordering::SeqCst);
+                let resp = match path {
+                    "/failing-hub" => {
+                        let mut html = String::from("<html><head><title>Hub</title></head><body><main>");
+                        for i in 1..=20 {
+                            html.push_str(&format!("<a href=\"/bad-{i:02}\">Bad {i}</a>"));
+                        }
+                        html.push_str("</main></body></html>");
+                        http_response("200 OK", "text/html; charset=utf-8", html.as_bytes())
+                    }
+                    "/ok-hub" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        b"<html><head><title>OK Hub</title></head><body><main>\
+                          <a href=\"/ok-1\">One</a><a href=\"/ok-2\">Two</a>\
+                          <a href=\"/ok-3\">Three</a><a href=\"/ok-4\">Four</a>\
+                          </main></body></html>",
+                    ),
+                    "/ok-1" | "/ok-2" | "/ok-3" | "/ok-4" => http_response(
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        format!(
+                            "<html><head><title>{path}</title></head><body><main><p>{}</p></main></body></html>",
+                            "Deterministic body content for budget testing. ".repeat(10)
+                        )
+                        .as_bytes(),
+                    ),
+                    _ => http_response("404 Not Found", "text/plain", b"not found"),
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let state_dir = temp_state_dir();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Seed linking to 20 failing children under max_attempts = 4 (crawl).
+    hit_counter.store(0, Ordering::SeqCst);
+    let crawl_attempt_cap = crawl(
+        &ctx,
+        &format!("{base}/failing-hub"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 10,
+            max_attempts: Some(4),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl_attempt_cap.pages.len(), 1);
+    assert_eq!(crawl_attempt_cap.failed_pages.len(), 3);
+    assert_eq!(crawl_attempt_cap.pages_attempted, 4);
+    assert_eq!(hit_counter.load(Ordering::SeqCst), 4);
+    assert_eq!(crawl_attempt_cap.remaining_frontier, 17);
+    assert_eq!(
+        crawl_attempt_cap.stop_reason,
+        TraversalStopReason::AttemptLimitReached
+    );
+
+    // 2. Seed linking to 20 failing children under max_attempts = 4 (map).
+    hit_counter.store(0, Ordering::SeqCst);
+    let map_attempt_cap = map(
+        &ctx,
+        &format!("{base}/failing-hub"),
+        MapOptions {
+            limit: 100,
+            use_sitemap: false,
+            respect_robots: false,
+            max_attempts: Some(4),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(map_attempt_cap.pages_attempted, 4);
+    assert_eq!(hit_counter.load(Ordering::SeqCst), 4);
+    assert_eq!(map_attempt_cap.failed_pages.len(), 3);
+    assert_eq!(
+        map_attempt_cap.stop_reason,
+        TraversalStopReason::AttemptLimitReached
+    );
+
+    // 3. ResultLimitReached on crawl and map.
+    let crawl_res_cap = crawl(
+        &ctx,
+        &format!("{base}/ok-hub"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 2,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl_res_cap.pages.len(), 2);
+    assert_eq!(
+        crawl_res_cap.stop_reason,
+        TraversalStopReason::ResultLimitReached
+    );
+
+    let map_res_cap = map(
+        &ctx,
+        &format!("{base}/ok-hub"),
+        MapOptions {
+            limit: 2,
+            use_sitemap: false,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(map_res_cap.urls.len(), 2);
+    assert_eq!(
+        map_res_cap.stop_reason,
+        TraversalStopReason::ResultLimitReached
+    );
+
+    // 4. DiscoveryLimitReached on crawl.
+    let crawl_disc_cap = crawl(
+        &ctx,
+        &format!("{base}/ok-hub"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 10,
+            max_discovered_urls: Some(2),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl_disc_cap.urls_discovered, 2);
+    assert_eq!(crawl_disc_cap.pages.len(), 3);
+    assert_eq!(
+        crawl_disc_cap.stop_reason,
+        TraversalStopReason::DiscoveryLimitReached
+    );
+
+    // 5. OutputBudgetReached enforces strict aggregate output_bytes <= max_output_bytes.
+    let crawl_out_cap = crawl(
+        &ctx,
+        &format!("{base}/ok-hub"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 10,
+            max_output_bytes: Some(300),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(crawl_out_cap.output_bytes <= 300);
+    assert_eq!(
+        crawl_out_cap.stop_reason,
+        TraversalStopReason::OutputBudgetReached
+    );
+}
+
+#[tokio::test]
+async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
+    let foreign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign_base = format!("http://{}", foreign_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = foreign_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    b"<html><body><main><a href=\"/stolen\">Stolen</a></main></body></html>",
+                );
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let seed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seed_port = seed_listener.local_addr().unwrap().port();
+    let seed_base = format!("http://localhost:{seed_port}");
+    let redirect_target = format!("{foreign_base}/landing");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = seed_listener.accept().await else {
+                break;
+            };
+            let loc = redirect_target.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state_dir = temp_state_dir();
+    let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
+    let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(
+        br#"{"cookies":[{"name":"sid","value":"secret-tok","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+        pin,
+    )
+    .unwrap();
+
+    let ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state_dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            cef_timeout: Duration::from_secs(5),
+            no_web_bot_auth: true,
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+
+    let res = map(
+        &ctx,
+        &format!("{seed_base}/private-secret-path?token=leaked"),
+        MapOptions {
+            limit: 10,
+            use_sitemap: false,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.seed_final_origin.as_deref(), Some(seed_base.as_str()));
+    assert!(
+        res.urls.is_empty(),
+        "authenticated map must never adopt cross-origin redirected URLs: {:?}",
+        res.urls
+    );
+    assert_eq!(res.failed_pages.len(), 1);
+    assert_eq!(res.failed_pages[0].url, seed_base);
+    assert!(!res.failed_pages[0].url.contains("private-secret-path"));
+    assert!(!res.failed_pages[0].url.contains("token=leaked"));
 }

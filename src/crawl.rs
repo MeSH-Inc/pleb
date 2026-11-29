@@ -1,7 +1,7 @@
 use anyhow::Result;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::Read;
 use std::pin::Pin;
@@ -166,8 +166,9 @@ fn is_zero_usize(v: &usize) -> bool {
 struct FetchedCrawlPage {
     depth: u32,
     discovery_sequence: usize,
+    requested_url: String,
     page: CrawlPage,
-    links: Vec<Url>,
+    links: Vec<(Url, Option<String>)>,
 }
 
 enum CrawlAttempt {
@@ -179,6 +180,144 @@ enum CrawlAttempt {
     },
 }
 
+struct DiscoveryPolicy<'a> {
+    origin: String,
+    authorized_seed_origin: Option<&'a CanonicalOrigin>,
+    path_filter: Option<&'a str>,
+}
+
+enum CandidateKind {
+    Page(String),
+    DocumentLeaf(String, DocumentLeafKind),
+    Skip,
+}
+
+impl<'a> DiscoveryPolicy<'a> {
+    fn allows_origin(&self, url: &Url) -> bool {
+        if let Some(auth_origin) = self.authorized_seed_origin {
+            CanonicalOrigin::from_url(url).ok().as_ref() == Some(auth_origin)
+        } else {
+            is_same_origin(url, &self.origin)
+        }
+    }
+
+    fn allows_path(&self, url: &Url) -> bool {
+        match self.path_filter {
+            Some(prefix) => url.path().starts_with(prefix),
+            None => true,
+        }
+    }
+
+    fn classify_candidate(&self, url: &Url) -> CandidateKind {
+        if !matches!(url.scheme(), "http" | "https")
+            || !self.allows_origin(url)
+            || !self.allows_path(url)
+        {
+            return CandidateKind::Skip;
+        }
+        let norm = normalize_crawl_url(url);
+        if let Some(kind) = classify_document_leaf(url) {
+            return CandidateKind::DocumentLeaf(norm, kind);
+        }
+        if is_static_skip_extension(url) {
+            return CandidateKind::Skip;
+        }
+        CandidateKind::Page(norm)
+    }
+}
+
+fn validate_authenticated_seed(
+    ctx: &RuntimeContext,
+    parsed: &Url,
+) -> Result<Option<CanonicalOrigin>> {
+    if let Some(session) = ctx.auth_session() {
+        let jar = session
+            .jar
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authenticated cookie jar lock poisoned"))?;
+        Ok(Some(jar.pin().validate_target_url(parsed)?))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn resolve_polite_spacing(
+    ctx: &RuntimeContext,
+    seed_url: &Url,
+    respect_robots: bool,
+) -> Duration {
+    if respect_robots {
+        ctx.robots
+            .crawl_delay(ctx.robots_client(), seed_url.as_str())
+            .await
+            .unwrap_or(DEFAULT_POLITE_SPACING)
+    } else {
+        DEFAULT_POLITE_SPACING
+    }
+}
+
+fn build_crawl_failure(
+    ctx: &RuntimeContext,
+    raw_url: &str,
+    depth: u32,
+    err: &FetchError,
+) -> CrawlFailure {
+    let failure_url = if ctx.is_authenticated() {
+        let origin = sanitize_diagnostic_origin(raw_url);
+        tracing::debug!(
+            origin = %origin,
+            kind = err.kind(),
+            "authenticated exploration failure"
+        );
+        origin
+    } else {
+        tracing::debug!("exploration failure {}: {}", raw_url, err);
+        raw_url.to_string()
+    };
+    CrawlFailure {
+        url: failure_url,
+        depth,
+        error: err.to_string(),
+        kind: err.kind().to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_document_leaf(
+    seen_leaves: &mut HashSet<String>,
+    leaves: &mut Vec<DiscoveredDocumentLeaf>,
+    url: &Url,
+    norm: String,
+    parent_url: &str,
+    kind: DocumentLeafKind,
+    title: Option<String>,
+    depth: u32,
+) {
+    if seen_leaves.insert(norm) {
+        leaves.push(DiscoveredDocumentLeaf {
+            url: url.to_string(),
+            parent_url: parent_url.to_string(),
+            kind,
+            title,
+            depth,
+        });
+    }
+}
+
+fn merge_alias_into_page(canonical: &mut CrawlPage, duplicate_requested_url: &str) {
+    let final_norm = normalize_url(&canonical.url);
+    if let Some(primary_req) = canonical.requested_url.as_deref() {
+        let primary_norm = normalize_url(primary_req);
+        if primary_norm != final_norm && !canonical.alias_urls.contains(&primary_norm) {
+            canonical.alias_urls.push(primary_norm);
+        }
+    }
+    let dup_norm = normalize_url(duplicate_requested_url);
+    if dup_norm != final_norm && !canonical.alias_urls.contains(&dup_norm) {
+        canonical.alias_urls.push(dup_norm);
+    }
+}
+
 pub async fn crawl(
     ctx: &RuntimeContext,
     start_url: &str,
@@ -186,16 +325,19 @@ pub async fn crawl(
 ) -> Result<CrawlResult> {
     let start = Instant::now();
     let parsed = Url::parse(start_url)?;
-    let authorized_seed_origin = if let Some(session) = ctx.auth_session() {
-        let jar = session
-            .jar
-            .lock()
-            .map_err(|_| anyhow::anyhow!("authenticated cookie jar lock poisoned"))?;
-        Some(jar.pin().validate_target_url(&parsed)?)
-    } else {
-        None
-    };
+    let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
     let max_pages = options.max_pages as usize;
+    let max_attempts = options
+        .max_attempts
+        .map(|n| n as usize)
+        .unwrap_or_else(|| max_pages.saturating_mul(2).max(max_pages.saturating_add(4)));
+    let max_discovered_urls = options
+        .max_discovered_urls
+        .unwrap_or(DEFAULT_MAX_DISCOVERED_URLS);
+    let per_page_max_bytes = options
+        .per_page_max_bytes
+        .unwrap_or(DEFAULT_CRAWL_PER_PAGE_MAX_BYTES);
+
     if max_pages == 0 {
         return Ok(CrawlResult {
             pages: Vec::new(),
@@ -210,9 +352,44 @@ pub async fn crawl(
             timing_ms: start.elapsed().as_millis() as u64,
         });
     }
+    if max_attempts == 0 {
+        return Ok(CrawlResult {
+            pages: Vec::new(),
+            failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
+            urls_discovered: 0,
+            pages_attempted: 0,
+            sitemaps_fetched: 0,
+            output_bytes: 0,
+            remaining_frontier: 0,
+            stop_reason: TraversalStopReason::AttemptLimitReached,
+            timing_ms: start.elapsed().as_millis() as u64,
+        });
+    }
+    if options.max_output_bytes == Some(0) {
+        return Ok(CrawlResult {
+            pages: Vec::new(),
+            failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
+            urls_discovered: 0,
+            pages_attempted: 0,
+            sitemaps_fetched: 0,
+            output_bytes: 0,
+            remaining_frontier: 0,
+            stop_reason: TraversalStopReason::OutputBudgetReached,
+            timing_ms: start.elapsed().as_millis() as u64,
+        });
+    }
 
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(normalize_url(start_url));
+
+    // Seed counts as attempt 1 before transport dispatch.
+    let mut attempts_used: usize = 1;
+    let seed_page_max_bytes = match options.max_output_bytes {
+        Some(budget) => per_page_max_bytes.min(budget),
+        None => per_page_max_bytes,
+    };
 
     let Some(seed_fetched) = fetch_and_extract_page(
         ctx,
@@ -221,7 +398,8 @@ pub async fn crawl(
         0,
         &parsed,
         &options,
-        0 < options.max_depth,
+        seed_page_max_bytes,
+        true,
         authorized_seed_origin.as_ref(),
     )
     .await
@@ -232,7 +410,7 @@ pub async fn crawl(
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
             urls_discovered: 0,
-            pages_attempted: 1,
+            pages_attempted: attempts_used,
             sitemaps_fetched: 0,
             output_bytes: 0,
             remaining_frontier: 0,
@@ -255,34 +433,46 @@ pub async fn crawl(
     } else {
         get_origin(&seed_final_url)
     };
-    visited.insert(normalize_crawl_url(&seed_final_url));
+    let seed_final_norm = normalize_crawl_url(&seed_final_url);
+    visited.insert(seed_final_norm.clone());
 
-    let polite_spacing = if options.respect_robots {
-        ctx.robots
-            .crawl_delay(ctx.robots_client(), seed_final_url.as_str())
-            .await
-            .unwrap_or(DEFAULT_POLITE_SPACING)
-    } else {
-        DEFAULT_POLITE_SPACING
+    let policy = DiscoveryPolicy {
+        origin,
+        authorized_seed_origin: authorized_seed_origin.as_ref(),
+        path_filter: options.path_filter.as_deref(),
     };
+    let polite_spacing = resolve_polite_spacing(ctx, &seed_final_url, options.respect_robots).await;
 
+    let mut output_bytes = seed_fetched.page.content_bytes;
     let mut collected: Vec<(u32, usize, CrawlPage)> = vec![(0, 0, seed_fetched.page)];
+    let mut collected_by_final: HashMap<String, usize> = HashMap::new();
+    collected_by_final.insert(seed_final_norm, 0);
     let mut failed: Vec<(u32, usize, CrawlFailure)> = Vec::new();
+    let mut seen_leaves: HashSet<String> = HashSet::new();
+    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
     let mut urls_discovered: usize = 0;
     let mut next_discovery_seq: usize = 1;
+    let mut hit_discovery_limit = false;
+    let mut output_budget_reached = options
+        .max_output_bytes
+        .is_some_and(|budget| output_bytes >= budget);
 
     let mut current_wave: VecDeque<(String, usize)> = VecDeque::new();
-    if 0 < options.max_depth {
-        enqueue_discovered_links(
-            seed_fetched.links,
-            &origin,
-            options.path_filter.as_deref(),
-            &mut visited,
-            &mut current_wave,
-            &mut urls_discovered,
-            &mut next_discovery_seq,
-        );
-    }
+    enqueue_discovered_links(
+        seed_fetched.links,
+        &collected[0].2.url,
+        0,
+        0 < options.max_depth,
+        &policy,
+        max_discovered_urls,
+        &mut visited,
+        &mut seen_leaves,
+        &mut document_leaves,
+        &mut current_wave,
+        &mut urls_discovered,
+        &mut next_discovery_seq,
+        &mut hit_discovery_limit,
+    );
 
     let max_concurrency = if ctx.is_authenticated() {
         1
@@ -291,20 +481,31 @@ pub async fn crawl(
     };
     let mut next_dispatch_at = tokio::time::Instant::now() + polite_spacing;
     let mut depth: u32 = 1;
+    let mut next_wave_remaining: usize = 0;
 
-    while depth <= options.max_depth && collected.len() < max_pages && !current_wave.is_empty() {
-        let collect_links = depth < options.max_depth;
+    while depth <= options.max_depth
+        && collected.len() < max_pages
+        && !output_budget_reached
+        && attempts_used < max_attempts
+        && !current_wave.is_empty()
+    {
+        let enqueue_next_depth = depth < options.max_depth;
         let mut reserved_slots = collected.len();
+        let mut wave_final_urls: HashSet<String> = collected_by_final.keys().cloned().collect();
         let mut wave_results: Vec<FetchedCrawlPage> = Vec::new();
         let mut in_flight: Vec<Pin<Box<dyn Future<Output = CrawlAttempt> + Send + '_>>> =
             Vec::new();
 
         while !current_wave.is_empty() || !in_flight.is_empty() {
-            while in_flight.len() < max_concurrency && reserved_slots < max_pages {
+            while in_flight.len() < max_concurrency
+                && reserved_slots < max_pages
+                && attempts_used < max_attempts
+            {
                 let Some((url, seq)) = current_wave.pop_front() else {
                     break;
                 };
                 reserved_slots += 1;
+                attempts_used += 1;
 
                 let now = tokio::time::Instant::now();
                 let dispatch_at = next_dispatch_at.max(now);
@@ -325,43 +526,31 @@ pub async fn crawl(
                         seq,
                         fallback_url,
                         opts_ref,
-                        collect_links,
+                        per_page_max_bytes,
+                        true,
                         auth_origin_ref,
                     )
                     .await
                     {
                         Ok(Some(page)) => CrawlAttempt::Page(Box::new(page)),
                         Ok(None) => CrawlAttempt::Skipped,
-                        Err(e) => {
-                            let failure_url = if ctx.is_authenticated() {
-                                let origin = sanitize_diagnostic_origin(&url_for_log);
-                                tracing::debug!(
-                                    origin = %origin,
-                                    kind = e.kind(),
-                                    "authenticated crawl skip"
-                                );
-                                origin
-                            } else {
-                                tracing::debug!("crawl skip {}: {}", url_for_log, e);
-                                url_for_log
-                            };
-                            CrawlAttempt::Failed {
-                                discovery_sequence: seq,
-                                failure: CrawlFailure {
-                                    url: failure_url,
-                                    depth,
-                                    error: e.to_string(),
-                                    kind: e.kind().to_string(),
-                                },
-                            }
-                        }
+                        Err(e) => CrawlAttempt::Failed {
+                            discovery_sequence: seq,
+                            failure: build_crawl_failure(ctx, &url_for_log, depth, &e),
+                        },
                     }
                 }));
             }
 
             if let Some(outcome) = poll_next_ready(&mut in_flight).await {
                 match outcome {
-                    CrawlAttempt::Page(fetched) => wave_results.push(*fetched),
+                    CrawlAttempt::Page(fetched) => {
+                        let final_norm = normalize_url(&fetched.page.url);
+                        if !wave_final_urls.insert(final_norm) {
+                            reserved_slots = reserved_slots.saturating_sub(1);
+                        }
+                        wave_results.push(*fetched);
+                    }
                     CrawlAttempt::Skipped => reserved_slots = reserved_slots.saturating_sub(1),
                     CrawlAttempt::Failed {
                         discovery_sequence,
@@ -380,32 +569,73 @@ pub async fn crawl(
 
         let mut next_wave: VecDeque<(String, usize)> = VecDeque::new();
         for item in wave_results {
-            if collect_links {
-                enqueue_discovered_links(
-                    item.links,
-                    &origin,
-                    options.path_filter.as_deref(),
-                    &mut visited,
-                    &mut next_wave,
-                    &mut urls_discovered,
-                    &mut next_discovery_seq,
-                );
+            let final_norm = normalize_url(&item.page.url);
+            if let Some(&existing_idx) = collected_by_final.get(&final_norm) {
+                merge_alias_into_page(&mut collected[existing_idx].2, &item.requested_url);
+                continue;
             }
+
+            if let Some(budget) = options.max_output_bytes {
+                if output_bytes.saturating_add(item.page.content_bytes) > budget {
+                    output_budget_reached = true;
+                    break;
+                }
+            }
+
+            visited.insert(final_norm.clone());
+            enqueue_discovered_links(
+                item.links,
+                &item.page.url,
+                item.depth,
+                enqueue_next_depth,
+                &policy,
+                max_discovered_urls,
+                &mut visited,
+                &mut seen_leaves,
+                &mut document_leaves,
+                &mut next_wave,
+                &mut urls_discovered,
+                &mut next_discovery_seq,
+                &mut hit_discovery_limit,
+            );
+            output_bytes = output_bytes.saturating_add(item.page.content_bytes);
+            let idx = collected.len();
+            collected_by_final.insert(final_norm, idx);
             collected.push((item.depth, item.discovery_sequence, item.page));
+
+            if let Some(budget) = options.max_output_bytes {
+                if output_bytes >= budget {
+                    output_budget_reached = true;
+                    break;
+                }
+            }
+            if collected.len() >= max_pages {
+                break;
+            }
         }
 
+        next_wave_remaining = current_wave.len();
+        if collected.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
+            next_wave_remaining = next_wave_remaining.saturating_add(next_wave.len());
+            break;
+        }
         current_wave = next_wave;
         depth += 1;
     }
 
+    let remaining_frontier = current_wave.len().max(next_wave_remaining);
     collected.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     let pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
     let failed_pages: Vec<CrawlFailure> = failed.into_iter().map(|(_, _, f)| f).collect();
-    let output_bytes: usize = pages.iter().map(|p| p.content_bytes).sum();
-    let pages_attempted = pages.len().saturating_add(failed_pages.len());
-    let stop_reason = if pages.len() >= max_pages {
+    let stop_reason = if output_budget_reached {
+        TraversalStopReason::OutputBudgetReached
+    } else if pages.len() >= max_pages {
         TraversalStopReason::ResultLimitReached
+    } else if attempts_used >= max_attempts && remaining_frontier > 0 {
+        TraversalStopReason::AttemptLimitReached
+    } else if hit_discovery_limit {
+        TraversalStopReason::DiscoveryLimitReached
     } else {
         TraversalStopReason::FrontierExhausted
     };
@@ -413,12 +643,12 @@ pub async fn crawl(
     Ok(CrawlResult {
         pages,
         failed_pages,
-        document_leaves: Vec::new(),
+        document_leaves,
         urls_discovered,
-        pages_attempted,
+        pages_attempted: attempts_used,
         sitemaps_fetched: 0,
         output_bytes,
-        remaining_frontier: 0,
+        remaining_frontier,
         stop_reason,
         timing_ms: start.elapsed().as_millis() as u64,
     })
@@ -432,6 +662,7 @@ async fn fetch_and_extract_page(
     discovery_sequence: usize,
     fallback_url: &Url,
     options: &CrawlOptions,
+    per_page_max_bytes: usize,
     collect_links: bool,
     authorized_seed_origin: Option<&CanonicalOrigin>,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
@@ -463,7 +694,7 @@ async fn fetch_and_extract_page(
     let links = if collect_links {
         parsed_doc
             .as_ref()
-            .map(|doc| doc.links(&page_url))
+            .map(|doc| doc.links_with_titles(&page_url))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -472,7 +703,7 @@ async fn fetch_and_extract_page(
     let opts = ExtractOptions {
         format: options.format,
         mode: options.extract_mode,
-        max_bytes: Some(10_000),
+        max_bytes: Some(per_page_max_bytes),
         ..Default::default()
     };
     let extracted = extract::extract_document_parsed(
@@ -485,10 +716,11 @@ async fn fetch_and_extract_page(
     .map_err(FetchError::Transport)?;
 
     let content_bytes = extracted.content.len();
-    let requested_url = (html_result.url != url).then_some(url);
+    let requested_url = (html_result.url != url).then_some(url.clone());
     Ok(Some(FetchedCrawlPage {
         depth,
         discovery_sequence,
+        requested_url: url,
         page: CrawlPage {
             url: html_result.url,
             requested_url,
@@ -512,34 +744,53 @@ async fn fetch_and_extract_page(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_discovered_links(
-    links: Vec<Url>,
-    origin: &str,
-    path_filter: Option<&str>,
+    links: Vec<(Url, Option<String>)>,
+    parent_url: &str,
+    parent_depth: u32,
+    enqueue_pages: bool,
+    policy: &DiscoveryPolicy<'_>,
+    max_discovered_urls: usize,
     visited: &mut HashSet<String>,
+    seen_leaves: &mut HashSet<String>,
+    document_leaves: &mut Vec<DiscoveredDocumentLeaf>,
     queue: &mut VecDeque<(String, usize)>,
     urls_discovered: &mut usize,
     next_discovery_seq: &mut usize,
+    hit_discovery_limit: &mut bool,
 ) {
-    for link in links {
-        if !is_same_origin(&link, origin) {
-            continue;
-        }
-        if let Some(prefix) = path_filter {
-            if !link.path().starts_with(prefix) {
-                continue;
+    let child_depth = parent_depth.saturating_add(1);
+    for (link, title) in links {
+        match policy.classify_candidate(&link) {
+            CandidateKind::Skip => continue,
+            CandidateKind::DocumentLeaf(norm, kind) => {
+                record_document_leaf(
+                    seen_leaves,
+                    document_leaves,
+                    &link,
+                    norm,
+                    parent_url,
+                    kind,
+                    title,
+                    child_depth,
+                );
+            }
+            CandidateKind::Page(norm) => {
+                if !enqueue_pages || visited.contains(&norm) {
+                    continue;
+                }
+                if *urls_discovered >= max_discovered_urls {
+                    *hit_discovery_limit = true;
+                    continue;
+                }
+                visited.insert(norm);
+                *urls_discovered += 1;
+                let seq = *next_discovery_seq;
+                *next_discovery_seq += 1;
+                queue.push_back((link.to_string(), seq));
             }
         }
-        let norm = normalize_crawl_url(&link);
-        if !is_crawlable_extension(&link) || visited.contains(&norm) {
-            continue;
-        }
-
-        visited.insert(norm);
-        *urls_discovered += 1;
-        let seq = *next_discovery_seq;
-        *next_discovery_seq += 1;
-        queue.push_back((link.to_string(), seq));
     }
 }
 
@@ -645,19 +896,119 @@ pub struct MapResult {
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
     let parsed = Url::parse(start_url)?;
-    let origin = get_origin(&parsed);
+    let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
     let limit = options.limit as usize;
+    let max_attempts = options.max_attempts.unwrap_or(DEFAULT_MAP_MAX_ATTEMPTS) as usize;
+
+    if limit == 0 {
+        return Ok(MapResult {
+            urls: Vec::new(),
+            timing_ms: start.elapsed().as_millis() as u64,
+            from_sitemap: 0,
+            pages_attempted: 0,
+            sitemaps_fetched: 0,
+            failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
+            seed_final_origin: Some(get_origin(&parsed)),
+            stop_reason: TraversalStopReason::ResultLimitReached,
+        });
+    }
 
     let mut discovered: Vec<String> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    let mut from_sitemap = 0;
+    let mut seen_leaves: HashSet<String> = HashSet::new();
+    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
+    let mut failed_pages: Vec<CrawlFailure> = Vec::new();
+    let mut from_sitemap: usize = 0;
+    let mut pages_attempted: usize = 0;
+    let mut sitemaps_fetched: usize = 0;
 
-    if options.use_sitemap {
-        let sitemap_urls = fetch_sitemap(ctx, &parsed, &origin, &options, limit).await;
-        for url in sitemap_urls {
+    let mut origin = get_origin(&parsed);
+    let mut seed_base_url = parsed.clone();
+    let mut seed_links: Vec<(Url, Option<String>)> = Vec::new();
+    let mut seed_parent_url = start_url.to_string();
+
+    if max_attempts > 0 {
+        pages_attempted += 1;
+        match fetch::fetch_html(ctx, start_url, options.respect_robots).await {
+            Ok(html_result) if html_result.status_code < 400 && !html_result.html.is_empty() => {
+                let final_url = Url::parse(&html_result.url).unwrap_or_else(|_| parsed.clone());
+                let seed_origin_ok = if let Some(ref auth_origin) = authorized_seed_origin {
+                    CanonicalOrigin::from_url(&final_url).ok().as_ref() == Some(auth_origin)
+                } else {
+                    true
+                };
+                if !seed_origin_ok {
+                    let failure_url = if ctx.is_authenticated() {
+                        sanitize_diagnostic_origin(start_url)
+                    } else {
+                        start_url.to_string()
+                    };
+                    failed_pages.push(CrawlFailure {
+                        url: failure_url,
+                        depth: 0,
+                        error: "authenticated map seed redirected outside authorized origin"
+                            .to_string(),
+                        kind: "auth_origin_mismatch".to_string(),
+                    });
+                } else {
+                    if authorized_seed_origin.is_none() {
+                        origin = get_origin(&final_url);
+                    }
+                    seed_base_url = final_url.clone();
+                    seed_parent_url = final_url.to_string();
+                    visited.insert(normalize_url(start_url));
+                    visited.insert(normalize_crawl_url(&final_url));
+                    discovered.push(final_url.to_string());
+
+                    if extract::is_html_content_type(html_result.content_type.as_deref()) {
+                        let doc = html_result
+                            .parsed
+                            .unwrap_or_else(|| ParsedHtml::parse(&html_result.html));
+                        seed_links = doc.links_with_titles(&final_url);
+                    }
+                }
+            }
+            Ok(html_result) if html_result.status_code >= 400 => {
+                let failure_url = if ctx.is_authenticated() {
+                    sanitize_diagnostic_origin(start_url)
+                } else {
+                    start_url.to_string()
+                };
+                failed_pages.push(CrawlFailure {
+                    url: failure_url,
+                    depth: 0,
+                    error: format!("HTTP {}", html_result.status_code),
+                    kind: "http_error".to_string(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                failed_pages.push(build_crawl_failure(ctx, start_url, 0, &e));
+            }
+        }
+    }
+
+    let policy = DiscoveryPolicy {
+        origin: origin.clone(),
+        authorized_seed_origin: authorized_seed_origin.as_ref(),
+        path_filter: options.path_filter.as_deref(),
+    };
+    let polite_spacing = resolve_polite_spacing(ctx, &seed_base_url, options.respect_robots).await;
+
+    if options.use_sitemap && discovered.len() < limit {
+        let sitemap_result = fetch_sitemap(
+            ctx,
+            &seed_base_url,
+            &policy,
+            &options,
+            limit.saturating_sub(discovered.len()),
+        )
+        .await;
+        sitemaps_fetched = sitemap_result.sitemaps_fetched;
+        for url in sitemap_result.page_urls {
             let norm = normalize_url(&url);
-            if !visited.contains(&norm) {
-                visited.insert(norm);
+            if visited.insert(norm) {
                 discovered.push(url);
                 from_sitemap += 1;
                 if discovered.len() >= limit {
@@ -665,73 +1016,129 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 }
             }
         }
+        for leaf in sitemap_result.document_leaves {
+            let norm = normalize_url(&leaf.url);
+            if seen_leaves.insert(norm) {
+                document_leaves.push(leaf);
+            }
+        }
     }
 
-    let mut queue: VecDeque<String> = VecDeque::new();
-    let seed_norm = normalize_url(start_url);
-    if discovered.len() < limit && !visited.contains(&seed_norm) {
-        visited.insert(seed_norm);
-        discovered.push(start_url.to_string());
-    }
-    queue.push_back(start_url.to_string());
+    let mut queue: VecDeque<(String, u32)> = VecDeque::new();
+    admit_map_links(
+        seed_links,
+        &seed_parent_url,
+        0,
+        limit,
+        &policy,
+        &mut visited,
+        &mut seen_leaves,
+        &mut document_leaves,
+        &mut discovered,
+        &mut queue,
+    );
 
-    let mut pages_fetched = 0;
-    let max_fetch = 20.min(limit);
-
-    while let Some(url) = queue.pop_front() {
-        if discovered.len() >= limit || pages_fetched >= max_fetch {
+    while discovered.len() < limit && pages_attempted < max_attempts {
+        let Some((url, depth)) = queue.pop_front() else {
             break;
-        }
+        };
 
-        if pages_fetched > 0 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        if pages_attempted > 0 {
+            tokio::time::sleep(polite_spacing).await;
         }
+        pages_attempted += 1;
 
         let html_result = match fetch::fetch_html(ctx, &url, options.respect_robots).await {
             Ok(r) if r.status_code < 400 && !r.html.is_empty() => r,
-            _ => continue,
+            Ok(r) if r.status_code >= 400 => {
+                remove_discovered_url(&mut discovered, &url);
+                let failure_url = if ctx.is_authenticated() {
+                    sanitize_diagnostic_origin(&url)
+                } else {
+                    url
+                };
+                failed_pages.push(CrawlFailure {
+                    url: failure_url,
+                    depth,
+                    error: format!("HTTP {}", r.status_code),
+                    kind: "http_error".to_string(),
+                });
+                continue;
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                remove_discovered_url(&mut discovered, &url);
+                failed_pages.push(build_crawl_failure(ctx, &url, depth, &e));
+                continue;
+            }
         };
-        pages_fetched += 1;
 
         if !extract::is_html_content_type(html_result.content_type.as_deref()) {
             continue;
         }
 
-        let page_url = Url::parse(&html_result.url).unwrap_or_else(|_| parsed.clone());
-        let doc = html_result
-            .parsed
-            .unwrap_or_else(|| ParsedHtml::parse(&html_result.html));
-        for link in doc.links(&page_url) {
-            let link_str = link.to_string();
-            let norm = normalize_crawl_url(&link);
+        let page_url = Url::parse(&html_result.url).unwrap_or_else(|_| seed_base_url.clone());
+        if !policy.allows_origin(&page_url) {
+            remove_discovered_url(&mut discovered, &url);
+            continue;
+        }
 
-            if !is_same_origin(&link, &origin) {
-                continue;
-            }
-            if let Some(ref prefix) = options.path_filter {
-                if !link.path().starts_with(prefix.as_str()) {
+        let req_norm = normalize_url(&url);
+        let final_norm = normalize_crawl_url(&page_url);
+        if final_norm != req_norm {
+            match policy.classify_candidate(&page_url) {
+                CandidateKind::Page(canon_norm) => {
+                    if visited.insert(canon_norm) {
+                        replace_discovered_url(&mut discovered, &url, page_url.to_string());
+                    } else {
+                        remove_discovered_url(&mut discovered, &url);
+                        continue;
+                    }
+                }
+                CandidateKind::DocumentLeaf(leaf_norm, kind) => {
+                    remove_discovered_url(&mut discovered, &url);
+                    record_document_leaf(
+                        &mut seen_leaves,
+                        &mut document_leaves,
+                        &page_url,
+                        leaf_norm,
+                        &url,
+                        kind,
+                        None,
+                        depth,
+                    );
+                    continue;
+                }
+                CandidateKind::Skip => {
+                    remove_discovered_url(&mut discovered, &url);
                     continue;
                 }
             }
-            if !is_crawlable_extension(&link) || visited.contains(&norm) {
-                continue;
-            }
-
-            visited.insert(norm);
-            discovered.push(link_str.clone());
-            queue.push_back(link_str);
-
-            if discovered.len() >= limit {
-                break;
-            }
         }
+
+        let doc = html_result
+            .parsed
+            .unwrap_or_else(|| ParsedHtml::parse(&html_result.html));
+        let links = doc.links_with_titles(&page_url);
+        admit_map_links(
+            links,
+            page_url.as_str(),
+            depth,
+            limit,
+            &policy,
+            &mut visited,
+            &mut seen_leaves,
+            &mut document_leaves,
+            &mut discovered,
+            &mut queue,
+        );
     }
 
     discovered.sort();
 
     let stop_reason = if discovered.len() >= limit {
         TraversalStopReason::ResultLimitReached
-    } else if pages_fetched >= 20 {
+    } else if max_attempts == 0 || (pages_attempted >= max_attempts && !queue.is_empty()) {
         TraversalStopReason::AttemptLimitReached
     } else {
         TraversalStopReason::FrontierExhausted
@@ -740,13 +1147,66 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         urls: discovered,
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap,
-        pages_attempted: pages_fetched,
-        sitemaps_fetched: 0,
-        failed_pages: Vec::new(),
-        document_leaves: Vec::new(),
+        pages_attempted,
+        sitemaps_fetched,
+        failed_pages,
+        document_leaves,
         seed_final_origin: Some(origin),
         stop_reason,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_map_links(
+    links: Vec<(Url, Option<String>)>,
+    parent_url: &str,
+    parent_depth: u32,
+    limit: usize,
+    policy: &DiscoveryPolicy<'_>,
+    visited: &mut HashSet<String>,
+    seen_leaves: &mut HashSet<String>,
+    document_leaves: &mut Vec<DiscoveredDocumentLeaf>,
+    discovered: &mut Vec<String>,
+    queue: &mut VecDeque<(String, u32)>,
+) {
+    let child_depth = parent_depth.saturating_add(1);
+    for (link, title) in links {
+        match policy.classify_candidate(&link) {
+            CandidateKind::Skip => continue,
+            CandidateKind::DocumentLeaf(norm, kind) => {
+                record_document_leaf(
+                    seen_leaves,
+                    document_leaves,
+                    &link,
+                    norm,
+                    parent_url,
+                    kind,
+                    title,
+                    child_depth,
+                );
+            }
+            CandidateKind::Page(norm) => {
+                if discovered.len() >= limit || !visited.insert(norm) {
+                    continue;
+                }
+                let link_str = link.to_string();
+                discovered.push(link_str.clone());
+                queue.push_back((link_str, child_depth));
+            }
+        }
+    }
+}
+
+fn remove_discovered_url(discovered: &mut Vec<String>, target: &str) {
+    if let Some(pos) = discovered.iter().position(|u| u == target) {
+        discovered.remove(pos);
+    }
+}
+
+fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: String) {
+    if let Some(slot) = discovered.iter_mut().find(|u| u.as_str() == target) {
+        *slot = replacement;
+    }
 }
 
 pub fn format_map_output(result: &MapResult, host: &str) -> String {
@@ -767,43 +1227,61 @@ enum ParsedSitemap {
     UrlSet(Vec<String>),
 }
 
+struct SitemapDiscovery {
+    page_urls: Vec<String>,
+    document_leaves: Vec<DiscoveredDocumentLeaf>,
+    sitemaps_fetched: usize,
+}
+
 async fn fetch_sitemap(
     ctx: &RuntimeContext,
     base_url: &Url,
-    origin: &str,
+    policy: &DiscoveryPolicy<'_>,
     options: &MapOptions,
     limit: usize,
-) -> Vec<String> {
-    if origin == "null" || limit == 0 {
-        return Vec::new();
+) -> SitemapDiscovery {
+    if policy.origin == "null" || limit == 0 {
+        return SitemapDiscovery {
+            page_urls: Vec::new(),
+            document_leaves: Vec::new(),
+            sitemaps_fetched: 0,
+        };
     }
 
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
     let mut seen_pages: HashSet<String> = HashSet::new();
+    let mut seen_leaves: HashSet<String> = HashSet::new();
     let mut page_urls: Vec<String> = Vec::new();
+    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
     let mut sitemaps_fetched: usize = 0;
 
     for robots_sitemap in ctx
         .robots
-        .sitemap_urls(&ctx.client, base_url.as_str())
+        .sitemap_urls(ctx.robots_client(), base_url.as_str())
         .await
     {
         queue.push_back((robots_sitemap, 0));
     }
-    queue.push_back((format!("{}/sitemap.xml", origin), 0));
+    queue.push_back((format!("{}/sitemap.xml", policy.origin), 0));
 
     while let Some((sitemap_url, depth)) = queue.pop_front() {
         if sitemaps_fetched >= MAX_SITEMAPS || page_urls.len() >= limit {
             break;
         }
-        let sitemap_norm = normalize_url(&sitemap_url);
+        let Ok(parsed_sm) = Url::parse(&sitemap_url) else {
+            continue;
+        };
+        if policy.authorized_seed_origin.is_some() && !policy.allows_origin(&parsed_sm) {
+            continue;
+        }
+        let sitemap_norm = normalize_crawl_url(&parsed_sm);
         if !visited_sitemaps.insert(sitemap_norm) {
             continue;
         }
         sitemaps_fetched += 1;
 
-        let resp = match ctx.client.get(&sitemap_url).await {
+        let resp = match ctx.robots_client().get(&sitemap_url).await {
             Ok(r) if r.status < 400 => r,
             _ => continue,
         };
@@ -822,35 +1300,51 @@ async fn fetch_sitemap(
             }
             ParsedSitemap::UrlSet(urls) => {
                 for url in urls {
-                    if page_urls.len() >= limit {
-                        break;
-                    }
                     let Ok(parsed_url) = Url::parse(&url) else {
                         continue;
                     };
-                    if !is_same_origin(&parsed_url, origin) {
-                        continue;
-                    }
-                    if let Some(ref prefix) = options.path_filter {
-                        if !parsed_url.path().starts_with(prefix.as_str()) {
-                            continue;
+                    match policy.classify_candidate(&parsed_url) {
+                        CandidateKind::Skip => continue,
+                        CandidateKind::DocumentLeaf(norm, kind) => {
+                            if options.respect_robots
+                                && !ctx.robots.is_allowed(ctx.robots_client(), &url).await
+                            {
+                                continue;
+                            }
+                            record_document_leaf(
+                                &mut seen_leaves,
+                                &mut document_leaves,
+                                &parsed_url,
+                                norm,
+                                &sitemap_url,
+                                kind,
+                                None,
+                                0,
+                            );
+                        }
+                        CandidateKind::Page(norm) => {
+                            if page_urls.len() >= limit || seen_pages.contains(&norm) {
+                                continue;
+                            }
+                            if options.respect_robots
+                                && !ctx.robots.is_allowed(ctx.robots_client(), &url).await
+                            {
+                                continue;
+                            }
+                            seen_pages.insert(norm);
+                            page_urls.push(url);
                         }
                     }
-                    let norm = normalize_crawl_url(&parsed_url);
-                    if seen_pages.contains(&norm) {
-                        continue;
-                    }
-                    if options.respect_robots && !ctx.robots.is_allowed(&ctx.client, &url).await {
-                        continue;
-                    }
-                    seen_pages.insert(norm);
-                    page_urls.push(url);
                 }
             }
         }
     }
 
-    page_urls
+    SitemapDiscovery {
+        page_urls,
+        document_leaves,
+        sitemaps_fetched,
+    }
 }
 
 fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String> {
@@ -1001,13 +1495,33 @@ fn is_same_origin(url: &Url, origin: &str) -> bool {
     url.origin().ascii_serialization() == origin
 }
 
-const SKIP_EXTENSIONS: &[&str] = &[
-    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".tar",
-    ".gz", ".rar", ".css", ".js", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".avi",
-    ".mov", ".wmv", ".flv", ".xml", ".json", ".rss", ".atom",
+const STATIC_SKIP_EXTENSIONS: &[&str] = &[
+    ".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico", ".bmp", ".zip", ".tar", ".gz",
+    ".rar", ".css", ".js", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".avi", ".mov",
+    ".wmv", ".flv", ".xml",
 ];
 
-fn is_crawlable_extension(url: &Url) -> bool {
+/// Classifies a URL path into a supported non-HTML document or dataset leaf kind.
+pub fn classify_document_leaf(url: &Url) -> Option<DocumentLeafKind> {
     let path = url.path().to_ascii_lowercase();
-    !SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
+    if path.ends_with(".pdf") {
+        Some(DocumentLeafKind::Pdf)
+    } else if path.ends_with(".json") {
+        Some(DocumentLeafKind::Json)
+    } else if path.ends_with(".ndjson") || path.ends_with(".jsonl") {
+        Some(DocumentLeafKind::Ndjson)
+    } else if path.ends_with(".csv") {
+        Some(DocumentLeafKind::Csv)
+    } else if path.ends_with(".tsv") {
+        Some(DocumentLeafKind::Tsv)
+    } else if path.ends_with(".rss") || path.ends_with(".atom") {
+        Some(DocumentLeafKind::Feed)
+    } else {
+        None
+    }
+}
+
+fn is_static_skip_extension(url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    STATIC_SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
 }

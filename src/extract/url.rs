@@ -100,11 +100,15 @@ pub fn normalize_crawl_url(url: &Url) -> String {
     let mut cleaned = url.clone();
     cleaned.set_fragment(None);
     strip_tracking_parameters(&mut cleaned);
-    let mut s = cleaned.to_string();
-    if s.ends_with('/') && cleaned.path() != "/" {
-        s.pop();
+    if cleaned.path().len() > 1 && cleaned.path().ends_with('/') {
+        let trimmed = cleaned.path().trim_end_matches('/').to_string();
+        if trimmed.is_empty() {
+            cleaned.set_path("/");
+        } else {
+            cleaned.set_path(&trimmed);
+        }
     }
-    s
+    cleaned.to_string()
 }
 
 fn has_non_navigable_scheme(raw: &str) -> bool {
