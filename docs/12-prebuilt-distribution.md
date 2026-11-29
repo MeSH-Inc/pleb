@@ -91,11 +91,12 @@ pleb-v<VERSION>-<TARGET>/
 
 ### Wave 2 — Native Linux (`x86_64` and `aarch64`) Relocation Verification
 
-- **Objective**: Run `scripts/package-release.sh` (with `PLEB_RELEASE_RPATH=1`) and `scripts/test-release.sh` natively on Linux `x86_64` (and `aarch64` when a native runner is available) using `scripts/download-cronet-linux.sh`.
+- **Objective**: Run `scripts/package-release.sh --container` (building inside `docker.io/library/rust:1-bullseye` with `PLEB_RELEASE_RPATH=1` and `CARGO_TARGET_DIR=/tmp/pleb-cargo-target` so published Linux archives bind `GLIBC <= 2.31` rather than a rolling-distro host glibc) and `scripts/test-release.sh --max-glibc 2.31` on Linux `x86_64` (and `aarch64` when a native runner is available) using `scripts/download-cronet-linux.sh`.
 - **Invariants**:
   - `readelf -d bin/pleb` shows `$ORIGIN` as the sole `RUNPATH`/`RPATH` and zero checkout directory paths.
+  - `readelf -V bin/pleb` binds `GLIBC <= 2.31` (`GLIBC_2.30` verified in `v0.5.1`, matching Ubuntu 20.04+/Debian 11+/RHEL 9+/Fedora/Arch; `libcronet.so` requires `GLIBC_2.17`).
   - Extracting into an isolated directory with `LD_LIBRARY_PATH` unset succeeds for `pleb status --json` (`cronet_enabled == true`), local HTTP HTML fetch, env-scrubbed PDF worker extraction, and `pleb mcp`.
-  - A Linux target is attached to a GitHub Release only after its native `scripts/test-release.sh` run passes.
+  - A Linux target is attached to a GitHub Release only after its native `scripts/test-release.sh --max-glibc 2.31` run passes.
 
 ### Wave 3 — Binary-Backed Homebrew Formula, Release Publication, and Upgrade Verification
 

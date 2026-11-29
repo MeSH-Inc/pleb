@@ -3,6 +3,7 @@
 #
 # Usage:
 #   bash scripts/package-release.sh [--out-dir <dir>] [--target <triple>] [--skip-build]
+#                                   [--container] [--container-image <image>]
 #
 # Outputs:
 #   <out-dir>/pleb-v<VERSION>-<TARGET>.tar.gz
@@ -16,16 +17,20 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${TMPDIR:-/tmp}/pleb-dist"
 TARGET=""
 SKIP_BUILD=0
+USE_CONTAINER=0
+CONTAINER_IMAGE="docker.io/library/rust:1-bullseye"
 
 usage() {
     cat <<'EOF'
-Usage: bash scripts/package-release.sh [--out-dir <dir>] [--target <triple>] [--skip-build]
+Usage: bash scripts/package-release.sh [OPTIONS]
 
 Options:
-  --out-dir <dir>    Output directory for .tar.gz and .sha256 (default: ${TMPDIR:-/tmp}/pleb-dist)
-  --target <triple>  Target triple (default: auto-detected native host target)
-  --skip-build       Package existing release binary without re-running cargo build
-  -h, --help         Show this help text
+  --out-dir <dir>            Output directory for .tar.gz and .sha256 (default: ${TMPDIR:-/tmp}/pleb-dist)
+  --target <triple>          Target triple (default: auto-detected native host target)
+  --skip-build               Package existing release binary without re-running cargo build
+  --container                Build Linux release inside Debian 11 container for GLIBC <= 2.31 compatibility
+  --container-image <image>  Container image for --container (default: docker.io/library/rust:1-bullseye)
+  -h, --help                 Show this help text
 EOF
 }
 
@@ -57,6 +62,24 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-build)
             SKIP_BUILD=1
+            shift
+            ;;
+        --container)
+            USE_CONTAINER=1
+            shift
+            ;;
+        --container-image)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --container-image requires a non-empty image name." >&2
+                exit 1
+            fi
+            CONTAINER_IMAGE="$2"
+            USE_CONTAINER=1
+            shift 2
+            ;;
+        --container-image=*)
+            CONTAINER_IMAGE="${1#--container-image=}"
+            USE_CONTAINER=1
             shift
             ;;
         -h|--help)
@@ -114,6 +137,10 @@ esac
 LINUX_LIB_PATH=""
 case "$TARGET" in
     aarch64-apple-darwin)
+        if [[ "$USE_CONTAINER" -eq 1 ]]; then
+            echo "Error: --container is only supported for Linux release targets." >&2
+            exit 1
+        fi
         bash "$REPO_ROOT/scripts/download-cronet-macos.sh"
         ;;
     x86_64-unknown-linux-gnu)
@@ -125,6 +152,31 @@ case "$TARGET" in
         LINUX_LIB_PATH="$REPO_ROOT/lib/linux_arm64/libcronet.so"
         ;;
 esac
+
+if [[ "$USE_CONTAINER" -eq 1 ]]; then
+    if [[ "$SKIP_BUILD" -eq 1 ]]; then
+        echo "Error: --container cannot be combined with --skip-build." >&2
+        exit 1
+    fi
+    if command -v podman >/dev/null 2>&1; then
+        ENGINE="podman"
+        MOUNT_OPT=":Z"
+    elif command -v docker >/dev/null 2>&1; then
+        ENGINE="docker"
+        MOUNT_OPT=""
+    else
+        echo "Error: --container requires podman or docker on PATH." >&2
+        exit 1
+    fi
+    echo "Packaging ${TARGET} inside ${CONTAINER_IMAGE} via ${ENGINE}..."
+    exec "$ENGINE" run --rm \
+        -e CARGO_TARGET_DIR=/tmp/pleb-cargo-target \
+        -v "${REPO_ROOT}:/src${MOUNT_OPT}" \
+        -v "${OUT_DIR}:/out${MOUNT_OPT}" \
+        -w /src \
+        "$CONTAINER_IMAGE" \
+        bash /src/scripts/package-release.sh --out-dir /out --target "$TARGET"
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "Building pleb v${VERSION} (${TARGET}) with --features cronet --locked (PLEB_RELEASE_RPATH=1)..."

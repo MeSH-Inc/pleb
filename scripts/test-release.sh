@@ -2,21 +2,56 @@
 # test-release.sh: Hermetic end-to-end smoke test for a prebuilt pleb release archive.
 #
 # Usage:
-#   bash scripts/test-release.sh <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>
+#   bash scripts/test-release.sh [--max-glibc <MAJOR.MINOR>] <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>
 #
 # Extracts the archive into an isolated /tmp/pleb-reltest-* prefix outside the checkout,
-# clears LD_LIBRARY_PATH / DYLD_* variables, audits binary linkage/rpath, verifies
-# `cronet_enabled: true`, exercises local HTTP HTML + env-scrubbed PDF worker extraction
-# (both direct and daemon-backed), verifies `pleb skill install`, and checks `pleb mcp`.
+# clears LD_LIBRARY_PATH / DYLD_* variables, audits binary linkage/rpath (and optional
+# Linux GLIBC symbol ceiling), verifies `cronet_enabled: true`, exercises local HTTP HTML +
+# env-scrubbed PDF worker extraction (both direct and daemon-backed), verifies
+# `pleb skill install`, and checks `pleb mcp`.
 
 set -euo pipefail
 
-if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "Usage: bash scripts/test-release.sh <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>" >&2
+MAX_GLIBC=""
+ARCHIVE_PATH=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --max-glibc)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --max-glibc requires a MAJOR.MINOR version (for example 2.31)." >&2
+                exit 1
+            fi
+            MAX_GLIBC="$2"
+            shift 2
+            ;;
+        --max-glibc=*)
+            MAX_GLIBC="${1#--max-glibc=}"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: bash scripts/test-release.sh [--max-glibc <MAJOR.MINOR>] <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>"
+            exit 0
+            ;;
+        -*)
+            echo "Error: unknown argument: $1" >&2
+            exit 1
+            ;;
+        *)
+            if [[ -n "$ARCHIVE_PATH" ]]; then
+                echo "Error: unexpected extra argument: $1" >&2
+                exit 1
+            fi
+            ARCHIVE_PATH="$1"
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$ARCHIVE_PATH" ]]; then
+    echo "Usage: bash scripts/test-release.sh [--max-glibc <MAJOR.MINOR>] <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>" >&2
     exit 1
 fi
-
-ARCHIVE_PATH="$1"
 if [[ ! -f "$ARCHIVE_PATH" ]]; then
     echo "Error: archive not found: $ARCHIVE_PATH" >&2
     exit 1
@@ -142,6 +177,24 @@ elif [[ "$HOST_OS" == "Linux" ]]; then
             echo "Error: checkout path leaked into Linux RPATH/RUNPATH: $DYN_PATHS" >&2
             exit 1
         fi
+        MAX_SYM="$(readelf -V "$PLEB_BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+        if [[ -n "$MAX_SYM" ]]; then
+            echo "  Detected max GLIBC symbol: ${MAX_SYM}"
+            if [[ -n "$MAX_GLIBC" ]]; then
+                python3 - "$MAX_SYM" "$MAX_GLIBC" <<'PY'
+import sys
+sym = sys.argv[1].removeprefix("GLIBC_")
+cap = sys.argv[2].removeprefix("GLIBC_")
+sym_t = tuple(int(x) for x in sym.split("."))
+cap_t = tuple(int(x) for x in cap.split("."))
+if sym_t > cap_t:
+    sys.exit(f"Error: binary requires GLIBC_{sym}, exceeding --max-glibc {cap}")
+PY
+            fi
+        fi
+    elif [[ -n "$MAX_GLIBC" ]]; then
+        echo "Error: --max-glibc requires readelf on PATH." >&2
+        exit 1
     fi
     LDD_OUT="$(ldd "$PLEB_BIN")"
     if printf '%s\n' "$LDD_OUT" | grep -q 'not found'; then
