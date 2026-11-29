@@ -6,7 +6,8 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::artifacts::stage_artifact;
+use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
+use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{
     self, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml, ResourceDescriptor, ResourceKind,
@@ -22,11 +23,11 @@ use crate::policy::{
 };
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
-use crate::transport::web_bot_auth::execute_signed_get;
+use crate::transport::web_bot_auth::{execute_guarded_get, execute_signed_get};
 use crate::transport::{
-    is_retryable_network_error, transport_error_kind, DiagnosticHeaders, RequestHeaderOptions,
-    ResponseTooLargeError, SubresourceDest, TransportErrorKind,
-    DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_RAW_MAX_RESPONSE_BYTES,
+    is_retryable_network_error, transport_error_kind, DiagnosticHeaders, HttpResponse,
+    RequestHeaderOptions, ResponseTooLargeError, SubresourceDest, TransportClient,
+    TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_RAW_MAX_RESPONSE_BYTES,
 };
 
 const MAX_TRANSCRIPT_FETCHES: usize = 4;
@@ -277,6 +278,187 @@ pub enum FetchTarget {
     },
 }
 
+/// Returns only the normalized `scheme://host[:port]` origin for allowlisted
+/// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
+pub fn sanitize_diagnostic_origin(raw: &str) -> String {
+    url::Url::parse(raw)
+        .ok()
+        .and_then(|u| CanonicalOrigin::from_url(&u).ok())
+        .map(|o| o.serialized())
+        .unwrap_or_else(|| "redacted-origin".to_string())
+}
+
+/// Enforces the Milestone 9 §4.3 diagnostic allowlist on `FetchError` values
+/// produced inside `AuthenticatedRuntime` (operation, normalized origin, HTTP
+/// status, typed reason / kind, and numeric backend code only).
+pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
+    match err {
+        FetchError::InvalidUrl(_) => {
+            FetchError::InvalidUrl("invalid authenticated target URL".to_string())
+        }
+        FetchError::RobotsDisallowed { host, url } => FetchError::RobotsDisallowed {
+            host,
+            url: sanitize_diagnostic_origin(&url),
+        },
+        FetchError::Blocked {
+            url,
+            status,
+            reason,
+            ..
+        } => FetchError::Blocked {
+            url: sanitize_diagnostic_origin(&url),
+            status,
+            reason,
+            detail: format!("authenticated request blocked ({reason})"),
+        },
+        FetchError::Challenge {
+            url,
+            status,
+            reason,
+        } => FetchError::Challenge {
+            url: sanitize_diagnostic_origin(&url),
+            status,
+            reason,
+        },
+        FetchError::HttpError { url, status } => FetchError::HttpError {
+            url: sanitize_diagnostic_origin(&url),
+            status,
+        },
+        FetchError::UnsupportedContentType {
+            url,
+            content_type,
+            byte_count,
+        } => FetchError::UnsupportedContentType {
+            url: sanitize_diagnostic_origin(&url),
+            content_type,
+            byte_count,
+        },
+        FetchError::CefUnavailable(_) => {
+            FetchError::CefUnavailable("CEF renderer is disabled in authenticated mode".to_string())
+        }
+        FetchError::CdpUnavailable(_) => FetchError::CdpUnavailable(
+            "authenticated CDP session failed or is unsupported".to_string(),
+        ),
+        FetchError::Timeout { url, .. } => FetchError::Timeout {
+            url: sanitize_diagnostic_origin(&url),
+            detail: "authenticated request timed out".to_string(),
+        },
+        FetchError::ResponseTooLarge { url, limit_bytes } => FetchError::ResponseTooLarge {
+            url: sanitize_diagnostic_origin(&url),
+            limit_bytes,
+        },
+        FetchError::Transport(e) => {
+            let kind = match transport_error_kind(&e) {
+                Some(TransportErrorKind::Timeout) => "timeout",
+                Some(TransportErrorKind::LoadError) => "load_error",
+                Some(TransportErrorKind::InvalidSelector) => "invalid_selector",
+                Some(TransportErrorKind::ResponseTooLarge) => "response_too_large",
+                Some(TransportErrorKind::Canceled) => "canceled",
+                Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
+                Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
+                Some(TransportErrorKind::Network) => "network",
+                None => "transport",
+            };
+            FetchError::Transport(anyhow::anyhow!("authenticated transport error ({kind})"))
+        }
+    }
+}
+
+fn validate_authenticated_origin(
+    ctx: &RuntimeContext,
+    url: &url::Url,
+) -> std::result::Result<Option<CanonicalOrigin>, FetchError> {
+    let Some(session) = ctx.auth_session() else {
+        return Ok(None);
+    };
+    let jar = session
+        .jar
+        .lock()
+        .map_err(|_| FetchError::Transport(anyhow::anyhow!("cookie jar lock poisoned")))?;
+    jar.pin()
+        .validate_target_url(url)
+        .map(Some)
+        .map_err(|e| FetchError::InvalidUrl(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_ctx_http_get(
+    ctx: &RuntimeContext,
+    client: &TransportClient,
+    url: &str,
+    timeout: Duration,
+    max_body_bytes: usize,
+    opts: &RequestHeaderOptions,
+    purpose: RequestPurpose,
+    authorized_origin: Option<&CanonicalOrigin>,
+) -> anyhow::Result<HttpResponse> {
+    if let Some(session) = ctx.auth_session() {
+        let origin = match authorized_origin {
+            Some(o) => o.clone(),
+            None => {
+                let parsed = url::Url::parse(url)?;
+                let jar = session
+                    .jar
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("cookie jar lock poisoned"))?;
+                jar.pin().validate_target_url(&parsed)?
+            }
+        };
+        return execute_guarded_get(
+            client,
+            url,
+            timeout,
+            max_body_bytes,
+            opts,
+            session,
+            purpose,
+            &origin,
+        )
+        .await;
+    }
+
+    let parsed = url::Url::parse(url)?;
+    let signer = ctx.web_bot_auth_signer_for_url(&parsed)?;
+    execute_signed_get(
+        client,
+        url,
+        timeout,
+        max_body_bytes,
+        opts,
+        signer.as_deref(),
+    )
+    .await
+}
+
+fn stage_for_ctx(
+    ctx: &RuntimeContext,
+    source_url: &url::Url,
+    content_type: Option<&str>,
+    bytes: &[u8],
+    expected_kind: Option<ResourceKind>,
+) -> anyhow::Result<StagedArtifact> {
+    if let Some(session) = ctx.auth_session() {
+        let Some(ref out_dir) = session.output_dir else {
+            anyhow::bail!("authenticated staging requires an explicit private --output-dir <DIR>");
+        };
+        return stage_artifact_in_dir(
+            out_dir,
+            source_url,
+            content_type,
+            bytes,
+            expected_kind,
+            false,
+        );
+    }
+    stage_artifact(
+        &ctx.config.state_dir,
+        source_url,
+        content_type,
+        bytes,
+        expected_kind,
+    )
+}
+
 pub async fn fetch_document(
     ctx: &RuntimeContext,
     url: &str,
@@ -318,13 +500,25 @@ pub async fn fetch_target(
         }
     }
 
-    match target {
+    let result = match target {
         FetchTarget::Navigate(ref url) => {
             fetch_navigated(ctx, url, options, is_axtree, start).await
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
-        } => fetch_attached_cdp(ctx, expected_origin.as_deref(), options, is_axtree, start).await,
+        } => {
+            if ctx.is_authenticated() {
+                return Err(FetchError::CdpUnavailable(
+                    "--no-navigate cannot be combined with --storage-state".to_string(),
+                ));
+            }
+            fetch_attached_cdp(ctx, expected_origin.as_deref(), options, is_axtree, start).await
+        }
+    };
+    if ctx.is_authenticated() {
+        result.map_err(sanitize_authenticated_error)
+    } else {
+        result
     }
 }
 
@@ -395,7 +589,7 @@ async fn fetch_attached_cdp(
         .map(str::to_string)
         .unwrap_or_else(|| res.final_url.clone());
     let page = classify_cdp_attach_result(expected_origin, res)?;
-    extract_and_finalize_page(ctx, &requested_url, page, options, is_axtree, start).await
+    extract_and_finalize_page(ctx, &requested_url, page, options, is_axtree, None, start).await
 }
 
 async fn fetch_navigated(
@@ -413,7 +607,28 @@ async fn fetch_navigated(
             crate::transport::reveal::MAX_SCROLL_STEPS
         )));
     }
-    let effective_render = if is_axtree && options.render == RenderMode::Auto {
+    if ctx.is_authenticated() {
+        if options.render == RenderMode::Cef {
+            return Err(FetchError::CefUnavailable(
+                "CEF renderer cannot be used with --storage-state".to_string(),
+            ));
+        }
+        if (has_browser_actions || options.wait_for_selector.is_some() || is_axtree)
+            && options.render != RenderMode::Cdp
+        {
+            return Err(FetchError::CdpUnavailable(
+                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let effective_render = if ctx.is_authenticated() {
+        match options.render {
+            RenderMode::Auto => RenderMode::Cronet,
+            other => other,
+        }
+    } else if is_axtree && options.render == RenderMode::Auto {
         RenderMode::Cdp
     } else if has_browser_actions {
         match options.render {
@@ -443,8 +658,14 @@ async fn fetch_navigated(
         options.render
     };
 
-    let (effective, _) =
-        resolve_and_check_robots(ctx, url, options.apply_rewrites, options.respect_robots).await?;
+    let (effective, _) = resolve_and_check_robots(
+        ctx,
+        url,
+        options.apply_rewrites && !ctx.is_authenticated(),
+        options.respect_robots,
+    )
+    .await?;
+    let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
 
     let effective_source_mode = if options.source == SourceMode::None
         || has_browser_actions
@@ -461,8 +682,16 @@ async fn fetch_navigated(
 
     if options.apply_rewrites && effective_source_mode != SourceMode::None {
         if let Some(candidate) = resolve_raw_source_candidate(&effective) {
-            if let Some(output) =
-                try_fetch_raw_source(ctx, url, &effective, &candidate, options, start).await?
+            if let Some(output) = try_fetch_raw_source(
+                ctx,
+                url,
+                &effective,
+                &candidate,
+                options,
+                authorized_origin.as_ref(),
+                start,
+            )
+            .await?
             {
                 return Ok(output);
             }
@@ -479,10 +708,20 @@ async fn fetch_navigated(
         is_axtree,
         options.reveal,
         options.scroll_steps,
+        authorized_origin.as_ref(),
     )
     .await?;
 
-    extract_and_finalize_page(ctx, url, page, options, is_axtree, start).await
+    extract_and_finalize_page(
+        ctx,
+        url,
+        page,
+        options,
+        is_axtree,
+        authorized_origin.as_ref(),
+        start,
+    )
+    .await
 }
 
 async fn extract_and_finalize_page(
@@ -491,6 +730,7 @@ async fn extract_and_finalize_page(
     page: AcquiredPage,
     options: &FetchOptions,
     is_axtree: bool,
+    authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
 ) -> std::result::Result<FetchOutput, FetchError> {
     let acquired_sha256 = sha256_hex(page.body.as_bytes());
@@ -563,11 +803,15 @@ async fn extract_and_finalize_page(
         );
     }
 
-    crate::transport::reveal::filter_and_index_xhr_datasets(
-        &final_url_parsed,
-        &page.capture_meta.datasets,
-        &mut extracted.resources,
-    );
+    // Spec §4.2: disable passive XHR dataset indexing by default when
+    // authenticated so opaque token-bearing API URLs are never promoted.
+    if !ctx.is_authenticated() {
+        crate::transport::reveal::filter_and_index_xhr_datasets(
+            &final_url_parsed,
+            &page.capture_meta.datasets,
+            &mut extracted.resources,
+        );
+    }
 
     if !page.imperative_tools.is_empty() {
         let imperative: Vec<_> = page
@@ -585,6 +829,7 @@ async fn extract_and_finalize_page(
         let missing_resources = enrich_document_resources(
             ctx,
             &final_url_parsed,
+            authorized_origin,
             &mut extracted.content,
             &mut extracted.resources,
             options,
@@ -654,31 +899,48 @@ pub async fn fetch_html(
     url: &str,
     respect_robots: bool,
 ) -> std::result::Result<FetchHtmlResult, FetchError> {
-    let (effective, _) = resolve_and_check_robots(ctx, url, true, respect_robots).await?;
-    let page = acquire_page(
-        ctx,
-        &effective,
-        RenderMode::Auto,
-        SourceMode::None,
-        None,
-        respect_robots,
-        false,
-        crate::transport::RevealPolicy::None,
-        0,
-    )
-    .await?;
-    let acquired_sha256 = sha256_hex(page.body.as_bytes());
-    Ok(FetchHtmlResult {
-        html: page.body,
-        url: page.final_url,
-        status_code: page.status_code,
-        content_type: page.content_type,
-        strategy: page.strategy,
-        content_outcome: page.content_outcome,
-        acquired_sha256,
-        warning: page.warning,
-        parsed: page.parsed,
-    })
+    let inner = async {
+        let apply_rewrites = !ctx.is_authenticated();
+        let (effective, _) =
+            resolve_and_check_robots(ctx, url, apply_rewrites, respect_robots).await?;
+        let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
+        let render_mode = if ctx.is_authenticated() {
+            RenderMode::Cronet
+        } else {
+            RenderMode::Auto
+        };
+        let page = acquire_page(
+            ctx,
+            &effective,
+            render_mode,
+            SourceMode::None,
+            None,
+            respect_robots,
+            false,
+            crate::transport::RevealPolicy::None,
+            0,
+            authorized_origin.as_ref(),
+        )
+        .await?;
+        let acquired_sha256 = sha256_hex(page.body.as_bytes());
+        Ok(FetchHtmlResult {
+            html: page.body,
+            url: page.final_url,
+            status_code: page.status_code,
+            content_type: page.content_type,
+            strategy: page.strategy,
+            content_outcome: page.content_outcome,
+            acquired_sha256,
+            warning: page.warning,
+            parsed: page.parsed,
+        })
+    }
+    .await;
+    if ctx.is_authenticated() {
+        inner.map_err(sanitize_authenticated_error)
+    } else {
+        inner
+    }
 }
 
 pub async fn fetch_raw(
@@ -686,47 +948,55 @@ pub async fn fetch_raw(
     url: &str,
     respect_robots: bool,
 ) -> std::result::Result<FetchRawResult, FetchError> {
-    let start = Instant::now();
-    let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+    let inner = async {
+        let start = Instant::now();
+        let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+        let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
-    let max_bytes = ctx
-        .config
-        .max_response_bytes
-        .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
-    let signer = ctx
-        .web_bot_auth_signer_for_url(&parsed)
-        .map_err(FetchError::Transport)?;
-    let req_opts = RequestHeaderOptions::default();
-    let resp = execute_signed_get(
-        &ctx.client,
-        parsed.as_str(),
-        ctx.config.timeout,
-        max_bytes,
-        &req_opts,
-        signer.as_deref(),
-    )
-    .await
-    .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
-    let timing_ms = start.elapsed().as_millis() as u64;
+        let max_bytes = ctx
+            .config
+            .max_response_bytes
+            .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
+        let req_opts = RequestHeaderOptions::default();
+        let resp = execute_ctx_http_get(
+            ctx,
+            &ctx.client,
+            parsed.as_str(),
+            ctx.config.timeout,
+            max_bytes,
+            &req_opts,
+            RequestPurpose::TopLevelNavigation,
+            authorized_origin.as_ref(),
+        )
+        .await
+        .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
+        let timing_ms = start.elapsed().as_millis() as u64;
 
-    if resp.status >= 400 {
-        return Err(FetchError::HttpError {
-            url: resp.final_url,
-            status: resp.status,
-        });
+        if resp.status >= 400 {
+            return Err(FetchError::HttpError {
+                url: resp.final_url,
+                status: resp.status,
+            });
+        }
+
+        ctx.site_cache
+            .record(&host, ctx.client.transport_name(), timing_ms);
+
+        Ok(FetchRawResult {
+            bytes: resp.body,
+            url: url.to_string(),
+            final_url: resp.final_url,
+            status_code: resp.status,
+            content_type: resp.content_type,
+            timing_ms,
+        })
     }
-
-    ctx.site_cache
-        .record(&host, ctx.client.transport_name(), timing_ms);
-
-    Ok(FetchRawResult {
-        bytes: resp.body,
-        url: url.to_string(),
-        final_url: resp.final_url,
-        status_code: resp.status,
-        content_type: resp.content_type,
-        timing_ms,
-    })
+    .await;
+    if ctx.is_authenticated() {
+        inner.map_err(sanitize_authenticated_error)
+    } else {
+        inner
+    }
 }
 
 pub async fn fetch_staged_asset(
@@ -735,71 +1005,79 @@ pub async fn fetch_staged_asset(
     referer: Option<&str>,
     respect_robots: bool,
 ) -> std::result::Result<StagedAssetOutput, FetchError> {
-    let start = Instant::now();
-    let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+    let inner = async {
+        let start = Instant::now();
+        let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+        let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
-    let safe_referer = match referer {
-        Some(raw) if !raw.trim().is_empty() => {
-            let parent = parse_http_url(raw.trim())?;
-            compute_safe_referer(&parent, &parsed)
+        let safe_referer = match referer {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parent = parse_http_url(raw.trim())?;
+                compute_safe_referer(&parent, &parsed)
+            }
+            _ => None,
+        };
+        let req_opts = RequestHeaderOptions {
+            accept_markdown: false,
+            referer: safe_referer,
+            subresource_dest: Some(infer_subresource_dest(&parsed)),
+            ..Default::default()
+        };
+
+        let max_bytes = ctx
+            .config
+            .max_response_bytes
+            .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
+        let resp = execute_ctx_http_get(
+            ctx,
+            &ctx.client,
+            parsed.as_str(),
+            ctx.config.timeout,
+            max_bytes,
+            &req_opts,
+            RequestPurpose::Subresource,
+            authorized_origin.as_ref(),
+        )
+        .await
+        .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
+        let timing_ms = start.elapsed().as_millis() as u64;
+
+        if resp.status >= 400 {
+            return Err(FetchError::HttpError {
+                url: resp.final_url,
+                status: resp.status,
+            });
         }
-        _ => None,
-    };
-    let req_opts = RequestHeaderOptions {
-        accept_markdown: false,
-        referer: safe_referer,
-        subresource_dest: Some(infer_subresource_dest(&parsed)),
-        ..Default::default()
-    };
 
-    let max_bytes = ctx
-        .config
-        .max_response_bytes
-        .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
-    let signer = ctx
-        .web_bot_auth_signer_for_url(&parsed)
+        let final_url_parsed = url::Url::parse(&resp.final_url).unwrap_or(parsed);
+        let staged = stage_for_ctx(
+            ctx,
+            &final_url_parsed,
+            resp.content_type.as_deref(),
+            &resp.body,
+            None,
+        )
         .map_err(FetchError::Transport)?;
-    let resp = execute_signed_get(
-        &ctx.client,
-        parsed.as_str(),
-        ctx.config.timeout,
-        max_bytes,
-        &req_opts,
-        signer.as_deref(),
-    )
-    .await
-    .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
-    let timing_ms = start.elapsed().as_millis() as u64;
 
-    if resp.status >= 400 {
-        return Err(FetchError::HttpError {
-            url: resp.final_url,
-            status: resp.status,
-        });
+        ctx.site_cache
+            .record(&host, ctx.client.transport_name(), timing_ms);
+
+        Ok(StagedAssetOutput {
+            url: url.to_string(),
+            final_url: resp.final_url,
+            status_code: resp.status,
+            content_type: staged.content_type,
+            byte_count: staged.byte_count,
+            staged_path: staged.path.display().to_string(),
+            timing_ms,
+        })
     }
-
-    let final_url_parsed = url::Url::parse(&resp.final_url).unwrap_or(parsed);
-    let staged = stage_artifact(
-        &ctx.config.state_dir,
-        &final_url_parsed,
-        resp.content_type.as_deref(),
-        &resp.body,
-        None,
-    )
-    .map_err(FetchError::Transport)?;
-
-    ctx.site_cache
-        .record(&host, ctx.client.transport_name(), timing_ms);
-
-    Ok(StagedAssetOutput {
-        url: url.to_string(),
-        final_url: resp.final_url,
-        status_code: resp.status,
-        content_type: staged.content_type,
-        byte_count: staged.byte_count,
-        staged_path: staged.path.display().to_string(),
-        timing_ms,
-    })
+    .await;
+    if ctx.is_authenticated() {
+        inner.map_err(sanitize_authenticated_error)
+    } else {
+        inner
+    }
 }
 
 /// Formats a one-line resource summary with a caller-specific action hint.
@@ -933,6 +1211,7 @@ struct SelectedSubresource {
 async fn enrich_document_resources(
     ctx: &RuntimeContext,
     final_url: &url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
     content: &mut String,
     resources: &mut [ResourceDescriptor],
     options: &FetchOptions,
@@ -1004,6 +1283,13 @@ async fn enrich_document_resources(
         if !is_safe_subresource_url(final_url, &res_url) {
             continue;
         }
+        // Under AuthenticatedRuntime, only exact authorized-origin subresources
+        // are fetched automatically.
+        if let Some(auth_origin) = authorized_origin {
+            if CanonicalOrigin::from_url(&res_url).ok().as_ref() != Some(auth_origin) {
+                continue;
+            }
+        }
 
         if res.kind == ResourceKind::Transcript {
             if transcript_count >= MAX_TRANSCRIPT_FETCHES {
@@ -1042,79 +1328,137 @@ async fn enrich_document_resources(
         return Ok(missing_explicit);
     }
 
-    let mut subresource_signer: Option<Arc<crate::transport::web_bot_auth::WebBotAuthSigner>> =
-        None;
-    for item in &selected {
-        if let Some(signer) = ctx
-            .web_bot_auth_signer_for_url(&item.url)
-            .map_err(FetchError::Transport)?
-        {
-            subresource_signer = Some(signer);
-            break;
-        }
-    }
-
     let max_sub_bytes = ctx
         .config
         .max_response_bytes
         .map(|limit| limit.min(MAX_SUBRESOURCE_BYTES))
         .unwrap_or(MAX_SUBRESOURCE_BYTES);
-    let host_sems: Mutex<HashMap<String, Arc<Semaphore>>> = Mutex::new(HashMap::new());
     let respect_robots = options.respect_robots;
 
-    let futs = selected
-        .into_iter()
-        .map(|item| {
-            let host_key = item
-                .url
-                .host_str()
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            let sem = host_semaphore(&host_sems, host_key);
-            let signer = subresource_signer.clone();
-            async move {
-                let _permit = sem.acquire_owned().await.ok()?;
-                if respect_robots && !ctx.robots.is_allowed(&ctx.client, item.url.as_str()).await {
-                    return None;
+    let fetched: Vec<Option<(SelectedSubresource, HttpResponse)>> = if ctx.is_authenticated() {
+        let mut results = Vec::with_capacity(selected.len());
+        for item in selected {
+            if respect_robots
+                && !ctx
+                    .robots
+                    .is_allowed(ctx.robots_client(), item.url.as_str())
+                    .await
+            {
+                results.push(None);
+                continue;
+            }
+            let req_opts = RequestHeaderOptions {
+                accept_markdown: false,
+                referer: compute_safe_referer(final_url, &item.url),
+                subresource_dest: Some(match item.kind {
+                    ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
+                    _ => SubresourceDest::Asset,
+                }),
+                ..Default::default()
+            };
+            match execute_ctx_http_get(
+                ctx,
+                &ctx.client,
+                item.url.as_str(),
+                ctx.config.timeout,
+                max_sub_bytes,
+                &req_opts,
+                RequestPurpose::Subresource,
+                authorized_origin,
+            )
+            .await
+            {
+                Ok(resp) if resp.status < 400 => results.push(Some((item, resp))),
+                Ok(resp) => {
+                    tracing::debug!(
+                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                        status = resp.status,
+                        "skipping authenticated subresource"
+                    );
+                    results.push(None);
                 }
-                let req_opts = RequestHeaderOptions {
-                    accept_markdown: false,
-                    referer: compute_safe_referer(final_url, &item.url),
-                    subresource_dest: Some(match item.kind {
-                        ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
-                        _ => SubresourceDest::Asset,
-                    }),
-                    ..Default::default()
-                };
-                match execute_signed_get(
-                    &ctx.client,
-                    item.url.as_str(),
-                    ctx.config.timeout,
-                    max_sub_bytes,
-                    &req_opts,
-                    signer.as_deref(),
-                )
-                .await
-                {
-                    Ok(resp) if resp.status < 400 => Some((item, resp)),
-                    Ok(resp) => {
-                        tracing::debug!(
-                            "Skipping subresource {} with HTTP {}",
-                            item.url,
-                            resp.status
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
-                        None
-                    }
+                Err(err) => {
+                    tracing::debug!(
+                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                        kind = ?transport_error_kind(&err),
+                        "skipping authenticated subresource on transport error"
+                    );
+                    results.push(None);
                 }
             }
-        })
-        .collect();
-
-    let fetched = join_all_futures(futs).await;
+        }
+        results
+    } else {
+        let mut subresource_signer: Option<Arc<crate::transport::web_bot_auth::WebBotAuthSigner>> =
+            None;
+        for item in &selected {
+            if let Some(signer) = ctx
+                .web_bot_auth_signer_for_url(&item.url)
+                .map_err(FetchError::Transport)?
+            {
+                subresource_signer = Some(signer);
+                break;
+            }
+        }
+        let host_sems: Mutex<HashMap<String, Arc<Semaphore>>> = Mutex::new(HashMap::new());
+        let futs = selected
+            .into_iter()
+            .map(|item| {
+                let host_key = item
+                    .url
+                    .host_str()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let sem = host_semaphore(&host_sems, host_key);
+                let signer = subresource_signer.clone();
+                async move {
+                    let _permit = sem.acquire_owned().await.ok()?;
+                    if respect_robots
+                        && !ctx
+                            .robots
+                            .is_allowed(ctx.robots_client(), item.url.as_str())
+                            .await
+                    {
+                        return None;
+                    }
+                    let req_opts = RequestHeaderOptions {
+                        accept_markdown: false,
+                        referer: compute_safe_referer(final_url, &item.url),
+                        subresource_dest: Some(match item.kind {
+                            ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
+                            _ => SubresourceDest::Asset,
+                        }),
+                        ..Default::default()
+                    };
+                    match execute_signed_get(
+                        &ctx.client,
+                        item.url.as_str(),
+                        ctx.config.timeout,
+                        max_sub_bytes,
+                        &req_opts,
+                        signer.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(resp) if resp.status < 400 => Some((item, resp)),
+                        Ok(resp) => {
+                            tracing::debug!(
+                                "Skipping subresource {} with HTTP {}",
+                                item.url,
+                                resp.status
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
+                            None
+                        }
+                    }
+                }
+            })
+            .collect();
+        join_all_futures(futs).await
+    };
     let mut staged_lines: Vec<String> = Vec::new();
     let transcript_opts = ExtractOptions {
         format: if options.extract.format == OutputFormat::Text {
@@ -1156,8 +1500,8 @@ async fn enrich_document_resources(
                 }
             }
             if item.explicit {
-                if let Ok(staged) = stage_artifact(
-                    &ctx.config.state_dir,
+                if let Ok(staged) = stage_for_ctx(
+                    ctx,
                     &res_final_url,
                     ct,
                     &resp.body,
@@ -1169,8 +1513,8 @@ async fn enrich_document_resources(
             continue;
         }
 
-        match stage_artifact(
-            &ctx.config.state_dir,
+        match stage_for_ctx(
+            ctx,
             &res_final_url,
             resp.content_type.as_deref(),
             &resp.body,
@@ -1187,7 +1531,14 @@ async fn enrich_document_resources(
                 }
             }
             Err(err) => {
-                tracing::debug!("Skipping staging for {}: {}", item.url, err);
+                if ctx.is_authenticated() {
+                    tracing::debug!(
+                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                        "skipping authenticated resource staging"
+                    );
+                } else {
+                    tracing::debug!("Skipping staging for {}: {}", item.url, err);
+                }
             }
         }
     }
@@ -1212,7 +1563,12 @@ async fn resolve_and_check_robots(
         .ok_or_else(|| FetchError::InvalidUrl("missing host".to_string()))?
         .to_string();
 
-    if respect_robots && !ctx.robots.is_allowed(&ctx.client, effective.as_str()).await {
+    if respect_robots
+        && !ctx
+            .robots
+            .is_allowed(ctx.robots_client(), effective.as_str())
+            .await
+    {
         return Err(FetchError::RobotsDisallowed {
             host,
             url: effective.to_string(),
@@ -1228,10 +1584,18 @@ async fn try_fetch_raw_source(
     effective_url: &url::Url,
     candidate: &RawSourceCandidate,
     options: &FetchOptions,
+    authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
 ) -> std::result::Result<Option<FetchOutput>, FetchError> {
+    // Spec §4.1: skip off-origin raw-source rewrites before any network I/O.
+    if let Some(auth_origin) = authorized_origin {
+        if CanonicalOrigin::from_url(&candidate.raw_url).ok().as_ref() != Some(auth_origin) {
+            return Ok(None);
+        }
+    }
+
     let raw_str = candidate.raw_url.as_str();
-    if options.respect_robots && !ctx.robots.is_allowed(&ctx.client, raw_str).await {
+    if options.respect_robots && !ctx.robots.is_allowed(ctx.robots_client(), raw_str).await {
         return Ok(None);
     }
 
@@ -1239,21 +1603,31 @@ async fn try_fetch_raw_source(
         .config
         .max_response_bytes
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
-    let signer = ctx
-        .web_bot_auth_signer_for_url(&candidate.raw_url)
-        .map_err(FetchError::Transport)?;
     let req_opts = RequestHeaderOptions::default();
-    let Ok(resp) = execute_signed_get(
+    let resp = match execute_ctx_http_get(
+        ctx,
         &ctx.client,
         raw_str,
         ctx.config.timeout,
         max_bytes,
         &req_opts,
-        signer.as_deref(),
+        RequestPurpose::TopLevelNavigation,
+        authorized_origin,
     )
     .await
-    else {
-        return Ok(None);
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            if ctx.is_authenticated()
+                && matches!(
+                    transport_error_kind(&err),
+                    Some(TransportErrorKind::RedirectBlocked)
+                )
+            {
+                return Err(map_transport_error(raw_str, err, max_bytes));
+            }
+            return Ok(None);
+        }
     };
     if resp.status >= 400 || resp.is_html() {
         return Ok(None);
@@ -1318,36 +1692,55 @@ async fn try_fetch_raw_source(
 async fn fetch_validated_mirror(
     ctx: &RuntimeContext,
     mirror_url: url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
     respect_robots: bool,
     max_bytes: usize,
     allow_plain_text: bool,
 ) -> std::result::Result<Option<(String, url::Url)>, FetchError> {
+    // Spec §4.1: skip off-origin Markdown mirrors before any network I/O.
+    if let Some(auth_origin) = authorized_origin {
+        if CanonicalOrigin::from_url(&mirror_url).ok().as_ref() != Some(auth_origin) {
+            return Ok(None);
+        }
+    }
+
     if respect_robots
         && !ctx
             .robots
-            .is_allowed(&ctx.client, mirror_url.as_str())
+            .is_allowed(ctx.robots_client(), mirror_url.as_str())
             .await
     {
         return Ok(None);
     }
-    let signer = ctx
-        .web_bot_auth_signer_for_url(&mirror_url)
-        .map_err(FetchError::Transport)?;
     let req_opts = RequestHeaderOptions {
         accept_markdown: true,
         ..Default::default()
     };
-    let Ok(resp) = execute_signed_get(
+    let resp = match execute_ctx_http_get(
+        ctx,
         &ctx.client,
         mirror_url.as_str(),
         ctx.config.timeout,
         max_bytes,
         &req_opts,
-        signer.as_deref(),
+        RequestPurpose::TopLevelNavigation,
+        authorized_origin,
     )
     .await
-    else {
-        return Ok(None);
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            // Propagate authenticated policy failures distinctly from optional mirror 404s.
+            if ctx.is_authenticated()
+                && matches!(
+                    transport_error_kind(&err),
+                    Some(TransportErrorKind::RedirectBlocked | TransportErrorKind::LoadError)
+                )
+            {
+                return Err(map_transport_error(mirror_url.as_str(), err, max_bytes));
+            }
+            return Ok(None);
+        }
     };
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
@@ -1377,6 +1770,7 @@ async fn try_fetch_markdown_mirror(
     source_mode: SourceMode,
     respect_robots: bool,
     max_bytes: usize,
+    authorized_origin: Option<&CanonicalOrigin>,
 ) -> std::result::Result<Option<(String, url::Url)>, FetchError> {
     let final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
 
@@ -1391,7 +1785,15 @@ async fn try_fetch_markdown_mirror(
         if mirror_url == final_url_parsed {
             return Ok(None);
         }
-        return fetch_validated_mirror(ctx, mirror_url, respect_robots, max_bytes, true).await;
+        return fetch_validated_mirror(
+            ctx,
+            mirror_url,
+            authorized_origin,
+            respect_robots,
+            max_bytes,
+            true,
+        )
+        .await;
     }
 
     if source_mode == SourceMode::Negotiate {
@@ -1406,7 +1808,15 @@ async fn try_fetch_markdown_mirror(
             let mut probe = final_url_parsed.clone();
             probe.set_path(&format!("{path}.md"));
             probe.set_fragment(None);
-            return fetch_validated_mirror(ctx, probe, respect_robots, max_bytes, false).await;
+            return fetch_validated_mirror(
+                ctx,
+                probe,
+                authorized_origin,
+                respect_robots,
+                max_bytes,
+                false,
+            )
+            .await;
         }
     }
 
@@ -1424,6 +1834,7 @@ async fn acquire_page(
     capture_axtree: bool,
     reveal: crate::transport::RevealPolicy,
     scroll_steps: usize,
+    authorized_origin: Option<&CanonicalOrigin>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let start = Instant::now();
     let url_str = parsed.as_str();
@@ -1459,14 +1870,22 @@ async fn acquire_page(
         }
     }
 
-    let plan = plan_strategy(
-        render_mode,
-        rule,
-        cached.as_ref(),
-        cef_available,
-        cdp_available,
-        ctx.config.prefer_cdp,
-    );
+    let plan = if ctx.is_authenticated() && render_mode != RenderMode::Cdp {
+        crate::policy::StrategyPlan {
+            primary: PrimaryTransport::Cronet,
+            escalation: EscalationBackend::None,
+            allow_cronet_fallback: false,
+        }
+    } else {
+        plan_strategy(
+            render_mode,
+            rule,
+            cached.as_ref(),
+            cef_available,
+            cdp_available,
+            ctx.config.prefer_cdp,
+        )
+    };
 
     let mut fallback_used = false;
     if plan.primary == PrimaryTransport::Cdp {
@@ -1548,16 +1967,12 @@ async fn acquire_page(
     let mut used_http1_fallback = false;
     let mut network_strategy = ctx.client.transport_name();
     let mut current_url = url_str.to_string();
-    let mut current_parsed = parsed.clone();
     let mut visited_refresh = std::collections::HashSet::from([current_url.clone()]);
     let http_deadline = Instant::now() + ctx.config.timeout;
     let (status, final_url, content_type, link_header, diagnostics, is_html, body, mut parsed_html) = {
         const MAX_META_REFRESH_HOPS: usize = 3;
         let mut hop = 0usize;
         loop {
-            let signer = ctx
-                .web_bot_auth_signer_for_url(&current_parsed)
-                .map_err(FetchError::Transport)?;
             let req_opts = RequestHeaderOptions {
                 accept_markdown: effective_accept_markdown,
                 ..Default::default()
@@ -1567,23 +1982,27 @@ async fn acquire_page(
                     .saturating_duration_since(Instant::now())
                     .max(Duration::from_millis(1));
                 let h1_client = ctx.http1_fallback_client().map_err(FetchError::Transport)?;
-                execute_signed_get(
+                execute_ctx_http_get(
+                    ctx,
                     &h1_client,
                     &current_url,
                     remaining,
                     max_bytes,
                     &req_opts,
-                    signer.as_deref(),
+                    RequestPurpose::TopLevelNavigation,
+                    authorized_origin,
                 )
                 .await
             } else {
-                execute_signed_get(
+                execute_ctx_http_get(
+                    ctx,
                     &ctx.client,
                     &current_url,
                     ctx.config.timeout,
                     max_bytes,
                     &req_opts,
-                    signer.as_deref(),
+                    RequestPurpose::TopLevelNavigation,
+                    authorized_origin,
                 )
                 .await
             };
@@ -1596,19 +2015,29 @@ async fn acquire_page(
                         && remaining >= Duration::from_millis(250)
                     {
                         retried_network = true;
-                        tracing::debug!(
-                            url = %current_url,
-                            error = %primary_err,
-                            "primary transport failed with retryable network error; trying HTTP/1.1 fallback"
-                        );
+                        if ctx.is_authenticated() {
+                            tracing::debug!(
+                                origin = %sanitize_diagnostic_origin(&current_url),
+                                kind = ?transport_error_kind(&primary_err),
+                                "authenticated primary transport failed; trying ephemeral HTTP/1.1 fallback"
+                            );
+                        } else {
+                            tracing::debug!(
+                                url = %current_url,
+                                error = %primary_err,
+                                "primary transport failed with retryable network error; trying HTTP/1.1 fallback"
+                            );
+                        }
                         let h1_res = match ctx.http1_fallback_client() {
-                            Ok(h1_client) => execute_signed_get(
+                            Ok(h1_client) => execute_ctx_http_get(
+                                ctx,
                                 &h1_client,
                                 &current_url,
                                 remaining,
                                 max_bytes,
                                 &req_opts,
-                                signer.as_deref(),
+                                RequestPurpose::TopLevelNavigation,
+                                authorized_origin,
                             )
                             .await
                             .map(|resp| (h1_client.transport_name(), resp)),
@@ -1632,11 +2061,19 @@ async fn acquire_page(
                                 h1_resp
                             }
                             Err(h1_err) => {
-                                tracing::debug!(
-                                    url = %current_url,
-                                    error = %h1_err,
-                                    "HTTP/1.1 fallback failed after primary network error"
-                                );
+                                if ctx.is_authenticated() {
+                                    tracing::debug!(
+                                        origin = %sanitize_diagnostic_origin(&current_url),
+                                        kind = ?transport_error_kind(&h1_err),
+                                        "authenticated HTTP/1.1 fallback failed"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        url = %current_url,
+                                        error = %h1_err,
+                                        "HTTP/1.1 fallback failed after primary network error"
+                                    );
+                                }
                                 if let Some(escalated) = try_network_error_browser_escalation(
                                     ctx,
                                     plan.escalation,
@@ -1716,16 +2153,39 @@ async fn acquire_page(
                     .get_or_insert_with(|| ParsedHtml::parse(&body))
                     .meta_refresh_url(&page_url);
                 if let Some(next_url) = refresh_target {
+                    if let Some(auth_origin) = authorized_origin {
+                        if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
+                            return Err(FetchError::Transport(anyhow::Error::new(
+                                crate::transport::TransportError::new(
+                                    TransportErrorKind::RedirectBlocked,
+                                    "blocked https-to-http meta-refresh downgrade",
+                                ),
+                            )));
+                        }
+                        if CanonicalOrigin::from_url(&next_url).ok().as_ref() != Some(auth_origin) {
+                            break (
+                                status,
+                                final_url,
+                                content_type,
+                                link_header,
+                                diagnostics,
+                                is_html,
+                                body,
+                                parsed_html,
+                            );
+                        }
+                    }
                     let next_str = next_url.to_string();
                     if visited_refresh.insert(next_str.clone()) {
-                        if respect_robots && !ctx.robots.is_allowed(&ctx.client, &next_str).await {
+                        if respect_robots
+                            && !ctx.robots.is_allowed(ctx.robots_client(), &next_str).await
+                        {
                             return Err(FetchError::RobotsDisallowed {
                                 host: next_url.host_str().unwrap_or(host).to_string(),
                                 url: next_str,
                             });
                         }
                         current_url = next_str;
-                        current_parsed = next_url;
                         hop += 1;
                         continue;
                     }
@@ -1802,6 +2262,7 @@ async fn acquire_page(
                     source_mode,
                     respect_robots,
                     max_bytes,
+                    authorized_origin,
                 )
                 .await?
                 {
@@ -2750,6 +3211,25 @@ pub async fn fetch_batch<F>(
 where
     F: FnMut(usize, &BatchItemResult),
 {
+    if ctx.is_authenticated() {
+        // Spec §4.1: serialize authenticated multi-URL batch requests through
+        // the shared mutable jar so Set-Cookie rotation is deterministic.
+        let mut collected = Vec::with_capacity(urls.len());
+        for (idx, raw_url) in urls.into_iter().enumerate() {
+            let res = fetch_document(&ctx, &raw_url, &options.fetch).await;
+            let diag_url = sanitize_diagnostic_origin(&raw_url);
+            let item = match res {
+                Ok(out) => BatchItemResult::from_result(&raw_url, Ok(out), options.metadata_only),
+                Err(err) => {
+                    BatchItemResult::from_result(&diag_url, Err(err), options.metadata_only)
+                }
+            };
+            on_complete(idx, &item);
+            collected.push((idx, item));
+        }
+        return collected;
+    }
+
     let concurrency = options.concurrency.clamp(1, 16);
     let global_sem = Arc::new(Semaphore::new(concurrency));
     let host_sems: Arc<Mutex<HashMap<String, Arc<Semaphore>>>> =
@@ -2955,6 +3435,7 @@ mod tests {
             &effective,
             &md_cand,
             &opts,
+            None,
             Instant::now(),
         )
         .await
@@ -2981,6 +3462,7 @@ mod tests {
             &effective,
             &rs_cand,
             &opts,
+            None,
             Instant::now(),
         )
         .await
@@ -3004,6 +3486,7 @@ mod tests {
             &effective,
             &missing_cand,
             &opts,
+            None,
             Instant::now()
         )
         .await
@@ -3022,6 +3505,7 @@ mod tests {
             &effective,
             &bin_cand,
             &opts,
+            None,
             Instant::now()
         )
         .await
@@ -3039,6 +3523,7 @@ mod tests {
             &effective,
             &rs_cand,
             &robots_opts,
+            None,
             Instant::now()
         )
         .await
@@ -3218,7 +3703,7 @@ mod tests {
             ..Default::default()
         };
 
-        enrich_document_resources(&ctx, &page_url, &mut content, &mut resources, &opts)
+        enrich_document_resources(&ctx, &page_url, None, &mut content, &mut resources, &opts)
             .await
             .unwrap();
 

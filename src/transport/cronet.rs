@@ -120,14 +120,24 @@ pub struct CronetResponse {
     pub content_type: Option<String>,
     pub link_header: Option<String>,
     pub location_header: Option<String>,
+    pub set_cookies: Vec<String>,
     pub diagnostics: super::DiagnosticHeaders,
     pub body: Vec<u8>,
+}
+
+struct SendRunnable(ffi::Cronet_RunnablePtr);
+unsafe impl Send for SendRunnable {}
+
+struct ExecutorSender {
+    tx: Mutex<Option<std::sync::mpsc::Sender<SendRunnable>>>,
 }
 
 /// Cronet-backed HTTP engine with Chrome-identical TLS/HTTP2/QUIC.
 pub struct Engine {
     engine: ffi::Cronet_EnginePtr,
     executor: ffi::Cronet_ExecutorPtr,
+    executor_ctx: *mut ExecutorSender,
+    executor_thread: Option<std::thread::JoinHandle<()>>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
 }
 
@@ -136,10 +146,24 @@ unsafe impl Sync for Engine {}
 
 impl Engine {
     pub fn new(storage_path: &Path, user_agent: &str, proxy: Option<&str>) -> Result<Self> {
-        crate::context::ensure_private_dir(storage_path)?;
+        Self::build(Some(storage_path), user_agent, proxy)
+    }
+
+    /// Constructs an ephemeral, disk-free Cronet engine (`HTTP_CACHE_MODE_DISABLED`,
+    /// no `storage_path`, no file NetLog) for isolated authenticated sessions.
+    pub fn new_ephemeral(user_agent: &str, proxy: Option<&str>) -> Result<Self> {
+        Self::build(None, user_agent, proxy)
+    }
+
+    fn build(storage_path: Option<&Path>, user_agent: &str, proxy: Option<&str>) -> Result<Self> {
+        let sp = if let Some(path) = storage_path {
+            crate::context::ensure_private_dir(path)?;
+            Some(CString::new(path.to_string_lossy().as_ref())?)
+        } else {
+            None
+        };
 
         let ua = CString::new(user_agent)?;
-        let sp = CString::new(storage_path.to_string_lossy().as_ref())?;
 
         unsafe {
             let params = ffi::Cronet_EngineParams_Create();
@@ -147,9 +171,13 @@ impl Engine {
             ffi::Cronet_EngineParams_enable_quic_set(params, true);
             ffi::Cronet_EngineParams_enable_brotli_set(params, true);
             ffi::Cronet_EngineParams_user_agent_set(params, ua.as_ptr());
-            ffi::Cronet_EngineParams_storage_path_set(params, sp.as_ptr());
-            ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISK);
-            ffi::Cronet_EngineParams_http_cache_max_size_set(params, 50 * 1024 * 1024);
+            if let Some(ref sp_c) = sp {
+                ffi::Cronet_EngineParams_storage_path_set(params, sp_c.as_ptr());
+                ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISK);
+                ffi::Cronet_EngineParams_http_cache_max_size_set(params, 50 * 1024 * 1024);
+            } else {
+                ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISABLED);
+            }
             ffi::Cronet_EngineParams_enable_check_result_set(params, false);
 
             if let Some(proxy_url) = proxy {
@@ -167,11 +195,34 @@ impl Engine {
                 bail!("Cronet engine start failed: result={}", result);
             }
 
+            let (tx, rx) = std::sync::mpsc::channel::<SendRunnable>();
+            let executor_thread = match std::thread::Builder::new()
+                .name("pleb-cronet-exec".to_string())
+                .spawn(move || {
+                    while let Ok(SendRunnable(cmd)) = rx.recv() {
+                        ffi::Cronet_Runnable_Run(cmd);
+                        ffi::Cronet_Runnable_Destroy(cmd);
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    let _ = ffi::Cronet_Engine_Shutdown(engine);
+                    ffi::Cronet_Engine_Destroy(engine);
+                    bail!("failed to spawn Cronet executor thread: {err}");
+                }
+            };
+
+            let executor_ctx = Box::into_raw(Box::new(ExecutorSender {
+                tx: Mutex::new(Some(tx)),
+            }));
             let executor = ffi::Cronet_Executor_CreateWith(executor_execute);
+            ffi::Cronet_Executor_SetClientContext(executor, executor_ctx as *mut c_void);
 
             Ok(Self {
                 engine,
                 executor,
+                executor_ctx,
+                executor_thread: Some(executor_thread),
                 in_flight: Arc::new((Mutex::new(0), Condvar::new())),
             })
         }
@@ -280,6 +331,7 @@ impl Engine {
             max_body_bytes,
             disable_redirects,
             overflowed: AtomicBool::new(false),
+            read_failed: AtomicBool::new(false),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
@@ -358,21 +410,44 @@ impl Drop for Engine {
                 Ok(res) => res,
                 Err(poisoned) => poisoned.into_inner(),
             };
-        if timeout_res.timed_out() && *guard > 0 {
-            tracing::warn!(
-                "Cronet Engine dropped with {} in-flight request(s) still active",
-                *guard
-            );
-        }
+        let remaining = *guard;
         drop(guard);
+
+        if timeout_res.timed_out() && remaining > 0 {
+            // Never destroy native Cronet engine/executor while callbacks remain
+            // active; leaking handles prevents a native UAF on late callbacks.
+            tracing::warn!(
+                "Cronet Engine dropped with {} in-flight request(s) still active; deferring native teardown",
+                remaining
+            );
+            return;
+        }
 
         unsafe {
             let shutdown_rc = ffi::Cronet_Engine_Shutdown(self.engine);
             if shutdown_rc != ffi::RESULT_SUCCESS {
-                tracing::warn!("Cronet_Engine_Shutdown returned {}", shutdown_rc);
+                tracing::warn!(
+                    "Cronet_Engine_Shutdown returned {}; keeping native handles alive to avoid UAF",
+                    shutdown_rc
+                );
+                return;
             }
             ffi::Cronet_Engine_Destroy(self.engine);
+
+            // Signal executor worker thread to drain and exit only after Cronet
+            // engine shutdown has completed.
+            if !self.executor_ctx.is_null() {
+                let sender = &*self.executor_ctx;
+                let _ = lock_unpoisoned(&sender.tx).take();
+            }
+            if let Some(handle) = self.executor_thread.take() {
+                let _ = handle.join();
+            }
             ffi::Cronet_Executor_Destroy(self.executor);
+            if !self.executor_ctx.is_null() {
+                drop(Box::from_raw(self.executor_ctx));
+                self.executor_ctx = std::ptr::null_mut();
+            }
         }
     }
 }
@@ -414,6 +489,7 @@ struct RequestState {
     max_body_bytes: usize,
     disable_redirects: bool,
     overflowed: AtomicBool,
+    read_failed: AtomicBool,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
@@ -432,6 +508,7 @@ struct ParsedCronetHeaders {
     content_type: Option<String>,
     link_header: Option<String>,
     location_header: Option<String>,
+    set_cookies: Vec<String>,
     diagnostics: super::DiagnosticHeaders,
 }
 
@@ -443,6 +520,7 @@ impl ParsedCronetHeaders {
             content_type: self.content_type,
             link_header: self.link_header,
             location_header: self.location_header,
+            set_cookies: self.set_cookies,
             diagnostics: self.diagnostics,
             body,
         }
@@ -477,6 +555,10 @@ unsafe fn parse_cronet_response_headers(
                 if !value.is_empty() {
                     link_values.push(value.into_owned());
                 }
+            } else if name.eq_ignore_ascii_case("set-cookie") {
+                if !value.is_empty() {
+                    parsed.set_cookies.push(value.into_owned());
+                }
             } else if capture_location
                 && name.eq_ignore_ascii_case("location")
                 && parsed.location_header.is_none()
@@ -491,11 +573,13 @@ unsafe fn parse_cronet_response_headers(
     parsed
 }
 
-fn get_state(callback: ffi::Cronet_UrlRequestCallbackPtr) -> &'static RequestState {
-    unsafe {
-        let ctx = ffi::Cronet_UrlRequestCallback_GetClientContext(callback);
-        &*(ctx as *const RequestState)
-    }
+unsafe fn with_state<R>(
+    callback: ffi::Cronet_UrlRequestCallbackPtr,
+    f: impl FnOnce(&RequestState) -> R,
+) -> R {
+    let ctx = ffi::Cronet_UrlRequestCallback_GetClientContext(callback);
+    let state = &*(ctx as *const RequestState);
+    f(state)
 }
 
 fn complete(state: &RequestState, result: Result<CronetResponse>) {
@@ -505,10 +589,20 @@ fn complete(state: &RequestState, result: Result<CronetResponse>) {
 }
 
 unsafe extern "C" fn executor_execute(
-    _executor: ffi::Cronet_ExecutorPtr,
+    executor: ffi::Cronet_ExecutorPtr,
     command: ffi::Cronet_RunnablePtr,
 ) {
-    ffi::Cronet_Runnable_Run(command);
+    let ctx = ffi::Cronet_Executor_GetClientContext(executor) as *const ExecutorSender;
+    if !ctx.is_null() {
+        let sender = &*ctx;
+        let guard = lock_unpoisoned(&sender.tx);
+        if let Some(ref tx) = *guard {
+            if tx.send(SendRunnable(command)).is_ok() {
+                return;
+            }
+        }
+    }
+    // Executor already torn down; destroy unexecuted runnable cleanly.
     ffi::Cronet_Runnable_Destroy(command);
 }
 
@@ -518,52 +612,53 @@ unsafe extern "C" fn on_redirect_received(
     info: ffi::Cronet_UrlResponseInfoPtr,
     new_location: ffi::Cronet_String,
 ) {
-    let state = get_state(callback);
-    let raw_loc = cstr_to_string(new_location).unwrap_or_default();
+    with_state(callback, |state| {
+        let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
-    if state.disable_redirects {
-        let status_code = (!info.is_null())
-            .then(|| ffi::Cronet_UrlResponseInfo_http_status_code_get(info))
-            .filter(|code| (300..400).contains(code))
-            .map_or(302, |code| code as u16);
-        let final_url =
-            response_info_url(info).unwrap_or_else(|| lock_unpoisoned(&state.final_url).clone());
-        let mut headers = parse_cronet_response_headers(info, true);
-        headers.location_header = (!raw_loc.is_empty())
-            .then_some(raw_loc)
-            .or(headers.location_header);
-        *lock_unpoisoned(&state.intercepted_redirect) = Some(InterceptedRedirect {
-            status_code,
-            final_url,
-            headers,
+        if state.disable_redirects {
+            let status_code = (!info.is_null())
+                .then(|| ffi::Cronet_UrlResponseInfo_http_status_code_get(info))
+                .filter(|code| (300..400).contains(code))
+                .map_or(302, |code| code as u16);
+            let final_url = response_info_url(info)
+                .unwrap_or_else(|| lock_unpoisoned(&state.final_url).clone());
+            let mut headers = parse_cronet_response_headers(info, true);
+            headers.location_header = (!raw_loc.is_empty())
+                .then_some(raw_loc)
+                .or(headers.location_header);
+            *lock_unpoisoned(&state.intercepted_redirect) = Some(InterceptedRedirect {
+                status_code,
+                final_url,
+                headers,
+            });
+            cancel_state_request(state);
+            return;
+        }
+
+        let resolved = url::Url::parse(&raw_loc).ok().or_else(|| {
+            let current = lock_unpoisoned(&state.final_url).clone();
+            url::Url::parse(&current)
+                .ok()
+                .and_then(|u| u.join(&raw_loc).ok())
         });
-        cancel_state_request(state);
-        return;
-    }
-
-    let resolved = url::Url::parse(&raw_loc).ok().or_else(|| {
-        let current = lock_unpoisoned(&state.final_url).clone();
-        url::Url::parse(&current)
-            .ok()
-            .and_then(|u| u.join(&raw_loc).ok())
+        let allowed = match (&state.initial_url, &resolved) {
+            (Some(origin), Some(target)) => crate::policy::is_safe_redirect_url(origin, target),
+            _ => false,
+        };
+        if !allowed {
+            let target_desc = resolved
+                .as_ref()
+                .map(|u| u.as_str().to_string())
+                .unwrap_or(raw_loc);
+            *lock_unpoisoned(&state.blocked_redirect) = Some(target_desc);
+            cancel_state_request(state);
+            return;
+        }
+        if let Some(target) = resolved {
+            *lock_unpoisoned(&state.final_url) = target.into();
+        }
+        ffi::Cronet_UrlRequest_FollowRedirect(request);
     });
-    let allowed = match (&state.initial_url, &resolved) {
-        (Some(origin), Some(target)) => crate::policy::is_safe_redirect_url(origin, target),
-        _ => false,
-    };
-    if !allowed {
-        let target_desc = resolved
-            .as_ref()
-            .map(|u| u.as_str().to_string())
-            .unwrap_or(raw_loc);
-        *lock_unpoisoned(&state.blocked_redirect) = Some(target_desc);
-        cancel_state_request(state);
-        return;
-    }
-    if let Some(target) = resolved {
-        *lock_unpoisoned(&state.final_url) = target.into();
-    }
-    ffi::Cronet_UrlRequest_FollowRedirect(request);
 }
 
 unsafe extern "C" fn on_response_started(
@@ -571,21 +666,27 @@ unsafe extern "C" fn on_response_started(
     request: ffi::Cronet_UrlRequestPtr,
     info: ffi::Cronet_UrlResponseInfoPtr,
 ) {
-    let state = get_state(callback);
-    let code = ffi::Cronet_UrlResponseInfo_http_status_code_get(info);
-    state.status_code.store(code, Ordering::SeqCst);
+    with_state(callback, |state| {
+        let code = ffi::Cronet_UrlResponseInfo_http_status_code_get(info);
+        state.status_code.store(code, Ordering::SeqCst);
 
-    if let Some(final_url) = response_info_url(info) {
-        *lock_unpoisoned(&state.final_url) = final_url;
-    }
-    *lock_unpoisoned(&state.headers) =
-        parse_cronet_response_headers(info, (300..400).contains(&code));
+        if let Some(final_url) = response_info_url(info) {
+            *lock_unpoisoned(&state.final_url) = final_url;
+        }
+        *lock_unpoisoned(&state.headers) =
+            parse_cronet_response_headers(info, (300..400).contains(&code));
 
-    let buffer = ffi::Cronet_Buffer_Create();
-    ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
-    if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
-        ffi::Cronet_Buffer_Destroy(buffer);
-    }
+        let buffer = ffi::Cronet_Buffer_Create();
+        ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
+        // Cronet_UrlRequest_Read only takes buffer ownership on RESULT_SUCCESS;
+        // on non-success (ILLEGAL_STATE / ILLEGAL_ARGUMENT), destroy the buffer
+        // and terminate the request via cancellation.
+        if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
+            ffi::Cronet_Buffer_Destroy(buffer);
+            state.read_failed.store(true, Ordering::SeqCst);
+            cancel_state_request(state);
+        }
+    });
 }
 
 unsafe extern "C" fn on_read_completed(
@@ -595,32 +696,36 @@ unsafe extern "C" fn on_read_completed(
     buffer: ffi::Cronet_BufferPtr,
     bytes_read: u64,
 ) {
-    let state = get_state(callback);
-    if bytes_read > 0 {
-        let exceeded = {
-            let mut body = lock_unpoisoned(&state.body);
-            let next_len = body.len().saturating_add(bytes_read as usize);
-            if next_len > state.max_body_bytes {
-                true
-            } else {
-                let data_ptr = ffi::Cronet_Buffer_GetData(buffer) as *const u8;
-                let slice = std::slice::from_raw_parts(data_ptr, bytes_read as usize);
-                body.extend_from_slice(slice);
-                false
+    with_state(callback, |state| {
+        if bytes_read > 0 {
+            let exceeded = {
+                let mut body = lock_unpoisoned(&state.body);
+                let next_len = body.len().saturating_add(bytes_read as usize);
+                if next_len > state.max_body_bytes {
+                    true
+                } else {
+                    let data_ptr = ffi::Cronet_Buffer_GetData(buffer) as *const u8;
+                    let slice = std::slice::from_raw_parts(data_ptr, bytes_read as usize);
+                    body.extend_from_slice(slice);
+                    false
+                }
+            };
+            if exceeded {
+                state.overflowed.store(true, Ordering::SeqCst);
+                ffi::Cronet_Buffer_Destroy(buffer);
+                cancel_state_request(state);
+                return;
             }
-        };
-        if exceeded {
-            state.overflowed.store(true, Ordering::SeqCst);
-            ffi::Cronet_Buffer_Destroy(buffer);
-            cancel_state_request(state);
-            return;
         }
-    }
 
-    // Reuse the existing allocated buffer directly; Cronet takes ownership on success.
-    if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
-        ffi::Cronet_Buffer_Destroy(buffer);
-    }
+        // Reuse the existing allocated buffer directly; Cronet takes ownership on
+        // RESULT_SUCCESS. On error, reclaim buffer and terminate the request.
+        if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
+            ffi::Cronet_Buffer_Destroy(buffer);
+            state.read_failed.store(true, Ordering::SeqCst);
+            cancel_state_request(state);
+        }
+    });
 }
 
 unsafe fn finish_request(callback: ffi::Cronet_UrlRequestCallbackPtr) -> Box<RequestState> {
@@ -819,6 +924,11 @@ unsafe extern "C" fn on_canceled(
         Err(anyhow::Error::new(super::ResponseTooLargeError {
             limit_bytes: boxed.max_body_bytes,
         }))
+    } else if boxed.read_failed.load(Ordering::SeqCst) {
+        Err(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::Network,
+            "cronet read call failed",
+        )))
     } else {
         Err(anyhow::Error::new(TransportError::new(
             TransportErrorKind::Canceled,
@@ -1034,5 +1144,142 @@ mod tests {
             msg,
             "cronet request failed [ERROR_OTHER] (net_error=-337): net::ERR_HTTP2_PROTOCOL_ERROR extra"
         );
+    }
+
+    #[tokio::test]
+    async fn cronet_ephemeral_engine_isolation_set_cookies_and_shutdown_stress() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let seen_cookie = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                        .unwrap_or("NONE");
+
+                    match path {
+                        "/set" => {
+                            let resp = "HTTP/1.1 200 OK\r\n\
+                                Set-Cookie: a=1; Path=/\r\n\
+                                Set-Cookie: b=2; Path=/; HttpOnly\r\n\
+                                Content-Type: text/plain\r\n\
+                                Content-Length: 2\r\n\
+                                Connection: close\r\n\r\nok";
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                        "/echo" => {
+                            let body = seen_cookie.as_bytes();
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                            let _ = socket.write_all(body).await;
+                        }
+                        "/slow" => tokio::time::sleep(Duration::from_secs(5)).await,
+                        _ => write_plain_ok(&mut socket, b"ok").await,
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+
+        // Engine 1 receives two Set-Cookie headers; they must be captured
+        // separately and NEVER replayed implicitly on a subsequent request.
+        let engine1 = Engine::new_ephemeral("pleb-test", None).unwrap();
+        let set_resp = engine1
+            .get_with_redirects(
+                &format!("{base}/set"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.set_cookies.len(), 2);
+        assert!(set_resp.set_cookies[0].starts_with("a=1"));
+        assert!(set_resp.set_cookies[1].starts_with("b=2"));
+
+        let echo_none = engine1
+            .get_with_redirects(
+                &format!("{base}/echo"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&echo_none.body), "NONE");
+
+        // Explicit Cookie header arrives cleanly.
+        let echo_explicit = engine1
+            .get_with_redirects(
+                &format!("{base}/echo"),
+                &[("Cookie", "sid=explicit_1".to_string())],
+                Duration::from_secs(5),
+                65536,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&echo_explicit.body)
+            .eq_ignore_ascii_case("cookie: sid=explicit_1"));
+
+        // Second independent ephemeral engine sees zero ambient cookies.
+        let engine2 = Engine::new_ephemeral("pleb-test", None).unwrap();
+        let echo_e2 = engine2
+            .get_with_redirects(
+                &format!("{base}/echo"),
+                &[],
+                Duration::from_secs(5),
+                65536,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&echo_e2.body), "NONE");
+
+        drop(engine1);
+        drop(engine2);
+
+        // Repeated ephemeral creation + timeout/cancel + clean shutdown stress.
+        for _ in 0..4 {
+            let eng = Engine::new_ephemeral("pleb-test", None).unwrap();
+            let err = eng
+                .get_with_redirects(
+                    &format!("{base}/slow"),
+                    &[],
+                    Duration::from_millis(80),
+                    65536,
+                    true,
+                )
+                .await
+                .err()
+                .expect("slow request must time out");
+            assert_eq!(
+                err.downcast_ref::<TransportError>().unwrap().kind,
+                TransportErrorKind::Timeout
+            );
+            drop(eng);
+        }
     }
 }

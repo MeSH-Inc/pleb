@@ -5,10 +5,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::auth::storage_state::PinnedCookieJar;
 use crate::policy::{robots::RobotsCache, SiteCache, SiteRules};
 use crate::transport::{
     cdp::CdpRenderer, cef::CefRenderer, web_bot_auth::WebBotAuthSigner, TransportClient,
 };
+
+/// Isolated, invocation-owned state for domain-pinned `--storage-state`
+/// authenticated sessions.
+pub struct AuthenticatedSession {
+    pub jar: Mutex<PinnedCookieJar>,
+    pub output_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AuthenticatedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedSession")
+            .field("output_dir", &self.output_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthenticatedSession {
+    pub fn new(jar: PinnedCookieJar, output_dir: Option<PathBuf>) -> Self {
+        Self {
+            jar: Mutex::new(jar),
+            output_dir,
+        }
+    }
+}
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -232,6 +257,8 @@ pub struct RuntimeContext {
     pub rules: SiteRules,
     pub site_cache: SiteCache,
     pub robots: RobotsCache,
+    robots_client: Option<TransportClient>,
+    auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<reqwest::Client>>,
     http1_client: Mutex<Option<Arc<TransportClient>>>,
     web_bot_auth_signer: Mutex<Option<Option<Arc<WebBotAuthSigner>>>>,
@@ -239,6 +266,55 @@ pub struct RuntimeContext {
 }
 
 impl RuntimeContext {
+    /// Constructs an isolated `AuthenticatedRuntime` BEFORE normal context
+    /// setup: never creates or reads `state_dir`, never checks or talks to
+    /// `daemon.sock`, never reads/locks/writes `site-cache.json`, never loads
+    /// Web Bot Auth credentials, never initializes CEF, and uses fresh
+    /// cookieless single-hop HTTP clients plus a separate anonymous `robots.txt`
+    /// client.
+    pub fn new_authenticated(
+        mut config: RuntimeConfig,
+        jar: PinnedCookieJar,
+        output_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        config.use_daemon = false;
+        config.no_web_bot_auth = true;
+
+        let client =
+            TransportClient::new_ephemeral_direct(config.proxy.as_deref(), config.timeout)?;
+        let robots_client =
+            TransportClient::new_anonymous_cookieless(config.proxy.as_deref(), config.timeout)?;
+
+        Ok(Self {
+            config,
+            client,
+            cef: CefRenderer::disabled(),
+            rules: SiteRules::empty(),
+            site_cache: SiteCache::disabled(),
+            robots: RobotsCache::new(),
+            robots_client: Some(robots_client),
+            auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
+            http_client: Mutex::new(None),
+            http1_client: Mutex::new(None),
+            web_bot_auth_signer: Mutex::new(Some(None)),
+            cdp_renderer: Mutex::new(None),
+        })
+    }
+
+    pub fn auth_session(&self) -> Option<&Arc<AuthenticatedSession>> {
+        self.auth_session.as_ref()
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.auth_session.is_some()
+    }
+
+    /// Returns the transport client to use for `robots.txt` fetches (a separate
+    /// anonymous cookieless client in authenticated mode).
+    pub fn robots_client(&self) -> &TransportClient {
+        self.robots_client.as_ref().unwrap_or(&self.client)
+    }
+
     pub fn new(config: RuntimeConfig) -> Result<Self> {
         ensure_private_dir(&config.state_dir)?;
 
@@ -295,6 +371,8 @@ impl RuntimeContext {
             rules,
             site_cache,
             robots,
+            robots_client: None,
+            auth_session: None,
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),
             web_bot_auth_signer: Mutex::new(None),
@@ -393,10 +471,11 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new(TransportClient::new_http1(
-            self.config.proxy.as_deref(),
-            self.config.timeout,
-        )?);
+        let client = Arc::new(if self.is_authenticated() {
+            TransportClient::new_ephemeral_http1(self.config.proxy.as_deref(), self.config.timeout)?
+        } else {
+            TransportClient::new_http1(self.config.proxy.as_deref(), self.config.timeout)?
+        });
         *guard = Some(Arc::clone(&client));
         Ok(client)
     }

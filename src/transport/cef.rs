@@ -150,10 +150,28 @@ pub struct CefRenderer {
     idle_timeout: Duration,
     use_daemon: bool,
     verbose: bool,
+    disabled: bool,
     daemon: AsyncMutex<Option<DaemonProcess>>,
 }
 
 impl CefRenderer {
+    /// Constructs a disabled CEF renderer that never probes disk or launches
+    /// any process (used by `AuthenticatedRuntime`).
+    pub fn disabled() -> Self {
+        Self {
+            state_dir: PathBuf::new(),
+            cache_dir: None,
+            daemon_executable: None,
+            renderer_executable: None,
+            proxy: None,
+            idle_timeout: Duration::ZERO,
+            use_daemon: false,
+            verbose: false,
+            disabled: true,
+            daemon: AsyncMutex::new(None),
+        }
+    }
+
     pub fn new(
         state_dir: PathBuf,
         proxy: Option<String>,
@@ -170,6 +188,7 @@ impl CefRenderer {
             idle_timeout,
             use_daemon,
             verbose,
+            disabled: false,
             daemon: AsyncMutex::new(None),
         }
     }
@@ -194,18 +213,27 @@ impl CefRenderer {
     }
 
     pub fn probe(&self) -> RendererProbe {
+        if self.disabled {
+            return RendererProbe::NotInstalled;
+        }
         probe_renderer_with_override(&self.state_dir, self.renderer_executable.as_deref())
     }
 
     pub fn is_available(&self) -> bool {
-        !matches!(self.probe(), RendererProbe::NotInstalled)
+        !self.disabled && !matches!(self.probe(), RendererProbe::NotInstalled)
     }
 
     pub fn renderer_path(&self) -> Option<PathBuf> {
+        if self.disabled {
+            return None;
+        }
         find_renderer_with_override(&self.state_dir, self.renderer_executable.as_deref())
     }
 
     pub fn has_live_process(&self) -> bool {
+        if self.disabled {
+            return false;
+        }
         match self.daemon.try_lock() {
             Ok(mut guard) => match guard.as_mut() {
                 Some(proc) => matches!(proc.child.try_wait(), Ok(None)),
@@ -221,6 +249,9 @@ impl CefRenderer {
         opts: &CefRenderOptions,
         timeout: Duration,
     ) -> Result<CefRenderResult> {
+        if self.disabled {
+            bail!("CEF rendering is disabled in authenticated mode");
+        }
         #[cfg(unix)]
         if self.use_daemon {
             return crate::daemon::daemon_cef_render_with_executable(

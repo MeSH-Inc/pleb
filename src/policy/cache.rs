@@ -20,11 +20,20 @@ pub struct SiteCacheEntry {
 }
 
 pub struct SiteCache {
-    path: PathBuf,
+    path: Option<PathBuf>,
     entries: Mutex<HashMap<String, SiteCacheEntry>>,
 }
 
 impl SiteCache {
+    /// Constructs an in-memory no-op site cache that performs zero disk reads,
+    /// locks, or writes (used by `AuthenticatedRuntime`).
+    pub fn disabled() -> Self {
+        Self {
+            path: None,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn load(path: PathBuf) -> Self {
         let entries = match read_cache_map(&path) {
             Ok(map) => map,
@@ -42,7 +51,7 @@ impl SiteCache {
             }
         };
         Self {
-            path,
+            path: Some(path),
             entries: Mutex::new(entries),
         }
     }
@@ -52,6 +61,7 @@ impl SiteCache {
     }
 
     pub fn get_at(&self, host: &str, now_secs: u64) -> Option<SiteCacheEntry> {
+        self.path.as_ref()?;
         let guard = self.entries.lock().ok()?;
         let entry = guard
             .get(host)
@@ -68,6 +78,9 @@ impl SiteCache {
     }
 
     pub fn record_at(&self, host: &str, strategy: &str, time_ms: u64, now_secs: u64) {
+        let Some(ref path) = self.path else {
+            return;
+        };
         // Avoid lock/read/fsync churn on repeated fetches to the same host when
         // the cached strategy is unchanged and freshly persisted on disk.
         if let Ok(mut guard) = self.entries.lock() {
@@ -83,20 +96,20 @@ impl SiteCache {
             }
         }
 
-        let lock_file = match acquire_cache_lock(&self.path) {
+        let lock_file = match acquire_cache_lock(path) {
             Ok(file) => file,
             Err(err) => {
-                tracing::warn!("failed to lock site cache {}: {}", self.path.display(), err);
+                tracing::warn!("failed to lock site cache {}: {}", path.display(), err);
                 return;
             }
         };
 
-        let mut merged = match read_cache_map(&self.path) {
+        let mut merged = match read_cache_map(path) {
             Ok(map) => map,
             Err(CacheReadError::Corrupt(err)) => {
                 tracing::warn!(
                     "site cache {} contains corrupted JSON, rebuilding: {}",
-                    self.path.display(),
+                    path.display(),
                     err
                 );
                 HashMap::new()
@@ -104,7 +117,7 @@ impl SiteCache {
             Err(CacheReadError::Io(err)) => {
                 tracing::warn!(
                     "failed to read site cache {} before update, refusing to overwrite: {}",
-                    self.path.display(),
+                    path.display(),
                     err
                 );
                 drop(lock_file);
@@ -126,8 +139,8 @@ impl SiteCache {
         entry.updated_at_epoch_secs = now_secs;
         entry.strategy = strategy.to_string();
 
-        if let Err(err) = save_atomic(&self.path, &merged) {
-            tracing::warn!("failed to save site cache {}: {}", self.path.display(), err);
+        if let Err(err) = save_atomic(path, &merged) {
+            tracing::warn!("failed to save site cache {}: {}", path.display(), err);
         }
 
         if let Ok(mut guard) = self.entries.lock() {
@@ -137,11 +150,14 @@ impl SiteCache {
     }
 
     pub fn clear(&self) -> anyhow::Result<()> {
-        let lock_file = acquire_cache_lock(&self.path)?;
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let lock_file = acquire_cache_lock(path)?;
         if let Ok(mut guard) = self.entries.lock() {
             guard.clear();
         }
-        match std::fs::remove_file(&self.path) {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),

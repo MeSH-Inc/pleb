@@ -257,6 +257,7 @@ pub struct HttpResponse {
     pub content_type: Option<String>,
     pub link_header: Option<String>,
     pub location_header: Option<String>,
+    pub set_cookies: Vec<String>,
     pub diagnostics: DiagnosticHeaders,
     pub body: Vec<u8>,
 }
@@ -298,11 +299,12 @@ fn build_reqwest_client(
     proxy: Option<&str>,
     redirect_policy: reqwest::redirect::Policy,
     http1_only: bool,
+    cookie_store: bool,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(chrome_user_agent())
         .redirect(redirect_policy)
-        .cookie_store(true)
+        .cookie_store(cookie_store)
         .gzip(true)
         .brotli(true)
         .deflate(true);
@@ -335,20 +337,79 @@ impl TransportClient {
         #[cfg(not(feature = "cronet"))]
         {
             let _ = storage_path;
-            Self::new_reqwest(proxy, timeout, false)
+            Self::new_reqwest(proxy, timeout, false, true)
         }
     }
 
     /// Build a direct HTTP/1.1-only `reqwest` client used as a bounded fallback when
     /// primary HTTP/2 or QUIC connections reset across retries.
     pub fn new_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        Self::new_reqwest(proxy, timeout, true)
+        Self::new_reqwest(proxy, timeout, true, true)
     }
 
-    fn new_reqwest(proxy: Option<&str>, timeout: Duration, http1_only: bool) -> Result<Self> {
-        let inner = build_reqwest_client(proxy, reqwest_redirect_policy(), http1_only)?;
+    /// Build an invocation-owned ephemeral direct transport (`HTTP_CACHE_MODE_DISABLED`
+    /// Cronet engine without `storage_path`, or cookieless single-hop `reqwest`)
+    /// for authenticated sessions.
+    pub fn new_ephemeral_direct(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        #[cfg(feature = "cronet")]
+        {
+            let engine = cronet::Engine::new_ephemeral(&chrome_user_agent(), proxy)?;
+            Ok(Self {
+                backend: TransportBackend::Cronet { engine },
+                default_timeout: timeout,
+            })
+        }
+        #[cfg(not(feature = "cronet"))]
+        {
+            Self::new_ephemeral_reqwest(proxy, timeout, false)
+        }
+    }
+
+    /// Build an invocation-owned cookieless, no-redirect HTTP/1.1 `reqwest` client
+    /// for authenticated sessions.
+    pub fn new_ephemeral_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        Self::new_ephemeral_reqwest(proxy, timeout, true)
+    }
+
+    /// Build a separate anonymous cookieless `reqwest` client (with standard
+    /// safe redirect policy) for `robots.txt` lookups under authenticated mode.
+    pub fn new_anonymous_cookieless(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        Self::new_reqwest(proxy, timeout, false, false)
+    }
+
+    /// Build an invocation-owned cookieless, single-hop `reqwest` client.
+    pub fn new_ephemeral_reqwest(
+        proxy: Option<&str>,
+        timeout: Duration,
+        http1_only: bool,
+    ) -> Result<Self> {
         let no_redirect_client =
-            build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only)?;
+            build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?;
+        let inner =
+            build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?;
+        Ok(Self {
+            backend: TransportBackend::Reqwest {
+                inner,
+                no_redirect_client,
+            },
+            default_timeout: timeout,
+        })
+    }
+
+    fn new_reqwest(
+        proxy: Option<&str>,
+        timeout: Duration,
+        http1_only: bool,
+        cookie_store: bool,
+    ) -> Result<Self> {
+        let inner =
+            build_reqwest_client(proxy, reqwest_redirect_policy(), http1_only, cookie_store)?;
+        let no_redirect_client = build_reqwest_client(
+            proxy,
+            reqwest::redirect::Policy::none(),
+            http1_only,
+            cookie_store,
+        )?;
 
         Ok(Self {
             backend: TransportBackend::Reqwest {
@@ -472,6 +533,7 @@ impl TransportClient {
                     content_type: resp.content_type,
                     link_header: resp.link_header,
                     location_header: resp.location_header,
+                    set_cookies: resp.set_cookies,
                     diagnostics: resp.diagnostics,
                     body: resp.body,
                 })
@@ -488,6 +550,58 @@ impl TransportClient {
                     inner
                 };
                 execute_reqwest_get(client, url, headers, timeout, max_body_bytes).await
+            }
+        }
+    }
+
+    /// Executes a single-hop, direct HTTP GET with an optional unserializable
+    /// `EphemeralAuthHeader` (`Cookie`). Redirects are always disabled and
+    /// daemon IPC is forbidden.
+    pub async fn get_ephemeral_hop(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_body_bytes: usize,
+        opts: &RequestHeaderOptions,
+        auth_header: Option<&crate::auth::storage_state::EphemeralAuthHeader>,
+    ) -> Result<HttpResponse> {
+        match &self.backend {
+            #[cfg(unix)]
+            TransportBackend::Daemon { .. } => Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                "authenticated requests must not use daemon IPC",
+            ))),
+            #[cfg(feature = "cronet")]
+            TransportBackend::Cronet { engine } => {
+                let mut headers = request_header_pairs(true, url, opts)?;
+                if let Some(auth) = auth_header {
+                    headers.push(("Cookie", auth.as_str().to_string()));
+                }
+                let resp = engine
+                    .get_with_redirects(url, &headers, timeout, max_body_bytes, true)
+                    .await?;
+                Ok(HttpResponse {
+                    status: resp.status_code,
+                    final_url: resp.final_url,
+                    content_type: resp.content_type,
+                    link_header: resp.link_header,
+                    location_header: resp.location_header,
+                    set_cookies: resp.set_cookies,
+                    diagnostics: resp.diagnostics,
+                    body: resp.body,
+                })
+            }
+            TransportBackend::Reqwest {
+                no_redirect_client, ..
+            } => {
+                let mut headers = request_headers_reqwest(url, opts)?;
+                if let Some(auth) = auth_header {
+                    let val = auth.to_sensitive_header_value().map_err(|e| {
+                        TransportError::new(TransportErrorKind::Network, e.to_string())
+                    })?;
+                    headers.insert(reqwest::header::COOKIE, val);
+                }
+                execute_reqwest_get(no_redirect_client, url, headers, timeout, max_body_bytes).await
             }
         }
     }
@@ -721,6 +835,14 @@ async fn execute_reqwest_get(
         } else {
             None
         };
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
         let mut diagnostics = DiagnosticHeaders::default();
         for (name, value) in resp.headers() {
             if let Ok(val_str) = value.to_str() {
@@ -742,6 +864,7 @@ async fn execute_reqwest_get(
             content_type,
             link_header,
             location_header,
+            set_cookies,
             diagnostics,
             body,
         })

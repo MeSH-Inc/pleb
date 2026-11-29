@@ -28,6 +28,13 @@ pub struct SiteRules {
 }
 
 impl SiteRules {
+    /// Constructs an empty rule set without reading any files from disk.
+    pub fn empty() -> Self {
+        Self {
+            rules: HashMap::new(),
+        }
+    }
+
     pub fn load(state_dir: &Path) -> Self {
         let overlay_path = state_dir.join("site-rules.json");
         let overlay = match std::fs::read_to_string(&overlay_path) {

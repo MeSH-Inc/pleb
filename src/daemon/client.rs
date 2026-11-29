@@ -173,6 +173,7 @@ pub async fn daemon_http_get_with_request_options(
             content_type: hdr.content_type,
             link_header: hdr.link_header,
             location_header: hdr.location_header,
+            set_cookies: Vec::new(),
             diagnostics: hdr.diagnostics,
             body,
         })

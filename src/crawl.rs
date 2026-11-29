@@ -9,11 +9,12 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use url::Url;
 
+use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract::{
     self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml,
 };
-use crate::fetch::{self, ContentOutcome, FetchError};
+use crate::fetch::{self, sanitize_diagnostic_origin, ContentOutcome, FetchError};
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
@@ -86,6 +87,15 @@ pub async fn crawl(
 ) -> Result<CrawlResult> {
     let start = Instant::now();
     let parsed = Url::parse(start_url)?;
+    let authorized_seed_origin = if let Some(session) = ctx.auth_session() {
+        let jar = session
+            .jar
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authenticated cookie jar lock poisoned"))?;
+        Some(jar.pin().validate_target_url(&parsed)?)
+    } else {
+        None
+    };
     let max_pages = options.max_pages as usize;
     if max_pages == 0 {
         return Ok(CrawlResult {
@@ -107,6 +117,7 @@ pub async fn crawl(
         &parsed,
         &options,
         0 < options.max_depth,
+        authorized_seed_origin.as_ref(),
     )
     .await
     .map_err(anyhow::Error::new)?
@@ -119,15 +130,25 @@ pub async fn crawl(
         });
     };
 
-    // Update origin and visited from the seed page's post-redirect final URL so
-    // http -> https or apex -> www redirects do not drop all depth-0 links.
+    // Under AuthenticatedRuntime, stay strictly bound to the validated initial
+    // seed origin (never adopting a redirected foreign origin).
     let seed_final_url = Url::parse(&seed_fetched.page.url).unwrap_or_else(|_| parsed.clone());
-    let origin = get_origin(&seed_final_url);
+    let origin = if let Some(ref auth_origin) = authorized_seed_origin {
+        if CanonicalOrigin::from_url(&seed_final_url).ok().as_ref() != Some(auth_origin) {
+            anyhow::bail!(
+                "authenticated crawl seed redirected outside authorized origin {}",
+                auth_origin.serialized()
+            );
+        }
+        get_origin(&parsed)
+    } else {
+        get_origin(&seed_final_url)
+    };
     visited.insert(normalize_crawl_url(&seed_final_url));
 
     let polite_spacing = if options.respect_robots {
         ctx.robots
-            .crawl_delay(&ctx.client, seed_final_url.as_str())
+            .crawl_delay(ctx.robots_client(), seed_final_url.as_str())
             .await
             .unwrap_or(DEFAULT_POLITE_SPACING)
     } else {
@@ -152,6 +173,11 @@ pub async fn crawl(
         );
     }
 
+    let max_concurrency = if ctx.is_authenticated() {
+        1
+    } else {
+        DEFAULT_CRAWL_CONCURRENCY
+    };
     let mut next_dispatch_at = tokio::time::Instant::now() + polite_spacing;
     let mut depth: u32 = 1;
 
@@ -163,7 +189,7 @@ pub async fn crawl(
             Vec::new();
 
         while !current_wave.is_empty() || !in_flight.is_empty() {
-            while in_flight.len() < DEFAULT_CRAWL_CONCURRENCY && reserved_slots < max_pages {
+            while in_flight.len() < max_concurrency && reserved_slots < max_pages {
                 let Some((url, seq)) = current_wave.pop_front() else {
                     break;
                 };
@@ -175,6 +201,7 @@ pub async fn crawl(
 
                 let fallback_url = &seed_final_url;
                 let opts_ref = &options;
+                let auth_origin_ref = authorized_seed_origin.as_ref();
                 let url_for_log = url.clone();
                 in_flight.push(Box::pin(async move {
                     if dispatch_at > tokio::time::Instant::now() {
@@ -188,17 +215,29 @@ pub async fn crawl(
                         fallback_url,
                         opts_ref,
                         collect_links,
+                        auth_origin_ref,
                     )
                     .await
                     {
                         Ok(Some(page)) => CrawlAttempt::Page(page),
                         Ok(None) => CrawlAttempt::Skipped,
                         Err(e) => {
-                            tracing::debug!("crawl skip {}: {}", url_for_log, e);
+                            let failure_url = if ctx.is_authenticated() {
+                                let origin = sanitize_diagnostic_origin(&url_for_log);
+                                tracing::debug!(
+                                    origin = %origin,
+                                    kind = e.kind(),
+                                    "authenticated crawl skip"
+                                );
+                                origin
+                            } else {
+                                tracing::debug!("crawl skip {}: {}", url_for_log, e);
+                                url_for_log
+                            };
                             CrawlAttempt::Failed {
                                 discovery_sequence: seq,
                                 failure: CrawlFailure {
-                                    url: url_for_log,
+                                    url: failure_url,
                                     depth,
                                     error: e.to_string(),
                                     kind: e.kind().to_string(),
@@ -261,6 +300,7 @@ pub async fn crawl(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_extract_page(
     ctx: &RuntimeContext,
     url: String,
@@ -269,6 +309,7 @@ async fn fetch_and_extract_page(
     fallback_url: &Url,
     options: &CrawlOptions,
     collect_links: bool,
+    authorized_seed_origin: Option<&CanonicalOrigin>,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
     let html_result = fetch::fetch_html(ctx, &url, options.respect_robots).await?;
 
@@ -277,6 +318,13 @@ async fn fetch_and_extract_page(
     }
 
     let page_url = Url::parse(&html_result.url).unwrap_or_else(|_| fallback_url.clone());
+    // Spec §4.1: verify every authenticated child's final origin matches the
+    // validated initial seed origin before collecting content or enqueueing links.
+    if let Some(auth_origin) = authorized_seed_origin {
+        if CanonicalOrigin::from_url(&page_url).ok().as_ref() != Some(auth_origin) {
+            return Ok(None);
+        }
+    }
     let is_html = extract::is_html_content_type(html_result.content_type.as_deref());
     let parsed_doc = if is_html {
         Some(

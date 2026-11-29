@@ -307,3 +307,185 @@ pub async fn execute_signed_get(
         format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
     )))
 }
+
+/// Hop-by-hop guarded HTTP GET for `AuthenticatedRuntime`.
+///
+/// - Always uses single-hop cookieless transport (`get_ephemeral_hop`).
+/// - Attaches an unserializable `EphemeralAuthHeader` computed strictly from
+///   `PinnedCookieJar` per hop (automatically omitting cookies if a redirect
+///   leaves `--cookie-domain` or violates `SameSite`/`Secure`/path).
+/// - Rejects `https -> http` downgrades and userinfo across the entire chain.
+/// - Omits authenticated `Referer` on any origin change.
+/// - Applies individual `Set-Cookie` headers (never comma-folded) on both
+///   intermediate redirects and final responses into the invocation jar.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_guarded_get(
+    client: &TransportClient,
+    url: &str,
+    timeout: std::time::Duration,
+    max_body_bytes: usize,
+    opts: &RequestHeaderOptions,
+    session: &crate::context::AuthenticatedSession,
+    purpose: crate::auth::storage_state::RequestPurpose,
+    authorized_origin: &crate::auth::storage_state::CanonicalOrigin,
+) -> Result<HttpResponse> {
+    use crate::auth::storage_state::{now_unix_secs, CanonicalOrigin, CookieRequestContext};
+
+    let origin_url = Url::parse(url).map_err(|_| {
+        anyhow::Error::new(TransportError::new(
+            TransportErrorKind::LoadError,
+            "invalid request URL",
+        ))
+    })?;
+    let mut current_url = origin_url.clone();
+    let initiating_site = authorized_origin.site_key();
+    let mut cross_site_redirect_occurred = false;
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("authenticated request timed out after {:?}", timeout),
+            )));
+        }
+
+        let hop_origin = CanonicalOrigin::from_url(&current_url).map_err(|_| {
+            anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "blocked redirect to disallowed or malformed host",
+            ))
+        })?;
+        if authorized_origin.scheme() == "https" && hop_origin.scheme() != "https" {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!(
+                    "blocked https-to-http downgrade from {} to {}",
+                    authorized_origin.serialized(),
+                    hop_origin.serialized()
+                ),
+            )));
+        }
+        if hop_origin.site_key() != initiating_site {
+            cross_site_redirect_occurred = true;
+        }
+
+        let hop_referer = if hop_origin == *authorized_origin {
+            opts.referer.clone()
+        } else {
+            None
+        };
+        let hop_opts = RequestHeaderOptions {
+            accept_markdown: opts.accept_markdown,
+            referer: hop_referer,
+            subresource_dest: opts.subresource_dest,
+            web_bot_auth: None,
+            disable_redirects: true,
+        };
+
+        let auth_header = {
+            let jar = session.jar.lock().map_err(|_| {
+                anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::LoadError,
+                    "authenticated cookie jar lock poisoned",
+                ))
+            })?;
+            jar.cookie_header_for(
+                &hop_origin,
+                current_url.path(),
+                CookieRequestContext {
+                    purpose,
+                    initiating_site: Some(&initiating_site),
+                    cross_site_redirect_occurred,
+                },
+                now_unix_secs(),
+            )
+            .map_err(|err| {
+                anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::LoadError,
+                    err.to_string(),
+                ))
+            })?
+        };
+
+        let resp = client
+            .get_ephemeral_hop(
+                current_url.as_str(),
+                remaining,
+                max_body_bytes,
+                &hop_opts,
+                auth_header.as_ref(),
+            )
+            .await?;
+        drop(auth_header);
+
+        if !resp.set_cookies.is_empty() {
+            if let Ok(mut jar) = session.jar.lock() {
+                let refs: Vec<&str> = resp.set_cookies.iter().map(String::as_str).collect();
+                jar.apply_set_cookie_headers(
+                    &hop_origin,
+                    current_url.path(),
+                    &refs,
+                    now_unix_secs(),
+                );
+            }
+        }
+
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(raw_loc) = resp
+                .location_header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let next_url = current_url.join(raw_loc).map_err(|_| {
+                    anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        "blocked malformed redirect location",
+                    ))
+                })?;
+                if !next_url.username().is_empty() || next_url.password().is_some() {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        "blocked redirect containing URL userinfo",
+                    )));
+                }
+                if (origin_url.scheme() == "https" || current_url.scheme() == "https")
+                    && next_url.scheme() != "https"
+                {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        "blocked https-to-http redirect downgrade",
+                    )));
+                }
+                if !crate::policy::is_safe_redirect_url(&origin_url, &next_url)
+                    || !crate::policy::is_safe_redirect_url(&current_url, &next_url)
+                {
+                    let safe_target = CanonicalOrigin::from_url(&next_url)
+                        .map(|o| o.serialized())
+                        .unwrap_or_else(|_| "disallowed-target".to_string());
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::RedirectBlocked,
+                        format!("blocked unsafe redirect to {safe_target}"),
+                    )));
+                }
+                if hop == MAX_SIGNED_REDIRECT_HOPS {
+                    return Err(anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::LoadError,
+                        format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
+                    )));
+                }
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        return Ok(resp);
+    }
+
+    Err(anyhow::Error::new(TransportError::new(
+        TransportErrorKind::LoadError,
+        format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
+    )))
+}

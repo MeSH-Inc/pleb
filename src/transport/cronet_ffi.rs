@@ -16,6 +16,7 @@ pub type Cronet_ClientContext = *mut c_void;
 pub type Cronet_String = *const c_char;
 
 pub const RESULT_SUCCESS: c_int = 0;
+pub const HTTP_CACHE_MODE_DISABLED: c_int = 0;
 pub const HTTP_CACHE_MODE_DISK: c_int = 3;
 
 pub type ExecuteFunc = unsafe extern "C" fn(Cronet_ExecutorPtr, Cronet_RunnablePtr);
@@ -80,6 +81,11 @@ extern "C" {
 
     pub fn Cronet_Executor_CreateWith(func: ExecuteFunc) -> Cronet_ExecutorPtr;
     pub fn Cronet_Executor_Destroy(executor: Cronet_ExecutorPtr);
+    pub fn Cronet_Executor_SetClientContext(
+        executor: Cronet_ExecutorPtr,
+        ctx: Cronet_ClientContext,
+    );
+    pub fn Cronet_Executor_GetClientContext(executor: Cronet_ExecutorPtr) -> Cronet_ClientContext;
 
     pub fn Cronet_Runnable_Run(runnable: Cronet_RunnablePtr);
     pub fn Cronet_Runnable_Destroy(runnable: Cronet_RunnablePtr);

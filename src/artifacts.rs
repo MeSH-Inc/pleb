@@ -25,8 +25,29 @@ pub fn stage_artifact(
     bytes: &[u8],
     expected_kind: Option<ResourceKind>,
 ) -> Result<StagedArtifact> {
+    let artifacts_dir = state_dir.join("artifacts");
+    stage_artifact_in_dir(
+        &artifacts_dir,
+        source_url,
+        content_type,
+        bytes,
+        expected_kind,
+        true,
+    )
+}
+
+/// Stages a validated artifact directly into an explicit private directory
+/// (0o700, atomic 0o600 file creation) without touching `~/.pleb/artifacts`.
+pub fn stage_artifact_in_dir(
+    target_dir: &Path,
+    source_url: &Url,
+    content_type: Option<&str>,
+    bytes: &[u8],
+    expected_kind: Option<ResourceKind>,
+    apply_cache_eviction: bool,
+) -> Result<StagedArtifact> {
     if bytes.is_empty() {
-        bail!("refusing to stage empty artifact from {source_url}");
+        bail!("refusing to stage empty artifact");
     }
 
     let declared_mime = crate::extract::extract_mime(content_type);
@@ -79,14 +100,15 @@ pub fn stage_artifact(
 
     let hash = fnv1a_64(source_url.as_str().as_bytes(), bytes);
     let stem = sanitize_stem(source_url);
-    let artifacts_dir = state_dir.join("artifacts");
-    ensure_private_dir(&artifacts_dir)?;
+    ensure_private_dir(target_dir)?;
 
-    let final_path = artifacts_dir.join(format!("{hash:016x}-{stem}.{ext}"));
-    write_atomic_private(&artifacts_dir, &final_path, bytes)?;
+    let final_path = target_dir.join(format!("{hash:016x}-{stem}.{ext}"));
+    write_atomic_private(target_dir, &final_path, bytes)?;
 
-    let _ =
-        evict_artifacts_over_budget(&artifacts_dir, MAX_ARTIFACT_CACHE_BYTES, Some(&final_path));
+    if apply_cache_eviction {
+        let _ =
+            evict_artifacts_over_budget(target_dir, MAX_ARTIFACT_CACHE_BYTES, Some(&final_path));
+    }
 
     Ok(StagedArtifact {
         path: final_path,
