@@ -1,0 +1,641 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+use crate::extract::markdown::{split_atx_heading, FenceLine, FenceTracker};
+use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, OutputFormat};
+use crate::fetch::{ContentOutcome, UnsupportedContentReason};
+use crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
+
+pub const MAX_PDF_PAGES: usize = 200;
+pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
+pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_CONCURRENT_PDF_WORKERS: usize = 2;
+
+const MAX_WORKER_HEADER_BYTES: usize = 16 * 1024;
+const MAX_WORKER_RESPONSE_BYTES: usize = MAX_PDF_TEXT_BYTES + 256 * 1024;
+const MAX_OUTLINE_ITEMS: usize = 64;
+const MAX_OUTLINE_DEPTH: usize = 3;
+
+static PDF_WORKER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn worker_semaphore() -> &'static Arc<Semaphore> {
+    PDF_WORKER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PDF_WORKERS)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfWarningKind {
+    OutputTruncated,
+    PageCapExceeded,
+    ImageOnly,
+    NoExtractableText,
+}
+
+impl PdfWarningKind {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::OutputTruncated => {
+                "PDF text extraction reached the maximum output size limit; remaining pages were omitted"
+            }
+            Self::PageCapExceeded => {
+                "PDF page count exceeded the 200-page extraction cap; remaining pages were omitted"
+            }
+            Self::ImageOnly => {
+                "PDF appears to be image-only (scanned) with zero extractable text; use --stage or --format raw --output <path>"
+            }
+            Self::NoExtractableText => {
+                "PDF contained no extractable text in inspected pages"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfWorkerError {
+    Encrypted,
+    ParseError,
+    Timeout,
+    WorkerFailed,
+}
+
+impl PdfWorkerError {
+    pub fn into_unsupported_reason(self) -> UnsupportedContentReason {
+        match self {
+            Self::Encrypted => UnsupportedContentReason::EncryptedPdf,
+            Self::Timeout => UnsupportedContentReason::PdfWorkerTimeout,
+            Self::ParseError | Self::WorkerFailed => UnsupportedContentReason::PdfParseError,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PdfWorkerFormat {
+    Markdown,
+    Text,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PdfWorkerRequestHeader {
+    format: PdfWorkerFormat,
+    max_pages: usize,
+    max_text_bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PdfWorkerResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<PdfWorkerError>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    page_count: usize,
+    #[serde(default)]
+    extracted_text_chars: usize,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    outcome: Option<ContentOutcome>,
+    #[serde(default)]
+    warning_kind: Option<PdfWarningKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfExtractionResult {
+    pub document: ExtractedDocument,
+    pub content_outcome: ContentOutcome,
+    pub warning_kind: Option<PdfWarningKind>,
+    pub page_count: usize,
+}
+
+pub fn resolve_pdf_worker_executable(override_exe: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = override_exe {
+        if !path.as_os_str().is_empty() {
+            return Ok(path.to_path_buf());
+        }
+    }
+    if let Some(path) = std::env::var_os("PLEB_PDF_WORKER_EXECUTABLE") {
+        if !path.is_empty() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    let exe = std::env::current_exe().context("failed to resolve current executable")?;
+    if exe
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "deps")
+    {
+        bail!(
+            "refusing to spawn Cargo test binary {} as PDF worker; set RuntimeConfig::pdf_worker_executable or PLEB_PDF_WORKER_EXECUTABLE",
+            exe.display()
+        );
+    }
+    Ok(exe)
+}
+
+pub async fn extract_pdf_supervised(
+    pdf_bytes: &[u8],
+    options: &ExtractOptions,
+    worker_executable: Option<&Path>,
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
+    extract_pdf_supervised_with_timeout(pdf_bytes, options, worker_executable, PDF_EXTRACT_TIMEOUT)
+        .await
+}
+
+pub async fn extract_pdf_supervised_with_timeout(
+    pdf_bytes: &[u8],
+    options: &ExtractOptions,
+    worker_executable: Option<&Path>,
+    timeout: Duration,
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
+    if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
+        return Err(PdfWorkerError::ParseError);
+    }
+    let exe = resolve_pdf_worker_executable(worker_executable)
+        .map_err(|_| PdfWorkerError::WorkerFailed)?;
+
+    let permit = worker_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| PdfWorkerError::WorkerFailed)?;
+
+    let worker_format = match options.format {
+        OutputFormat::Markdown => PdfWorkerFormat::Markdown,
+        OutputFormat::Text | OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => {
+            PdfWorkerFormat::Text
+        }
+    };
+    let req_header = PdfWorkerRequestHeader {
+        format: worker_format,
+        max_pages: MAX_PDF_PAGES,
+        max_text_bytes: MAX_PDF_TEXT_BYTES,
+    };
+    let header_bytes = serde_json::to_vec(&req_header).map_err(|_| PdfWorkerError::WorkerFailed)?;
+
+    let mut cmd = Command::new(&exe);
+    crate::auth::scrub_sensitive_env(cmd.as_std_mut());
+    cmd.arg("--internal-pdf-extract")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| PdfWorkerError::WorkerFailed)?;
+
+    let mut stdin = child.stdin.take().ok_or(PdfWorkerError::WorkerFailed)?;
+    let mut stdout = child.stdout.take().ok_or(PdfWorkerError::WorkerFailed)?;
+
+    let io_fut = async {
+        let header_len =
+            u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
+        let pdf_len = u32::try_from(pdf_bytes.len()).map_err(|_| PdfWorkerError::ParseError)?;
+
+        let write_fut = async {
+            stdin.write_all(&header_len.to_be_bytes()).await?;
+            stdin.write_all(&header_bytes).await?;
+            stdin.write_all(&pdf_len.to_be_bytes()).await?;
+            stdin.write_all(pdf_bytes).await?;
+            stdin.flush().await?;
+            drop(stdin);
+            Ok::<(), std::io::Error>(())
+        };
+        let read_fut = async {
+            let mut len_buf = [0u8; 4];
+            stdout.read_exact(&mut len_buf).await?;
+            let resp_len = u32::from_be_bytes(len_buf) as usize;
+            if resp_len == 0 || resp_len > MAX_WORKER_RESPONSE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "PDF worker response frame exceeded bounds",
+                ));
+            }
+            let mut resp_buf = vec![0u8; resp_len];
+            stdout.read_exact(&mut resp_buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(resp_buf)
+        };
+
+        let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+        // Ignore broken-pipe write errors when the worker exited early with a structured error.
+        let resp_buf = match read_res {
+            Ok(buf) => buf,
+            Err(_) => {
+                let _ = write_res;
+                return Err(PdfWorkerError::WorkerFailed);
+            }
+        };
+        let _ = write_res;
+        let resp: PdfWorkerResponse =
+            serde_json::from_slice(&resp_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
+        Ok(resp)
+    };
+
+    let worker_res = match tokio::time::timeout(timeout, io_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            drop(permit);
+            return Err(PdfWorkerError::Timeout);
+        }
+    };
+
+    // Always reap the child cleanly before releasing the concurrency semaphore slot.
+    let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(st)) => Some(st),
+        _ => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            None
+        }
+    };
+    drop(permit);
+
+    let resp = worker_res?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or(PdfWorkerError::ParseError));
+    }
+    if status.is_none_or(|st| !st.success()) {
+        return Err(PdfWorkerError::WorkerFailed);
+    }
+
+    let raw_content = if options.format == OutputFormat::Html {
+        let escaped = resp
+            .content
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!("<article><pre>{escaped}</pre></article>")
+    } else {
+        resp.content
+    };
+
+    let mut doc = ExtractedDocument {
+        title: None,
+        content: raw_content,
+        truncated: resp.truncated,
+        next_offset: None,
+        warning: resp.warning_kind.map(|w| w.message().to_string()),
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    };
+
+    let has_slice_or_projection = options.max_bytes.is_some()
+        || options.focus.is_some()
+        || options.section.is_some()
+        || options.offset > 0;
+    if has_slice_or_projection {
+        crate::extract::finalize_extracted_document(&mut doc, options, false, false);
+    }
+
+    Ok(PdfExtractionResult {
+        document: doc,
+        content_outcome: resp.outcome.unwrap_or(ContentOutcome::Complete),
+        warning_kind: resp.warning_kind,
+        page_count: resp.page_count,
+    })
+}
+
+/// Entry point for the hidden `pleb --internal-pdf-extract` child worker.
+pub fn run_pdf_worker_stdio() -> i32 {
+    apply_worker_rlimits();
+
+    let resp = match read_worker_request() {
+        Ok((req, pdf_bytes)) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extract_pdf_in_worker(&req, pdf_bytes)
+            })) {
+                Ok(r) => r,
+                Err(_) => error_response(PdfWorkerError::ParseError),
+            }
+        }
+        Err(err) => error_response(err),
+    };
+
+    if write_worker_response(&resp).is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
+    PdfWorkerResponse {
+        ok: false,
+        error: Some(err),
+        content: String::new(),
+        page_count: 0,
+        extracted_text_chars: 0,
+        truncated: false,
+        outcome: None,
+        warning_kind: None,
+    }
+}
+
+fn apply_worker_rlimits() {
+    #[cfg(unix)]
+    unsafe {
+        // Best-effort soft resource limits (some OS/sandbox configurations disallow raising/setting RLIMIT_AS).
+        let cpu = libc::rlimit {
+            rlim_cur: 20,
+            rlim_max: 25,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mem = libc::rlimit {
+                rlim_cur: 1024 * 1024 * 1024,
+                rlim_max: 1024 * 1024 * 1024,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_AS, &mem);
+        }
+    }
+}
+
+fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>), PdfWorkerError> {
+    let mut stdin = std::io::stdin().lock();
+    let mut len_buf = [0u8; 4];
+    stdin
+        .read_exact(&mut len_buf)
+        .map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let header_len = u32::from_be_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > MAX_WORKER_HEADER_BYTES {
+        return Err(PdfWorkerError::WorkerFailed);
+    }
+    let mut header_buf = vec![0u8; header_len];
+    stdin
+        .read_exact(&mut header_buf)
+        .map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let req: PdfWorkerRequestHeader =
+        serde_json::from_slice(&header_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
+
+    stdin
+        .read_exact(&mut len_buf)
+        .map_err(|_| PdfWorkerError::ParseError)?;
+    let pdf_len = u32::from_be_bytes(len_buf) as usize;
+    if pdf_len == 0 || pdf_len > DEFAULT_PDF_MAX_RESPONSE_BYTES {
+        return Err(PdfWorkerError::ParseError);
+    }
+    let mut pdf_bytes = vec![0u8; pdf_len];
+    stdin
+        .read_exact(&mut pdf_bytes)
+        .map_err(|_| PdfWorkerError::ParseError)?;
+
+    Ok((req, pdf_bytes))
+}
+
+fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
+    let encoded = serde_json::to_vec(resp)?;
+    let len = u32::try_from(encoded.len())?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&len.to_be_bytes())?;
+    stdout.write_all(&encoded)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn sanitize_outline_title(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if out.chars().count() >= 120 {
+            out.push('…');
+            break;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
+            if !out.is_empty() && !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            last_space = ch == ' ';
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn render_outline_items(
+    items: &[pdf_oxide::outline::OutlineItem],
+    depth: usize,
+    emitted: &mut usize,
+    out: &mut String,
+) {
+    if depth >= MAX_OUTLINE_DEPTH {
+        return;
+    }
+    for item in items {
+        if *emitted >= MAX_OUTLINE_ITEMS {
+            return;
+        }
+        let title = sanitize_outline_title(&item.title);
+        if !title.is_empty() {
+            let indent = "  ".repeat(depth);
+            let page_suffix = match &item.dest {
+                Some(pdf_oxide::outline::Destination::PageIndex(idx)) => {
+                    format!(" (Page {})", idx + 1)
+                }
+                _ => String::new(),
+            };
+            out.push_str(&format!("{indent}- {title}{page_suffix}\n"));
+            *emitted += 1;
+        }
+        if !item.children.is_empty() {
+            render_outline_items(&item.children, depth + 1, emitted, out);
+        }
+    }
+}
+
+/// Demote Markdown ATX headings inside a PDF page so `## Page <n>` remains the
+/// unambiguous top-level section boundary (`#` -> `###`, `##` -> `####`, clamped to `######`).
+pub(crate) fn demote_pdf_page_headings(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut fence = FenceTracker::default();
+    let mut first = true;
+    for line in md.lines() {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let is_outside = matches!(fence.step(line), FenceLine::Outside);
+        if is_outside {
+            let trimmed_start = line.trim_start();
+            if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
+                let demoted = usize::from((level + 2).min(6));
+                let hashes = "#".repeat(demoted);
+                out.push_str(&hashes);
+                out.push(' ');
+                out.push_str(title);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> PdfWorkerResponse {
+    let doc = match pdf_oxide::PdfDocument::from_bytes(pdf_bytes) {
+        Ok(d) => d,
+        Err(_) => return error_response(PdfWorkerError::ParseError),
+    };
+
+    // Spec §5.2: check encryption BEFORE page counting or conversion; reject all
+    // encrypted PDFs (including empty-password encrypted PDFs).
+    if doc.is_encrypted() {
+        return error_response(PdfWorkerError::Encrypted);
+    }
+
+    let page_count = match doc.page_count() {
+        Ok(n) => n,
+        Err(_) => return error_response(PdfWorkerError::ParseError),
+    };
+
+    let max_pages = req.max_pages.min(MAX_PDF_PAGES);
+    let max_text_bytes = req.max_text_bytes.min(MAX_PDF_TEXT_BYTES);
+    let pages_to_inspect = page_count.min(max_pages);
+    let is_md = req.format == PdfWorkerFormat::Markdown;
+
+    let mut out = String::new();
+    let mut truncated = false;
+    let mut warning_kind: Option<PdfWarningKind> = None;
+
+    if let Ok(Some(outline)) = doc.get_outline() {
+        let mut outline_buf = String::new();
+        let mut emitted = 0usize;
+        render_outline_items(&outline, 0, &mut emitted, &mut outline_buf);
+        if emitted > 0 {
+            let section = if is_md {
+                format!("## Contents\n\n{}\n", outline_buf.trim_end())
+            } else {
+                format!("[Contents]\n{}\n\n", outline_buf.trim_end())
+            };
+            if section.len() < max_text_bytes {
+                out.push_str(&section);
+                if is_md {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    let conv_opts = pdf_oxide::converters::ConversionOptions {
+        strip_running_headers_footers: true,
+        include_images: false,
+        ..pdf_oxide::converters::ConversionOptions::default()
+    };
+
+    let mut extracted_text_chars = 0usize;
+
+    for page_idx in 0..pages_to_inspect {
+        let raw_page = if is_md {
+            doc.to_markdown(page_idx, &conv_opts)
+        } else {
+            doc.extract_text(page_idx)
+        };
+        let page_text = match raw_page {
+            Ok(s) => s,
+            Err(_) => {
+                // Skip individual unreadable page only if other pages succeed;
+                // if page 0 fails completely on a 1-page doc we handle below.
+                if page_count <= 1 {
+                    return error_response(PdfWorkerError::ParseError);
+                }
+                continue;
+            }
+        };
+
+        let trimmed = page_text.trim();
+        // Spec §5.2: count extracted non-whitespace characters BEFORE adding ## Page <n> scaffolding.
+        let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+        extracted_text_chars = extracted_text_chars.saturating_add(non_ws);
+        if non_ws == 0 {
+            continue;
+        }
+
+        let formatted_body = if is_md {
+            demote_pdf_page_headings(trimmed)
+        } else {
+            trimmed.to_string()
+        };
+        let page_block = if is_md {
+            format!("## Page {}\n\n{}\n\n", page_idx + 1, formatted_body)
+        } else {
+            format!("[Page {}]\n{}\n\n", page_idx + 1, formatted_body)
+        };
+
+        if out.len().saturating_add(page_block.len()) > max_text_bytes {
+            let rem = max_text_bytes.saturating_sub(out.len());
+            if rem > 0 {
+                let cut = floor_char_boundary(&page_block, rem);
+                out.push_str(&page_block[..cut]);
+            }
+            truncated = true;
+            warning_kind = Some(PdfWarningKind::OutputTruncated);
+            break;
+        }
+        out.push_str(&page_block);
+    }
+
+    let all_pages_inspected = page_count <= max_pages && !truncated;
+    let outcome = if extracted_text_chars > 0 {
+        if warning_kind.is_none() && page_count > max_pages {
+            truncated = true;
+            warning_kind = Some(PdfWarningKind::PageCapExceeded);
+        }
+        ContentOutcome::Complete
+    } else if all_pages_inspected {
+        let has_images = (0..pages_to_inspect).any(|idx| {
+            doc.page_image_handles(idx)
+                .is_ok_and(|imgs| !imgs.is_empty())
+        });
+        if has_images {
+            warning_kind = Some(PdfWarningKind::ImageOnly);
+            ContentOutcome::ImageOnlyDocument
+        } else {
+            warning_kind = Some(PdfWarningKind::NoExtractableText);
+            ContentOutcome::IncompleteShell
+        }
+    } else {
+        warning_kind = Some(PdfWarningKind::NoExtractableText);
+        ContentOutcome::IncompleteShell
+    };
+
+    PdfWorkerResponse {
+        ok: true,
+        error: None,
+        content: out.trim_end().to_string(),
+        page_count,
+        extracted_text_chars,
+        truncated,
+        outcome: Some(outcome),
+        warning_kind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demote_pdf_page_headings_shifts_headings_under_page_h2_and_skips_fences() {
+        let input = "# Title\n\n## Intro\n\n```md\n# Inside fence\n```\n\n##### Deep\n";
+        let out = demote_pdf_page_headings(input);
+        assert!(out.contains("### Title"));
+        assert!(out.contains("#### Intro"));
+        assert!(out.contains("# Inside fence"));
+        assert!(out.contains("###### Deep"));
+    }
+}

@@ -1,0 +1,1195 @@
+use serde_json::Value;
+
+use super::{
+    floor_char_boundary, longest_backtick_run, ExtractMode, ExtractOptions, ExtractedDocument,
+    OutputFormat,
+};
+
+pub const MAX_DATA_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_DATA_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_DATA_TABLE_ROWS: usize = 200;
+pub const MAX_DATA_TABLE_COLS: usize = 32;
+pub const MAX_DATA_TOP_KEYS: usize = 128;
+pub const MAX_DATA_CELL_CHARS: usize = 512;
+pub const MAX_DATA_NESTING_DEPTH: usize = 16;
+
+const MAX_FALLBACK_EXCERPT_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataFormat {
+    Json,
+    Ndjson,
+    Csv,
+    Tsv,
+}
+
+impl DataFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Ndjson => "NDJSON",
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+        }
+    }
+
+    fn fence_lang(self) -> &'static str {
+        match self {
+            Self::Json | Self::Ndjson => "json",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataWarningKind {
+    MalformedFallback,
+    OutputTruncated,
+    InputTooLarge,
+}
+
+impl DataWarningKind {
+    pub fn message(self, format: DataFormat) -> String {
+        match self {
+            Self::MalformedFallback => format!(
+                "malformed {} payload; returning bounded raw excerpt",
+                format.label()
+            ),
+            Self::OutputTruncated => format!(
+                "{} projection truncated to bounded output limits",
+                format.label()
+            ),
+            Self::InputTooLarge => format!(
+                "{} payload exceeded {} byte structured extraction limit; returning bounded projection",
+                format.label(),
+                MAX_DATA_EXTRACT_BYTES
+            ),
+        }
+    }
+}
+
+/// Detect structured data MIME types (called strictly after HTML, PDF, and syndication feed checks).
+pub fn detect_data_format(mime: Option<&str>) -> Option<DataFormat> {
+    let m = mime?;
+    match m {
+        "application/json" | "text/json" => Some(DataFormat::Json),
+        "application/x-ndjson" | "application/ndjson" | "application/jsonl" => {
+            Some(DataFormat::Ndjson)
+        }
+        "text/csv" => Some(DataFormat::Csv),
+        "text/tab-separated-values" => Some(DataFormat::Tsv),
+        other if other.starts_with("application/") && other.ends_with("+json") => {
+            if other == "application/feed+json" {
+                None
+            } else {
+                Some(DataFormat::Json)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn compute_fence_delimiter(content: &str) -> String {
+    "`".repeat((longest_backtick_run(content) + 1).max(3))
+}
+
+struct BoundedWriter {
+    buf: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: String::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.truncated || self.buf.len() >= self.limit
+    }
+
+    fn push_str(&mut self, s: &str) -> bool {
+        if self.truncated {
+            return false;
+        }
+        let rem = self.limit.saturating_sub(self.buf.len());
+        if s.len() <= rem {
+            self.buf.push_str(s);
+            true
+        } else {
+            let cut = floor_char_boundary(s, rem);
+            self.buf.push_str(&s[..cut]);
+            self.truncated = true;
+            false
+        }
+    }
+
+    fn push_line(&mut self, s: &str) -> bool {
+        self.push_str(s) && self.push_str("\n")
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_md_cell(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
+    let mut count = 0usize;
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            cleaned.push('…');
+            break;
+        }
+        let normalized = if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if !cleaned.is_empty() && !last_space {
+                cleaned.push(' ');
+                count += 1;
+                last_space = true;
+            }
+            continue;
+        }
+        last_space = false;
+        match normalized {
+            '|' => cleaned.push_str("\\|"),
+            '`' => cleaned.push_str("\\`"),
+            '\\' => cleaned.push_str("\\\\"),
+            c => cleaned.push(c),
+        }
+        count += 1;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.starts_with('#') {
+        format!("\\{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_md_heading(raw: &str, max_chars: usize) -> String {
+    let cell = escape_md_cell(raw, max_chars);
+    let trimmed = cell.trim_start_matches('\\').trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        "field".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_text_cell(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 8));
+    let mut count = 0usize;
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            cleaned.push('…');
+            break;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
+            if !cleaned.is_empty() && !last_space {
+                cleaned.push(' ');
+                count += 1;
+                last_space = true;
+            }
+        } else {
+            last_space = false;
+            cleaned.push(ch);
+            count += 1;
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn scalar_summary(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                "[]".to_string()
+            } else if arr.iter().all(is_scalar) && arr.len() <= 8 {
+                let parts: Vec<String> = arr.iter().map(scalar_summary).collect();
+                parts.join(", ")
+            } else {
+                format!("[{} items]", arr.len())
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{{} keys}}", map.len())
+            }
+        }
+    }
+}
+
+fn is_scalar(val: &Value) -> bool {
+    matches!(
+        val,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+    )
+}
+
+fn json_value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn render_fenced_block(content: &str, lang: &str, limit: usize) -> (String, bool) {
+    let trimmed = content.trim_end_matches('\n');
+    let fence = compute_fence_delimiter(trimmed);
+    let overhead = fence.len() * 2 + lang.len() + 2;
+    let body_budget = limit.saturating_sub(overhead);
+    let (slice, truncated) = if trimmed.len() > body_budget {
+        let cut = floor_char_boundary(trimmed, body_budget);
+        (&trimmed[..cut], true)
+    } else {
+        (trimmed, false)
+    };
+    let final_fence = compute_fence_delimiter(slice);
+    (
+        format!("{final_fence}{lang}\n{slice}\n{final_fence}"),
+        truncated,
+    )
+}
+
+fn render_malformed_fallback(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+    prior_warning: Option<DataWarningKind>,
+) -> ExtractedDocument {
+    let warning_kind = prior_warning.unwrap_or(DataWarningKind::MalformedFallback);
+    let excerpt_len = body.len().min(MAX_FALLBACK_EXCERPT_BYTES);
+    let cut = floor_char_boundary(body, excerpt_len);
+    let excerpt = &body[..cut];
+    let truncated = cut < body.len();
+
+    let content = match options.format {
+        OutputFormat::Html => format!("<pre><code>{}</code></pre>", escape_html_text(excerpt)),
+        OutputFormat::Text => excerpt.to_string(),
+        OutputFormat::Markdown => {
+            let (fenced, _) =
+                render_fenced_block(excerpt, format.fence_lang(), MAX_DATA_OUTPUT_BYTES);
+            format!(
+                "## Summary\n\n- Format: {} (malformed; raw excerpt)\n- Input bytes: {}\n\n{}",
+                format.label(),
+                body.len(),
+                fenced
+            )
+        }
+        OutputFormat::Raw | OutputFormat::Axtree => excerpt.to_string(),
+    };
+
+    ExtractedDocument {
+        title: None,
+        content,
+        truncated,
+        next_offset: None,
+        warning: Some(warning_kind.message(format)),
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    }
+}
+
+fn render_full_mode(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+    input_too_large: bool,
+) -> ExtractedDocument {
+    let pretty_buf: String;
+    let source = match format {
+        DataFormat::Json => {
+            if let Ok(val) = serde_json::from_str::<Value>(body) {
+                pretty_buf =
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| body.to_string());
+                pretty_buf.as_str()
+            } else {
+                return render_malformed_fallback(
+                    body,
+                    format,
+                    options,
+                    input_too_large.then_some(DataWarningKind::InputTooLarge),
+                );
+            }
+        }
+        DataFormat::Ndjson | DataFormat::Csv | DataFormat::Tsv => body,
+    };
+
+    let (content, mut truncated) = match options.format {
+        OutputFormat::Html => {
+            let escaped = escape_html_text(source);
+            let overhead = "<pre><code></code></pre>".len();
+            let budget = MAX_DATA_OUTPUT_BYTES.saturating_sub(overhead);
+            if escaped.len() > budget {
+                let cut = floor_char_boundary(&escaped, budget);
+                (format!("<pre><code>{}</code></pre>", &escaped[..cut]), true)
+            } else {
+                (format!("<pre><code>{escaped}</code></pre>"), false)
+            }
+        }
+        OutputFormat::Text => {
+            if source.len() > MAX_DATA_OUTPUT_BYTES {
+                let cut = floor_char_boundary(source, MAX_DATA_OUTPUT_BYTES);
+                (source[..cut].to_string(), true)
+            } else {
+                (source.to_string(), false)
+            }
+        }
+        OutputFormat::Markdown => {
+            render_fenced_block(source, format.fence_lang(), MAX_DATA_OUTPUT_BYTES)
+        }
+        OutputFormat::Raw | OutputFormat::Axtree => (source.to_string(), false),
+    };
+
+    truncated |= input_too_large;
+    let warning = if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message(format))
+    } else if truncated {
+        Some(DataWarningKind::OutputTruncated.message(format))
+    } else {
+        None
+    };
+
+    ExtractedDocument {
+        title: None,
+        content,
+        truncated,
+        next_offset: None,
+        warning,
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    }
+}
+
+fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<String>, bool) {
+    let mut cols: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut wide = false;
+    for map in items.iter().take(MAX_DATA_TABLE_ROWS) {
+        for key in map.keys() {
+            if seen.insert(key.clone()) {
+                if cols.len() >= MAX_DATA_TABLE_COLS {
+                    wide = true;
+                } else {
+                    cols.push(key.clone());
+                }
+            }
+        }
+    }
+    (cols, wide)
+}
+
+fn write_md_table(
+    w: &mut BoundedWriter,
+    headers: &[String],
+    rows: &[Vec<String>],
+    total_rows: usize,
+) {
+    if headers.is_empty() || w.is_full() {
+        return;
+    }
+    let header_cells: Vec<String> = headers
+        .iter()
+        .map(|h| escape_md_cell(h, MAX_DATA_CELL_CHARS))
+        .collect();
+    let sep_cells: Vec<&str> = vec!["---"; headers.len()];
+    w.push_line(&format!("| {} |", header_cells.join(" | ")));
+    w.push_line(&format!("| {} |", sep_cells.join(" | ")));
+    for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
+        if w.is_full() {
+            break;
+        }
+        let mut cells = Vec::with_capacity(headers.len());
+        for idx in 0..headers.len() {
+            let raw = row.get(idx).map(String::as_str).unwrap_or("");
+            cells.push(escape_md_cell(raw, MAX_DATA_CELL_CHARS));
+        }
+        w.push_line(&format!("| {} |", cells.join(" | ")));
+    }
+    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_line("");
+        w.push_line(&format!(
+            "_Showing {} of {} rows._",
+            MAX_DATA_TABLE_ROWS, total_rows
+        ));
+    }
+}
+
+fn write_text_table(
+    w: &mut BoundedWriter,
+    headers: &[String],
+    rows: &[Vec<String>],
+    total_rows: usize,
+) {
+    if headers.is_empty() || w.is_full() {
+        return;
+    }
+    let header_cells: Vec<String> = headers
+        .iter()
+        .map(|h| escape_text_cell(h, MAX_DATA_CELL_CHARS))
+        .collect();
+    w.push_line(&header_cells.join("\t"));
+    for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
+        if w.is_full() {
+            break;
+        }
+        let mut cells = Vec::with_capacity(headers.len());
+        for idx in 0..headers.len() {
+            let raw = row.get(idx).map(String::as_str).unwrap_or("");
+            cells.push(escape_text_cell(raw, MAX_DATA_CELL_CHARS));
+        }
+        w.push_line(&cells.join("\t"));
+    }
+    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_line(&format!(
+            "[Showing {} of {} rows]",
+            MAX_DATA_TABLE_ROWS, total_rows
+        ));
+    }
+}
+
+fn write_vertical_records_md(
+    w: &mut BoundedWriter,
+    records: &[Vec<(String, String)>],
+    total_rows: usize,
+    heading_level: usize,
+) {
+    let hashes = "#".repeat(heading_level.clamp(2, 6));
+    for (idx, pairs) in records.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
+        if w.is_full() {
+            break;
+        }
+        w.push_line(&format!("{hashes} Record {}", idx + 1));
+        w.push_line("");
+        for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
+            if w.is_full() {
+                break;
+            }
+            let ek = escape_md_cell(k, MAX_DATA_CELL_CHARS);
+            let ev = escape_md_cell(v, MAX_DATA_CELL_CHARS);
+            w.push_line(&format!("- **{ek}**: {ev}"));
+        }
+        w.push_line("");
+    }
+    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_line(&format!(
+            "_Showing {} of {} records._",
+            MAX_DATA_TABLE_ROWS, total_rows
+        ));
+    }
+}
+
+fn write_vertical_records_text(
+    w: &mut BoundedWriter,
+    records: &[Vec<(String, String)>],
+    total_rows: usize,
+) {
+    for (idx, pairs) in records.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
+        if w.is_full() {
+            break;
+        }
+        w.push_line(&format!("[Record {}]", idx + 1));
+        for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
+            if w.is_full() {
+                break;
+            }
+            let ek = escape_text_cell(k, MAX_DATA_CELL_CHARS);
+            let ev = escape_text_cell(v, MAX_DATA_CELL_CHARS);
+            w.push_line(&format!("{ek}: {ev}"));
+        }
+        w.push_line("");
+    }
+    if total_rows > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_line(&format!(
+            "[Showing {} of {} records]",
+            MAX_DATA_TABLE_ROWS, total_rows
+        ));
+    }
+}
+
+fn write_json_array(
+    w: &mut BoundedWriter,
+    arr: &[Value],
+    is_md: bool,
+    heading_level: usize,
+    depth: usize,
+) {
+    if arr.is_empty() {
+        w.push_line(if is_md { "_Empty array._" } else { "(empty)" });
+        return;
+    }
+    if depth >= MAX_DATA_NESTING_DEPTH {
+        w.push_line(&format!(
+            "{}[{} items; max nesting depth reached]{}",
+            if is_md { "_" } else { "" },
+            arr.len(),
+            if is_md { "_" } else { "" }
+        ));
+        return;
+    }
+    let obj_refs: Vec<&serde_json::Map<String, Value>> =
+        arr.iter().filter_map(Value::as_object).collect();
+    if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
+        let (cols, wide) = collect_object_columns(&obj_refs);
+        if !cols.is_empty() && !wide {
+            let rows: Vec<Vec<String>> = obj_refs
+                .iter()
+                .take(MAX_DATA_TABLE_ROWS)
+                .map(|m| {
+                    cols.iter()
+                        .map(|c| m.get(c).map(scalar_summary).unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            if is_md {
+                write_md_table(w, &cols, &rows, arr.len());
+            } else {
+                write_text_table(w, &cols, &rows, arr.len());
+            }
+            return;
+        }
+        let records: Vec<Vec<(String, String)>> = obj_refs
+            .iter()
+            .take(MAX_DATA_TABLE_ROWS)
+            .map(|m| {
+                m.iter()
+                    .take(MAX_DATA_TOP_KEYS)
+                    .map(|(k, v)| (k.clone(), scalar_summary(v)))
+                    .collect()
+            })
+            .collect();
+        if is_md {
+            write_vertical_records_md(w, &records, arr.len(), heading_level);
+        } else {
+            write_vertical_records_text(w, &records, arr.len());
+        }
+        return;
+    }
+
+    for (idx, item) in arr.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
+        if w.is_full() {
+            break;
+        }
+        let summary = scalar_summary(item);
+        if is_md {
+            w.push_line(&format!(
+                "- {}",
+                escape_md_cell(&summary, MAX_DATA_CELL_CHARS)
+            ));
+        } else {
+            w.push_line(&format!(
+                "{}. {}",
+                idx + 1,
+                escape_text_cell(&summary, MAX_DATA_CELL_CHARS)
+            ));
+        }
+    }
+    if arr.len() > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        let note = if is_md {
+            format!(
+                "\n_Showing {} of {} items._",
+                MAX_DATA_TABLE_ROWS,
+                arr.len()
+            )
+        } else {
+            format!("[Showing {} of {} items]", MAX_DATA_TABLE_ROWS, arr.len())
+        };
+        w.push_line(&note);
+    }
+}
+
+fn write_json_object(
+    w: &mut BoundedWriter,
+    map: &serde_json::Map<String, Value>,
+    is_md: bool,
+    heading_level: usize,
+    depth: usize,
+) {
+    if map.is_empty() {
+        w.push_line(if is_md { "_Empty object._" } else { "(empty)" });
+        return;
+    }
+    if depth >= MAX_DATA_NESTING_DEPTH {
+        w.push_line(&format!(
+            "{}{{{} keys; max nesting depth reached}}{}",
+            if is_md { "_" } else { "" },
+            map.len(),
+            if is_md { "_" } else { "" }
+        ));
+        return;
+    }
+
+    let mut scalar_rows: Vec<Vec<String>> = Vec::new();
+    let mut nested: Vec<(&String, &Value)> = Vec::new();
+    for (key, val) in map.iter().take(MAX_DATA_TOP_KEYS) {
+        if is_scalar(val)
+            || matches!(val, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
+        {
+            scalar_rows.push(vec![key.clone(), scalar_summary(val)]);
+        } else {
+            nested.push((key, val));
+        }
+    }
+
+    if !scalar_rows.is_empty() {
+        let headers = vec!["Key".to_string(), "Value".to_string()];
+        if is_md {
+            write_md_table(w, &headers, &scalar_rows, scalar_rows.len());
+        } else {
+            for row in &scalar_rows {
+                if w.is_full() {
+                    break;
+                }
+                w.push_line(&format!(
+                    "{}: {}",
+                    escape_text_cell(&row[0], MAX_DATA_CELL_CHARS),
+                    escape_text_cell(&row[1], MAX_DATA_CELL_CHARS)
+                ));
+            }
+        }
+        w.push_line("");
+    }
+
+    let hashes = "#".repeat(heading_level.clamp(2, 6));
+    for (key, val) in nested {
+        if w.is_full() {
+            break;
+        }
+        if is_md {
+            let h = escape_md_heading(key, 128);
+            w.push_line(&format!("{hashes} {h}"));
+            w.push_line("");
+        } else {
+            w.push_line(&format!("[{}]", escape_text_cell(key, 128)));
+        }
+        match val {
+            Value::Array(arr) => {
+                write_json_array(w, arr, is_md, (heading_level + 1).min(6), depth + 1);
+            }
+            Value::Object(sub) => {
+                write_json_object(w, sub, is_md, (heading_level + 1).min(6), depth + 1);
+            }
+            _ => {
+                let s = scalar_summary(val);
+                if is_md {
+                    w.push_line(&escape_md_cell(&s, MAX_DATA_CELL_CHARS));
+                } else {
+                    w.push_line(&escape_text_cell(&s, MAX_DATA_CELL_CHARS));
+                }
+            }
+        }
+        w.push_line("");
+    }
+
+    if map.len() > MAX_DATA_TOP_KEYS && !w.is_full() {
+        let note = if is_md {
+            format!("_Showing {} of {} keys._", MAX_DATA_TOP_KEYS, map.len())
+        } else {
+            format!("[Showing {} of {} keys]", MAX_DATA_TOP_KEYS, map.len())
+        };
+        w.push_line(&note);
+    }
+}
+
+fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> ExtractedDocument {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return render_malformed_fallback(
+                body,
+                DataFormat::Json,
+                options,
+                input_too_large.then_some(DataWarningKind::InputTooLarge),
+            );
+        }
+    };
+    let is_md = options.format == OutputFormat::Markdown;
+    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+
+    if is_md {
+        w.push_line("## Summary");
+        w.push_line("");
+        w.push_line("- Format: JSON");
+        w.push_line(&format!("- Root type: {}", json_value_type_name(&val)));
+    } else {
+        w.push_line("[Summary]");
+        w.push_line("Format: JSON");
+        w.push_line(&format!("Root type: {}", json_value_type_name(&val)));
+    }
+
+    match &val {
+        Value::Object(map) => {
+            if is_md {
+                w.push_line(&format!("- Top-level keys: {}", map.len()));
+                w.push_line("");
+            } else {
+                w.push_line(&format!("Top-level keys: {}", map.len()));
+                w.push_line("");
+            }
+            write_json_object(&mut w, map, is_md, 2, 0);
+        }
+        Value::Array(arr) => {
+            let obj_refs: Vec<&serde_json::Map<String, Value>> =
+                arr.iter().filter_map(Value::as_object).collect();
+            let (cols, wide) = if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
+                collect_object_columns(&obj_refs)
+            } else {
+                (Vec::new(), false)
+            };
+            if is_md {
+                w.push_line(&format!("- Items: {}", arr.len()));
+                if !cols.is_empty() {
+                    let preview: Vec<String> = cols
+                        .iter()
+                        .take(12)
+                        .map(|c| escape_md_cell(c, 64))
+                        .collect();
+                    let extra = if wide || cols.len() > 12 { ", …" } else { "" };
+                    w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
+                }
+                w.push_line("");
+                w.push_line("## Records");
+                w.push_line("");
+            } else {
+                w.push_line(&format!("Items: {}", arr.len()));
+                w.push_line("");
+            }
+            write_json_array(&mut w, arr, is_md, 3, 0);
+        }
+        _ => {
+            let s = scalar_summary(&val);
+            if is_md {
+                w.push_line("");
+                w.push_line("## Value");
+                w.push_line("");
+                w.push_line(&escape_md_cell(&s, MAX_DATA_CELL_CHARS));
+            } else {
+                w.push_line("");
+                w.push_line("[Value]");
+                w.push_line(&escape_text_cell(&s, MAX_DATA_CELL_CHARS));
+            }
+        }
+    }
+
+    let truncated = w.truncated || input_too_large;
+    let warning = if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message(DataFormat::Json))
+    } else if w.truncated {
+        Some(DataWarningKind::OutputTruncated.message(DataFormat::Json))
+    } else {
+        None
+    };
+
+    ExtractedDocument {
+        title: None,
+        content: w.buf.trim_end().to_string(),
+        truncated,
+        next_offset: None,
+        warning,
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    }
+}
+
+fn project_ndjson(
+    body: &str,
+    options: &ExtractOptions,
+    input_too_large: bool,
+) -> ExtractedDocument {
+    let mut parsed: Vec<Value> = Vec::new();
+    let mut total_lines = 0usize;
+    let mut bad_lines = 0usize;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+        if parsed.len() < MAX_DATA_TABLE_ROWS {
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) => parsed.push(v),
+                Err(_) => bad_lines += 1,
+            }
+        }
+    }
+
+    if total_lines > 0 && parsed.is_empty() {
+        return render_malformed_fallback(
+            body,
+            DataFormat::Ndjson,
+            options,
+            input_too_large.then_some(DataWarningKind::InputTooLarge),
+        );
+    }
+
+    let is_md = options.format == OutputFormat::Markdown;
+    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    if is_md {
+        w.push_line("## Summary");
+        w.push_line("");
+        w.push_line("- Format: NDJSON");
+        w.push_line(&format!("- Lines: {total_lines}"));
+        if bad_lines > 0 {
+            w.push_line(&format!("- Malformed lines skipped: {bad_lines}"));
+        }
+        w.push_line("");
+        w.push_line("## Records");
+        w.push_line("");
+    } else {
+        w.push_line("[Summary]");
+        w.push_line("Format: NDJSON");
+        w.push_line(&format!("Lines: {total_lines}"));
+        if bad_lines > 0 {
+            w.push_line(&format!("Malformed lines skipped: {bad_lines}"));
+        }
+        w.push_line("");
+    }
+
+    write_json_array(&mut w, &parsed, is_md, 3, 0);
+    if total_lines > MAX_DATA_TABLE_ROWS && !w.is_full() {
+        w.push_line("");
+        let note = if is_md {
+            format!("_Showing {} of {} lines._", parsed.len(), total_lines)
+        } else {
+            format!("[Showing {} of {} lines]", parsed.len(), total_lines)
+        };
+        w.push_line(&note);
+    }
+
+    let truncated = w.truncated || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
+    let warning = if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message(DataFormat::Ndjson))
+    } else if bad_lines > 0 {
+        Some(DataWarningKind::MalformedFallback.message(DataFormat::Ndjson))
+    } else if w.truncated {
+        Some(DataWarningKind::OutputTruncated.message(DataFormat::Ndjson))
+    } else {
+        None
+    };
+
+    ExtractedDocument {
+        title: None,
+        content: w.buf.trim_end().to_string(),
+        truncated,
+        next_offset: None,
+        warning,
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    }
+}
+
+fn project_delimited(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+    input_too_large: bool,
+) -> ExtractedDocument {
+    let delim = if format == DataFormat::Tsv {
+        b'\t'
+    } else {
+        b','
+    };
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delim)
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(body.as_bytes());
+
+    let headers: Vec<String> = match reader.headers() {
+        Ok(hdr) => hdr
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let t = s.trim();
+                if t.is_empty() {
+                    format!("col_{}", i + 1)
+                } else {
+                    truncate_chars(t, 128)
+                }
+            })
+            .collect(),
+        Err(_) => {
+            return render_malformed_fallback(
+                body,
+                format,
+                options,
+                input_too_large.then_some(DataWarningKind::InputTooLarge),
+            );
+        }
+    };
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut total_rows = 0usize;
+    let mut had_parse_error = false;
+    for rec in reader.records() {
+        match rec {
+            Ok(r) => {
+                total_rows += 1;
+                if rows.len() < MAX_DATA_TABLE_ROWS {
+                    rows.push(
+                        r.iter()
+                            .take(MAX_DATA_TOP_KEYS)
+                            .map(|cell| truncate_chars(cell, MAX_DATA_CELL_CHARS))
+                            .collect(),
+                    );
+                }
+            }
+            Err(_) => {
+                had_parse_error = true;
+                break;
+            }
+        }
+    }
+
+    if headers.is_empty() && rows.is_empty() {
+        return render_malformed_fallback(
+            body,
+            format,
+            options,
+            input_too_large.then_some(DataWarningKind::InputTooLarge),
+        );
+    }
+
+    let is_md = options.format == OutputFormat::Markdown;
+    let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+    let wide = headers.len() > MAX_DATA_TABLE_COLS;
+
+    if is_md {
+        w.push_line("## Summary");
+        w.push_line("");
+        w.push_line(&format!("- Format: {}", format.label()));
+        w.push_line(&format!("- Columns: {}", headers.len()));
+        w.push_line(&format!("- Rows: {total_rows}"));
+        w.push_line("");
+    } else {
+        w.push_line("[Summary]");
+        w.push_line(&format!("Format: {}", format.label()));
+        w.push_line(&format!("Columns: {}", headers.len()));
+        w.push_line(&format!("Rows: {total_rows}"));
+        w.push_line("");
+    }
+
+    if wide {
+        if is_md {
+            w.push_line("## Schema");
+            w.push_line("");
+            for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
+                if w.is_full() {
+                    break;
+                }
+                w.push_line(&format!(
+                    "- col_{}: {}",
+                    idx + 1,
+                    escape_md_cell(col, MAX_DATA_CELL_CHARS)
+                ));
+            }
+            w.push_line("");
+            w.push_line("## Records");
+            w.push_line("");
+        }
+        let records: Vec<Vec<(String, String)>> = rows
+            .iter()
+            .map(|r| {
+                headers
+                    .iter()
+                    .enumerate()
+                    .take(MAX_DATA_TOP_KEYS)
+                    .map(|(idx, h)| (h.clone(), r.get(idx).cloned().unwrap_or_default()))
+                    .collect()
+            })
+            .collect();
+        if is_md {
+            write_vertical_records_md(&mut w, &records, total_rows, 3);
+        } else {
+            write_vertical_records_text(&mut w, &records, total_rows);
+        }
+    } else if is_md {
+        w.push_line("## Table");
+        w.push_line("");
+        write_md_table(&mut w, &headers, &rows, total_rows);
+    } else {
+        write_text_table(&mut w, &headers, &rows, total_rows);
+    }
+
+    let truncated = w.truncated || input_too_large || total_rows > MAX_DATA_TABLE_ROWS;
+    let warning = if input_too_large {
+        Some(DataWarningKind::InputTooLarge.message(format))
+    } else if had_parse_error {
+        Some(DataWarningKind::MalformedFallback.message(format))
+    } else if w.truncated {
+        Some(DataWarningKind::OutputTruncated.message(format))
+    } else {
+        None
+    };
+
+    ExtractedDocument {
+        title: None,
+        content: w.buf.trim_end().to_string(),
+        truncated,
+        next_offset: None,
+        warning,
+        resources: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    }
+}
+
+pub fn extract_structured_data(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+) -> ExtractedDocument {
+    let input_too_large = body.len() > MAX_DATA_EXTRACT_BYTES;
+    let slice = if input_too_large {
+        let cut = floor_char_boundary(body, MAX_DATA_EXTRACT_BYTES);
+        &body[..cut]
+    } else {
+        body
+    };
+
+    if options.format == OutputFormat::Html || options.mode == ExtractMode::Full {
+        return render_full_mode(slice, format, options, input_too_large);
+    }
+
+    match format {
+        DataFormat::Json => project_json(slice, options, input_too_large),
+        DataFormat::Ndjson => project_ndjson(slice, options, input_too_large),
+        DataFormat::Csv | DataFormat::Tsv => {
+            project_delimited(slice, format, options, input_too_large)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_modes_project_summary_tables_scalars_full_fences_and_html() {
+        let body =
+            r#"{"status":"healthy","protocol_version":1,"regions":["us-west","eu-central"]}"#;
+        let clean = extract_structured_data(body, DataFormat::Json, &ExtractOptions::default());
+        assert!(clean.content.contains("## Summary"));
+        assert!(clean.content.contains("healthy"));
+        assert!(clean.content.contains("us-west, eu-central"));
+        assert!(clean.warning.is_none());
+
+        let scalar =
+            extract_structured_data(r#""hello""#, DataFormat::Json, &ExtractOptions::default());
+        assert!(scalar.content.contains("## Value"));
+        assert!(scalar.content.contains("hello"));
+
+        let backtick_json = r#"{"code":"```rust\nfn main() {}\n```"}"#;
+        let full = extract_structured_data(
+            backtick_json,
+            DataFormat::Json,
+            &ExtractOptions {
+                mode: ExtractMode::Full,
+                ..Default::default()
+            },
+        );
+        assert!(full.content.starts_with("````json\n"));
+        assert!(full.content.ends_with("\n````"));
+
+        let html = extract_structured_data(
+            r#"{"tag":"<script>x</script>"}"#,
+            DataFormat::Json,
+            &ExtractOptions {
+                format: OutputFormat::Html,
+                ..Default::default()
+            },
+        );
+        assert!(html.content.starts_with("<pre><code>"));
+        assert!(html.content.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn csv_escapes_pipes_headings_and_projects_wide_schemas_vertically() {
+        let csv_body = "name,note\nAlice,\"a | b\n# fake heading\"\nBob,`code`\n";
+        let doc = extract_structured_data(csv_body, DataFormat::Csv, &ExtractOptions::default());
+        assert!(doc.content.contains("## Table"));
+        assert!(doc.content.contains("a \\| b # fake heading"));
+        assert!(doc.content.contains("\\`code\\`"));
+
+        let wide_hdr = (1..=35)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_row = (1..=35)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let wide_csv = format!("{wide_hdr}\n{wide_row}\n");
+        let wide_doc =
+            extract_structured_data(&wide_csv, DataFormat::Csv, &ExtractOptions::default());
+        assert!(wide_doc.content.contains("## Schema"));
+        assert!(wide_doc.content.contains("### Record 1"));
+        assert!(wide_doc.content.contains("**c35**: v35"));
+    }
+
+    #[test]
+    fn ndjson_and_malformed_json_respect_bounds_and_typed_warnings() {
+        let ndjson = "{\"id\":1,\"name\":\"alpha\"}\n{\"id\":2,\"name\":\"beta\"}\n";
+        let doc = extract_structured_data(ndjson, DataFormat::Ndjson, &ExtractOptions::default());
+        assert!(doc.content.contains("- Format: NDJSON"));
+        assert!(doc.content.contains("| id | name |"));
+        assert!(doc.content.contains("| 1 | alpha |"));
+
+        let broken = "{not valid json ```";
+        let fb = extract_structured_data(broken, DataFormat::Json, &ExtractOptions::default());
+        assert!(fb
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("malformed JSON"));
+        assert!(fb.content.contains("````json\n"));
+    }
+}

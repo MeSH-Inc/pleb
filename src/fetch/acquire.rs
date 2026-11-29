@@ -429,10 +429,23 @@ pub(super) async fn acquire_page(
         }
     }
 
+    let is_pdf_path = extract::url_path_ends_with_pdf(parsed.path());
+    let default_max_bytes = if is_pdf_path {
+        crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES
+    } else {
+        DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES
+    };
     let max_bytes = ctx
         .config
         .max_response_bytes
-        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+        .map(|limit| {
+            if is_pdf_path {
+                limit.min(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES)
+            } else {
+                limit
+            }
+        })
+        .unwrap_or(default_max_bytes);
     let mut effective_accept_markdown = source_mode == SourceMode::Negotiate
         || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
     let mut retried_406 = false;
@@ -589,10 +602,15 @@ pub(super) async fn acquire_page(
             };
             let status = resp.status;
             let final_url = resp.final_url.clone();
-            let content_type = resp.content_type.clone();
+            let mut content_type = resp.content_type.clone();
             let link_header = resp.link_header.clone();
             let diagnostics = resp.diagnostics.clone();
-            let is_html = resp.is_html();
+            let declared_html = matches!(
+                extract::extract_mime(content_type.as_deref()).as_deref(),
+                Some("text/html" | "application/xhtml+xml")
+            );
+            let sniffed_html = extract::has_positive_html_prefix(&resp.body);
+            let mut is_html = resp.is_html() || sniffed_html;
 
             if status == 406 && effective_accept_markdown && !retried_406 {
                 effective_accept_markdown = false;
@@ -617,15 +635,50 @@ pub(super) async fn acquire_page(
             }
 
             if status < 400 {
-                if let Some(detected_mime) =
-                    extract::detect_binary_content(content_type.as_deref(), &resp.body)
-                {
-                    return Err(FetchError::UnsupportedContentType {
-                        url: final_url,
-                        content_type: detected_mime.or(content_type),
-                        byte_count: resp.body.len(),
-                        reason: super::UnsupportedContentReason::BinaryPayload,
-                    });
+                if sniffed_html && !declared_html {
+                    is_html = true;
+                    content_type = Some("text/html; charset=utf-8".to_string());
+                } else {
+                    let final_path = url::Url::parse(&final_url)
+                        .map(|u| u.path().to_string())
+                        .unwrap_or_else(|_| parsed.path().to_string());
+                    if extract::is_verified_pdf_payload(
+                        content_type.as_deref(),
+                        &final_path,
+                        &resp.body,
+                    ) {
+                        ctx.site_cache.record(
+                            host,
+                            network_strategy,
+                            start.elapsed().as_millis() as u64,
+                        );
+                        return Ok(AcquiredPage {
+                            body: resp.body,
+                            final_url,
+                            extract_base_url: None,
+                            status_code: status,
+                            content_type: Some("application/pdf".to_string()),
+                            strategy: network_strategy.to_string(),
+                            content_outcome: ContentOutcome::Complete,
+                            escalated: fallback_used,
+                            cached: false,
+                            warning: None,
+                            parsed: None,
+                            axtree_text: None,
+                            imperative_tools: Vec::new(),
+                            capture_meta: Default::default(),
+                        });
+                    }
+                    if let Some(detected_mime) =
+                        extract::detect_binary_content(content_type.as_deref(), &resp.body)
+                    {
+                        return Err(FetchError::UnsupportedContentType {
+                            url: final_url,
+                            content_type: detected_mime.or(content_type),
+                            byte_count: resp.body.len(),
+                            reason: super::UnsupportedContentReason::BinaryPayload,
+                        });
+                    }
                 }
             }
 

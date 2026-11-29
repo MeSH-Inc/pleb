@@ -785,13 +785,69 @@ async fn extract_and_finalize_page(
     start: Instant,
 ) -> std::result::Result<FetchOutput, FetchError> {
     let acquired_sha256 = sha256_hex(&page.body);
-    let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
     let representation_url = page
         .extract_base_url
         .as_ref()
         .map(|u| u.as_str().to_string())
         .filter(|u| u != &page.final_url);
     let final_url_parsed = url::Url::parse(&page.final_url).or_else(|_| parse_http_url(url))?;
+
+    if !is_axtree
+        && extract::is_verified_pdf_payload(
+            page.content_type.as_deref(),
+            final_url_parsed.path(),
+            &page.body,
+        )
+    {
+        let pdf_res = extract::pdf::extract_pdf_supervised(
+            &page.body,
+            &options.extract,
+            ctx.config.pdf_worker_executable.as_deref(),
+        )
+        .await
+        .map_err(|worker_err| FetchError::UnsupportedContentType {
+            url: page.final_url.clone(),
+            content_type: page.content_type.clone(),
+            byte_count: page.body.len(),
+            reason: worker_err.into_unsupported_reason(),
+        })?;
+        let had_page_warning = page.warning.is_some();
+        let mut warning = if ctx.is_authenticated() {
+            pdf_res.warning_kind.map(|w| w.message().to_string())
+        } else {
+            let mut w = page.warning;
+            merge_warning(&mut w, pdf_res.document.warning);
+            w
+        };
+        if ctx.is_authenticated() && warning.is_none() && had_page_warning {
+            warning = Some("authenticated page returned with advisory warning".to_string());
+        }
+        let content_bytes = pdf_res.document.content.len();
+        return Ok(FetchOutput {
+            url: url.to_string(),
+            final_url: page.final_url,
+            representation_url,
+            status_code: page.status_code,
+            content_type: page.content_type,
+            title: pdf_res.document.title,
+            content: pdf_res.document.content,
+            content_bytes,
+            strategy: page.strategy,
+            content_outcome: pdf_res.content_outcome,
+            acquired_sha256,
+            escalated: page.escalated,
+            cached: page.cached,
+            truncated: pdf_res.document.truncated,
+            next_offset: pdf_res.document.next_offset,
+            timing_ms: start.elapsed().as_millis() as u64,
+            warning,
+            resources: Vec::new(),
+            tools: Vec::new(),
+            ui_gates: Vec::new(),
+        });
+    }
+
+    let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
     let extract_url = page.extract_base_url.as_ref().unwrap_or(&final_url_parsed);
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
@@ -989,6 +1045,17 @@ pub async fn fetch_html(
             authorized_origin.as_ref(),
         )
         .await?;
+        let final_path = url::Url::parse(&page.final_url)
+            .map(|u| u.path().to_string())
+            .unwrap_or_default();
+        if extract::is_verified_pdf_payload(page.content_type.as_deref(), &final_path, &page.body) {
+            return Err(FetchError::UnsupportedContentType {
+                url: page.final_url,
+                content_type: page.content_type,
+                byte_count: page.body.len(),
+                reason: UnsupportedContentReason::BinaryPayload,
+            });
+        }
         let acquired_sha256 = sha256_hex(&page.body);
         let html = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
         Ok(FetchHtmlResult {

@@ -1,10 +1,12 @@
 pub mod axtree;
 pub mod charset;
+pub mod data;
 pub mod dom;
 pub mod feed;
 pub mod focus;
 pub mod markdown;
 pub mod native_markdown;
+pub mod pdf;
 pub mod resources;
 pub mod transcript;
 pub mod ui_gates;
@@ -248,9 +250,11 @@ fn extract_document_core(
         content_type,
         &inner_opts,
     )?;
+    let is_structured_data =
+        data::detect_data_format(extract_mime(content_type).as_deref()).is_some();
     if options.mode != ExtractMode::Full
         && options.format != OutputFormat::Html
-        && !is_passthrough_non_html(content_type)
+        && (is_structured_data || !is_passthrough_non_html(content_type))
     {
         strip_concealed_unicode(&mut doc.content);
         if let Some(title) = doc.title.as_mut() {
@@ -309,6 +313,10 @@ fn extract_document_parsed_inner(
         if let Some(doc) = youtube::extract_youtube_watch(body, page_url, options) {
             return Ok(doc);
         }
+    }
+
+    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+        return Ok(data::extract_structured_data(body, data_format, options));
     }
 
     if is_passthrough_non_html(content_type) {
@@ -905,6 +913,50 @@ pub fn is_html_content_type(content_type: Option<&str>) -> bool {
     match extract_mime(content_type).as_deref() {
         None => true,
         Some("text/html" | "application/xhtml+xml") => true,
+        Some(_) => false,
+    }
+}
+
+/// Returns true if the leading 1,024 bytes (after optional UTF-8 BOM and ASCII
+/// whitespace) begin with an unambiguous HTML document/tag marker.
+pub fn has_positive_html_prefix(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    let stripped = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let Some(start) = stripped.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    let rest = &stripped[start..];
+    let probe = &rest[..rest.len().min(16)];
+    let lower: Vec<u8> = probe.iter().map(u8::to_ascii_lowercase).collect();
+    lower.starts_with(b"<!doctype html")
+        || lower.starts_with(b"<html")
+        || lower.starts_with(b"<head")
+        || lower.starts_with(b"<body")
+        || lower.starts_with(b"<script")
+        || lower.starts_with(b"<meta")
+}
+
+pub fn url_path_ends_with_pdf(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".pdf")
+}
+
+/// Ordered PDF detection per Milestone 10 §5.1:
+/// requires `%PDF-` magic within the first 1,024 bytes, non-HTML content, and either
+/// `application/pdf` / `application/x-pdf` MIME or (`application/octet-stream`/absent + `.pdf` path).
+pub fn is_verified_pdf_payload(content_type: Option<&str>, url_path: &str, bytes: &[u8]) -> bool {
+    let mime = extract_mime(content_type);
+    if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"))
+        || has_positive_html_prefix(bytes)
+    {
+        return false;
+    }
+    if !crate::artifacts::has_pdf_magic(bytes) {
+        return false;
+    }
+    match mime.as_deref() {
+        Some("application/pdf" | "application/x-pdf") => true,
+        None | Some("application/octet-stream") => url_path_ends_with_pdf(url_path),
         Some(_) => false,
     }
 }

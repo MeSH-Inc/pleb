@@ -1,0 +1,518 @@
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use pleb::context::{RuntimeConfig, RuntimeContext};
+use pleb::extract::pdf::{extract_pdf_supervised_with_timeout, PdfWorkerError};
+use pleb::extract::{ExtractMode, ExtractOptions, OutputFormat};
+use pleb::fetch::{
+    fetch_document, fetch_raw, sanitize_authenticated_error, sha256_hex, ContentOutcome,
+    FetchError, FetchOptions, UnsupportedContentReason,
+};
+use pleb::policy::RenderMode;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct HermeticStateDir(PathBuf);
+
+impl HermeticStateDir {
+    fn new() -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-w2-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for HermeticStateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pdf_escape_literal(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+/// Build a minimal, spec-valid PDF 1.4 containing one page per entry in `pages`.
+fn build_text_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    // 1: Catalog, 2: Pages, 3: Font
+    let page_count = pages.len();
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        page_count
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+
+    for (i, text) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ));
+        let escaped = pdf_escape_literal(text);
+        let stream = format!("BT\n/F1 14 Tf\n72 720 Td\n({escaped}) Tj\nET\n");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            stream.len(),
+            stream
+        ));
+    }
+
+    assemble_pdf(&objects, None)
+}
+
+/// Build a minimal, spec-valid PDF 1.4 with a single page containing only an Image XObject (zero text).
+fn build_image_only_pdf() -> Vec<u8> {
+    let img_data = "ABC";
+    let content = "q\n200 0 0 200 72 500 cm\n/Im0 Do\nQ\n";
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            content.len(),
+            content
+        ),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n{}endstream",
+            img_data.len(),
+            img_data
+        ),
+    ];
+    assemble_pdf(&objects, None)
+}
+
+/// Build a minimal PDF 1.4 carrying an `/Encrypt` dictionary in the trailer.
+fn build_encrypted_pdf() -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+        "<< /Filter /Standard /V 1 /R 2 /O <0000000000000000000000000000000000000000000000000000000000000000> /U <0000000000000000000000000000000000000000000000000000000000000000> /P -4 >>".to_string(),
+    ];
+    let _ = &mut objects;
+    assemble_pdf(
+        &objects,
+        Some("/Encrypt 4 0 R /ID [<0123456789abcdef> <0123456789abcdef>]"),
+    )
+}
+
+fn assemble_pdf(objects: &[String], extra_trailer: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        let obj_num = idx + 1;
+        out.extend_from_slice(format!("{obj_num} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let xref_offset = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    let extra = extra_trailer.unwrap_or("");
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R {extra} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+async fn spawn_fixture_server(
+    routes: Vec<(&'static str, &'static str, Vec<u8>)>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes = std::sync::Arc::new(routes);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = std::sync::Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or(raw_path);
+                if let Some((_, ct, body)) = routes.iter().find(|(p, _, _)| *p == path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn test_ctx(dir: &HermeticStateDir) -> RuntimeContext {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+        use_daemon: false,
+        pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn online_pdf_fetch_extracts_multipage_markdown_supports_section_and_octet_stream_pdf() {
+    let pdf_bytes = build_text_pdf(&[
+        "Executive Summary on Page One",
+        "Architecture Appendix on Page Two",
+    ]);
+    let expected_sha = sha256_hex(&pdf_bytes);
+    let (base, server) = spawn_fixture_server(vec![
+        ("/report.pdf", "application/pdf", pdf_bytes.clone()),
+        (
+            "/download/doc.pdf",
+            "application/octet-stream",
+            pdf_bytes.clone(),
+        ),
+    ])
+    .await;
+
+    let dir = HermeticStateDir::new();
+    let ctx = test_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    };
+
+    let out = fetch_document(&ctx, &format!("{base}/report.pdf"), &opts)
+        .await
+        .expect("valid PDF should extract cleanly");
+    assert_eq!(out.content_outcome, ContentOutcome::Complete);
+    assert_eq!(out.acquired_sha256, expected_sha);
+    assert!(out.content.contains("## Page 1"));
+    assert!(out.content.contains("Executive Summary on Page One"));
+    assert!(out.content.contains("## Page 2"));
+    assert!(out.content.contains("Architecture Appendix on Page Two"));
+
+    let sec_opts = FetchOptions {
+        render: RenderMode::Cronet,
+        extract: ExtractOptions {
+            section: Some("Page 2".to_string()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sec_out = fetch_document(&ctx, &format!("{base}/report.pdf"), &sec_opts)
+        .await
+        .expect("--section Page 2 should succeed");
+    assert!(sec_out.content.contains("## Page 2"));
+    assert!(sec_out
+        .content
+        .contains("Architecture Appendix on Page Two"));
+    assert!(!sec_out.content.contains("Executive Summary on Page One"));
+
+    let octet_out = fetch_document(&ctx, &format!("{base}/download/doc.pdf"), &opts)
+        .await
+        .expect("octet-stream .pdf with valid magic should extract");
+    assert_eq!(octet_out.content_outcome, ContentOutcome::Complete);
+    assert!(octet_out.content.contains("Executive Summary on Page One"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn image_only_pdf_classifies_honestly_online_and_offline() {
+    let scan_pdf = build_image_only_pdf();
+    let (base, server) =
+        spawn_fixture_server(vec![("/scan.pdf", "application/pdf", scan_pdf.clone())]).await;
+
+    let dir = HermeticStateDir::new();
+    let ctx = test_ctx(&dir);
+    let out = fetch_document(
+        &ctx,
+        &format!("{base}/scan.pdf"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("image-only PDF should classify rather than crash");
+    assert_eq!(out.content_outcome, ContentOutcome::ImageOnlyDocument);
+    assert!(
+        out.warning.as_deref().unwrap_or("").contains("image-only"),
+        "expected image-only warning, got: {:?}",
+        out.warning
+    );
+
+    let pdf_file = dir.path().join("scan.pdf");
+    std::fs::write(&pdf_file, &scan_pdf).unwrap();
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "--json",
+            "extract",
+            pdf_file.to_str().unwrap(),
+            "--url",
+            "https://docs.example.com/scan.pdf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(parsed["content_outcome"], "image_only_document");
+    assert_eq!(parsed["acquired_sha256"], sha256_hex(&scan_pdf));
+    assert!(parsed["warning"]
+        .as_str()
+        .unwrap_or("")
+        .contains("image-only"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn encrypted_and_corrupt_pdfs_fail_exit_5_and_sanitize_authenticated_errors() {
+    let enc_pdf = build_encrypted_pdf();
+    let corrupt_pdf = b"%PDF-1.7\nnot a real pdf body\n".to_vec();
+    let (base, server) = spawn_fixture_server(vec![
+        ("/secret.pdf", "application/pdf", enc_pdf),
+        ("/broken.pdf", "application/pdf", corrupt_pdf),
+    ])
+    .await;
+
+    let dir = HermeticStateDir::new();
+    let ctx = test_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    };
+
+    let enc_err = fetch_document(&ctx, &format!("{base}/secret.pdf?token=leak"), &opts)
+        .await
+        .expect_err("encrypted PDF must be rejected");
+    assert_eq!(enc_err.exit_code(), 5);
+    assert!(matches!(
+        enc_err,
+        FetchError::UnsupportedContentType {
+            reason: UnsupportedContentReason::EncryptedPdf,
+            ..
+        }
+    ));
+
+    let sanitized = sanitize_authenticated_error(enc_err);
+    assert_eq!(sanitized.exit_code(), 5);
+    let msg = sanitized.to_string();
+    assert!(!msg.contains("token=leak"));
+    assert!(!msg.contains("secret.pdf"));
+    assert!(msg.contains("encrypted PDF"));
+
+    let bad_err = fetch_document(&ctx, &format!("{base}/broken.pdf"), &opts)
+        .await
+        .expect_err("corrupt PDF must be rejected");
+    assert_eq!(bad_err.exit_code(), 5);
+    assert!(matches!(
+        bad_err,
+        FetchError::UnsupportedContentType {
+            reason: UnsupportedContentReason::PdfParseError,
+            ..
+        }
+    ));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn disguised_html_served_as_application_pdf_routes_to_html() {
+    let html_bytes = b"<!doctype html><html><head><title>Portal Notice</title></head><body><main><h1>Sign in required</h1><p>Please sign in to download the report.</p></main></body></html>".to_vec();
+    let (base, server) =
+        spawn_fixture_server(vec![("/report.pdf", "application/pdf", html_bytes)]).await;
+
+    let dir = HermeticStateDir::new();
+    let ctx = test_ctx(&dir);
+    let out = fetch_document(
+        &ctx,
+        &format!("{base}/report.pdf"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("HTML mislabeled as application/pdf should route to HTML extractor");
+    assert_eq!(out.content_outcome, ContentOutcome::Complete);
+    assert!(out.content.contains("Sign in required"));
+    assert!(out
+        .content
+        .contains("Please sign in to download the report."));
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pdf_worker_timeout_kills_reaps_child_and_releases_semaphore_slot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = HermeticStateDir::new();
+    let sleeper = dir.path().join("fake-slow-pdf-worker.sh");
+    std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pdf_bytes = build_text_pdf(&["Fast follow-up"]);
+    let start = Instant::now();
+    let err = extract_pdf_supervised_with_timeout(
+        &pdf_bytes,
+        &ExtractOptions::default(),
+        Some(&sleeper),
+        Duration::from_millis(120),
+    )
+    .await
+    .expect_err("sleeping worker must time out");
+    assert_eq!(err, PdfWorkerError::Timeout);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "timeout must kill and reap promptly"
+    );
+
+    // Concurrency slot must be released cleanly for subsequent real worker calls.
+    let ok = extract_pdf_supervised_with_timeout(
+        &pdf_bytes,
+        &ExtractOptions::default(),
+        Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("real worker should succeed immediately after timeout cleanup");
+    assert!(ok.document.content.contains("Fast follow-up"));
+}
+
+#[tokio::test]
+async fn structured_data_online_offline_and_raw_passthrough() {
+    let raw_json = br#"{"status":"ok","items":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"}]}"#;
+    let raw_csv = b"service,latency_ms\napi,42\nworker,18\n";
+    let raw_ndjson = b"{\"event\":\"deploy\",\"ok\":true}\n{\"event\":\"verify\",\"ok\":true}\n";
+    let (base, server) = spawn_fixture_server(vec![
+        ("/api/items.json", "application/json", raw_json.to_vec()),
+        ("/api/metrics.csv", "text/csv", raw_csv.to_vec()),
+        (
+            "/api/events.ndjson",
+            "application/x-ndjson",
+            raw_ndjson.to_vec(),
+        ),
+    ])
+    .await;
+
+    let dir = HermeticStateDir::new();
+    let ctx = test_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    };
+
+    let json_out = fetch_document(&ctx, &format!("{base}/api/items.json"), &opts)
+        .await
+        .unwrap();
+    assert!(json_out.content.contains("## Summary"));
+    assert!(json_out.content.contains("| id | name |"));
+    assert!(json_out.content.contains("| 1 | alpha |"));
+
+    // --format raw still preserves exact unmodified JSON bytes.
+    let raw_out = fetch_raw(&ctx, &format!("{base}/api/items.json"), false)
+        .await
+        .unwrap();
+    assert_eq!(raw_out.bytes, raw_json);
+
+    let csv_out = fetch_document(&ctx, &format!("{base}/api/metrics.csv"), &opts)
+        .await
+        .unwrap();
+    assert!(csv_out.content.contains("- Format: CSV"));
+    assert!(csv_out.content.contains("| service | latency_ms |"));
+    assert!(csv_out.content.contains("| api | 42 |"));
+
+    let ndjson_out = fetch_document(&ctx, &format!("{base}/api/events.ndjson"), &opts)
+        .await
+        .unwrap();
+    assert!(ndjson_out.content.contains("- Format: NDJSON"));
+    assert!(ndjson_out.content.contains("| event | ok |"));
+
+    // Offline `pleb extract` infers CSV from file extension without --content-type.
+    let csv_path = dir.path().join("metrics.csv");
+    std::fs::write(&csv_path, raw_csv).unwrap();
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "extract",
+            csv_path.to_str().unwrap(),
+            "--url",
+            "https://data.example.com/metrics.csv",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(stdout.contains("- Format: CSV"));
+    assert!(stdout.contains("| worker | 18 |"));
+
+    // ExtractMode::Full on JSON produces fenced pretty JSON.
+    let full_opts = FetchOptions {
+        render: RenderMode::Cronet,
+        extract: ExtractOptions {
+            mode: ExtractMode::Full,
+            format: OutputFormat::Markdown,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let full_out = fetch_document(&ctx, &format!("{base}/api/items.json"), &full_opts)
+        .await
+        .unwrap();
+    assert!(full_out.content.starts_with("```json\n"));
+    assert!(full_out.content.contains("\"status\": \"ok\""));
+
+    server.abort();
+}

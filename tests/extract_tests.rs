@@ -236,7 +236,10 @@ fn non_html_passthrough_json_and_plain_text() {
     )
     .unwrap();
 
-    assert_eq!(doc.content, json_body);
+    assert!(doc.content.contains("## Summary"));
+    assert!(doc.content.contains("Format: JSON"));
+    assert!(doc.content.contains("<not html>"));
+    assert!(doc.content.contains("1, 2, 3"));
     assert!(doc.title.is_none());
 
     let txt = "Line 1\nLine 2\n| raw | pipe |";
@@ -1533,7 +1536,10 @@ fn adversarial_canary_inverse_false_positives_preserve_valid_content() {
         &ExtractOptions::default(),
     )
     .unwrap();
-    assert_eq!(json_doc.content, api_json);
+    assert!(json_doc.content.contains("## Summary"));
+    assert!(json_doc.content.contains("Format: JSON"));
+    assert!(json_doc.content.contains("| 1 | Not a feed |"));
+    assert!(!json_doc.content.contains("**Feed:**"));
     assert!(json_doc.title.is_none());
 
     // 2. Visible inline styles, normal images, KaTeX inside display:none, regular checkboxes,

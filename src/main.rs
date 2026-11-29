@@ -200,9 +200,9 @@ enum Command {
         /// Origin URL used for link resolution, base href fallback, and metadata
         #[arg(long)]
         url: String,
-        /// MIME Content-Type of the input payload
-        #[arg(long, default_value = "text/html; charset=utf-8")]
-        content_type: String,
+        /// MIME Content-Type of the input payload (inferred from file/URL extension when omitted; defaults to text/html)
+        #[arg(long)]
+        content_type: Option<String>,
         /// Output format (markdown, text, or html)
         #[arg(long, value_enum, default_value_t = OutputFormat::Markdown, ignore_case = true)]
         format: OutputFormat,
@@ -616,6 +616,13 @@ struct AuthStatusJson {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--internal-pdf-extract")
+    {
+        return ExitCode::from(pleb::extract::pdf::run_pdf_worker_stdio() as u8);
+    }
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -1521,21 +1528,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
 
-            if let Some(detected_mime) = pleb::extract::detect_binary_content_with_magic_sniff(
-                Some(&content_type),
-                &raw_bytes,
-                true,
-            ) {
-                return Err(CliError {
-                    message: format!(
-                        "unsupported binary content ({}) in offline extract ({} bytes)",
-                        detected_mime.as_deref().unwrap_or("binary"),
-                        raw_bytes.len()
-                    ),
-                    kind: "unsupported_content_type",
-                    block_reason: None,
-                    exit_code: 5,
-                });
+            let mut content_type = content_type.unwrap_or_else(|| {
+                infer_offline_content_type(input.as_deref(), parsed_url.path()).to_string()
+            });
+            let declared_html = matches!(
+                pleb::extract::extract_mime(Some(&content_type)).as_deref(),
+                Some("text/html" | "application/xhtml+xml")
+            );
+            let sniffed_html = pleb::extract::has_positive_html_prefix(&raw_bytes);
+            if sniffed_html && !declared_html {
+                content_type = "text/html; charset=utf-8".to_string();
             }
 
             let start = std::time::Instant::now();
@@ -1551,27 +1553,74 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 section,
                 offset,
             };
-            let initial_opts = pleb::extract::ExtractOptions {
-                max_bytes: None,
-                focus: None,
-                section: None,
-                offset: 0,
-                ..extract_opts.clone()
-            };
-            let mut doc = pleb::extract::extract_document_bytes(
-                &raw_bytes,
-                &parsed_url,
-                Some(&content_type),
-                &initial_opts,
-            )
-            .map_err(|e| CliError::runtime("extract_error", e))?;
 
-            pleb::extract::finalize_extracted_document(
-                &mut doc,
-                &extract_opts,
-                resources == ResourcePolicy::Manifest,
-                tools == ToolPolicy::Manifest,
-            );
+            let (doc, content_outcome) = if !declared_html
+                && !sniffed_html
+                && pleb::extract::is_verified_pdf_payload(
+                    Some(&content_type),
+                    parsed_url.path(),
+                    &raw_bytes,
+                ) {
+                let pdf_res = pleb::extract::pdf::extract_pdf_supervised(
+                    &raw_bytes,
+                    &extract_opts,
+                    config.pdf_worker_executable.as_deref(),
+                )
+                .await
+                .map_err(|worker_err| {
+                    let reason = worker_err.into_unsupported_reason();
+                    CliError {
+                        message: format!(
+                            "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
+                            raw_bytes.len()
+                        ),
+                        kind: "unsupported_content_type",
+                        block_reason: None,
+                        exit_code: 5,
+                    }
+                })?;
+                (pdf_res.document, pdf_res.content_outcome)
+            } else {
+                if let Some(detected_mime) = pleb::extract::detect_binary_content_with_magic_sniff(
+                    Some(&content_type),
+                    &raw_bytes,
+                    true,
+                ) {
+                    return Err(CliError {
+                        message: format!(
+                            "unsupported binary content ({}) in offline extract ({} bytes)",
+                            detected_mime.as_deref().unwrap_or("binary"),
+                            raw_bytes.len()
+                        ),
+                        kind: "unsupported_content_type",
+                        block_reason: None,
+                        exit_code: 5,
+                    });
+                }
+
+                let initial_opts = pleb::extract::ExtractOptions {
+                    max_bytes: None,
+                    focus: None,
+                    section: None,
+                    offset: 0,
+                    ..extract_opts.clone()
+                };
+                let mut doc = pleb::extract::extract_document_bytes(
+                    &raw_bytes,
+                    &parsed_url,
+                    Some(&content_type),
+                    &initial_opts,
+                )
+                .map_err(|e| CliError::runtime("extract_error", e))?;
+
+                pleb::extract::finalize_extracted_document(
+                    &mut doc,
+                    &extract_opts,
+                    resources == ResourcePolicy::Manifest,
+                    tools == ToolPolicy::Manifest,
+                );
+                (doc, fetch::ContentOutcome::Complete)
+            };
             let timing_ms = start.elapsed().as_millis() as u64;
             let content_bytes = doc.content.len();
 
@@ -1582,7 +1631,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     title: doc.title.as_deref(),
                     content: (!metadata_only).then_some(doc.content.as_str()),
                     content_bytes,
-                    content_outcome: fetch::ContentOutcome::Complete,
+                    content_outcome,
                     acquired_sha256: &acquired_sha256,
                     truncated: doc.truncated,
                     next_offset: doc.next_offset,
@@ -2738,6 +2787,27 @@ fn write_cli_output_file(path: &Path, bytes: &[u8], private_atomic: bool) -> Res
     } else {
         std::fs::write(path, bytes).map_err(|e| CliError::runtime("io_error", e))
     }
+}
+
+fn infer_offline_content_type(input: Option<&Path>, url_path: &str) -> &'static str {
+    let ext = input
+        .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
+        .flatten()
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => return "application/pdf",
+        Some("json") => return "application/json",
+        Some("ndjson" | "jsonl") => return "application/x-ndjson",
+        Some("csv") => return "text/csv",
+        Some("tsv") => return "text/tab-separated-values",
+        Some("md" | "markdown") => return "text/markdown; charset=utf-8",
+        Some("txt") => return "text/plain; charset=utf-8",
+        _ => {}
+    }
+    if pleb::extract::url_path_ends_with_pdf(url_path) {
+        return "application/pdf";
+    }
+    "text/html; charset=utf-8"
 }
 
 fn emit_cli_error(err: &CliError, json: bool) {

@@ -185,11 +185,13 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
         .content
         .contains(&format!("[Guide]({base}/docs/sub/guide?v=1)")));
 
-    // 3. JSON passes through unmodified.
+    // 3. JSON projects into structured Markdown.
     let json_doc = fetch_document(&ctx, &format!("{base}/data.json"), &cronet_opts)
         .await
         .unwrap();
-    assert_eq!(json_doc.content, r#"{"ok":true,"count":42}"#);
+    assert!(json_doc.content.contains("## Summary"));
+    assert!(json_doc.content.contains("| count | 42 |"));
+    assert!(json_doc.content.contains("| ok | true |"));
     assert!(json_doc.title.is_none());
 
     // 4. 403 returns FetchError::Blocked with exit code 2.
@@ -296,7 +298,9 @@ async fn fetch_concurrent_requests_and_clean_teardown() {
     );
 
     assert_eq!(r1.unwrap().status_code, 200);
-    assert_eq!(r2.unwrap().content, r#"{"ok":true,"count":42}"#);
+    let r2_doc = r2.unwrap();
+    assert!(r2_doc.content.contains("| count | 42 |"));
+    assert!(r2_doc.content.contains("| ok | true |"));
     assert!(r3.unwrap().final_url.ends_with("/docs/sub/entry"));
     assert!(r4.unwrap().content.contains("<svg"));
 

@@ -31,11 +31,13 @@ anyhow = "1.0"
 base64 = "0.22"
 thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
 ego-tree = "0.11"
 flate2 = "1.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 htmd = "0.5"
 idna = "1"
+pdf_oxide = { version = "0.3", default-features = false }
 psl = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip", "brotli", "deflate", "socks", "json", "cookies"] }
 ring = "0.17"
