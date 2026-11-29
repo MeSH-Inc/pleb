@@ -1106,7 +1106,9 @@ dependencies = [
  "flate2",
  "futures-util",
  "htmd",
+ "idna",
  "libc",
+ "psl",
  "reqwest",
  "ring",
  "robotstxt",
@@ -1161,6 +1163,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "psl"
+version = "2.1.267"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41badd9c120917987e15fc27477d50af1a0b906c856ac270ea7bcaf4f04fb0b1"
+dependencies = [
+ "psl-types",
 ]
 
 [[package]]

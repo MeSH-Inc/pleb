@@ -11,6 +11,8 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{compiler_fence, Ordering};
 
+pub mod storage_state;
+
 use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
 
 pub const MAX_SECRET_BYTES: usize = 4096;
@@ -44,7 +46,23 @@ fn zeroize_string(s: &mut str) {
     zeroize_bytes(bytes);
 }
 
-struct ZeroizingBytes(Vec<u8>);
+pub(crate) struct ZeroizingBytes(pub(crate) Vec<u8>);
+
+impl ZeroizingBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED_BYTES]")
+    }
+}
 
 impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
