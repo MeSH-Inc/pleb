@@ -180,7 +180,7 @@ pub fn classify_response_with_headers(
         };
 
         let lower = body.to_ascii_lowercase();
-        if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len()) {
+        if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len(), true) {
             return ResponseClassification::Challenge { status, reason };
         }
         if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed) {
@@ -288,10 +288,24 @@ fn detect_challenge_lower(lower: &str) -> Option<String> {
 }
 
 pub fn detect_interstitial_challenge(body: &str) -> Option<String> {
-    detect_interstitial_challenge_lower(&body.to_ascii_lowercase(), body.len())
+    let lower = body.to_ascii_lowercase();
+    if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len(), false) {
+        return Some(reason);
+    }
+    if body.len() >= 50_000 && body.len() <= 2_000_000 {
+        let small_prose = dom::ParsedHtml::parse(body).text_metrics().prose_bytes < 600;
+        if small_prose {
+            return detect_interstitial_challenge_lower(&lower, body.len(), true);
+        }
+    }
+    None
 }
 
-fn detect_interstitial_challenge_lower(lower: &str, body_len: usize) -> Option<String> {
+fn detect_interstitial_challenge_lower(
+    lower: &str,
+    body_len: usize,
+    prose_verified_small: bool,
+) -> Option<String> {
     if lower.contains("just a moment")
         && (lower.contains("performing security verification")
             || lower.contains("checking your browser")
@@ -299,7 +313,7 @@ fn detect_interstitial_challenge_lower(lower: &str, body_len: usize) -> Option<S
     {
         return Some("Cloudflare challenge interstitial".to_string());
     }
-    if lower.contains("captcha-delivery.com") && body_len < 50_000 {
+    if lower.contains("captcha-delivery.com") && (prose_verified_small || body_len < 50_000) {
         return Some("DataDome interstitial".to_string());
     }
     let has_human_gate = lower.contains("prove your humanity")
@@ -312,7 +326,7 @@ fn detect_interstitial_challenge_lower(lower: &str, body_len: usize) -> Option<S
         || lower.contains("bot")
         || lower.contains("real person")
         || lower.contains("security check");
-    if has_human_gate && has_challenge_ctx && body_len < 100_000 {
+    if has_human_gate && has_challenge_ctx && (prose_verified_small || body_len < 100_000) {
         return Some("Bot verification challenge interstitial".to_string());
     }
     None
@@ -368,4 +382,50 @@ fn detect_js_shell_with_parsed_lower(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_bundle_human_challenge_classifies_while_long_article_stays_ok() {
+        let padding = "x".repeat(120_000);
+        let challenge_html = format!(
+            "<!doctype html><html><head><title>Forum - Prove your humanity</title><style>/*{padding}*/</style></head>\
+             <body><main><h1>Prove your humanity</h1><p>We are committed to safety. Not for bots. Complete the challenge below.</p></main></body></html>"
+        );
+        let mut parsed = None;
+        let cls = classify_response_with_headers(
+            200,
+            true,
+            Some("https://forum.example.com/r/rust/"),
+            Some("https://forum.example.com/r/rust/"),
+            &challenge_html,
+            &DiagnosticHeaders::default(),
+            &mut parsed,
+        );
+        assert!(matches!(cls, ResponseClassification::Challenge { .. }));
+        assert!(detect_interstitial_challenge(&challenge_html).is_some());
+
+        let article_prose = "Modern anti-bot engineering compares cryptographic attestation against interactive challenges. ".repeat(15);
+        let article_html = format!(
+            "<!doctype html><html><head><title>Anti-bot Engineering</title><style>/*{padding}*/</style></head>\
+             <body><main><article><h1>Why Sites Ask You to Prove Your Humanity</h1>\
+             <p>When a site displays a complete the challenge below prompt for bots, engineers inspect the response.</p>\
+             <p>{article_prose}</p></article></main></body></html>"
+        );
+        let mut parsed_art = None;
+        let cls_art = classify_response_with_headers(
+            200,
+            true,
+            Some("https://blog.example.com/anti-bot"),
+            Some("https://blog.example.com/anti-bot"),
+            &article_html,
+            &DiagnosticHeaders::default(),
+            &mut parsed_art,
+        );
+        assert!(matches!(cls_art, ResponseClassification::Ok));
+        assert!(detect_interstitial_challenge(&article_html).is_none());
+    }
 }
