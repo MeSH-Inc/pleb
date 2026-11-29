@@ -20,9 +20,21 @@ pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_PDF_WORKERS: usize = 2;
 
 const MAX_WORKER_HEADER_BYTES: usize = 16 * 1024;
-const MAX_WORKER_RESPONSE_BYTES: usize = MAX_PDF_TEXT_BYTES + 256 * 1024;
+const MAX_WORKER_META_BYTES: usize = 64 * 1024;
 const MAX_OUTLINE_ITEMS: usize = 64;
 const MAX_OUTLINE_DEPTH: usize = 3;
+
+const WORKER_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "PLEB_TEST_PDF_WORKER_SLEEP_MS",
+];
 
 static PDF_WORKER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
@@ -35,6 +47,7 @@ fn worker_semaphore() -> &'static Arc<Semaphore> {
 pub enum PdfWarningKind {
     OutputTruncated,
     PageCapExceeded,
+    PartialPageErrors,
     ImageOnly,
     NoExtractableText,
 }
@@ -47,6 +60,9 @@ impl PdfWarningKind {
             }
             Self::PageCapExceeded => {
                 "PDF page count exceeded the 200-page extraction cap; remaining pages were omitted"
+            }
+            Self::PartialPageErrors => {
+                "one or more PDF pages could not be decoded and were omitted"
             }
             Self::ImageOnly => {
                 "PDF appears to be image-only (scanned) with zero extractable text; use --stage or --format raw --output <path>"
@@ -92,12 +108,10 @@ struct PdfWorkerRequestHeader {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PdfWorkerResponse {
+struct PdfWorkerResponseMeta {
     ok: bool,
     #[serde(default)]
     error: Option<PdfWorkerError>,
-    #[serde(default)]
-    content: String,
     #[serde(default)]
     page_count: usize,
     #[serde(default)]
@@ -108,6 +122,12 @@ struct PdfWorkerResponse {
     outcome: Option<ContentOutcome>,
     #[serde(default)]
     warning_kind: Option<PdfWarningKind>,
+}
+
+#[derive(Debug)]
+struct PdfWorkerResponse {
+    meta: PdfWorkerResponseMeta,
+    content: String,
 }
 
 #[derive(Debug, Clone)]
@@ -124,11 +144,6 @@ pub fn resolve_pdf_worker_executable(override_exe: Option<&Path>) -> Result<Path
             return Ok(path.to_path_buf());
         }
     }
-    if let Some(path) = std::env::var_os("PLEB_PDF_WORKER_EXECUTABLE") {
-        if !path.is_empty() {
-            return Ok(PathBuf::from(path));
-        }
-    }
     let exe = std::env::current_exe().context("failed to resolve current executable")?;
     if exe
         .parent()
@@ -136,7 +151,7 @@ pub fn resolve_pdf_worker_executable(override_exe: Option<&Path>) -> Result<Path
         .is_some_and(|name| name == "deps")
     {
         bail!(
-            "refusing to spawn Cargo test binary {} as PDF worker; set RuntimeConfig::pdf_worker_executable or PLEB_PDF_WORKER_EXECUTABLE",
+            "refusing to spawn Cargo test binary {} as PDF worker; set RuntimeConfig::pdf_worker_executable",
             exe.display()
         );
     }
@@ -182,92 +197,140 @@ pub async fn extract_pdf_supervised_with_timeout(
         max_text_bytes: MAX_PDF_TEXT_BYTES,
     };
     let header_bytes = serde_json::to_vec(&req_header).map_err(|_| PdfWorkerError::WorkerFailed)?;
+    let pdf_owned = pdf_bytes.to_vec();
 
-    let mut cmd = Command::new(&exe);
-    crate::auth::scrub_sensitive_env(cmd.as_std_mut());
-    cmd.arg("--internal-pdf-extract")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    // A dedicated supervisor task owns BOTH the child handle and the concurrency permit
+    // through kill + reap, so caller cancellation cannot release semaphore capacity
+    // before the child OS process terminates and is reaped.
+    let (mut res_tx, res_rx) =
+        tokio::sync::oneshot::channel::<std::result::Result<PdfWorkerResponse, PdfWorkerError>>();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let deadline = tokio::time::Instant::now() + timeout;
 
-    let mut child = cmd.spawn().map_err(|_| PdfWorkerError::WorkerFailed)?;
-
-    let mut stdin = child.stdin.take().ok_or(PdfWorkerError::WorkerFailed)?;
-    let mut stdout = child.stdout.take().ok_or(PdfWorkerError::WorkerFailed)?;
-
-    let io_fut = async {
-        let header_len =
-            u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
-        let pdf_len = u32::try_from(pdf_bytes.len()).map_err(|_| PdfWorkerError::ParseError)?;
-
-        let write_fut = async {
-            stdin.write_all(&header_len.to_be_bytes()).await?;
-            stdin.write_all(&header_bytes).await?;
-            stdin.write_all(&pdf_len.to_be_bytes()).await?;
-            stdin.write_all(pdf_bytes).await?;
-            stdin.flush().await?;
-            drop(stdin);
-            Ok::<(), std::io::Error>(())
-        };
-        let read_fut = async {
-            let mut len_buf = [0u8; 4];
-            stdout.read_exact(&mut len_buf).await?;
-            let resp_len = u32::from_be_bytes(len_buf) as usize;
-            if resp_len == 0 || resp_len > MAX_WORKER_RESPONSE_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "PDF worker response frame exceeded bounds",
-                ));
+        let mut cmd = Command::new(&exe);
+        cmd.env_clear();
+        for key in WORKER_ENV_ALLOWLIST {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
             }
-            let mut resp_buf = vec![0u8; resp_len];
-            stdout.read_exact(&mut resp_buf).await?;
-            Ok::<Vec<u8>, std::io::Error>(resp_buf)
-        };
+        }
+        cmd.arg("--internal-pdf-extract")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
-        let (write_res, read_res) = tokio::join!(write_fut, read_fut);
-        // Ignore broken-pipe write errors when the worker exited early with a structured error.
-        let resp_buf = match read_res {
-            Ok(buf) => buf,
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             Err(_) => {
-                let _ = write_res;
-                return Err(PdfWorkerError::WorkerFailed);
+                let _ = res_tx.send(Err(PdfWorkerError::WorkerFailed));
+                return;
             }
         };
-        let _ = write_res;
-        let resp: PdfWorkerResponse =
-            serde_json::from_slice(&resp_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
-        Ok(resp)
-    };
 
-    let worker_res = match tokio::time::timeout(timeout, io_fut).await {
-        Ok(res) => res,
-        Err(_) => {
+        let Some(mut stdin) = child.stdin.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            drop(permit);
-            return Err(PdfWorkerError::Timeout);
-        }
-    };
-
-    // Always reap the child cleanly before releasing the concurrency semaphore slot.
-    let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(st)) => Some(st),
-        _ => {
+            let _ = res_tx.send(Err(PdfWorkerError::WorkerFailed));
+            return;
+        };
+        let Some(mut stdout) = child.stdout.take() else {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            None
-        }
-    };
-    drop(permit);
+            let _ = res_tx.send(Err(PdfWorkerError::WorkerFailed));
+            return;
+        };
 
-    let resp = worker_res?;
-    if !resp.ok {
-        return Err(resp.error.unwrap_or(PdfWorkerError::ParseError));
-    }
-    if status.is_none_or(|st| !st.success()) {
-        return Err(PdfWorkerError::WorkerFailed);
-    }
+        let run_worker = async {
+            let header_len =
+                u32::try_from(header_bytes.len()).map_err(|_| PdfWorkerError::WorkerFailed)?;
+            let pdf_len = u32::try_from(pdf_owned.len()).map_err(|_| PdfWorkerError::ParseError)?;
+
+            let write_fut = async {
+                stdin.write_all(&header_len.to_be_bytes()).await?;
+                stdin.write_all(&header_bytes).await?;
+                stdin.write_all(&pdf_len.to_be_bytes()).await?;
+                stdin.write_all(&pdf_owned).await?;
+                stdin.flush().await?;
+                drop(stdin);
+                Ok::<(), std::io::Error>(())
+            };
+            let read_fut = async {
+                let mut len_buf = [0u8; 4];
+                stdout.read_exact(&mut len_buf).await?;
+                let meta_len = u32::from_be_bytes(len_buf) as usize;
+                if meta_len == 0 || meta_len > MAX_WORKER_META_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "PDF worker metadata frame exceeded bounds",
+                    ));
+                }
+                let mut meta_buf = vec![0u8; meta_len];
+                stdout.read_exact(&mut meta_buf).await?;
+
+                stdout.read_exact(&mut len_buf).await?;
+                let body_len = u32::from_be_bytes(len_buf) as usize;
+                if body_len > MAX_PDF_TEXT_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "PDF worker content frame exceeded bounds",
+                    ));
+                }
+                let mut body_buf = vec![0u8; body_len];
+                if body_len > 0 {
+                    stdout.read_exact(&mut body_buf).await?;
+                }
+                Ok::<(Vec<u8>, Vec<u8>), std::io::Error>((meta_buf, body_buf))
+            };
+
+            let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+            let _ = write_res;
+            let (meta_buf, body_buf) = read_res.map_err(|_| PdfWorkerError::WorkerFailed)?;
+            let meta: PdfWorkerResponseMeta =
+                serde_json::from_slice(&meta_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
+            let content = String::from_utf8(body_buf).map_err(|_| PdfWorkerError::WorkerFailed)?;
+            Ok(PdfWorkerResponse { meta, content })
+        };
+
+        let outcome = tokio::select! {
+            biased;
+            _ = res_tx.closed() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return;
+            }
+            res = tokio::time::timeout_at(deadline, async {
+                let resp = run_worker.await?;
+                let status = child.wait().await.map_err(|_| PdfWorkerError::WorkerFailed)?;
+                if !resp.meta.ok {
+                    return Err(resp.meta.error.unwrap_or(PdfWorkerError::ParseError));
+                }
+                if !status.success() {
+                    return Err(PdfWorkerError::WorkerFailed);
+                }
+                Ok(resp)
+            }) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        Err(PdfWorkerError::Timeout)
+                    }
+                }
+            }
+        };
+
+        // Ensure child is always reaped on error paths before releasing `_permit`.
+        if outcome.is_err() && child.try_wait().ok().flatten().is_none() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        let _ = res_tx.send(outcome);
+    });
+
+    let resp = res_rx.await.map_err(|_| PdfWorkerError::WorkerFailed)??;
 
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = resp
@@ -283,9 +346,9 @@ pub async fn extract_pdf_supervised_with_timeout(
     let mut doc = ExtractedDocument {
         title: None,
         content: raw_content,
-        truncated: resp.truncated,
+        truncated: resp.meta.truncated,
         next_offset: None,
-        warning: resp.warning_kind.map(|w| w.message().to_string()),
+        warning: resp.meta.warning_kind.map(|w| w.message().to_string()),
         resources: Vec::new(),
         tools: Vec::new(),
         ui_gates: Vec::new(),
@@ -301,9 +364,9 @@ pub async fn extract_pdf_supervised_with_timeout(
 
     Ok(PdfExtractionResult {
         document: doc,
-        content_outcome: resp.outcome.unwrap_or(ContentOutcome::Complete),
-        warning_kind: resp.warning_kind,
-        page_count: resp.page_count,
+        content_outcome: resp.meta.outcome.unwrap_or(ContentOutcome::Complete),
+        warning_kind: resp.meta.warning_kind,
+        page_count: resp.meta.page_count,
     })
 }
 
@@ -327,19 +390,6 @@ pub fn run_pdf_worker_stdio() -> i32 {
         0
     } else {
         1
-    }
-}
-
-fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
-    PdfWorkerResponse {
-        ok: false,
-        error: Some(err),
-        content: String::new(),
-        page_count: 0,
-        extracted_text_chars: 0,
-        truncated: false,
-        outcome: None,
-        warning_kind: None,
     }
 }
 
@@ -396,12 +446,31 @@ fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>
     Ok((req, pdf_bytes))
 }
 
+fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
+    PdfWorkerResponse {
+        meta: PdfWorkerResponseMeta {
+            ok: false,
+            error: Some(err),
+            page_count: 0,
+            extracted_text_chars: 0,
+            truncated: false,
+            outcome: None,
+            warning_kind: None,
+        },
+        content: String::new(),
+    }
+}
+
 fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
-    let encoded = serde_json::to_vec(resp)?;
-    let len = u32::try_from(encoded.len())?;
+    let encoded_meta = serde_json::to_vec(&resp.meta)?;
+    let meta_len = u32::try_from(encoded_meta.len())?;
+    let content_bytes = resp.content.as_bytes();
+    let content_len = u32::try_from(content_bytes.len())?;
     let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&len.to_be_bytes())?;
-    stdout.write_all(&encoded)?;
+    stdout.write_all(&meta_len.to_be_bytes())?;
+    stdout.write_all(&encoded_meta)?;
+    stdout.write_all(&content_len.to_be_bytes())?;
+    stdout.write_all(content_bytes)?;
     stdout.flush()?;
     Ok(())
 }
@@ -532,12 +601,14 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     }
 
     let conv_opts = pdf_oxide::converters::ConversionOptions {
-        strip_running_headers_footers: true,
+        strip_running_headers_footers: false,
         include_images: false,
+        reading_order_mode: pdf_oxide::converters::ReadingOrderMode::ColumnAware,
         ..pdf_oxide::converters::ConversionOptions::default()
     };
 
     let mut extracted_text_chars = 0usize;
+    let mut failed_pages = 0usize;
 
     for page_idx in 0..pages_to_inspect {
         let raw_page = if is_md {
@@ -548,8 +619,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         let page_text = match raw_page {
             Ok(s) => s,
             Err(_) => {
-                // Skip individual unreadable page only if other pages succeed;
-                // if page 0 fails completely on a 1-page doc we handle below.
+                failed_pages += 1;
                 if page_count <= 1 {
                     return error_response(PdfWorkerError::ParseError);
                 }
@@ -589,11 +659,17 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         out.push_str(&page_block);
     }
 
-    let all_pages_inspected = page_count <= max_pages && !truncated;
+    if extracted_text_chars == 0 && failed_pages > 0 {
+        return error_response(PdfWorkerError::ParseError);
+    }
+
+    let all_pages_inspected = page_count <= max_pages && !truncated && failed_pages == 0;
     let outcome = if extracted_text_chars > 0 {
         if warning_kind.is_none() && page_count > max_pages {
             truncated = true;
             warning_kind = Some(PdfWarningKind::PageCapExceeded);
+        } else if warning_kind.is_none() && failed_pages > 0 {
+            warning_kind = Some(PdfWarningKind::PartialPageErrors);
         }
         ContentOutcome::Complete
     } else if all_pages_inspected {
@@ -609,19 +685,26 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             ContentOutcome::IncompleteShell
         }
     } else {
-        warning_kind = Some(PdfWarningKind::NoExtractableText);
+        if page_count > max_pages {
+            truncated = true;
+            warning_kind = Some(PdfWarningKind::PageCapExceeded);
+        } else {
+            warning_kind = Some(PdfWarningKind::NoExtractableText);
+        }
         ContentOutcome::IncompleteShell
     };
 
     PdfWorkerResponse {
-        ok: true,
-        error: None,
+        meta: PdfWorkerResponseMeta {
+            ok: true,
+            error: None,
+            page_count,
+            extracted_text_chars,
+            truncated,
+            outcome: Some(outcome),
+            warning_kind,
+        },
         content: out.trim_end().to_string(),
-        page_count,
-        extracted_text_chars,
-        truncated,
-        outcome: Some(outcome),
-        warning_kind,
     }
 }
 

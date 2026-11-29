@@ -235,19 +235,34 @@ impl ContentOutcome {
     }
 }
 
+fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "pdf" => Some("application/pdf"),
+        "json" => Some("application/json"),
+        "ndjson" | "jsonl" => Some("application/x-ndjson"),
+        "csv" => Some("text/csv"),
+        "tsv" => Some("text/tab-separated-values"),
+        "md" | "markdown" => Some("text/markdown; charset=utf-8"),
+        "txt" => Some("text/plain; charset=utf-8"),
+        _ => None,
+    }
+}
+
 /// Infer an offline extraction MIME type from a lowercase file extension or URL path.
 pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
-    match ext {
-        Some("pdf") => "application/pdf",
-        Some("json") => "application/json",
-        Some("ndjson" | "jsonl") => "application/x-ndjson",
-        Some("csv") => "text/csv",
-        Some("tsv") => "text/tab-separated-values",
-        Some("md" | "markdown") => "text/markdown; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        _ if extract::url_path_ends_with_pdf(url_path) => "application/pdf",
-        _ => "text/html; charset=utf-8",
+    if let Some(mime) = ext.and_then(mime_for_known_extension) {
+        return mime;
     }
+    let path_ext = url_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
+    if let Some(mime) = path_ext.as_deref().and_then(mime_for_known_extension) {
+        return mime;
+    }
+    "text/html; charset=utf-8"
 }
 
 /// Result of offline byte extraction shared by `pleb extract` and MCP `pleb_extract`.
@@ -1125,7 +1140,18 @@ async fn extract_and_finalize_page(
     } else {
         merge_warning(&mut warning, page.capture_meta.reveal_warning);
     }
-    merge_warning(&mut warning, extracted.warning.take());
+    if ctx.is_authenticated() {
+        if extracted.warning.take().is_some() {
+            let safe_msg = if options.extract.section.is_some() {
+                "requested section was not found in authenticated document"
+            } else {
+                "authenticated extraction completed with advisory warning"
+            };
+            merge_warning(&mut warning, Some(safe_msg.to_string()));
+        }
+    } else {
+        merge_warning(&mut warning, extracted.warning.take());
+    }
     if needs_enrichment {
         let missing_resources = enrich_document_resources(
             ctx,
@@ -1158,7 +1184,18 @@ async fn extract_and_finalize_page(
             false,
             append_tools_manifest,
         );
-        merge_warning(&mut warning, extracted.warning.take());
+        if ctx.is_authenticated() {
+            if extracted.warning.take().is_some() {
+                let safe_msg = if options.extract.section.is_some() {
+                    "requested section was not found in authenticated document"
+                } else {
+                    "authenticated extraction completed with advisory warning"
+                };
+                merge_warning(&mut warning, Some(safe_msg.to_string()));
+            }
+        } else {
+            merge_warning(&mut warning, extracted.warning.take());
+        }
     }
 
     let content_bytes = extracted.content.len();

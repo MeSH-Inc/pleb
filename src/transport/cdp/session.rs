@@ -1747,6 +1747,7 @@ impl CdpSession {
     }
 
     async fn wait_for_selector(&mut self, selector: &str) -> Result<()> {
+        let mut consecutive_server_errors = 0u8;
         loop {
             let doc_reply = self
                 .call_typed::<_, GetDocumentReply>(
@@ -1777,6 +1778,7 @@ impl CdpSession {
                     .await?;
                 match query_reply {
                     RpcCallOutcome::Ok(res) => {
+                        consecutive_server_errors = 0;
                         if let Some(err_msg) = res.error.filter(|s| !s.is_empty()) {
                             return Err(cdp_err(
                                 TransportErrorKind::InvalidSelector,
@@ -1788,13 +1790,15 @@ impl CdpSession {
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
-                        if err.message.contains("DOM Error while querying") {
+                        consecutive_server_errors = consecutive_server_errors.saturating_add(1);
+                        let syntax_invalid = scraper::Selector::parse(selector).is_err();
+                        if syntax_invalid || consecutive_server_errors >= 2 {
                             return Err(cdp_err(
                                 TransportErrorKind::InvalidSelector,
                                 format!("invalid CSS selector {selector:?}: {}", err.message),
                             ));
                         }
-                        // Otherwise transient stale node id; retry DOM.getDocument next tick.
+                        // Single transient stale node id; retry DOM.getDocument next tick.
                     }
                     RpcCallOutcome::RpcErr(err) => {
                         return Err(rpc_failure_err(

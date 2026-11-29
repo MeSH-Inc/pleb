@@ -498,28 +498,38 @@ fn adversarial_zero_untyped_error_matches_in_transport_and_daemon() {
         ".to_string().contains(",
         ".to_string().starts_with(",
         ".to_string().ends_with(",
+        ".message.contains(",
+        ".message.starts_with(",
         "err.starts_with(",
         "error.starts_with(",
         "msg.starts_with(",
     ];
-    let mut violations = Vec::new();
-    for dir in dirs {
-        for entry in std::fs::read_dir(&dir).unwrap() {
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+    let mut rs_files = Vec::new();
+    for dir in dirs {
+        collect_rs_files(&dir, &mut rs_files);
+    }
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let non_test = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        for (idx, line) in non_test.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
                 continue;
             }
-            let src = std::fs::read_to_string(&path).unwrap();
-            let non_test = src.split("#[cfg(test)]").next().unwrap_or(&src);
-            for (idx, line) in non_test.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                for pat in forbidden {
-                    if trimmed.contains(pat) {
-                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
-                    }
+            for pat in forbidden {
+                if trimmed.contains(pat) {
+                    violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
                 }
             }
         }

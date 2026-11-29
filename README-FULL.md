@@ -187,18 +187,18 @@ CLI / Library Call
   │     • Select initial transport (Cronet vs. CEF via rules + site-cache.json)
   │
   ├─► Transport Layer (src/transport/ & src/daemon/)
-  │     • Unix-socket daemon (daemon.sock, protocol 5) or --no-daemon in-process
+  │     • Unix-socket daemon (daemon.sock, protocol 6) or --no-daemon in-process
   │     • Primary HTTP: Cronet (Chromium 154) or reqwest fallback
   │     • Classify response -> auto-escalate blocks / JS shells to CEF v6-meta
   │     • Follow advertised Markdown mirrors / optional <path>.md negotiation
   │
   ├─► Extraction & Indexing (src/extract/)
   │     • Charset decode (UTF-8/UTF-16 BOM, WHATWG Windows-1252)
-  │     • Dispatch native Markdown, RSS/Atom/JSON Feed, YouTube, VTT/SRT, or HTML
+  │     • Dispatch native Markdown, supervised PDF, JSON/NDJSON/CSV/TSV, feeds, YouTube, VTT/SRT, or HTML
   │     • Single-parse O(N) DOM pruning, signal rescue, and salience indexing
   │     • URL hygiene, Markdown compaction, fence-safe --max-bytes truncation
   │
-  └─► Selective Resource Staging & Output (src/artifacts.rs, src/fetch.rs)
+  └─► Selective Resource Staging & Output (src/artifacts.rs, src/fetch/)
         • Zero-fetch stderr resource cue & JSON resources array by default
         • Optional transcript inline / content-addressed artifact staging (0o600)
         • Emit Markdown, text, HTML, raw bytes, JSON, or streaming JSONL

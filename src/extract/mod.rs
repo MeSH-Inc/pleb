@@ -173,6 +173,18 @@ pub fn extract_document_bytes(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
+    let mime = extract_mime(content_type);
+    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+        if options.format == OutputFormat::Axtree {
+            bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
+        }
+        return Ok(data::extract_structured_data_bytes(
+            body,
+            content_type,
+            data_format,
+            options,
+        ));
+    }
     let decoded = decode_text_bytes(body, content_type);
     extract_document(&decoded, page_url, content_type, options)
 }
@@ -305,6 +317,10 @@ fn extract_document_parsed_inner(
         return feed::extract_feed(body, page_url, mime.as_deref(), options);
     }
 
+    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+        return Ok(data::extract_structured_data(body, data_format, options));
+    }
+
     if transcript::is_transcript_document(mime.as_deref(), body) {
         return transcript::extract_transcript(body, options);
     }
@@ -313,10 +329,6 @@ fn extract_document_parsed_inner(
         if let Some(doc) = youtube::extract_youtube_watch(body, page_url, options) {
             return Ok(doc);
         }
-    }
-
-    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
-        return Ok(data::extract_structured_data(body, data_format, options));
     }
 
     if is_passthrough_non_html(content_type) {
@@ -575,6 +587,7 @@ pub fn detect_binary_content_with_magic_sniff(
         let is_binary_mime = matches!(
             m.as_str(),
             "application/pdf"
+                | "application/x-pdf"
                 | "application/octet-stream"
                 | "application/zip"
                 | "application/gzip"

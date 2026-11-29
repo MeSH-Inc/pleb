@@ -843,25 +843,59 @@ fn slice_unicode_chars(s: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars + 4));
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        if matches!(ch, '\n' | '\r') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn json_serialized_mcp_text_len(text: &str) -> usize {
+    // Reserve worst-case JSON-RPC 2.0 envelope + id + newline overhead (256 bytes)
+    // on top of the exact JSON-encoded tool_ok text string.
+    const RPC_ENVELOPE_OVERHEAD: usize = 256;
+    serde_json::to_string(text)
+        .map(|s| s.len())
+        .unwrap_or(text.len())
+        .saturating_add(RPC_ENVELOPE_OVERHEAD)
+}
+
 fn format_mcp_batch_output(
     items: &[BatchItemResult],
     max_chars_per_url: usize,
     metadata_only: bool,
 ) -> String {
     let total = items.len();
-    let mut headers: Vec<String> = Vec::with_capacity(total);
-    let mut bodies: Vec<Option<String>> = Vec::with_capacity(total);
+    let mut base_headers: Vec<String> = Vec::with_capacity(total);
+    let mut raw_bodies: Vec<Option<String>> = Vec::with_capacity(total);
+    let mut orig_next_offsets: Vec<Option<usize>> = Vec::with_capacity(total);
+    let mut start_offsets: Vec<usize> = Vec::with_capacity(total);
 
     for (idx, item) in items.iter().enumerate() {
         let ordinal = idx + 1;
         match item {
             BatchItemResult::Success(s) => {
-                let mut hdr = format!("---\n## [{ordinal}/{total}] {}\n", s.url);
+                let mut hdr = format!(
+                    "---\n## [{ordinal}/{total}] {}\n",
+                    clamp_meta_field(&s.url, 256)
+                );
                 if let Some(ref title) = s.title {
-                    hdr.push_str(&format!("Title: {title}\n"));
+                    hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
                 }
                 if s.final_url != s.url {
-                    hdr.push_str(&format!("Final-URL: {}\n", s.final_url));
+                    hdr.push_str(&format!(
+                        "Final-URL: {}\n",
+                        clamp_meta_field(&s.final_url, 256)
+                    ));
                 }
                 let cached_part = if s.cached { " | Cached: true" } else { "" };
                 hdr.push_str(&format!(
@@ -869,73 +903,135 @@ fn format_mcp_batch_output(
                     s.status_code, s.strategy, cached_part, s.content_bytes, s.timing_ms
                 ));
                 if let Some(ref warning) = s.warning {
-                    hdr.push_str(&format!("Warning: {warning}\n"));
+                    hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
                 }
-                if let Some(next_offset) = s.next_offset {
-                    hdr.push_str(&format!("Next-Offset: {next_offset}\n"));
-                }
-                headers.push(hdr);
+                base_headers.push(hdr);
+                orig_next_offsets.push(s.next_offset);
+                // Estimate start offset when extraction returned next_offset on a slice.
+                let delivered_len = s.content.as_deref().map_or(s.content_bytes, str::len);
+                start_offsets.push(
+                    s.next_offset
+                        .map(|n| n.saturating_sub(delivered_len))
+                        .unwrap_or(0),
+                );
                 if metadata_only {
-                    bodies.push(None);
+                    raw_bodies.push(None);
                 } else {
-                    let raw = s.content.as_deref().unwrap_or("");
-                    let (sliced, _) = slice_unicode_chars(raw, max_chars_per_url);
-                    bodies.push(Some(sliced));
+                    raw_bodies.push(Some(s.content.clone().unwrap_or_default()));
                 }
             }
             BatchItemResult::Failure(f) => {
                 let hdr = format!(
                     "---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})\n",
-                    f.url, f.error, f.kind, f.exit_code
+                    clamp_meta_field(&f.url, 256),
+                    clamp_meta_field(&f.error, 240),
+                    f.kind,
+                    f.exit_code
                 );
-                headers.push(hdr);
-                bodies.push(None);
+                base_headers.push(hdr);
+                orig_next_offsets.push(None);
+                start_offsets.push(0);
+                raw_bodies.push(None);
             }
         }
     }
 
     let summary = format!("Batch Results: {total} URL(s)\n\n");
-    let header_bytes: usize = summary.len() + headers.iter().map(|h| h.len() + 2).sum::<usize>();
-    let success_body_count = bodies.iter().filter(|b| b.is_some()).count();
+    let success_body_count = raw_bodies.iter().filter(|b| b.is_some()).count();
 
-    // Reserve full metadata for all N items upfront; cap remaining wire budget evenly across bodies.
-    let available_body_bytes = MAX_MCP_BATCH_RESPONSE_BYTES.saturating_sub(header_bytes);
-    let total_body_bytes: usize = bodies
-        .iter()
-        .filter_map(|b| b.as_deref().map(str::len))
-        .sum();
-    let per_body_byte_cap = if total_body_bytes > available_body_bytes && success_body_count > 0 {
-        Some(available_body_bytes / success_body_count)
-    } else {
-        None
-    };
+    let assemble = |per_body_byte_cap: Option<usize>| -> String {
+        let mut out = String::new();
+        out.push_str(&summary);
+        for idx in 0..total {
+            out.push_str(&base_headers[idx]);
+            let mut rendered_body: Option<String> = None;
+            let mut further_shortened = false;
+            let mut delivered_source_bytes = 0usize;
 
-    let mut out =
-        String::with_capacity((header_bytes + total_body_bytes).min(MAX_MCP_BATCH_RESPONSE_BYTES));
-    out.push_str(&summary);
-    for (hdr, body_opt) in headers.into_iter().zip(bodies) {
-        out.push_str(&hdr);
-        if let Some(body) = body_opt {
-            if !body.is_empty() {
-                out.push('\n');
-                if let Some(cap) = per_body_byte_cap {
-                    let (trimmed, _) = crate::extract::truncate_utf8(&body, cap);
-                    out.push_str(&trimmed);
-                } else {
-                    out.push_str(&body);
+            if let Some(ref raw) = raw_bodies[idx] {
+                let (sliced, char_trunc) = slice_unicode_chars(raw, max_chars_per_url);
+                if char_trunc {
+                    further_shortened = true;
                 }
+                let final_body = if let Some(cap) = per_body_byte_cap {
+                    if cap == 0 {
+                        further_shortened = true;
+                        String::new()
+                    } else if sliced.len() > cap {
+                        further_shortened = true;
+                        let (trimmed, _) = crate::extract::truncate_utf8(&sliced, cap);
+                        trimmed
+                    } else {
+                        sliced
+                    }
+                } else {
+                    sliced
+                };
+                // Compute how many bytes of `raw` were actually delivered before truncation marker.
+                let delivered_prefix = final_body
+                    .split("\n\n[... truncated")
+                    .next()
+                    .unwrap_or(&final_body);
+                delivered_source_bytes = delivered_prefix.len().min(raw.len());
+                if !final_body.is_empty() {
+                    rendered_body = Some(final_body);
+                }
+            }
+
+            if further_shortened {
+                if delivered_source_bytes > 0 {
+                    let next_off = start_offsets[idx].saturating_add(delivered_source_bytes);
+                    out.push_str(&format!("Next-Offset: {next_off}\n"));
+                }
+            } else if let Some(next_off) = orig_next_offsets[idx] {
+                out.push_str(&format!("Next-Offset: {next_off}\n"));
+            }
+
+            if let Some(body) = rendered_body {
+                out.push('\n');
+                out.push_str(&body);
                 out.push('\n');
             }
+            out.push('\n');
         }
-        out.push('\n');
+        out.trim_end().to_string()
+    };
+
+    let candidate = assemble(None);
+    if json_serialized_mcp_text_len(&candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return candidate;
     }
 
-    if out.len() > MAX_MCP_BATCH_RESPONSE_BYTES {
-        let (clamped, _) = crate::extract::truncate_utf8(&out, MAX_MCP_BATCH_RESPONSE_BYTES);
-        clamped
-    } else {
-        out.trim_end().to_string()
+    if let Some(mut hi) = MAX_MCP_BATCH_RESPONSE_BYTES.checked_div(success_body_count) {
+        // Binary-search the largest per-body byte cap whose serialized JSON-RPC envelope fits within 256 KiB.
+        let mut lo = 0usize;
+        let mut best = assemble(Some(0));
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let attempt = assemble(Some(mid));
+            if json_serialized_mcp_text_len(&attempt) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+                best = attempt;
+                lo = mid.saturating_add(1);
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if json_serialized_mcp_text_len(&best) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            return best;
+        }
     }
+
+    let mut fallback = assemble(Some(0));
+    while json_serialized_mcp_text_len(&fallback) > MAX_MCP_BATCH_RESPONSE_BYTES
+        && !fallback.is_empty()
+    {
+        let next_len = fallback.len().saturating_sub(256);
+        let (clamped, _) = crate::extract::truncate_utf8(&fallback, next_len);
+        fallback = clamped;
+    }
+    fallback
 }
 
 async fn call_extract(
@@ -1004,30 +1100,51 @@ async fn call_extract(
 
     validate_extract_projection_params(format, focus.is_some(), section.is_some(), offset)?;
 
-    let (raw_bytes, inferred_ext): (Vec<u8>, Option<String>) = if let Some(text) = inline_content {
+    let (raw_bytes, initial_content_type): (Vec<u8>, String) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
             return Err(RpcError::invalid_params(format!(
                 "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
             )));
         }
         let bytes = text.into_bytes();
-        if crate::artifacts::has_pdf_magic(&bytes) {
+        let ct = explicit_ct.clone().unwrap_or_else(|| {
+            fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
+        });
+        let trimmed_inline = bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&bytes)
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|i| &bytes[i..])
+            .unwrap_or(&[]);
+        let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
+        let is_textual_with_embedded_marker = !starts_with_pdf
+            && (crate::extract::has_positive_html_prefix(&bytes)
+                || explicit_ct
+                    .as_deref()
+                    .and_then(|raw| crate::extract::extract_mime(Some(raw)))
+                    .is_some_and(|m| {
+                        !matches!(m.as_str(), "application/pdf" | "application/x-pdf")
+                    })
+                || trimmed_inline.starts_with(b"{")
+                || trimmed_inline.starts_with(b"["));
+        if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(&bytes) {
             return Err(RpcError::invalid_params(
                 "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
             ));
         }
-        (bytes, None)
+        (bytes, ct)
     } else {
         let raw_ref = artifact_ref.expect("checked XOR above");
         let (basename, ext) = resolve_confined_artifact_basename(&ctx.config.state_dir, &raw_ref)?;
-        let read_limit = artifact_read_limit(explicit_ct.as_deref(), ext.as_deref());
-        let bytes = read_confined_artifact_bytes(&ctx.config.state_dir, &basename, read_limit)?;
-        (bytes, ext)
+        read_confined_artifact_bytes_and_type(
+            &ctx.config.state_dir,
+            &basename,
+            ext.as_deref(),
+            explicit_ct.as_deref(),
+            parsed_url.path(),
+        )?
     };
-
-    let initial_content_type = explicit_ct.unwrap_or_else(|| {
-        fetch::infer_offline_content_type(inferred_ext.as_deref(), parsed_url.path()).to_string()
-    });
     let extract_opts = ExtractOptions {
         format,
         mode,
@@ -1130,21 +1247,48 @@ fn validate_extract_projection_params(
     Ok(())
 }
 
-fn artifact_read_limit(explicit_ct: Option<&str>, ext: Option<&str>) -> usize {
-    let mime = crate::extract::extract_mime(explicit_ct);
-    if matches!(
-        mime.as_deref(),
+fn resolve_artifact_type_and_limit(
+    prefix: &[u8],
+    explicit_ct: Option<&str>,
+    ext: Option<&str>,
+    url_path: &str,
+) -> (String, usize) {
+    let explicit_mime = crate::extract::extract_mime(explicit_ct);
+    let inferred = fetch::infer_offline_content_type(ext, url_path);
+    let is_octet_or_none = matches!(
+        explicit_mime.as_deref(),
+        None | Some("application/octet-stream")
+    );
+    let is_pdf_magic = !crate::extract::has_positive_html_prefix(prefix)
+        && crate::artifacts::has_pdf_magic(prefix);
+
+    let effective_ct = if is_pdf_magic
+        && (matches!(
+            explicit_mime.as_deref(),
+            Some("application/pdf" | "application/x-pdf")
+        ) || (is_octet_or_none
+            && (ext == Some("pdf") || crate::extract::url_path_ends_with_pdf(url_path))))
+    {
+        "application/pdf".to_string()
+    } else if let Some(ct) = explicit_ct {
+        ct.to_string()
+    } else {
+        inferred.to_string()
+    };
+
+    let eff_mime = crate::extract::extract_mime(Some(&effective_ct));
+    let limit = if matches!(
+        eff_mime.as_deref(),
         Some("application/pdf" | "application/x-pdf")
-    ) || ext == Some("pdf")
+    ) || (is_pdf_magic && is_octet_or_none)
     {
         crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES
-    } else if crate::extract::data::detect_data_format(mime.as_deref()).is_some()
-        || matches!(ext, Some("json" | "ndjson" | "jsonl" | "csv" | "tsv"))
-    {
+    } else if crate::extract::data::detect_data_format(eff_mime.as_deref()).is_some() {
         crate::extract::data::MAX_DATA_EXTRACT_BYTES
     } else {
         crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES
-    }
+    };
+    (effective_ct, limit)
 }
 
 fn resolve_confined_artifact_basename(
@@ -1205,11 +1349,13 @@ fn resolve_confined_artifact_basename(
 }
 
 #[cfg(unix)]
-fn read_confined_artifact_bytes(
+fn read_confined_artifact_bytes_and_type(
     state_dir: &Path,
     basename: &str,
-    limit: usize,
-) -> std::result::Result<Vec<u8>, RpcError> {
+    ext: Option<&str>,
+    explicit_ct: Option<&str>,
+    url_path: &str,
+) -> std::result::Result<(Vec<u8>, String), RpcError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
@@ -1273,7 +1419,7 @@ fn read_confined_artifact_bytes(
         ));
     }
     // Wrap immediately in File so the FD is always closed on any error return.
-    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+    let mut file = unsafe { std::fs::File::from_raw_fd(file_fd) };
 
     let mut file_stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(file_fd, &mut file_stat) } != 0 {
@@ -1284,15 +1430,22 @@ fn read_confined_artifact_bytes(
     if (file_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
         || file_stat.st_uid != current_uid
         || file_stat.st_nlink != 1
-        || (file_stat.st_mode & 0o077) != 0
+        || (file_stat.st_mode & 0o177) != 0
     {
         return Err(RpcError::invalid_params(
-            "staged artifact failed confinement checks (must be owner-only regular file with nlink=1 and 0600 mode)",
+            "staged artifact failed confinement checks (must be owner-only non-executable regular file with nlink=1 and 0600/0400 mode)",
         ));
     }
 
+    // Read a bounded 1024-byte prefix from the verified FD to determine exact type & limit once.
     let mut buf = Vec::new();
-    file.take((limit as u64).saturating_add(1))
+    (&mut file)
+        .take(1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
+    let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
+    let remaining_limit = limit.saturating_sub(buf.len());
+    file.take((remaining_limit as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
     if buf.len() > limit {
@@ -1300,15 +1453,17 @@ fn read_confined_artifact_bytes(
             "staged artifact exceeded {limit} byte extraction limit"
         )));
     }
-    Ok(buf)
+    Ok((buf, effective_ct))
 }
 
 #[cfg(not(unix))]
-fn read_confined_artifact_bytes(
+fn read_confined_artifact_bytes_and_type(
     state_dir: &Path,
     basename: &str,
-    limit: usize,
-) -> std::result::Result<Vec<u8>, RpcError> {
+    ext: Option<&str>,
+    explicit_ct: Option<&str>,
+    url_path: &str,
+) -> std::result::Result<(Vec<u8>, String), RpcError> {
     let target = state_dir.join("artifacts").join(basename);
     let meta = std::fs::symlink_metadata(&target)
         .map_err(|_| RpcError::invalid_params("staged artifact not found"))?;
@@ -1317,10 +1472,16 @@ fn read_confined_artifact_bytes(
             "staged artifact must be a regular file",
         ));
     }
-    let file = std::fs::File::open(&target)
+    let mut file = std::fs::File::open(&target)
         .map_err(|e| RpcError::invalid_params(format!("failed opening staged artifact: {e}")))?;
     let mut buf = Vec::new();
-    file.take((limit as u64).saturating_add(1))
+    (&mut file)
+        .take(1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
+    let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
+    let remaining_limit = limit.saturating_sub(buf.len());
+    file.take((remaining_limit as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
     if buf.len() > limit {
@@ -1328,7 +1489,7 @@ fn read_confined_artifact_bytes(
             "staged artifact exceeded {limit} byte extraction limit"
         )));
     }
-    Ok(buf)
+    Ok((buf, effective_ct))
 }
 
 async fn call_search(

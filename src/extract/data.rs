@@ -45,6 +45,7 @@ impl DataFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataWarningKind {
     MalformedFallback,
+    PartialMalformedSkipped,
     OutputTruncated,
     InputTooLarge,
 }
@@ -54,6 +55,10 @@ impl DataWarningKind {
         match self {
             Self::MalformedFallback => format!(
                 "malformed {} payload; returning bounded raw excerpt",
+                format.label()
+            ),
+            Self::PartialMalformedSkipped => format!(
+                "some {} records were malformed and skipped",
                 format.label()
             ),
             Self::OutputTruncated => format!(
@@ -98,6 +103,7 @@ struct BoundedWriter {
     buf: String,
     limit: usize,
     truncated: bool,
+    structural_truncated: bool,
 }
 
 impl BoundedWriter {
@@ -106,7 +112,16 @@ impl BoundedWriter {
             buf: String::new(),
             limit,
             truncated: false,
+            structural_truncated: false,
         }
+    }
+
+    fn mark_structural_truncation(&mut self) {
+        self.structural_truncated = true;
+    }
+
+    fn any_truncated(&self) -> bool {
+        self.truncated || self.structural_truncated
     }
 
     fn is_full(&self) -> bool {
@@ -219,17 +234,78 @@ fn escape_text_cell(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_string()
 }
 
-fn escape_html_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn escape_html_bounded(raw: &str, budget: usize) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len().min(budget));
     for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
+        let escaped: &str = match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => {
+                let mut tmp = [0u8; 4];
+                let s = ch.encode_utf8(&mut tmp);
+                if out.len().saturating_add(s.len()) > budget {
+                    return (out, true);
+                }
+                out.push_str(s);
+                continue;
+            }
+        };
+        if out.len().saturating_add(escaped.len()) > budget {
+            return (out, true);
+        }
+        out.push_str(escaped);
+    }
+    (out, false)
+}
+
+struct BoundedIoWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedIoWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            truncated: false,
         }
     }
-    out
+}
+
+impl std::io::Write for BoundedIoWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let rem = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= rem {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            self.buf.extend_from_slice(&data[..rem]);
+            self.truncated = true;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "bounded writer limit reached",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pretty_json_bounded(val: &Value, max_bytes: usize) -> (String, bool) {
+    let mut w = BoundedIoWriter::new(max_bytes);
+    let _ = serde_json::to_writer_pretty(&mut w, val);
+    let mut bytes = w.buf;
+    // Trim any incomplete trailing UTF-8 sequence created at the byte boundary.
+    while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
+        bytes.pop();
+    }
+    let text = String::from_utf8(bytes).unwrap_or_default();
+    (text, w.truncated)
 }
 
 fn scalar_summary(val: &Value) -> String {
@@ -307,7 +383,11 @@ fn render_malformed_fallback(
     let truncated = cut < body.len();
 
     let content = match options.format {
-        OutputFormat::Html => format!("<pre><code>{}</code></pre>", escape_html_text(excerpt)),
+        OutputFormat::Html => {
+            let budget = MAX_DATA_OUTPUT_BYTES.saturating_sub("<pre><code></code></pre>".len());
+            let (escaped, _) = escape_html_bounded(excerpt, budget);
+            format!("<pre><code>{escaped}</code></pre>")
+        }
         OutputFormat::Text => excerpt.to_string(),
         OutputFormat::Markdown => {
             let (fenced, _) =
@@ -341,11 +421,13 @@ fn render_full_mode(
     input_too_large: bool,
 ) -> ExtractedDocument {
     let pretty_buf: String;
+    let mut pretty_truncated = false;
     let source = match format {
         DataFormat::Json => {
             if let Ok(val) = serde_json::from_str::<Value>(body) {
-                pretty_buf =
-                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| body.to_string());
+                let (rendered, trunc) = pretty_json_bounded(&val, MAX_DATA_OUTPUT_BYTES);
+                pretty_buf = rendered;
+                pretty_truncated = trunc;
                 pretty_buf.as_str()
             } else {
                 return render_malformed_fallback(
@@ -361,15 +443,10 @@ fn render_full_mode(
 
     let (content, mut truncated) = match options.format {
         OutputFormat::Html => {
-            let escaped = escape_html_text(source);
             let overhead = "<pre><code></code></pre>".len();
             let budget = MAX_DATA_OUTPUT_BYTES.saturating_sub(overhead);
-            if escaped.len() > budget {
-                let cut = floor_char_boundary(&escaped, budget);
-                (format!("<pre><code>{}</code></pre>", &escaped[..cut]), true)
-            } else {
-                (format!("<pre><code>{escaped}</code></pre>"), false)
-            }
+            let (escaped, html_trunc) = escape_html_bounded(source, budget);
+            (format!("<pre><code>{escaped}</code></pre>"), html_trunc)
         }
         OutputFormat::Text => {
             if source.len() > MAX_DATA_OUTPUT_BYTES {
@@ -385,7 +462,7 @@ fn render_full_mode(
         OutputFormat::Raw | OutputFormat::Axtree => (source.to_string(), false),
     };
 
-    truncated |= input_too_large;
+    truncated |= pretty_truncated || input_too_large;
     let warning = if input_too_large {
         Some(DataWarningKind::InputTooLarge.message(format))
     } else if truncated {
@@ -586,12 +663,23 @@ fn write_json_array(
                         .collect()
                 })
                 .collect();
+            if arr.len() > MAX_DATA_TABLE_ROWS {
+                w.mark_structural_truncation();
+            }
             if is_md {
                 write_md_table(w, &cols, &rows, arr.len());
             } else {
                 write_text_table(w, &cols, &rows, arr.len());
             }
             return;
+        }
+        if arr.len() > MAX_DATA_TABLE_ROWS
+            || obj_refs
+                .iter()
+                .take(MAX_DATA_TABLE_ROWS)
+                .any(|m| m.len() > MAX_DATA_TOP_KEYS)
+        {
+            w.mark_structural_truncation();
         }
         let records: Vec<Vec<(String, String)>> = obj_refs
             .iter()
@@ -629,17 +717,20 @@ fn write_json_array(
             ));
         }
     }
-    if arr.len() > MAX_DATA_TABLE_ROWS && !w.is_full() {
-        let note = if is_md {
-            format!(
-                "\n_Showing {} of {} items._",
-                MAX_DATA_TABLE_ROWS,
-                arr.len()
-            )
-        } else {
-            format!("[Showing {} of {} items]", MAX_DATA_TABLE_ROWS, arr.len())
-        };
-        w.push_line(&note);
+    if arr.len() > MAX_DATA_TABLE_ROWS {
+        w.mark_structural_truncation();
+        if !w.is_full() {
+            let note = if is_md {
+                format!(
+                    "\n_Showing {} of {} items._",
+                    MAX_DATA_TABLE_ROWS,
+                    arr.len()
+                )
+            } else {
+                format!("[Showing {} of {} items]", MAX_DATA_TABLE_ROWS, arr.len())
+            };
+            w.push_line(&note);
+        }
     }
 }
 
@@ -655,6 +746,7 @@ fn write_json_object(
         return;
     }
     if depth >= MAX_DATA_NESTING_DEPTH {
+        w.mark_structural_truncation();
         w.push_line(&format!(
             "{}{{{} keys; max nesting depth reached}}{}",
             if is_md { "_" } else { "" },
@@ -726,13 +818,16 @@ fn write_json_object(
         w.push_line("");
     }
 
-    if map.len() > MAX_DATA_TOP_KEYS && !w.is_full() {
-        let note = if is_md {
-            format!("_Showing {} of {} keys._", MAX_DATA_TOP_KEYS, map.len())
-        } else {
-            format!("[Showing {} of {} keys]", MAX_DATA_TOP_KEYS, map.len())
-        };
-        w.push_line(&note);
+    if map.len() > MAX_DATA_TOP_KEYS {
+        w.mark_structural_truncation();
+        if !w.is_full() {
+            let note = if is_md {
+                format!("_Showing {} of {} keys._", MAX_DATA_TOP_KEYS, map.len())
+            } else {
+                format!("[Showing {} of {} keys]", MAX_DATA_TOP_KEYS, map.len())
+            };
+            w.push_line(&note);
+        }
     }
 }
 
@@ -816,7 +911,7 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
         }
     }
 
-    let truncated = w.truncated || input_too_large;
+    let truncated = w.any_truncated() || input_too_large;
     let warning = if input_too_large {
         Some(DataWarningKind::InputTooLarge.message(DataFormat::Json))
     } else if w.truncated {
@@ -903,11 +998,11 @@ fn project_ndjson(
         w.push_line(&note);
     }
 
-    let truncated = w.truncated || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
+    let truncated = w.any_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
     let warning = if input_too_large {
         Some(DataWarningKind::InputTooLarge.message(DataFormat::Ndjson))
     } else if bad_lines > 0 {
-        Some(DataWarningKind::MalformedFallback.message(DataFormat::Ndjson))
+        Some(DataWarningKind::PartialMalformedSkipped.message(DataFormat::Ndjson))
     } else if w.truncated {
         Some(DataWarningKind::OutputTruncated.message(DataFormat::Ndjson))
     } else {
@@ -943,19 +1038,24 @@ fn project_delimited(
         .has_headers(true)
         .from_reader(body.as_bytes());
 
-    let headers: Vec<String> = match reader.headers() {
-        Ok(hdr) => hdr
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let t = s.trim();
-                if t.is_empty() {
-                    format!("col_{}", i + 1)
-                } else {
-                    truncate_chars(t, 128)
-                }
-            })
-            .collect(),
+    let (mut headers, mut total_cols): (Vec<String>, usize) = match reader.headers() {
+        Ok(hdr) => {
+            let count = hdr.len();
+            let sample = hdr
+                .iter()
+                .take(MAX_DATA_TOP_KEYS)
+                .enumerate()
+                .map(|(i, s)| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        format!("col_{}", i + 1)
+                    } else {
+                        truncate_chars(t, 128)
+                    }
+                })
+                .collect();
+            (sample, count)
+        }
         Err(_) => {
             return render_malformed_fallback(
                 body,
@@ -969,11 +1069,23 @@ fn project_delimited(
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows = 0usize;
     let mut had_parse_error = false;
+    let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
     for rec in reader.records() {
         match rec {
             Ok(r) => {
                 total_rows += 1;
+                if r.len() > total_cols {
+                    total_cols = r.len();
+                }
+                if r.len() > MAX_DATA_TOP_KEYS {
+                    dropped_extra_cols = true;
+                }
                 if rows.len() < MAX_DATA_TABLE_ROWS {
+                    let kept_len = r.len().min(MAX_DATA_TOP_KEYS);
+                    while headers.len() < kept_len {
+                        let next_idx = headers.len() + 1;
+                        headers.push(format!("col_{next_idx}"));
+                    }
                     rows.push(
                         r.iter()
                             .take(MAX_DATA_TOP_KEYS)
@@ -1000,19 +1112,19 @@ fn project_delimited(
 
     let is_md = options.format == OutputFormat::Markdown;
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
-    let wide = headers.len() > MAX_DATA_TABLE_COLS;
+    let wide = total_cols > MAX_DATA_TABLE_COLS;
 
     if is_md {
         w.push_line("## Summary");
         w.push_line("");
         w.push_line(&format!("- Format: {}", format.label()));
-        w.push_line(&format!("- Columns: {}", headers.len()));
+        w.push_line(&format!("- Columns: {total_cols}"));
         w.push_line(&format!("- Rows: {total_rows}"));
         w.push_line("");
     } else {
         w.push_line("[Summary]");
         w.push_line(&format!("Format: {}", format.label()));
-        w.push_line(&format!("Columns: {}", headers.len()));
+        w.push_line(&format!("Columns: {total_cols}"));
         w.push_line(&format!("Rows: {total_rows}"));
         w.push_line("");
     }
@@ -1059,11 +1171,14 @@ fn project_delimited(
         write_text_table(&mut w, &headers, &rows, total_rows);
     }
 
-    let truncated = w.truncated || input_too_large || total_rows > MAX_DATA_TABLE_ROWS;
+    let truncated = w.any_truncated()
+        || input_too_large
+        || total_rows > MAX_DATA_TABLE_ROWS
+        || dropped_extra_cols;
     let warning = if input_too_large {
         Some(DataWarningKind::InputTooLarge.message(format))
     } else if had_parse_error {
-        Some(DataWarningKind::MalformedFallback.message(format))
+        Some(DataWarningKind::PartialMalformedSkipped.message(format))
     } else if w.truncated {
         Some(DataWarningKind::OutputTruncated.message(format))
     } else {
@@ -1094,7 +1209,33 @@ pub fn extract_structured_data(
     } else {
         body
     };
+    extract_structured_data_slice(slice, format, options, input_too_large)
+}
 
+/// Apply `MAX_DATA_EXTRACT_BYTES` BEFORE UTF-8/charset decoding so oversized
+/// structured payloads never allocate a full decoded `String`.
+pub fn extract_structured_data_bytes(
+    raw_bytes: &[u8],
+    content_type: Option<&str>,
+    format: DataFormat,
+    options: &ExtractOptions,
+) -> ExtractedDocument {
+    let input_too_large = raw_bytes.len() > MAX_DATA_EXTRACT_BYTES;
+    let bounded = if input_too_large {
+        &raw_bytes[..MAX_DATA_EXTRACT_BYTES]
+    } else {
+        raw_bytes
+    };
+    let decoded = crate::extract::decode_text_bytes(bounded, content_type);
+    extract_structured_data_slice(&decoded, format, options, input_too_large)
+}
+
+fn extract_structured_data_slice(
+    slice: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+    input_too_large: bool,
+) -> ExtractedDocument {
     if options.format == OutputFormat::Html || options.mode == ExtractMode::Full {
         return render_full_mode(slice, format, options, input_too_large);
     }

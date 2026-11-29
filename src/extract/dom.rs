@@ -241,6 +241,9 @@ impl ParsedHtml {
     }
 
     pub fn effective_base_url(&self, page_url: &Url) -> Url {
+        if page_url.as_str() == super::url::OFFLINE_NO_BASE_URL {
+            return page_url.clone();
+        }
         self.base_href()
             .and_then(|href| page_url.join(&href).ok())
             .filter(|u| matches!(u.scheme(), "http" | "https"))
