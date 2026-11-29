@@ -516,3 +516,156 @@ async fn structured_data_online_offline_and_raw_passthrough() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel() {
+    // 1. Structural truncation: 201-item JSON array reports truncated == true.
+    let items_201: Vec<serde_json::Value> = (0..201)
+        .map(|i| serde_json::json!({"id": i, "name": format!("row_{i}")}))
+        .collect();
+    let json_201 = serde_json::to_string(&items_201).unwrap();
+    let doc_201 = pleb::extract::data::extract_structured_data(
+        &json_201,
+        pleb::extract::data::DataFormat::Json,
+        &ExtractOptions::default(),
+    );
+    assert!(
+        doc_201.truncated,
+        "201-item JSON array capped at 200 rows must report truncated=true"
+    );
+
+    // 2. Declared CSV headed "WEBVTT" stays CSV (does not get hijacked by transcript sniffing).
+    let webvtt_csv = "WEBVTT\nalpha\nbeta\n";
+    let csv_doc = pleb::extract::extract_document(
+        webvtt_csv,
+        &url::Url::parse("https://data.example.com/captions.csv").unwrap(),
+        Some("text/csv"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        csv_doc.content.contains("- Format: CSV") && csv_doc.content.contains("alpha"),
+        "declared text/csv starting with WEBVTT must remain CSV, got:\n{}",
+        csv_doc.content
+    );
+
+    // 3. Plain text declared application/x-pdf fails offline extract with exit 5.
+    let cli_xpdf = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "--json",
+            "extract",
+            "-",
+            "--url",
+            "https://example.com/fake",
+            "--content-type",
+            "application/x-pdf",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut child = cli_xpdf;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"plain text masquerading as x-pdf")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        let err_json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err_json["kind"], "unsupported_content_type");
+    }
+
+    // 4. Authenticated JSON fetch with missing --section must NEVER leak document key headings in warning.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret_json =
+        br#"{"SECRET_AUDIT_KEY_999":{"nested":"confidential"},"PUBLIC_SECTION":{"ok":true}}"#
+            .to_vec();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = secret_json.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    let jar_json = r#"{"cookies":[{"name":"sid","value":"secret","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}],"origins":[]}"#;
+    let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
+    let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(jar_json.as_bytes(), pin)
+        .unwrap();
+    let auth_ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+    let auth_out = fetch_document(
+        &auth_ctx,
+        &format!("http://localhost:{}/secret.json", addr.port()),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            extract: ExtractOptions {
+                section: Some("NonExistentSection".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let warn = auth_out.warning.as_deref().unwrap_or("");
+    assert!(
+        !warn.contains("SECRET_AUDIT_KEY_999"),
+        "authenticated --section miss warning must never leak JSON keys: {warn}"
+    );
+    assert!(
+        warn.contains("requested section was not found"),
+        "expected allowlisted section warning, got: {warn}"
+    );
+    server.abort();
+
+    // 5. Dropping a slow PDF worker future cancels, kills/reaps the child, and still lets subsequent PDFs run.
+    let pdf = build_text_pdf(&["Cancel Recovery OK"]);
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
+    let extract_opts = ExtractOptions::default();
+    let cancelled_fut = pleb::extract::pdf::extract_pdf_supervised_with_timeout(
+        &pdf,
+        &extract_opts,
+        Some(exe),
+        Duration::from_secs(10),
+    );
+    tokio::select! {
+        _ = cancelled_fut => {}
+        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    // Subsequent 2 concurrent PDF extractions must succeed cleanly (no leaked semaphore permits).
+    let (r1, r2) = tokio::join!(
+        pleb::extract::pdf::extract_pdf_supervised(&pdf, &extract_opts, Some(exe)),
+        pleb::extract::pdf::extract_pdf_supervised(&pdf, &extract_opts, Some(exe)),
+    );
+    assert!(r1.unwrap().document.content.contains("Cancel Recovery OK"));
+    assert!(r2.unwrap().document.content.contains("Cancel Recovery OK"));
+}

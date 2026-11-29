@@ -565,3 +565,221 @@ async fn robots_recheck_blocks_cached_hit_corrupt_entry_recovers_and_auth_bypass
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let no_cache_hits = Arc::new(AtomicUsize::new(0));
+    let priv_redir_hits = Arc::new(AtomicUsize::new(0));
+    let conflict_hits = Arc::new(AtomicUsize::new(0));
+
+    let nc_c = Arc::clone(&no_cache_hits);
+    let pr_c = Arc::clone(&priv_redir_hits);
+    let cf_c = Arc::clone(&conflict_hits);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let nc_c = Arc::clone(&nc_c);
+            let pr_c = Arc::clone(&pr_c);
+            let cf_c = Arc::clone(&cf_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let inm = req.lines().skip(1).find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("if-none-match")
+                        .then(|| v.trim().to_string())
+                });
+
+                match path {
+                    "/must-revalidate" => {
+                        let hit = nc_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit >= 2 && inm.as_deref() == Some("\"etag-nc\"") {
+                            // 304 deliberately omits Cache-Control: stored `no-cache` MUST remain active!
+                            let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"etag-nc\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = b"<html><body><main><h1>NC</h1><p>Always revalidate content.</p></main></body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-cache\r\nETag: \"etag-nc\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    }
+                    "/private-redirect" => {
+                        let resp = "HTTP/1.1 302 Found\r\nCache-Control: private\r\nLocation: /clean-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/clean-final" => {
+                        pr_c.fetch_add(1, Ordering::SeqCst);
+                        let body = b"<html><body><main><h1>Final</h1><p>Clean final after private redirect.</p></main></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    "/conflicting-max-age" => {
+                        cf_c.fetch_add(1, Ordering::SeqCst);
+                        let body = b"<html><body><main><h1>Conflict</h1><p>Conflicting max-age.</p></main></body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: max-age=60, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    let ctx = cache_ctx(&dir);
+    let opts = FetchOptions {
+        render: RenderMode::Cronet,
+        ..Default::default()
+    };
+
+    // 1. 200 with Cache-Control: no-cache + ETag -> 2nd read sends 304 (omitting CC) -> 3rd read MUST STILL hit origin!
+    let nc_url = format!("http://127.0.0.1:{}/must-revalidate", addr.port());
+    let r1 = fetch_document(&ctx, &nc_url, &opts).await.unwrap();
+    assert!(!r1.cached);
+    assert_eq!(no_cache_hits.load(Ordering::SeqCst), 1);
+
+    let r2 = fetch_document(&ctx, &nc_url, &opts).await.unwrap();
+    assert!(r2.cached);
+    assert_eq!(no_cache_hits.load(Ordering::SeqCst), 2);
+
+    let r3 = fetch_document(&ctx, &nc_url, &opts).await.unwrap();
+    assert!(r3.cached);
+    assert_eq!(
+        no_cache_hits.load(Ordering::SeqCst),
+        3,
+        "3rd read must still contact origin when 304 omitted Cache-Control on a stored no-cache entry"
+    );
+
+    // 2. Earlier redirect hop with `Cache-Control: private` disqualifies the clean final 200.
+    let pr_url = format!("http://127.0.0.1:{}/private-redirect", addr.port());
+    let p1 = fetch_document(&ctx, &pr_url, &opts).await.unwrap();
+    assert!(!p1.cached);
+    let p2 = fetch_document(&ctx, &pr_url, &opts).await.unwrap();
+    assert!(!p2.cached);
+    assert_eq!(priv_redir_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Conflicting duplicate `max-age` directives fail closed (never cached).
+    let cf_url = format!("http://127.0.0.1:{}/conflicting-max-age", addr.port());
+    let c1 = fetch_document(&ctx, &cf_url, &opts).await.unwrap();
+    assert!(!c1.cached);
+    let c2 = fetch_document(&ctx, &cf_url, &opts).await.unwrap();
+    assert!(!c2.cached);
+    assert_eq!(conflict_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Revision CAS: a delayed 304 refresh cannot overwrite a newer 200 stored under the same key & generation.
+    let cache = pleb::policy::PageCache::new(dir.path().to_path_buf());
+    let key = pleb::policy::PageCacheKey::build(
+        &url::Url::parse("https://cas.example.com/doc").unwrap(),
+        pleb::policy::SourceMode::Auto,
+        true,
+        "text/html",
+        "gzip",
+        "ua",
+    )
+    .key_hex();
+    let ev_old = pleb::transport::HttpCacheEvidence {
+        etag: Some("\"v1\"".to_string()),
+        cache_control: vec!["no-cache".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    let gen0 = cache.current_generation();
+    assert!(cache
+        .store(
+            gen0,
+            &key,
+            &pleb::policy::PageCacheStoreInput {
+                request_url: "https://cas.example.com/doc".to_string(),
+                final_url: "https://cas.example.com/doc".to_string(),
+                extract_base_url: None,
+                status_code: 200,
+                content_type: Some("text/html".to_string()),
+                strategy: "reqwest".to_string(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"OLD_V1".to_vec(),
+            },
+            &ev_old,
+            1_000,
+        )
+        .unwrap());
+    let (pleb::policy::PageCacheLookup::Stale(stale_v1), gen_snap) =
+        cache.lookup_with_generation(&key, 1_001)
+    else {
+        panic!("expected stale v1 entry");
+    };
+    // Concurrent writer publishes newer v2 before delayed 304 arrives.
+    let ev_new = pleb::transport::HttpCacheEvidence {
+        etag: Some("\"v2\"".to_string()),
+        cache_control: vec!["max-age=600".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    assert!(cache
+        .store(
+            gen_snap,
+            &key,
+            &pleb::policy::PageCacheStoreInput {
+                request_url: "https://cas.example.com/doc".to_string(),
+                final_url: "https://cas.example.com/doc".to_string(),
+                extract_base_url: None,
+                status_code: 200,
+                content_type: Some("text/html".to_string()),
+                strategy: "reqwest".to_string(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"NEW_V2".to_vec(),
+            },
+            &ev_new,
+            1_002,
+        )
+        .unwrap());
+    // Delayed 304 for stale_v1 MUST be rejected by revision CAS!
+    let ev_304 = pleb::transport::HttpCacheEvidence {
+        etag: Some("\"v1\"".to_string()),
+        cache_control: vec!["max-age=600".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    assert!(
+        cache
+            .refresh_on_304(gen_snap, &key, &stale_v1, &ev_304, 1_003)
+            .unwrap()
+            .is_none(),
+        "delayed 304 for stale revision must not overwrite newer v2"
+    );
+    let (pleb::policy::PageCacheLookup::Fresh(still_v2), _) =
+        cache.lookup_with_generation(&key, 1_004)
+    else {
+        panic!("expected fresh v2 preserved on disk");
+    };
+    assert_eq!(still_v2.body, b"NEW_V2");
+
+    server.abort();
+}

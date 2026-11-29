@@ -584,3 +584,162 @@ fn linux_cef_parity_contracts_in_renderer_c_and_installer_script() {
         .unwrap();
     assert!(syntax.success(), "install-cef-linux.sh must pass bash -n");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifact() {
+    let dir = HermeticStateDir::new();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            allow_local_mcp_batch_for_tests: true,
+            pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // 1. Inline HTML/JSON mentioning `%PDF-1.7` is accepted, and omitted `url` ignores document `<base href>`.
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    let html_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {
+                    "content": "<html><head><base href=\"https://evil.example/prefix/\"><title>Magic Note</title></head><body><main><p>PDF headers begin with %PDF-1.7 magic.</p><a href=\"docs/local.html\">Local</a></main></body></html>"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(html_resp["result"]["isError"], json!(false));
+    let html_text = html_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(html_text.contains("%PDF-1.7"));
+    assert!(
+        html_text.contains("(docs/local.html)") && !html_text.contains("evil.example"),
+        "omitted url must preserve relative links verbatim even with <base href>, got:\n{html_text}"
+    );
+
+    // 2. Inline JSON with `.json` URL infers application/json automatically.
+    let json_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {
+                    "url": "https://api.example.com/status.json",
+                    "content": "{\"service\":\"pleb\",\"note\":\"mentions %PDF-1.4 safely\"}"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(json_resp["result"]["isError"], json!(false));
+    let json_text = json_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        json_text.contains("- Format: JSON") && json_text.contains("pleb"),
+        "expected .json URL inference to project JSON, got:\n{json_text}"
+    );
+
+    // 3. Owner-executable staged artifact (0o700) is rejected on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifacts_dir = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts_dir).unwrap();
+        std::fs::set_permissions(&artifacts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exec_file = artifacts_dir.join("exec.html");
+        std::fs::write(&exec_file, "<html><body><p>exec</p></body></html>").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exec_resp = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "pleb_extract",
+                    "arguments": { "artifact_path": "exec.html" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            exec_resp["error"]["code"],
+            json!(-32602),
+            "owner-executable artifact (0o700) must be rejected"
+        );
+    }
+
+    // 4. Heavily JSON-escaped batch output stays <= 256 KiB AFTER JSON-RPC serialization and preserves all items.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let escaped_chunk = "\"quote\\slash\"\n".repeat(4_000); // ~56 KiB raw -> ~84 KiB JSON-escaped each!
+    let escaped_html = format!("<html><body><main><pre>{escaped_chunk}</pre></main></body></html>");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = escaped_html.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+
+    let urls: Vec<String> = (1..=6)
+        .map(|i| format!("http://127.0.0.1:{}/esc-{i}", addr.port()))
+        .collect();
+    let batch_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "urls": urls,
+                    "render": "cronet"
+                }
+            }
+        }),
+    )
+    .await;
+    let wire_bytes = serde_json::to_vec(&batch_resp).unwrap().len();
+    assert!(
+        wire_bytes <= 256 * 1024,
+        "serialized JSON-RPC batch response exceeded 256 KiB: {wire_bytes}"
+    );
+    let batch_text = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
+    for i in 1..=6 {
+        assert!(
+            batch_text.contains(&format!("## [{i}/6]")),
+            "serialized wire cap must preserve header for item {i}/6"
+        );
+    }
+
+    server.abort();
+    drop(writer);
+    let _ = handle.await;
+}
