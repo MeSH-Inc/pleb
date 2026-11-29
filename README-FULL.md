@@ -519,14 +519,14 @@ pleb auth remove tavily
 
 ## Crawl and Map
 
-Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--no-robots` to override):
+Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--no-robots` to override) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 
-- **`pleb crawl`**: Performs breadth-first crawling over same-origin HTML links using bounded concurrency (`4` workers), polite per-origin spacing (`100ms` default, or `robots.txt` `Crawl-delay` when present), post-redirect origin tracking, and deterministic output ordering. Caps `--depth` at `5` (default `2`), `--max-pages` at `50` (default `10`), per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes. Seed URL errors propagate loudly (non-zero exit), while broken child links are skipped.
-- **`pleb map`**: Discovers site URLs from `robots.txt` `Sitemap:` directives, recursive `<sitemapindex>` trees (up to depth `3`, `64` sitemaps, `32 MiB` decompressed `.xml.gz` cap), and up to `20` HTML page crawls unless `--no-sitemap` is set. Caps `--limit` at `5000` (default `100`).
+- **`pleb crawl`**: Performs breadth-first crawling over same-origin links using bounded concurrency (`4` workers anonymous, serial when authenticated), polite per-origin spacing (`100ms` default, or `robots.txt` `Crawl-delay` when present), post-redirect origin tracking, canonical alias deduplication (`alias_urls`), and deterministic output ordering. Caps `--depth` at `5` (default `2`), `--max-pages` at `50` (default `10`), `--max-attempts` at `200`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes. Supports `--focus <QUERY>` (per-page BM25 section projection), `--max-output-bytes <BYTES>` (aggregate output cap), `--no-cache`, and `--include-leaves` (opt-in fetching of discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves; default records them in `document_leaves` without downloading). Seed URL errors propagate loudly (non-zero exit), while broken child links are recorded in `failed_pages`.
+- **`pleb map`**: Adopts the seed's canonical post-redirect origin when anonymous (or stays strictly pinned when authenticated), discovers site URLs and document leaves from `robots.txt` `Sitemap:` directives, recursive `<sitemapindex>` trees (up to depth `3`, `64` sitemaps, `32 MiB` decompressed `.xml.gz` cap; counted separately in `sitemaps_fetched`), and bounded HTML page attempts (`--max-attempts`, default `20`, max `200`) unless `--no-sitemap` is set. Supports `--no-cache` and caps `--limit` at `5000` (default `100`).
 
 ```bash
-pleb crawl https://docs.example.com --depth 2 --max-pages 10 --path-filter /guide
-pleb map https://example.com --limit 100
+pleb crawl https://docs.example.com --depth 2 --max-pages 10 --path-filter /guide --focus "rate limit" --max-attempts 20 --max-output-bytes 16000
+pleb map https://example.com --limit 100 --max-attempts 20
 ```
 
 ---

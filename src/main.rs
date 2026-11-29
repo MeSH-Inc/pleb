@@ -296,6 +296,21 @@ enum Command {
         /// Only follow URLs whose path starts with this prefix
         #[arg(long)]
         path_filter: Option<String>,
+        /// Optional query for per-page BM25 section projection
+        #[arg(long)]
+        focus: Option<String>,
+        /// Maximum total page acquisition attempts (including seed, failures, and skips)
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        /// Maximum aggregate extracted content bytes across returned pages
+        #[arg(long)]
+        max_output_bytes: Option<usize>,
+        /// Bypass the local anonymous HTTP page cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Also fetch discovered PDF, JSON, NDJSON, CSV, TSV, and feed document leaves during crawl
+        #[arg(long)]
+        include_leaves: bool,
         /// Ignore robots.txt restrictions during crawl
         #[arg(long)]
         no_robots: bool,
@@ -306,7 +321,7 @@ enum Command {
         #[arg(long, value_name = "HOST")]
         cookie_domain: Option<String>,
     },
-    /// Discover URLs on a website via sitemap.xml and up to 20 HTML pages
+    /// Discover URLs on a website via sitemap.xml and bounded HTML traversal
     Map {
         /// Starting URL
         url: String,
@@ -319,6 +334,12 @@ enum Command {
         /// Only include URLs whose path starts with this prefix
         #[arg(long)]
         path_filter: Option<String>,
+        /// Maximum HTML page attempts during discovery (default 20)
+        #[arg(long)]
+        max_attempts: Option<u32>,
+        /// Bypass the local anonymous HTTP page cache
+        #[arg(long)]
+        no_cache: bool,
         /// Ignore robots.txt restrictions during discovery
         #[arg(long)]
         no_robots: bool,
@@ -1870,6 +1891,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             max_pages,
             extract,
             path_filter,
+            focus,
+            max_attempts,
+            max_output_bytes,
+            no_cache,
+            include_leaves,
             no_robots,
             storage_state,
             cookie_domain,
@@ -1879,6 +1905,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--storage-state and --cookie-domain must be provided together",
                 ));
             }
+            let focus = normalize_optional_query(focus);
             let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
                 preflight_authenticated_context(
                     config,
@@ -1898,6 +1925,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 extract_mode: extract,
                 respect_robots: !no_robots,
                 path_filter,
+                max_attempts: max_attempts.map(|n| n.min(200)),
+                max_output_bytes,
+                focus,
+                no_cache,
+                include_document_leaves: include_leaves,
                 ..Default::default()
             };
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
@@ -1935,6 +1967,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             limit,
             no_sitemap,
             path_filter,
+            max_attempts,
+            no_cache,
             no_robots,
         } => {
             let ctx =
@@ -1944,7 +1978,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 use_sitemap: !no_sitemap,
                 respect_robots: !no_robots,
                 path_filter,
-                ..Default::default()
+                max_attempts: max_attempts.map(|n| n.min(200)),
+                no_cache,
             };
             let result = crawl::map(&ctx, &url, options)
                 .await
@@ -2489,33 +2524,14 @@ fn validate_projection_flags(
     offset: usize,
     stage: bool,
 ) -> Result<(), CliError> {
-    if focus.is_some() && (stage || !matches!(format, OutputFormat::Markdown | OutputFormat::Text))
-    {
-        return Err(CliError::invalid_input(
-            "--focus is only supported with --format markdown or --format text (cannot be combined with --stage, --format html, --format raw, or --format axtree)",
-        ));
-    }
-    if section.is_some() && focus.is_some() {
-        return Err(CliError::invalid_input(
-            "--section cannot be combined with --focus",
-        ));
-    }
-    if offset > 0 && focus.is_some() {
-        return Err(CliError::invalid_input(
-            "--offset cannot be combined with --focus",
-        ));
-    }
-    if section.is_some() && (stage || format != OutputFormat::Markdown) {
-        return Err(CliError::invalid_input(
-            "--section is only supported with --format markdown (cannot be combined with --stage, --format text, --format html, --format raw, or --format axtree)",
-        ));
-    }
-    if offset > 0 && (stage || format == OutputFormat::Raw) {
-        return Err(CliError::invalid_input(
-            "--offset cannot be combined with --stage or --format raw",
-        ));
-    }
-    Ok(())
+    pleb::extract::validate_projection_options(
+        format,
+        focus.is_some(),
+        section.is_some(),
+        offset,
+        stage,
+    )
+    .map_err(CliError::invalid_input)
 }
 
 fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError> {

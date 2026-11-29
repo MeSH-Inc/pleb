@@ -870,3 +870,620 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     drop(writer);
     let _ = handle.await;
 }
+
+fn build_wave4_text_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+    for (i, text) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ));
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+    }
+    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+async fn send_rpc_raw<W, R>(
+    writer: &mut W,
+    reader: &mut BufReader<R>,
+    msg: &Value,
+) -> (usize, Value)
+where
+    W: AsyncWriteExt + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut line = serde_json::to_string(msg).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await.unwrap();
+    assert!(n > 0, "expected JSON-RPC response line");
+    let parsed = serde_json::from_str(resp_line.trim()).unwrap();
+    (resp_line.len(), parsed)
+}
+
+#[tokio::test]
+async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
+    let mut long_guide = String::from(
+        "<!doctype html><html><head><title>Burst Guide</title></head><body><main><h1>Burst Guide</h1>",
+    );
+    for idx in 1..=7 {
+        long_guide.push_str(&format!(
+            "<h2>Section {idx}: General Overview</h2><p>{}</p>",
+            format!("Routine configuration notes for section {idx}. ").repeat(35)
+        ));
+    }
+    long_guide.push_str(
+        "<h2>Section 8: Burst Quota Recovery</h2>\
+         <p>Governing burst recovery token: BURST-RECOVERY-TOKEN=5512 with jittered retry.</p>\
+         </main></body></html>",
+    );
+    let long_guide = Arc::new(long_guide);
+    let pdf_bytes = Arc::new(build_wave4_text_pdf(&[
+        "Overview page one.",
+        "Page two burst recovery SLA: PDF-SLA-MARKER=9903.",
+    ]));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let guide_srv = Arc::clone(&long_guide);
+    let pdf_srv = Arc::clone(&pdf_bytes);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let guide_srv = Arc::clone(&guide_srv);
+            let pdf_srv = Arc::clone(&pdf_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let ok_resp = |ct: &str, body: &[u8]| -> Vec<u8> {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                };
+                let resp = match path {
+                    "/index" => ok_resp(
+                        "text/html; charset=utf-8",
+                        b"<!doctype html><html><head><title>Docs Index</title></head><body><main>\
+                          <h1>Docs Index</h1>\
+                          <p>Start here for burst recovery limits and metrics.</p>\
+                          <a href=\"/long-guide\">Burst Guide</a>\
+                          <a href=\"/spec.pdf\">SLA PDF</a>\
+                          <a href=\"/metrics.csv\">Burst Metrics CSV</a>\
+                          <a href=\"/broken-child\">Broken Child</a>\
+                          </main></body></html>",
+                    ),
+                    "/long-guide" => ok_resp("text/html; charset=utf-8", guide_srv.as_bytes()),
+                    "/spec.pdf" => ok_resp("application/pdf", &pdf_srv),
+                    "/metrics.csv" => ok_resp(
+                        "text/csv; charset=utf-8",
+                        b"region,burst_recovery_p99_ms\nus-west,31\neu-central,47\n",
+                    ),
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing".to_vec(),
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let cli_state = HermeticStateDir::new();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // 1. CLI `--json crawl` with Wave 4 flags (--focus, --max-attempts, --max-output-bytes, --include-leaves).
+    let cli_crawl = tokio::process::Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--no-daemon", "--no-web-bot-auth", "--state-dir"])
+        .arg(cli_state.path())
+        .args([
+            "--json",
+            "crawl",
+            &format!("{base}/index"),
+            "--depth",
+            "1",
+            "--max-pages",
+            "10",
+            "--max-attempts",
+            "10",
+            "--max-output-bytes",
+            "16000",
+            "--focus",
+            "burst recovery",
+            "--include-leaves",
+            "--no-robots",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_crawl.status.success(),
+        "cli crawl failed: {}",
+        String::from_utf8_lossy(&cli_crawl.stderr)
+    );
+    let cli_crawl_json: Value = serde_json::from_slice(&cli_crawl.stdout).unwrap();
+    assert_eq!(cli_crawl_json["stop_reason"], "frontier_exhausted");
+    let cli_output_bytes = cli_crawl_json["output_bytes"].as_u64().unwrap() as usize;
+    assert!(
+        cli_output_bytes <= 16_000,
+        "focused crawl must stay under 4,000-token (~16,000 byte) budget, got {cli_output_bytes}"
+    );
+    let cli_pages = cli_crawl_json["pages"].as_array().unwrap();
+    assert_eq!(cli_pages.len(), 4);
+    let guide_page = cli_pages
+        .iter()
+        .find(|p| p["url"].as_str().unwrap().ends_with("/long-guide"))
+        .unwrap();
+    assert!(
+        guide_page["content"]
+            .as_str()
+            .unwrap()
+            .contains("BURST-RECOVERY-TOKEN=5512"),
+        "focused crawl must recover late Section 8 passage"
+    );
+    let pdf_page = cli_pages
+        .iter()
+        .find(|p| p["url"].as_str().unwrap().ends_with("/spec.pdf"))
+        .unwrap();
+    assert!(pdf_page["content"]
+        .as_str()
+        .unwrap()
+        .contains("PDF-SLA-MARKER=9903"));
+    let csv_page = cli_pages
+        .iter()
+        .find(|p| p["url"].as_str().unwrap().ends_with("/metrics.csv"))
+        .unwrap();
+    assert!(csv_page["content"].as_str().unwrap().contains("31"));
+    assert_eq!(cli_crawl_json["failed_pages"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_crawl_json["failed_pages"][0]["kind"], "http_error");
+    assert_eq!(
+        cli_crawl_json["document_leaves"].as_array().unwrap().len(),
+        2
+    );
+
+    // 2. CLI `--json map` with Wave 4 flags (--max-attempts, --no-cache).
+    let cli_map = tokio::process::Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--no-daemon", "--no-web-bot-auth", "--state-dir"])
+        .arg(cli_state.path())
+        .args([
+            "--json",
+            "map",
+            &format!("{base}/index"),
+            "--no-sitemap",
+            "--max-attempts",
+            "10",
+            "--no-cache",
+            "--no-robots",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_map.status.success(),
+        "cli map failed: {}",
+        String::from_utf8_lossy(&cli_map.stderr)
+    );
+    let cli_map_json: Value = serde_json::from_slice(&cli_map.stdout).unwrap();
+    assert_eq!(cli_map_json["stop_reason"], "frontier_exhausted");
+    assert_eq!(cli_map_json["failed_pages"].as_array().unwrap().len(), 1);
+    assert_eq!(cli_map_json["document_leaves"].as_array().unwrap().len(), 2);
+
+    // 3. MCP `pleb_crawl` and `pleb_map` parity + honest unavailable-evidence focus query.
+    let mcp_state = HermeticStateDir::new();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: mcp_state.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            pdf_worker_executable: Some(PathBuf::from(pleb_bin)),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+
+    let mcp_crawl = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_crawl",
+                "arguments": {
+                    "url": format!("{base}/index"),
+                    "depth": 1,
+                    "max_pages": 10,
+                    "max_attempts": 10,
+                    "max_output_bytes": 16000,
+                    "focus": "burst recovery",
+                    "include_leaves": true,
+                    "respect_robots": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_crawl["result"]["isError"], false);
+    let mcp_crawl_text = mcp_crawl["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_crawl_text.contains("Stop-Reason: frontier_exhausted"));
+    assert!(mcp_crawl_text.contains("BURST-RECOVERY-TOKEN=5512"));
+    assert!(mcp_crawl_text.contains("PDF-SLA-MARKER=9903"));
+    assert!(mcp_crawl_text.contains("us-west"));
+    assert!(mcp_crawl_text.contains("## Discovered Document Leaves"));
+    assert!(mcp_crawl_text.contains("## Failed Pages"));
+    assert!(mcp_crawl_text.contains("/broken-child (kind=http_error"));
+
+    // Unavailable-evidence focus query must not fabricate non-existent terms.
+    let mcp_unavail = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_crawl",
+                "arguments": {
+                    "url": format!("{base}/index"),
+                    "depth": 1,
+                    "max_pages": 5,
+                    "focus": "quantum entanglement teleportation protocol",
+                    "respect_robots": false
+                }
+            }
+        }),
+    )
+    .await;
+    let unavail_text = mcp_unavail["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(unavail_text.contains("Stop-Reason: frontier_exhausted"));
+    assert!(!unavail_text.contains("quantum entanglement teleportation"));
+
+    let mcp_map = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 403,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_map",
+                "arguments": {
+                    "url": format!("{base}/index"),
+                    "use_sitemap": false,
+                    "max_attempts": 10,
+                    "no_cache": true,
+                    "respect_robots": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_map["result"]["isError"], false);
+    let mcp_map_text = mcp_map["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_map_text.contains("Stop-Reason: frontier_exhausted"));
+    assert!(mcp_map_text.contains(&format!("{base}/long-guide")));
+    assert!(mcp_map_text.contains("## Discovered Document Leaves"));
+    assert!(mcp_map_text.contains("/spec.pdf"));
+    assert!(mcp_map_text.contains("/metrics.csv"));
+    assert!(mcp_map_text.contains("## Failed Pages"));
+    assert!(mcp_map_text.contains("/broken-child (kind=http_error"));
+
+    server.abort();
+    drop(writer);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
+    // 1. Spawn a local server with 35 heavy Unicode/escaped/fenced pages + 3,000-URL sitemap + mock SearXNG JSON.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_srv = base.clone();
+
+    let mut heavy_sitemap = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+    );
+    for idx in 0..3000 {
+        heavy_sitemap.push_str(&format!(
+            "<url><loc>{base}/docs/section-{idx:04}/long-segment-with-unicode-日本語-and-quotes-path-{idx:04}-padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</loc></url>"
+        ));
+    }
+    heavy_sitemap.push_str("</urlset>");
+    let heavy_sitemap = Arc::new(heavy_sitemap);
+
+    let mut crawl_hub = String::from(
+        "<html><head><title>Heavy Hub</title></head><body><main><a href=\"/missing-fail\">Missing</a>",
+    );
+    for idx in 0..35 {
+        crawl_hub.push_str(&format!("<a href=\"/heavy-{idx:02}\">Heavy {idx}</a>"));
+    }
+    crawl_hub.push_str("</main></body></html>");
+    let crawl_hub = Arc::new(crawl_hub);
+
+    let heavy_page_body = Arc::new(format!(
+        "<html><head><title>Heavy \"Escaped\" \\Page\\ 日本語🚀</title></head><body><main>\
+         <h1>Heavy \"Escaped\" Section</h1><pre><code class=\"language-json\">{}\n</code></pre>\
+         </main></body></html>",
+        "{\"k\":\"\\\"value\\\\日本語🚀\\\"\"}\n".repeat(320)
+    ));
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sm = Arc::clone(&heavy_sitemap);
+            let hub = Arc::clone(&crawl_hub);
+            let heavy = Arc::clone(&heavy_page_body);
+            let base_s = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let ok = |ct: &str, body: &[u8]| -> Vec<u8> {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                };
+                let resp = if path == "/sitemap.xml" {
+                    ok("application/xml", sm.as_bytes())
+                } else if path == "/heavy-hub" {
+                    ok("text/html; charset=utf-8", hub.as_bytes())
+                } else if path.starts_with("/heavy-") {
+                    ok("text/html; charset=utf-8", heavy.as_bytes())
+                } else if path.starts_with("/search?") {
+                    let payload = json!({
+                        "results": [
+                            {
+                                "title": "First Result",
+                                "url": format!("{base_s}/r1"),
+                                "content": "Primary snippet one."
+                            },
+                            {
+                                "title": "Second Result",
+                                "url": format!("{base_s}/r2"),
+                                "content": "Primary snippet two."
+                            }
+                        ]
+                    })
+                    .to_string();
+                    ok("application/json", payload.as_bytes())
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing".to_vec()
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    pleb::auth::set_credential(
+        dir.path(),
+        pleb::auth::CredentialProvider::Searxng,
+        &base,
+        pleb::auth::CredentialStorage::File,
+    )
+    .unwrap();
+
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+
+    // 2. Verify `tools/list` exposes Wave 4 parameters on pleb_crawl, pleb_map, and pleb_search.
+    let list_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({ "jsonrpc": "2.0", "id": 500, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let find_props = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let crawl_props = find_props("pleb_crawl");
+    for key in [
+        "focus",
+        "max_attempts",
+        "max_output_bytes",
+        "no_cache",
+        "include_leaves",
+    ] {
+        assert!(crawl_props.contains_key(key), "pleb_crawl missing {key}");
+    }
+    let map_props = find_props("pleb_map");
+    for key in ["max_attempts", "no_cache"] {
+        assert!(map_props.contains_key(key), "pleb_map missing {key}");
+    }
+    let search_props = find_props("pleb_search");
+    for key in ["urls_only", "extra_snippets"] {
+        assert!(search_props.contains_key(key), "pleb_search missing {key}");
+    }
+
+    // 3. `pleb_crawl` under heavy escaping + Unicode + near-ceiling caller ID stays strictly <= 256 KiB on the wire.
+    let large_id = "id_".repeat(300);
+    let (crawl_wire_len, crawl_resp) = send_rpc_raw(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": large_id,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_crawl",
+                "arguments": {
+                    "url": format!("{base}/heavy-hub"),
+                    "depth": 1,
+                    "max_pages": 36,
+                    "respect_robots": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        crawl_wire_len <= MAX_MCP_BATCH_RESPONSE_BYTES,
+        "pleb_crawl serialized wire envelope {crawl_wire_len} exceeded {MAX_MCP_BATCH_RESPONSE_BYTES}"
+    );
+    assert_eq!(crawl_resp["result"]["isError"], false);
+    let crawl_text = crawl_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(crawl_text.contains("Stop-Reason:"));
+    assert!(crawl_text.contains("## Failed Pages"));
+    let fence_count = crawl_text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(
+        fence_count % 2,
+        0,
+        "pleb_crawl wire-truncated Markdown must close open code fences evenly"
+    );
+
+    // 4. `pleb_map` over 3,000 long URLs + large caller ID stays strictly <= 256 KiB on the wire.
+    let (map_wire_len, map_resp) = send_rpc_raw(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": large_id,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_map",
+                "arguments": {
+                    "url": format!("{base}/heavy-hub"),
+                    "limit": 3000,
+                    "use_sitemap": true,
+                    "max_attempts": 1,
+                    "respect_robots": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        map_wire_len <= MAX_MCP_BATCH_RESPONSE_BYTES,
+        "pleb_map serialized wire envelope {map_wire_len} exceeded {MAX_MCP_BATCH_RESPONSE_BYTES}"
+    );
+    assert_eq!(map_resp["result"]["isError"], false);
+    let map_text = map_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(map_text.contains("Stop-Reason:"));
+    assert!(map_text.contains("omitted for 256 KiB MCP wire limit"));
+
+    // 5. `pleb_search` `urls_only` and `extra_snippets` parity against local SearXNG mock.
+    let search_urls_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 503,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_search",
+                "arguments": {
+                    "query": "rust async",
+                    "provider": "searxng",
+                    "urls_only": true,
+                    "extra_snippets": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(search_urls_resp["result"]["isError"], false);
+    let urls_text = search_urls_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        urls_text.trim(),
+        format!("{base}/r1\n{base}/r2"),
+        "urls_only=true must emit bare newline-separated URLs"
+    );
+
+    server.abort();
+    drop(writer);
+    let _ = handle.await;
+}

@@ -21,4 +21,4 @@
 
 ## Optional
 
-- [docs/](docs/): Historical Milestone 1–10 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
+- [docs/](docs/): Historical Milestone 1–11 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)

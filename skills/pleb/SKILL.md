@@ -121,10 +121,10 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
   - **`pleb extract` flags:** `[input|-]`, `--url <http/https>`, `--content-type <mime>`, `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <query>`, `--section <selector>`, `--offset <bytes>`, `--max-bytes <N>`, `--max-input-bytes <N>`, `--metadata-only`, `-o <path>`.
 - **Site crawl and map (`robots.txt` enforced by default; pass `--no-robots` to override):**
   ```bash
-  pleb crawl <url> --depth 2 --max-pages 10 [--extract clean|article|full] [--path-filter <prefix>] [--no-robots] [--storage-state <path|-> --cookie-domain <host>]
-  pleb map <url> --limit 100 [--path-filter <prefix>] [--no-sitemap] [--no-robots]
+  pleb crawl <url> --depth 2 --max-pages 10 [--extract clean|article|full] [--path-filter <prefix>] [--focus <query>] [--max-attempts <N>] [--max-output-bytes <BYTES>] [--no-cache] [--include-leaves] [--no-robots] [--storage-state <path|-> --cookie-domain <host>]
+  pleb map <url> --limit 100 [--path-filter <prefix>] [--max-attempts <N>] [--no-cache] [--no-sitemap] [--no-robots]
   ```
-  `pleb crawl` caps `--depth` at `5`, `--max-pages` at `50`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes (fails non-zero if the seed URL fails; skips broken child links). `pleb map` caps `--limit` at `5000` (sitemaps + up to `20` HTML page crawls).
+  `pleb crawl` caps `--depth` at `5`, `--max-pages` at `50`, `--max-attempts` at `200`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes (MCP `pleb_crawl` and `pleb_map` enforce an exact `256 KiB` serialized JSON-RPC wire cap). Both reuse anonymous `<state_dir>/page-cache/` with `pleb fetch`, deduplicate redirected child aliases into `alias_urls`, inventory PDF/JSON/NDJSON/CSV/TSV/feed links in `document_leaves` without downloading unless `--include-leaves` is set, and surface `stop_reason` plus typed `failed_pages`. MCP `pleb_search` also supports `urls_only` and `extra_snippets`.
 
 ---
 

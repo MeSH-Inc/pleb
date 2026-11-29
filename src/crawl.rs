@@ -41,6 +41,19 @@ pub enum TraversalStopReason {
     OutputBudgetReached,
 }
 
+impl TraversalStopReason {
+    /// Returns the canonical snake_case identifier for this stop reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FrontierExhausted => "frontier_exhausted",
+            Self::ResultLimitReached => "result_limit_reached",
+            Self::AttemptLimitReached => "attempt_limit_reached",
+            Self::DiscoveryLimitReached => "discovery_limit_reached",
+            Self::OutputBudgetReached => "output_budget_reached",
+        }
+    }
+}
+
 /// Non-HTML document or structured-data leaf type discovered during traversal (Milestone 11 §2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +64,20 @@ pub enum DocumentLeafKind {
     Csv,
     Tsv,
     Feed,
+}
+
+impl DocumentLeafKind {
+    /// Returns the canonical snake_case identifier for this leaf kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Json => "json",
+            Self::Ndjson => "ndjson",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Feed => "feed",
+        }
+    }
 }
 
 /// Supported non-HTML document or dataset discovered during `map`/`crawl` inventory.
@@ -817,21 +844,50 @@ async fn poll_next_ready<T>(
 
 pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     let mut out = format!(
-        "# Crawl Results: {}\nCrawled {} pages in {:.1}s",
+        "# Crawl Results: {}\nCrawled {} pages ({} attempted, stop_reason: {}) in {:.1}s",
         host,
         result.pages.len(),
+        result.pages_attempted,
+        result.stop_reason.as_str(),
         result.timing_ms as f64 / 1000.0
     );
     if !result.failed_pages.is_empty() {
         out.push_str(&format!(" ({} failed)", result.failed_pages.len()));
+    }
+    if !result.document_leaves.is_empty() {
+        out.push_str(&format!(
+            " ({} document leaves)",
+            result.document_leaves.len()
+        ));
+    }
+    if result.remaining_frontier > 0 {
+        out.push_str(&format!(
+            " ({} queued remaining)",
+            result.remaining_frontier
+        ));
     }
     out.push('\n');
 
     let mut total_len = out.len();
     for (i, page) in result.pages.iter().enumerate() {
         let mut body = String::new();
+        if page.cached {
+            body.push_str("> Cached: true\n\n");
+        }
+        if let Some(ref repr) = page.representation_url {
+            body.push_str(&format!("> Representation: {repr}\n\n"));
+        }
+        if !page.alias_urls.is_empty() {
+            body.push_str(&format!("> Aliases: {}\n\n", page.alias_urls.join(", ")));
+        }
         if let Some(warning) = &page.warning {
             body.push_str(&format!("> Warning: {warning}\n\n"));
+        }
+        if let Some(next_offset) = page.next_offset {
+            body.push_str(&format!(
+                "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset} {}`)\n\n",
+                page.url
+            ));
         }
         body.push_str(&page.content);
         let section = extract::format_page_section(
@@ -851,6 +907,37 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         }
         total_len += section.len();
         out.push_str(&section);
+    }
+
+    if !result.document_leaves.is_empty() {
+        out.push_str("\n## Discovered Document Leaves\n");
+        for leaf in &result.document_leaves {
+            match leaf.title.as_deref() {
+                Some(title) => out.push_str(&format!(
+                    "- [{}] {} — {} (follow up with `pleb fetch {}`)\n",
+                    leaf.kind.as_str(),
+                    leaf.url,
+                    title,
+                    leaf.url
+                )),
+                None => out.push_str(&format!(
+                    "- [{}] {} (follow up with `pleb fetch {}`)\n",
+                    leaf.kind.as_str(),
+                    leaf.url,
+                    leaf.url
+                )),
+            }
+        }
+    }
+
+    if !result.failed_pages.is_empty() {
+        out.push_str("\n## Failed Pages\n");
+        for fail in &result.failed_pages {
+            out.push_str(&format!(
+                "- {} (kind={}, depth={}): {}\n",
+                fail.url, fail.kind, fail.depth, fail.error
+            ));
+        }
     }
 
     out
@@ -1233,15 +1320,53 @@ fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: 
 }
 
 pub fn format_map_output(result: &MapResult, host: &str) -> String {
-    let mut out = format!("# Site Map: {}\nFound {} URLs", host, result.urls.len());
+    let mut out = format!(
+        "# Site Map: {}\nFound {} URLs (attempted: {}, stop_reason: {})",
+        host,
+        result.urls.len(),
+        result.pages_attempted,
+        result.stop_reason.as_str()
+    );
     if result.from_sitemap > 0 {
         out.push_str(&format!(" ({} from sitemap.xml)", result.from_sitemap));
+    }
+    if result.sitemaps_fetched > 0 {
+        out.push_str(&format!(" ({} sitemaps fetched)", result.sitemaps_fetched));
+    }
+    if !result.failed_pages.is_empty() {
+        out.push_str(&format!(" ({} failed)", result.failed_pages.len()));
     }
     out.push_str("\n\n");
 
     for url in &result.urls {
         out.push_str(&format!("- {}\n", url));
     }
+
+    if !result.document_leaves.is_empty() {
+        out.push_str("\n## Discovered Document Leaves\n");
+        for leaf in &result.document_leaves {
+            match leaf.title.as_deref() {
+                Some(title) => out.push_str(&format!(
+                    "- [{}] {} — {}\n",
+                    leaf.kind.as_str(),
+                    leaf.url,
+                    title
+                )),
+                None => out.push_str(&format!("- [{}] {}\n", leaf.kind.as_str(), leaf.url)),
+            }
+        }
+    }
+
+    if !result.failed_pages.is_empty() {
+        out.push_str("\n## Failed Pages\n");
+        for fail in &result.failed_pages {
+            out.push_str(&format!(
+                "- {} (kind={}, depth={}): {}\n",
+                fail.url, fail.kind, fail.depth, fail.error
+            ));
+        }
+    }
+
     out
 }
 

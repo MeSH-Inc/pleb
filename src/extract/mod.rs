@@ -98,6 +98,36 @@ impl Default for ExtractOptions {
     }
 }
 
+/// Validates mutually exclusive projection and slicing options across CLI and MCP surfaces.
+pub fn validate_projection_options(
+    format: OutputFormat,
+    has_focus: bool,
+    has_section: bool,
+    offset: usize,
+    stage: bool,
+) -> std::result::Result<(), &'static str> {
+    if has_focus && (stage || !matches!(format, OutputFormat::Markdown | OutputFormat::Text)) {
+        return Err(
+            "focus is only supported with format markdown or text (cannot be combined with stage, html, raw, or axtree)",
+        );
+    }
+    if has_section && has_focus {
+        return Err("section cannot be combined with focus");
+    }
+    if offset > 0 && has_focus {
+        return Err("offset cannot be combined with focus");
+    }
+    if has_section && (stage || format != OutputFormat::Markdown) {
+        return Err(
+            "section is only supported with format markdown (cannot be combined with stage, text, html, raw, or axtree)",
+        );
+    }
+    if offset > 0 && (stage || format == OutputFormat::Raw) {
+        return Err("offset cannot be combined with stage or format raw");
+    }
+    Ok(())
+}
+
 /// Source-document byte origin for a projected or sliced output body.
 /// Preserves the effective starting offset (after UTF-8 boundary and fence alignment)
 /// plus the length of any synthetic prefix (such as a reopened Markdown code fence)

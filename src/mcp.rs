@@ -395,14 +395,16 @@ fn tool_definitions() -> Value {
                     "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Search backend (auto balances configured keys; federated merges via RRF)" },
                     "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Query intent routing hint in auto mode" },
                     "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency filter window" },
-                    "site": { "type": "string", "description": "Restrict results to domain" }
+                    "site": { "type": "string", "description": "Restrict results to domain" },
+                    "urls_only": { "type": "boolean", "description": "Return compact bare URLs (one per line, default false)" },
+                    "extra_snippets": { "type": "boolean", "description": "Request additional snippet excerpts from supported providers (default false)" }
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "pleb_crawl",
-            "description": "Crawl same-origin pages from a seed URL and return clean Markdown.",
+            "description": "Crawl same-origin pages from a seed URL under explicit attempt/output budgets and return clean Markdown, document leaves, and typed failures within a 256 KiB wire cap.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -411,6 +413,11 @@ fn tool_definitions() -> Value {
                     "max_pages": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum pages to fetch (1-50, default 10)" },
                     "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Extraction scope (default clean)" },
                     "path_filter": { "type": "string", "description": "Restrict crawl to URLs whose path starts with prefix" },
+                    "focus": { "type": "string", "description": "Optional query for per-page BM25 section projection" },
+                    "max_attempts": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum total page acquisition attempts including seed, failures, and skips" },
+                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Maximum aggregate extracted content bytes across returned pages" },
+                    "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
+                    "include_leaves": { "type": "boolean", "description": "Fetch discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves during crawl (default false: inventory only)" },
                     "respect_robots": { "type": "boolean", "description": "Enforce robots.txt and Crawl-delay (default true)" }
                 },
                 "required": ["url"]
@@ -418,7 +425,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pleb_map",
-            "description": "Discover URLs on a website via sitemap.xml and link traversal.",
+            "description": "Discover URLs and document leaves on a website via sitemap.xml and bounded HTML traversal within a 256 KiB wire cap.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -426,6 +433,8 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum URLs to return (1-5000, default 100)" },
                     "use_sitemap": { "type": "boolean", "description": "Inspect robots.txt sitemaps and sitemap.xml (default true)" },
                     "path_filter": { "type": "string", "description": "Restrict discovered URLs to path prefix" },
+                    "max_attempts": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum HTML page attempts during discovery (default 20)" },
+                    "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
                     "respect_robots": { "type": "boolean", "description": "Enforce robots.txt directives (default true)" }
                 },
                 "required": ["url"]
@@ -498,8 +507,8 @@ async fn call_tool(
         "pleb_fetch" => call_fetch(ctx, req_id, args).await,
         "pleb_extract" => call_extract(ctx, args).await,
         "pleb_search" => call_search(ctx, args).await,
-        "pleb_crawl" => call_crawl(ctx, args).await,
-        "pleb_map" => call_map(ctx, args).await,
+        "pleb_crawl" => call_crawl(ctx, req_id, args).await,
+        "pleb_map" => call_map(ctx, req_id, args).await,
         "pleb_status" => Ok(tool_ok(build_mcp_status_text(ctx))),
         _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     }
@@ -1309,27 +1318,8 @@ fn validate_extract_projection_params(
     has_section: bool,
     offset: usize,
 ) -> std::result::Result<(), RpcError> {
-    if has_focus && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
-        return Err(RpcError::invalid_params(
-            "'focus' is only supported with format 'markdown' or 'text'",
-        ));
-    }
-    if has_section && has_focus {
-        return Err(RpcError::invalid_params(
-            "'section' cannot be combined with 'focus'",
-        ));
-    }
-    if offset > 0 && has_focus {
-        return Err(RpcError::invalid_params(
-            "'offset' cannot be combined with 'focus'",
-        ));
-    }
-    if has_section && format != OutputFormat::Markdown {
-        return Err(RpcError::invalid_params(
-            "'section' is only supported with format 'markdown'",
-        ));
-    }
-    Ok(())
+    crate::extract::validate_projection_options(format, has_focus, has_section, offset, false)
+        .map_err(RpcError::invalid_params)
 }
 
 fn resolve_artifact_type_and_limit(
@@ -1606,6 +1596,8 @@ async fn call_search(
     let mode = parse_opt_enum::<SearchMode>(args, "mode")?.unwrap_or(SearchMode::Auto);
     let freshness = parse_opt_enum::<Freshness>(args, "freshness")?;
     let site = opt_nonempty_str(args, "site")?;
+    let urls_only = opt_bool(args, "urls_only")?.unwrap_or(false);
+    let extra_snippets = opt_bool(args, "extra_snippets")?.unwrap_or(false);
 
     let opts = SearchOptions {
         limit,
@@ -1613,10 +1605,17 @@ async fn call_search(
         mode,
         freshness,
         site,
-        extra_snippets: false,
+        extra_snippets,
     };
     match search::search(ctx, &query, &opts).await {
-        Ok(resp) => Ok(tool_ok(search::format_results(&resp))),
+        Ok(resp) => {
+            let formatted = if urls_only {
+                search::format_urls_only(&resp)
+            } else {
+                search::format_results(&resp)
+            };
+            Ok(tool_ok(formatted))
+        }
         Err(err) => Ok(tool_error(json!({
             "error": err.to_string(),
             "kind": "search_error",
@@ -1625,8 +1624,444 @@ async fn call_search(
     }
 }
 
+fn clamp_wire_text_to_envelope(req_id: &Value, text: &str) -> String {
+    if serialized_tool_ok_envelope_len(req_id, text) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return text.to_string();
+    }
+    let suffix = "\n\n[... truncated for 256 KiB MCP wire limit]";
+    let mut lo = 0usize;
+    let mut hi = text.len();
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut cut = mid;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let prefix = &text[..cut];
+        let mut tracker = crate::extract::markdown::FenceTracker::default();
+        for line in prefix.lines() {
+            tracker.step(line);
+        }
+        let mut candidate = String::with_capacity(cut + suffix.len() + 16);
+        candidate.push_str(prefix);
+        if let Some(close_fence) = tracker.closing_fence() {
+            if !prefix.ends_with('\n') {
+                candidate.push('\n');
+            }
+            candidate.push_str(&close_fence);
+        }
+        candidate.push_str(suffix);
+        if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            best = candidate;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_empty() {
+        let tiny = "[truncated for 256 KiB MCP wire limit]";
+        if serialized_tool_ok_envelope_len(req_id, tiny) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            return tiny.to_string();
+        }
+    }
+    best
+}
+
+fn slice_markdown_body_for_wire(raw: &str, byte_cap: usize) -> String {
+    if byte_cap >= raw.len() {
+        return raw.to_string();
+    }
+    let mut cut = byte_cap;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return String::new();
+    }
+    let prefix = &raw[..cut];
+    let mut tracker = crate::extract::markdown::FenceTracker::default();
+    for line in prefix.lines() {
+        tracker.step(line);
+    }
+    let mut out = String::with_capacity(cut + 64);
+    out.push_str(prefix);
+    if let Some(close_fence) = tracker.closing_fence() {
+        if !prefix.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&close_fence);
+    }
+    out.push_str("\n\n[... truncated for 256 KiB MCP wire limit]");
+    out
+}
+
+fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &str) -> String {
+    let total = result.pages.len();
+    let mut summary = format!(
+        "# Crawl Results: {}\nPages: {} | Attempted: {} | Stop-Reason: {} | Output-Bytes: {} | Time: {}ms",
+        clamp_meta_field(host, 200),
+        total,
+        result.pages_attempted,
+        result.stop_reason.as_str(),
+        result.output_bytes,
+        result.timing_ms
+    );
+    if !result.failed_pages.is_empty() {
+        summary.push_str(&format!(" | Failed: {}", result.failed_pages.len()));
+    }
+    if !result.document_leaves.is_empty() {
+        summary.push_str(&format!(
+            " | Document-Leaves: {}",
+            result.document_leaves.len()
+        ));
+    }
+    if result.remaining_frontier > 0 {
+        summary.push_str(&format!(
+            " | Remaining-Frontier: {}",
+            result.remaining_frontier
+        ));
+    }
+    summary.push_str("\n\n");
+
+    let mut full_headers = Vec::with_capacity(total);
+    let mut minimal_headers = Vec::with_capacity(total);
+    for (idx, page) in result.pages.iter().enumerate() {
+        let ordinal = idx + 1;
+        let url_clamped = clamp_meta_field(&page.url, 256);
+        let cached_part = if page.cached { " | Cached: true" } else { "" };
+        let outcome_part = if page.content_outcome != ContentOutcome::Complete {
+            format!(" | Outcome: {}", page.content_outcome.as_str())
+        } else {
+            String::new()
+        };
+        let status_line = format!(
+            "Status: {} | Strategy: {}{}{} | Depth: {} | Bytes: {}\n",
+            page.status_code,
+            page.strategy,
+            cached_part,
+            outcome_part,
+            page.depth,
+            page.content_bytes
+        );
+        let min_hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n{status_line}");
+        let mut hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n");
+        if let Some(ref title) = page.title {
+            hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
+        }
+        if let Some(ref repr) = page.representation_url {
+            hdr.push_str(&format!(
+                "Representation-URL: {}\n",
+                clamp_meta_field(repr, 256)
+            ));
+        }
+        if !page.alias_urls.is_empty() {
+            let aliases: Vec<String> = page
+                .alias_urls
+                .iter()
+                .map(|a| clamp_meta_field(a, 160))
+                .collect();
+            hdr.push_str(&format!("Aliases: {}\n", aliases.join(", ")));
+        }
+        hdr.push_str(&status_line);
+        if let Some(ref warning) = page.warning {
+            hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
+        }
+        if let Some(next_off) = page.next_offset {
+            hdr.push_str(&format!(
+                "Next-Offset: {next_off} (follow up with pleb_fetch url=\"{url_clamped}\" offset={next_off})\n"
+            ));
+        }
+        minimal_headers.push(min_hdr);
+        full_headers.push(hdr);
+    }
+
+    let append_leaves_and_failures = |out: &mut String, max_leaves: usize, max_failures: usize| {
+        if !result.document_leaves.is_empty() {
+            out.push_str("## Discovered Document Leaves\n");
+            let take_n = result.document_leaves.len().min(max_leaves);
+            for leaf in &result.document_leaves[..take_n] {
+                let u = clamp_meta_field(&leaf.url, 256);
+                match leaf.title.as_deref() {
+                    Some(title) => out.push_str(&format!(
+                        "- [{}] {} — {} (follow up with pleb_fetch)\n",
+                        leaf.kind.as_str(),
+                        u,
+                        clamp_meta_field(title, 120)
+                    )),
+                    None => out.push_str(&format!(
+                        "- [{}] {} (follow up with pleb_fetch)\n",
+                        leaf.kind.as_str(),
+                        u
+                    )),
+                }
+            }
+            if take_n < result.document_leaves.len() {
+                out.push_str(&format!(
+                    "*... {} more document leaves omitted for 256 KiB MCP wire limit*\n",
+                    result.document_leaves.len() - take_n
+                ));
+            }
+            out.push('\n');
+        }
+        if !result.failed_pages.is_empty() {
+            out.push_str("## Failed Pages\n");
+            let take_n = result.failed_pages.len().min(max_failures);
+            for fail in &result.failed_pages[..take_n] {
+                out.push_str(&format!(
+                    "- {} (kind={}, depth={}): {}\n",
+                    clamp_meta_field(&fail.url, 256),
+                    fail.kind,
+                    fail.depth,
+                    clamp_meta_field(&fail.error, 200)
+                ));
+            }
+            if take_n < result.failed_pages.len() {
+                out.push_str(&format!(
+                    "*... {} more failed pages omitted for 256 KiB MCP wire limit*\n",
+                    result.failed_pages.len() - take_n
+                ));
+            }
+        }
+    };
+
+    let assemble = |headers: &[String],
+                    per_body_cap: Option<usize>,
+                    max_pages_shown: usize,
+                    max_leaves: usize,
+                    max_failures: usize|
+     -> String {
+        let mut out = summary.clone();
+        let shown = total.min(max_pages_shown);
+        for (idx, header) in headers.iter().enumerate().take(shown) {
+            out.push_str(header);
+            if let Some(cap) = per_body_cap {
+                if cap > 0 && !result.pages[idx].content.is_empty() {
+                    let body = slice_markdown_body_for_wire(&result.pages[idx].content, cap);
+                    if !body.is_empty() {
+                        out.push('\n');
+                        out.push_str(&body);
+                        out.push('\n');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        if shown < total {
+            out.push_str(&format!(
+                "*... {} more pages omitted for 256 KiB MCP wire limit*\n\n",
+                total - shown
+            ));
+        }
+        append_leaves_and_failures(&mut out, max_leaves, max_failures);
+        out.trim_end().to_string()
+    };
+
+    let max_body_len = result
+        .pages
+        .iter()
+        .map(|p| p.content.len())
+        .max()
+        .unwrap_or(0);
+    let full_candidate = assemble(
+        &full_headers,
+        Some(max_body_len),
+        total,
+        result.document_leaves.len(),
+        result.failed_pages.len(),
+    );
+    if serialized_tool_ok_envelope_len(req_id, &full_candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return full_candidate;
+    }
+
+    for headers in [&full_headers, &minimal_headers] {
+        let zero_body = assemble(
+            headers,
+            Some(0),
+            total,
+            result.document_leaves.len(),
+            result.failed_pages.len(),
+        );
+        if serialized_tool_ok_envelope_len(req_id, &zero_body) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            let mut lo = 0usize;
+            let mut hi = max_body_len;
+            let mut best = zero_body;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let cand = assemble(
+                    headers,
+                    Some(mid),
+                    total,
+                    result.document_leaves.len(),
+                    result.failed_pages.len(),
+                );
+                if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+                    best = cand;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return best;
+        }
+    }
+
+    // Even zero-body minimal headers + all leaves/failures exceeded 256 KiB; binary-search item counts.
+    let mut lo = 0usize;
+    let mut hi = total;
+    let mut best_pages = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = assemble(
+            &minimal_headers,
+            None,
+            mid,
+            result.document_leaves.len().min(32),
+            result.failed_pages.len().min(32),
+        );
+        if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            best_pages = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let fallback = assemble(
+        &minimal_headers,
+        None,
+        best_pages,
+        result.document_leaves.len().min(32),
+        result.failed_pages.len().min(32),
+    );
+    clamp_wire_text_to_envelope(req_id, &fallback)
+}
+
+fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) -> String {
+    let mut summary = format!(
+        "# Site Map: {}\nURLs: {} | From-Sitemap: {} | Attempted: {} | Sitemaps-Fetched: {} | Stop-Reason: {} | Time: {}ms",
+        clamp_meta_field(host, 200),
+        result.urls.len(),
+        result.from_sitemap,
+        result.pages_attempted,
+        result.sitemaps_fetched,
+        result.stop_reason.as_str(),
+        result.timing_ms
+    );
+    if let Some(ref origin) = result.seed_final_origin {
+        summary.push_str(&format!(
+            "\nSeed-Final-Origin: {}",
+            clamp_meta_field(origin, 256)
+        ));
+    }
+    if !result.document_leaves.is_empty() {
+        summary.push_str(&format!(
+            " | Document-Leaves: {}",
+            result.document_leaves.len()
+        ));
+    }
+    if !result.failed_pages.is_empty() {
+        summary.push_str(&format!(" | Failed: {}", result.failed_pages.len()));
+    }
+    summary.push_str("\n\n");
+
+    let assemble = |max_urls: usize, max_leaves: usize, max_failures: usize| -> String {
+        let mut out = summary.clone();
+        let shown_urls = result.urls.len().min(max_urls);
+        for url in &result.urls[..shown_urls] {
+            out.push_str(&format!("- {}\n", clamp_meta_field(url, 512)));
+        }
+        if shown_urls < result.urls.len() {
+            out.push_str(&format!(
+                "*... {} more URLs omitted for 256 KiB MCP wire limit*\n",
+                result.urls.len() - shown_urls
+            ));
+        }
+        if !result.document_leaves.is_empty() {
+            out.push_str("\n## Discovered Document Leaves\n");
+            let shown_leaves = result.document_leaves.len().min(max_leaves);
+            for leaf in &result.document_leaves[..shown_leaves] {
+                let u = clamp_meta_field(&leaf.url, 256);
+                match leaf.title.as_deref() {
+                    Some(title) => out.push_str(&format!(
+                        "- [{}] {} — {}\n",
+                        leaf.kind.as_str(),
+                        u,
+                        clamp_meta_field(title, 120)
+                    )),
+                    None => out.push_str(&format!("- [{}] {}\n", leaf.kind.as_str(), u)),
+                }
+            }
+            if shown_leaves < result.document_leaves.len() {
+                out.push_str(&format!(
+                    "*... {} more document leaves omitted for 256 KiB MCP wire limit*\n",
+                    result.document_leaves.len() - shown_leaves
+                ));
+            }
+        }
+        if !result.failed_pages.is_empty() {
+            out.push_str("\n## Failed Pages\n");
+            let shown_fails = result.failed_pages.len().min(max_failures);
+            for fail in &result.failed_pages[..shown_fails] {
+                out.push_str(&format!(
+                    "- {} (kind={}, depth={}): {}\n",
+                    clamp_meta_field(&fail.url, 256),
+                    fail.kind,
+                    fail.depth,
+                    clamp_meta_field(&fail.error, 200)
+                ));
+            }
+            if shown_fails < result.failed_pages.len() {
+                out.push_str(&format!(
+                    "*... {} more failed pages omitted for 256 KiB MCP wire limit*\n",
+                    result.failed_pages.len() - shown_fails
+                ));
+            }
+        }
+        out.trim_end().to_string()
+    };
+
+    let full = assemble(
+        result.urls.len(),
+        result.document_leaves.len(),
+        result.failed_pages.len(),
+    );
+    if serialized_tool_ok_envelope_len(req_id, &full) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return full;
+    }
+
+    let mut lo = 0usize;
+    let mut hi = result.urls.len();
+    let mut best = None;
+    let leaf_cap = result.document_leaves.len().min(64);
+    let fail_cap = result.failed_pages.len().min(64);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = assemble(mid, leaf_cap, fail_cap);
+        if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            best = Some(cand);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(found) = best {
+        return found;
+    }
+    let minimal = assemble(0, leaf_cap.min(8), fail_cap.min(8));
+    clamp_wire_text_to_envelope(req_id, &minimal)
+}
+
 async fn call_crawl(
     ctx: &RuntimeContext,
+    req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = required_str(args, "url")?;
@@ -1635,6 +2070,11 @@ async fn call_crawl(
     let extract_mode =
         parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
+    let focus = opt_nonempty_str(args, "focus")?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, 200)?;
+    let max_output_bytes = opt_positive_usize(args, "max_output_bytes")?;
+    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
+    let include_document_leaves = opt_bool(args, "include_leaves")?.unwrap_or(false);
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
 
     let opts = CrawlOptions {
@@ -1644,13 +2084,18 @@ async fn call_crawl(
         extract_mode,
         respect_robots,
         path_filter,
+        max_attempts,
+        max_output_bytes,
+        focus,
+        no_cache,
+        include_document_leaves,
         ..Default::default()
     };
 
     match crawl::crawl(ctx, &url, opts).await {
         Ok(result) => {
             let host = crawl::url_host_or_raw(&url);
-            Ok(tool_ok(crawl::format_crawl_output(&result, &host)))
+            Ok(tool_ok(format_mcp_crawl_output(req_id, &result, &host)))
         }
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
@@ -1665,12 +2110,15 @@ async fn call_crawl(
 
 async fn call_map(
     ctx: &RuntimeContext,
+    req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = required_str(args, "url")?;
     let limit = opt_u32_range(args, "limit", 1, 5000)?.unwrap_or(100);
     let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, 200)?;
+    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
 
     let opts = MapOptions {
@@ -1678,13 +2126,14 @@ async fn call_map(
         use_sitemap,
         respect_robots,
         path_filter,
-        ..Default::default()
+        max_attempts,
+        no_cache,
     };
 
     match crawl::map(ctx, &url, opts).await {
         Ok(result) => {
             let host = crawl::url_host_or_raw(&url);
-            Ok(tool_ok(crawl::format_map_output(&result, &host)))
+            Ok(tool_ok(format_mcp_map_output(req_id, &result, &host)))
         }
         Err(err) => Ok(tool_error(json!({
             "error": err.to_string(),
