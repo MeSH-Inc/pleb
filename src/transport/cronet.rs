@@ -634,10 +634,32 @@ unsafe fn parse_cronet_response_headers(
         let name_ptr = ffi::Cronet_HttpHeader_name_get(header);
         let value_ptr = ffi::Cronet_HttpHeader_value_get(header);
         if !name_ptr.is_null() && !value_ptr.is_null() {
+            let name_raw = CStr::from_ptr(name_ptr).to_str();
+            let value_raw = CStr::from_ptr(value_ptr).to_str();
+            match (name_raw, value_raw) {
+                (Ok(name), Ok(value)) => {
+                    parsed.diagnostics.capture_header(name, value);
+                    parsed.cache_evidence.capture_header(name, value);
+                }
+                (Ok(name), Err(_)) => {
+                    if crate::transport::is_cache_policy_header_name(name)
+                        || name.eq_ignore_ascii_case("set-cookie")
+                    {
+                        parsed.cache_evidence.cache_evidence_complete = false;
+                    }
+                    let value = CStr::from_ptr(value_ptr).to_string_lossy();
+                    parsed.diagnostics.capture_header(name, &value);
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        parsed.cache_evidence.had_set_cookie_any_hop = true;
+                        parsed.cache_evidence.disqualified_any_hop = true;
+                    }
+                }
+                (Err(_), _) => {
+                    parsed.cache_evidence.cache_evidence_complete = false;
+                }
+            }
             let name = CStr::from_ptr(name_ptr).to_string_lossy();
             let value = CStr::from_ptr(value_ptr).to_string_lossy();
-            parsed.diagnostics.capture_header(&name, &value);
-            parsed.cache_evidence.capture_header(&name, &value);
             if name.eq_ignore_ascii_case("content-type") && parsed.content_type.is_none() {
                 parsed.content_type = Some(value.into_owned());
             } else if name.eq_ignore_ascii_case("link") {

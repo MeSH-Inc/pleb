@@ -62,7 +62,7 @@ pub(super) async fn resolve_and_check_robots(
     if respect_robots
         && !ctx
             .robots
-            .is_allowed(ctx.robots_client(), effective.as_str())
+            .is_allowed_with_policy(ctx.robots_client(), effective.as_str(), public_only)
             .await
     {
         return Err(FetchError::RobotsDisallowed {
@@ -132,6 +132,7 @@ async fn check_cached_robots(
     entry: &crate::policy::page_cache::CachedPageEntry,
     fallback_host: &str,
     respect_robots: bool,
+    public_only: bool,
 ) -> std::result::Result<(), FetchError> {
     if !respect_robots {
         return Ok(());
@@ -139,7 +140,11 @@ async fn check_cached_robots(
     for candidate in
         std::iter::once(entry.final_url.as_str()).chain(entry.extract_base_url.as_deref())
     {
-        if !ctx.robots.is_allowed(ctx.robots_client(), candidate).await {
+        if !ctx
+            .robots
+            .is_allowed_with_policy(ctx.robots_client(), candidate, public_only)
+            .await
+        {
             let host = url::Url::parse(candidate)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
@@ -215,7 +220,12 @@ pub(super) async fn try_fetch_raw_source(
     }
 
     let raw_str = candidate.raw_url.as_str();
-    if options.respect_robots && !ctx.robots.is_allowed(ctx.robots_client(), raw_str).await {
+    if options.respect_robots
+        && !ctx
+            .robots
+            .is_allowed_with_policy(ctx.robots_client(), raw_str, options.public_only)
+            .await
+    {
         return Ok(None);
     }
 
@@ -236,14 +246,20 @@ pub(super) async fn try_fetch_raw_source(
         ensure_public_only_url(&candidate.raw_url)?;
     }
     let (accept_hdr, accept_enc) = page_cache_accept_and_encoding(ctx, false);
+    let effective_accept_enc = if options.public_only {
+        "gzip, deflate, br"
+    } else {
+        accept_enc
+    };
     let cache_key = cache_eligible.then(|| {
         crate::policy::PageCacheKey::build(
             &candidate.raw_url,
             options.source,
             options.apply_rewrites,
             accept_hdr,
-            accept_enc,
+            effective_accept_enc,
             crate::transport::chrome_user_agent(),
+            options.public_only,
         )
         .key_hex()
     });
@@ -261,6 +277,7 @@ pub(super) async fn try_fetch_raw_source(
                     &entry,
                     candidate.raw_url.host_str().unwrap_or(""),
                     options.respect_robots,
+                    options.public_only,
                 )
                 .await?;
                 if entry.body.len() <= max_bytes {
@@ -324,6 +341,7 @@ pub(super) async fn try_fetch_raw_source(
                     &entry,
                     candidate.raw_url.host_str().unwrap_or(""),
                     options.respect_robots,
+                    options.public_only,
                 )
                 .await?;
                 stale_entry = Some(entry);
@@ -332,9 +350,13 @@ pub(super) async fn try_fetch_raw_source(
         }
     }
 
+    let sent_validators = stale_entry
+        .as_ref()
+        .is_some_and(|e| e.etag.is_some() || e.last_modified.is_some());
     let req_opts = RequestHeaderOptions {
         stateless_anonymous: cache_eligible,
         public_only: options.public_only,
+        disable_redirects: sent_validators,
         if_none_match: stale_entry.as_ref().and_then(|e| e.etag.clone()),
         if_modified_since: stale_entry.as_ref().and_then(|e| e.last_modified.clone()),
         ..Default::default()
@@ -370,7 +392,6 @@ pub(super) async fn try_fetch_raw_source(
         }
     };
 
-    let sent_validators = req_opts.if_none_match.is_some() || req_opts.if_modified_since.is_some();
     if sent_validators && (resp.status == 304 || matches!(resp.status, 301 | 302 | 303 | 307 | 308))
     {
         if resp.status == 304 && resp.final_url == req_url {
@@ -389,6 +410,7 @@ pub(super) async fn try_fetch_raw_source(
                         &refreshed,
                         candidate.raw_url.host_str().unwrap_or(""),
                         options.respect_robots,
+                        options.public_only,
                     )
                     .await?;
                     if refreshed.body.len() <= max_bytes {
@@ -449,6 +471,7 @@ pub(super) async fn try_fetch_raw_source(
             }
         }
         // Unconditional retry when 304 invalidated/raced or conditional request redirected.
+        stale_entry = None;
         let hop_disqualified =
             crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
         let hop_set_cookie = resp.cache_evidence.had_set_cookie_any_hop;
@@ -483,7 +506,7 @@ pub(super) async fn try_fetch_raw_source(
         && resp.final_url != raw_str
         && !ctx
             .robots
-            .is_allowed(ctx.robots_client(), &resp.final_url)
+            .is_allowed_with_policy(ctx.robots_client(), &resp.final_url, options.public_only)
             .await
     {
         return Err(FetchError::RobotsDisallowed {
@@ -510,6 +533,7 @@ pub(super) async fn try_fetch_raw_source(
                 .page_cache
                 .store(
                     gen,
+                    stale_entry.as_ref().map(|e| e.revision),
                     key_hex,
                     &crate::policy::PageCacheStoreInput {
                         request_url: candidate.raw_url.to_string(),
@@ -620,46 +644,96 @@ async fn fetch_validated_mirror(
         }
     }
 
-    if respect_robots
-        && !ctx
-            .robots
-            .is_allowed(ctx.robots_client(), mirror_url.as_str())
-            .await
-    {
-        return Ok(None);
-    }
-    let req_opts = RequestHeaderOptions {
-        accept_markdown: true,
-        stateless_anonymous,
-        public_only,
-        ..Default::default()
-    };
-    let resp = match execute_ctx_http_get(
-        ctx,
-        &ctx.client,
-        mirror_url.as_str(),
-        ctx.config.timeout,
-        max_bytes,
-        &req_opts,
-        RequestPurpose::TopLevelNavigation,
-        authorized_origin,
-        None,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            // Propagate authenticated policy failures distinctly from optional mirror 404s.
-            if ctx.is_authenticated()
-                && matches!(
-                    transport_error_kind(&err),
-                    Some(TransportErrorKind::RedirectBlocked | TransportErrorKind::LoadError)
-                )
-            {
-                return Err(map_transport_error(mirror_url.as_str(), err, max_bytes));
-            }
+    let mut current_mirror = mirror_url.clone();
+    let mut mirror_set_cookie_any_hop = false;
+    let mut mirror_disqualified_any_hop = false;
+    let mut resp = None;
+    for hop in 0..=10usize {
+        if public_only && ensure_public_only_url(&current_mirror).is_err() {
+            return Err(FetchError::Transport(anyhow::Error::new(
+                crate::transport::TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    format!("blocked non-public mirror URL: {current_mirror}"),
+                ),
+            )));
+        }
+        if respect_robots
+            && !ctx
+                .robots
+                .is_allowed_with_policy(ctx.robots_client(), current_mirror.as_str(), public_only)
+                .await
+        {
             return Ok(None);
         }
+        let req_opts = RequestHeaderOptions {
+            accept_markdown: true,
+            stateless_anonymous,
+            public_only,
+            disable_redirects: true,
+            ..Default::default()
+        };
+        let hop_resp = match execute_ctx_http_get(
+            ctx,
+            &ctx.client,
+            current_mirror.as_str(),
+            ctx.config.timeout,
+            max_bytes,
+            &req_opts,
+            RequestPurpose::TopLevelNavigation,
+            authorized_origin,
+            None,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                // Propagate authenticated/public-only policy failures distinctly from optional mirror 404s.
+                if (ctx.is_authenticated() || public_only)
+                    && matches!(
+                        transport_error_kind(&err),
+                        Some(TransportErrorKind::RedirectBlocked | TransportErrorKind::LoadError)
+                    )
+                {
+                    return Err(map_transport_error(
+                        current_mirror.as_str(),
+                        err,
+                        max_bytes,
+                    ));
+                }
+                return Ok(None);
+            }
+        };
+        mirror_set_cookie_any_hop |= hop_resp.cache_evidence.had_set_cookie_any_hop;
+        mirror_disqualified_any_hop |=
+            crate::policy::page_cache::is_hop_evidence_disqualifying(&hop_resp.cache_evidence);
+        if matches!(hop_resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = hop_resp.location_header.as_deref() else {
+                return Ok(None);
+            };
+            if hop >= 10 {
+                return Ok(None);
+            }
+            let Some(next_url) = current_mirror
+                .join(loc)
+                .ok()
+                .or_else(|| url::Url::parse(loc).ok())
+            else {
+                return Ok(None);
+            };
+            if !crate::policy::is_safe_redirect_url(&mirror_url, &next_url) {
+                return Ok(None);
+            }
+            current_mirror = next_url;
+            continue;
+        }
+        let mut final_resp = hop_resp;
+        final_resp.cache_evidence.had_set_cookie_any_hop |= mirror_set_cookie_any_hop;
+        final_resp.cache_evidence.disqualified_any_hop |= mirror_disqualified_any_hop;
+        resp = Some(final_resp);
+        break;
+    }
+    let Some(resp) = resp else {
+        return Ok(None);
     };
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
@@ -674,7 +748,7 @@ async fn fetch_validated_mirror(
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let base = url::Url::parse(&resp.final_url).unwrap_or(mirror_url);
+    let base = url::Url::parse(&resp.final_url).unwrap_or(current_mirror);
     Ok(Some((
         resp.body,
         resp.content_type,
@@ -939,6 +1013,7 @@ pub(super) async fn acquire_page(
             accept_hdr,
             enc,
             crate::transport::chrome_user_agent(),
+            public_only,
         )
         .key_hex()
     };
@@ -952,7 +1027,7 @@ pub(super) async fn acquire_page(
         cache_gen = Some(gen);
         match lookup {
             crate::policy::PageCacheLookup::Fresh(entry) => {
-                check_cached_robots(ctx, &entry, host, respect_robots).await?;
+                check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
                 let entry_limit = crate::transport::effective_response_body_limit(
                     crate::transport::BodySizeLimits {
                         base: max_bytes,
@@ -970,7 +1045,7 @@ pub(super) async fn acquire_page(
                 return Ok(cached_entry_to_acquired_page(entry));
             }
             crate::policy::PageCacheLookup::Stale(entry) => {
-                check_cached_robots(ctx, &entry, host, respect_robots).await?;
+                check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
                 stale_entry = Some(entry);
             }
             crate::policy::PageCacheLookup::Miss => {}
@@ -1042,6 +1117,7 @@ pub(super) async fn acquire_page(
                 accept_markdown: effective_accept_markdown,
                 stateless_anonymous: cache_eligible,
                 public_only,
+                disable_redirects: send_validators,
                 pdf_max_body_bytes,
                 if_none_match: send_validators
                     .then(|| stale_entry.as_ref().and_then(|e| e.etag.clone()))
@@ -1217,7 +1293,11 @@ pub(super) async fn acquire_page(
                         if respect_robots
                             && !ctx
                                 .robots
-                                .is_allowed(ctx.robots_client(), target.as_str())
+                                .is_allowed_with_policy(
+                                    ctx.robots_client(),
+                                    target.as_str(),
+                                    public_only,
+                                )
                                 .await
                         {
                             return Err(FetchError::RobotsDisallowed {
@@ -1259,7 +1339,8 @@ pub(super) async fn acquire_page(
                                     limit_bytes: entry_limit,
                                 });
                             }
-                            check_cached_robots(ctx, &refreshed, host, respect_robots).await?;
+                            check_cached_robots(ctx, &refreshed, host, respect_robots, public_only)
+                                .await?;
                             return Ok(cached_entry_to_acquired_page(refreshed));
                         }
                     }
@@ -1272,7 +1353,10 @@ pub(super) async fn acquire_page(
 
             if respect_robots
                 && final_url != url_str
-                && !ctx.robots.is_allowed(ctx.robots_client(), &final_url).await
+                && !ctx
+                    .robots
+                    .is_allowed_with_policy(ctx.robots_client(), &final_url, public_only)
+                    .await
             {
                 return Err(FetchError::RobotsDisallowed {
                     host: url::Url::parse(&final_url)
@@ -1337,11 +1421,17 @@ pub(super) async fn acquire_page(
                                     && !retried_406
                                     && can_admit_final_urls(ctx, &final_url, None) =>
                             {
+                                let pdf_expected_rev =
+                                    if cache_key.as_deref() == Some(key_hex.as_str()) {
+                                        stale_entry.as_ref().map(|e| e.revision)
+                                    } else {
+                                        None
+                                    };
                                 Some(PendingPdfCacheCommit {
                                     cache_gen: gen,
                                     key_hex,
                                     request_url: url_str.to_string(),
-                                    stale_revision: stale_entry.as_ref().map(|e| e.revision),
+                                    stale_revision: pdf_expected_rev,
                                     evidence: cache_evidence,
                                 })
                             }
@@ -1441,7 +1531,10 @@ pub(super) async fn acquire_page(
                     let next_str = next_url.to_string();
                     if visited_refresh.insert(next_str.clone()) {
                         if respect_robots
-                            && !ctx.robots.is_allowed(ctx.robots_client(), &next_str).await
+                            && !ctx
+                                .robots
+                                .is_allowed_with_policy(ctx.robots_client(), &next_str, public_only)
+                                .await
                         {
                             return Err(FetchError::RobotsDisallowed {
                                 host: next_url.host_str().unwrap_or(host).to_string(),
@@ -1498,10 +1591,16 @@ pub(super) async fn acquire_page(
                 && !retried_406
                 && can_admit_final_urls(ctx, &final_url, extract_base_url.as_ref())
             {
+                let expected_revision = if actual_admit_key.as_deref() == cache_key.as_deref() {
+                    stale_entry.as_ref().map(|e| e.revision)
+                } else {
+                    None
+                };
                 let stored = ctx
                     .page_cache
                     .store(
                         gen,
+                        expected_revision,
                         key_hex,
                         &crate::policy::PageCacheStoreInput {
                             request_url: url_str.to_string(),

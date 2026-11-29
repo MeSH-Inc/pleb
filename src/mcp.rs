@@ -635,6 +635,19 @@ async fn call_fetch(
     let has_stage_request = !stage_resources.is_empty();
 
     if let Some(validated_urls) = batch_urls {
+        let public_only_batch = !ctx.config.allow_local_mcp_batch_for_tests;
+        if public_only_batch
+            && ctx
+                .config
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(RpcError::invalid_params(
+                "MCP public batch 'urls' is unsupported when an explicit proxy is configured",
+            ));
+        }
         if has_stage_request
             || reveal != RevealPolicy::None
             || scroll > 0

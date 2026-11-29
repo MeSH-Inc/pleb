@@ -26,11 +26,21 @@ impl RobotsCache {
     }
 
     pub async fn is_allowed(&self, client: &TransportClient, url: &str) -> bool {
+        self.is_allowed_with_policy(client, url, false).await
+    }
+
+    /// Evaluate `robots.txt` allow/deny while honoring `public_only` destination isolation.
+    pub async fn is_allowed_with_policy(
+        &self,
+        client: &TransportClient,
+        url: &str,
+        public_only: bool,
+    ) -> bool {
         let Some(origin) = origin_for_url(url) else {
             return true;
         };
 
-        let Some(robots_body) = self.get_robots(client, &origin).await else {
+        let Some(robots_body) = self.get_robots(client, &origin, public_only).await else {
             return true;
         };
 
@@ -46,7 +56,7 @@ impl RobotsCache {
         let Some(origin) = origin_for_url(url) else {
             return Vec::new();
         };
-        let Some(robots_body) = self.get_robots(client, &origin).await else {
+        let Some(robots_body) = self.get_robots(client, &origin, false).await else {
             return Vec::new();
         };
         parse_sitemap_directives(&robots_body)
@@ -55,24 +65,50 @@ impl RobotsCache {
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
     pub async fn crawl_delay(&self, client: &TransportClient, url: &str) -> Option<Duration> {
         let origin = origin_for_url(url)?;
-        let robots_body = self.get_robots(client, &origin).await?;
+        let robots_body = self.get_robots(client, &origin, false).await?;
         parse_crawl_delay(&robots_body)
     }
 
-    async fn get_robots(&self, client: &TransportClient, origin: &str) -> Option<String> {
-        if let Some(cached) = self.get_cached(origin) {
+    async fn get_robots(
+        &self,
+        client: &TransportClient,
+        origin: &str,
+        public_only: bool,
+    ) -> Option<String> {
+        let cache_key = if public_only {
+            format!("pub:{origin}")
+        } else {
+            origin.to_string()
+        };
+        if let Some(cached) = self.get_cached(&cache_key) {
             return Some(cached);
         }
 
-        let origin_lock = self.origin_lock(origin)?;
+        let origin_lock = self.origin_lock(&cache_key)?;
         let _guard = origin_lock.lock().await;
 
-        if let Some(cached) = self.get_cached(origin) {
+        if let Some(cached) = self.get_cached(&cache_key) {
             return Some(cached);
         }
 
         let robots_url = format!("{}/robots.txt", origin);
-        let resp = client.get(&robots_url).await.ok()?;
+        let resp = if public_only {
+            let opts = crate::transport::RequestHeaderOptions {
+                public_only: true,
+                ..Default::default()
+            };
+            client
+                .get_with_request_options(
+                    &robots_url,
+                    client.default_timeout(),
+                    crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+                    &opts,
+                )
+                .await
+                .ok()?
+        } else {
+            client.get(&robots_url).await.ok()?
+        };
         let robots_body = match resp.status {
             200 => resp.text(),
             404 | 410 => String::new(),
@@ -84,7 +120,7 @@ impl RobotsCache {
             cache.retain(|_, e| e.fetched_at.elapsed() < TTL);
         }
         cache.insert(
-            origin.to_string(),
+            cache_key,
             CacheEntry {
                 body: robots_body.clone(),
                 fetched_at: Instant::now(),

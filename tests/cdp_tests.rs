@@ -521,8 +521,10 @@ async fn cdp_navigate_error_text_fails_fast_and_still_closes_owned_target() {
 async fn cdp_wait_for_selector_polling_and_error_classification() {
     let dir = TempDir::new();
     let polls = Arc::new(AtomicU64::new(0));
+    let doc_id = Arc::new(AtomicU64::new(99));
     let selector_handler: RpcHandler = Arc::new(move |id, method, session_id, params, _log| {
         let polls = Arc::clone(&polls);
+        let doc_id = Arc::clone(&doc_id);
         match method {
             "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "t1" }))],
             "Target.attachToTarget" => {
@@ -550,10 +552,12 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
                 rpc_event(session_id.as_deref(), "Page.loadEventFired", json!({})),
             ],
             "DOM.getDocument" => {
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 99 } }))]
+                let root = doc_id.fetch_add(1, Ordering::Relaxed);
+                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": root } }))]
             }
             "DOM.querySelector" => {
                 let sel = params["selector"].as_str().unwrap_or("");
+                let node_id = params["nodeId"].as_u64().unwrap_or(0);
                 match sel {
                     ".kitesurf-bad" => vec![rpc_ok(
                         id,
@@ -566,12 +570,20 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
                         -32000,
                         "DOM Error while querying selector",
                     )],
+                    "*" => {
+                        // Roots 100 and 101 simulate stale documents during two consecutive replacements.
+                        if node_id == 100 || node_id == 101 {
+                            vec![rpc_err(id, session_id, -32000, "Node with given id not found")]
+                        } else {
+                            vec![rpc_ok(id, session_id, json!({ "nodeId": 123 }))]
+                        }
+                    }
                     _ => {
                         let n = polls.fetch_add(1, Ordering::Relaxed);
                         if n == 0 {
                             vec![rpc_ok(id, session_id, json!({ "nodeId": 0 }))]
-                        } else if n == 1 {
-                            // Transient stale-node error must retry cleanly.
+                        } else if n == 1 || n == 2 {
+                            // Two consecutive transient stale-node errors must retry cleanly.
                             vec![rpc_err(
                                 id,
                                 session_id,

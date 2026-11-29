@@ -1747,7 +1747,6 @@ impl CdpSession {
     }
 
     async fn wait_for_selector(&mut self, selector: &str) -> Result<()> {
-        let mut consecutive_server_errors = 0u8;
         loop {
             let doc_reply = self
                 .call_typed::<_, GetDocumentReply>(
@@ -1778,7 +1777,6 @@ impl CdpSession {
                     .await?;
                 match query_reply {
                     RpcCallOutcome::Ok(res) => {
-                        consecutive_server_errors = 0;
                         if let Some(err_msg) = res.error.filter(|s| !s.is_empty()) {
                             return Err(cdp_err(
                                 TransportErrorKind::InvalidSelector,
@@ -1790,15 +1788,33 @@ impl CdpSession {
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
-                        consecutive_server_errors = consecutive_server_errors.saturating_add(1);
-                        let syntax_invalid = scraper::Selector::parse(selector).is_err();
-                        if syntax_invalid || consecutive_server_errors >= 2 {
+                        if scraper::Selector::parse(selector).is_err() {
                             return Err(cdp_err(
                                 TransportErrorKind::InvalidSelector,
                                 format!("invalid CSS selector {selector:?}: {}", err.message),
                             ));
                         }
-                        // Single transient stale node id; retry DOM.getDocument next tick.
+                        // Disambiguate a transient stale `root_id` (document replacement) from a
+                        // browser-rejected selector structurally without message string sniffing:
+                        // probe the same `root_id` with universal selector `"*"`. If `"*"` succeeds
+                        // on `root_id`, the node is live and `selector` itself is invalid.
+                        if selector != "*" {
+                            let probe = self
+                                .call_typed::<_, QuerySelectorReply>(
+                                    "DOM.querySelector",
+                                    serde_json::json!({ "nodeId": root_id, "selector": "*" }),
+                                    true,
+                                )
+                                .await?;
+                            if matches!(probe, RpcCallOutcome::Ok(res) if res.error.as_deref().unwrap_or("").is_empty())
+                            {
+                                return Err(cdp_err(
+                                    TransportErrorKind::InvalidSelector,
+                                    format!("invalid CSS selector {selector:?}: {}", err.message),
+                                ));
+                            }
+                        }
+                        // Stale node id during document replacement; retry DOM.getDocument next tick.
                     }
                     RpcCallOutcome::RpcErr(err) => {
                         return Err(rpc_failure_err(

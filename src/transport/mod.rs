@@ -140,23 +140,41 @@ impl HttpCacheEvidence {
             }
         } else if name.eq_ignore_ascii_case("expires") {
             if self.expires.is_none() {
-                self.expires = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
+                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
+                    self.expires = Some(clean);
+                } else {
+                    self.cache_evidence_complete = false;
+                }
+            } else {
+                self.cache_evidence_complete = false;
             }
         } else if name.eq_ignore_ascii_case("date") {
             if self.date.is_none() {
-                self.date = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
-            }
-        } else if name.eq_ignore_ascii_case("age") && self.age_secs.is_none() {
-            if let Ok(secs) = value.trim().parse::<u64>() {
-                self.age_secs = Some(secs);
-            } else if !value.trim().is_empty() {
+                if let Some(clean) = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES) {
+                    self.date = Some(clean);
+                } else {
+                    self.cache_evidence_complete = false;
+                }
+            } else {
                 self.cache_evidence_complete = false;
+            }
+        } else if name.eq_ignore_ascii_case("age") {
+            if self.age_secs.is_some() {
+                self.cache_evidence_complete = false;
+            } else {
+                let trimmed = value.trim();
+                if let Ok(secs) = trimmed.parse::<u64>() {
+                    self.age_secs = Some(secs);
+                } else {
+                    // Reject both empty and non-numeric Age headers (fail closed).
+                    self.cache_evidence_complete = false;
+                }
             }
         }
     }
 }
 
-fn is_cache_policy_header_name(name: &str) -> bool {
+pub(crate) fn is_cache_policy_header_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("cache-control")
         || name.eq_ignore_ascii_case("vary")
         || name.eq_ignore_ascii_case("expires")
@@ -180,9 +198,6 @@ pub(crate) fn effective_response_body_limit(
     let Some(pdf_cap) = limits.pdf else {
         return limits.base;
     };
-    if pdf_cap <= limits.base {
-        return limits.base;
-    }
     let mime = crate::extract::extract_mime(content_type);
     let is_pdf_ct = matches!(
         mime.as_deref(),
@@ -459,6 +474,7 @@ enum TransportBackend {
 pub struct TransportClient {
     backend: TransportBackend,
     default_timeout: Duration,
+    has_explicit_proxy: bool,
 }
 
 fn build_reqwest_client(
@@ -494,17 +510,19 @@ impl TransportClient {
     }
 
     pub fn new_direct(storage_path: &Path, proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         #[cfg(feature = "cronet")]
         {
             let engine = cronet::Engine::new(storage_path, &chrome_user_agent(), proxy)?;
             Ok(Self {
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
+                has_explicit_proxy,
             })
         }
         #[cfg(not(feature = "cronet"))]
         {
-            let _ = storage_path;
+            let _ = (storage_path, has_explicit_proxy);
             Self::new_reqwest(proxy, timeout, false, true)
         }
     }
@@ -519,16 +537,19 @@ impl TransportClient {
     /// Cronet engine without `storage_path`, or cookieless single-hop `reqwest`)
     /// for authenticated sessions.
     pub fn new_ephemeral_direct(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         #[cfg(feature = "cronet")]
         {
             let engine = cronet::Engine::new_ephemeral(&chrome_user_agent(), proxy)?;
             Ok(Self {
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
+                has_explicit_proxy,
             })
         }
         #[cfg(not(feature = "cronet"))]
         {
+            let _ = has_explicit_proxy;
             Self::new_ephemeral_reqwest(proxy, timeout, false)
         }
     }
@@ -551,6 +572,7 @@ impl TransportClient {
         timeout: Duration,
         http1_only: bool,
     ) -> Result<Self> {
+        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         let no_redirect_client =
             build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?;
         Ok(Self {
@@ -561,6 +583,7 @@ impl TransportClient {
                 has_cookie_store: false,
             },
             default_timeout: timeout,
+            has_explicit_proxy,
         })
     }
 
@@ -570,6 +593,7 @@ impl TransportClient {
         http1_only: bool,
         cookie_store: bool,
     ) -> Result<Self> {
+        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         let inner =
             build_reqwest_client(proxy, reqwest_redirect_policy(), http1_only, cookie_store)?;
         let no_redirect_client = build_reqwest_client(
@@ -592,6 +616,7 @@ impl TransportClient {
                 has_cookie_store: cookie_store,
             },
             default_timeout: timeout,
+            has_explicit_proxy,
         })
     }
 
@@ -603,6 +628,7 @@ impl TransportClient {
         idle_timeout: Duration,
         verbose: bool,
     ) -> Self {
+        let has_explicit_proxy = proxy.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
         Self {
             backend: TransportBackend::Daemon {
                 state_dir,
@@ -612,7 +638,12 @@ impl TransportClient {
                 daemon_executable: None,
             },
             default_timeout: timeout,
+            has_explicit_proxy,
         }
+    }
+
+    pub fn default_timeout(&self) -> Duration {
+        self.default_timeout
     }
 
     #[cfg(unix)]
@@ -674,12 +705,18 @@ impl TransportClient {
         }
 
         if opts.public_only {
+            if self.has_explicit_proxy {
+                return Err(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    "public-only fetch is unsupported when an explicit proxy is configured",
+                )));
+            }
             let headers = request_headers_reqwest(url, opts)?;
             let disable_redirects = opts.disable_redirects
                 || opts.web_bot_auth.is_some()
                 || opts.if_none_match.is_some()
                 || opts.if_modified_since.is_some();
-            return execute_public_only_get(
+            let mut resp = execute_public_only_get(
                 url,
                 headers,
                 timeout,
@@ -687,7 +724,11 @@ impl TransportClient {
                 opts.pdf_max_body_bytes,
                 disable_redirects,
             )
-            .await;
+            .await?;
+            if opts.web_bot_auth.is_some() {
+                resp.cache_evidence.disqualified_any_hop = true;
+            }
+            return Ok(resp);
         }
         let has_conditional_validators =
             opts.if_none_match.is_some() || opts.if_modified_since.is_some();
@@ -816,7 +857,14 @@ impl TransportClient {
                     headers.push(("Cookie", auth.as_str().to_string()));
                 }
                 let mut resp = engine
-                    .get_with_redirects(url, &headers, timeout, max_body_bytes, true)
+                    .get_with_redirects_and_pdf_limit(
+                        url,
+                        &headers,
+                        timeout,
+                        max_body_bytes,
+                        opts.pdf_max_body_bytes,
+                        true,
+                    )
                     .await?;
                 if auth_header.is_some() {
                     resp.cache_evidence.transport_used_cookies = true;
@@ -1341,6 +1389,14 @@ async fn execute_public_only_get(
             )));
         }
 
+        let remaining_after_dns = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_after_dns.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+
         let pinned_client = reqwest::Client::builder()
             .user_agent(chrome_user_agent())
             .redirect(reqwest::redirect::Policy::none())
@@ -1356,7 +1412,7 @@ async fn execute_public_only_get(
             &pinned_client,
             &current_url,
             headers.clone(),
-            remaining,
+            remaining_after_dns,
             BodySizeLimits {
                 base: max_body_bytes,
                 pdf: pdf_max_body_bytes,

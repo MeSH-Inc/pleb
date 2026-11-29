@@ -57,9 +57,11 @@ pub struct PageCacheKey {
     pub accept_header: String,
     pub accept_encoding: String,
     pub user_agent: String,
+    pub public_only: bool,
 }
 
 impl PageCacheKey {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         request_url: &url::Url,
         source_mode: SourceMode,
@@ -67,6 +69,7 @@ impl PageCacheKey {
         accept_header: impl Into<String>,
         accept_encoding: impl Into<String>,
         user_agent: impl Into<String>,
+        public_only: bool,
     ) -> Self {
         let mut normalized = request_url.clone();
         normalized.set_fragment(None);
@@ -83,6 +86,7 @@ impl PageCacheKey {
             accept_header: accept_header.into(),
             accept_encoding: accept_encoding.into(),
             user_agent: user_agent.into(),
+            public_only,
         }
     }
 
@@ -587,11 +591,13 @@ impl PageCache {
         self.lookup_with_generation(key_hex, now_unix).0
     }
 
-    /// Admit and atomically store a new HTTP `200` page record if Phase B passes
-    /// and the cache generation has not been bumped by `pleb session clear`.
+    /// Admit and atomically store a new HTTP `200` page record if Phase B passes,
+    /// the cache generation has not been bumped by `pleb session clear`, and (when
+    /// replacing a stale entry) the on-disk record revision still matches `expected_revision`.
     pub fn store(
         &self,
         expected_gen: u64,
+        expected_revision: Option<u64>,
         key_hex: &str,
         input: &PageCacheStoreInput,
         evidence: &HttpCacheEvidence,
@@ -648,6 +654,15 @@ impl PageCache {
         let dir = self.cache_dir();
         ensure_private_dir(&dir)?;
         let filename = Self::entry_filename(key_hex);
+        if let Some(expected_rev) = expected_revision {
+            let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
+                Ok(Some((entry, _))) => entry,
+                _ => return Ok(false),
+            };
+            if current.revision != expected_rev {
+                return Ok(false);
+            }
+        }
         reserve_lru_budget_anchored(
             &dir,
             self.max_total_bytes,
@@ -674,7 +689,7 @@ impl PageCache {
         if !is_valid_key_hex(key_hex) {
             return Ok(None);
         }
-        let merged = merge_304_evidence(stale, evidence_304);
+        let merged = merge_304_evidence(stale, evidence_304, now_unix);
         let Some(expires_at_unix) = evaluate_admission_expiry(
             &merged,
             304,
@@ -804,10 +819,29 @@ impl PageCache {
 fn merge_304_evidence(
     stale: &CachedPageEntry,
     evidence_304: &HttpCacheEvidence,
+    now_unix: u64,
 ) -> HttpCacheEvidence {
     if is_hop_evidence_disqualifying(evidence_304) {
         return evidence_304.clone();
     }
+    let has_new_freshness = !evidence_304.cache_control.is_empty()
+        || evidence_304.expires.is_some()
+        || evidence_304.date.is_some()
+        || evidence_304.age_secs.is_some();
+    let merged_age_secs = if evidence_304.age_secs.is_some() {
+        evidence_304.age_secs
+    } else if !has_new_freshness {
+        // Header-light 304 supplied no new freshness evidence: preserve accumulated age
+        // so the original lifetime cannot be silently extended from `now_unix`.
+        Some(
+            stale
+                .age_secs
+                .unwrap_or(0)
+                .saturating_add(now_unix.saturating_sub(stale.stored_at_unix)),
+        )
+    } else {
+        None
+    };
     HttpCacheEvidence {
         etag: evidence_304.etag.clone().or_else(|| stale.etag.clone()),
         last_modified: evidence_304
@@ -829,7 +863,7 @@ fn merge_304_evidence(
             .clone()
             .or_else(|| stale.expires.clone()),
         date: evidence_304.date.clone().or_else(|| stale.date.clone()),
-        age_secs: evidence_304.age_secs,
+        age_secs: merged_age_secs,
         had_set_cookie_any_hop: false,
         disqualified_any_hop: false,
         transport_used_cookies: false,
@@ -1198,13 +1232,18 @@ fn reserve_lru_budget_anchored(
 ) -> Result<usize> {
     let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
     let mut total_bytes = 0u64;
-    let mut target_present = false;
+    let mut target_present_len: Option<u64> = None;
 
     for item in std::fs::read_dir(dir)?.flatten() {
         let name = item.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        if name_str.starts_with('.') && name_str.contains(".tmp.") {
+            // Reclaim any abandoned temp files left by crashed writers under the exclusive lock.
+            unlink_entry_anchored(dir, name_str)?;
+            continue;
+        }
         if !name_str.ends_with(".plebcache") {
             continue;
         }
@@ -1216,11 +1255,13 @@ fn reserve_lru_budget_anchored(
             continue;
         }
         let len = meta.len();
+        // Charge the existing target record in `total_bytes` because it coexists on disk
+        // with the replacement temp file until `renameat` completes.
+        total_bytes = total_bytes.saturating_add(len);
         if name_str == target_filename {
-            target_present = true;
+            target_present_len = Some(len);
             continue;
         }
-        total_bytes = total_bytes.saturating_add(len);
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         entries.push((name_str.to_string(), len, mtime));
     }
@@ -1245,7 +1286,14 @@ fn reserve_lru_budget_anchored(
         remaining_entries = remaining_entries.saturating_sub(1);
         evicted += 1;
     }
-    let _ = target_present;
+    // If the existing target alone prevents peak disk usage from fitting even after evicting
+    // all other entries, unlink the stale target before writing the replacement temp file.
+    if total_bytes > target_bytes_budget {
+        if let Some(tlen) = target_present_len {
+            unlink_entry_anchored(dir, target_filename)?;
+            total_bytes = total_bytes.saturating_sub(tlen);
+        }
+    }
     if total_bytes > target_bytes_budget || remaining_entries > target_entries_budget {
         anyhow::bail!("page cache unable to reclaim enough space for new record");
     }
@@ -1414,7 +1462,7 @@ mod tests {
         let k0 = sha256_hex(b"k0");
         assert!(
             !cache
-                .store(gen0, &k0, &input("https://a.example/0"), &ev, 1000)
+                .store(gen0, None, &k0, &input("https://a.example/0"), &ev, 1000)
                 .unwrap(),
             "stale generation commit must abort after session clear"
         );
@@ -1425,18 +1473,18 @@ mod tests {
         let k2 = sha256_hex(b"k2");
         let k3 = sha256_hex(b"k3");
         assert!(cache
-            .store(gen1, &k1, &input("https://a.example/1"), &ev, 1000)
+            .store(gen1, None, &k1, &input("https://a.example/1"), &ev, 1000)
             .unwrap());
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(cache
-            .store(gen1, &k2, &input("https://a.example/2"), &ev, 1000)
+            .store(gen1, None, &k2, &input("https://a.example/2"), &ev, 1000)
             .unwrap());
         std::thread::sleep(std::time::Duration::from_millis(20));
         // Touch k1 so k2 becomes LRU.
         assert!(matches!(cache.lookup(&k1, 1005), PageCacheLookup::Fresh(_)));
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(cache
-            .store(gen1, &k3, &input("https://a.example/3"), &ev, 1000)
+            .store(gen1, None, &k3, &input("https://a.example/3"), &ev, 1000)
             .unwrap());
 
         assert!(matches!(cache.lookup(&k1, 1005), PageCacheLookup::Fresh(_)));

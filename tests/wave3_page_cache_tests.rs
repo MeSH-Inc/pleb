@@ -703,6 +703,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         "text/html",
         "gzip",
         "ua",
+        false,
     )
     .key_hex();
     let ev_old = pleb::transport::HttpCacheEvidence {
@@ -715,6 +716,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     assert!(cache
         .store(
             gen0,
+            None,
             &key,
             &pleb::policy::PageCacheStoreInput {
                 request_url: "https://cas.example.com/doc".to_string(),
@@ -745,6 +747,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     assert!(cache
         .store(
             gen_snap,
+            Some(stale_v1.revision),
             &key,
             &pleb::policy::PageCacheStoreInput {
                 request_url: "https://cas.example.com/doc".to_string(),

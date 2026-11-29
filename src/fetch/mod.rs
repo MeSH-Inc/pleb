@@ -977,6 +977,7 @@ async fn extract_and_finalize_page(
                 ctx.page_cache
                     .store(
                         commit.cache_gen,
+                        commit.stale_revision,
                         &commit.key_hex,
                         &crate::policy::PageCacheStoreInput {
                             request_url: commit.request_url.clone(),

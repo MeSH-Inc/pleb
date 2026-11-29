@@ -309,6 +309,8 @@ pub async fn execute_signed_get(
     })?;
     let mut current_url = origin_url.clone();
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut had_set_cookie_any_hop = false;
+    let mut disqualified_any_hop = false;
 
     for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -319,18 +321,31 @@ pub async fn execute_signed_get(
             )));
         }
 
+        let wba = signer.sign_url(&current_url)?;
+        if wba.is_some() {
+            // Any signed hop sends credentials and disqualifies anonymous cache admission.
+            disqualified_any_hop = true;
+        }
         let hop_opts = RequestHeaderOptions {
             accept_markdown: opts.accept_markdown,
             referer: safe_hop_referer(opts.referer.as_deref(), &current_url),
             subresource_dest: opts.subresource_dest,
-            web_bot_auth: signer.sign_url(&current_url)?,
+            web_bot_auth: wba,
             disable_redirects: true,
+            stateless_anonymous: opts.stateless_anonymous,
+            public_only: opts.public_only,
+            pdf_max_body_bytes: opts.pdf_max_body_bytes,
             ..Default::default()
         };
 
-        let resp = client
+        let mut resp = client
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
+        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        disqualified_any_hop |=
+            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
+        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
         {
@@ -417,6 +432,7 @@ pub async fn execute_guarded_get(
             subresource_dest: opts.subresource_dest,
             web_bot_auth: None,
             disable_redirects: true,
+            pdf_max_body_bytes: opts.pdf_max_body_bytes,
             ..Default::default()
         };
 
