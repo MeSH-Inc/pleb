@@ -1,0 +1,526 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+
+use super::acquire::map_transport_error;
+use super::{
+    execute_ctx_http_get, sanitize_diagnostic_origin, stage_for_ctx, FetchError, FetchOptions,
+    MAX_STAGED_ARTIFACTS, MAX_SUBRESOURCE_BYTES, MAX_TRANSCRIPT_FETCHES,
+};
+use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
+use crate::context::RuntimeContext;
+use crate::extract::{
+    self, ExtractMode, ExtractOptions, OutputFormat, ResourceDescriptor, ResourceKind,
+    ResourceSalience,
+};
+use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
+use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions, SubresourceDest};
+
+/// Formats a one-line resource summary with a caller-specific action hint.
+pub fn format_resource_cue_with_hint(
+    resources: &[ResourceDescriptor],
+    hint: &str,
+) -> Option<String> {
+    let kind_order = [
+        (ResourceKind::Diagram, "diagram", "diagrams"),
+        (ResourceKind::Transcript, "transcript", "transcripts"),
+        (ResourceKind::Document, "document", "documents"),
+        (ResourceKind::Dataset, "dataset", "datasets"),
+        (ResourceKind::Schema, "schema", "schemas"),
+        (ResourceKind::Image, "image", "images"),
+    ];
+
+    let mut parts = Vec::new();
+    for (kind, singular, plural) in kind_order {
+        let ids: Vec<&str> = resources
+            .iter()
+            .filter(|r| r.salience == ResourceSalience::High && r.kind == kind)
+            .map(|r| r.identifier.as_str())
+            .collect();
+        if !ids.is_empty() {
+            let word = if ids.len() == 1 { singular } else { plural };
+            parts.push(format!("{} {} ({})", ids.len(), word, ids.join(", ")));
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("Resources: {} — {hint}", parts.join(", ")))
+    }
+}
+
+pub fn format_resource_cue(resources: &[ResourceDescriptor]) -> Option<String> {
+    format_resource_cue_with_hint(
+        resources,
+        "pass --resources manifest or --stage-resources <ids>",
+    )
+}
+
+pub fn format_staged_resources_line(resources: &[ResourceDescriptor]) -> Option<String> {
+    let parts: Vec<String> = resources
+        .iter()
+        .filter_map(|r| {
+            r.staged_path
+                .as_deref()
+                .map(|p| format!("{}={p}", r.identifier))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("Staged: {}", parts.join(", ")))
+}
+
+pub(super) fn infer_subresource_dest(url: &url::Url) -> SubresourceDest {
+    let lower = url.path().to_ascii_lowercase();
+    if [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif", ".bmp", ".ico",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        SubresourceDest::Image
+    } else {
+        SubresourceDest::Asset
+    }
+}
+
+pub(super) fn record_staged_artifact(
+    res: &mut ResourceDescriptor,
+    staged: crate::artifacts::StagedArtifact,
+    staged_lines: &mut Vec<String>,
+) -> String {
+    let staged_path = staged.path.display().to_string();
+    res.staged_path = Some(staged_path.clone());
+    res.byte_count = Some(staged.byte_count);
+    res.content_type = staged.content_type;
+    staged_lines.push(format!(
+        "- **{}** ({}, {} bytes): `{}`",
+        res.identifier,
+        res.kind.as_str(),
+        staged.byte_count,
+        staged_path
+    ));
+    staged_path
+}
+
+pub(super) async fn join_all_futures<T, F>(futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let mut pinned: Vec<std::pin::Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (i, fut) in pinned.iter_mut().enumerate() {
+            if results[i].is_none() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => results[i] = Some(val),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
+}
+
+pub(super) fn host_semaphore(
+    map: &Mutex<HashMap<String, Arc<Semaphore>>>,
+    host: String,
+) -> Arc<Semaphore> {
+    let mut guard = map.lock().expect("host semaphore map poisoned");
+    Arc::clone(
+        guard
+            .entry(host)
+            .or_insert_with(|| Arc::new(Semaphore::new(2))),
+    )
+}
+
+struct SelectedSubresource {
+    index: usize,
+    url: url::Url,
+    kind: ResourceKind,
+    explicit: bool,
+}
+
+enum SubresourceFetchOutcome {
+    Fetched(SelectedSubresource, Box<HttpResponse>),
+    Skipped,
+    ExplicitError(FetchError),
+}
+
+async fn fetch_single_subresource(
+    ctx: &RuntimeContext,
+    final_url: &url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
+    item: SelectedSubresource,
+    max_sub_bytes: usize,
+    respect_robots: bool,
+) -> SubresourceFetchOutcome {
+    if respect_robots
+        && !ctx
+            .robots
+            .is_allowed(ctx.robots_client(), item.url.as_str())
+            .await
+    {
+        return SubresourceFetchOutcome::Skipped;
+    }
+    let req_opts = RequestHeaderOptions {
+        accept_markdown: false,
+        referer: compute_safe_referer(final_url, &item.url),
+        subresource_dest: Some(match item.kind {
+            ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
+            _ => SubresourceDest::Asset,
+        }),
+        ..Default::default()
+    };
+    let explicit = item.explicit;
+    match execute_ctx_http_get(
+        ctx,
+        &ctx.client,
+        item.url.as_str(),
+        ctx.config.timeout,
+        max_sub_bytes,
+        &req_opts,
+        RequestPurpose::Subresource,
+        authorized_origin,
+        None,
+    )
+    .await
+    {
+        Ok(resp) if resp.status < 400 => SubresourceFetchOutcome::Fetched(item, Box::new(resp)),
+        Ok(resp) => {
+            if ctx.is_authenticated() {
+                tracing::debug!(
+                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                    status = resp.status,
+                    "skipping authenticated subresource"
+                );
+                if explicit {
+                    return SubresourceFetchOutcome::ExplicitError(FetchError::HttpError {
+                        url: resp.final_url,
+                        status: resp.status,
+                    });
+                }
+            } else {
+                tracing::debug!(
+                    "Skipping subresource {} with HTTP {}",
+                    item.url,
+                    resp.status
+                );
+            }
+            SubresourceFetchOutcome::Skipped
+        }
+        Err(err) => {
+            if ctx.is_authenticated() {
+                tracing::debug!(
+                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                    kind = ?transport_error_kind(&err),
+                    "skipping authenticated subresource on transport error"
+                );
+                if explicit {
+                    return SubresourceFetchOutcome::ExplicitError(map_transport_error(
+                        item.url.as_str(),
+                        err,
+                        max_sub_bytes,
+                    ));
+                }
+            } else {
+                tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
+            }
+            SubresourceFetchOutcome::Skipped
+        }
+    }
+}
+
+pub(super) async fn enrich_document_resources(
+    ctx: &RuntimeContext,
+    final_url: &url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
+    content: &mut String,
+    resources: &mut [ResourceDescriptor],
+    options: &FetchOptions,
+) -> std::result::Result<Vec<String>, FetchError> {
+    if options.resources == ResourcePolicy::Manifest && !resources.is_empty() {
+        let manifest = extract::format_resource_manifest_markdown(resources);
+        if !manifest.trim().is_empty() {
+            content.push_str("\n\n");
+            content.push_str(manifest.trim());
+        }
+    }
+
+    let explicit_tokens: Vec<&str> = options
+        .stage_resources
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let explicit_ids: HashSet<&str> = explicit_tokens.iter().copied().collect();
+
+    if matches!(
+        options.resources,
+        ResourcePolicy::None | ResourcePolicy::Manifest
+    ) && explicit_ids.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut matched_explicit: HashSet<&str> = HashSet::new();
+    let mut selected = Vec::new();
+    let mut transcript_count = 0usize;
+    let mut staged_count = 0usize;
+
+    for (index, res) in resources.iter().enumerate() {
+        let matched_by_id = explicit_ids.contains(res.identifier.as_str());
+        let matched_by_url = explicit_ids.contains(res.url.as_str());
+        if matched_by_id {
+            matched_explicit.insert(res.identifier.as_str());
+        }
+        if matched_by_url {
+            matched_explicit.insert(res.url.as_str());
+        }
+        let explicit = matched_by_id || matched_by_url;
+        let policy_match = match options.resources {
+            ResourcePolicy::Transcripts => res.kind == ResourceKind::Transcript,
+            ResourcePolicy::Diagrams => {
+                res.kind == ResourceKind::Diagram && res.salience == ResourceSalience::High
+            }
+            ResourcePolicy::All => {
+                res.kind == ResourceKind::Transcript
+                    || (res.salience == ResourceSalience::High
+                        && matches!(
+                            res.kind,
+                            ResourceKind::Diagram
+                                | ResourceKind::Document
+                                | ResourceKind::Dataset
+                                | ResourceKind::Schema
+                        ))
+            }
+            ResourcePolicy::None | ResourcePolicy::Manifest => false,
+        };
+
+        if !(explicit || policy_match) {
+            continue;
+        }
+        let Ok(res_url) = url::Url::parse(&res.url) else {
+            continue;
+        };
+        if !is_safe_subresource_url(final_url, &res_url) {
+            continue;
+        }
+        // Under AuthenticatedRuntime, only exact authorized-origin subresources
+        // are fetched automatically.
+        if let Some(auth_origin) = authorized_origin {
+            if CanonicalOrigin::from_url(&res_url).ok().as_ref() != Some(auth_origin) {
+                continue;
+            }
+        }
+
+        if res.kind == ResourceKind::Transcript {
+            if transcript_count >= MAX_TRANSCRIPT_FETCHES {
+                continue;
+            }
+            if explicit && staged_count >= MAX_STAGED_ARTIFACTS {
+                continue;
+            }
+            transcript_count += 1;
+            if explicit {
+                staged_count += 1;
+            }
+        } else {
+            if staged_count >= MAX_STAGED_ARTIFACTS {
+                continue;
+            }
+            staged_count += 1;
+        }
+
+        selected.push(SelectedSubresource {
+            index,
+            url: res_url,
+            kind: res.kind,
+            explicit,
+        });
+    }
+
+    let mut missing_explicit: Vec<String> = Vec::new();
+    for token in explicit_tokens {
+        if !matched_explicit.contains(token) && !missing_explicit.iter().any(|m| m == token) {
+            missing_explicit.push(token.to_string());
+        }
+    }
+
+    if selected.is_empty() {
+        return Ok(missing_explicit);
+    }
+
+    let max_sub_bytes = ctx
+        .config
+        .max_response_bytes
+        .map(|limit| limit.min(MAX_SUBRESOURCE_BYTES))
+        .unwrap_or(MAX_SUBRESOURCE_BYTES);
+    let respect_robots = options.respect_robots;
+
+    let fetched: Vec<SubresourceFetchOutcome> = if ctx.is_authenticated() {
+        let mut results = Vec::with_capacity(selected.len());
+        for item in selected {
+            results.push(
+                fetch_single_subresource(
+                    ctx,
+                    final_url,
+                    authorized_origin,
+                    item,
+                    max_sub_bytes,
+                    respect_robots,
+                )
+                .await,
+            );
+        }
+        results
+    } else {
+        // Pre-warm signer cache once so invalid Web Bot Auth config fails loud.
+        for item in &selected {
+            if ctx
+                .web_bot_auth_signer_for_url(&item.url)
+                .map_err(FetchError::Transport)?
+                .is_some()
+            {
+                break;
+            }
+        }
+        let host_sems: Mutex<HashMap<String, Arc<Semaphore>>> = Mutex::new(HashMap::new());
+        let futs = selected
+            .into_iter()
+            .map(|item| {
+                let host_key = item
+                    .url
+                    .host_str()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let sem = host_semaphore(&host_sems, host_key);
+                async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return SubresourceFetchOutcome::Skipped;
+                    };
+                    fetch_single_subresource(
+                        ctx,
+                        final_url,
+                        authorized_origin,
+                        item,
+                        max_sub_bytes,
+                        respect_robots,
+                    )
+                    .await
+                }
+            })
+            .collect();
+        join_all_futures(futs).await
+    };
+    let mut staged_lines: Vec<String> = Vec::new();
+    let transcript_opts = ExtractOptions {
+        format: if options.extract.format == OutputFormat::Text {
+            OutputFormat::Text
+        } else {
+            OutputFormat::Markdown
+        },
+        mode: ExtractMode::Clean,
+        include_images: false,
+        include_links: false,
+        ..Default::default()
+    };
+
+    for outcome in fetched {
+        let (item, resp) = match outcome {
+            SubresourceFetchOutcome::Fetched(item, resp) => (item, *resp),
+            SubresourceFetchOutcome::Skipped => continue,
+            SubresourceFetchOutcome::ExplicitError(err) => return Err(err),
+        };
+        let res_final_url = url::Url::parse(&resp.final_url).unwrap_or_else(|_| item.url.clone());
+
+        if item.kind == ResourceKind::Transcript {
+            let ct = match resp.content_type.as_deref() {
+                Some(raw)
+                    if raw.to_ascii_lowercase().contains("vtt")
+                        || raw.to_ascii_lowercase().contains("subrip")
+                        || raw.to_ascii_lowercase().contains("srt") =>
+                {
+                    Some(raw)
+                }
+                _ => Some("text/vtt"),
+            };
+            if let Ok(doc) =
+                extract::extract_document_bytes(&resp.body, &res_final_url, ct, &transcript_opts)
+            {
+                let text = doc.content.trim();
+                if !text.is_empty() {
+                    let label = resources[item.index]
+                        .label
+                        .as_deref()
+                        .unwrap_or(&resources[item.index].identifier);
+                    content.push_str(&format!("\n\n## Media Transcript: {label}\n\n{text}"));
+                }
+            }
+            if item.explicit {
+                match stage_for_ctx(
+                    ctx,
+                    &res_final_url,
+                    ct,
+                    &resp.body,
+                    Some(ResourceKind::Transcript),
+                ) {
+                    Ok(staged) => {
+                        record_staged_artifact(
+                            &mut resources[item.index],
+                            staged,
+                            &mut staged_lines,
+                        );
+                    }
+                    Err(err) if ctx.is_authenticated() => return Err(FetchError::Transport(err)),
+                    Err(_) => {}
+                }
+            }
+            continue;
+        }
+
+        match stage_for_ctx(
+            ctx,
+            &res_final_url,
+            resp.content_type.as_deref(),
+            &resp.body,
+            Some(item.kind),
+        ) {
+            Ok(staged) => {
+                let res = &mut resources[item.index];
+                let staged_path = record_staged_artifact(res, staged, &mut staged_lines);
+                if options.extract.format == OutputFormat::Markdown {
+                    let needle = format!("({})", res.url);
+                    if content.contains(&needle) {
+                        *content = content.replace(&needle, &format!("({staged_path})"));
+                    }
+                }
+            }
+            Err(err) => {
+                if ctx.is_authenticated() {
+                    if item.explicit {
+                        return Err(FetchError::Transport(err));
+                    }
+                    tracing::debug!(
+                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                        "skipping authenticated resource staging"
+                    );
+                } else {
+                    tracing::debug!("Skipping staging for {}: {}", item.url, err);
+                }
+            }
+        }
+    }
+
+    if !staged_lines.is_empty() {
+        content.push_str("\n\n## Staged Resources\n\n");
+        content.push_str(&staged_lines.join("\n"));
+    }
+    Ok(missing_explicit)
+}
