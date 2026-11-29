@@ -189,6 +189,7 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 `Cargo.toml` sets pure-Rust `reqwest` (`rustls`) as the default feature set so `cargo install pleb` and offline package-manager sandboxes (such as Homebrew) build cleanly without external prebuilt binary downloads:
 
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
+- **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz`.
 - **Homebrew tap template**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the pure-Rust `pleb` binary alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), and [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), printing `pleb skill install`, CEF, and Cronet source-build instructions in `caveats`.
 - **Verification**: Check crate packaging contents before publishing with `cargo package --list`.
 
@@ -248,9 +249,9 @@ CLI / Library Call
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
 | `llms.txt`, `llms-full.txt` | Machine-readable LLM discovery index and single-file technical reference |
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
-| `scripts/` | Cronet downloaders, CEF build/install scripts, and agent skill symlink installer |
+| `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `10`) |
+| `docs/` | Milestone architecture specifications (`01` through `12`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---

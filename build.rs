@@ -85,6 +85,28 @@ fn ensure_cronet_lib(manifest_dir: &str, rel_path: &str, script: &str) {
     );
 }
 
+fn link_linux_cronet(dir: &str, arch_dir: &str) {
+    println!("cargo:rerun-if-env-changed=PLEB_RELEASE_RPATH");
+    ensure_cronet_lib(
+        dir,
+        &format!("lib/{arch_dir}/libcronet.so"),
+        "./scripts/download-cronet-linux.sh",
+    );
+    // Linux: dynamic link libcronet.so; search alongside the binary ($ORIGIN),
+    // and add the checkout path only for local dev builds (omitted when
+    // PLEB_RELEASE_RPATH=1 produces a relocatable release artifact).
+    println!("cargo:rustc-link-search=native={dir}/lib/{arch_dir}");
+    println!("cargo:rustc-link-lib=dylib=cronet");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    let release_rpath = matches!(
+        std::env::var("PLEB_RELEASE_RPATH").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    if !release_rpath {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}/lib/{arch_dir}");
+    }
+}
+
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     emit_build_id(Path::new(&dir));
@@ -129,27 +151,9 @@ fn main() {
             println!("cargo:rustc-link-lib=pmsample");
             println!("cargo:rustc-link-lib=resolv");
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-            ensure_cronet_lib(
-                &dir,
-                "lib/linux_amd64/libcronet.so",
-                "./scripts/download-cronet-linux.sh",
-            );
-            // Linux amd64: dynamic link libcronet.so; search alongside the binary ($ORIGIN) or repo checkout
-            println!("cargo:rustc-link-search=native={}/lib/linux_amd64", dir);
-            println!("cargo:rustc-link-lib=dylib=cronet");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}/lib/linux_amd64", dir);
+            link_linux_cronet(&dir, "linux_amd64");
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
-            ensure_cronet_lib(
-                &dir,
-                "lib/linux_arm64/libcronet.so",
-                "./scripts/download-cronet-linux.sh",
-            );
-            // Linux arm64: dynamic link libcronet.so; search alongside the binary ($ORIGIN) or repo checkout
-            println!("cargo:rustc-link-search=native={}/lib/linux_arm64", dir);
-            println!("cargo:rustc-link-lib=dylib=cronet");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}/lib/linux_arm64", dir);
+            link_linux_cronet(&dir, "linux_arm64");
         } else {
             panic!(
                 "Cronet linking not configured for this platform. \
