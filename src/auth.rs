@@ -535,6 +535,7 @@ fn require_keychain_available() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn encode_lowercase_hex(bytes: &[u8]) -> ZeroizingBytes {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = Vec::with_capacity(bytes.len() * 2);
