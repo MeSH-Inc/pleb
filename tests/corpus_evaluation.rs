@@ -930,9 +930,79 @@ fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
     pdf
 }
 
-/// Fixtures added after the original 72-case HTML/binary baseline cohort (`v0.4.0`).
+/// HTML fixtures in the original `v0.4.0` baseline cohort.
 /// Reporting both cohorts prevents fixture-mix changes from masking signal-density regressions.
-const POST_BASELINE_HTML_FIXTURES: &[&str] = &["frontier_table_header_spans"];
+const ORIGINAL_BASELINE_HTML_FIXTURES: [&str; 69] = [
+    "frontier_adversarial_disclosure_injection",
+    "frontier_aria_disclosure_banner",
+    "frontier_aria_menu_popover",
+    "frontier_aria_tabpanels_hidden",
+    "frontier_article_two_competitors_expand",
+    "frontier_block_anchor_fence_and_heading",
+    "frontier_button_skip_and_nav_sidebar",
+    "frontier_canary_bare_pre_highlight",
+    "frontier_canary_checkbox_dropdown_and_skip_nav",
+    "frontier_canary_citation_pdf_meta",
+    "frontier_canary_hn_table",
+    "frontier_canary_inline_hidden_and_pixel",
+    "frontier_canary_json_feed_application_json",
+    "frontier_canary_markdown_html_mdx_text",
+    "frontier_canary_markdown_plain_text",
+    "frontier_canary_markdown_setext_and_refs",
+    "frontier_canary_residual_chrome",
+    "frontier_canary_rustdoc_chrome",
+    "frontier_canary_sveltekit_spa",
+    "frontier_canary_wikipedia_chrome",
+    "frontier_canvas_and_pagination",
+    "frontier_closed_dialog_modal",
+    "frontier_code_block_line_wrappers",
+    "frontier_code_gutter_table",
+    "frontier_concealed_channel_cloak",
+    "frontier_decorative_empty_alt_icons",
+    "frontier_doc_pilcrow_summary_tooltips",
+    "frontier_duplicate_hero_heading_and_title",
+    "frontier_empty_heading_and_bookmark",
+    "frontier_feed_ads_and_upsell_sidebar",
+    "frontier_feed_resource_section_and_avatars",
+    "frontier_header_nav_h1",
+    "frontier_heading_permalinks",
+    "frontier_hidden_lightbox_and_sr_overlays",
+    "frontier_http200_human_challenge",
+    "frontier_http403_login_redirect",
+    "frontier_katex_math",
+    "frontier_latexml_equation_table",
+    "frontier_latin1_windows1252",
+    "frontier_link_heavy_index",
+    "frontier_login_redirect_boilerplate",
+    "frontier_m3_atom_feed",
+    "frontier_m3_html_markdown_alternate",
+    "frontier_m3_json_feed",
+    "frontier_m3_native_markdown_frontmatter",
+    "frontier_m3_rss2_feed",
+    "frontier_m4_resource_salience",
+    "frontier_m4_srt_transcript",
+    "frontier_m4_svg_text_rescue",
+    "frontier_m4_webvtt_transcript",
+    "frontier_m6_webmcp_adversarial_forms",
+    "frontier_m6_webmcp_declarative_forms",
+    "frontier_markdown_mirror_skip_and_nested_text",
+    "frontier_nav_accordion_non_landmark",
+    "frontier_nested_layout_table",
+    "frontier_oauth_cloudflare_article",
+    "frontier_picture_srcset_data",
+    "frontier_pre_copy_button",
+    "frontier_pygments_line_spans_and_brush_code",
+    "frontier_soft_404_login_wall",
+    "frontier_unmounted_and_mixed_tabs",
+    "ratchet_challenge_403",
+    "ratchet_clean_docs",
+    "ratchet_fenced_code",
+    "ratchet_js_shell",
+    "ratchet_json_passthrough",
+    "ratchet_plain_passthrough",
+    "ratchet_signed_urls",
+    "ratchet_tables",
+];
 
 #[test]
 fn corpus_evaluation_scorecard() {
@@ -943,7 +1013,12 @@ fn corpus_evaluation_scorecard() {
         .filter(|p| p.extension().is_some_and(|ext| ext == "html"))
         .collect();
     paths.sort();
-    assert!(!paths.is_empty(), "tests/corpus must contain fixtures");
+    for stem in ORIGINAL_BASELINE_HTML_FIXTURES {
+        assert!(
+            corpus_dir.join(format!("{stem}.html")).is_file(),
+            "missing baseline fixture {stem}"
+        );
+    }
 
     let (mut ratchet_pass, mut ratchet_total) = (0usize, 0usize);
     let (mut f_cls_sum, mut f_rec_sum, mut f_sup_sum) = (0.0f64, 0.0f64, 0.0f64);
@@ -1094,7 +1169,7 @@ fn corpus_evaluation_scorecard() {
         let (id, spec, out) = evaluate_fixture(path);
         if let Some(d) = out.md_density {
             densities.push(d);
-            if !POST_BASELINE_HTML_FIXTURES.contains(&id.as_str()) {
+            if ORIGINAL_BASELINE_HTML_FIXTURES.contains(&id.as_str()) {
                 baseline_densities.push(d);
             }
         }

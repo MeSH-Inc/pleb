@@ -1132,6 +1132,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         RuntimeContext::new(RuntimeConfig {
             state_dir: mcp_state.path().to_path_buf(),
             use_daemon: false,
+            allow_local_mcp_batch_for_tests: true,
             no_web_bot_auth: true,
             pdf_worker_executable: Some(PathBuf::from(pleb_bin)),
             ..Default::default()
@@ -1241,6 +1242,14 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let base_srv = base.clone();
+    let native = Arc::new(
+        (0..800)
+            .map(|i| format!("{i:05} \"quoted\" evidence line\n"))
+            .collect::<String>(),
+    );
+    let native_for_server = Arc::clone(&native);
+    let common_query = "q".repeat(700);
+    let query_for_server = common_query.clone();
 
     let mut heavy_sitemap = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
@@ -1254,7 +1263,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let heavy_sitemap = Arc::new(heavy_sitemap);
 
     let mut crawl_hub = String::from(
-        "<html><head><title>Heavy Hub</title></head><body><main><a href=\"/missing-fail\">Missing</a>",
+        "<html><head><title>Heavy Hub</title></head><body><main><a href=\"/missing-fail\">Missing</a><a href=\"/unclosed\">Unclosed</a><a href=\"/native\">Native</a>",
     );
     for idx in 0..35 {
         crawl_hub.push_str(&format!("<a href=\"/heavy-{idx:02}\">Heavy {idx}</a>"));
@@ -1278,6 +1287,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
             let hub = Arc::clone(&crawl_hub);
             let heavy = Arc::clone(&heavy_page_body);
             let base_s = base_srv.clone();
+            let native = Arc::clone(&native_for_server);
+            let query = query_for_server.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -1299,7 +1310,20 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                     out.extend_from_slice(body);
                     out
                 };
-                let resp = if path == "/sitemap.xml" {
+                let resp = if path == "/robots.txt" {
+                    ok("text/plain", b"User-agent: *\nDisallow: /blocked")
+                } else if path == "/unclosed" {
+                    ok(
+                        "text/markdown",
+                        b"# Short native Markdown\n\n```text\nUnclosed example\n",
+                    )
+                } else if path == "/native" {
+                    ok("text/markdown", native.as_bytes())
+                } else if path == "/identity-hub" {
+                    ok("text/html", format!("<main><a href='/dataset?key={query}&amp;part=one'>One</a><a href='/dataset?key={query}&amp;part=two'>Two</a></main>").as_bytes())
+                } else if path.starts_with("/dataset?") {
+                    ok("text/markdown", path.as_bytes())
+                } else if path == "/sitemap.xml" {
                     ok("application/xml", sm.as_bytes())
                 } else if path == "/heavy-hub" {
                     ok("text/html; charset=utf-8", hub.as_bytes())
@@ -1332,18 +1356,11 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
 
     let dir = HermeticStateDir::new();
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    pleb::auth::set_credential(
-        dir.path(),
-        pleb::auth::CredentialProvider::Searxng,
-        &base,
-        pleb::auth::CredentialStorage::File,
-    )
-    .unwrap();
-
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
             use_daemon: false,
+            allow_local_mcp_batch_for_tests: true,
             no_web_bot_auth: true,
             ..Default::default()
         })
@@ -1398,7 +1415,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                 "arguments": {
                     "url": format!("{base}/heavy-hub"),
                     "depth": 1,
-                    "max_pages": 36,
+                    "max_pages": 38,
+                    "extract": "full",
                     "respect_robots": false
                 }
             }
@@ -1413,15 +1431,112 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let crawl_text = crawl_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(crawl_text.contains("Stop-Reason:"));
     assert!(crawl_text.contains("## Failed Pages"));
-    let fence_count = crawl_text
+    let mut fence_open = false;
+    for line in crawl_text.lines() {
+        if line.starts_with("```") {
+            fence_open = !fence_open;
+        } else if line.starts_with("## [") {
+            assert!(
+                !fence_open,
+                "page header inside the preceding page's code fence"
+            );
+        }
+    }
+    assert!(!fence_open);
+
+    let native_page = crawl_text
+        .split("\n---\n")
+        .find(|section| {
+            section
+                .lines()
+                .next()
+                .is_some_and(|line| line.ends_with("/native"))
+        })
+        .unwrap();
+    let hint = native_page
         .lines()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    assert_eq!(
-        fence_count % 2,
-        0,
-        "pleb_crawl wire-truncated Markdown must close open code fences evenly"
+        .find_map(|line| line.strip_prefix("Next-Offset: "))
+        .unwrap();
+    assert!(hint.contains("extract=full"));
+    let offset: usize = hint.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(
+        (1..10_000).contains(&offset),
+        "expected an actual wire cut: {offset}"
     );
+    let expected = &native[offset..offset + 50];
+    assert!(!native_page.contains(expected));
+    let follow = send_rpc(&mut writer, &mut reader, &json!({
+        "jsonrpc": "2.0", "id": 505, "method": "tools/call",
+        "params": {"name": "pleb_fetch", "arguments": {"url": format!("{base}/native"), "offset": offset, "extract": "full"}}
+    })).await;
+    let follow_text = follow["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        follow_text.contains(expected),
+        "follow-up lost source bytes at {offset}"
+    );
+
+    for tool in ["pleb_crawl", "pleb_map"] {
+        let identities = send_rpc(&mut writer, &mut reader, &json!({
+            "jsonrpc": "2.0", "id": 506, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"url": format!("{base}/identity-hub"), "use_sitemap": false}}
+        })).await;
+        let text = identities["result"]["content"][0]["text"].as_str().unwrap();
+        for part in ["one", "two"] {
+            let url = format!("{base}/dataset?key={common_query}&part={part}");
+            assert!(text.contains(&url), "missing full URL in {tool}");
+            let follow = send_rpc(
+                &mut writer,
+                &mut reader,
+                &json!({
+                    "jsonrpc": "2.0", "id": 507, "method": "tools/call",
+                    "params": {"name": "pleb_fetch", "arguments": {"url": url, "source": "none"}}
+                }),
+            )
+            .await;
+            assert_eq!(follow["result"]["isError"], false);
+            assert!(follow["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("&part={part}")));
+        }
+    }
+
+    let long_value = "🚀".repeat(135_000);
+    for (id, args) in [
+        (508, json!({"url": format!("{base}/blocked/{long_value}")})),
+        (
+            509,
+            json!({"url": format!("{base}/heavy-hub"), "extract": long_value}),
+        ),
+    ] {
+        let (wire_bytes, response) = send_rpc_raw(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "pleb_crawl", "arguments": args}
+            }),
+        )
+        .await;
+        assert!(wire_bytes <= MAX_MCP_BATCH_RESPONSE_BYTES);
+        assert_eq!(response["id"], id);
+        assert_eq!(response["jsonrpc"], "2.0");
+        if id == 508 {
+            assert_eq!(response["result"]["isError"], true);
+            let payload: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(payload["kind"], "robots_disallowed");
+            assert_eq!(payload["exit_code"], 2);
+            assert!(payload["error"].as_str().unwrap().ends_with('…'));
+        } else {
+            assert_eq!(response["error"]["code"], -32602);
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with('…'));
+        }
+    }
 
     // 4. `pleb_map` over 3,000 long URLs + large caller ID stays strictly <= 256 KiB on the wire.
     let (map_wire_len, map_resp) = send_rpc_raw(
@@ -1453,35 +1568,42 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     assert!(map_text.contains("Stop-Reason:"));
     assert!(map_text.contains("omitted for 256 KiB MCP wire limit"));
 
-    // 5. `pleb_search` `urls_only` and `extra_snippets` parity against local SearXNG mock.
-    let search_urls_resp = send_rpc(
-        &mut writer,
-        &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 503,
-            "method": "tools/call",
-            "params": {
-                "name": "pleb_search",
-                "arguments": {
-                    "query": "rust async",
-                    "provider": "searxng",
-                    "urls_only": true,
-                    "extra_snippets": true
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(search_urls_resp["result"]["isError"], false);
-    let urls_text = search_urls_resp["result"]["content"][0]["text"]
-        .as_str()
+    // Run search in a separate process to pin the mock endpoint without mutating shared environment.
+    let mut search_mcp = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "--no-daemon",
+            "mcp",
+        ])
+        .env("SEARXNG_URL", &base)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .unwrap();
-    assert_eq!(
-        urls_text.trim(),
-        format!("{base}/r1\n{base}/r2"),
-        "urls_only=true must emit bare newline-separated URLs"
-    );
+    let mut search_writer = search_mcp.stdin.take().unwrap();
+    let mut search_reader = BufReader::new(search_mcp.stdout.take().unwrap());
+    for urls_only in [true, false] {
+        let response = send_rpc(&mut search_writer, &mut search_reader, &json!({
+            "jsonrpc": "2.0", "id": 503, "method": "tools/call",
+            "params": {"name": "pleb_search", "arguments": {
+                "query": "rust async", "provider": "searxng", "urls_only": urls_only, "extra_snippets": true
+            }}
+        })).await;
+        assert_eq!(response["result"]["isError"], false);
+        let output = response["result"]["content"][0]["text"].as_str().unwrap();
+        if urls_only {
+            assert_eq!(output.trim(), format!("{base}/r1\n{base}/r2"));
+        } else {
+            assert!(output.contains("Primary snippet one."));
+            assert!(output.contains("Primary snippet two."));
+        }
+    }
+    drop(search_writer);
+    assert!(search_mcp.wait().await.unwrap().success());
 
     server.abort();
     drop(writer);

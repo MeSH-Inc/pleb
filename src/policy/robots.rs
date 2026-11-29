@@ -36,11 +36,24 @@ impl RobotsCache {
         url: &str,
         public_only: bool,
     ) -> bool {
+        self.is_allowed_since(client, url, public_only, None).await
+    }
+
+    pub(crate) async fn is_allowed_since(
+        &self,
+        client: &TransportClient,
+        url: &str,
+        public_only: bool,
+        fresh_since: Option<Instant>,
+    ) -> bool {
         let Some(origin) = origin_for_url(url) else {
             return true;
         };
 
-        let Some(robots_body) = self.get_robots(client, &origin, public_only).await else {
+        let Some(robots_body) = self
+            .get_robots(client, &origin, public_only, fresh_since)
+            .await
+        else {
             return true;
         };
 
@@ -53,10 +66,19 @@ impl RobotsCache {
 
     /// Extract `Sitemap:` directive URLs (case-insensitive) from the origin's cached `robots.txt`.
     pub async fn sitemap_urls(&self, client: &TransportClient, url: &str) -> Vec<String> {
+        self.sitemap_urls_with_policy(client, url, false).await
+    }
+
+    pub(crate) async fn sitemap_urls_with_policy(
+        &self,
+        client: &TransportClient,
+        url: &str,
+        public_only: bool,
+    ) -> Vec<String> {
         let Some(origin) = origin_for_url(url) else {
             return Vec::new();
         };
-        let Some(robots_body) = self.get_robots(client, &origin, false).await else {
+        let Some(robots_body) = self.get_robots(client, &origin, public_only, None).await else {
             return Vec::new();
         };
         parse_sitemap_directives(&robots_body)
@@ -64,8 +86,17 @@ impl RobotsCache {
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
     pub async fn crawl_delay(&self, client: &TransportClient, url: &str) -> Option<Duration> {
+        self.crawl_delay_with_policy(client, url, false).await
+    }
+
+    pub(crate) async fn crawl_delay_with_policy(
+        &self,
+        client: &TransportClient,
+        url: &str,
+        public_only: bool,
+    ) -> Option<Duration> {
         let origin = origin_for_url(url)?;
-        let robots_body = self.get_robots(client, &origin, false).await?;
+        let robots_body = self.get_robots(client, &origin, public_only, None).await?;
         parse_crawl_delay(&robots_body)
     }
 
@@ -74,20 +105,21 @@ impl RobotsCache {
         client: &TransportClient,
         origin: &str,
         public_only: bool,
+        fresh_since: Option<Instant>,
     ) -> Option<String> {
         let cache_key = if public_only {
             format!("pub:{origin}")
         } else {
             origin.to_string()
         };
-        if let Some(cached) = self.get_cached(&cache_key) {
+        if let Some(cached) = self.get_cached(&cache_key, fresh_since) {
             return Some(cached);
         }
 
         let origin_lock = self.origin_lock(&cache_key)?;
         let _guard = origin_lock.lock().await;
 
-        if let Some(cached) = self.get_cached(&cache_key) {
+        if let Some(cached) = self.get_cached(&cache_key, fresh_since) {
             return Some(cached);
         }
 
@@ -130,10 +162,12 @@ impl RobotsCache {
         Some(robots_body)
     }
 
-    fn get_cached(&self, origin: &str) -> Option<String> {
+    fn get_cached(&self, origin: &str, fresh_since: Option<Instant>) -> Option<String> {
         let cache = self.entries.lock().ok()?;
         let entry = cache.get(origin)?;
-        if entry.fetched_at.elapsed() < TTL {
+        if entry.fetched_at.elapsed() < TTL
+            && fresh_since.is_none_or(|since| entry.fetched_at >= since)
+        {
             Some(entry.body.clone())
         } else {
             None

@@ -1980,10 +1980,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 path_filter,
                 max_attempts: max_attempts.map(|n| n.min(200)),
                 no_cache,
+                ..Default::default()
             };
-            let result = crawl::map(&ctx, &url, options)
-                .await
-                .map_err(|e| CliError::runtime("map_error", e))?;
+            let result = crawl::map(&ctx, &url, options).await.map_err(|e| {
+                match e.downcast::<FetchError>() {
+                    Ok(fetch_err) => CliError::from_fetch(fetch_err),
+                    Err(other) => CliError::runtime("map_error", other),
+                }
+            })?;
             if json {
                 print_json(&result)?;
             } else {
@@ -2579,21 +2583,48 @@ fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
 }
 
 const SKILL_CHECKSUM_FILE: &str = ".pleb-skill.sha256";
+const PRIOR_RELEASE_SKILL_SHA256: &str =
+    "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827";
+const MAX_SKILL_BYTES: u64 = 1024 * 1024;
 
 fn write_skill_file_atomic(skill_path: &std::path::Path, content: &str) -> std::io::Result<()> {
     write_file_atomic(skill_path, content.as_bytes())
 }
 
-fn read_managed_skill_checksum(dest: &std::path::Path) -> Option<String> {
-    let path = dest.join(SKILL_CHECKSUM_FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() {
-        return None;
+fn read_skill_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid skill file type or size",
+        ));
     }
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "skill file exceeds its size limit",
+        ));
+    }
+    Ok(text)
+}
+
+fn is_managed_skill(dest: &std::path::Path, content: &str) -> bool {
+    let digest = fetch::sha256_hex(content.as_bytes());
+    match read_skill_text(&dest.join(SKILL_CHECKSUM_FILE), 128) {
+        Ok(saved) => saved.trim().eq_ignore_ascii_case(&digest),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            digest == PRIOR_RELEASE_SKILL_SHA256
+        }
+        Err(_) => false,
+    }
 }
 
 fn write_managed_skill_checksum(dest: &std::path::Path, content: &str) -> std::io::Result<()> {
@@ -2608,14 +2639,12 @@ fn probe_installed_skills() -> Vec<SkillStatusEntry> {
     let mut entries = Vec::new();
     for dest in targets {
         let skill_path = dest.join("SKILL.md");
-        let Ok(existing) = std::fs::read_to_string(&skill_path) else {
+        let Ok(existing) = read_skill_text(&skill_path, MAX_SKILL_BYTES) else {
             continue;
         };
         let status = if existing == BUNDLED_SKILL_MD {
             "up_to_date"
-        } else if read_managed_skill_checksum(&dest)
-            .is_some_and(|saved| saved == fetch::sha256_hex(existing.as_bytes()))
-        {
+        } else if is_managed_skill(&dest, &existing) {
             "stale"
         } else {
             "modified"
@@ -2646,7 +2675,7 @@ fn install_bundled_skill_targets(
         match std::fs::symlink_metadata(&dest) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if !force {
-                    if let Ok(existing) = std::fs::read_to_string(&skill_path) {
+                    if let Ok(existing) = read_skill_text(&skill_path, MAX_SKILL_BYTES) {
                         if existing == BUNDLED_SKILL_MD {
                             entries.push(SkillInstallEntry {
                                 path: skill_path.display().to_string(),
@@ -2706,18 +2735,18 @@ fn install_bundled_skill_targets(
                 ));
             }
             Ok(_) => {
-                let existing = std::fs::read_to_string(&skill_path)
+                let existing = read_skill_text(&skill_path, MAX_SKILL_BYTES)
                     .map_err(|e| CliError::runtime("skill_error", e))?;
                 if existing == BUNDLED_SKILL_MD {
-                    let _ = write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD);
+                    write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD)
+                        .map_err(|e| CliError::runtime("skill_error", e))?;
                     entries.push(SkillInstallEntry {
                         path: skill_path.display().to_string(),
                         status: "up_to_date",
                     });
                     continue;
                 }
-                let is_unmodified_managed = read_managed_skill_checksum(&dest)
-                    .is_some_and(|saved| saved == fetch::sha256_hex(existing.as_bytes()));
+                let is_unmodified_managed = is_managed_skill(&dest, &existing);
                 if is_unmodified_managed {
                     was_managed_upgrade = true;
                 } else if !force {

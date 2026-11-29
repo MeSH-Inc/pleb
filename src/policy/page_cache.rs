@@ -96,6 +96,9 @@ impl PageCacheKey {
     }
 }
 
+/// HTML navigation captured before substituting a Markdown mirror.
+pub type CachedNavigationLinks = Vec<(String, Option<String>)>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PageCacheRecordHeader {
     schema_version: u32,
@@ -105,6 +108,8 @@ struct PageCacheRecordHeader {
     final_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extract_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    navigational_links: Option<CachedNavigationLinks>,
     status_code: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content_type: Option<String>,
@@ -135,6 +140,7 @@ pub struct CachedPageEntry {
     pub request_url: String,
     pub final_url: String,
     pub extract_base_url: Option<String>,
+    pub navigational_links: Option<CachedNavigationLinks>,
     pub status_code: u16,
     pub content_type: Option<String>,
     pub strategy: String,
@@ -170,6 +176,7 @@ pub struct PageCacheStoreInput {
     pub request_url: String,
     pub final_url: String,
     pub extract_base_url: Option<String>,
+    pub navigational_links: Option<CachedNavigationLinks>,
     pub status_code: u16,
     pub content_type: Option<String>,
     pub strategy: String,
@@ -625,6 +632,7 @@ impl PageCache {
             request_url: input.request_url.clone(),
             final_url: input.final_url.clone(),
             extract_base_url: input.extract_base_url.clone(),
+            navigational_links: input.navigational_links.clone(),
             status_code: input.status_code,
             content_type: input.content_type.clone(),
             strategy: input.strategy.clone(),
@@ -720,6 +728,7 @@ impl PageCache {
             request_url: stale.request_url.clone(),
             final_url: stale.final_url.clone(),
             extract_base_url: stale.extract_base_url.clone(),
+            navigational_links: stale.navigational_links.clone(),
             status_code: 200,
             content_type: stale.content_type.clone(),
             strategy: stale.strategy.clone(),
@@ -742,6 +751,7 @@ impl PageCache {
             request_url: refreshed.request_url.clone(),
             final_url: refreshed.final_url.clone(),
             extract_base_url: refreshed.extract_base_url.clone(),
+            navigational_links: refreshed.navigational_links.clone(),
             status_code: 200,
             content_type: refreshed.content_type.clone(),
             strategy: refreshed.strategy.clone(),
@@ -1104,6 +1114,7 @@ fn read_verified_record_anchored(
             request_url: header.request_url,
             final_url: header.final_url,
             extract_base_url: header.extract_base_url,
+            navigational_links: header.navigational_links,
             status_code: header.status_code,
             content_type: header.content_type,
             strategy: header.strategy,
@@ -1461,6 +1472,7 @@ mod tests {
             request_url: u.to_string(),
             final_url: u.to_string(),
             extract_base_url: None,
+            navigational_links: None,
             status_code: 200,
             content_type: Some("text/html".to_string()),
             strategy: "cronet".to_string(),

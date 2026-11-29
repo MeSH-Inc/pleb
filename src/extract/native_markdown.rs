@@ -525,7 +525,7 @@ fn rewrite_inline_segment(
             let bracket_start = if is_image { i + 1 } else { i };
             if let Some(bracket_end) = find_matching_bracket(s, bracket_start) {
                 if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'(' {
-                    if let Some(parsed) = parse_paren_destination(s, bracket_end + 1) {
+                    if let Ok(parsed) = parse_paren_destination(s, bracket_end + 1) {
                         let raw_label = &s[bracket_start + 1..bracket_end];
                         if is_image {
                             if include_images {
@@ -648,7 +648,7 @@ struct ParenDestination<'a> {
     close_paren: usize,
 }
 
-fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestination<'_>> {
+fn parse_paren_destination(s: &str, open_paren: usize) -> Result<ParenDestination<'_>, usize> {
     let bytes = s.as_bytes();
     let mut i = open_paren + 1;
 
@@ -656,7 +656,7 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestinatio
         i += 1;
     }
     if i >= bytes.len() {
-        return None;
+        return Err(i);
     }
 
     let (dest, after_dest) = if bytes[i] == b'<' {
@@ -671,12 +671,12 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestinatio
                 break;
             }
             if bytes[j] == b'\n' {
-                return None;
+                return Err(j);
             }
             j += 1;
         }
         if j >= bytes.len() || bytes[j] != b'>' {
-            return None;
+            return Err(j);
         }
         (&s[start..j], j + 1)
     } else {
@@ -712,10 +712,10 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestinatio
         j += 1;
     }
     if j >= bytes.len() {
-        return None;
+        return Err(j);
     }
     if bytes[j] == b')' {
-        return Some(ParenDestination {
+        return Ok(ParenDestination {
             dest,
             title_suffix: "",
             close_paren: j,
@@ -727,7 +727,7 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestinatio
         b'"' => b'"',
         b'\'' => b'\'',
         b'(' => b')',
-        _ => return None,
+        _ => return Err(j),
     };
     j += 1;
     while j < bytes.len() {
@@ -746,13 +746,84 @@ fn parse_paren_destination(s: &str, open_paren: usize) -> Option<ParenDestinatio
         j += 1;
     }
     if j < bytes.len() && bytes[j] == b')' {
-        Some(ParenDestination {
+        Ok(ParenDestination {
             dest,
             title_suffix: &s[suffix_start..title_end],
             close_paren: j,
         })
     } else {
-        None
+        Err(j)
+    }
+}
+
+/// Visit inline link labels and destinations outside code spans and fenced blocks.
+pub(crate) fn visit_inline_links(markdown: &str, mut visit: impl FnMut(&str, &str)) {
+    let mut fence = FenceTracker::default();
+    for line in markdown.lines() {
+        if fence.step(line) != crate::extract::markdown::FenceLine::Outside {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut code_spans = std::collections::HashMap::new();
+        if line.contains('`') {
+            let mut runs = std::collections::HashMap::new();
+            let mut end = bytes.len();
+            while end > 0 {
+                if bytes[end - 1] != b'`' {
+                    end -= 1;
+                    continue;
+                }
+                let start = end
+                    - bytes[..end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'`')
+                        .count();
+                if let Some(close) = runs.insert(end - start, end) {
+                    code_spans.insert(start, close);
+                }
+                end = start;
+            }
+        }
+        let mut brackets = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+                b'`' => {
+                    i = code_spans
+                        .get(&i)
+                        .copied()
+                        .unwrap_or_else(|| i + count_byte_run(bytes, i, b'`'))
+                }
+                b'[' => {
+                    brackets.push(i);
+                    i += 1;
+                }
+                b']' => {
+                    if let Some(start) = brackets.pop() {
+                        if bytes.get(i + 1) == Some(&b'(') {
+                            match parse_paren_destination(line, i + 1) {
+                                Ok(link) => {
+                                    if start == 0 || bytes[start - 1] != b'!' {
+                                        visit(&line[start + 1..i], link.dest);
+                                        brackets.clear();
+                                    }
+                                    i = link.close_paren + 1;
+                                    continue;
+                                }
+                                Err(scanned) => {
+                                    i = scanned;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
     }
 }
 
@@ -1039,7 +1110,7 @@ fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut Stri
             if let Some(bracket_end) = find_matching_bracket(s, bracket_start) {
                 let label = &s[bracket_start + 1..bracket_end];
                 if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'(' {
-                    if let Some(parsed) = parse_paren_destination(s, bracket_end + 1) {
+                    if let Ok(parsed) = parse_paren_destination(s, bracket_end + 1) {
                         strip_inline_markdown(label, defined_refs, out);
                         i = parsed.close_paren + 1;
                         continue;

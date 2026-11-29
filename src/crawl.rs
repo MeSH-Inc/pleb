@@ -106,6 +106,7 @@ pub struct CrawlOptions {
     pub focus: Option<String>,
     pub source: SourceMode,
     pub no_cache: bool,
+    pub public_only: bool,
     pub include_document_leaves: bool,
 }
 
@@ -125,6 +126,7 @@ impl Default for CrawlOptions {
             focus: None,
             source: SourceMode::Auto,
             no_cache: false,
+            public_only: false,
             include_document_leaves: false,
         }
     }
@@ -153,6 +155,8 @@ pub struct CrawlPage {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(skip)]
+    pub slice_origin: extract::SliceOrigin,
     pub acquired_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -169,10 +173,14 @@ pub struct CrawlFailure {
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlResult {
     pub pages: Vec<CrawlPage>,
+    #[serde(skip)]
+    pub extract_mode: ExtractMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_pages: Vec<CrawlFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub document_leaves: Vec<DiscoveredDocumentLeaf>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_document_leaves: usize,
     pub urls_discovered: usize,
     pub pages_attempted: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -194,6 +202,7 @@ struct FetchedCrawlPage {
     requested_url: String,
     page: CrawlPage,
     links: Vec<(Url, Option<String>)>,
+    redirected_leaf: Option<(Url, String, DocumentLeafKind)>,
 }
 
 enum CrawlAttempt {
@@ -270,10 +279,11 @@ async fn resolve_polite_spacing(
     ctx: &RuntimeContext,
     seed_url: &Url,
     respect_robots: bool,
+    public_only: bool,
 ) -> Duration {
     if respect_robots {
         ctx.robots
-            .crawl_delay(ctx.robots_client(), seed_url.as_str())
+            .crawl_delay_with_policy(ctx.robots_client(), seed_url.as_str(), public_only)
             .await
             .unwrap_or(DEFAULT_POLITE_SPACING)
     } else {
@@ -307,25 +317,33 @@ fn build_crawl_failure(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_document_leaf(
-    seen_leaves: &mut HashSet<String>,
-    leaves: &mut Vec<DiscoveredDocumentLeaf>,
-    url: &Url,
-    norm: String,
-    parent_url: &str,
-    kind: DocumentLeafKind,
-    title: Option<String>,
-    depth: u32,
-) {
-    if seen_leaves.insert(norm) {
-        leaves.push(DiscoveredDocumentLeaf {
-            url: url.to_string(),
-            parent_url: parent_url.to_string(),
-            kind,
-            title,
-            depth,
-        });
+struct LeafInventory {
+    limit: usize,
+    seen: HashSet<String>,
+    leaves: Vec<DiscoveredDocumentLeaf>,
+    omitted: usize,
+}
+
+impl LeafInventory {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            seen: HashSet::new(),
+            leaves: Vec::new(),
+            omitted: 0,
+        }
+    }
+
+    fn record(&mut self, norm: String, leaf: DiscoveredDocumentLeaf) {
+        if self.seen.contains(&norm) {
+            return;
+        }
+        if self.leaves.len() >= self.limit {
+            self.omitted += 1;
+        } else {
+            self.seen.insert(norm);
+            self.leaves.push(leaf);
+        }
     }
 }
 
@@ -366,8 +384,10 @@ pub async fn crawl(
     if max_pages == 0 {
         return Ok(CrawlResult {
             pages: Vec::new(),
+            extract_mode: options.extract_mode,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
             urls_discovered: 0,
             pages_attempted: 0,
             sitemaps_fetched: 0,
@@ -380,8 +400,10 @@ pub async fn crawl(
     if max_attempts == 0 {
         return Ok(CrawlResult {
             pages: Vec::new(),
+            extract_mode: options.extract_mode,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
             urls_discovered: 0,
             pages_attempted: 0,
             sitemaps_fetched: 0,
@@ -394,8 +416,10 @@ pub async fn crawl(
     if options.max_output_bytes == Some(0) {
         return Ok(CrawlResult {
             pages: Vec::new(),
+            extract_mode: options.extract_mode,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
             urls_discovered: 0,
             pages_attempted: 0,
             sitemaps_fetched: 0,
@@ -421,19 +445,20 @@ pub async fn crawl(
         start_url.to_string(),
         0,
         0,
-        &parsed,
         &options,
         seed_page_max_bytes,
         true,
-        authorized_seed_origin.as_ref(),
+        None,
     )
     .await
     .map_err(anyhow::Error::new)?
     else {
         return Ok(CrawlResult {
             pages: Vec::new(),
+            extract_mode: options.extract_mode,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
             urls_discovered: 0,
             pages_attempted: attempts_used,
             sitemaps_fetched: 0,
@@ -466,15 +491,20 @@ pub async fn crawl(
         authorized_seed_origin: authorized_seed_origin.as_ref(),
         path_filter: options.path_filter.as_deref(),
     };
-    let polite_spacing = resolve_polite_spacing(ctx, &seed_final_url, options.respect_robots).await;
+    let polite_spacing = resolve_polite_spacing(
+        ctx,
+        &seed_final_url,
+        options.respect_robots,
+        options.public_only,
+    )
+    .await;
 
     let mut output_bytes = seed_fetched.page.content_bytes;
     let mut collected: Vec<(u32, usize, CrawlPage)> = vec![(0, 0, seed_fetched.page)];
     let mut collected_by_final: HashMap<String, usize> = HashMap::new();
     collected_by_final.insert(seed_final_norm, 0);
     let mut failed: Vec<(u32, usize, CrawlFailure)> = Vec::new();
-    let mut seen_leaves: HashSet<String> = HashSet::new();
-    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
+    let mut leaves = LeafInventory::new(max_discovered_urls);
     let mut urls_discovered: usize = 0;
     let mut next_discovery_seq: usize = 1;
     let mut hit_discovery_limit = false;
@@ -492,8 +522,7 @@ pub async fn crawl(
         &policy,
         max_discovered_urls,
         &mut visited,
-        &mut seen_leaves,
-        &mut document_leaves,
+        &mut leaves,
         &mut current_wave,
         &mut urls_discovered,
         &mut next_discovery_seq,
@@ -537,9 +566,8 @@ pub async fn crawl(
                 let dispatch_at = next_dispatch_at.max(now);
                 next_dispatch_at = dispatch_at + polite_spacing;
 
-                let fallback_url = &seed_final_url;
                 let opts_ref = &options;
-                let auth_origin_ref = authorized_seed_origin.as_ref();
+                let policy = &policy;
                 let url_for_log = url.clone();
                 in_flight.push(Box::pin(async move {
                     if dispatch_at > tokio::time::Instant::now() {
@@ -550,11 +578,10 @@ pub async fn crawl(
                         url,
                         depth,
                         seq,
-                        fallback_url,
                         opts_ref,
                         per_page_max_bytes,
                         true,
-                        auth_origin_ref,
+                        Some(policy),
                     )
                     .await
                     {
@@ -572,7 +599,8 @@ pub async fn crawl(
                 match outcome {
                     CrawlAttempt::Page(fetched) => {
                         let final_norm = normalize_url(&fetched.page.url);
-                        if !wave_final_urls.insert(final_norm) {
+                        if fetched.redirected_leaf.is_some() || !wave_final_urls.insert(final_norm)
+                        {
                             reserved_slots = reserved_slots.saturating_sub(1);
                         }
                         wave_results.push(*fetched);
@@ -594,17 +622,40 @@ pub async fn crawl(
         wave_results.sort_by_key(|item| item.discovery_sequence);
 
         let mut next_wave: VecDeque<(String, usize)> = VecDeque::new();
-        for item in wave_results {
+        let mut unreturned = HashSet::new();
+        for mut item in wave_results {
+            if let Some((url, norm, kind)) = item.redirected_leaf {
+                leaves.record(
+                    norm,
+                    DiscoveredDocumentLeaf {
+                        url: url.into(),
+                        parent_url: item.requested_url,
+                        kind,
+                        title: item.page.title,
+                        depth: item.depth,
+                    },
+                );
+                continue;
+            }
             let final_norm = normalize_url(&item.page.url);
             if let Some(&existing_idx) = collected_by_final.get(&final_norm) {
                 merge_alias_into_page(&mut collected[existing_idx].2, &item.requested_url);
                 continue;
             }
 
+            if output_budget_reached || collected.len() >= max_pages {
+                unreturned.insert(final_norm);
+                continue;
+            }
             if let Some(budget) = options.max_output_bytes {
-                if output_bytes.saturating_add(item.page.content_bytes) > budget {
+                let residual = budget.saturating_sub(output_bytes);
+                if item.page.content_bytes > residual {
                     output_budget_reached = true;
-                    break;
+                    if residual < 128 {
+                        unreturned.insert(final_norm);
+                        continue;
+                    }
+                    fit_crawl_page(&mut item.page, options.format, residual);
                 }
             }
 
@@ -618,8 +669,7 @@ pub async fn crawl(
                 &policy,
                 max_discovered_urls,
                 &mut visited,
-                &mut seen_leaves,
-                &mut document_leaves,
+                &mut leaves,
                 &mut next_wave,
                 &mut urls_discovered,
                 &mut next_discovery_seq,
@@ -630,18 +680,12 @@ pub async fn crawl(
             collected_by_final.insert(final_norm, idx);
             collected.push((item.depth, item.discovery_sequence, item.page));
 
-            if let Some(budget) = options.max_output_bytes {
-                if output_bytes >= budget {
-                    output_budget_reached = true;
-                    break;
-                }
-            }
-            if collected.len() >= max_pages {
-                break;
-            }
+            output_budget_reached |= options
+                .max_output_bytes
+                .is_some_and(|budget| output_bytes >= budget);
         }
 
-        next_wave_remaining = current_wave.len();
+        next_wave_remaining = current_wave.len() + unreturned.len();
         if collected.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
             next_wave_remaining = next_wave_remaining.saturating_add(next_wave.len());
             break;
@@ -669,8 +713,10 @@ pub async fn crawl(
 
     Ok(CrawlResult {
         pages,
+        extract_mode: options.extract_mode,
         failed_pages,
-        document_leaves,
+        document_leaves: leaves.leaves,
+        omitted_document_leaves: leaves.omitted,
         urls_discovered,
         pages_attempted: attempts_used,
         sitemaps_fetched: 0,
@@ -681,17 +727,36 @@ pub async fn crawl(
     })
 }
 
+fn fit_crawl_page(page: &mut CrawlPage, format: OutputFormat, budget: usize) {
+    let origin = &mut page.slice_origin;
+    let has_coordinates = origin.source_bytes > 0;
+    let (content, delivered) = if format == OutputFormat::Markdown {
+        let (content, _, delivered) =
+            extract::markdown::truncate_markdown_with_offset(&page.content, budget);
+        (content, delivered)
+    } else {
+        let (content, _, delivered) = extract::truncate_utf8_with_offset(&page.content, budget);
+        (content, delivered)
+    };
+    origin.source_bytes = delivered
+        .saturating_sub(origin.prefix_bytes)
+        .min(origin.source_bytes);
+    page.next_offset = has_coordinates.then(|| origin.start_offset + origin.source_bytes);
+    page.content_bytes = content.len();
+    page.content = content;
+    page.truncated = true;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_extract_page(
     ctx: &RuntimeContext,
     url: String,
     depth: u32,
     discovery_sequence: usize,
-    fallback_url: &Url,
     options: &CrawlOptions,
     per_page_max_bytes: usize,
     collect_links: bool,
-    authorized_seed_origin: Option<&CanonicalOrigin>,
+    policy: Option<&DiscoveryPolicy<'_>>,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
     let fetch_opts = FetchOptions {
         render: if ctx.is_authenticated() {
@@ -706,6 +771,7 @@ async fn fetch_and_extract_page(
         },
         respect_robots: options.respect_robots,
         no_cache: options.no_cache,
+        public_only: options.public_only,
         apply_rewrites: !ctx.is_authenticated(),
         extract: ExtractOptions {
             format: options.format,
@@ -719,19 +785,25 @@ async fn fetch_and_extract_page(
 
     let nav = fetch::fetch_document_with_links(ctx, &url, &fetch_opts, collect_links).await?;
     let out = nav.output;
-    if out.status_code >= 400
-        || (out.content.is_empty() && out.content_outcome == ContentOutcome::Complete)
+    let redirected_leaf = if let Some(policy) = policy {
+        let Ok(page_url) = Url::parse(&out.final_url) else {
+            return Ok(None);
+        };
+        match policy.classify_candidate(&page_url) {
+            CandidateKind::Skip => return Ok(None),
+            CandidateKind::DocumentLeaf(norm, kind) if !options.include_document_leaves => {
+                Some((page_url, norm, kind))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if redirected_leaf.is_none()
+        && (out.status_code >= 400
+            || (out.content.is_empty() && out.content_outcome == ContentOutcome::Complete))
     {
         return Ok(None);
-    }
-
-    let page_url = Url::parse(&out.final_url).unwrap_or_else(|_| fallback_url.clone());
-    // Spec §4.1: verify every authenticated child's final origin matches the
-    // validated initial seed origin before collecting content or enqueueing links.
-    if let Some(auth_origin) = authorized_seed_origin {
-        if CanonicalOrigin::from_url(&page_url).ok().as_ref() != Some(auth_origin) {
-            return Ok(None);
-        }
     }
 
     let requested_url = (out.final_url != url).then_some(url.clone());
@@ -755,10 +827,12 @@ async fn fetch_and_extract_page(
             cached: out.cached,
             truncated: out.truncated,
             next_offset: out.next_offset,
+            slice_origin: out.slice_origin,
             acquired_sha256: out.acquired_sha256,
             warning: out.warning,
         },
         links: nav.discovered_links_with_titles,
+        redirected_leaf,
     }))
 }
 
@@ -772,8 +846,7 @@ fn enqueue_discovered_links(
     policy: &DiscoveryPolicy<'_>,
     max_discovered_urls: usize,
     visited: &mut HashSet<String>,
-    seen_leaves: &mut HashSet<String>,
-    document_leaves: &mut Vec<DiscoveredDocumentLeaf>,
+    leaves: &mut LeafInventory,
     queue: &mut VecDeque<(String, usize)>,
     urls_discovered: &mut usize,
     next_discovery_seq: &mut usize,
@@ -784,15 +857,15 @@ fn enqueue_discovered_links(
         match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
             CandidateKind::DocumentLeaf(norm, kind) => {
-                record_document_leaf(
-                    seen_leaves,
-                    document_leaves,
-                    &link,
+                leaves.record(
                     norm.clone(),
-                    parent_url,
-                    kind,
-                    title,
-                    child_depth,
+                    DiscoveredDocumentLeaf {
+                        url: link.to_string(),
+                        parent_url: parent_url.to_string(),
+                        kind,
+                        title,
+                        depth: child_depth,
+                    },
                 );
                 if include_document_leaves && enqueue_pages && !visited.contains(&norm) {
                     if *urls_discovered >= max_discovered_urls {
@@ -842,6 +915,14 @@ async fn poll_next_ready<T>(
     .await
 }
 
+pub(crate) fn extract_mode_arg(mode: ExtractMode, prefix: &str) -> String {
+    match mode {
+        ExtractMode::Clean => String::new(),
+        ExtractMode::Article => format!("{prefix}article"),
+        ExtractMode::Full => format!("{prefix}full"),
+    }
+}
+
 pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     let mut out = format!(
         "# Crawl Results: {}\nCrawled {} pages ({} attempted, stop_reason: {}) in {:.1}s",
@@ -868,7 +949,15 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     }
     out.push('\n');
 
-    let mut total_len = out.len();
+    const REPORT_LIMIT: usize = 100_000;
+    const OMISSION_RESERVE: usize = 256;
+    out.truncate(extract::floor_char_boundary(
+        &out,
+        REPORT_LIMIT - OMISSION_RESERVE,
+    ));
+    let mut omitted_pages = 0;
+    let mut omitted_leaves = 0;
+    let mut omitted_failures = 0;
     for (i, page) in result.pages.iter().enumerate() {
         let mut body = String::new();
         if page.cached {
@@ -884,8 +973,9 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
             body.push_str(&format!("> Warning: {warning}\n\n"));
         }
         if let Some(next_offset) = page.next_offset {
+            let extract = extract_mode_arg(result.extract_mode, " --extract ");
             body.push_str(&format!(
-                "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset} {}`)\n\n",
+                "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset}{extract} {}`)\n\n",
                 page.url
             ));
         }
@@ -898,34 +988,25 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
             &body,
         );
 
-        if total_len + section.len() > 100_000 {
-            out.push_str(&format!(
-                "\n---\n*Output truncated. {} more pages not shown.*\n",
-                result.pages.len() - i
-            ));
+        if out.len() + section.len() > REPORT_LIMIT - OMISSION_RESERVE {
+            omitted_pages = result.pages.len() - i;
             break;
         }
-        total_len += section.len();
         out.push_str(&section);
     }
 
     if !result.document_leaves.is_empty() {
         out.push_str("\n## Discovered Document Leaves\n");
         for leaf in &result.document_leaves {
-            match leaf.title.as_deref() {
-                Some(title) => out.push_str(&format!(
-                    "- [{}] {} — {} (follow up with `pleb fetch {}`)\n",
-                    leaf.kind.as_str(),
-                    leaf.url,
-                    title,
-                    leaf.url
-                )),
-                None => out.push_str(&format!(
-                    "- [{}] {} (follow up with `pleb fetch {}`)\n",
-                    leaf.kind.as_str(),
-                    leaf.url,
-                    leaf.url
-                )),
+            let title = leaf
+                .title
+                .as_ref()
+                .map_or_else(String::new, |title| format!(" — {title}"));
+            let row = format!("- [{}] {}{title}\n", leaf.kind.as_str(), leaf.url);
+            if out.len() + row.len() <= REPORT_LIMIT - OMISSION_RESERVE {
+                out.push_str(&row);
+            } else {
+                omitted_leaves += 1;
             }
         }
     }
@@ -933,13 +1014,31 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     if !result.failed_pages.is_empty() {
         out.push_str("\n## Failed Pages\n");
         for fail in &result.failed_pages {
-            out.push_str(&format!(
+            let row = format!(
                 "- {} (kind={}, depth={}): {}\n",
                 fail.url, fail.kind, fail.depth, fail.error
-            ));
+            );
+            if out.len() + row.len() <= REPORT_LIMIT - OMISSION_RESERVE {
+                out.push_str(&row);
+            } else {
+                omitted_failures += 1;
+            }
         }
     }
 
+    if omitted_pages + omitted_leaves + omitted_failures > 0 {
+        out.push_str(&format!(
+            "\n*Output truncated. {omitted_pages} pages, {omitted_leaves} document leaves and {omitted_failures} failed pages omitted.*\n"
+        ));
+    }
+    if result.omitted_document_leaves > 0 {
+        out.push_str(&format!(
+            "\n*{} document leaves omitted at discovery.*\n",
+            result.omitted_document_leaves
+        ));
+    }
+
+    debug_assert!(out.len() <= REPORT_LIMIT);
     out
 }
 
@@ -951,6 +1050,7 @@ pub struct MapOptions {
     pub path_filter: Option<String>,
     pub max_attempts: Option<u32>,
     pub no_cache: bool,
+    pub public_only: bool,
 }
 
 impl Default for MapOptions {
@@ -962,6 +1062,7 @@ impl Default for MapOptions {
             path_filter: None,
             max_attempts: None,
             no_cache: false,
+            public_only: false,
         }
     }
 }
@@ -978,6 +1079,8 @@ pub struct MapResult {
     pub failed_pages: Vec<CrawlFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub document_leaves: Vec<DiscoveredDocumentLeaf>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_document_leaves: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_final_origin: Option<String>,
     pub stop_reason: TraversalStopReason,
@@ -999,15 +1102,16 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             sitemaps_fetched: 0,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
             seed_final_origin: Some(get_origin(&parsed)),
             stop_reason: TraversalStopReason::ResultLimitReached,
         });
     }
 
     let mut discovered: Vec<String> = Vec::new();
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut seen_leaves: HashSet<String> = HashSet::new();
-    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
+    let mut listed_urls = HashSet::new();
+    let mut queued_or_expanded = HashSet::new();
+    let mut leaves = LeafInventory::new(limit);
     let mut failed_pages: Vec<CrawlFailure> = Vec::new();
     let mut from_sitemap: usize = 0;
     let mut pages_attempted: usize = 0;
@@ -1031,6 +1135,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         },
         respect_robots: options.respect_robots,
         no_cache: options.no_cache,
+        public_only: options.public_only,
         apply_rewrites: !ctx.is_authenticated(),
         extract: ExtractOptions {
             format: OutputFormat::Markdown,
@@ -1075,8 +1180,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     }
                     seed_base_url = final_url.clone();
                     seed_parent_url = final_url.to_string();
-                    visited.insert(normalize_url(start_url));
-                    visited.insert(normalize_crawl_url(&final_url));
+                    listed_urls.insert(normalize_url(start_url));
+                    listed_urls.insert(normalize_crawl_url(&final_url));
+                    queued_or_expanded.clone_from(&listed_urls);
                     discovered.push(final_url.to_string());
                     seed_links = nav.discovered_links_with_titles;
                 }
@@ -1095,6 +1201,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 });
             }
             Ok(_) => {}
+            Err(err @ FetchError::Challenge { .. }) => return Err(anyhow::Error::new(err)),
             Err(e) => {
                 failed_pages.push(build_crawl_failure(ctx, start_url, 0, &e));
             }
@@ -1106,7 +1213,13 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         authorized_seed_origin: authorized_seed_origin.as_ref(),
         path_filter: options.path_filter.as_deref(),
     };
-    let polite_spacing = resolve_polite_spacing(ctx, &seed_base_url, options.respect_robots).await;
+    let polite_spacing = resolve_polite_spacing(
+        ctx,
+        &seed_base_url,
+        options.respect_robots,
+        options.public_only,
+    )
+    .await;
 
     if options.use_sitemap && discovered.len() < limit {
         let sitemap_result = fetch_sitemap(
@@ -1115,23 +1228,19 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             &policy,
             &options,
             limit.saturating_sub(discovered.len()),
+            &listed_urls,
+            &mut leaves,
         )
         .await;
         sitemaps_fetched = sitemap_result.sitemaps_fetched;
         for url in sitemap_result.page_urls {
             let norm = normalize_url(&url);
-            if visited.insert(norm) {
+            if listed_urls.insert(norm) {
                 discovered.push(url);
                 from_sitemap += 1;
                 if discovered.len() >= limit {
                     break;
                 }
-            }
-        }
-        for leaf in sitemap_result.document_leaves {
-            let norm = normalize_url(&leaf.url);
-            if seen_leaves.insert(norm) {
-                document_leaves.push(leaf);
             }
         }
     }
@@ -1143,9 +1252,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         0,
         limit,
         &policy,
-        &mut visited,
-        &mut seen_leaves,
-        &mut document_leaves,
+        &mut listed_urls,
+        &mut queued_or_expanded,
+        &mut leaves,
         &mut discovered,
         &mut queue,
     );
@@ -1202,24 +1311,27 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         if final_norm != req_norm {
             match policy.classify_candidate(&page_url) {
                 CandidateKind::Page(canon_norm) => {
-                    if visited.insert(canon_norm) {
+                    let expand = queued_or_expanded.insert(canon_norm.clone());
+                    if listed_urls.insert(canon_norm) {
                         replace_discovered_url(&mut discovered, &url, page_url.to_string());
                     } else {
                         remove_discovered_url(&mut discovered, &url);
+                    }
+                    if !expand {
                         continue;
                     }
                 }
                 CandidateKind::DocumentLeaf(leaf_norm, kind) => {
                     remove_discovered_url(&mut discovered, &url);
-                    record_document_leaf(
-                        &mut seen_leaves,
-                        &mut document_leaves,
-                        &page_url,
+                    leaves.record(
                         leaf_norm,
-                        &url,
-                        kind,
-                        None,
-                        depth,
+                        DiscoveredDocumentLeaf {
+                            url: page_url.into(),
+                            parent_url: url,
+                            kind,
+                            title: None,
+                            depth,
+                        },
                     );
                     continue;
                 }
@@ -1236,9 +1348,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             depth,
             limit,
             &policy,
-            &mut visited,
-            &mut seen_leaves,
-            &mut document_leaves,
+            &mut listed_urls,
+            &mut queued_or_expanded,
+            &mut leaves,
             &mut discovered,
             &mut queue,
         );
@@ -1260,7 +1372,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         pages_attempted,
         sitemaps_fetched,
         failed_pages,
-        document_leaves,
+        document_leaves: leaves.leaves,
+        omitted_document_leaves: leaves.omitted,
         seed_final_origin: Some(origin),
         stop_reason,
     })
@@ -1273,9 +1386,9 @@ fn admit_map_links(
     parent_depth: u32,
     limit: usize,
     policy: &DiscoveryPolicy<'_>,
-    visited: &mut HashSet<String>,
-    seen_leaves: &mut HashSet<String>,
-    document_leaves: &mut Vec<DiscoveredDocumentLeaf>,
+    listed_urls: &mut HashSet<String>,
+    queued_or_expanded: &mut HashSet<String>,
+    leaves: &mut LeafInventory,
     discovered: &mut Vec<String>,
     queue: &mut VecDeque<(String, u32)>,
 ) {
@@ -1284,24 +1397,24 @@ fn admit_map_links(
         match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
             CandidateKind::DocumentLeaf(norm, kind) => {
-                record_document_leaf(
-                    seen_leaves,
-                    document_leaves,
-                    &link,
+                leaves.record(
                     norm,
-                    parent_url,
-                    kind,
-                    title,
-                    child_depth,
+                    DiscoveredDocumentLeaf {
+                        url: link.to_string(),
+                        parent_url: parent_url.to_string(),
+                        kind,
+                        title,
+                        depth: child_depth,
+                    },
                 );
             }
             CandidateKind::Page(norm) => {
-                if discovered.len() >= limit || !visited.insert(norm) {
-                    continue;
+                if discovered.len() < limit && listed_urls.insert(norm.clone()) {
+                    discovered.push(link.to_string());
                 }
-                let link_str = link.to_string();
-                discovered.push(link_str.clone());
-                queue.push_back((link_str, child_depth));
+                if listed_urls.contains(&norm) && queued_or_expanded.insert(norm) {
+                    queue.push_back((link.to_string(), child_depth));
+                }
             }
         }
     }
@@ -1367,6 +1480,12 @@ pub fn format_map_output(result: &MapResult, host: &str) -> String {
         }
     }
 
+    if result.omitted_document_leaves > 0 {
+        out.push_str(&format!(
+            "\n*{} document leaves omitted at discovery.*\n",
+            result.omitted_document_leaves
+        ));
+    }
     out
 }
 
@@ -1377,7 +1496,6 @@ enum ParsedSitemap {
 
 struct SitemapDiscovery {
     page_urls: Vec<String>,
-    document_leaves: Vec<DiscoveredDocumentLeaf>,
     sitemaps_fetched: usize,
 }
 
@@ -1387,11 +1505,12 @@ async fn fetch_sitemap(
     policy: &DiscoveryPolicy<'_>,
     options: &MapOptions,
     limit: usize,
+    listed_urls: &HashSet<String>,
+    leaves: &mut LeafInventory,
 ) -> SitemapDiscovery {
     if policy.origin == "null" || limit == 0 {
         return SitemapDiscovery {
             page_urls: Vec::new(),
-            document_leaves: Vec::new(),
             sitemaps_fetched: 0,
         };
     }
@@ -1399,14 +1518,12 @@ async fn fetch_sitemap(
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
     let mut seen_pages: HashSet<String> = HashSet::new();
-    let mut seen_leaves: HashSet<String> = HashSet::new();
     let mut page_urls: Vec<String> = Vec::new();
-    let mut document_leaves: Vec<DiscoveredDocumentLeaf> = Vec::new();
     let mut sitemaps_fetched: usize = 0;
 
     for robots_sitemap in ctx
         .robots
-        .sitemap_urls(ctx.robots_client(), base_url.as_str())
+        .sitemap_urls_with_policy(ctx.robots_client(), base_url.as_str(), options.public_only)
         .await
     {
         queue.push_back((robots_sitemap, 0));
@@ -1429,8 +1546,8 @@ async fn fetch_sitemap(
         }
         sitemaps_fetched += 1;
 
-        let resp = match ctx.robots_client().get(&sitemap_url).await {
-            Ok(r) if r.status < 400 => r,
+        let resp = match get_sitemap(ctx, parsed_sm, policy, options.public_only).await {
+            Some(r) if r.status < 400 => r,
             _ => continue,
         };
 
@@ -1455,27 +1572,44 @@ async fn fetch_sitemap(
                         CandidateKind::Skip => continue,
                         CandidateKind::DocumentLeaf(norm, kind) => {
                             if options.respect_robots
-                                && !ctx.robots.is_allowed(ctx.robots_client(), &url).await
+                                && !ctx
+                                    .robots
+                                    .is_allowed_with_policy(
+                                        ctx.robots_client(),
+                                        &url,
+                                        options.public_only,
+                                    )
+                                    .await
                             {
                                 continue;
                             }
-                            record_document_leaf(
-                                &mut seen_leaves,
-                                &mut document_leaves,
-                                &parsed_url,
+                            leaves.record(
                                 norm,
-                                &sitemap_url,
-                                kind,
-                                None,
-                                0,
+                                DiscoveredDocumentLeaf {
+                                    url: parsed_url.into(),
+                                    parent_url: sitemap_url.clone(),
+                                    kind,
+                                    title: None,
+                                    depth: 0,
+                                },
                             );
                         }
                         CandidateKind::Page(norm) => {
-                            if page_urls.len() >= limit || seen_pages.contains(&norm) {
+                            if page_urls.len() >= limit
+                                || listed_urls.contains(&norm)
+                                || seen_pages.contains(&norm)
+                            {
                                 continue;
                             }
                             if options.respect_robots
-                                && !ctx.robots.is_allowed(ctx.robots_client(), &url).await
+                                && !ctx
+                                    .robots
+                                    .is_allowed_with_policy(
+                                        ctx.robots_client(),
+                                        &url,
+                                        options.public_only,
+                                    )
+                                    .await
                             {
                                 continue;
                             }
@@ -1490,9 +1624,55 @@ async fn fetch_sitemap(
 
     SitemapDiscovery {
         page_urls,
-        document_leaves,
         sitemaps_fetched,
     }
+}
+
+async fn get_sitemap(
+    ctx: &RuntimeContext,
+    mut url: Url,
+    policy: &DiscoveryPolicy<'_>,
+    public_only: bool,
+) -> Option<crate::transport::HttpResponse> {
+    let pinned = policy.authorized_seed_origin.is_some();
+    let options = crate::transport::RequestHeaderOptions {
+        public_only,
+        disable_redirects: pinned,
+        ..Default::default()
+    };
+    let client = ctx.robots_client();
+    let deadline = tokio::time::Instant::now() + client.default_timeout();
+    for _ in 0..=10 {
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || (pinned && !policy.allows_origin(&url))
+        {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let response = client
+            .get_with_request_options(
+                url.as_str(),
+                remaining,
+                crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+                &options,
+            )
+            .await
+            .ok()?;
+        if !pinned || !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Some(response);
+        }
+        let next = url.join(response.location_header.as_deref()?).ok()?;
+        if !crate::policy::is_safe_redirect_url(&url, &next) {
+            return None;
+        }
+        url = next;
+    }
+    None
 }
 
 fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String> {

@@ -723,6 +723,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 request_url: "https://cas.example.com/doc".to_string(),
                 final_url: "https://cas.example.com/doc".to_string(),
                 extract_base_url: None,
+                navigational_links: None,
                 status_code: 200,
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
@@ -754,6 +755,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 request_url: "https://cas.example.com/doc".to_string(),
                 final_url: "https://cas.example.com/doc".to_string(),
                 extract_base_url: None,
+                navigational_links: None,
                 status_code: 200,
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
@@ -799,6 +801,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                     request_url: "https://cas.example.com/doc".to_string(),
                     final_url: "https://cas.example.com/doc".to_string(),
                     extract_base_url: None,
+                    navigational_links: None,
                     status_code: 200,
                     content_type: Some("text/html".to_string()),
                     strategy: "reqwest".to_string(),
@@ -856,6 +859,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 request_url: "https://cas.example.com/header-light".to_string(),
                 final_url: "https://cas.example.com/header-light".to_string(),
                 extract_base_url: None,
+                navigational_links: None,
                 status_code: 200,
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
@@ -910,6 +914,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 request_url: "https://cas.example.com/max-ttl-cap".to_string(),
                 final_url: "https://cas.example.com/max-ttl-cap".to_string(),
                 extract_base_url: None,
+                navigational_links: None,
                 status_code: 200,
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
@@ -1299,6 +1304,36 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
     assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 1);
     assert_eq!(mirror_md_hits.load(Ordering::SeqCst), 1);
 
+    let mirror_url = format!("{base}/mirror-index");
+    let warm_crawl = |context| {
+        crawl(
+            context,
+            &mirror_url,
+            CrawlOptions {
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+    };
+    let warm = warm_crawl(&ctx).await.unwrap();
+    assert!(warm.pages[0].cached);
+    assert_eq!(
+        warm.pages.iter().map(|page| &page.url).collect::<Vec<_>>(),
+        mirror_crawl
+            .pages
+            .iter()
+            .map(|page| &page.url)
+            .collect::<Vec<_>>()
+    );
+    let fetch_first_dir = HermeticStateDir::new();
+    let fetch_first = cache_ctx(&fetch_first_dir);
+    fetch_document(&fetch_first, &mirror_url, &FetchOptions::default())
+        .await
+        .unwrap();
+    let warm = warm_crawl(&fetch_first).await.unwrap();
+    assert!(warm.pages[0].cached);
+    assert_eq!(warm.pages[1].url, format!("{base}/nav-only-child"));
+
     server.abort();
 }
 
@@ -1477,11 +1512,9 @@ async fn wave3_crawl_cache_inverse_security_guards() {
     assert_eq!(rg_crawl.pages.len(), 1);
     assert_eq!(robots_target_hits.load(Ordering::SeqCst), 1);
 
-    drop(ctx);
     disallow_robots.store(true, Ordering::SeqCst);
-    let ctx2 = cache_ctx(&dir);
     let blocked = fetch_document(
-        &ctx2,
+        &ctx,
         &format!("{base}/robots-guarded"),
         &FetchOptions {
             respect_robots: true,

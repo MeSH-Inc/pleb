@@ -1589,3 +1589,74 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
     server_task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state_dir = hermetic_dir("mcp-exploration");
+    for allow_local in [false, true] {
+        let context = Arc::new(
+            RuntimeContext::new(RuntimeConfig {
+                state_dir: state_dir.clone(),
+                use_daemon: false,
+                allow_local_mcp_batch_for_tests: allow_local,
+                no_web_bot_auth: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (mut client_out, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_in) = tokio::io::duplex(4096);
+        let task = tokio::spawn(serve_io(context, BufReader::new(server_in), server_out));
+        let mut reader = BufReader::new(client_in);
+
+        for tool in ["pleb_crawl", "pleb_map"] {
+            let mut urls = vec![format!("http://user:password@{address}/docs")];
+            if !allow_local {
+                urls.push(format!("http://{address}/docs"));
+            }
+            for url in urls {
+                let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":tool,"arguments":{"url":url}}});
+                client_out
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let response: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(response["error"]["code"], -32602);
+            }
+        }
+        drop(client_out);
+        task.await.unwrap().unwrap();
+    }
+    let context = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.clone(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let map = pleb::crawl::map(
+        &context,
+        &format!("http://{address}/docs"),
+        pleb::crawl::MapOptions {
+            max_attempts: Some(0),
+            respect_robots: false,
+            public_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(map.urls.is_empty());
+    assert_eq!(map.sitemaps_fetched, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(state_dir).unwrap();
+}

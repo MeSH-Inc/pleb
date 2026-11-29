@@ -1988,21 +1988,25 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_keychain_
     assert_eq!(forced_json["installed"][0]["status"], "installed");
     assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
 
-    // Unmodified older pleb-managed SKILL.md (matching `.pleb-skill.sha256`) auto-updates without --force,
-    // and `pleb status --json` accurately reports `stale`, `up_to_date`, and `modified` states.
-    let prior_skill = "old bundled pleb skill\n";
-    let prior_hash = pleb::fetch::sha256_hex(prior_skill.as_bytes());
+    // Exercise the actual prior release, whose installer wrote no checksum sidecar.
+    let mut prior_skill = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(&include_bytes!("fixtures/pleb-skill-v0.4.1.md.gz")[..]),
+        &mut prior_skill,
+    )
+    .unwrap();
+    let prior_hash = pleb::fetch::sha256_hex(&prior_skill);
+    assert_eq!(
+        prior_hash,
+        "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827"
+    );
     let home_root = TempDir::new();
     let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
     let codex_skill_dir = home_root.path().join(".codex/skills/pleb");
     fs::create_dir_all(&claude_skill_dir).unwrap();
     fs::create_dir_all(&codex_skill_dir).unwrap();
-    fs::write(claude_skill_dir.join("SKILL.md"), prior_skill).unwrap();
-    fs::write(
-        claude_skill_dir.join(".pleb-skill.sha256"),
-        format!("{prior_hash}\n"),
-    )
-    .unwrap();
+    fs::write(claude_skill_dir.join("SKILL.md"), &prior_skill).unwrap();
+    assert!(!claude_skill_dir.join(".pleb-skill.sha256").exists());
     fs::write(codex_skill_dir.join("SKILL.md"), "user edited skill\n").unwrap();
     fs::write(
         codex_skill_dir.join(".pleb-skill.sha256"),
@@ -2574,4 +2578,49 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[tokio::test]
+async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/challenge", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_requests = requests.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = socket.read(&mut request).await.unwrap();
+            let path = String::from_utf8_lossy(&request[..read])
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            server_requests.lock().unwrap().push(path.clone());
+            let (status, body) = if path == "/challenge" {
+                ("403 Forbidden", "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>")
+            } else {
+                ("404 Not Found", "Missing")
+            };
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let dir = TempDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["--no-daemon", "map", "--no-robots", &url])
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(*requests.lock().unwrap(), ["/challenge"]);
+    server.abort();
 }

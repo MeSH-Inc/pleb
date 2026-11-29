@@ -201,17 +201,49 @@ impl RpcError {
     }
 }
 
+fn fit_diagnostic(mut message: String, envelope: impl Fn(&str) -> Value) -> Value {
+    let full = envelope(&message);
+    if json_line_len(&full) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        return full;
+    }
+
+    let mut low = 0;
+    let mut high = message.len().min(MAX_MCP_BATCH_RESPONSE_BYTES) + 1;
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        let cut = crate::extract::floor_char_boundary(&message, mid);
+        if json_line_len(&envelope(&format!("{}…", &message[..cut])))
+            <= MAX_MCP_BATCH_RESPONSE_BYTES
+        {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    message.truncate(crate::extract::floor_char_boundary(&message, low));
+    message.push('…');
+    envelope(&message)
+}
+
 async fn write_json_result<W: AsyncWrite + Unpin>(
     writer: &mut W,
     id: Value,
     result: Value,
 ) -> Result<()> {
-    let resp = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
-    write_json_line(writer, &resp).await
+    let envelope = |result: &Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let mut response = envelope(&result);
+    if result["isError"] == true && json_line_len(&response) > MAX_MCP_BATCH_RESPONSE_BYTES {
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or(""))?;
+        if let Some(message) = payload["error"].as_str().map(str::to_owned) {
+            response = fit_diagnostic(message, |diagnostic| {
+                let mut payload = payload.clone();
+                payload["error"] = json!(diagnostic);
+                envelope(&tool_error(payload))
+            });
+        }
+    }
+    write_json_line(writer, &response).await
 }
 
 async fn write_json_error<W: AsyncWrite + Unpin>(
@@ -220,15 +252,14 @@ async fn write_json_error<W: AsyncWrite + Unpin>(
     code: i64,
     message: impl Into<String>,
 ) -> Result<()> {
-    let resp = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message.into(),
-        },
+    let response = fit_diagnostic(message.into(), |message| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        })
     });
-    write_json_line(writer, &resp).await
+    write_json_line(writer, &response).await
 }
 
 async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) -> Result<()> {
@@ -550,22 +581,7 @@ async fn call_fetch(
                             "'urls[{idx}]' must be a non-empty http or https URL string"
                         ))
                     })?;
-                let parsed = fetch::parse_http_url(raw)
-                    .map_err(|e| RpcError::invalid_params(format!("invalid 'urls[{idx}]': {e}")))?;
-                if !parsed.username().is_empty() || parsed.password().is_some() {
-                    return Err(RpcError::invalid_params(format!(
-                        "'urls[{idx}]' must not contain userinfo credentials"
-                    )));
-                }
-                let host = parsed.host_str().unwrap_or("");
-                if !ctx.config.allow_local_mcp_batch_for_tests
-                    && crate::policy::is_local_or_private_host(host)
-                {
-                    return Err(RpcError::invalid_params(format!(
-                        "'urls[{idx}]' targets a local or private host, which is disallowed in MCP batch mode"
-                    )));
-                }
-                validated.push(parsed.to_string());
+                validated.push(validate_public_seed(ctx, raw, &format!("urls[{idx}]"))?);
             }
             Some(validated)
         }
@@ -915,16 +931,20 @@ fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
     out
 }
 
+fn wire_url(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+}
+
+fn json_line_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len() + 1)
+}
+
 fn serialized_tool_ok_envelope_len(req_id: &Value, text: &str) -> usize {
-    let envelope = json!({
+    json_line_len(&json!({
         "jsonrpc": "2.0",
         "id": req_id,
         "result": tool_ok(text.to_string()),
-    });
-    // Include the trailing NDJSON newline emitted by `write_json_line`.
-    serde_json::to_string(&envelope)
-        .map(|s| s.len().saturating_add(1))
-        .unwrap_or(usize::MAX)
+    }))
 }
 
 fn format_mcp_batch_output(
@@ -1670,32 +1690,41 @@ fn clamp_wire_text_to_envelope(req_id: &Value, text: &str) -> String {
     best
 }
 
-fn slice_markdown_body_for_wire(raw: &str, byte_cap: usize) -> String {
-    if byte_cap >= raw.len() {
-        return raw.to_string();
-    }
-    let mut cut = byte_cap;
-    while cut > 0 && !raw.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    if cut == 0 {
-        return String::new();
-    }
+fn slice_markdown_body_for_wire(
+    raw: &str,
+    byte_cap: usize,
+    origin: crate::extract::SliceOrigin,
+) -> (String, Option<usize>) {
+    let shortened = byte_cap < raw.len();
+    let end = if shortened && origin.source_bytes > 0 {
+        byte_cap.min(origin.prefix_bytes.saturating_add(origin.source_bytes))
+    } else {
+        raw.len().min(byte_cap)
+    };
+    let cut = crate::extract::floor_char_boundary(raw, end);
     let prefix = &raw[..cut];
     let mut tracker = crate::extract::markdown::FenceTracker::default();
     for line in prefix.lines() {
         tracker.step(line);
     }
-    let mut out = String::with_capacity(cut + 64);
-    out.push_str(prefix);
+    let mut out = prefix.to_string();
     if let Some(close_fence) = tracker.closing_fence() {
         if !prefix.ends_with('\n') {
             out.push('\n');
         }
         out.push_str(&close_fence);
     }
-    out.push_str("\n\n[... truncated for 256 KiB MCP wire limit]");
-    out
+    if shortened && cut > 0 {
+        out.push_str("\n\n[... truncated for 256 KiB MCP wire limit]");
+    }
+    let delivered = cut
+        .saturating_sub(origin.prefix_bytes)
+        .min(origin.source_bytes);
+    (
+        out,
+        (shortened && origin.source_bytes > 0)
+            .then(|| origin.start_offset.saturating_add(delivered)),
+    )
 }
 
 fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &str) -> String {
@@ -1709,6 +1738,12 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
         result.output_bytes,
         result.timing_ms
     );
+    if result.omitted_document_leaves > 0 {
+        summary.push_str(&format!(
+            " | Document-Leaves-Omitted: {}",
+            result.omitted_document_leaves
+        ));
+    }
     if !result.failed_pages.is_empty() {
         summary.push_str(&format!(" | Failed: {}", result.failed_pages.len()));
     }
@@ -1730,7 +1765,7 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
     let mut minimal_headers = Vec::with_capacity(total);
     for (idx, page) in result.pages.iter().enumerate() {
         let ordinal = idx + 1;
-        let url_clamped = clamp_meta_field(&page.url, 256);
+        let url = wire_url(&page.url);
         let cached_part = if page.cached { " | Cached: true" } else { "" };
         let outcome_part = if page.content_outcome != ContentOutcome::Complete {
             format!(" | Outcome: {}", page.content_outcome.as_str())
@@ -1746,33 +1781,21 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
             page.depth,
             page.content_bytes
         );
-        let min_hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n{status_line}");
-        let mut hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n");
+        let min_hdr = format!("---\n## [{ordinal}/{total}] {url}\n{status_line}");
+        let mut hdr = format!("---\n## [{ordinal}/{total}] {url}\n");
         if let Some(ref title) = page.title {
             hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
         }
         if let Some(ref repr) = page.representation_url {
-            hdr.push_str(&format!(
-                "Representation-URL: {}\n",
-                clamp_meta_field(repr, 256)
-            ));
+            hdr.push_str(&format!("Representation-URL: {}\n", wire_url(repr)));
         }
         if !page.alias_urls.is_empty() {
-            let aliases: Vec<String> = page
-                .alias_urls
-                .iter()
-                .map(|a| clamp_meta_field(a, 160))
-                .collect();
+            let aliases: Vec<String> = page.alias_urls.iter().map(|a| wire_url(a)).collect();
             hdr.push_str(&format!("Aliases: {}\n", aliases.join(", ")));
         }
         hdr.push_str(&status_line);
         if let Some(ref warning) = page.warning {
             hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
-        }
-        if let Some(next_off) = page.next_offset {
-            hdr.push_str(&format!(
-                "Next-Offset: {next_off} (follow up with pleb_fetch url=\"{url_clamped}\" offset={next_off})\n"
-            ));
         }
         minimal_headers.push(min_hdr);
         full_headers.push(hdr);
@@ -1783,7 +1806,7 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
             out.push_str("## Discovered Document Leaves\n");
             let take_n = result.document_leaves.len().min(max_leaves);
             for leaf in &result.document_leaves[..take_n] {
-                let u = clamp_meta_field(&leaf.url, 256);
+                let u = wire_url(&leaf.url);
                 match leaf.title.as_deref() {
                     Some(title) => out.push_str(&format!(
                         "- [{}] {} — {} (follow up with pleb_fetch)\n",
@@ -1812,7 +1835,7 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
             for fail in &result.failed_pages[..take_n] {
                 out.push_str(&format!(
                     "- {} (kind={}, depth={}): {}\n",
-                    clamp_meta_field(&fail.url, 256),
+                    wire_url(&fail.url),
                     fail.kind,
                     fail.depth,
                     clamp_meta_field(&fail.error, 200)
@@ -1837,15 +1860,23 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
         let shown = total.min(max_pages_shown);
         for (idx, header) in headers.iter().enumerate().take(shown) {
             out.push_str(header);
-            if let Some(cap) = per_body_cap {
-                if cap > 0 && !result.pages[idx].content.is_empty() {
-                    let body = slice_markdown_body_for_wire(&result.pages[idx].content, cap);
-                    if !body.is_empty() {
-                        out.push('\n');
-                        out.push_str(&body);
-                        out.push('\n');
-                    }
-                }
+            let page = &result.pages[idx];
+            let (body, next_offset) = slice_markdown_body_for_wire(
+                &page.content,
+                per_body_cap.unwrap_or(0),
+                page.slice_origin,
+            );
+            if let Some(next_off) = next_offset.or(page.next_offset) {
+                let url = wire_url(&page.url);
+                let extract = crate::crawl::extract_mode_arg(result.extract_mode, " extract=");
+                out.push_str(&format!(
+                    "Next-Offset: {next_off} (follow up with pleb_fetch url=\"{url}\" offset={next_off}{extract})\n"
+                ));
+            }
+            if !body.is_empty() {
+                out.push('\n');
+                out.push_str(&body);
+                out.push('\n');
             }
             out.push('\n');
         }
@@ -1916,13 +1947,7 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
     let mut best_pages = 0usize;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let cand = assemble(
-            &minimal_headers,
-            None,
-            mid,
-            result.document_leaves.len().min(32),
-            result.failed_pages.len().min(32),
-        );
+        let cand = assemble(&minimal_headers, None, mid, 0, 0);
         if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
             best_pages = mid;
             lo = mid + 1;
@@ -1932,13 +1957,7 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
             hi = mid - 1;
         }
     }
-    let fallback = assemble(
-        &minimal_headers,
-        None,
-        best_pages,
-        result.document_leaves.len().min(32),
-        result.failed_pages.len().min(32),
-    );
+    let fallback = assemble(&minimal_headers, None, best_pages, 0, 0);
     clamp_wire_text_to_envelope(req_id, &fallback)
 }
 
@@ -1965,6 +1984,12 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
             result.document_leaves.len()
         ));
     }
+    if result.omitted_document_leaves > 0 {
+        summary.push_str(&format!(
+            " | Document-Leaves-Omitted: {}",
+            result.omitted_document_leaves
+        ));
+    }
     if !result.failed_pages.is_empty() {
         summary.push_str(&format!(" | Failed: {}", result.failed_pages.len()));
     }
@@ -1974,7 +1999,7 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
         let mut out = summary.clone();
         let shown_urls = result.urls.len().min(max_urls);
         for url in &result.urls[..shown_urls] {
-            out.push_str(&format!("- {}\n", clamp_meta_field(url, 512)));
+            out.push_str(&format!("- {}\n", wire_url(url)));
         }
         if shown_urls < result.urls.len() {
             out.push_str(&format!(
@@ -1986,7 +2011,7 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
             out.push_str("\n## Discovered Document Leaves\n");
             let shown_leaves = result.document_leaves.len().min(max_leaves);
             for leaf in &result.document_leaves[..shown_leaves] {
-                let u = clamp_meta_field(&leaf.url, 256);
+                let u = wire_url(&leaf.url);
                 match leaf.title.as_deref() {
                     Some(title) => out.push_str(&format!(
                         "- [{}] {} — {}\n",
@@ -2010,7 +2035,7 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
             for fail in &result.failed_pages[..shown_fails] {
                 out.push_str(&format!(
                     "- {} (kind={}, depth={}): {}\n",
-                    clamp_meta_field(&fail.url, 256),
+                    wire_url(&fail.url),
                     fail.kind,
                     fail.depth,
                     clamp_meta_field(&fail.error, 200)
@@ -2035,28 +2060,52 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
         return full;
     }
 
-    let mut lo = 0usize;
-    let mut hi = result.urls.len();
-    let mut best = None;
-    let leaf_cap = result.document_leaves.len().min(64);
-    let fail_cap = result.failed_pages.len().min(64);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand = assemble(mid, leaf_cap, fail_cap);
-        if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            best = Some(cand);
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
+    let fits =
+        |text: &str| serialized_tool_ok_envelope_len(req_id, text) <= MAX_MCP_BATCH_RESPONSE_BYTES;
+    let url_count = fitting_item_count(result.urls.len(), |count| fits(&assemble(count, 0, 0)));
+    let leaf_count = fitting_item_count(result.document_leaves.len(), |count| {
+        fits(&assemble(url_count, count, 0))
+    });
+    let failure_count = fitting_item_count(result.failed_pages.len(), |count| {
+        fits(&assemble(url_count, leaf_count, count))
+    });
+    assemble(url_count, leaf_count, failure_count)
+}
+
+fn fitting_item_count(maximum: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let mut low = 0;
+    let mut high = maximum + 1;
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            low = mid;
         } else {
-            hi = mid - 1;
+            high = mid;
         }
     }
-    if let Some(found) = best {
-        return found;
+    low
+}
+
+fn validate_public_seed(
+    ctx: &RuntimeContext,
+    raw: &str,
+    parameter: &str,
+) -> std::result::Result<String, RpcError> {
+    let parsed = fetch::parse_http_url(raw)
+        .map_err(|err| RpcError::invalid_params(format!("invalid '{parameter}': {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RpcError::invalid_params(format!(
+            "'{parameter}' must not contain userinfo credentials"
+        )));
     }
-    let minimal = assemble(0, leaf_cap.min(8), fail_cap.min(8));
-    clamp_wire_text_to_envelope(req_id, &minimal)
+    if !ctx.config.allow_local_mcp_batch_for_tests
+        && crate::policy::is_local_or_private_host(parsed.host_str().unwrap_or(""))
+    {
+        return Err(RpcError::invalid_params(format!(
+            "'{parameter}' targets a local or private host, which is disallowed in MCP batch mode"
+        )));
+    }
+    Ok(parsed.into())
 }
 
 async fn call_crawl(
@@ -2064,7 +2113,7 @@ async fn call_crawl(
     req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let url = required_str(args, "url")?;
+    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
     let max_depth = opt_u32_range(args, "depth", 0, 5)?.unwrap_or(2);
     let max_pages = opt_u32_range(args, "max_pages", 1, 50)?.unwrap_or(10);
     let extract_mode =
@@ -2088,6 +2137,7 @@ async fn call_crawl(
         max_output_bytes,
         focus,
         no_cache,
+        public_only: !ctx.config.allow_local_mcp_batch_for_tests,
         include_document_leaves,
         ..Default::default()
     };
@@ -2113,7 +2163,7 @@ async fn call_map(
     req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let url = required_str(args, "url")?;
+    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
     let limit = opt_u32_range(args, "limit", 1, 5000)?.unwrap_or(100);
     let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
@@ -2128,6 +2178,7 @@ async fn call_map(
         path_filter,
         max_attempts,
         no_cache,
+        public_only: !ctx.config.allow_local_mcp_batch_for_tests,
     };
 
     match crawl::map(ctx, &url, opts).await {
@@ -2135,11 +2186,14 @@ async fn call_map(
             let host = crawl::url_host_or_raw(&url);
             Ok(tool_ok(format_mcp_map_output(req_id, &result, &host)))
         }
-        Err(err) => Ok(tool_error(json!({
-            "error": err.to_string(),
-            "kind": "map_error",
-            "exit_code": 1,
-        }))),
+        Err(err) => match err.downcast::<FetchError>() {
+            Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
+            Err(other) => Ok(tool_error(json!({
+                "error": other.to_string(),
+                "kind": "map_error",
+                "exit_code": 1,
+            }))),
+        },
     }
 }
 

@@ -137,12 +137,14 @@ async fn check_cached_robots(
     if !respect_robots {
         return Ok(());
     }
-    for candidate in
-        std::iter::once(entry.final_url.as_str()).chain(entry.extract_base_url.as_deref())
+    let fresh_since = Some(Instant::now());
+    for candidate in std::iter::once(entry.request_url.as_str())
+        .chain(std::iter::once(entry.final_url.as_str()))
+        .chain(entry.extract_base_url.as_deref())
     {
         if !ctx
             .robots
-            .is_allowed_with_policy(ctx.robots_client(), candidate, public_only)
+            .is_allowed_since(ctx.robots_client(), candidate, public_only, fresh_since)
             .await
         {
             let host = url::Url::parse(candidate)
@@ -181,7 +183,12 @@ fn cached_entry_to_acquired_page(
         imperative_tools: Vec::new(),
         capture_meta: Default::default(),
         pending_pdf_cache: None,
-        navigational_links: Vec::new(),
+        navigational_links: entry
+            .navigational_links
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(url, title)| Some((url::Url::parse(&url).ok()?, title)))
+            .collect(),
     }
 }
 
@@ -204,6 +211,7 @@ fn can_admit_final_urls(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn try_fetch_raw_source(
     ctx: &RuntimeContext,
     original_url: &str,
@@ -212,7 +220,17 @@ pub(super) async fn try_fetch_raw_source(
     options: &FetchOptions,
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
+    mut discovered_links: Option<&mut super::NavigationLinks>,
 ) -> std::result::Result<Option<FetchOutput>, FetchError> {
+    let mut discover = |body: &str, content_type: Option<&str>| {
+        if let Some(links) = discovered_links.as_deref_mut() {
+            if matches!(candidate.kind, RawSourceKind::Markdown)
+                || is_markdown_content_type(content_type)
+            {
+                *links = super::extract_markdown_links_with_titles(body, effective_url);
+            }
+        }
+    };
     // Spec §4.1: skip off-origin raw-source rewrites before any network I/O.
     if let Some(auth_origin) = authorized_origin {
         if CanonicalOrigin::from_url(&candidate.raw_url).ok().as_ref() != Some(auth_origin) {
@@ -286,6 +304,7 @@ pub(super) async fn try_fetch_raw_source(
                         &entry.body,
                         entry.content_type.as_deref(),
                     );
+                    discover(&body, entry.content_type.as_deref());
                     let raw_final_url = url::Url::parse(&entry.final_url)
                         .unwrap_or_else(|_| candidate.raw_url.clone());
                     let extracted = match candidate.kind {
@@ -314,8 +333,8 @@ pub(super) async fn try_fetch_raw_source(
                     let content_bytes = extracted.content.len();
                     return Ok(Some(FetchOutput {
                         url: original_url.to_string(),
-                        final_url: entry.final_url,
-                        representation_url: None,
+                        final_url: effective_url.to_string(),
+                        representation_url: Some(entry.final_url),
                         status_code: entry.status_code,
                         content_type: entry.content_type,
                         title: extracted.title.or_else(|| Some(candidate.filename.clone())),
@@ -421,6 +440,7 @@ pub(super) async fn try_fetch_raw_source(
                             &refreshed.body,
                             refreshed.content_type.as_deref(),
                         );
+                        discover(&body, refreshed.content_type.as_deref());
                         let raw_final_url = url::Url::parse(&refreshed.final_url)
                             .unwrap_or_else(|_| candidate.raw_url.clone());
                         let extracted = match candidate.kind {
@@ -449,8 +469,8 @@ pub(super) async fn try_fetch_raw_source(
                         let content_bytes = extracted.content.len();
                         return Ok(Some(FetchOutput {
                             url: original_url.to_string(),
-                            final_url: refreshed.final_url,
-                            representation_url: None,
+                            final_url: effective_url.to_string(),
+                            representation_url: Some(refreshed.final_url),
                             status_code: 200,
                             content_type: refreshed.content_type,
                             title: extracted.title.or_else(|| Some(candidate.filename.clone())),
@@ -549,6 +569,7 @@ pub(super) async fn try_fetch_raw_source(
                             request_url: candidate.raw_url.to_string(),
                             final_url: resp.final_url.clone(),
                             extract_base_url: None,
+                            navigational_links: None,
                             status_code: resp.status,
                             content_type: resp.content_type.clone(),
                             strategy: "raw_source".to_string(),
@@ -575,6 +596,7 @@ pub(super) async fn try_fetch_raw_source(
     }
 
     let body = resp.text();
+    discover(&body, resp.content_type.as_deref());
     let raw_final_url =
         url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.raw_url.clone());
     let extracted = match candidate.kind {
@@ -604,8 +626,8 @@ pub(super) async fn try_fetch_raw_source(
     let content_bytes = extracted.content.len();
     Ok(Some(FetchOutput {
         url: original_url.to_string(),
-        final_url: resp.final_url,
-        representation_url: None,
+        final_url: effective_url.to_string(),
+        representation_url: Some(resp.final_url),
         status_code: resp.status,
         content_type: resp.content_type,
         title: extracted.title.or_else(|| Some(candidate.filename.clone())),
@@ -1035,7 +1057,11 @@ pub(super) async fn acquire_page(
         let (lookup, gen) = ctx.page_cache.lookup_with_generation(key_hex, now);
         cache_gen = Some(gen);
         match lookup {
-            crate::policy::PageCacheLookup::Fresh(entry) => {
+            crate::policy::PageCacheLookup::Fresh(entry)
+                if !collect_links
+                    || entry.strategy != "markdown_mirror"
+                    || entry.navigational_links.is_some() =>
+            {
                 check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
                 let entry_limit = crate::transport::effective_response_body_limit(
                     crate::transport::BodySizeLimits {
@@ -1053,11 +1079,15 @@ pub(super) async fn acquire_page(
                 }
                 return Ok(cached_entry_to_acquired_page(entry));
             }
-            crate::policy::PageCacheLookup::Stale(entry) => {
+            crate::policy::PageCacheLookup::Stale(entry)
+                if !collect_links
+                    || entry.strategy != "markdown_mirror"
+                    || entry.navigational_links.is_some() =>
+            {
                 check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
                 stale_entry = Some(entry);
             }
-            crate::policy::PageCacheLookup::Miss => {}
+            _ => {}
         }
     }
 
@@ -1349,8 +1379,6 @@ pub(super) async fn acquire_page(
                                     limit_bytes: entry_limit,
                                 });
                             }
-                            check_cached_robots(ctx, &refreshed, host, respect_robots, public_only)
-                                .await?;
                             return Ok(cached_entry_to_acquired_page(refreshed));
                         }
                     }
@@ -1612,6 +1640,7 @@ pub(super) async fn acquire_page(
                                content_type: Option<String>,
                                strategy: &str,
                                parsed,
+                               navigational_links: Vec<(url::Url, Option<String>)>,
                                admit_evidence: &crate::transport::HttpCacheEvidence|
      -> AcquiredPage {
         if !skip_cache_admit {
@@ -1635,6 +1664,12 @@ pub(super) async fn acquire_page(
                                 request_url: url_str.to_string(),
                                 final_url: final_url.clone(),
                                 extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
+                                navigational_links: (strategy == "markdown_mirror").then(|| {
+                                    navigational_links
+                                        .iter()
+                                        .map(|(url, title)| (url.to_string(), title.clone()))
+                                        .collect()
+                                }),
                                 status_code: status,
                                 content_type: content_type.clone(),
                                 strategy: strategy.to_string(),
@@ -1681,7 +1716,7 @@ pub(super) async fn acquire_page(
             imperative_tools: Vec::new(),
             capture_meta: Default::default(),
             pending_pdf_cache: None,
-            navigational_links: Vec::new(),
+            navigational_links,
         }
     };
 
@@ -1698,6 +1733,7 @@ pub(super) async fn acquire_page(
                     content_type,
                     "markdown_negotiated",
                     None,
+                    Vec::new(),
                     &cache_evidence,
                 ));
             }
@@ -1724,31 +1760,34 @@ pub(super) async fn acquire_page(
                 )
                 .await?
                 {
-                    let nav_links = if collect_links {
-                        let nav_base =
-                            url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
-                        parsed_html
-                            .get_or_insert_with(|| ParsedHtml::parse(&body))
-                            .links_with_titles(&nav_base)
-                    } else {
-                        Vec::new()
-                    };
+                    let nav_base = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+                    let mut nav_bytes = 0;
+                    let nav_links = parsed_html
+                        .get_or_insert_with(|| ParsedHtml::parse(&body))
+                        .links_with_titles(&nav_base)
+                        .into_iter()
+                        .take(256)
+                        .take_while(|(url, title)| {
+                            nav_bytes += serde_json::to_vec(&(url.as_str(), title))
+                                .map_or(32 * 1024, |link| link.len() + 1);
+                            nav_bytes <= 32 * 1024
+                        })
+                        .collect();
                     // Propagate ALL hop disqualifications (Set-Cookie, private, no-store,
                     // unsupported Vary, incomplete evidence) from the initial HTML hop into mirror cache admission.
                     mirror_evidence.had_set_cookie_any_hop |= cache_evidence.had_set_cookie_any_hop;
                     mirror_evidence.disqualified_any_hop |=
                         crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
-                    let mut mirror_page = record_network_page(
+                    return Ok(record_network_page(
                         mirror_body,
                         final_url,
                         Some(mirror_base_url),
                         mirror_content_type.or_else(|| Some("text/markdown".to_string())),
                         "markdown_mirror",
                         None,
+                        nav_links,
                         &mirror_evidence,
-                    );
-                    mirror_page.navigational_links = nav_links;
-                    return Ok(mirror_page);
+                    ));
                 }
             }
 
@@ -1759,6 +1798,7 @@ pub(super) async fn acquire_page(
                 content_type,
                 network_strategy,
                 parsed_html,
+                Vec::new(),
                 &cache_evidence,
             ))
         }

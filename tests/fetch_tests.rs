@@ -3590,12 +3590,15 @@ struct MultiPageDocsFixture {
     origin_hits: Arc<AtomicUsize>,
     pdf_hits: Arc<AtomicUsize>,
     csv_hits: Arc<AtomicUsize>,
+    completed_aliases: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixture {
     let origin_hits = Arc::new(AtomicUsize::new(0));
     let pdf_hits = Arc::new(AtomicUsize::new(0));
     let csv_hits = Arc::new(AtomicUsize::new(0));
+    let completed_aliases = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_completions = Arc::clone(&completed_aliases);
 
     let canonical_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let canonical_base = format!("http://{}", canonical_listener.local_addr().unwrap());
@@ -3631,6 +3634,7 @@ async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixtu
             let pdf_c = Arc::clone(&pdf_hits_srv);
             let csv_c = Arc::clone(&csv_hits_srv);
             let long_doc = Arc::clone(&long_sections);
+            let completions = Arc::clone(&server_completions);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -3646,10 +3650,10 @@ async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixtu
                 hits.fetch_add(1, Ordering::SeqCst);
 
                 let delay_ms = match (path, invert_delays) {
-                    ("/docs/alias-one", false) => 120,
+                    ("/docs/alias-one", false) => 350,
                     ("/docs/alias-one", true) => 5,
                     ("/docs/alias-two", false) => 60,
-                    ("/docs/alias-two", true) => 90,
+                    ("/docs/alias-two", true) => 350,
                     ("/docs/dataset?view=prod", false) => 20,
                     ("/docs/dataset?view=prod", true) => 130,
                     ("/docs/dataset?view=staging", false) => 5,
@@ -3737,7 +3741,10 @@ async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixtu
                     }
                     _ => http_response("404 Not Found", "text/plain", b"missing"),
                 };
-                let _ = socket.write_all(&resp).await;
+                let completed = socket.write_all(&resp).await.is_ok();
+                if completed && matches!(path, "/docs/alias-one" | "/docs/alias-two") {
+                    completions.lock().unwrap().push(path.to_string());
+                }
             });
         }
     });
@@ -3769,6 +3776,7 @@ async fn spawn_multipage_docs_fixture(invert_delays: bool) -> MultiPageDocsFixtu
         origin_hits,
         pdf_hits,
         csv_hits,
+        completed_aliases,
     }
 }
 
@@ -3779,6 +3787,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
 
     let run_crawl_and_map = |fixture: &MultiPageDocsFixture| {
         let seed_url = fixture.seed_url.clone();
+        let completed_aliases = Arc::clone(&fixture.completed_aliases);
         async move {
             let state_dir = temp_state_dir();
             let ctx = RuntimeContext::new(RuntimeConfig {
@@ -3804,6 +3813,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
             .await
             .unwrap();
 
+            let crawl_completion_order = completed_aliases.lock().unwrap().clone();
             let map_res = map(
                 &ctx,
                 &seed_url,
@@ -3818,12 +3828,15 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
             .await
             .unwrap();
 
-            (crawl_res, map_res)
+            (crawl_res, map_res, crawl_completion_order)
         }
     };
 
-    let (crawl_a, map_a) = run_crawl_and_map(&normal).await;
-    let (crawl_b, map_b) = run_crawl_and_map(&inverted).await;
+    let (crawl_a, map_a, order_a) = run_crawl_and_map(&normal).await;
+    let (crawl_b, map_b, order_b) = run_crawl_and_map(&inverted).await;
+
+    assert_eq!(order_a, ["/docs/alias-two", "/docs/alias-one"]);
+    assert_eq!(order_b, ["/docs/alias-one", "/docs/alias-two"]);
 
     // Zero PDF or CSV body downloads during inventory crawl + map.
     assert_eq!(normal.pdf_hits.load(Ordering::SeqCst), 0);
@@ -4016,6 +4029,8 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
                           <a href=\"/ok-3\">Three</a><a href=\"/ok-4\">Four</a>\
                           </main></body></html>",
                     ),
+                    "/boundary" => http_response("200 OK", "text/html", b"<main><p>Boundary seed evidence.</p><a href='/large'>Large</a><a href='/ok-2'>Sibling</a></main>"),
+                    "/large" => http_response("200 OK", "text/html", format!("<main><p>{}</p></main>", "Boundary child evidence. ".repeat(500)).as_bytes()),
                     "/ok-1" | "/ok-2" | "/ok-3" | "/ok-4" => http_response(
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -4167,17 +4182,36 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
         crawl_out_cap.stop_reason,
         TraversalStopReason::OutputBudgetReached
     );
+    let boundary = crawl(
+        &ctx,
+        &format!("{base}/boundary"),
+        CrawlOptions {
+            max_output_bytes: Some(2000),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(boundary.pages.len(), 2);
+    assert!(boundary.pages[1].truncated);
+    assert!(boundary.pages[1].next_offset.is_some());
+    assert!(boundary.output_bytes <= 2000);
+    assert_eq!(boundary.remaining_frontier, 1);
 }
 
 #[tokio::test]
 async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     let foreign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let foreign_base = format!("http://{}", foreign_listener.local_addr().unwrap());
+    let foreign_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&foreign_hits);
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = foreign_listener.accept().await else {
                 break;
             };
+            hits.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await;
@@ -4195,19 +4229,39 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     let seed_port = seed_listener.local_addr().unwrap().port();
     let seed_base = format!("http://localhost:{seed_port}");
     let redirect_target = format!("{foreign_base}/landing");
+    let sitemap_redirect = format!(
+        "http://localhost:{}/sitemap.xml",
+        foreign_base.rsplit(':').next().unwrap()
+    );
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = seed_listener.accept().await else {
                 break;
             };
             let loc = redirect_target.clone();
+            let sitemap_redirect = sitemap_redirect.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
+                let read = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let response = match path {
+                    "/sitemap-seed" => http_response(
+                        "200 OK",
+                        "text/html",
+                        b"<main>Authenticated sitemap seed</main>",
+                    ),
+                    "/robots.txt" => http_response("404 Not Found", "text/plain", b"missing"),
+                    _ => {
+                        let target = match path {
+                            "/sitemap.xml" => "/sitemap-redirect",
+                            "/sitemap-redirect" => &sitemap_redirect,
+                            _ => &loc,
+                        };
+                        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+                    }
+                };
+                let _ = socket.write_all(&response).await;
             });
         }
     });
@@ -4256,4 +4310,153 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     assert_eq!(res.failed_pages[0].url, seed_base);
     assert!(!res.failed_pages[0].url.contains("private-secret-path"));
     assert!(!res.failed_pages[0].url.contains("token=leaked"));
+    let sitemap = map(
+        &ctx,
+        &format!("{seed_base}/sitemap-seed"),
+        MapOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sitemap.urls, [format!("{seed_base}/sitemap-seed")]);
+    assert_eq!(sitemap.sitemaps_fetched, 1);
+    assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
+    let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign_url = format!("http://{}/docs/landing", foreign.local_addr().unwrap());
+    let foreign_server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = foreign.accept().await {
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let _ = socket
+                .write_all(&http_response(
+                    "200 OK",
+                    "text/html",
+                    b"<main>Foreign content</main>",
+                ))
+                .await;
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sitemap_base = base.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let foreign_url = foreign_url.clone();
+            let base = sitemap_base.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split_ascii_whitespace().nth(1).unwrap_or("");
+                let redirect = |location: &str| {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+                };
+                let html = |body: &str| http_response("200 OK", "text/html", body.as_bytes());
+                let response = match path {
+                    "/docs/" => html("<main><a href='/docs/child-origin'>Origin</a><a href='/docs/child-path'>Path</a><a href='/docs/child-leaf'>Leaf</a><a href='/docs/child-static'>Static</a></main>"),
+                    "/docs/child-origin" => redirect(&foreign_url),
+                    "/docs/child-path" => redirect("/outside"),
+                    "/docs/child-leaf" => redirect("/docs/report.pdf"),
+                    "/docs/child-static" => redirect("/docs/logo.png"),
+                    "/outside" | "/docs/report.pdf" | "/docs/logo.png" => html("<main>Redirected evidence</main>"),
+                    "/leaves" => html(&format!("<main>{}</main>", (0..160).map(|index| format!("<a href='/leaf-{index}.pdf?query={}'>PDF {index}</a>", "x".repeat(800))).collect::<String>())),
+                    "/seed" => html("<main><a href='/guide'>Guide</a></main>"),
+                    "/linkless" => html("<main>Linkless seed evidence</main>"),
+                    "/guide" => html("<main><a href='/api'>API</a></main>"),
+                    "/api" => html("<main>Endpoint evidence</main>"),
+                    "/sitemap.xml" => http_response("200 OK", "application/xml",
+                        format!("<urlset><url><loc>{base}/linkless</loc></url><url><loc>{base}/guide</loc></url></urlset>").as_bytes()),
+                    _ => http_response("404 Not Found", "text/plain", b"missing"),
+                };
+                socket.write_all(&response).await.unwrap();
+            });
+        }
+    });
+    let dir = temp_state_dir();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+        use_daemon: false,
+        allow_local_page_cache_for_tests: true,
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for _ in 0..2 {
+        let result = crawl(
+            &ctx,
+            &format!("{base}/docs/"),
+            CrawlOptions {
+                respect_robots: false,
+                path_filter: Some("/docs/".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.pages.len(), 1);
+        assert!(result.failed_pages.is_empty());
+        assert_eq!(result.document_leaves.len(), 1);
+        assert_eq!(
+            result.document_leaves[0].url,
+            format!("{base}/docs/report.pdf")
+        );
+    }
+
+    let result = crawl(
+        &ctx,
+        &format!("{base}/leaves"),
+        CrawlOptions {
+            max_depth: 0,
+            max_discovered_urls: Some(130),
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.document_leaves.len(), 130);
+    assert_eq!(result.omitted_document_leaves, 30);
+    let report = pleb::crawl::format_crawl_output(&result, "localhost");
+    assert!(report.len() <= 100_000);
+    assert!(report.contains("30 document leaves omitted at discovery"));
+
+    let mapped = map(&ctx, &format!("{base}/seed"), MapOptions::default())
+        .await
+        .unwrap();
+    assert!(mapped.urls.contains(&format!("{base}/api")));
+    let limited = map(
+        &ctx,
+        &format!("{base}/linkless"),
+        MapOptions {
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        limited.urls,
+        [format!("{base}/guide"), format!("{base}/linkless")]
+    );
+    let leaves = map(
+        &ctx,
+        &format!("{base}/leaves"),
+        MapOptions {
+            limit: 3,
+            use_sitemap: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(leaves.document_leaves.len(), 3);
+    assert_eq!(leaves.omitted_document_leaves, 157);
+
+    server.abort();
+    foreign_server.abort();
 }

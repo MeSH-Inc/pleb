@@ -970,6 +970,7 @@ async fn fetch_navigated_with_links(
 
     if options.apply_rewrites && effective_source_mode != SourceMode::None {
         if let Some(candidate) = resolve_raw_source_candidate(&effective) {
+            let mut discovered_links_with_titles = Vec::new();
             if let Some(output) = try_fetch_raw_source(
                 ctx,
                 url,
@@ -978,20 +979,10 @@ async fn fetch_navigated_with_links(
                 options,
                 authorized_origin.as_ref(),
                 start,
+                collect_links.then_some(&mut discovered_links_with_titles),
             )
             .await?
             {
-                let discovered_links_with_titles = if collect_links {
-                    let base = output
-                        .representation_url
-                        .as_deref()
-                        .and_then(|u| url::Url::parse(u).ok())
-                        .or_else(|| url::Url::parse(&output.final_url).ok());
-                    base.map(|b| extract_markdown_links_with_titles(&output.content, &b))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 let discovered_links = discovered_links_with_titles
                     .iter()
                     .map(|(u, _)| u.clone())
@@ -1099,6 +1090,7 @@ async fn extract_and_finalize_page_with_links(
                             request_url: commit.request_url.clone(),
                             final_url: page.final_url.clone(),
                             extract_base_url: None,
+                            navigational_links: None,
                             status_code: page.status_code,
                             content_type: Some("application/pdf".to_string()),
                             strategy: page.strategy.clone(),
@@ -1166,7 +1158,7 @@ async fn extract_and_finalize_page_with_links(
     let extract_url = page.extract_base_url.as_ref().unwrap_or(&final_url_parsed);
     let mut decoded_body_cache: Option<String> = None;
     let discovered_links_with_titles = if collect_links {
-        if !page.navigational_links.is_empty() {
+        if page.strategy == "markdown_mirror" {
             std::mem::take(&mut page.navigational_links)
         } else if extract::is_html_content_type(page.content_type.as_deref()) {
             let body_text = decoded_body_cache.get_or_insert_with(|| {
@@ -1407,77 +1399,30 @@ async fn extract_and_finalize_page_with_links(
     })
 }
 
-/// Extracts fence-aware inline `[label](href)` links from Markdown representations
-/// (used for `markdown_negotiated` and cached `markdown_mirror` hits).
-fn extract_markdown_links_with_titles(
-    markdown: &str,
-    base: &url::Url,
-) -> Vec<(url::Url, Option<String>)> {
+type NavigationLinks = Vec<(url::Url, Option<String>)>;
+
+/// Extract fence-aware navigation links from a Markdown representation.
+fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> NavigationLinks {
+    use crate::extract::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
+
     let mut links = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut open_fence: Option<(char, usize)> = None;
-
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if let Some((fc, fl)) = open_fence {
-            let t = line.trim();
-            if t.len() >= fl && t.chars().all(|c| c == fc) {
-                open_fence = None;
-            }
-            continue;
+    crate::extract::native_markdown::visit_inline_links(markdown, |label, href| {
+        if href.is_empty() || href.starts_with('#') {
+            return;
         }
-        if let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
-            let fl = trimmed.chars().take_while(|&c| c == fc).count();
-            if fl >= 3 {
-                open_fence = Some((fc, fl));
-                continue;
-            }
+        let ResolvedUrl::Resolved(cleaned) = resolve_and_clean_url(href, base) else {
+            return;
+        };
+        let Ok(url) = url::Url::parse(&cleaned) else {
+            return;
+        };
+        if matches!(url.scheme(), "http" | "https") && seen.insert(normalize_crawl_url(&url)) {
+            let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = (!label.is_empty()).then(|| label.chars().take(120).collect());
+            links.push((url, title));
         }
-
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
-                if let Some(close_bracket_rel) = line[i + 1..].find("](") {
-                    let label_end = i + 1 + close_bracket_rel;
-                    let href_start = label_end + 2;
-                    if let Some(close_paren_rel) = line[href_start..].find(')') {
-                        let href_end = href_start + close_paren_rel;
-                        let raw_href = line[href_start..href_end]
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("")
-                            .trim_matches(|c| c == '<' || c == '>');
-                        if !raw_href.is_empty() && !raw_href.starts_with('#') {
-                            if let crate::extract::url::ResolvedUrl::Resolved(cleaned) =
-                                crate::extract::url::resolve_and_clean_url(raw_href, base)
-                            {
-                                if let Ok(resolved) = url::Url::parse(&cleaned) {
-                                    if matches!(resolved.scheme(), "http" | "https") {
-                                        let norm =
-                                            crate::extract::url::normalize_crawl_url(&resolved);
-                                        if seen.insert(norm) {
-                                            let collapsed: String = line[i + 1..label_end]
-                                                .split_whitespace()
-                                                .collect::<Vec<_>>()
-                                                .join(" ");
-                                            let title = (!collapsed.is_empty())
-                                                .then(|| collapsed.chars().take(120).collect());
-                                            links.push((resolved, title));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        i = href_end + 1;
-                        continue;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-
+    });
     links
 }
 
@@ -1817,7 +1762,12 @@ mod tests {
                         "/README.md" => (
                             "200 OK",
                             "text/plain; charset=utf-8",
-                            b"# Raw Readme\n\nHello raw. [Install](README-FULL.md#installation)\n\n![Arch](docs/arch.png)",
+                            concat!("# Raw Readme\n\nHello raw. [Install](README-FULL.md#installation)\n\n![Arch](docs/arch.png)\n\n",
+                                "README paragraph longer than the map projection bound. README paragraph longer than the map projection bound. ",
+                                "README paragraph longer than the map projection bound. README paragraph longer than the map projection bound. ",
+                                "README paragraph longer than the map projection bound.\n\n",
+                                "`[inline code](/not-a-link)` [Balanced Guide](/docs/f(x))\n"
+                            ).as_bytes(),
                         ),
                         "/lib.rs" => (
                             "200 OK",
@@ -1876,6 +1826,7 @@ mod tests {
             &opts,
             None,
             Instant::now(),
+            None,
         )
         .await
         .unwrap()
@@ -1886,6 +1837,40 @@ mod tests {
             .content
             .contains("https://github.com/org/repo/blob/main/README-FULL.md#installation"));
         assert!(md_out.content.contains(&format!("{base}/docs/arch.png")));
+
+        let mut navigation = Vec::new();
+        let projected = try_fetch_raw_source(
+            &ctx,
+            effective.as_str(),
+            &effective,
+            &md_cand,
+            &FetchOptions {
+                extract: ExtractOptions {
+                    max_bytes: Some(256),
+                    ..Default::default()
+                },
+                ..opts.clone()
+            },
+            None,
+            Instant::now(),
+            Some(&mut navigation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(projected.final_url, effective.as_str());
+        assert_eq!(
+            projected.representation_url.as_deref(),
+            Some(md_cand.raw_url.as_str())
+        );
+        assert!(!projected.content.contains("Balanced Guide"));
+        assert!(navigation
+            .iter()
+            .any(|(url, label)| url.path() == "/docs/f(x)"
+                && label.as_deref() == Some("Balanced Guide")));
+        assert!(!navigation
+            .iter()
+            .any(|(url, _)| url.path() == "/not-a-link"));
 
         // 2. Code raw source succeeds with strategy == "raw_source".
         let rs_cand = RawSourceCandidate {
@@ -1903,6 +1888,7 @@ mod tests {
             &opts,
             None,
             Instant::now(),
+            None,
         )
         .await
         .unwrap()
@@ -1926,7 +1912,8 @@ mod tests {
             &missing_cand,
             &opts,
             None,
-            Instant::now()
+            Instant::now(),
+            None,
         )
         .await
         .unwrap()
@@ -1945,7 +1932,8 @@ mod tests {
             &bin_cand,
             &opts,
             None,
-            Instant::now()
+            Instant::now(),
+            None,
         )
         .await
         .unwrap()
@@ -1963,7 +1951,8 @@ mod tests {
             &rs_cand,
             &robots_opts,
             None,
-            Instant::now()
+            Instant::now(),
+            None,
         )
         .await
         .unwrap()
