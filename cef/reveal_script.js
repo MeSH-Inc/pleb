@@ -516,6 +516,35 @@ async function __plebRevealAndScroll(cfg) {
 
   if (mode === "tabs" || mode === "all") {
     var tablists = document.querySelectorAll ? document.querySelectorAll('[role="tablist"]') : [];
+    // On SSR pages that progressively hydrate tabbars (e.g. Sandpack/Next.js
+    // starting with `visibility: hidden`), wait briefly if landmark tablists
+    // exist in the DOM but none have become visible yet.
+    var hasLandmarkTl = false;
+    var hasVisibleTl = false;
+    for (var wi = 0; wi < tablists.length; wi++) {
+      if (isInLandmarkScope(tablists[wi], landmarks)) {
+        hasLandmarkTl = true;
+        if (isVisibleControl(tablists[wi])) { hasVisibleTl = true; break; }
+      }
+    }
+    if (hasLandmarkTl && !hasVisibleTl) {
+      var hydrateDeadline = Math.min(deadline - 200, Date.now() + 2000);
+      while (Date.now() < hydrateDeadline && !didNavigate() && !isChallenge()) {
+        await sleep(80);
+        tablists = document.querySelectorAll ? document.querySelectorAll('[role="tablist"]') : [];
+        for (var wj = 0; wj < tablists.length; wj++) {
+          if (isInLandmarkScope(tablists[wj], landmarks) && isVisibleControl(tablists[wj])) {
+            hasVisibleTl = true;
+            break;
+          }
+        }
+        if (hasVisibleTl) {
+          await waitSettle(150, 800);
+          tablists = document.querySelectorAll ? document.querySelectorAll('[role="tablist"]') : [];
+          break;
+        }
+      }
+    }
     for (var ti = 0; ti < tablists.length; ti++) {
       if (Date.now() >= deadline - 150) { out.reveal_capped = true; break; }
       var tl = tablists[ti];
