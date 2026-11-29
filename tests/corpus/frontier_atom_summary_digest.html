@@ -1,0 +1,27 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://systems.example.org/atom.xml","status_code":200,"content_type":"application/atom+xml","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Systems Engineering Log","variants":[{"name":"clean_md","format":"markdown","mode":"clean","expected_substrings":["Architecture notes and release digests.","Deterministic Lease Compaction","Compaction now bounds **tail latency** under burst writes.","Zero-Copy Framing","Frames reuse preallocated ring slabs without heap copies.","Empty Summary Fallback","Whitespace summaries still fall back to entry content."],"expected_links":["https://systems.example.org/posts/compaction","https://systems.example.org/posts/zero-copy","https://systems.example.org/posts/empty-summary"],"forbidden_substrings":["<feed","<entry>","utm_source=atom","FULL-ARTICLE-BODY-PARAGRAPH-ALPHA","FULL-ARTICLE-BODY-PARAGRAPH-BETA"],"minimum_output_bytes":220,"maximum_output_bytes":1200,"expected_structure":{"minimum_headings":4,"minimum_links":3}},{"name":"full_passthrough","format":"markdown","mode":"full","exact_passthrough":true}]} -->
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Systems Engineering Log</title>
+  <subtitle>Architecture notes and release digests.</subtitle>
+  <updated>2026-11-28T12:00:00Z</updated>
+  <entry>
+    <title>Deterministic Lease Compaction</title>
+    <link rel="alternate" href="/posts/compaction?utm_source=atom"/>
+    <published>2026-11-28T10:00:00Z</published>
+    <summary type="html">&lt;p&gt;Compaction now bounds &lt;strong&gt;tail latency&lt;/strong&gt; under burst writes.&lt;/p&gt;</summary>
+    <content type="html">&lt;p&gt;FULL-ARTICLE-BODY-PARAGRAPH-ALPHA: In earlier releases, background merge threads competed directly with foreground WAL commits across every NUMA shard, producing unpredictable p99 stalls during checkpoint rotation.&lt;/p&gt;&lt;p&gt;FULL-ARTICLE-BODY-PARAGRAPH-BETA: This extended article walks through sixteen benchmark charts, kernel perf traces, and lock-contention flamegraphs spanning the entire storage subsystem.&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Zero-Copy Framing</title>
+    <link rel="alternate" href="https://systems.example.org/posts/zero-copy"/>
+    <published>2026-11-24T09:00:00Z</published>
+    <content type="html">&lt;p&gt;Frames reuse preallocated ring slabs without heap copies.&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>Empty Summary Fallback</title>
+    <link rel="alternate" href="/posts/empty-summary"/>
+    <updated>2026-11-20T08:00:00Z</updated>
+    <summary type="text">   </summary>
+    <content type="text">Whitespace summaries still fall back to entry content.</content>
+  </entry>
+</feed>

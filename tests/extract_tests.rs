@@ -1008,6 +1008,99 @@ fn feed_extraction_handles_rss_atom_json_feed_and_full_passthrough() {
 }
 
 #[test]
+fn feed_prefers_concise_summary_with_content_fallback_in_atom_and_json_feed() {
+    let url = Url::parse("https://digest.example.org/feed").unwrap();
+
+    let atom = r#"<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Digest Feed</title>
+        <entry>
+          <title>Summary Wins</title>
+          <link rel="alternate" href="/posts/one" />
+          <summary type="text">Concise summary line.</summary>
+          <content type="html">&lt;p&gt;LONG-ATOM-BODY-OMITTED-IN-CLEAN&lt;/p&gt;</content>
+        </entry>
+        <entry>
+          <title>Empty Summary Falls Back</title>
+          <link rel="alternate" href="/posts/two" />
+          <summary type="text">   </summary>
+          <content type="html">&lt;p&gt;Fallback atom content.&lt;/p&gt;</content>
+        </entry>
+        <entry>
+          <title>Content Only</title>
+          <link rel="alternate" href="/posts/three" />
+          <content type="text">Direct atom content.</content>
+        </entry>
+      </feed>"#;
+
+    let atom_clean = extract_document(
+        atom,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(atom_clean.content.contains("Concise summary line."));
+    assert!(!atom_clean
+        .content
+        .contains("LONG-ATOM-BODY-OMITTED-IN-CLEAN"));
+    assert!(atom_clean.content.contains("Fallback atom content."));
+    assert!(atom_clean.content.contains("Direct atom content."));
+
+    let atom_full = extract_document(
+        atom,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions {
+            mode: ExtractMode::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(atom_full
+        .content
+        .contains("LONG-ATOM-BODY-OMITTED-IN-CLEAN"));
+
+    let json_feed = r#"{
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "JSON Digest",
+        "items": [
+            {
+                "id": "1",
+                "title": "Summary Wins",
+                "url": "/j/1",
+                "summary": "Brief JSON summary.",
+                "content_html": "<p>LONG-JSON-BODY-OMITTED-IN-CLEAN</p>"
+            },
+            {
+                "id": "2",
+                "title": "Empty Summary Falls Back",
+                "url": "/j/2",
+                "summary": "   ",
+                "content_html": "<p>Fallback JSON HTML.</p>"
+            },
+            {
+                "id": "3",
+                "title": "Text Fallback",
+                "url": "/j/3",
+                "content_text": "Plain JSON text."
+            }
+        ]
+    }"#;
+    let jf_clean = extract_document(
+        json_feed,
+        &url,
+        Some("application/feed+json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(jf_clean.content.contains("Brief JSON summary."));
+    assert!(!jf_clean.content.contains("LONG-JSON-BODY-OMITTED-IN-CLEAN"));
+    assert!(jf_clean.content.contains("Fallback JSON HTML."));
+    assert!(jf_clean.content.contains("Plain JSON text."));
+}
+
+#[test]
 fn adversarial_m3_base_hijack_unclosed_frontmatter_five_tick_fence_and_feed_cap() {
     let page = Url::parse("https://docs.example.com/guide").unwrap();
 

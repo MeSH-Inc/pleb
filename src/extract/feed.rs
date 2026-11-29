@@ -343,20 +343,23 @@ fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let summary = item_obj
-                .get("content_html")
+                .get("summary")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| FeedBody::Html(s.to_string()))
+                .map(|s| FeedBody::Plain(s.to_string()))
                 .or_else(|| {
                     item_obj
-                        .get("summary")
+                        .get("content_html")
                         .and_then(serde_json::Value::as_str)
-                        .or_else(|| {
-                            item_obj
-                                .get("content_text")
-                                .and_then(serde_json::Value::as_str)
-                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| FeedBody::Html(s.to_string()))
+                })
+                .or_else(|| {
+                    item_obj
+                        .get("content_text")
+                        .and_then(serde_json::Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| FeedBody::Plain(s.to_string()))
@@ -449,22 +452,9 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let summary = entry
-                .child("content")
-                .or_else(|| entry.child("summary"))
-                .and_then(|el| {
-                    let raw = el.text.trim();
-                    if raw.is_empty() {
-                        return None;
-                    }
-                    let is_plain = el
-                        .attr("type")
-                        .is_some_and(|t| t.eq_ignore_ascii_case("text"));
-                    Some(if is_plain {
-                        FeedBody::Plain(raw.to_string())
-                    } else {
-                        FeedBody::Html(raw.to_string())
-                    })
-                });
+                .child("summary")
+                .and_then(extract_atom_body)
+                .or_else(|| entry.child("content").and_then(extract_atom_body));
 
             items.push(FeedItem {
                 title: item_title,
@@ -548,6 +538,21 @@ fn parse_rss_channel(channel: &XmlElement, item_container: &XmlElement) -> Parse
         description,
         items,
     }
+}
+
+fn extract_atom_body(el: &XmlElement) -> Option<FeedBody> {
+    let raw = el.text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let is_plain = el
+        .attr("type")
+        .is_some_and(|t| t.eq_ignore_ascii_case("text"));
+    Some(if is_plain {
+        FeedBody::Plain(raw.to_string())
+    } else {
+        FeedBody::Html(raw.to_string())
+    })
 }
 
 fn extract_atom_link(entry: &XmlElement) -> Option<String> {
