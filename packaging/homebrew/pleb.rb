@@ -4,7 +4,7 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.2.1.tar.gz"
+  url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.3.0.tar.gz"
   sha256 "cf02f4d5989895dc98118aefff292c339ec1a97ed8854b3390ae5ec75e59d6d0"
   license "MIT"
   head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
@@ -31,7 +31,7 @@ class Pleb < Formula
         #{bin}/pleb setup
       Or install only the bundled agent skill:
         #{bin}/pleb skill install
-      To install the optional CEF v5-meta renderer, run:
+      To install the optional CEF v6-meta renderer, run:
         bash #{pkgshare}/scripts/install-cef-mac.sh --force
       For Chromium 154 Cronet TLS/HTTP2/QUIC fingerprinting, clone the repository and build with:
         ./scripts/download-cronet-macos.sh && cargo install --path . --features cronet --locked
