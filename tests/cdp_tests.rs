@@ -2906,6 +2906,11 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
             "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
             "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
             "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": auth_html }))],
+            "Fetch.getResponseBody" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "body": auth_html, "base64Encoded": false }),
+            )],
             _ => vec![rpc_ok(id, session_id, json!({}))],
         }
     });
@@ -2974,12 +2979,19 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert!(rpcs.iter().any(|r| {
         r.method == "Fetch.failRequest" && r.params["requestId"] == "req-third-party-img"
     }));
-    // Verify Document response received additive CSP constraining WebSockets & child frames.
-    let cont_resp = rpcs
+    // Verify Document response was re-fulfilled with additive CSP constraining WebSockets & child frames.
+    assert!(rpcs.iter().any(|r| {
+        r.method == "Fetch.getResponseBody" && r.params["requestId"] == "req-doc-resp"
+    }));
+    let fulfill_resp = rpcs
         .iter()
-        .find(|r| r.method == "Fetch.continueResponse" && r.params["requestId"] == "req-doc-resp")
-        .expect("expected Fetch.continueResponse on Document response pause");
-    let resp_headers = cont_resp.params["responseHeaders"].as_array().unwrap();
+        .find(|r| r.method == "Fetch.fulfillRequest" && r.params["requestId"] == "req-doc-resp")
+        .expect("expected Fetch.fulfillRequest on Document response pause");
+    assert_eq!(fulfill_resp.params["responseCode"], 200);
+    assert!(fulfill_resp.params["body"]
+        .as_str()
+        .is_some_and(|b| !b.is_empty()));
+    let resp_headers = fulfill_resp.params["responseHeaders"].as_array().unwrap();
     let csp_hdr = resp_headers
         .iter()
         .find(|h| h["name"] == "Content-Security-Policy")

@@ -963,6 +963,8 @@ struct CdpSession {
     auth_seed: Option<Arc<CdpAuthSeed>>,
     ignored_reply_ids: HashSet<i64>,
     pending_child_close_ids: HashMap<i64, String>,
+    pending_response_body_ids: HashMap<i64, PendingDocumentResponse>,
+    pending_auth_ack_ids: HashSet<i64>,
     unsolicited_events: usize,
     unsolicited_event_bytes: usize,
     state: SessionEventState,
@@ -1210,6 +1212,19 @@ struct FetchHeaderEntry {
     value: String,
 }
 
+struct PendingDocumentResponse {
+    request_id: String,
+    response_code: u16,
+    response_headers: Vec<FetchHeaderEntry>,
+}
+
+#[derive(Deserialize)]
+struct FetchGetResponseBodyReply {
+    body: String,
+    #[serde(rename = "base64Encoded", default)]
+    base64_encoded: bool,
+}
+
 #[derive(Deserialize)]
 struct FetchPausedRequest {
     url: String,
@@ -1369,6 +1384,8 @@ impl CdpSession {
             auth_seed,
             ignored_reply_ids: HashSet::new(),
             pending_child_close_ids: HashMap::new(),
+            pending_response_body_ids: HashMap::new(),
+            pending_auth_ack_ids: HashSet::new(),
             unsolicited_events: 0,
             unsolicited_event_bytes: 0,
             state: SessionEventState::default(),
@@ -1603,6 +1620,71 @@ impl CdpSession {
                         }
                         return Ok(None);
                     }
+                    if let Some(pending) = self.pending_response_body_ids.remove(&msg_id) {
+                        let parsed =
+                            serde_json::from_str::<RpcEnvelope<FetchGetResponseBodyReply>>(raw)
+                                .ok()
+                                .filter(|env| env.error.is_none())
+                                .and_then(|env| env.result);
+                        if let Some(body_reply) = parsed {
+                            use base64::Engine as _;
+                            let body_b64 = if body_reply.base64_encoded {
+                                body_reply.body
+                            } else {
+                                base64::engine::general_purpose::STANDARD
+                                    .encode(body_reply.body.as_bytes())
+                            };
+                            let fulfill_id = self.alloc_id();
+                            self.pending_auth_ack_ids.insert(fulfill_id);
+                            let sid = self.session_id.clone();
+                            if let Err(err) = self
+                                .send_raw(
+                                    fulfill_id,
+                                    "Fetch.fulfillRequest",
+                                    serde_json::json!({
+                                        "requestId": pending.request_id,
+                                        "responseCode": pending.response_code,
+                                        "responseHeaders": pending.response_headers,
+                                        "body": body_b64,
+                                    }),
+                                    sid.as_deref(),
+                                    reply_deadline,
+                                )
+                                .await
+                            {
+                                self.pending_auth_ack_ids.remove(&fulfill_id);
+                                self.set_terminal_error(err);
+                            }
+                        } else {
+                            let _ = self
+                                .send_ignored_session_cmd(
+                                    "Fetch.failRequest",
+                                    serde_json::json!({
+                                        "requestId": pending.request_id,
+                                        "errorReason": "BlockedByClient",
+                                    }),
+                                    reply_deadline,
+                                )
+                                .await;
+                            self.set_terminal_error(cdp_err(
+                                TransportErrorKind::ProtocolMismatch,
+                                "failed to retrieve authenticated Document body for CSP enforcement",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    if self.pending_auth_ack_ids.remove(&msg_id) {
+                        if let Some(err) = header.error {
+                            self.set_terminal_error(cdp_err(
+                                TransportErrorKind::ProtocolMismatch,
+                                format!(
+                                    "authenticated CDP interception command failed ({}): {}",
+                                    err.code, err.message
+                                ),
+                            ));
+                        }
+                        return Ok(None);
+                    }
                     if awaited_id == Some(msg_id) {
                         return Ok(Some(raw.to_string()));
                     }
@@ -1784,12 +1866,54 @@ impl CdpSession {
                     }
                     return Ok(());
                 };
-                // Response stage (authenticated Document responses): append an
+                // Response stage (authenticated Document responses): enforce an
                 // additive CSP header confining WebSocket/connect/frame/worker
                 // targets to the exact authorized origin at Blink's network boundary.
-                if params.response_status_code.is_some() {
+                // Chromium caches parsed CSP headers before Fetch.continueResponse
+                // on NavigationRequest, so non-redirect Document responses must be
+                // re-fulfilled via Fetch.getResponseBody + Fetch.fulfillRequest so
+                // Blink's PopulateParsedHeaders enforces the injected CSP.
+                if let Some(status_code) = params.response_status_code {
                     if let Some(ref auth) = self.auth_seed {
-                        let mut headers = params.response_headers.unwrap_or_default();
+                        if (300..=399).contains(&status_code)
+                            || status_code == 204
+                            || status_code == 304
+                        {
+                            let headers = params.response_headers.unwrap_or_default();
+                            let ack_id = self.alloc_id();
+                            self.pending_auth_ack_ids.insert(ack_id);
+                            let sid = self.session_id.clone();
+                            if let Err(err) = self
+                                .send_raw(
+                                    ack_id,
+                                    "Fetch.continueResponse",
+                                    serde_json::json!({
+                                        "requestId": params.request_id,
+                                        "responseCode": status_code,
+                                        "responseHeaders": headers,
+                                    }),
+                                    sid.as_deref(),
+                                    reply_deadline,
+                                )
+                                .await
+                            {
+                                self.pending_auth_ack_ids.remove(&ack_id);
+                                return Err(err);
+                            }
+                            return Ok(());
+                        }
+                        // Fetch.getResponseBody returns decoded bytes, so strip
+                        // framing/compression headers before Fetch.fulfillRequest.
+                        let mut headers: Vec<FetchHeaderEntry> = params
+                            .response_headers
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|h| {
+                                !h.name.eq_ignore_ascii_case("content-encoding")
+                                    && !h.name.eq_ignore_ascii_case("content-length")
+                                    && !h.name.eq_ignore_ascii_case("transfer-encoding")
+                            })
+                            .collect();
                         let http_origin = auth.authorized_origin.serialized();
                         let ws_scheme = if auth.authorized_origin.scheme() == "https" {
                             "wss"
@@ -1808,15 +1932,30 @@ impl CdpSession {
                                 "connect-src {http_origin} {ws_origin}; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'"
                             ),
                         });
-                        self.send_ignored_session_cmd(
-                            "Fetch.continueResponse",
-                            serde_json::json!({
-                                "requestId": params.request_id,
-                                "responseHeaders": headers,
-                            }),
-                            reply_deadline,
-                        )
-                        .await?;
+                        let body_cmd_id = self.alloc_id();
+                        let req_id = params.request_id.clone();
+                        self.pending_response_body_ids.insert(
+                            body_cmd_id,
+                            PendingDocumentResponse {
+                                request_id: req_id,
+                                response_code: status_code,
+                                response_headers: headers,
+                            },
+                        );
+                        let sid = self.session_id.clone();
+                        if let Err(err) = self
+                            .send_raw(
+                                body_cmd_id,
+                                "Fetch.getResponseBody",
+                                serde_json::json!({ "requestId": params.request_id }),
+                                sid.as_deref(),
+                                reply_deadline,
+                            )
+                            .await
+                        {
+                            self.pending_response_body_ids.remove(&body_cmd_id);
+                            return Err(err);
+                        }
                         return Ok(());
                     }
                 }
