@@ -928,7 +928,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "name: pleb",
         "v6-meta",
         "daemon.sock",
-        "protocol_version: 5",
+        "protocol_version: 6",
         "--source",
         "raw_source",
         "markdown_mirror",

@@ -23,7 +23,13 @@ pub const IMAGE_ACCEPT_HEADER: &str =
     "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 pub const ASSET_ACCEPT_HEADER: &str = "*/*";
 pub const DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_PDF_MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 pub const DEFAULT_RAW_MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+
+const MAX_CACHE_ETAG_BYTES: usize = 256;
+const MAX_CACHE_HEADER_BYTES: usize = 128;
+const MAX_CACHE_CONTROL_HEADER_BYTES: usize = 512;
+const MAX_CACHE_HEADER_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiagnosticHeaders {
@@ -55,6 +61,97 @@ fn sanitize_header_value(raw: &str) -> Option<String> {
         end -= 1;
     }
     Some(trimmed[..end].to_string())
+}
+
+fn sanitize_bounded_cache_header(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_bytes
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Per-hop HTTP cache-policy evidence captured from transport headers without
+/// persisting any cookie values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HttpCacheEvidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_control: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_set_cookie_any_hop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transport_used_cookies: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_evidence_complete: bool,
+}
+
+impl HttpCacheEvidence {
+    pub fn capture_header(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("set-cookie") {
+            if !value.trim().is_empty() {
+                self.had_set_cookie_any_hop = true;
+            }
+        } else if name.eq_ignore_ascii_case("etag") {
+            if self.etag.is_none() {
+                self.etag = sanitize_bounded_cache_header(value, MAX_CACHE_ETAG_BYTES);
+            }
+        } else if name.eq_ignore_ascii_case("last-modified") {
+            if self.last_modified.is_none() {
+                self.last_modified = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
+            }
+        } else if name.eq_ignore_ascii_case("cache-control") {
+            if self.cache_control.len() < MAX_CACHE_HEADER_ENTRIES {
+                if let Some(clean) =
+                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
+                {
+                    self.cache_control.push(clean);
+                } else if !value.trim().is_empty() {
+                    self.cache_evidence_complete = false;
+                }
+            } else {
+                self.cache_evidence_complete = false;
+            }
+        } else if name.eq_ignore_ascii_case("vary") {
+            if self.vary.len() < MAX_CACHE_HEADER_ENTRIES {
+                if let Some(clean) =
+                    sanitize_bounded_cache_header(value, MAX_CACHE_CONTROL_HEADER_BYTES)
+                {
+                    self.vary.push(clean);
+                } else if !value.trim().is_empty() {
+                    self.cache_evidence_complete = false;
+                }
+            } else {
+                self.cache_evidence_complete = false;
+            }
+        } else if name.eq_ignore_ascii_case("expires") {
+            if self.expires.is_none() {
+                self.expires = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
+            }
+        } else if name.eq_ignore_ascii_case("date") {
+            if self.date.is_none() {
+                self.date = sanitize_bounded_cache_header(value, MAX_CACHE_HEADER_BYTES);
+            }
+        } else if name.eq_ignore_ascii_case("age") && self.age_secs.is_none() {
+            if let Ok(secs) = value.trim().parse::<u64>() {
+                self.age_secs = Some(secs);
+            }
+        }
+    }
 }
 
 impl DiagnosticHeaders {
@@ -185,6 +282,12 @@ pub struct RequestHeaderOptions {
     pub web_bot_auth: Option<WebBotAuthHeaders>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_redirects: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_none_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_modified_since: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stateless_anonymous: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -259,6 +362,7 @@ pub struct HttpResponse {
     pub location_header: Option<String>,
     pub set_cookies: Vec<String>,
     pub diagnostics: DiagnosticHeaders,
+    pub cache_evidence: HttpCacheEvidence,
     pub body: Vec<u8>,
 }
 
@@ -290,6 +394,8 @@ enum TransportBackend {
     Reqwest {
         inner: reqwest::Client,
         no_redirect_client: reqwest::Client,
+        stateless_no_redirect_client: reqwest::Client,
+        has_cookie_store: bool,
     },
     #[cfg(unix)]
     Daemon {
@@ -400,7 +506,9 @@ impl TransportClient {
         Ok(Self {
             backend: TransportBackend::Reqwest {
                 inner: no_redirect_client.clone(),
+                stateless_no_redirect_client: no_redirect_client.clone(),
                 no_redirect_client,
+                has_cookie_store: false,
             },
             default_timeout: timeout,
         })
@@ -420,11 +528,18 @@ impl TransportClient {
             http1_only,
             cookie_store,
         )?;
+        let stateless_no_redirect_client = if cookie_store {
+            build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?
+        } else {
+            no_redirect_client.clone()
+        };
 
         Ok(Self {
             backend: TransportBackend::Reqwest {
                 inner,
                 no_redirect_client,
+                stateless_no_redirect_client,
+                has_cookie_store: cookie_store,
             },
             default_timeout: timeout,
         })
@@ -545,21 +660,45 @@ impl TransportClient {
                     location_header: resp.location_header,
                     set_cookies: resp.set_cookies,
                     diagnostics: resp.diagnostics,
+                    cache_evidence: resp.cache_evidence,
                     body: resp.body,
                 })
             }
             TransportBackend::Reqwest {
                 inner,
                 no_redirect_client,
+                stateless_no_redirect_client,
+                has_cookie_store,
             } => {
                 let headers = request_headers_reqwest(url, opts)?;
                 let no_redirects = opts.disable_redirects || opts.web_bot_auth.is_some();
-                let client = if no_redirects {
-                    no_redirect_client
+                if opts.stateless_anonymous {
+                    execute_reqwest_stateless_get(
+                        stateless_no_redirect_client,
+                        url,
+                        headers,
+                        timeout,
+                        max_body_bytes,
+                        no_redirects,
+                    )
+                    .await
                 } else {
-                    inner
-                };
-                execute_reqwest_get(client, url, headers, timeout, max_body_bytes).await
+                    let client = if no_redirects {
+                        no_redirect_client
+                    } else {
+                        inner
+                    };
+                    execute_reqwest_get(
+                        client,
+                        url,
+                        headers,
+                        timeout,
+                        max_body_bytes,
+                        *has_cookie_store,
+                        no_redirects,
+                    )
+                    .await
+                }
             }
         }
     }
@@ -587,9 +726,12 @@ impl TransportClient {
                 if let Some(auth) = auth_header {
                     headers.push(("Cookie", auth.as_str().to_string()));
                 }
-                let resp = engine
+                let mut resp = engine
                     .get_with_redirects(url, &headers, timeout, max_body_bytes, true)
                     .await?;
+                if auth_header.is_some() {
+                    resp.cache_evidence.transport_used_cookies = true;
+                }
                 Ok(HttpResponse {
                     status: resp.status_code,
                     final_url: resp.final_url,
@@ -598,11 +740,14 @@ impl TransportClient {
                     location_header: resp.location_header,
                     set_cookies: resp.set_cookies,
                     diagnostics: resp.diagnostics,
+                    cache_evidence: resp.cache_evidence,
                     body: resp.body,
                 })
             }
             TransportBackend::Reqwest {
-                no_redirect_client, ..
+                no_redirect_client,
+                has_cookie_store,
+                ..
             } => {
                 let mut headers = request_headers_reqwest(url, opts)?;
                 if let Some(auth) = auth_header {
@@ -611,7 +756,16 @@ impl TransportClient {
                     })?;
                     headers.insert(reqwest::header::COOKIE, val);
                 }
-                execute_reqwest_get(no_redirect_client, url, headers, timeout, max_body_bytes).await
+                execute_reqwest_get(
+                    no_redirect_client,
+                    url,
+                    headers,
+                    timeout,
+                    max_body_bytes,
+                    *has_cookie_store || auth_header.is_some(),
+                    true,
+                )
+                .await
             }
         }
     }
@@ -772,6 +926,20 @@ fn request_header_pairs(
     if let Some(referer) = opts.referer.as_deref().filter(|s| !s.is_empty()) {
         pairs.push(("Referer", referer.to_string()));
     }
+    if let Some(ref etag) = opts.if_none_match {
+        if let Some(clean) = sanitize_bounded_cache_header(etag, MAX_CACHE_ETAG_BYTES) {
+            if clean.is_ascii() {
+                pairs.push(("If-None-Match", clean));
+            }
+        }
+    }
+    if let Some(ref last_mod) = opts.if_modified_since {
+        if let Some(clean) = sanitize_bounded_cache_header(last_mod, MAX_CACHE_HEADER_BYTES) {
+            if clean.is_ascii() {
+                pairs.push(("If-Modified-Since", clean));
+            }
+        }
+    }
     if let Some(ref wba) = opts.web_bot_auth {
         validate_web_bot_auth_headers(wba)?;
         pairs.push(("Signature", wba.signature.clone()));
@@ -813,6 +981,8 @@ async fn execute_reqwest_get(
     headers: reqwest::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
+    transport_used_cookies: bool,
+    single_hop: bool,
 ) -> Result<HttpResponse> {
     let fut = async {
         let mut resp = client
@@ -854,9 +1024,17 @@ async fn execute_reqwest_get(
             .map(str::to_string)
             .collect();
         let mut diagnostics = DiagnosticHeaders::default();
+        let mut cache_evidence = HttpCacheEvidence {
+            transport_used_cookies,
+            cache_evidence_complete: single_hop || final_url == url,
+            ..Default::default()
+        };
         for (name, value) in resp.headers() {
             if let Ok(val_str) = value.to_str() {
                 diagnostics.capture_header(name.as_str(), val_str);
+                cache_evidence.capture_header(name.as_str(), val_str);
+            } else if name.as_str().eq_ignore_ascii_case("set-cookie") {
+                cache_evidence.had_set_cookie_any_hop = true;
             }
         }
         let mut body = Vec::new();
@@ -876,6 +1054,7 @@ async fn execute_reqwest_get(
             location_header,
             set_cookies,
             diagnostics,
+            cache_evidence,
             body,
         })
     };
@@ -887,6 +1066,81 @@ async fn execute_reqwest_get(
             format!("request timed out after {:?}", timeout),
         ))),
     }
+}
+
+async fn execute_reqwest_stateless_get(
+    no_redirect_client: &reqwest::Client,
+    url: &str,
+    mut headers: reqwest::header::HeaderMap,
+    timeout: Duration,
+    max_body_bytes: usize,
+    disable_redirects: bool,
+) -> Result<HttpResponse> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let origin_url = url::Url::parse(url).ok();
+    let mut current_url = url.to_string();
+    let mut had_set_cookie_any_hop = false;
+
+    for hop in 0..=10 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+        let mut resp = execute_reqwest_get(
+            no_redirect_client,
+            &current_url,
+            headers.clone(),
+            remaining,
+            max_body_bytes,
+            false,
+            true,
+        )
+        .await?;
+        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+
+        let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
+        if disable_redirects || !is_redirect {
+            return Ok(resp);
+        }
+        let Some(loc) = resp.location_header.as_deref() else {
+            return Ok(resp);
+        };
+        if hop >= 10 {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Network,
+                "too many redirects",
+            )));
+        }
+        let current_parsed = url::Url::parse(&current_url).ok();
+        let target = current_parsed
+            .as_ref()
+            .and_then(|base| base.join(loc).ok())
+            .or_else(|| url::Url::parse(loc).ok());
+        let Some(target) = target else {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {loc}"),
+            )));
+        };
+        let safe = origin_url
+            .as_ref()
+            .is_some_and(|origin| crate::policy::is_safe_redirect_url(origin, &target));
+        if !safe {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {target}"),
+            )));
+        }
+        // Never carry old representation validators across a redirect hop.
+        headers.remove(reqwest::header::IF_NONE_MATCH);
+        headers.remove(reqwest::header::IF_MODIFIED_SINCE);
+        current_url = target.into();
+    }
+    unreachable!("stateless redirect loop exits within 10 hops")
 }
 
 fn request_headers_reqwest(
@@ -1240,6 +1494,75 @@ mod tests {
             "connection refused must not be marked retryable"
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stateless_anonymous_tracks_redirect_set_cookie_and_strips_validators() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let saw_inm = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:"));
+                    let resp = match path {
+                        "/start" => "HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/final" => {
+                            let body = if saw_inm { "LEAKED_INM" } else { "CLEAN" };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"v1\"\r\nCache-Control: public, max-age=60\r\nVary: Accept\r\nVary: Accept-Encoding\r\nAge: 12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = TransportClient::new_http1(None, Duration::from_secs(5)).unwrap();
+        let resp = client
+            .get_with_request_options(
+                &format!("http://{addr}/start"),
+                Duration::from_secs(5),
+                64 * 1024,
+                &RequestHeaderOptions {
+                    if_none_match: Some("\"stale\"".to_string()),
+                    stateless_anonymous: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"CLEAN");
+        assert!(resp.cache_evidence.had_set_cookie_any_hop);
+        assert!(!resp.cache_evidence.transport_used_cookies);
+        assert!(resp.cache_evidence.cache_evidence_complete);
+        assert_eq!(resp.cache_evidence.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(resp.cache_evidence.age_secs, Some(12));
+        assert_eq!(resp.cache_evidence.vary, vec!["Accept", "Accept-Encoding"]);
         server.abort();
     }
 }

@@ -9,8 +9,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::protocol::{
-    lock_path, log_path, read_frame, socket_path, DaemonRequest, DaemonResponseHeader,
-    DaemonStatus, BUILD_ID, PROTOCOL_VERSION,
+    lock_path, log_path, read_frame_bounded, socket_path, DaemonRequest, DaemonResponseHeader,
+    DaemonStatus, BUILD_ID, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
 use super::server::stop_legacy_cef_daemon;
 use crate::context::ensure_private_dir;
@@ -36,7 +36,7 @@ pub fn is_daemon_running(state_dir: &Path) -> bool {
 
 pub async fn daemon_ping(state_dir: &Path) -> Option<DaemonStatus> {
     let sock = socket_path(state_dir);
-    let (hdr, _) = try_send_once(&sock, &DaemonRequest::Ping, Duration::from_secs(2))
+    let (hdr, _) = try_send_once(&sock, &DaemonRequest::Ping, Duration::from_secs(2), 0)
         .await
         .ok()?;
     if !hdr.ok {
@@ -55,7 +55,7 @@ pub async fn daemon_ping(state_dir: &Path) -> Option<DaemonStatus> {
 pub async fn daemon_stop(state_dir: &Path) -> Result<bool> {
     stop_legacy_cef_daemon(state_dir).await;
     let sock = socket_path(state_dir);
-    match try_send_once(&sock, &DaemonRequest::Shutdown, Duration::from_secs(3)).await {
+    match try_send_once(&sock, &DaemonRequest::Shutdown, Duration::from_secs(3), 0).await {
         Ok((hdr, _)) => {
             wait_for_daemon_exit(state_dir, &sock, Duration::from_secs(3)).await;
             if is_daemon_running(state_dir) {
@@ -152,6 +152,9 @@ pub async fn daemon_http_get_with_request_options(
         subresource_dest: opts.subresource_dest,
         web_bot_auth: opts.web_bot_auth.clone(),
         disable_redirects: opts.disable_redirects,
+        if_none_match: opts.if_none_match.clone(),
+        if_modified_since: opts.if_modified_since.clone(),
+        stateless_anonymous: opts.stateless_anonymous,
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
@@ -160,6 +163,7 @@ pub async fn daemon_http_get_with_request_options(
         state_dir,
         &req,
         io_timeout,
+        max_body_bytes,
         idle_timeout,
         verbose,
         daemon_executable,
@@ -175,6 +179,7 @@ pub async fn daemon_http_get_with_request_options(
             location_header: hdr.location_header,
             set_cookies: Vec::new(),
             diagnostics: hdr.diagnostics,
+            cache_evidence: hdr.cache_evidence.unwrap_or_default(),
             body,
         })
     } else {
@@ -231,6 +236,7 @@ pub async fn daemon_cef_render_with_executable(
         state_dir,
         &req,
         io_timeout,
+        MAX_FRAME_BODY_BYTES,
         idle_timeout,
         verbose,
         daemon_executable,
@@ -295,18 +301,19 @@ async fn send_daemon_rpc(
     state_dir: &Path,
     req: &DaemonRequest,
     io_timeout: Duration,
+    max_body_bytes: usize,
     idle_timeout: Duration,
     verbose: bool,
     daemon_executable: Option<&Path>,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let sock = socket_path(state_dir);
-    let (hdr, body) = match try_send_once(&sock, req, io_timeout).await {
+    let (hdr, body) = match try_send_once(&sock, req, io_timeout, max_body_bytes).await {
         Ok(res) => res,
         Err(err) if is_retryable_pre_response_error(&err) => {
             if !is_daemon_running(state_dir) {
                 spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
             }
-            send_with_start_retry(&sock, req, io_timeout).await?
+            send_with_start_retry(&sock, req, io_timeout, max_body_bytes).await?
         }
         Err(err) => return Err(err),
     };
@@ -314,7 +321,8 @@ async fn send_daemon_rpc(
     if hdr.protocol_version != PROTOCOL_VERSION || hdr.build_id != BUILD_ID {
         let _ = daemon_stop(state_dir).await;
         spawn_detached_daemon(state_dir, idle_timeout, verbose, daemon_executable)?;
-        let (restarted_hdr, restarted_body) = send_with_start_retry(&sock, req, io_timeout).await?;
+        let (restarted_hdr, restarted_body) =
+            send_with_start_retry(&sock, req, io_timeout, max_body_bytes).await?;
         if restarted_hdr.protocol_version != PROTOCOL_VERSION || restarted_hdr.build_id != BUILD_ID
         {
             bail!(
@@ -335,10 +343,11 @@ async fn send_with_start_retry(
     sock: &Path,
     req: &DaemonRequest,
     io_timeout: Duration,
+    max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
     loop {
-        match try_send_once(sock, req, io_timeout).await {
+        match try_send_once(sock, req, io_timeout, max_body_bytes).await {
             Ok(res) => return Ok(res),
             Err(err) if is_retryable_pre_response_error(&err) => {
                 if tokio::time::Instant::now() >= deadline {
@@ -430,6 +439,7 @@ async fn try_send_once(
     sock_path: &Path,
     req: &DaemonRequest,
     timeout: Duration,
+    max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let fut = async {
         let stream = UnixStream::connect(sock_path).await?;
@@ -441,7 +451,7 @@ async fn try_send_once(
         write_half.flush().await?;
 
         let mut reader = BufReader::new(read_half);
-        let res = read_frame(&mut reader).await?;
+        let res = read_frame_bounded(&mut reader, max_body_bytes).await?;
         drop(write_half);
         Ok::<(DaemonResponseHeader, Vec<u8>), anyhow::Error>(res)
     };

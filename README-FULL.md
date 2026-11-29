@@ -159,7 +159,7 @@ pleb status
 pleb status --json
 ```
 
-Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 5` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `reqwest` (`rustls`) builds.
+Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 6` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `reqwest` (`rustls`) builds.
 
 ---
 

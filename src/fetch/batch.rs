@@ -26,6 +26,8 @@ pub struct BatchItemSuccess {
     pub content_outcome: ContentOutcome,
     pub acquired_sha256: String,
     pub escalated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
@@ -80,6 +82,7 @@ impl BatchItemResult {
                 content_outcome: out.content_outcome,
                 acquired_sha256: out.acquired_sha256,
                 escalated: out.escalated,
+                cached: out.cached,
                 truncated: out.truncated,
                 next_offset: out.next_offset,
                 timing_ms: out.timing_ms,

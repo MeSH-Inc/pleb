@@ -151,7 +151,7 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value)
 }
 
 async fn dispatch_method(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     method: &str,
     params: Option<&Value>,
 ) -> std::result::Result<Value, RpcError> {
@@ -339,7 +339,7 @@ fn tool_definitions() -> Value {
 }
 
 async fn call_tool(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
@@ -354,7 +354,7 @@ async fn call_tool(
 }
 
 async fn call_fetch(
-    ctx: &RuntimeContext,
+    ctx: &Arc<RuntimeContext>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let no_navigate = opt_bool(args, "no_navigate")?.unwrap_or(false);

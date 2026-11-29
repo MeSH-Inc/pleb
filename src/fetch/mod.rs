@@ -39,6 +39,44 @@ const MAX_TRANSCRIPT_FETCHES: usize = 4;
 const MAX_STAGED_ARTIFACTS: usize = 8;
 const MAX_SUBRESOURCE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Typed reason explaining why an acquired payload could not be extracted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedContentReason {
+    BinaryPayload,
+    EncryptedPdf,
+    PdfWorkerTimeout,
+    PdfParseError,
+}
+
+impl std::fmt::Display for UnsupportedContentReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BinaryPayload => f.write_str("binary payload"),
+            Self::EncryptedPdf => f.write_str("encrypted PDF"),
+            Self::PdfWorkerTimeout => f.write_str("PDF extraction timed out"),
+            Self::PdfParseError => f.write_str("PDF parse error"),
+        }
+    }
+}
+
+fn format_unsupported_content(
+    url: &str,
+    content_type: Option<&str>,
+    byte_count: usize,
+    reason: UnsupportedContentReason,
+) -> String {
+    let ct = content_type.unwrap_or("unknown");
+    match reason {
+        UnsupportedContentReason::BinaryPayload => format!(
+            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); use --stage or --format raw --output <path>"
+        ),
+        other => format!(
+            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); use --stage or --format raw --output <path>"
+        ),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum FetchError {
     #[error("invalid URL: {0}")]
@@ -65,14 +103,12 @@ pub enum FetchError {
     #[error("HTTP {status} error fetching {url}")]
     HttpError { url: String, status: u16 },
 
-    #[error(
-        "unsupported binary content ({}) on {url} ({byte_count} bytes); use --stage or --format raw --output <path>",
-        content_type.as_deref().unwrap_or("unknown")
-    )]
+    #[error("{}", format_unsupported_content(url, content_type.as_deref(), *byte_count, *reason))]
     UnsupportedContentType {
         url: String,
         content_type: Option<String>,
         byte_count: usize,
+        reason: UnsupportedContentReason,
     },
 
     #[error("CEF renderer unavailable: {0}")]
@@ -151,6 +187,7 @@ pub struct FetchOptions {
     pub apply_rewrites: bool,
     pub reveal: crate::transport::RevealPolicy,
     pub scroll_steps: usize,
+    pub no_cache: bool,
 }
 
 impl Default for FetchOptions {
@@ -168,6 +205,7 @@ impl Default for FetchOptions {
             apply_rewrites: true,
             reveal: crate::transport::RevealPolicy::None,
             scroll_steps: 0,
+            no_cache: false,
         }
     }
 }
@@ -180,6 +218,8 @@ pub enum ContentOutcome {
     Complete,
     /// Response remained an unhydrated JavaScript shell (unrendered or after rendering).
     IncompleteShell,
+    /// Document (e.g., scanned PDF) contains only image/non-text content with zero extractable text.
+    ImageOnlyDocument,
 }
 
 /// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
@@ -208,6 +248,8 @@ pub struct FetchOutput {
     pub content_outcome: ContentOutcome,
     pub acquired_sha256: String,
     pub escalated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
@@ -256,7 +298,7 @@ pub struct StagedAssetOutput {
 }
 
 struct AcquiredPage {
-    pub(super) body: String,
+    pub(super) body: Vec<u8>,
     pub(super) final_url: String,
     pub(super) extract_base_url: Option<url::Url>,
     pub(super) status_code: u16,
@@ -264,6 +306,7 @@ struct AcquiredPage {
     pub(super) strategy: String,
     pub(super) content_outcome: ContentOutcome,
     pub(super) escalated: bool,
+    pub(super) cached: bool,
     pub(super) warning: Option<String>,
     pub(super) parsed: Option<ParsedHtml>,
     pub(super) axtree_text: Option<String>,
@@ -330,11 +373,15 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             status,
         },
         FetchError::UnsupportedContentType {
-            url, byte_count, ..
+            url,
+            byte_count,
+            reason,
+            ..
         } => FetchError::UnsupportedContentType {
             url: sanitize_diagnostic_origin(&url),
             content_type: None,
             byte_count,
+            reason,
         },
         FetchError::CefUnavailable(_) => {
             FetchError::CefUnavailable("CEF renderer is disabled in authenticated mode".to_string())
@@ -737,7 +784,8 @@ async fn extract_and_finalize_page(
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
 ) -> std::result::Result<FetchOutput, FetchError> {
-    let acquired_sha256 = sha256_hex(page.body.as_bytes());
+    let acquired_sha256 = sha256_hex(&page.body);
+    let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
     let representation_url = page
         .extract_base_url
         .as_ref()
@@ -781,7 +829,7 @@ async fn extract_and_finalize_page(
         }
     };
     let mut extracted = extract::extract_document_parsed(
-        &page.body,
+        &body_text,
         page.parsed,
         extract_url,
         page.content_type.as_deref(),
@@ -892,6 +940,7 @@ async fn extract_and_finalize_page(
         content_outcome: page.content_outcome,
         acquired_sha256,
         escalated: page.escalated,
+        cached: page.cached,
         truncated: extracted.truncated,
         next_offset: extracted.next_offset,
         timing_ms: start.elapsed().as_millis() as u64,
@@ -940,9 +989,10 @@ pub async fn fetch_html(
             authorized_origin.as_ref(),
         )
         .await?;
-        let acquired_sha256 = sha256_hex(page.body.as_bytes());
+        let acquired_sha256 = sha256_hex(&page.body);
+        let html = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
         Ok(FetchHtmlResult {
-            html: page.body,
+            html,
             url: page.final_url,
             status_code: page.status_code,
             content_type: page.content_type,

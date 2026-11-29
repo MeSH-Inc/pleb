@@ -136,7 +136,7 @@ pub(super) async fn try_fetch_raw_source(
         ctx.site_cache
             .record(host, ctx.client.transport_name(), timing_ms);
     }
-    let acquired_sha256 = sha256_hex(body.as_bytes());
+    let acquired_sha256 = sha256_hex(&resp.body);
     let content_bytes = extracted.content.len();
     Ok(Some(FetchOutput {
         url: original_url.to_string(),
@@ -151,6 +151,7 @@ pub(super) async fn try_fetch_raw_source(
         content_outcome: ContentOutcome::Complete,
         acquired_sha256,
         escalated: false,
+        cached: false,
         truncated: extracted.truncated,
         next_offset: extracted.next_offset,
         timing_ms,
@@ -168,7 +169,7 @@ async fn fetch_validated_mirror(
     respect_robots: bool,
     max_bytes: usize,
     allow_plain_text: bool,
-) -> std::result::Result<Option<(String, url::Url)>, FetchError> {
+) -> std::result::Result<Option<(Vec<u8>, Option<String>, url::Url)>, FetchError> {
     // Spec §4.1: skip off-origin Markdown mirrors before any network I/O.
     if let Some(auth_origin) = authorized_origin {
         if CanonicalOrigin::from_url(&mirror_url).ok().as_ref() != Some(auth_origin) {
@@ -229,7 +230,7 @@ async fn fetch_validated_mirror(
         return Ok(None);
     }
     let base = url::Url::parse(&resp.final_url).unwrap_or(mirror_url);
-    Ok(Some((text, base)))
+    Ok(Some((resp.body, resp.content_type, base)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,7 +245,7 @@ pub(super) async fn try_fetch_markdown_mirror(
     respect_robots: bool,
     max_bytes: usize,
     authorized_origin: Option<&CanonicalOrigin>,
-) -> std::result::Result<Option<(String, url::Url)>, FetchError> {
+) -> std::result::Result<Option<(Vec<u8>, Option<String>, url::Url)>, FetchError> {
     let final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
 
     let advertised = link_header
@@ -442,7 +443,17 @@ pub(super) async fn acquire_page(
     let mut current_url = url_str.to_string();
     let mut visited_refresh = std::collections::HashSet::from([current_url.clone()]);
     let http_deadline = Instant::now() + ctx.config.timeout;
-    let (status, final_url, content_type, link_header, diagnostics, is_html, body, mut parsed_html) = {
+    let (
+        status,
+        final_url,
+        content_type,
+        link_header,
+        diagnostics,
+        is_html,
+        raw_body,
+        body,
+        mut parsed_html,
+    ) = {
         const MAX_META_REFRESH_HOPS: usize = 3;
         let mut hop = 0usize;
         loop {
@@ -613,11 +624,13 @@ pub(super) async fn acquire_page(
                         url: final_url,
                         content_type: detected_mime.or(content_type),
                         byte_count: resp.body.len(),
+                        reason: super::UnsupportedContentReason::BinaryPayload,
                     });
                 }
             }
 
             let body = resp.text();
+            let raw_body = resp.body;
             let mut parsed_html = None;
             if status == 200
                 && is_html
@@ -646,6 +659,7 @@ pub(super) async fn acquire_page(
                                 link_header,
                                 diagnostics,
                                 is_html,
+                                raw_body,
                                 body,
                                 parsed_html,
                             );
@@ -675,6 +689,7 @@ pub(super) async fn acquire_page(
                 link_header,
                 diagnostics,
                 is_html,
+                raw_body,
                 body,
                 parsed_html,
             );
@@ -690,26 +705,32 @@ pub(super) async fn acquire_page(
         &mut parsed_html,
     );
 
-    let record_network_page =
-        |body, final_url, extract_base_url, content_type, strategy: &str, parsed| -> AcquiredPage {
-            ctx.site_cache
-                .record(host, network_strategy, start.elapsed().as_millis() as u64);
-            AcquiredPage {
-                body,
-                final_url,
-                extract_base_url,
-                status_code: status,
-                content_type,
-                strategy: strategy.to_string(),
-                content_outcome: ContentOutcome::Complete,
-                escalated: fallback_used,
-                warning: None,
-                parsed,
-                axtree_text: None,
-                imperative_tools: Vec::new(),
-                capture_meta: Default::default(),
-            }
-        };
+    let record_network_page = |body: Vec<u8>,
+                               final_url,
+                               extract_base_url,
+                               content_type,
+                               strategy: &str,
+                               parsed|
+     -> AcquiredPage {
+        ctx.site_cache
+            .record(host, network_strategy, start.elapsed().as_millis() as u64);
+        AcquiredPage {
+            body,
+            final_url,
+            extract_base_url,
+            status_code: status,
+            content_type,
+            strategy: strategy.to_string(),
+            content_outcome: ContentOutcome::Complete,
+            escalated: fallback_used,
+            cached: false,
+            warning: None,
+            parsed,
+            axtree_text: None,
+            imperative_tools: Vec::new(),
+            capture_meta: Default::default(),
+        }
+    };
 
     match classification {
         ResponseClassification::Ok => {
@@ -718,7 +739,7 @@ pub(super) async fn acquire_page(
                 && is_markdown_content_type(content_type.as_deref())
             {
                 return Ok(record_network_page(
-                    body,
+                    raw_body,
                     final_url,
                     None,
                     content_type,
@@ -728,25 +749,26 @@ pub(super) async fn acquire_page(
             }
 
             if source_mode != SourceMode::None && status == 200 && is_html {
-                if let Some((mirror_body, mirror_base_url)) = try_fetch_markdown_mirror(
-                    ctx,
-                    parsed,
-                    &final_url,
-                    link_header.as_deref(),
-                    &body,
-                    &mut parsed_html,
-                    source_mode,
-                    respect_robots,
-                    max_bytes,
-                    authorized_origin,
-                )
-                .await?
+                if let Some((mirror_body, mirror_content_type, mirror_base_url)) =
+                    try_fetch_markdown_mirror(
+                        ctx,
+                        parsed,
+                        &final_url,
+                        link_header.as_deref(),
+                        &body,
+                        &mut parsed_html,
+                        source_mode,
+                        respect_robots,
+                        max_bytes,
+                        authorized_origin,
+                    )
+                    .await?
                 {
                     return Ok(record_network_page(
                         mirror_body,
                         final_url,
                         Some(mirror_base_url),
-                        Some("text/markdown".to_string()),
+                        mirror_content_type.or_else(|| Some("text/markdown".to_string())),
                         "markdown_mirror",
                         None,
                     ));
@@ -754,7 +776,7 @@ pub(super) async fn acquire_page(
             }
 
             Ok(record_network_page(
-                body,
+                raw_body,
                 final_url,
                 None,
                 content_type,
@@ -829,7 +851,7 @@ pub(super) async fn acquire_page(
                 ),
             });
             Ok(AcquiredPage {
-                body,
+                body: raw_body,
                 final_url,
                 extract_base_url: None,
                 status_code: status,
@@ -837,6 +859,7 @@ pub(super) async fn acquire_page(
                 strategy: network_strategy.to_string(),
                 content_outcome: ContentOutcome::IncompleteShell,
                 escalated: fallback_used,
+                cached: false,
                 warning,
                 parsed: parsed_html,
                 axtree_text: None,
@@ -1182,7 +1205,7 @@ fn classify_rendered_result(
             let timing_ms = start.elapsed().as_millis() as u64;
             ctx.site_cache.record(host, strategy, timing_ms);
             Ok(AcquiredPage {
-                body: html,
+                body: html.into_bytes(),
                 final_url,
                 extract_base_url: None,
                 status_code,
@@ -1190,6 +1213,7 @@ fn classify_rendered_result(
                 strategy: strategy.to_string(),
                 content_outcome: ContentOutcome::Complete,
                 escalated,
+                cached: false,
                 warning: None,
                 parsed: parsed_html,
                 axtree_text,
@@ -1198,7 +1222,7 @@ fn classify_rendered_result(
             })
         }
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
-            body: html,
+            body: html.into_bytes(),
             final_url,
             extract_base_url: None,
             status_code,
@@ -1206,6 +1230,7 @@ fn classify_rendered_result(
             strategy: strategy.to_string(),
             content_outcome: ContentOutcome::IncompleteShell,
             escalated,
+            cached: false,
             warning: Some(format!(
                 "JavaScript shell remained unhydrated after {} render ({reason}); returning partial rendered HTML",
                 strategy.to_ascii_uppercase()
@@ -1297,7 +1322,7 @@ pub(super) fn classify_cdp_attach_result(
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => Ok(AcquiredPage {
-            body: res.html,
+            body: res.html.into_bytes(),
             final_url: res.final_url,
             extract_base_url: None,
             status_code: 0,
@@ -1305,6 +1330,7 @@ pub(super) fn classify_cdp_attach_result(
             strategy: "cdp_attach".to_string(),
             content_outcome: ContentOutcome::Complete,
             escalated: false,
+            cached: false,
             warning: None,
             parsed: parsed_html,
             axtree_text: res.axtree_text,
@@ -1312,7 +1338,7 @@ pub(super) fn classify_cdp_attach_result(
             capture_meta: Default::default(),
         }),
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
-            body: res.html,
+            body: res.html.into_bytes(),
             final_url: res.final_url,
             extract_base_url: None,
             status_code: 0,
@@ -1320,6 +1346,7 @@ pub(super) fn classify_cdp_attach_result(
             strategy: "cdp_attach".to_string(),
             content_outcome: ContentOutcome::IncompleteShell,
             escalated: false,
+            cached: false,
             warning: Some(format!(
                 "JavaScript shell remained unhydrated in attached CDP page ({reason}); returning partial HTML"
             )),

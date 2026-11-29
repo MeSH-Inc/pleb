@@ -325,6 +325,7 @@ pub async fn execute_signed_get(
             subresource_dest: opts.subresource_dest,
             web_bot_auth: signer.sign_url(&current_url)?,
             disable_redirects: true,
+            ..Default::default()
         };
 
         let resp = client
@@ -416,6 +417,7 @@ pub async fn execute_guarded_get(
             subresource_dest: opts.subresource_dest,
             web_bot_auth: None,
             disable_redirects: true,
+            ..Default::default()
         };
 
         let auth_header = {

@@ -506,6 +506,8 @@ struct FetchMetadataOutput<'a> {
     content_outcome: fetch::ContentOutcome,
     acquired_sha256: &'a str,
     escalated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cached: bool,
     truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_offset: Option<usize>,
@@ -534,6 +536,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             content_outcome: res.content_outcome,
             acquired_sha256: &res.acquired_sha256,
             escalated: res.escalated,
+            cached: res.cached,
             truncated: res.truncated,
             next_offset: res.next_offset,
             timing_ms: res.timing_ms,
@@ -554,6 +557,7 @@ struct ExtractOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
     content_bytes: usize,
+    content_outcome: fetch::ContentOutcome,
     acquired_sha256: &'a str,
     truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1275,6 +1279,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 wait_for_selector,
                 respect_robots,
                 apply_rewrites: !no_rewrite,
+                no_cache: false,
             };
 
             if !batch_mode {
@@ -1577,6 +1582,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     title: doc.title.as_deref(),
                     content: (!metadata_only).then_some(doc.content.as_str()),
                     content_bytes,
+                    content_outcome: fetch::ContentOutcome::Complete,
                     acquired_sha256: &acquired_sha256,
                     truncated: doc.truncated,
                     next_offset: doc.next_offset,

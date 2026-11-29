@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::transport::{
-    DiagnosticHeaders, RevealPolicy, SubresourceDest, TransportErrorKind, WebBotAuthHeaders,
+    DiagnosticHeaders, HttpCacheEvidence, RevealPolicy, SubresourceDest, TransportErrorKind,
+    WebBotAuthHeaders,
 };
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const BUILD_ID: &str = env!("PLEB_BUILD_ID");
 pub const SOCKET_NAME: &str = "daemon.sock";
 pub const LOCK_NAME: &str = "daemon.lock";
@@ -71,6 +72,12 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         disable_redirects: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_none_match: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_modified_since: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stateless_anonymous: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_protocol_version: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_build_id: Option<String>,
@@ -118,6 +125,8 @@ pub struct DaemonResponseHeader {
     pub location_header: Option<String>,
     #[serde(default, skip_serializing_if = "DiagnosticHeaders::is_empty")]
     pub diagnostics: DiagnosticHeaders,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_evidence: Option<HttpCacheEvidence>,
     #[serde(default)]
     pub body_bytes: usize,
     #[serde(default)]
@@ -148,6 +157,7 @@ impl DaemonResponseHeader {
             link_header: None,
             location_header: None,
             diagnostics: DiagnosticHeaders::default(),
+            cache_evidence: None,
             body_bytes: 0,
             meta_bytes: 0,
             error: None,
@@ -231,6 +241,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 pub async fn read_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    read_frame_bounded(reader, MAX_FRAME_BODY_BYTES).await
+}
+
+pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await? else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -239,10 +256,11 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
         .into());
     };
     let header: DaemonResponseHeader = serde_json::from_str(line.trim())?;
-    if header.body_bytes > MAX_FRAME_BODY_BYTES {
+    let effective_limit = max_body_bytes.min(MAX_FRAME_BODY_BYTES);
+    if header.body_bytes > effective_limit {
         bail!(
             "daemon response body exceeded {} byte frame limit ({} bytes)",
-            MAX_FRAME_BODY_BYTES,
+            effective_limit,
             header.body_bytes
         );
     }
@@ -251,4 +269,21 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
         reader.read_exact(&mut body).await?;
     }
     Ok((header, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_frame_bounded_rejects_oversized_body_before_allocation() {
+        let mut hdr = DaemonResponseHeader::ok_empty();
+        hdr.body_bytes = usize::MAX / 2;
+        let line = format!("{}\n", serde_json::to_string(&hdr).unwrap());
+        let mut reader = tokio::io::BufReader::new(line.as_bytes());
+        let err = read_frame_bounded(&mut reader, 1024)
+            .await
+            .expect_err("oversized body_bytes must fail before allocating");
+        assert!(err.to_string().contains("1024 byte frame limit"));
+    }
 }

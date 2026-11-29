@@ -233,6 +233,13 @@ fn verify_claimed_magic(
     Ok(())
 }
 
+/// Returns true if a `%PDF-` header marker appears within the leading 1,024 bytes
+/// (matching ISO 32000-1 §7.5.2 while avoiding full-buffer scans).
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(1024)];
+    head.windows(5).any(|w| w == b"%PDF-")
+}
+
 fn detect_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some(("png", "image/png"))
@@ -242,7 +249,7 @@ fn detect_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         Some(("gif", "image/gif"))
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some(("webp", "image/webp"))
-    } else if bytes.starts_with(b"%PDF-") {
+    } else if has_pdf_magic(bytes) {
         Some(("pdf", "application/pdf"))
     } else {
         None
@@ -475,5 +482,16 @@ mod tests {
         assert!(!f3.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_pdf_magic_checks_within_leading_1024_bytes() {
+        assert!(has_pdf_magic(b"%PDF-1.7\n"));
+        let mut offset_ok = vec![b' '; 512];
+        offset_ok.extend_from_slice(b"%PDF-2.0");
+        assert!(has_pdf_magic(&offset_ok));
+        let mut past_limit = vec![b' '; 1024];
+        past_limit.extend_from_slice(b"%PDF-1.7");
+        assert!(!has_pdf_magic(&past_limit));
     }
 }

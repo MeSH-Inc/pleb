@@ -12,7 +12,7 @@ pleb status --json
 pleb skill print
 ```
 
-Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use `reqwest` (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 5` while running (`null` when stopped).
+Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use `reqwest` (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 6` while running (`null` when stopped).
 
 ## Behavioral Boundaries
 

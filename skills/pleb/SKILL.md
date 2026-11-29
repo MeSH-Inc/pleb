@@ -22,7 +22,7 @@ pleb mcp
 pleb status --json
 ```
 
-Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, and `"daemon": { "supported": true }` (the unified `daemon.sock` transport daemon starts lazily on demand and reports `protocol_version: 5` while running; `protocol_version: null` when stopped is normal). `"cronet_enabled"` is `true` for `--features cronet` source builds (Chromium 154 TLS/HTTP2/QUIC) and `false` for pure-Rust `reqwest` (`rustls` with session cookies enabled; rebuild with `--features cronet` when WAFs reject non-Chrome TLS fingerprints).
+Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, and `"daemon": { "supported": true }` (the unified `daemon.sock` transport daemon starts lazily on demand and reports `protocol_version: 6` while running; `protocol_version: null` when stopped is normal). `"cronet_enabled"` is `true` for `--features cronet` source builds (Chromium 154 TLS/HTTP2/QUIC) and `false` for pure-Rust `reqwest` (`rustls` with session cookies enabled; rebuild with `--features cronet` when WAFs reject non-Chrome TLS fingerprints).
 
 ---
 

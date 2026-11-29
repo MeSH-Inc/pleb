@@ -122,6 +122,7 @@ pub struct CronetResponse {
     pub location_header: Option<String>,
     pub set_cookies: Vec<String>,
     pub diagnostics: super::DiagnosticHeaders,
+    pub cache_evidence: super::HttpCacheEvidence,
     pub body: Vec<u8>,
 }
 
@@ -340,6 +341,7 @@ impl Engine {
             disable_redirects,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
+            had_set_cookie_any_hop: AtomicBool::new(false),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
@@ -545,6 +547,7 @@ struct RequestState {
     disable_redirects: bool,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
+    had_set_cookie_any_hop: AtomicBool,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
@@ -565,6 +568,7 @@ struct ParsedCronetHeaders {
     location_header: Option<String>,
     set_cookies: Vec<String>,
     diagnostics: super::DiagnosticHeaders,
+    cache_evidence: super::HttpCacheEvidence,
 }
 
 impl ParsedCronetHeaders {
@@ -577,9 +581,32 @@ impl ParsedCronetHeaders {
             location_header: self.location_header,
             set_cookies: self.set_cookies,
             diagnostics: self.diagnostics,
+            cache_evidence: self.cache_evidence,
             body,
         }
     }
+}
+
+unsafe fn info_has_set_cookie(info: ffi::Cronet_UrlResponseInfoPtr) -> bool {
+    if info.is_null() {
+        return false;
+    }
+    let header_count = ffi::Cronet_UrlResponseInfo_all_headers_list_size(info);
+    for i in 0..header_count {
+        let header = ffi::Cronet_UrlResponseInfo_all_headers_list_at(info, i);
+        if header.is_null() {
+            continue;
+        }
+        let name_ptr = ffi::Cronet_HttpHeader_name_get(header);
+        if !name_ptr.is_null()
+            && CStr::from_ptr(name_ptr)
+                .to_string_lossy()
+                .eq_ignore_ascii_case("set-cookie")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn parse_cronet_response_headers(
@@ -590,6 +617,7 @@ unsafe fn parse_cronet_response_headers(
     if info.is_null() {
         return parsed;
     }
+    parsed.cache_evidence.cache_evidence_complete = true;
 
     let mut link_values: Vec<String> = Vec::new();
     let header_count = ffi::Cronet_UrlResponseInfo_all_headers_list_size(info);
@@ -604,6 +632,7 @@ unsafe fn parse_cronet_response_headers(
             let name = CStr::from_ptr(name_ptr).to_string_lossy();
             let value = CStr::from_ptr(value_ptr).to_string_lossy();
             parsed.diagnostics.capture_header(&name, &value);
+            parsed.cache_evidence.capture_header(&name, &value);
             if name.eq_ignore_ascii_case("content-type") && parsed.content_type.is_none() {
                 parsed.content_type = Some(value.into_owned());
             } else if name.eq_ignore_ascii_case("link") {
@@ -668,6 +697,9 @@ unsafe extern "C" fn on_redirect_received(
     new_location: ffi::Cronet_String,
 ) {
     with_state(callback, |state| {
+        if info_has_set_cookie(info) {
+            state.had_set_cookie_any_hop.store(true, Ordering::SeqCst);
+        }
         let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
         if state.disable_redirects {
@@ -844,7 +876,10 @@ unsafe extern "C" fn on_succeeded(
     let code = boxed.status_code.load(Ordering::SeqCst) as u16;
     let body = std::mem::take(&mut *lock_unpoisoned(&boxed.body));
     let final_url = std::mem::take(&mut *lock_unpoisoned(&boxed.final_url));
-    let headers = std::mem::take(&mut *lock_unpoisoned(&boxed.headers));
+    let mut headers = std::mem::take(&mut *lock_unpoisoned(&boxed.headers));
+    if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
+        headers.cache_evidence.had_set_cookie_any_hop = true;
+    }
     complete(&boxed, Ok(headers.into_response(code, final_url, body)));
 }
 

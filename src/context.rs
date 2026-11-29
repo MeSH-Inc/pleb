@@ -48,6 +48,7 @@ pub struct RuntimeConfig {
     pub use_daemon: bool,
     pub verbose: bool,
     pub daemon_executable: Option<PathBuf>,
+    pub pdf_worker_executable: Option<PathBuf>,
     pub cef_renderer_executable: Option<PathBuf>,
     pub no_web_bot_auth: bool,
     pub cdp_url: Option<String>,
@@ -71,6 +72,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("use_daemon", &self.use_daemon)
             .field("verbose", &self.verbose)
             .field("daemon_executable", &self.daemon_executable)
+            .field("pdf_worker_executable", &self.pdf_worker_executable)
             .field("cef_renderer_executable", &self.cef_renderer_executable)
             .field("no_web_bot_auth", &self.no_web_bot_auth)
             .field("cdp_url", &redacted_cdp)
@@ -92,6 +94,7 @@ impl Default for RuntimeConfig {
             use_daemon: false,
             verbose: false,
             daemon_executable: None,
+            pdf_worker_executable: None,
             cef_renderer_executable: None,
             no_web_bot_auth: false,
             cdp_url: None,
