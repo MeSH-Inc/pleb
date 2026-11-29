@@ -55,6 +55,7 @@ pub struct RuntimeConfig {
     pub cdp_timeout: Duration,
     pub prefer_cdp: bool,
     pub allow_local_page_cache_for_tests: bool,
+    pub allow_local_mcp_batch_for_tests: bool,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -83,6 +84,10 @@ impl std::fmt::Debug for RuntimeConfig {
                 "allow_local_page_cache_for_tests",
                 &self.allow_local_page_cache_for_tests,
             )
+            .field(
+                "allow_local_mcp_batch_for_tests",
+                &self.allow_local_mcp_batch_for_tests,
+            )
             .finish()
     }
 }
@@ -106,6 +111,7 @@ impl Default for RuntimeConfig {
             cdp_timeout: Duration::from_secs(60),
             prefer_cdp: false,
             allow_local_page_cache_for_tests: false,
+            allow_local_mcp_batch_for_tests: false,
         }
     }
 }

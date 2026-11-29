@@ -1,22 +1,83 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Component, Path};
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::context::RuntimeContext;
 use crate::crawl::{self, CrawlOptions, MapOptions};
-use crate::daemon::protocol::read_bounded_line;
 use crate::extract::{ExtractMode, ExtractOptions, OutputFormat};
-use crate::fetch::{self, FetchError, FetchOptions};
+use crate::fetch::{
+    self, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError, FetchOptions,
+};
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider};
 use crate::transport::cef;
 use crate::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MCP_BATCH_URLS: usize = 10;
+pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
+pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
+const DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL: usize = 12_000;
+pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
+pub const MAX_MCP_EXTRACT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
+
+enum McpLine {
+    Eof,
+    Line(String),
+    Oversized,
+}
+
+async fn read_mcp_line_recoverable<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<McpLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if oversized {
+                return Ok(McpLine::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(McpLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !oversized && buf.len() + nl_pos <= max_bytes {
+                buf.extend_from_slice(&chunk[..nl_pos]);
+            } else {
+                oversized = true;
+            }
+            reader.consume(nl_pos + 1);
+            if oversized {
+                return Ok(McpLine::Oversized);
+            }
+            break;
+        }
+        let consumed = chunk.len();
+        if !oversized && buf.len() + consumed <= max_bytes {
+            buf.extend_from_slice(chunk);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        reader.consume(consumed);
+    }
+
+    while buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let line = String::from_utf8(buf)?;
+    Ok(McpLine::Line(line))
+}
 
 pub async fn serve_stdio(ctx: Arc<RuntimeContext>) -> Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
@@ -29,7 +90,21 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    while let Some(line) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES).await? {
+    loop {
+        let line = match read_mcp_line_recoverable(&mut reader, MAX_MCP_LINE_BYTES).await? {
+            McpLine::Eof => break,
+            McpLine::Oversized => {
+                write_json_error(
+                    &mut writer,
+                    Value::Null,
+                    -32600,
+                    format!("invalid request: message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
+                )
+                .await?;
+                continue;
+            }
+            McpLine::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -211,7 +286,20 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "http or https URL to fetch" },
+                    "url": { "type": "string", "description": "Single http or https URL to fetch (mutually exclusive with 'urls')" },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "Batch of 1-10 public http/https URLs to fetch concurrently with ordered bounded output (mutually exclusive with 'url' and 'no_navigate')"
+                    },
+                    "max_chars_per_url": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120000,
+                        "description": "Batch mode only: maximum Unicode characters returned per URL (default 12000; clamped so total chars across items <= 120000)"
+                    },
                     "format": {
                         "type": "string",
                         "enum": ["markdown", "html", "text", "axtree"],
@@ -329,6 +417,52 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "pleb_extract",
+            "description": "Extract clean Markdown, text, or HTML completely offline from inline content (HTML, Markdown, JSON, NDJSON, CSV) or a staged artifact inside <state_dir>/artifacts (including PDFs). Performs zero network requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Inline textual payload (HTML, Markdown, JSON, NDJSON, CSV, plain text; max 1.5 MiB; mutually exclusive with artifact_path)" },
+                    "artifact_path": { "type": "string", "description": "Staged artifact basename or path inside <state_dir>/artifacts (supports PDFs and binary-verified staged files; mutually exclusive with content)" },
+                    "url": { "type": "string", "description": "Optional credential-free http/https base URL for resolving relative links (never fetched; relative links remain unexpanded when omitted)" },
+                    "content_type": { "type": "string", "description": "Optional MIME Content-Type hint (inferred from artifact_path/url extension when omitted)" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "text", "html"],
+                        "description": "Output format (default markdown)"
+                    },
+                    "extract": {
+                        "type": "string",
+                        "enum": ["clean", "article", "full"],
+                        "description": "Extraction scope (default clean)"
+                    },
+                    "expand": {
+                        "type": "string",
+                        "enum": ["none", "tabs", "all"],
+                        "description": "In-landmark ARIA disclosure rescue policy (default none)"
+                    },
+                    "resources": {
+                        "type": "string",
+                        "enum": ["none", "manifest"],
+                        "description": "Linked resource manifest policy (default none)"
+                    },
+                    "tools": {
+                        "type": "string",
+                        "enum": ["none", "manifest"],
+                        "description": "WebMCP tool manifest policy (default none)"
+                    },
+                    "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section or offset)" },
+                    "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus)" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (default 262144)" },
+                    "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
+                    "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
+                    "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" }
+                },
+                "required": []
+            }
+        },
+        {
             "name": "pleb_status",
             "description": "Inspect local pleb transport readiness (Cronet TLS, CEF v6-meta renderer, CDP endpoint, and state dir).",
             "inputSchema": {
@@ -346,6 +480,7 @@ async fn call_tool(
 ) -> std::result::Result<Value, RpcError> {
     match name {
         "pleb_fetch" => call_fetch(ctx, args).await,
+        "pleb_extract" => call_extract(ctx, args).await,
         "pleb_search" => call_search(ctx, args).await,
         "pleb_crawl" => call_crawl(ctx, args).await,
         "pleb_map" => call_map(ctx, args).await,
@@ -359,29 +494,92 @@ async fn call_fetch(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let no_navigate = opt_bool(args, "no_navigate")?.unwrap_or(false);
-    let url = match args.get("url") {
-        None | Some(Value::Null) => {
-            if no_navigate {
-                None
-            } else {
-                return Err(RpcError::invalid_params("missing required parameter 'url'"));
-            }
-        }
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+    let has_url = !matches!(args.get("url"), None | Some(Value::Null));
+    let batch_urls = match args.get("urls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            if has_url {
                 return Err(RpcError::invalid_params(
-                    "parameter 'url' must be a non-empty http or https URL",
+                    "'url' and 'urls' are mutually exclusive",
                 ));
             }
-            let parsed = fetch::parse_http_url(trimmed)
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-            Some(parsed.to_string())
+            if no_navigate {
+                return Err(RpcError::invalid_params(
+                    "'urls' cannot be combined with 'no_navigate'",
+                ));
+            }
+            if items.is_empty() || items.len() > MAX_MCP_BATCH_URLS {
+                return Err(RpcError::invalid_params(format!(
+                    "'urls' must contain between 1 and {MAX_MCP_BATCH_URLS} URLs"
+                )));
+            }
+            let mut validated = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let raw = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "'urls[{idx}]' must be a non-empty http or https URL string"
+                        ))
+                    })?;
+                let parsed = fetch::parse_http_url(raw)
+                    .map_err(|e| RpcError::invalid_params(format!("invalid 'urls[{idx}]': {e}")))?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(RpcError::invalid_params(format!(
+                        "'urls[{idx}]' must not contain userinfo credentials"
+                    )));
+                }
+                let host = parsed.host_str().unwrap_or("");
+                if !ctx.config.allow_local_mcp_batch_for_tests
+                    && crate::policy::is_local_or_private_host(host)
+                {
+                    return Err(RpcError::invalid_params(format!(
+                        "'urls[{idx}]' targets a local or private host, which is disallowed in MCP batch mode"
+                    )));
+                }
+                validated.push(parsed.to_string());
+            }
+            Some(validated)
         }
         Some(_) => {
-            return Err(RpcError::invalid_params("parameter 'url' must be a string"));
+            return Err(RpcError::invalid_params(
+                "parameter 'urls' must be an array of http/https URL strings",
+            ));
         }
     };
+
+    let url = if batch_urls.is_some() {
+        None
+    } else {
+        match args.get("url") {
+            None | Some(Value::Null) => {
+                if no_navigate {
+                    None
+                } else {
+                    return Err(RpcError::invalid_params(
+                        "missing required parameter 'url' (or 'urls')",
+                    ));
+                }
+            }
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(RpcError::invalid_params(
+                        "parameter 'url' must be a non-empty http or https URL",
+                    ));
+                }
+                let parsed = fetch::parse_http_url(trimmed)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                Some(parsed.to_string())
+            }
+            Some(_) => {
+                return Err(RpcError::invalid_params("parameter 'url' must be a string"));
+            }
+        }
+    };
+
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
     if format == OutputFormat::Raw {
         return Err(RpcError::invalid_params(
@@ -402,6 +600,7 @@ async fn call_fetch(
     let section = opt_nonempty_str(args, "section")?;
     let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
     let max_bytes = opt_positive_usize(args, "max_bytes")?;
+    let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
     let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
     let no_rewrite = opt_bool(args, "no_rewrite")?.unwrap_or(false);
@@ -453,6 +652,67 @@ async fn call_fetch(
     }
 
     let has_stage_request = !stage_resources.is_empty();
+
+    if let Some(validated_urls) = batch_urls {
+        if has_stage_request
+            || reveal != RevealPolicy::None
+            || scroll > 0
+            || render == RenderMode::Cdp
+            || format == OutputFormat::Axtree
+            || !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest)
+        {
+            return Err(RpcError::invalid_params(
+                "MCP batch 'urls' forbids stage_resources, reveal, scroll, render='cdp', format='axtree', and network resources policies (use resources='none' or 'manifest')",
+            ));
+        }
+
+        let item_count = validated_urls.len();
+        let per_url_char_cap = max_chars_per_url
+            .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
+            .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
+
+        let opts = FetchOptions {
+            extract: ExtractOptions {
+                format,
+                mode,
+                expand,
+                include_images: !no_images,
+                include_links: !no_links,
+                max_bytes,
+                focus,
+                section,
+                offset,
+            },
+            render,
+            reveal: RevealPolicy::None,
+            scroll_steps: 0,
+            source,
+            resources,
+            tools,
+            stage_resources: Vec::new(),
+            wait_for_selector,
+            respect_robots,
+            apply_rewrites: !no_rewrite,
+            no_cache,
+            ..Default::default()
+        };
+
+        let mut results = fetch::fetch_batch(
+            Arc::clone(ctx),
+            validated_urls,
+            BatchFetchOptions {
+                fetch: opts,
+                concurrency: 4,
+                metadata_only,
+            },
+            |_, _| {},
+        )
+        .await;
+        results.sort_by_key(|(idx, _)| *idx);
+        let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
+        let rendered = format_mcp_batch_output(&ordered, per_url_char_cap, metadata_only);
+        return Ok(tool_ok(rendered));
+    }
 
     if no_navigate {
         if render != RenderMode::Cdp {
@@ -536,6 +796,14 @@ async fn call_fetch(
                     res.status_code, res.strategy, res.content_bytes, res.timing_ms
                 ));
             }
+            if res.content_outcome != ContentOutcome::Complete {
+                let outcome_str = match res.content_outcome {
+                    ContentOutcome::Complete => "complete",
+                    ContentOutcome::IncompleteShell => "incomplete_shell",
+                    ContentOutcome::ImageOnlyDocument => "image_only_document",
+                };
+                lines.push(format!("Content-Outcome: {outcome_str}"));
+            }
             if resources == ResourcePolicy::None && !has_stage_request {
                 if let Some(cue) = fetch::format_resource_cue_with_hint(
                     &res.resources,
@@ -582,6 +850,574 @@ async fn call_fetch(
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
     }
+}
+
+fn slice_unicode_chars(s: &str, max_chars: usize) -> (String, bool) {
+    let mut end_byte = s.len();
+    let mut truncated = false;
+    for (idx, (byte_pos, _)) in s.char_indices().enumerate() {
+        if idx == max_chars {
+            end_byte = byte_pos;
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        (
+            format!("{}\n\n[... truncated to {max_chars} chars]", &s[..end_byte]),
+            true,
+        )
+    } else {
+        (s.to_string(), false)
+    }
+}
+
+fn format_mcp_batch_output(
+    items: &[BatchItemResult],
+    max_chars_per_url: usize,
+    metadata_only: bool,
+) -> String {
+    let total = items.len();
+    let mut headers: Vec<String> = Vec::with_capacity(total);
+    let mut bodies: Vec<Option<String>> = Vec::with_capacity(total);
+
+    for (idx, item) in items.iter().enumerate() {
+        let ordinal = idx + 1;
+        match item {
+            BatchItemResult::Success(s) => {
+                let mut hdr = format!("---\n## [{ordinal}/{total}] {}\n", s.url);
+                if let Some(ref title) = s.title {
+                    hdr.push_str(&format!("Title: {title}\n"));
+                }
+                if s.final_url != s.url {
+                    hdr.push_str(&format!("Final-URL: {}\n", s.final_url));
+                }
+                let cached_part = if s.cached { " | Cached: true" } else { "" };
+                hdr.push_str(&format!(
+                    "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms\n",
+                    s.status_code, s.strategy, cached_part, s.content_bytes, s.timing_ms
+                ));
+                if let Some(ref warning) = s.warning {
+                    hdr.push_str(&format!("Warning: {warning}\n"));
+                }
+                if let Some(next_offset) = s.next_offset {
+                    hdr.push_str(&format!("Next-Offset: {next_offset}\n"));
+                }
+                headers.push(hdr);
+                if metadata_only {
+                    bodies.push(None);
+                } else {
+                    let raw = s.content.as_deref().unwrap_or("");
+                    let (sliced, _) = slice_unicode_chars(raw, max_chars_per_url);
+                    bodies.push(Some(sliced));
+                }
+            }
+            BatchItemResult::Failure(f) => {
+                let hdr = format!(
+                    "---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})\n",
+                    f.url, f.error, f.kind, f.exit_code
+                );
+                headers.push(hdr);
+                bodies.push(None);
+            }
+        }
+    }
+
+    let summary = format!("Batch Results: {total} URL(s)\n\n");
+    let header_bytes: usize = summary.len() + headers.iter().map(|h| h.len() + 2).sum::<usize>();
+    let success_body_count = bodies.iter().filter(|b| b.is_some()).count();
+
+    // Reserve full metadata for all N items upfront; cap remaining wire budget evenly across bodies.
+    let available_body_bytes = MAX_MCP_BATCH_RESPONSE_BYTES.saturating_sub(header_bytes);
+    let total_body_bytes: usize = bodies
+        .iter()
+        .filter_map(|b| b.as_deref().map(str::len))
+        .sum();
+    let per_body_byte_cap = if total_body_bytes > available_body_bytes && success_body_count > 0 {
+        Some(available_body_bytes / success_body_count)
+    } else {
+        None
+    };
+
+    let mut out =
+        String::with_capacity((header_bytes + total_body_bytes).min(MAX_MCP_BATCH_RESPONSE_BYTES));
+    out.push_str(&summary);
+    for (hdr, body_opt) in headers.into_iter().zip(bodies) {
+        out.push_str(&hdr);
+        if let Some(body) = body_opt {
+            if !body.is_empty() {
+                out.push('\n');
+                if let Some(cap) = per_body_byte_cap {
+                    let (trimmed, _) = crate::extract::truncate_utf8(&body, cap);
+                    out.push_str(&trimmed);
+                } else {
+                    out.push_str(&body);
+                }
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+    }
+
+    if out.len() > MAX_MCP_BATCH_RESPONSE_BYTES {
+        let (clamped, _) = crate::extract::truncate_utf8(&out, MAX_MCP_BATCH_RESPONSE_BYTES);
+        clamped
+    } else {
+        out.trim_end().to_string()
+    }
+}
+
+async fn call_extract(
+    ctx: &Arc<RuntimeContext>,
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Value, RpcError> {
+    let inline_content = match args.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(RpcError::invalid_params("'content' must be a string"));
+        }
+    };
+    let artifact_ref = opt_nonempty_str(args, "artifact_path")?;
+
+    if inline_content.is_some() == artifact_ref.is_some() {
+        return Err(RpcError::invalid_params(
+            "provide exactly one of 'content' or 'artifact_path'",
+        ));
+    }
+
+    let url_str = opt_nonempty_str(args, "url")?;
+    let parsed_url = match url_str {
+        Some(raw) => {
+            let parsed = fetch::parse_http_url(&raw)
+                .map_err(|e| RpcError::invalid_params(format!("invalid 'url': {e}")))?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(RpcError::invalid_params(
+                    "'url' must not contain userinfo credentials",
+                ));
+            }
+            parsed
+        }
+        None => url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
+            .expect("static offline sentinel URL is valid"),
+    };
+
+    let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
+    if matches!(format, OutputFormat::Raw | OutputFormat::Axtree) {
+        return Err(RpcError::invalid_params(
+            "pleb_extract supports only format 'markdown', 'text', or 'html'",
+        ));
+    }
+    let mode = parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
+    let expand =
+        parse_opt_enum::<crate::extract::ExpandPolicy>(args, "expand")?.unwrap_or_default();
+    let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
+    if !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest) {
+        return Err(RpcError::invalid_params(
+            "pleb_extract supports only resources='none' or 'manifest'",
+        ));
+    }
+    let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
+    let focus = opt_nonempty_str(args, "focus")?;
+    let section = opt_nonempty_str(args, "section")?;
+    let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
+    let max_bytes = Some(
+        opt_positive_usize(args, "max_bytes")?
+            .unwrap_or(MAX_MCP_EXTRACT_OUTPUT_BYTES)
+            .min(MAX_MCP_EXTRACT_OUTPUT_BYTES),
+    );
+    let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
+    let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
+    let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
+    let explicit_ct = opt_nonempty_str(args, "content_type")?;
+
+    if focus.is_some() && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
+        return Err(RpcError::invalid_params(
+            "'focus' is only supported with format 'markdown' or 'text'",
+        ));
+    }
+    if section.is_some() && focus.is_some() {
+        return Err(RpcError::invalid_params(
+            "'section' cannot be combined with 'focus'",
+        ));
+    }
+    if offset > 0 && focus.is_some() {
+        return Err(RpcError::invalid_params(
+            "'offset' cannot be combined with 'focus'",
+        ));
+    }
+    if section.is_some() && format != OutputFormat::Markdown {
+        return Err(RpcError::invalid_params(
+            "'section' is only supported with format 'markdown'",
+        ));
+    }
+
+    let (raw_bytes, inferred_ext): (Vec<u8>, Option<String>) = if let Some(text) = inline_content {
+        if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
+            return Err(RpcError::invalid_params(format!(
+                "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
+            )));
+        }
+        let bytes = text.into_bytes();
+        if crate::artifacts::has_pdf_magic(&bytes) {
+            return Err(RpcError::invalid_params(
+                "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
+            ));
+        }
+        (bytes, None)
+    } else {
+        let raw_ref = artifact_ref.expect("checked XOR above");
+        let (basename, ext) = resolve_confined_artifact_basename(&ctx.config.state_dir, &raw_ref)?;
+        let read_limit = artifact_read_limit(explicit_ct.as_deref(), ext.as_deref());
+        let bytes = read_confined_artifact_bytes(&ctx.config.state_dir, &basename, read_limit)?;
+        (bytes, ext)
+    };
+
+    let mut content_type = explicit_ct.unwrap_or_else(|| {
+        infer_mcp_extract_content_type(inferred_ext.as_deref(), parsed_url.path()).to_string()
+    });
+    let declared_html = matches!(
+        crate::extract::extract_mime(Some(&content_type)).as_deref(),
+        Some("text/html" | "application/xhtml+xml")
+    );
+    let sniffed_html = crate::extract::has_positive_html_prefix(&raw_bytes);
+    if sniffed_html && !declared_html {
+        content_type = "text/html; charset=utf-8".to_string();
+    }
+
+    let acquired_sha256 = fetch::sha256_hex(&raw_bytes);
+    let extract_opts = ExtractOptions {
+        format,
+        mode,
+        expand,
+        include_images: !no_images,
+        include_links: !no_links,
+        max_bytes,
+        focus,
+        section,
+        offset,
+    };
+
+    let (doc, content_outcome) = if !declared_html
+        && !sniffed_html
+        && crate::extract::is_verified_pdf_payload(
+            Some(&content_type),
+            parsed_url.path(),
+            &raw_bytes,
+        ) {
+        match crate::extract::pdf::extract_pdf_supervised(
+            &raw_bytes,
+            &extract_opts,
+            ctx.config.pdf_worker_executable.as_deref(),
+        )
+        .await
+        {
+            Ok(pdf_res) => (pdf_res.document, pdf_res.content_outcome),
+            Err(worker_err) => {
+                let reason = worker_err.into_unsupported_reason();
+                return Ok(tool_error(json!({
+                    "error": format!("unsupported content ({reason}, application/pdf) ({} bytes)", raw_bytes.len()),
+                    "kind": "unsupported_content_type",
+                    "exit_code": 5,
+                })));
+            }
+        }
+    } else {
+        if let Some(detected_mime) = crate::extract::detect_binary_content_with_magic_sniff(
+            Some(&content_type),
+            &raw_bytes,
+            true,
+        ) {
+            return Ok(tool_error(json!({
+                "error": format!(
+                    "unsupported binary content ({}) in offline extract ({} bytes)",
+                    detected_mime.as_deref().unwrap_or("binary"),
+                    raw_bytes.len()
+                ),
+                "kind": "unsupported_content_type",
+                "exit_code": 5,
+            })));
+        }
+
+        let initial_opts = ExtractOptions {
+            max_bytes: None,
+            focus: None,
+            section: None,
+            offset: 0,
+            ..extract_opts.clone()
+        };
+        let mut doc = match crate::extract::extract_document_bytes(
+            &raw_bytes,
+            &parsed_url,
+            Some(&content_type),
+            &initial_opts,
+        ) {
+            Ok(doc) => doc,
+            Err(err) => {
+                return Ok(tool_error(json!({
+                    "error": err.to_string(),
+                    "kind": "extract_error",
+                    "exit_code": 1,
+                })));
+            }
+        };
+        crate::extract::finalize_extracted_document(
+            &mut doc,
+            &extract_opts,
+            resources == ResourcePolicy::Manifest,
+            tools == crate::policy::ToolPolicy::Manifest,
+        );
+        (doc, ContentOutcome::Complete)
+    };
+
+    let mut lines = Vec::new();
+    if let Some(ref title) = doc.title {
+        lines.push(format!("Title: {title}"));
+    }
+    lines.push(format!(
+        "Content-Type: {} | Bytes: {} | SHA256: {}",
+        content_type,
+        doc.content.len(),
+        acquired_sha256
+    ));
+    if content_outcome != ContentOutcome::Complete {
+        let outcome_str = match content_outcome {
+            ContentOutcome::Complete => "complete",
+            ContentOutcome::IncompleteShell => "incomplete_shell",
+            ContentOutcome::ImageOnlyDocument => "image_only_document",
+        };
+        lines.push(format!("Content-Outcome: {outcome_str}"));
+    }
+    if let Some(ref warning) = doc.warning {
+        lines.push(format!("Warning: {warning}"));
+    }
+    if let Some(next_offset) = doc.next_offset {
+        lines.push(format!("Next-Offset: {next_offset}"));
+    }
+    let text = if metadata_only {
+        lines.join("\n")
+    } else {
+        format!("{}\n\n{}", lines.join("\n"), doc.content)
+    };
+    Ok(tool_ok(text))
+}
+
+fn infer_mcp_extract_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
+    match ext {
+        Some("pdf") => return "application/pdf",
+        Some("json") => return "application/json",
+        Some("ndjson" | "jsonl") => return "application/x-ndjson",
+        Some("csv") => return "text/csv",
+        Some("tsv") => return "text/tab-separated-values",
+        Some("md" | "markdown") => return "text/markdown; charset=utf-8",
+        Some("txt") => return "text/plain; charset=utf-8",
+        _ => {}
+    }
+    if crate::extract::url_path_ends_with_pdf(url_path) {
+        return "application/pdf";
+    }
+    "text/html; charset=utf-8"
+}
+
+fn artifact_read_limit(explicit_ct: Option<&str>, ext: Option<&str>) -> usize {
+    let mime = crate::extract::extract_mime(explicit_ct);
+    if matches!(
+        mime.as_deref(),
+        Some("application/pdf" | "application/x-pdf")
+    ) || ext == Some("pdf")
+    {
+        crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES
+    } else if crate::extract::data::detect_data_format(mime.as_deref()).is_some()
+        || matches!(ext, Some("json" | "ndjson" | "jsonl" | "csv" | "tsv"))
+    {
+        crate::extract::data::MAX_DATA_EXTRACT_BYTES
+    } else {
+        crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES
+    }
+}
+
+fn resolve_confined_artifact_basename(
+    state_dir: &Path,
+    raw_ref: &str,
+) -> std::result::Result<(String, Option<String>), RpcError> {
+    if raw_ref.contains('\0') {
+        return Err(RpcError::invalid_params(
+            "'artifact_path' contains disallowed NUL byte",
+        ));
+    }
+    let path = Path::new(raw_ref);
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(RpcError::invalid_params(
+            "'artifact_path' must not contain '.' or '..' path segments",
+        ));
+    }
+
+    let artifacts_dir = state_dir.join("artifacts");
+    let basename = if !raw_ref.contains('/') && !raw_ref.contains('\\') {
+        raw_ref.to_string()
+    } else {
+        let Some(parent) = path.parent() else {
+            return Err(RpcError::invalid_params(
+                "'artifact_path' must be a staged basename or path inside <state_dir>/artifacts",
+            ));
+        };
+        let parent_matches = parent == artifacts_dir
+            || (std::fs::canonicalize(parent).ok() == std::fs::canonicalize(&artifacts_dir).ok()
+                && artifacts_dir.exists());
+        if !parent_matches {
+            return Err(RpcError::invalid_params(
+                "'artifact_path' must reside directly inside <state_dir>/artifacts",
+            ));
+        }
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                RpcError::invalid_params("'artifact_path' missing valid staged filename")
+            })?
+    };
+
+    if basename.is_empty() || basename == "." || basename == ".." {
+        return Err(RpcError::invalid_params(
+            "'artifact_path' must be a valid single-segment staged filename",
+        ));
+    }
+    let ext = Path::new(&basename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    Ok((basename, ext))
+}
+
+#[cfg(unix)]
+fn read_confined_artifact_bytes(
+    state_dir: &Path,
+    basename: &str,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, RpcError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    let artifacts_dir = state_dir.join("artifacts");
+    let c_dir = CString::new(artifacts_dir.as_os_str().as_bytes())
+        .map_err(|_| RpcError::invalid_params("invalid artifacts directory path"))?;
+    let c_name = CString::new(basename.as_bytes())
+        .map_err(|_| RpcError::invalid_params("invalid artifact basename"))?;
+
+    let dir_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(RpcError::invalid_params(
+            "staged artifact directory is unavailable or invalid",
+        ));
+    }
+    let _dir_guard = FdGuard(dir_fd);
+
+    let current_uid = unsafe { libc::geteuid() };
+    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &mut dir_stat) } != 0 {
+        return Err(RpcError::invalid_params(
+            "failed to inspect artifacts directory",
+        ));
+    }
+    if (dir_stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || dir_stat.st_uid != current_uid
+        || (dir_stat.st_mode & 0o077) != 0
+    {
+        return Err(RpcError::invalid_params(
+            "refusing to read from non-private artifacts directory",
+        ));
+    }
+
+    let file_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        return Err(RpcError::invalid_params(
+            "staged artifact not found or disallowed (symlinks/outside paths rejected)",
+        ));
+    }
+    // Wrap immediately in File so the FD is always closed on any error return.
+    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+
+    let mut file_stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file_fd, &mut file_stat) } != 0 {
+        return Err(RpcError::invalid_params(
+            "failed to inspect staged artifact",
+        ));
+    }
+    if (file_stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || file_stat.st_uid != current_uid
+        || file_stat.st_nlink != 1
+        || (file_stat.st_mode & 0o077) != 0
+    {
+        return Err(RpcError::invalid_params(
+            "staged artifact failed confinement checks (must be owner-only regular file with nlink=1 and 0600 mode)",
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
+    if buf.len() > limit {
+        return Err(RpcError::invalid_params(format!(
+            "staged artifact exceeded {limit} byte extraction limit"
+        )));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_confined_artifact_bytes(
+    state_dir: &Path,
+    basename: &str,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, RpcError> {
+    let target = state_dir.join("artifacts").join(basename);
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|_| RpcError::invalid_params("staged artifact not found"))?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid_params(
+            "staged artifact must be a regular file",
+        ));
+    }
+    let file = std::fs::File::open(&target)
+        .map_err(|e| RpcError::invalid_params(format!("failed opening staged artifact: {e}")))?;
+    let mut buf = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
+    if buf.len() > limit {
+        return Err(RpcError::invalid_params(format!(
+            "staged artifact exceeded {limit} byte extraction limit"
+        )));
+    }
+    Ok(buf)
 }
 
 async fn call_search(
@@ -701,6 +1537,7 @@ fn build_mcp_status_text(ctx: &RuntimeContext) -> String {
             "prefer_cdp": ctx.config.prefer_cdp,
         },
         "state_dir": ctx.config.state_dir.display().to_string(),
+        "page_cache": crate::policy::page_cache::page_cache_stats(&ctx.config.state_dir),
     });
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
 }

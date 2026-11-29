@@ -340,7 +340,7 @@ enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Run a local stdio MCP server exposing pleb_fetch, pleb_search, pleb_crawl, pleb_map, and pleb_status
+    /// Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, and pleb_status
     Mcp,
     /// Register `pleb mcp` and bundled skill with Claude Code and Codex
     Setup {

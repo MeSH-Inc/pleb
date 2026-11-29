@@ -12,6 +12,8 @@ pub enum ResolvedUrl {
     Drop,
 }
 
+pub(crate) const OFFLINE_NO_BASE_URL: &str = "pleb-offline://none/";
+
 /// Resolve a raw `href`/`src` attribute against `base` and strip tracking query parameters.
 pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
     let trimmed = raw.trim();
@@ -24,6 +26,17 @@ pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
     }
 
     if trimmed.starts_with('#') {
+        return ResolvedUrl::Resolved(trimmed.to_string());
+    }
+
+    if base.scheme() == "pleb-offline" {
+        if let Ok(mut abs) = Url::parse(trimmed) {
+            if matches!(abs.scheme(), "javascript" | "vbscript" | "data") {
+                return ResolvedUrl::UnwrapText;
+            }
+            strip_tracking_parameters(&mut abs);
+            return ResolvedUrl::Resolved(abs.to_string());
+        }
         return ResolvedUrl::Resolved(trimmed.to_string());
     }
 

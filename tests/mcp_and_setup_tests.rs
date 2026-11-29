@@ -179,7 +179,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     assert_eq!(ping_resp["id"], 2);
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 3. tools/list returns all 5 expected tools.
+    // 3. tools/list returns all 6 expected tools.
     let list_resp = send_rpc(
         &mut writer,
         &mut reader,
@@ -199,6 +199,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
             "pleb_search",
             "pleb_crawl",
             "pleb_map",
+            "pleb_extract",
             "pleb_status"
         ]
     );

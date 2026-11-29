@@ -117,7 +117,12 @@ else
     chmod 700 "$INSTALL_DIR" 2>/dev/null || true
 fi
 
-if [[ "$FORCE" -eq 0 && -f "$RENDERER_BIN" && -f "$INSTALL_DIR/libcef.so" ]] && \
+if [[ "$FORCE" -eq 0 \
+      && -x "$RENDERER_BIN" \
+      && -x "$INSTALL_DIR/pleb-helper" \
+      && -f "$INSTALL_DIR/libcef.so" \
+      && -f "$INSTALL_DIR/icudtl.dat" \
+      && -f "$INSTALL_DIR/resources.pak" ]] && \
    grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$RENDERER_BIN" 2>/dev/null; then
     echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $INSTALL_DIR (use --force to rebuild)."
     exit 0

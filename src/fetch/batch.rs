@@ -181,6 +181,7 @@ where
     let fetch_opts = Arc::new(options.fetch);
     let metadata_only = options.metadata_only;
 
+    let url_snapshots = urls.clone();
     let mut set = JoinSet::new();
     for (idx, raw_url) in urls.into_iter().enumerate() {
         let ctx_c = Arc::clone(&ctx);
@@ -207,9 +208,27 @@ where
         });
     }
 
-    let mut collected = Vec::new();
+    let mut collected = Vec::with_capacity(url_snapshots.len());
+    let mut seen = vec![false; url_snapshots.len()];
     while let Some(joined) = set.join_next().await {
         if let Ok((idx, item)) = joined {
+            if let Some(slot) = seen.get_mut(idx) {
+                *slot = true;
+            }
+            on_complete(idx, &item);
+            collected.push((idx, item));
+        }
+    }
+    for (idx, raw_url) in url_snapshots.into_iter().enumerate() {
+        if !seen[idx] {
+            let item = BatchItemResult::Failure(BatchItemFailure {
+                url: raw_url,
+                ok: false,
+                error: "batch worker task failed unexpectedly".to_string(),
+                kind: "runtime_error".to_string(),
+                block_reason: None,
+                exit_code: 1,
+            });
             on_complete(idx, &item);
             collected.push((idx, item));
         }

@@ -19,7 +19,7 @@ static int get_exe_dir(char* buf, size_t bufsize) {
 int main(int argc, char* argv[]) {
     const char* display_env = getenv("DISPLAY");
     int has_display = (display_env != NULL && display_env[0] != '\0');
-    int extra_args = has_display ? 7 : 9;
+    int extra_args = has_display ? 6 : 8;
 
     const char* cache_dir_arg = NULL;
     char** new_argv = (char**)malloc(sizeof(char*) * ((size_t)argc + (size_t)extra_args + 1));
@@ -42,7 +42,6 @@ int main(int argc, char* argv[]) {
 
     if (has_display) {
         new_argv[a++] = (char*)"--no-sandbox";
-        new_argv[a++] = (char*)"--use-fake-ui-for-media-stream";
         new_argv[a++] = (char*)"--in-process-gpu";
         new_argv[a++] = (char*)"--disable-gpu-compositing";
         new_argv[a++] = (char*)"--ignore-gpu-blocklist";
@@ -51,7 +50,6 @@ int main(int argc, char* argv[]) {
         new_argv[a++] = (char*)"--disable-gpu-compositing";
         new_argv[a++] = (char*)"--no-sandbox";
         new_argv[a++] = (char*)"--ozone-platform=headless";
-        new_argv[a++] = (char*)"--use-fake-ui-for-media-stream";
         new_argv[a++] = (char*)"--in-process-gpu";
         new_argv[a++] = (char*)"--enable-webgl";
     }
@@ -79,32 +77,32 @@ int main(int argc, char* argv[]) {
     settings.persist_session_cookies = 1;
 
     char exe_dir[PATH_MAX];
-    if (get_exe_dir(exe_dir, sizeof(exe_dir)) == 0) {
-        char helper_path[PATH_MAX];
-        snprintf(helper_path, sizeof(helper_path), "%s/pleb-helper", exe_dir);
-        if (access(helper_path, X_OK) == 0) {
-            cef_string_utf8_to_utf16(helper_path, strlen(helper_path),
-                                      &settings.browser_subprocess_path);
-        } else {
-            char exe_path[PATH_MAX];
-            ssize_t exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-            if (exe_len > 0) {
-                exe_path[exe_len] = '\0';
-                cef_string_utf8_to_utf16(exe_path, strlen(exe_path),
-                                          &settings.browser_subprocess_path);
-            }
-        }
-
-        char resources_path[PATH_MAX];
-        snprintf(resources_path, sizeof(resources_path), "%s", exe_dir);
-        cef_string_utf8_to_utf16(resources_path, strlen(resources_path),
-                                  &settings.resources_dir_path);
-
-        char locales_path[PATH_MAX];
-        snprintf(locales_path, sizeof(locales_path), "%s/locales", exe_dir);
-        cef_string_utf8_to_utf16(locales_path, strlen(locales_path),
-                                  &settings.locales_dir_path);
+    if (get_exe_dir(exe_dir, sizeof(exe_dir)) != 0) {
+        pleb_write_ready(stdout, 0, "failed to resolve pleb-renderer executable directory");
+        free(new_argv);
+        return 1;
     }
+
+    char helper_path[PATH_MAX];
+    snprintf(helper_path, sizeof(helper_path), "%s/pleb-helper", exe_dir);
+    if (access(helper_path, X_OK) != 0) {
+        fprintf(stderr, "pleb-renderer: missing executable pleb-helper at %s\n", helper_path);
+        pleb_write_ready(stdout, 0, "pleb-helper not found or not executable alongside pleb-renderer");
+        free(new_argv);
+        return 1;
+    }
+    cef_string_utf8_to_utf16(helper_path, strlen(helper_path),
+                              &settings.browser_subprocess_path);
+
+    char resources_path[PATH_MAX];
+    snprintf(resources_path, sizeof(resources_path), "%s", exe_dir);
+    cef_string_utf8_to_utf16(resources_path, strlen(resources_path),
+                              &settings.resources_dir_path);
+
+    char locales_path[PATH_MAX];
+    snprintf(locales_path, sizeof(locales_path), "%s/locales", exe_dir);
+    cef_string_utf8_to_utf16(locales_path, strlen(locales_path),
+                              &settings.locales_dir_path);
 
     char cache_path[PATH_MAX];
     pleb_resolve_cache_path(cache_dir_arg, cache_path, sizeof(cache_path));
