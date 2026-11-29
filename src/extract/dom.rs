@@ -426,9 +426,7 @@ impl ParsedHtml {
             expand,
             OutputFormat::Text,
             base_url,
-            |r, rescued, math_only, o| {
-                collect_plain_text(r, false, false, false, rescued, math_only, o)
-            },
+            |r, rescued, math_only, o| collect_plain_text(r, false, false, rescued, math_only, o),
         );
         (normalize_plain_text(&raw), resources, ui_gates)
     }
@@ -2479,13 +2477,14 @@ fn collect_pre_code_inner(
 ) {
     match node.value() {
         Node::Text(text) => {
-            if *pending_newline {
-                if !text.starts_with('\n') && !text.starts_with("\r\n") {
-                    out.push('\n');
-                }
-                *pending_newline = false;
+            if std::mem::take(pending_newline)
+                && !text.starts_with('\n')
+                && !text.starts_with("\r\n")
+            {
+                out.push('\n');
             }
             out.push_str(text);
+            return;
         }
         Node::Element(el) => {
             let tag = el.name();
@@ -2496,18 +2495,14 @@ fn collect_pre_code_inner(
                 if in_line && node.next_sibling().is_none() {
                     return;
                 }
-                if *pending_newline {
+                if std::mem::take(pending_newline) {
                     out.push('\n');
-                    *pending_newline = false;
                 }
                 out.push('\n');
                 return;
             }
             if is_pre_line_wrapper(el) {
-                if *pending_newline {
-                    out.push('\n');
-                    *pending_newline = false;
-                } else if !out.is_empty() && !out.ends_with('\n') {
+                if std::mem::take(pending_newline) || (!out.is_empty() && !out.ends_with('\n')) {
                     out.push('\n');
                 }
                 let start = out.len();
@@ -2519,21 +2514,16 @@ fn collect_pre_code_inner(
                 }
                 return;
             }
-            for child in node.children() {
-                collect_pre_code_inner(child, out, pending_newline, in_line);
-            }
         }
-        _ => {
-            for child in node.children() {
-                collect_pre_code_inner(child, out, pending_newline, in_line);
-            }
-        }
+        _ => {}
+    }
+    for child in node.children() {
+        collect_pre_code_inner(child, out, pending_newline, in_line);
     }
 }
 
 fn collect_plain_text(
     node: NodeRef<'_, Node>,
-    in_pre: bool,
     in_interactive: bool,
     in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
@@ -2543,78 +2533,41 @@ fn collect_plain_text(
     if in_math_only {
         match node.value() {
             Node::Text(_) => return,
-            Node::Element(el) => {
-                if is_inert_tag(el.name()) {
-                    return;
-                }
-                if el.name() == "math" {
-                    if let Some(tex) = find_tex_annotation(node) {
-                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                            out.push(' ');
-                        }
-                        out.push('$');
-                        out.push_str(&tex);
-                        out.push('$');
+            Node::Element(el) if is_inert_tag(el.name()) => return,
+            Node::Element(el) if el.name() == "math" => {
+                if let Some(tex) = find_tex_annotation(node) {
+                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        out.push(' ');
                     }
-                    return;
-                }
-                for child in node.children() {
-                    collect_plain_text(
-                        child,
-                        in_pre,
-                        in_interactive,
-                        true,
-                        rescued,
-                        math_only_nodes,
-                        out,
-                    );
+                    out.push('$');
+                    out.push_str(&tex);
+                    out.push('$');
                 }
                 return;
             }
-            _ => {
-                for child in node.children() {
-                    collect_plain_text(
-                        child,
-                        in_pre,
-                        in_interactive,
-                        true,
-                        rescued,
-                        math_only_nodes,
-                        out,
-                    );
-                }
-                return;
-            }
+            _ => {}
         }
+        for child in node.children() {
+            collect_plain_text(child, in_interactive, true, rescued, math_only_nodes, out);
+        }
+        return;
     }
 
     if math_only_nodes.contains(&node.id()) {
         for child in node.children() {
-            collect_plain_text(
-                child,
-                in_pre,
-                in_interactive,
-                true,
-                rescued,
-                math_only_nodes,
-                out,
-            );
+            collect_plain_text(child, in_interactive, true, rescued, math_only_nodes, out);
         }
         return;
     }
 
     match node.value() {
         Node::Text(text) => {
-            if in_pre {
-                out.push_str(text);
-            } else {
-                let collapsed = collapse_inline_whitespace(text);
-                if !collapsed.is_empty() {
-                    if collapsed.starts_with(' ') && out.ends_with([' ', '\n']) {
-                        out.push_str(collapsed.trim_start_matches(' '));
-                    } else {
-                        out.push_str(&collapsed);
-                    }
+            let collapsed = collapse_inline_whitespace(text);
+            if !collapsed.is_empty() {
+                if collapsed.starts_with(' ') && out.ends_with([' ', '\n']) {
+                    out.push_str(collapsed.trim_start_matches(' '));
+                } else {
+                    out.push_str(&collapsed);
                 }
             }
         }
@@ -2721,12 +2674,10 @@ fn collect_plain_text(
                 }
             }
 
-            let child_pre = in_pre || tag == "pre";
             let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
             for_each_ordered_child(node, tag, |child| {
                 collect_plain_text(
                     child,
-                    child_pre,
                     child_interactive,
                     false,
                     rescued,
@@ -2744,15 +2695,7 @@ fn collect_plain_text(
         }
         _ => {
             for child in node.children() {
-                collect_plain_text(
-                    child,
-                    in_pre,
-                    in_interactive,
-                    false,
-                    rescued,
-                    math_only_nodes,
-                    out,
-                );
+                collect_plain_text(child, in_interactive, false, rescued, math_only_nodes, out);
             }
         }
     }

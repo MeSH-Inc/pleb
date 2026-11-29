@@ -551,23 +551,13 @@ fn resolve_cdp_access_headers_env_only(cdp_url: &Url) -> Result<Option<(String, 
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let id = read_env("PLEB_CDP_ACCESS_CLIENT_ID");
-    let secret = read_env("PLEB_CDP_ACCESS_CLIENT_SECRET");
-    let host = read_env("PLEB_CDP_ACCESS_HOST");
-    match (id, secret, host) {
-        (None, None, None) => Ok(None),
-        (Some(id), Some(secret), Some(host)) => {
-            if cdp_access_host_matches(cdp_url, &host) {
-                Ok(Some((id, secret)))
-            } else {
-                Ok(None)
-            }
-        }
-        _ => Err(cdp_err(
-            TransportErrorKind::Network,
-            "incomplete CDP Access environment configuration",
-        )),
-    }
+    finalize_cdp_access_tuple(
+        cdp_url,
+        read_env("PLEB_CDP_ACCESS_CLIENT_ID"),
+        read_env("PLEB_CDP_ACCESS_CLIENT_SECRET"),
+        read_env("PLEB_CDP_ACCESS_HOST"),
+        false,
+    )
 }
 
 fn resolve_cdp_access_headers(state_dir: &Path, cdp_url: &Url) -> Result<Option<(String, String)>> {
@@ -585,37 +575,40 @@ fn resolve_cdp_access_headers(state_dir: &Path, cdp_url: &Url) -> Result<Option<
             format!("failed to resolve CDP Access credentials: {e}"),
         )
     })?;
+    let get = |p| resolved.get(&p).map(|c| c.value.as_str().to_string());
+    finalize_cdp_access_tuple(
+        cdp_url,
+        get(CredentialProvider::CdpAccessClientId),
+        get(CredentialProvider::CdpAccessClientSecret),
+        get(CredentialProvider::CdpAccessHost),
+        true,
+    )
+}
 
-    if resolved.is_empty() {
-        return Ok(None);
-    }
-
-    let id = resolved.get(&CredentialProvider::CdpAccessClientId);
-    let secret = resolved.get(&CredentialProvider::CdpAccessClientSecret);
-    let host = resolved.get(&CredentialProvider::CdpAccessHost);
-
+fn finalize_cdp_access_tuple(
+    cdp_url: &Url,
+    id: Option<String>,
+    secret: Option<String>,
+    host: Option<String>,
+    list_missing: bool,
+) -> Result<Option<(String, String)>> {
     match (id, secret, host) {
+        (None, None, None) => Ok(None),
         (Some(id), Some(secret), Some(host)) => {
-            if cdp_access_host_matches(cdp_url, host.value.as_str()) {
-                Ok(Some((
-                    id.value.as_str().to_string(),
-                    secret.value.as_str().to_string(),
-                )))
-            } else {
-                Ok(None)
-            }
+            Ok(cdp_access_host_matches(cdp_url, &host).then_some((id, secret)))
         }
-        _ => {
-            let mut missing = Vec::new();
-            if id.is_none() {
-                missing.push(CredentialProvider::CdpAccessClientId.as_str());
-            }
-            if secret.is_none() {
-                missing.push(CredentialProvider::CdpAccessClientSecret.as_str());
-            }
-            if host.is_none() {
-                missing.push(CredentialProvider::CdpAccessHost.as_str());
-            }
+        (id, secret, host) if list_missing => {
+            let missing: Vec<&str> = [
+                (id.is_none(), CredentialProvider::CdpAccessClientId.as_str()),
+                (
+                    secret.is_none(),
+                    CredentialProvider::CdpAccessClientSecret.as_str(),
+                ),
+                (host.is_none(), CredentialProvider::CdpAccessHost.as_str()),
+            ]
+            .into_iter()
+            .filter_map(|(absent, name)| absent.then_some(name))
+            .collect();
             Err(cdp_err(
                 TransportErrorKind::Network,
                 format!(
@@ -624,6 +617,10 @@ fn resolve_cdp_access_headers(state_dir: &Path, cdp_url: &Url) -> Result<Option<
                 ),
             ))
         }
+        _ => Err(cdp_err(
+            TransportErrorKind::Network,
+            "incomplete CDP Access environment configuration",
+        )),
     }
 }
 
@@ -961,10 +958,7 @@ struct CdpSession {
     created_target_id: Option<String>,
     session_id: Option<String>,
     auth_seed: Option<Arc<CdpAuthSeed>>,
-    ignored_reply_ids: HashSet<i64>,
-    pending_child_close_ids: HashMap<i64, String>,
-    pending_response_body_ids: HashMap<i64, PendingDocumentResponse>,
-    pending_auth_ack_ids: HashSet<i64>,
+    pending_replies: HashMap<i64, PendingReply>,
     unsolicited_events: usize,
     unsolicited_event_bytes: usize,
     state: SessionEventState,
@@ -1218,6 +1212,13 @@ struct PendingDocumentResponse {
     response_headers: Vec<FetchHeaderEntry>,
 }
 
+enum PendingReply {
+    Ignore,
+    ChildTargetClose,
+    DocumentResponseBody(PendingDocumentResponse),
+    AuthCommandAck,
+}
+
 #[derive(Deserialize)]
 struct FetchGetResponseBodyReply {
     body: String,
@@ -1382,10 +1383,7 @@ impl CdpSession {
             created_target_id: None,
             session_id: None,
             auth_seed,
-            ignored_reply_ids: HashSet::new(),
-            pending_child_close_ids: HashMap::new(),
-            pending_response_body_ids: HashMap::new(),
-            pending_auth_ack_ids: HashSet::new(),
+            pending_replies: HashMap::new(),
             unsolicited_events: 0,
             unsolicited_event_bytes: 0,
             state: SessionEventState::default(),
@@ -1442,17 +1440,25 @@ impl CdpSession {
         }
     }
 
-    async fn send_ignored_session_cmd<P: Serialize>(
+    async fn send_tracked_cmd<P: Serialize>(
         &mut self,
         method: &str,
         params: P,
+        use_session: bool,
+        kind: PendingReply,
         deadline: Instant,
     ) -> Result<()> {
         let cmd_id = self.alloc_id();
-        self.ignored_reply_ids.insert(cmd_id);
-        let sid = self.session_id.clone();
-        self.send_raw(cmd_id, method, params, sid.as_deref(), deadline)
+        self.pending_replies.insert(cmd_id, kind);
+        let sid = use_session.then(|| self.session_id.clone()).flatten();
+        if let Err(err) = self
+            .send_raw(cmd_id, method, params, sid.as_deref(), deadline)
             .await
+        {
+            self.pending_replies.remove(&cmd_id);
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn call_typed<P: Serialize, R: for<'de> Deserialize<'de>>(
@@ -1603,85 +1609,86 @@ impl CdpSession {
                 })?;
 
                 if let Some(msg_id) = header.id {
-                    if self.ignored_reply_ids.remove(&msg_id) {
-                        return Ok(None);
-                    }
-                    if self.pending_child_close_ids.remove(&msg_id).is_some() {
-                        let confirmed = serde_json::from_str::<RpcEnvelope<CloseTargetReply>>(raw)
-                            .ok()
-                            .is_some_and(|env| {
-                                env.error.is_none() && env.result.is_some_and(|reply| reply.success)
-                            });
-                        if !confirmed {
-                            self.set_terminal_error(cdp_err(
-                                TransportErrorKind::ProtocolMismatch,
-                                "failed to confirm termination of unauthorized CDP child target",
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    if let Some(pending) = self.pending_response_body_ids.remove(&msg_id) {
-                        let parsed =
-                            serde_json::from_str::<RpcEnvelope<FetchGetResponseBodyReply>>(raw)
+                    if let Some(pending_kind) = self.pending_replies.remove(&msg_id) {
+                        match pending_kind {
+                            PendingReply::Ignore => {}
+                            PendingReply::ChildTargetClose => {
+                                let confirmed =
+                                    serde_json::from_str::<RpcEnvelope<CloseTargetReply>>(raw)
+                                        .ok()
+                                        .is_some_and(|env| {
+                                            env.error.is_none()
+                                                && env.result.is_some_and(|reply| reply.success)
+                                        });
+                                if !confirmed {
+                                    self.set_terminal_error(cdp_err(
+                                        TransportErrorKind::ProtocolMismatch,
+                                        "failed to confirm termination of unauthorized CDP child target",
+                                    ));
+                                }
+                            }
+                            PendingReply::DocumentResponseBody(pending) => {
+                                let parsed = serde_json::from_str::<
+                                    RpcEnvelope<FetchGetResponseBodyReply>,
+                                >(raw)
                                 .ok()
                                 .filter(|env| env.error.is_none())
                                 .and_then(|env| env.result);
-                        if let Some(body_reply) = parsed {
-                            use base64::Engine as _;
-                            let body_b64 = if body_reply.base64_encoded {
-                                body_reply.body
-                            } else {
-                                base64::engine::general_purpose::STANDARD
-                                    .encode(body_reply.body.as_bytes())
-                            };
-                            let fulfill_id = self.alloc_id();
-                            self.pending_auth_ack_ids.insert(fulfill_id);
-                            let sid = self.session_id.clone();
-                            if let Err(err) = self
-                                .send_raw(
-                                    fulfill_id,
-                                    "Fetch.fulfillRequest",
-                                    serde_json::json!({
-                                        "requestId": pending.request_id,
-                                        "responseCode": pending.response_code,
-                                        "responseHeaders": pending.response_headers,
-                                        "body": body_b64,
-                                    }),
-                                    sid.as_deref(),
-                                    reply_deadline,
-                                )
-                                .await
-                            {
-                                self.pending_auth_ack_ids.remove(&fulfill_id);
-                                self.set_terminal_error(err);
+                                if let Some(body_reply) = parsed {
+                                    use base64::Engine as _;
+                                    let body_b64 = if body_reply.base64_encoded {
+                                        body_reply.body
+                                    } else {
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(body_reply.body.as_bytes())
+                                    };
+                                    if let Err(err) = self
+                                        .send_tracked_cmd(
+                                            "Fetch.fulfillRequest",
+                                            serde_json::json!({
+                                                "requestId": pending.request_id,
+                                                "responseCode": pending.response_code,
+                                                "responseHeaders": pending.response_headers,
+                                                "body": body_b64,
+                                            }),
+                                            true,
+                                            PendingReply::AuthCommandAck,
+                                            reply_deadline,
+                                        )
+                                        .await
+                                    {
+                                        self.set_terminal_error(err);
+                                    }
+                                } else {
+                                    let _ = self
+                                        .send_tracked_cmd(
+                                            "Fetch.failRequest",
+                                            serde_json::json!({
+                                                "requestId": pending.request_id,
+                                                "errorReason": "BlockedByClient",
+                                            }),
+                                            true,
+                                            PendingReply::Ignore,
+                                            reply_deadline,
+                                        )
+                                        .await;
+                                    self.set_terminal_error(cdp_err(
+                                        TransportErrorKind::ProtocolMismatch,
+                                        "failed to retrieve authenticated Document body for CSP enforcement",
+                                    ));
+                                }
                             }
-                        } else {
-                            let _ = self
-                                .send_ignored_session_cmd(
-                                    "Fetch.failRequest",
-                                    serde_json::json!({
-                                        "requestId": pending.request_id,
-                                        "errorReason": "BlockedByClient",
-                                    }),
-                                    reply_deadline,
-                                )
-                                .await;
-                            self.set_terminal_error(cdp_err(
-                                TransportErrorKind::ProtocolMismatch,
-                                "failed to retrieve authenticated Document body for CSP enforcement",
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    if self.pending_auth_ack_ids.remove(&msg_id) {
-                        if let Some(err) = header.error {
-                            self.set_terminal_error(cdp_err(
-                                TransportErrorKind::ProtocolMismatch,
-                                format!(
-                                    "authenticated CDP interception command failed ({}): {}",
-                                    err.code, err.message
-                                ),
-                            ));
+                            PendingReply::AuthCommandAck => {
+                                if let Some(err) = header.error {
+                                    self.set_terminal_error(cdp_err(
+                                        TransportErrorKind::ProtocolMismatch,
+                                        format!(
+                                            "authenticated CDP interception command failed ({}): {}",
+                                            err.code, err.message
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                         return Ok(None);
                     }
@@ -1830,20 +1837,16 @@ impl CdpSession {
             ));
             return Ok(());
         }
-        let cmd_id = self.alloc_id();
-        self.pending_child_close_ids
-            .insert(cmd_id, params.target_info.target_id.clone());
         if let Err(err) = self
-            .send_raw(
-                cmd_id,
+            .send_tracked_cmd(
                 "Target.closeTarget",
                 serde_json::json!({ "targetId": params.target_info.target_id }),
-                None,
+                false,
+                PendingReply::ChildTargetClose,
                 reply_deadline,
             )
             .await
         {
-            self.pending_child_close_ids.remove(&cmd_id);
             self.set_terminal_error(err);
         }
         Ok(())
@@ -1880,27 +1883,19 @@ impl CdpSession {
                             || status_code == 304
                         {
                             let headers = params.response_headers.unwrap_or_default();
-                            let ack_id = self.alloc_id();
-                            self.pending_auth_ack_ids.insert(ack_id);
-                            let sid = self.session_id.clone();
-                            if let Err(err) = self
-                                .send_raw(
-                                    ack_id,
+                            return self
+                                .send_tracked_cmd(
                                     "Fetch.continueResponse",
                                     serde_json::json!({
                                         "requestId": params.request_id,
                                         "responseCode": status_code,
                                         "responseHeaders": headers,
                                     }),
-                                    sid.as_deref(),
+                                    true,
+                                    PendingReply::AuthCommandAck,
                                     reply_deadline,
                                 )
-                                .await
-                            {
-                                self.pending_auth_ack_ids.remove(&ack_id);
-                                return Err(err);
-                            }
-                            return Ok(());
+                                .await;
                         }
                         // Fetch.getResponseBody returns decoded bytes, so strip
                         // framing/compression headers before Fetch.fulfillRequest.
@@ -1915,48 +1910,27 @@ impl CdpSession {
                             })
                             .collect();
                         let http_origin = auth.authorized_origin.serialized();
-                        let ws_scheme = if auth.authorized_origin.scheme() == "https" {
-                            "wss"
-                        } else {
-                            "ws"
-                        };
-                        let ws_origin = http_origin
-                            .strip_prefix(auth.authorized_origin.scheme())
-                            .map(|rest| format!("{ws_scheme}{rest}"))
-                            .unwrap_or_else(|| {
-                                format!("{ws_scheme}://{}", auth.authorized_origin.host())
-                            });
+                        let ws_origin = http_origin.replacen("http", "ws", 1);
                         headers.push(FetchHeaderEntry {
                             name: "Content-Security-Policy".to_string(),
                             value: format!(
                                 "connect-src {http_origin} {ws_origin}; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'"
                             ),
                         });
-                        let body_cmd_id = self.alloc_id();
                         let req_id = params.request_id.clone();
-                        self.pending_response_body_ids.insert(
-                            body_cmd_id,
-                            PendingDocumentResponse {
-                                request_id: req_id,
-                                response_code: status_code,
-                                response_headers: headers,
-                            },
-                        );
-                        let sid = self.session_id.clone();
-                        if let Err(err) = self
-                            .send_raw(
-                                body_cmd_id,
+                        return self
+                            .send_tracked_cmd(
                                 "Fetch.getResponseBody",
                                 serde_json::json!({ "requestId": params.request_id }),
-                                sid.as_deref(),
+                                true,
+                                PendingReply::DocumentResponseBody(PendingDocumentResponse {
+                                    request_id: req_id,
+                                    response_code: status_code,
+                                    response_headers: headers,
+                                }),
                                 reply_deadline,
                             )
-                            .await
-                        {
-                            self.pending_response_body_ids.remove(&body_cmd_id);
-                            return Err(err);
-                        }
-                        return Ok(());
+                            .await;
                     }
                 }
 
@@ -1966,9 +1940,11 @@ impl CdpSession {
 
                 match self.validate_event_url(&params.request.url, "Fetch.requestPaused") {
                     Ok(_) => {
-                        self.send_ignored_session_cmd(
+                        self.send_tracked_cmd(
                             "Fetch.continueRequest",
                             serde_json::json!({ "requestId": params.request_id }),
+                            true,
+                            PendingReply::Ignore,
                             reply_deadline,
                         )
                         .await?;
@@ -1977,12 +1953,14 @@ impl CdpSession {
                         self.state
                             .blocked_interception_ids
                             .insert(params.request_id.clone());
-                        self.send_ignored_session_cmd(
+                        self.send_tracked_cmd(
                             "Fetch.failRequest",
                             serde_json::json!({
                                 "requestId": params.request_id,
                                 "errorReason": "BlockedByClient"
                             }),
+                            true,
+                            PendingReply::Ignore,
                             reply_deadline,
                         )
                         .await?;
@@ -2467,7 +2445,11 @@ impl CdpSession {
         }
 
         // Wait for any pending child-target close confirmations before continuing.
-        while !self.pending_child_close_ids.is_empty() {
+        while self
+            .pending_replies
+            .values()
+            .any(|k| matches!(k, PendingReply::ChildTargetClose))
+        {
             if let Some(err) = self.state.terminal_error.take() {
                 return Err(anyhow::Error::new(err));
             }
