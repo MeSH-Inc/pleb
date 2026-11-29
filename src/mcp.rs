@@ -675,6 +675,7 @@ async fn call_fetch(
             respect_robots,
             apply_rewrites: !no_rewrite,
             no_cache,
+            public_only: !ctx.config.allow_local_mcp_batch_for_tests,
             ..Default::default()
         };
 

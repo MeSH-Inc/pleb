@@ -188,6 +188,7 @@ pub struct FetchOptions {
     pub reveal: crate::transport::RevealPolicy,
     pub scroll_steps: usize,
     pub no_cache: bool,
+    pub public_only: bool,
 }
 
 impl Default for FetchOptions {
@@ -206,6 +207,7 @@ impl Default for FetchOptions {
             reveal: crate::transport::RevealPolicy::None,
             scroll_steps: 0,
             no_cache: false,
+            public_only: false,
         }
     }
 }
@@ -414,6 +416,14 @@ pub struct StagedAssetOutput {
     pub timing_ms: u64,
 }
 
+pub(super) struct PendingPdfCacheCommit {
+    pub(super) cache_gen: u64,
+    pub(super) key_hex: String,
+    pub(super) request_url: String,
+    pub(super) stale_revision: Option<u64>,
+    pub(super) evidence: crate::transport::HttpCacheEvidence,
+}
+
 struct AcquiredPage {
     pub(super) body: Vec<u8>,
     pub(super) final_url: String,
@@ -429,6 +439,7 @@ struct AcquiredPage {
     pub(super) axtree_text: Option<String>,
     pub(super) imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
+    pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
 }
 
 /// Target for `fetch_target`: either a normal URL navigation or a passive loopback CDP attach.
@@ -831,6 +842,7 @@ async fn fetch_navigated(
         url,
         options.apply_rewrites && !ctx.is_authenticated(),
         options.respect_robots,
+        options.public_only,
     )
     .await?;
     let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
@@ -878,6 +890,7 @@ async fn fetch_navigated(
         options.scroll_steps,
         options.no_cache,
         options.apply_rewrites && !ctx.is_authenticated(),
+        options.public_only,
         authorized_origin.as_ref(),
     )
     .await?;
@@ -918,18 +931,65 @@ async fn extract_and_finalize_page(
             &page.body,
         )
     {
-        let pdf_res = extract::pdf::extract_pdf_supervised(
+        let pdf_res = match extract::pdf::extract_pdf_supervised(
             &page.body,
             &options.extract,
             ctx.config.pdf_worker_executable.as_deref(),
         )
         .await
-        .map_err(|worker_err| FetchError::UnsupportedContentType {
-            url: page.final_url.clone(),
-            content_type: page.content_type.clone(),
-            byte_count: page.body.len(),
-            reason: worker_err.into_unsupported_reason(),
-        })?;
+        {
+            Ok(res) => res,
+            Err(worker_err) => {
+                if let Some(ref commit) = page.pending_pdf_cache {
+                    if let Some(stale_rev) = commit.stale_revision {
+                        let _ = ctx.page_cache.evict_if_matches(
+                            commit.cache_gen,
+                            &commit.key_hex,
+                            stale_rev,
+                        );
+                    }
+                }
+                return Err(FetchError::UnsupportedContentType {
+                    url: page.final_url.clone(),
+                    content_type: page.content_type.clone(),
+                    byte_count: page.body.len(),
+                    reason: worker_err.into_unsupported_reason(),
+                });
+            }
+        };
+        if let Some(ref commit) = page.pending_pdf_cache {
+            let stored = if pdf_res.content_outcome == ContentOutcome::Complete {
+                ctx.page_cache
+                    .store(
+                        commit.cache_gen,
+                        &commit.key_hex,
+                        &crate::policy::PageCacheStoreInput {
+                            request_url: commit.request_url.clone(),
+                            final_url: page.final_url.clone(),
+                            extract_base_url: None,
+                            status_code: page.status_code,
+                            content_type: Some("application/pdf".to_string()),
+                            strategy: page.strategy.clone(),
+                            content_outcome: pdf_res.content_outcome,
+                            body: page.body.clone(),
+                        },
+                        &commit.evidence,
+                        crate::policy::page_cache::now_unix_secs(),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !stored {
+                if let Some(stale_rev) = commit.stale_revision {
+                    let _ = ctx.page_cache.evict_if_matches(
+                        commit.cache_gen,
+                        &commit.key_hex,
+                        stale_rev,
+                    );
+                }
+            }
+        }
         let had_page_warning = page.warning.is_some();
         let mut warning = if ctx.is_authenticated() {
             pdf_res.warning_kind.map(|w| w.message().to_string())
@@ -1144,7 +1204,7 @@ pub async fn fetch_html(
     let inner = async {
         let apply_rewrites = !ctx.is_authenticated();
         let (effective, _) =
-            resolve_and_check_robots(ctx, url, apply_rewrites, respect_robots).await?;
+            resolve_and_check_robots(ctx, url, apply_rewrites, respect_robots, false).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
         let render_mode = if ctx.is_authenticated() {
             RenderMode::Cronet
@@ -1163,6 +1223,7 @@ pub async fn fetch_html(
             0,
             true,
             apply_rewrites,
+            false,
             authorized_origin.as_ref(),
         )
         .await?;
@@ -1206,7 +1267,8 @@ pub async fn fetch_raw(
 ) -> std::result::Result<FetchRawResult, FetchError> {
     let inner = async {
         let start = Instant::now();
-        let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+        let (parsed, host) =
+            resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
         let max_bytes = ctx
@@ -1264,7 +1326,8 @@ pub async fn fetch_staged_asset(
 ) -> std::result::Result<StagedAssetOutput, FetchError> {
     let inner = async {
         let start = Instant::now();
-        let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
+        let (parsed, host) =
+            resolve_and_check_robots(ctx, url, false, respect_robots, false).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
         let (safe_referer, initiating_site) = match referer {

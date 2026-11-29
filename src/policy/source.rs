@@ -185,11 +185,15 @@ pub fn is_safe_subresource_url(parent: &Url, target: &Url) -> bool {
 }
 
 /// Validate an HTTP `3xx` redirect hop from `origin` to `target`:
-/// both must be `http`/`https`, public origins cannot pivot to local/private/IMDS
-/// hosts, and local/private origins cannot pivot across hosts (e.g. `127.0.0.1` -> IMDS).
+/// both must be `http`/`https`, `target` must not embed userinfo credentials,
+/// public origins cannot pivot to local/private/IMDS hosts, and local/private
+/// origins cannot pivot across hosts (e.g. `127.0.0.1` -> IMDS).
 pub fn is_safe_redirect_url(origin: &Url, target: &Url) -> bool {
     if !matches!(origin.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https")
     {
+        return false;
+    }
+    if !target.username().is_empty() || target.password().is_some() {
         return false;
     }
     let (Some(origin_host), Some(target_host)) = (origin.host_str(), target.host_str()) else {
@@ -445,6 +449,25 @@ pub fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_private_v4(v4);
+            }
+            let segs = v6.segments();
+            (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+        }
+    }
+}
+
 pub fn is_local_or_private_host(host: &str) -> bool {
     let normalized = host
         .trim_start_matches('[')
@@ -459,22 +482,7 @@ pub fn is_local_or_private_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_private_v4(v4),
-            IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-                    return true;
-                }
-                if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                    return is_private_v4(v4);
-                }
-                let segs = v6.segments();
-                (segs[0] & 0xfe00) == 0xfc00
-                    || (segs[0] & 0xffc0) == 0xfe80
-                    || (segs[0] & 0xffc0) == 0xfec0
-                    || (segs[0] == 0x0064 && segs[1] == 0xff9b)
-            }
-        };
+        return is_local_or_private_ip(ip);
     }
     false
 }

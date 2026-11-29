@@ -16,10 +16,10 @@ pub use page_cache::{
 };
 pub use rules::{parent_domain, SiteRule, SiteRules};
 pub use source::{
-    compute_safe_referer, is_local_or_private_host, is_loopback_host, is_markdown_content_type,
-    is_mirror_acceptable_content_type, is_safe_alternate_url, is_safe_redirect_url,
-    is_safe_subresource_url, parse_markdown_link_header, resolve_raw_source_candidate,
-    RawSourceCandidate, RawSourceKind,
+    compute_safe_referer, is_local_or_private_host, is_local_or_private_ip, is_loopback_host,
+    is_markdown_content_type, is_mirror_acceptable_content_type, is_safe_alternate_url,
+    is_safe_redirect_url, is_safe_subresource_url, parse_markdown_link_header,
+    resolve_raw_source_candidate, RawSourceCandidate, RawSourceKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]

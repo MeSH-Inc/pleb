@@ -16,12 +16,31 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-const RECORD_SCHEMA_VERSION: u32 = 1;
+const RECORD_SCHEMA_VERSION: u32 = 2;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
 const PAGE_CACHE_LOCK_NAME: &str = "page-cache.lock";
 const PAGE_CACHE_GEN_NAME: &str = "page-cache.gen";
+
+static REVISION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_record_revision() -> u64 {
+    let seq = REVISION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let mixed = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pid.rotate_left(21)
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageCacheStats {
@@ -76,6 +95,7 @@ impl PageCacheKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PageCacheRecordHeader {
     schema_version: u32,
+    revision: u64,
     key_hex: String,
     request_url: String,
     final_url: String,
@@ -89,6 +109,16 @@ struct PageCacheRecordHeader {
     etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cache_control: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    age_secs: Option<u64>,
     stored_at_unix: u64,
     expires_at_unix: u64,
     body_len: usize,
@@ -97,6 +127,7 @@ struct PageCacheRecordHeader {
 
 #[derive(Debug, Clone)]
 pub struct CachedPageEntry {
+    pub revision: u64,
     pub request_url: String,
     pub final_url: String,
     pub extract_base_url: Option<String>,
@@ -105,6 +136,11 @@ pub struct CachedPageEntry {
     pub strategy: String,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub cache_control: Vec<String>,
+    pub vary: Vec<String>,
+    pub expires: Option<String>,
+    pub date: Option<String>,
+    pub age_secs: Option<u64>,
     pub stored_at_unix: u64,
     pub expires_at_unix: u64,
     pub body: Vec<u8>,
@@ -265,7 +301,17 @@ fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
                     };
                 }
                 let secs = val.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS);
-                min_max_age = Some(min_max_age.map_or(secs, |prev| prev.min(secs)));
+                if let Some(prev) = min_max_age {
+                    if prev != secs {
+                        return CacheDirectiveEval {
+                            cacheable: false,
+                            must_revalidate_immediately: false,
+                            max_age_secs: None,
+                        };
+                    }
+                } else {
+                    min_max_age = Some(secs);
+                }
             }
         }
     }
@@ -366,6 +412,23 @@ pub(crate) fn parse_http_date_unix(raw: &str) -> Option<u64> {
         .checked_add(hour * 3_600 + min * 60 + sec.min(59))
 }
 
+/// Returns `true` if a single HTTP hop's cache evidence disqualifies the entire
+/// acquisition (redirect chain, meta-refresh chain, or Markdown mirror) from
+/// being admitted into the anonymous page cache.
+pub fn is_hop_evidence_disqualifying(evidence: &HttpCacheEvidence) -> bool {
+    if evidence.transport_used_cookies
+        || !evidence.cache_evidence_complete
+        || evidence.had_set_cookie_any_hop
+        || evidence.disqualified_any_hop
+    {
+        return true;
+    }
+    if !is_vary_supported(&evidence.vary) {
+        return true;
+    }
+    !evaluate_cache_control(&evidence.cache_control).cacheable
+}
+
 /// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
 /// Returns `None` if the response is NOT eligible for caching.
 pub fn evaluate_admission_expiry(
@@ -377,19 +440,13 @@ pub fn evaluate_admission_expiry(
     effective_last_modified: Option<&str>,
     now_unix: u64,
 ) -> Option<u64> {
-    if evidence.transport_used_cookies
-        || !evidence.cache_evidence_complete
-        || evidence.had_set_cookie_any_hop
-    {
+    if is_hop_evidence_disqualifying(evidence) {
         return None;
     }
     if !matches!(status_code, 200 | 304) || content_outcome != ContentOutcome::Complete {
         return None;
     }
     if body_len > PAGE_CACHE_MAX_ENTRY_BYTES {
-        return None;
-    }
-    if !is_vary_supported(&evidence.vary) {
         return None;
     }
 
@@ -472,8 +529,13 @@ impl PageCache {
         self.state_dir.join(PAGE_CACHE_GEN_NAME)
     }
 
+    fn entry_filename(key_hex: &str) -> String {
+        format!("{key_hex}.plebcache")
+    }
+
+    #[cfg(not(unix))]
     fn entry_path(&self, key_hex: &str) -> PathBuf {
-        self.cache_dir().join(format!("{key_hex}.plebcache"))
+        self.cache_dir().join(Self::entry_filename(key_hex))
     }
 
     /// Read the current generation counter without creating any files.
@@ -481,30 +543,48 @@ impl PageCache {
         read_generation_file(&self.gen_path())
     }
 
+    /// Look up a cached entry by `key_hex` alongside its atomic generation snapshot.
+    /// Performs zero writes when neither `page-cache/` nor `page-cache.gen` exists.
+    pub fn lookup_with_generation(&self, key_hex: &str, now_unix: u64) -> (PageCacheLookup, u64) {
+        if !is_valid_key_hex(key_hex) {
+            return (PageCacheLookup::Miss, self.current_generation());
+        }
+        let cache_dir = self.cache_dir();
+        let gen_path = self.gen_path();
+        if !cache_dir.exists() && !gen_path.exists() {
+            return (PageCacheLookup::Miss, 0);
+        }
+
+        let _lock = match acquire_private_lock(&self.lock_path()) {
+            Ok(guard) => guard,
+            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path)),
+        };
+        let gen = read_generation_file(&gen_path);
+        let filename = Self::entry_filename(key_hex);
+        let (entry, verified_file) =
+            match read_verified_record_anchored(&cache_dir, &filename, key_hex, true) {
+                Ok(Some((entry, file))) => (entry, file),
+                Ok(None) => return (PageCacheLookup::Miss, gen),
+                Err(_) => {
+                    let _ = unlink_entry_anchored(&cache_dir, &filename);
+                    return (PageCacheLookup::Miss, gen);
+                }
+            };
+
+        if now_unix < entry.expires_at_unix {
+            touch_verified_file_mtime(&verified_file);
+            (PageCacheLookup::Fresh(entry), gen)
+        } else if entry.etag.is_some() || entry.last_modified.is_some() {
+            (PageCacheLookup::Stale(entry), gen)
+        } else {
+            (PageCacheLookup::Miss, gen)
+        }
+    }
+
     /// Look up a cached entry by `key_hex`. Performs zero writes on miss; updates
     /// file mtime on fresh hit for true LRU eviction ordering.
     pub fn lookup(&self, key_hex: &str, now_unix: u64) -> PageCacheLookup {
-        if !is_valid_key_hex(key_hex) {
-            return PageCacheLookup::Miss;
-        }
-        let path = self.entry_path(key_hex);
-        let entry = match read_verified_record(&path, key_hex) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return PageCacheLookup::Miss,
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-                return PageCacheLookup::Miss;
-            }
-        };
-
-        if now_unix < entry.expires_at_unix {
-            touch_entry_mtime(&path);
-            PageCacheLookup::Fresh(entry)
-        } else if entry.etag.is_some() || entry.last_modified.is_some() {
-            PageCacheLookup::Stale(entry)
-        } else {
-            PageCacheLookup::Miss
-        }
+        self.lookup_with_generation(key_hex, now_unix).0
     }
 
     /// Admit and atomically store a new HTTP `200` page record if Phase B passes
@@ -534,6 +614,7 @@ impl PageCache {
 
         let header = PageCacheRecordHeader {
             schema_version: RECORD_SCHEMA_VERSION,
+            revision: next_record_revision(),
             key_hex: key_hex.to_string(),
             request_url: input.request_url.clone(),
             final_url: input.final_url.clone(),
@@ -543,12 +624,20 @@ impl PageCache {
             strategy: input.strategy.clone(),
             etag: evidence.etag.clone(),
             last_modified: evidence.last_modified.clone(),
+            cache_control: evidence.cache_control.clone(),
+            vary: evidence.vary.clone(),
+            expires: evidence.expires.clone(),
+            date: evidence.date.clone(),
+            age_secs: evidence.age_secs,
             stored_at_unix: now_unix,
             expires_at_unix,
             body_len: input.body.len(),
             body_sha256: sha256_hex(&input.body),
         };
         let encoded = encode_record(&header, &input.body)?;
+        if encoded.len() as u64 > self.max_total_bytes {
+            return Ok(false);
+        }
 
         ensure_private_dir(&self.state_dir)?;
         let _lock = acquire_private_lock(&self.lock_path())?;
@@ -558,15 +647,22 @@ impl PageCache {
 
         let dir = self.cache_dir();
         ensure_private_dir(&dir)?;
-        let target = self.entry_path(key_hex);
-        write_private_file_atomic(&target, &encoded)?;
-        let _ = evict_lru_unlocked(&dir, self.max_total_bytes, self.max_entries, Some(&target));
+        let filename = Self::entry_filename(key_hex);
+        reserve_lru_budget_anchored(
+            &dir,
+            self.max_total_bytes,
+            self.max_entries,
+            encoded.len() as u64,
+            &filename,
+        )?;
+        write_record_atomic_anchored(&dir, &filename, &encoded)?;
         Ok(true)
     }
 
     /// Re-validate a stale entry upon receiving HTTP `304 Not Modified`.
-    /// If the `304` response now declares `Set-Cookie`, `no-store`, `private`, or
-    /// unsupported `Vary`, evicts the stale entry and returns `Ok(None)`.
+    /// Merges the `304` freshness headers onto the persisted original `200` headers
+    /// (preserving directives like `no-cache` when omitted by the `304`), and
+    /// requires BOTH `expected_gen` and on-disk `stale.revision` to match under lock.
     pub fn refresh_on_304(
         &self,
         expected_gen: u64,
@@ -578,34 +674,36 @@ impl PageCache {
         if !is_valid_key_hex(key_hex) {
             return Ok(None);
         }
-        let merged_etag = evidence_304.etag.clone().or_else(|| stale.etag.clone());
-        let merged_last_mod = evidence_304
-            .last_modified
-            .clone()
-            .or_else(|| stale.last_modified.clone());
-
+        let merged = merge_304_evidence(stale, evidence_304);
         let Some(expires_at_unix) = evaluate_admission_expiry(
-            evidence_304,
+            &merged,
             304,
             ContentOutcome::Complete,
             stale.body.len(),
-            merged_etag.as_deref(),
-            merged_last_mod.as_deref(),
+            merged.etag.as_deref(),
+            merged.last_modified.as_deref(),
             now_unix,
         ) else {
-            let _ = self.evict(key_hex);
+            let _ = self.evict_if_matches(expected_gen, key_hex, stale.revision);
             return Ok(None);
         };
 
+        let new_revision = next_record_revision();
         let refreshed = CachedPageEntry {
+            revision: new_revision,
             request_url: stale.request_url.clone(),
             final_url: stale.final_url.clone(),
             extract_base_url: stale.extract_base_url.clone(),
             status_code: 200,
             content_type: stale.content_type.clone(),
             strategy: stale.strategy.clone(),
-            etag: merged_etag,
-            last_modified: merged_last_mod,
+            etag: merged.etag.clone(),
+            last_modified: merged.last_modified.clone(),
+            cache_control: merged.cache_control.clone(),
+            vary: merged.vary.clone(),
+            expires: merged.expires.clone(),
+            date: merged.date.clone(),
+            age_secs: merged.age_secs,
             stored_at_unix: now_unix,
             expires_at_unix,
             body: stale.body.clone(),
@@ -613,6 +711,7 @@ impl PageCache {
 
         let header = PageCacheRecordHeader {
             schema_version: RECORD_SCHEMA_VERSION,
+            revision: new_revision,
             key_hex: key_hex.to_string(),
             request_url: refreshed.request_url.clone(),
             final_url: refreshed.final_url.clone(),
@@ -622,24 +721,73 @@ impl PageCache {
             strategy: refreshed.strategy.clone(),
             etag: refreshed.etag.clone(),
             last_modified: refreshed.last_modified.clone(),
+            cache_control: refreshed.cache_control.clone(),
+            vary: refreshed.vary.clone(),
+            expires: refreshed.expires.clone(),
+            date: refreshed.date.clone(),
+            age_secs: refreshed.age_secs,
             stored_at_unix: now_unix,
             expires_at_unix,
             body_len: refreshed.body.len(),
             body_sha256: sha256_hex(&refreshed.body),
         };
         let encoded = encode_record(&header, &refreshed.body)?;
+        if encoded.len() as u64 > self.max_total_bytes {
+            return Ok(None);
+        }
 
         ensure_private_dir(&self.state_dir)?;
         let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) == expected_gen {
-            let dir = self.cache_dir();
-            ensure_private_dir(&dir)?;
-            let target = self.entry_path(key_hex);
-            write_private_file_atomic(&target, &encoded)?;
-            let _ = evict_lru_unlocked(&dir, self.max_total_bytes, self.max_entries, Some(&target));
+        if read_generation_file(&self.gen_path()) != expected_gen {
+            return Ok(None);
+        }
+        let dir = self.cache_dir();
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let filename = Self::entry_filename(key_hex);
+        let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
+            Ok(Some((entry, _))) => entry,
+            _ => return Ok(None),
+        };
+        if current.revision != stale.revision {
+            return Ok(None);
         }
 
+        reserve_lru_budget_anchored(
+            &dir,
+            self.max_total_bytes,
+            self.max_entries,
+            encoded.len() as u64,
+            &filename,
+        )?;
+        write_record_atomic_anchored(&dir, &filename, &encoded)?;
         Ok(Some(refreshed))
+    }
+
+    /// Evict a cached entry only if both generation and record revision still match.
+    pub fn evict_if_matches(
+        &self,
+        expected_gen: u64,
+        key_hex: &str,
+        expected_revision: u64,
+    ) -> Result<()> {
+        if !is_valid_key_hex(key_hex) || !self.cache_dir().exists() {
+            return Ok(());
+        }
+        let _lock = acquire_private_lock(&self.lock_path())?;
+        if read_generation_file(&self.gen_path()) != expected_gen {
+            return Ok(());
+        }
+        let dir = self.cache_dir();
+        let filename = Self::entry_filename(key_hex);
+        if let Ok(Some((entry, _))) = read_verified_record_anchored(&dir, &filename, key_hex, false)
+        {
+            if entry.revision == expected_revision {
+                let _ = unlink_entry_anchored(&dir, &filename);
+            }
+        }
+        Ok(())
     }
 
     pub fn evict(&self, key_hex: &str) -> Result<()> {
@@ -647,12 +795,45 @@ impl PageCache {
             return Ok(());
         }
         let _lock = acquire_private_lock(&self.lock_path())?;
-        let target = self.entry_path(key_hex);
-        match std::fs::remove_file(&target) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        let filename = Self::entry_filename(key_hex);
+        unlink_entry_anchored(&self.cache_dir(), &filename)
+    }
+}
+
+/// Merge HTTP `304 Not Modified` cache headers over the stored `200` headers per RFC 9111 §3.2.
+fn merge_304_evidence(
+    stale: &CachedPageEntry,
+    evidence_304: &HttpCacheEvidence,
+) -> HttpCacheEvidence {
+    if is_hop_evidence_disqualifying(evidence_304) {
+        return evidence_304.clone();
+    }
+    HttpCacheEvidence {
+        etag: evidence_304.etag.clone().or_else(|| stale.etag.clone()),
+        last_modified: evidence_304
+            .last_modified
+            .clone()
+            .or_else(|| stale.last_modified.clone()),
+        cache_control: if !evidence_304.cache_control.is_empty() {
+            evidence_304.cache_control.clone()
+        } else {
+            stale.cache_control.clone()
+        },
+        vary: if !evidence_304.vary.is_empty() {
+            evidence_304.vary.clone()
+        } else {
+            stale.vary.clone()
+        },
+        expires: evidence_304
+            .expires
+            .clone()
+            .or_else(|| stale.expires.clone()),
+        date: evidence_304.date.clone().or_else(|| stale.date.clone()),
+        age_secs: evidence_304.age_secs,
+        had_set_cookie_any_hop: false,
+        disqualified_any_hop: false,
+        transport_used_cookies: false,
+        cache_evidence_complete: true,
     }
 }
 
@@ -722,19 +903,89 @@ fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>>
     Ok(buf)
 }
 
-fn read_verified_record(path: &Path, expected_key_hex: &str) -> Result<Option<CachedPageEntry>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+#[cfg(unix)]
+fn open_verified_cache_dir(dir: &Path) -> Result<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        anyhow::bail!("page cache directory is not a directory");
+    }
+    if st.st_uid != unsafe { libc::geteuid() } {
+        anyhow::bail!("page cache directory owned by another uid");
+    }
+    if (st.st_mode as u32 & 0o077) != 0 {
+        anyhow::bail!("page cache directory has group/other permissions");
+    }
+    Ok(dir_fd)
+}
+
+fn read_verified_record_anchored(
+    dir: &Path,
+    filename: &str,
+    expected_key_hex: &str,
+    _open_for_touch: bool,
+) -> Result<Option<(CachedPageEntry, std::fs::File)>> {
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let dir_fd = match open_verified_cache_dir(dir) {
+            Ok(fd) => fd,
+            Err(err) => {
+                if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                    if io_err.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(None);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let c_name = CString::new(filename)?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let io_err = std::io::Error::last_os_error();
+            if io_err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(io_err.into());
+        }
+        unsafe { std::fs::File::from_raw_fd(raw_fd) }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let path = dir.join(filename);
+        match std::fs::OpenOptions::new().read(true).open(&path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    };
+
     let meta = file.metadata()?;
     if !meta.is_file() {
         anyhow::bail!("page cache entry is not a regular file");
@@ -745,6 +996,12 @@ fn read_verified_record(path: &Path, expected_key_hex: &str) -> Result<Option<Ca
         let current_uid = unsafe { libc::geteuid() };
         if meta.uid() != current_uid {
             anyhow::bail!("page cache entry owned by another uid");
+        }
+        if meta.nlink() != 1 {
+            anyhow::bail!("page cache entry must not be hardlinked");
+        }
+        if (meta.mode() & 0o077) != 0 {
+            anyhow::bail!("page cache entry has group/other permissions");
         }
     }
     let max_file_len = (RECORD_MAGIC.len()
@@ -757,7 +1014,7 @@ fn read_verified_record(path: &Path, expected_key_hex: &str) -> Result<Option<Ca
     }
 
     let mut raw = Vec::new();
-    file.take(max_file_len + 1).read_to_end(&mut raw)?;
+    (&file).take(max_file_len + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > max_file_len || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
     {
         anyhow::bail!("page cache record truncated or oversized");
@@ -796,36 +1053,161 @@ fn read_verified_record(path: &Path, expected_key_hex: &str) -> Result<Option<Ca
         anyhow::bail!("page cache record body sha256 mismatch");
     }
 
-    Ok(Some(CachedPageEntry {
-        request_url: header.request_url,
-        final_url: header.final_url,
-        extract_base_url: header.extract_base_url,
-        status_code: header.status_code,
-        content_type: header.content_type,
-        strategy: header.strategy,
-        etag: header.etag,
-        last_modified: header.last_modified,
-        stored_at_unix: header.stored_at_unix,
-        expires_at_unix: header.expires_at_unix,
-        body,
-    }))
+    Ok(Some((
+        CachedPageEntry {
+            revision: header.revision,
+            request_url: header.request_url,
+            final_url: header.final_url,
+            extract_base_url: header.extract_base_url,
+            status_code: header.status_code,
+            content_type: header.content_type,
+            strategy: header.strategy,
+            etag: header.etag,
+            last_modified: header.last_modified,
+            cache_control: header.cache_control,
+            vary: header.vary,
+            expires: header.expires,
+            date: header.date,
+            age_secs: header.age_secs,
+            stored_at_unix: header.stored_at_unix,
+            expires_at_unix: header.expires_at_unix,
+            body,
+        },
+        file,
+    )))
 }
 
-fn touch_entry_mtime(path: &Path) {
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+fn touch_verified_file_mtime(file: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::futimens(file.as_raw_fd(), std::ptr::null());
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = file.set_modified(SystemTime::now());
     }
 }
 
-fn evict_lru_unlocked(
+fn unlink_entry_anchored(dir: &Path, filename: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::AsRawFd;
+
+        let dir_fd = match open_verified_cache_dir(dir) {
+            Ok(fd) => fd,
+            Err(err) => {
+                if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                    if io_err.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(());
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let c_name = CString::new(filename)?;
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if rc != 0 {
+            let io_err = std::io::Error::last_os_error();
+            if io_err.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_err.into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::remove_file(dir.join(filename)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let dir_fd = open_verified_cache_dir(dir)?;
+        let seq = REVISION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(".{filename}.tmp.{}.{seq}", std::process::id());
+        let c_tmp = CString::new(tmp_name.as_str())?;
+        let c_final = CString::new(filename)?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let write_res = (|| -> Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            unsafe {
+                let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        let rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir_fd.as_raw_fd(),
+                c_final.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let io_err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(io_err.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        write_private_file_atomic(&dir.join(filename), bytes)
+    }
+}
+
+/// Reserve disk budget BEFORE writing a new `incoming_bytes` record into `dir`,
+/// evicting oldest-accessed entries via anchored `unlinkat` and propagating errors.
+fn reserve_lru_budget_anchored(
     dir: &Path,
     max_total_bytes: u64,
     max_entries: usize,
-    protected: Option<&Path>,
+    incoming_bytes: u64,
+    target_filename: &str,
 ) -> Result<usize> {
-    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut entries: Vec<(String, u64, SystemTime)> = Vec::new();
     let mut total_bytes = 0u64;
+    let mut target_present = false;
+
     for item in std::fs::read_dir(dir)?.flatten() {
+        let name = item.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".plebcache") {
+            continue;
+        }
         let path = item.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -834,12 +1216,18 @@ fn evict_lru_unlocked(
             continue;
         }
         let len = meta.len();
+        if name_str == target_filename {
+            target_present = true;
+            continue;
+        }
         total_bytes = total_bytes.saturating_add(len);
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        entries.push((path, len, mtime));
+        entries.push((name_str.to_string(), len, mtime));
     }
 
-    if total_bytes <= max_total_bytes && entries.len() <= max_entries {
+    let target_bytes_budget = max_total_bytes.saturating_sub(incoming_bytes);
+    let target_entries_budget = max_entries.saturating_sub(1);
+    if total_bytes <= target_bytes_budget && entries.len() <= target_entries_budget {
         return Ok(0);
     }
 
@@ -848,18 +1236,18 @@ fn evict_lru_unlocked(
 
     let mut remaining_entries = entries.len();
     let mut evicted = 0usize;
-    for (path, len, _) in entries {
-        if total_bytes <= max_total_bytes && remaining_entries <= max_entries {
+    for (name, len, _) in entries {
+        if total_bytes <= target_bytes_budget && remaining_entries <= target_entries_budget {
             break;
         }
-        if protected.is_some_and(|p| p == path) {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-            remaining_entries = remaining_entries.saturating_sub(1);
-            evicted += 1;
-        }
+        unlink_entry_anchored(dir, &name)?;
+        total_bytes = total_bytes.saturating_sub(len);
+        remaining_entries = remaining_entries.saturating_sub(1);
+        evicted += 1;
+    }
+    let _ = target_present;
+    if total_bytes > target_bytes_budget || remaining_entries > target_entries_budget {
+        anyhow::bail!("page cache unable to reclaim enough space for new record");
     }
     Ok(evicted)
 }

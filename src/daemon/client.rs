@@ -155,15 +155,17 @@ pub async fn daemon_http_get_with_request_options(
         if_none_match: opts.if_none_match.clone(),
         if_modified_since: opts.if_modified_since.clone(),
         stateless_anonymous: opts.stateless_anonymous,
+        pdf_max_body_bytes: opts.pdf_max_body_bytes,
         expected_protocol_version: Some(PROTOCOL_VERSION),
         expected_build_id: Some(BUILD_ID.to_string()),
     };
     let io_timeout = timeout.saturating_add(CLIENT_IO_GRACE);
+    let rpc_body_limit = max_body_bytes.max(opts.pdf_max_body_bytes.unwrap_or(0));
     let (hdr, body) = send_daemon_rpc(
         state_dir,
         &req,
         io_timeout,
-        max_body_bytes,
+        rpc_body_limit,
         idle_timeout,
         verbose,
         daemon_executable,

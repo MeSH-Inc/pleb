@@ -1298,6 +1298,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 respect_robots,
                 apply_rewrites: !no_rewrite,
                 no_cache,
+                public_only: false,
             };
 
             if !batch_mode {

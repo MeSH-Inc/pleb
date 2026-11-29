@@ -442,6 +442,7 @@ async fn handle_connection(
             if_none_match,
             if_modified_since,
             stateless_anonymous,
+            pdf_max_body_bytes,
             expected_protocol_version,
             expected_build_id,
         } => {
@@ -475,6 +476,8 @@ async fn handle_connection(
                 if_none_match,
                 if_modified_since,
                 stateless_anonymous,
+                public_only: false,
+                pdf_max_body_bytes,
             };
             let get_fut =
                 slot.client

@@ -95,6 +95,8 @@ pub struct HttpCacheEvidence {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had_set_cookie_any_hop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disqualified_any_hop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transport_used_cookies: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_evidence_complete: bool,
@@ -103,9 +105,7 @@ pub struct HttpCacheEvidence {
 impl HttpCacheEvidence {
     pub fn capture_header(&mut self, name: &str, value: &str) {
         if name.eq_ignore_ascii_case("set-cookie") {
-            if !value.trim().is_empty() {
-                self.had_set_cookie_any_hop = true;
-            }
+            self.had_set_cookie_any_hop = true;
         } else if name.eq_ignore_ascii_case("etag") {
             if self.etag.is_none() {
                 self.etag = sanitize_bounded_cache_header(value, MAX_CACHE_ETAG_BYTES);
@@ -149,8 +149,52 @@ impl HttpCacheEvidence {
         } else if name.eq_ignore_ascii_case("age") && self.age_secs.is_none() {
             if let Ok(secs) = value.trim().parse::<u64>() {
                 self.age_secs = Some(secs);
+            } else if !value.trim().is_empty() {
+                self.cache_evidence_complete = false;
             }
         }
+    }
+}
+
+fn is_cache_policy_header_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("vary")
+        || name.eq_ignore_ascii_case("expires")
+        || name.eq_ignore_ascii_case("date")
+        || name.eq_ignore_ascii_case("age")
+        || name.eq_ignore_ascii_case("etag")
+        || name.eq_ignore_ascii_case("last-modified")
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodySizeLimits {
+    pub base: usize,
+    pub pdf: Option<usize>,
+}
+
+pub(crate) fn effective_response_body_limit(
+    limits: BodySizeLimits,
+    content_type: Option<&str>,
+    final_url: &str,
+) -> usize {
+    let Some(pdf_cap) = limits.pdf else {
+        return limits.base;
+    };
+    if pdf_cap <= limits.base {
+        return limits.base;
+    }
+    let mime = crate::extract::extract_mime(content_type);
+    let is_pdf_ct = matches!(
+        mime.as_deref(),
+        Some("application/pdf" | "application/x-pdf")
+    );
+    let is_pdf_url = url::Url::parse(final_url)
+        .ok()
+        .is_some_and(|u| crate::extract::url_path_ends_with_pdf(u.path()));
+    if is_pdf_ct || is_pdf_url {
+        pdf_cap
+    } else {
+        limits.base
     }
 }
 
@@ -288,6 +332,10 @@ pub struct RequestHeaderOptions {
     pub if_modified_since: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stateless_anonymous: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_max_body_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -433,6 +481,8 @@ fn build_reqwest_client(
 
     if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    } else {
+        builder = builder.no_proxy();
     }
 
     Ok(builder.build()?)
@@ -623,6 +673,24 @@ impl TransportClient {
             validate_web_bot_auth_headers(wba)?;
         }
 
+        if opts.public_only {
+            let headers = request_headers_reqwest(url, opts)?;
+            let disable_redirects = opts.disable_redirects
+                || opts.web_bot_auth.is_some()
+                || opts.if_none_match.is_some()
+                || opts.if_modified_since.is_some();
+            return execute_public_only_get(
+                url,
+                headers,
+                timeout,
+                max_body_bytes,
+                opts.pdf_max_body_bytes,
+                disable_redirects,
+            )
+            .await;
+        }
+        let has_conditional_validators =
+            opts.if_none_match.is_some() || opts.if_modified_since.is_some();
         match &self.backend {
             #[cfg(unix)]
             TransportBackend::Daemon {
@@ -632,12 +700,16 @@ impl TransportClient {
                 verbose,
                 daemon_executable,
             } => {
+                let mut effective_opts = opts.clone();
+                if has_conditional_validators {
+                    effective_opts.disable_redirects = true;
+                }
                 crate::daemon::client::daemon_http_get_with_request_options(
                     state_dir,
                     proxy.as_deref(),
                     timeout,
                     max_body_bytes,
-                    opts,
+                    &effective_opts,
                     *idle_timeout,
                     *verbose,
                     url,
@@ -648,9 +720,18 @@ impl TransportClient {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { engine } => {
                 let headers = request_header_pairs(true, url, opts)?;
-                let disable_redirects = opts.disable_redirects || opts.web_bot_auth.is_some();
+                let disable_redirects = opts.disable_redirects
+                    || opts.web_bot_auth.is_some()
+                    || has_conditional_validators;
                 let resp = engine
-                    .get_with_redirects(url, &headers, timeout, max_body_bytes, disable_redirects)
+                    .get_with_redirects_and_pdf_limit(
+                        url,
+                        &headers,
+                        timeout,
+                        max_body_bytes,
+                        opts.pdf_max_body_bytes,
+                        disable_redirects,
+                    )
                     .await?;
                 Ok(HttpResponse {
                     status: resp.status_code,
@@ -671,18 +752,23 @@ impl TransportClient {
                 has_cookie_store,
             } => {
                 let headers = request_headers_reqwest(url, opts)?;
-                let no_redirects = opts.disable_redirects || opts.web_bot_auth.is_some();
                 if opts.stateless_anonymous {
+                    let stateless_no_redirects =
+                        opts.disable_redirects || opts.web_bot_auth.is_some();
                     execute_reqwest_stateless_get(
                         stateless_no_redirect_client,
                         url,
                         headers,
                         timeout,
                         max_body_bytes,
-                        no_redirects,
+                        opts.pdf_max_body_bytes,
+                        stateless_no_redirects,
                     )
                     .await
                 } else {
+                    let no_redirects = opts.disable_redirects
+                        || opts.web_bot_auth.is_some()
+                        || has_conditional_validators;
                     let client = if no_redirects {
                         no_redirect_client
                     } else {
@@ -693,7 +779,10 @@ impl TransportClient {
                         url,
                         headers,
                         timeout,
-                        max_body_bytes,
+                        BodySizeLimits {
+                            base: max_body_bytes,
+                            pdf: opts.pdf_max_body_bytes,
+                        },
                         *has_cookie_store,
                         no_redirects,
                     )
@@ -761,7 +850,10 @@ impl TransportClient {
                     url,
                     headers,
                     timeout,
-                    max_body_bytes,
+                    BodySizeLimits {
+                        base: max_body_bytes,
+                        pdf: opts.pdf_max_body_bytes,
+                    },
                     *has_cookie_store || auth_header.is_some(),
                     true,
                 )
@@ -980,7 +1072,7 @@ async fn execute_reqwest_get(
     url: &str,
     headers: reqwest::header::HeaderMap,
     timeout: Duration,
-    max_body_bytes: usize,
+    limits: BodySizeLimits,
     transport_used_cookies: bool,
     single_hop: bool,
 ) -> Result<HttpResponse> {
@@ -1035,13 +1127,17 @@ async fn execute_reqwest_get(
                 cache_evidence.capture_header(name.as_str(), val_str);
             } else if name.as_str().eq_ignore_ascii_case("set-cookie") {
                 cache_evidence.had_set_cookie_any_hop = true;
+            } else if is_cache_policy_header_name(name.as_str()) {
+                cache_evidence.cache_evidence_complete = false;
             }
         }
+        let effective_limit =
+            effective_response_body_limit(limits, content_type.as_deref(), &final_url);
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_send_error)? {
-            if body.len().saturating_add(chunk.len()) > max_body_bytes {
+            if body.len().saturating_add(chunk.len()) > effective_limit {
                 return Err(anyhow::Error::new(ResponseTooLargeError {
-                    limit_bytes: max_body_bytes,
+                    limit_bytes: effective_limit,
                 }));
             }
             body.extend_from_slice(&chunk);
@@ -1074,12 +1170,14 @@ async fn execute_reqwest_stateless_get(
     mut headers: reqwest::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
+    pdf_max_body_bytes: Option<usize>,
     disable_redirects: bool,
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
     let origin_url = url::Url::parse(url).ok();
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
+    let mut disqualified_any_hop = false;
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1089,18 +1187,29 @@ async fn execute_reqwest_stateless_get(
                 format!("request timed out after {:?}", timeout),
             )));
         }
+        if let Ok(parsed_cur) = url::Url::parse(&current_url) {
+            if !parsed_cur.username().is_empty() || parsed_cur.password().is_some() {
+                disqualified_any_hop = true;
+            }
+        }
         let mut resp = execute_reqwest_get(
             no_redirect_client,
             &current_url,
             headers.clone(),
             remaining,
-            max_body_bytes,
+            BodySizeLimits {
+                base: max_body_bytes,
+                pdf: pdf_max_body_bytes,
+            },
             false,
             true,
         )
         .await?;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        disqualified_any_hop |=
+            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
@@ -1141,6 +1250,157 @@ async fn execute_reqwest_stateless_get(
         current_url = target.into();
     }
     unreachable!("stateless redirect loop exits within 10 hops")
+}
+
+/// Strictly public-only outbound GET (used for MCP public batch fetches).
+/// Rejects local/private hostnames, userinfo, and any DNS answer pointing to a
+/// non-public IP address, binding the single-hop `reqwest::Client` to the
+/// verified public socket addresses via `resolve_to_addrs`.
+async fn execute_public_only_get(
+    url: &str,
+    mut headers: reqwest::header::HeaderMap,
+    timeout: Duration,
+    max_body_bytes: usize,
+    pdf_max_body_bytes: Option<usize>,
+    disable_redirects: bool,
+) -> Result<HttpResponse> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut current_url = url.to_string();
+    let mut had_set_cookie_any_hop = false;
+    let mut disqualified_any_hop = false;
+
+    for hop in 0..=10 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("request timed out after {:?}", timeout),
+            )));
+        }
+        let parsed = url::Url::parse(&current_url).map_err(|_| {
+            anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked invalid public-only URL: {current_url}"),
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe public-only URL: {current_url}"),
+            )));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked hostless public-only URL: {current_url}"),
+            )));
+        };
+        if crate::policy::is_local_or_private_host(host) {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked non-public host {host} in public-only fetch"),
+            )));
+        }
+        let Some(port) = parsed.port_or_known_default() else {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked URL without known port: {current_url}"),
+            )));
+        };
+
+        let resolved: Vec<std::net::SocketAddr> =
+            tokio::time::timeout(remaining, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| {
+                    anyhow::Error::new(TransportError::new(
+                        TransportErrorKind::Timeout,
+                        format!("DNS resolution timed out after {:?}", timeout),
+                    ))
+                })?
+                .map_err(|e| {
+                    anyhow::Error::new(
+                        TransportError::new(
+                            TransportErrorKind::Network,
+                            format!("DNS lookup failed for {host}: {e}"),
+                        )
+                        .with_retryable(true),
+                    )
+                })?
+                .collect();
+        if resolved.is_empty()
+            || resolved
+                .iter()
+                .any(|addr| crate::policy::is_local_or_private_ip(addr.ip()))
+        {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked non-public resolved address for host {host}"),
+            )));
+        }
+
+        let pinned_client = reqwest::Client::builder()
+            .user_agent(chrome_user_agent())
+            .redirect(reqwest::redirect::Policy::none())
+            .cookie_store(false)
+            .no_proxy()
+            .gzip(true)
+            .brotli(true)
+            .deflate(true)
+            .resolve_to_addrs(host, &resolved)
+            .build()?;
+
+        let mut resp = execute_reqwest_get(
+            &pinned_client,
+            &current_url,
+            headers.clone(),
+            remaining,
+            BodySizeLimits {
+                base: max_body_bytes,
+                pdf: pdf_max_body_bytes,
+            },
+            false,
+            true,
+        )
+        .await?;
+        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        disqualified_any_hop |=
+            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
+        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
+        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
+
+        let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
+        if disable_redirects || !is_redirect {
+            return Ok(resp);
+        }
+        let Some(loc) = resp.location_header.as_deref() else {
+            return Ok(resp);
+        };
+        if hop >= 10 {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::Network,
+                "too many redirects",
+            )));
+        }
+        let Some(target) = parsed.join(loc).ok().or_else(|| url::Url::parse(loc).ok()) else {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {loc}"),
+            )));
+        };
+        if !crate::policy::is_safe_redirect_url(&parsed, &target) {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe redirect to {target}"),
+            )));
+        }
+        headers.remove(reqwest::header::IF_NONE_MATCH);
+        headers.remove(reqwest::header::IF_MODIFIED_SINCE);
+        current_url = target.into();
+    }
+    unreachable!("public-only redirect loop exits within 10 hops")
 }
 
 fn request_headers_reqwest(

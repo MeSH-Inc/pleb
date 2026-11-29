@@ -78,6 +78,8 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stateless_anonymous: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pdf_max_body_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_protocol_version: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_build_id: Option<String>,
