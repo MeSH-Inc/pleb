@@ -1988,6 +1988,96 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_keychain_
     assert_eq!(forced_json["installed"][0]["status"], "installed");
     assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
 
+    // Unmodified older pleb-managed SKILL.md (matching `.pleb-skill.sha256`) auto-updates without --force,
+    // and `pleb status --json` accurately reports `stale`, `up_to_date`, and `modified` states.
+    let prior_skill = "old bundled pleb skill\n";
+    let prior_hash = pleb::fetch::sha256_hex(prior_skill.as_bytes());
+    let home_root = TempDir::new();
+    let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
+    let codex_skill_dir = home_root.path().join(".codex/skills/pleb");
+    fs::create_dir_all(&claude_skill_dir).unwrap();
+    fs::create_dir_all(&codex_skill_dir).unwrap();
+    fs::write(claude_skill_dir.join("SKILL.md"), prior_skill).unwrap();
+    fs::write(
+        claude_skill_dir.join(".pleb-skill.sha256"),
+        format!("{prior_hash}\n"),
+    )
+    .unwrap();
+    fs::write(codex_skill_dir.join("SKILL.md"), "user edited skill\n").unwrap();
+    fs::write(
+        codex_skill_dir.join(".pleb-skill.sha256"),
+        format!("{prior_hash}\n"),
+    )
+    .unwrap();
+
+    let status_before = Command::new(pleb_bin)
+        .env("HOME", home_root.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--state-dir"])
+        .arg(state_dir.path())
+        .args(["--json", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_before.status.code(), Some(0));
+    let status_before_json: serde_json::Value =
+        serde_json::from_slice(&status_before.stdout).unwrap();
+    let skills_before = status_before_json["skills"].as_array().unwrap();
+    assert!(skills_before.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
+            && s["status"] == "stale"
+    }));
+    assert!(skills_before.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".codex/skills/pleb/SKILL.md"))
+            && s["status"] == "modified"
+    }));
+
+    let auto_updated = Command::new(pleb_bin)
+        .args([
+            "--json",
+            "skill",
+            "install",
+            "--dir",
+            claude_skill_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(auto_updated.status.code(), Some(0));
+    let auto_updated_json: serde_json::Value =
+        serde_json::from_slice(&auto_updated.stdout).unwrap();
+    assert_eq!(auto_updated_json["installed"][0]["status"], "updated");
+    assert_eq!(
+        fs::read_to_string(claude_skill_dir.join("SKILL.md")).unwrap(),
+        canonical_str
+    );
+
+    let status_after = Command::new(pleb_bin)
+        .env("HOME", home_root.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--state-dir"])
+        .arg(state_dir.path())
+        .args(["--json", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_after.status.code(), Some(0));
+    let status_after_json: serde_json::Value =
+        serde_json::from_slice(&status_after.stdout).unwrap();
+    let skills_after = status_after_json["skills"].as_array().unwrap();
+    assert!(skills_after.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
+            && s["status"] == "up_to_date"
+    }));
+
     // 6. `--focus` rejects incompatible formats/flags loudly and works cleanly on markdown fetches.
     for bad_args in [
         vec![

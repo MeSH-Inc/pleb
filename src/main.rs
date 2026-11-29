@@ -363,6 +363,9 @@ enum Command {
         /// Skip installing or updating the bundled SKILL.md
         #[arg(long)]
         skip_skill: bool,
+        /// Overwrite locally modified SKILL.md files or symlinks during setup
+        #[arg(long)]
+        force: bool,
         /// Unregister `pleb` from the target harness(es)
         #[arg(long)]
         remove: bool,
@@ -599,6 +602,12 @@ struct CdpStatusJson {
 }
 
 #[derive(Serialize)]
+struct SkillStatusEntry {
+    path: String,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
 struct StatusJson {
     version: &'static str,
     cronet_enabled: bool,
@@ -609,6 +618,8 @@ struct StatusJson {
     page_cache: pleb::policy::PageCacheStats,
     search_providers: BTreeMap<String, SearchProviderStatus>,
     agent_identity: auth::AgentIdentityStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillStatusEntry>,
 }
 
 #[derive(Serialize)]
@@ -799,6 +810,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let cdp_access = auth::cdp_access_status_from_results(&all_creds);
             let cdp_renderer = build_cdp_status(&config, cdp_access);
             let page_cache = pleb::policy::page_cache::page_cache_stats(&config.state_dir);
+            let skills = probe_installed_skills();
 
             if json {
                 let payload = StatusJson {
@@ -811,6 +823,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     page_cache,
                     search_providers,
                     agent_identity,
+                    skills,
                 };
                 print_json(&payload)?;
             } else {
@@ -866,6 +879,20 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         configured.join(", ")
                     }
                 );
+                if !skills.is_empty() {
+                    let stale = skills.iter().filter(|s| s.status == "stale").count();
+                    let modified = skills.iter().filter(|s| s.status == "modified").count();
+                    if stale == 0 && modified == 0 {
+                        println!("Skills: {} installed (all up to date)", skills.len());
+                    } else {
+                        println!(
+                            "Skills: {} installed ({} stale, {} modified — run `pleb skill install` or `pleb skill install --force`)",
+                            skills.len(),
+                            stale,
+                            modified
+                        );
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -915,6 +942,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             scope,
             hooks,
             skip_skill,
+            force,
             remove,
             dry_run,
         } => {
@@ -930,7 +958,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 setup::run_setup(&opts).map_err(|e| CliError::runtime("setup_error", e))?;
             if !skip_skill && !remove && !dry_run {
                 let targets = resolve_setup_skill_targets(target)?;
-                let installed = install_bundled_skill_targets(targets, false)?;
+                let installed = install_bundled_skill_targets(targets, force)?;
                 report.skills = installed
                     .into_iter()
                     .map(|e| setup::SkillInstallStatus {
@@ -2534,8 +2562,54 @@ fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+const SKILL_CHECKSUM_FILE: &str = ".pleb-skill.sha256";
+
 fn write_skill_file_atomic(skill_path: &std::path::Path, content: &str) -> std::io::Result<()> {
     write_file_atomic(skill_path, content.as_bytes())
+}
+
+fn read_managed_skill_checksum(dest: &std::path::Path) -> Option<String> {
+    let path = dest.join(SKILL_CHECKSUM_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn write_managed_skill_checksum(dest: &std::path::Path, content: &str) -> std::io::Result<()> {
+    let checksum = format!("{}\n", fetch::sha256_hex(content.as_bytes()));
+    write_file_atomic(&dest.join(SKILL_CHECKSUM_FILE), checksum.as_bytes())
+}
+
+fn probe_installed_skills() -> Vec<SkillStatusEntry> {
+    let Ok(targets) = resolve_skill_install_targets(None) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for dest in targets {
+        let skill_path = dest.join("SKILL.md");
+        let Ok(existing) = std::fs::read_to_string(&skill_path) else {
+            continue;
+        };
+        let status = if existing == BUNDLED_SKILL_MD {
+            "up_to_date"
+        } else if read_managed_skill_checksum(&dest)
+            .is_some_and(|saved| saved == fetch::sha256_hex(existing.as_bytes()))
+        {
+            "stale"
+        } else {
+            "modified"
+        };
+        entries.push(SkillStatusEntry {
+            path: skill_path.display().to_string(),
+            status,
+        });
+    }
+    entries
 }
 
 fn install_bundled_skill(
@@ -2591,6 +2665,7 @@ fn install_bundled_skill_targets(
 
         std::fs::create_dir_all(&dest).map_err(|e| CliError::runtime("skill_error", e))?;
 
+        let mut was_managed_upgrade = false;
         match std::fs::symlink_metadata(&skill_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if !force {
@@ -2618,13 +2693,18 @@ fn install_bundled_skill_targets(
                 let existing = std::fs::read_to_string(&skill_path)
                     .map_err(|e| CliError::runtime("skill_error", e))?;
                 if existing == BUNDLED_SKILL_MD {
+                    let _ = write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD);
                     entries.push(SkillInstallEntry {
                         path: skill_path.display().to_string(),
                         status: "up_to_date",
                     });
                     continue;
                 }
-                if !force {
+                let is_unmodified_managed = read_managed_skill_checksum(&dest)
+                    .is_some_and(|saved| saved == fetch::sha256_hex(existing.as_bytes()));
+                if is_unmodified_managed {
+                    was_managed_upgrade = true;
+                } else if !force {
                     return Err(CliError::runtime(
                         "skill_error",
                         format!(
@@ -2640,9 +2720,15 @@ fn install_bundled_skill_targets(
 
         write_skill_file_atomic(&skill_path, BUNDLED_SKILL_MD)
             .map_err(|e| CliError::runtime("skill_error", e))?;
+        write_managed_skill_checksum(&dest, BUNDLED_SKILL_MD)
+            .map_err(|e| CliError::runtime("skill_error", e))?;
         entries.push(SkillInstallEntry {
             path: skill_path.display().to_string(),
-            status: "installed",
+            status: if was_managed_upgrade {
+                "updated"
+            } else {
+                "installed"
+            },
         });
     }
     Ok(entries)

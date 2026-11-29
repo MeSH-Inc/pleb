@@ -167,11 +167,11 @@ cargo install pleb --locked
 git pull --rebase
 cargo install --path . --features cronet --locked
 
-# Refresh installed agent SKILL.md copies after upgrading
-pleb skill install --force
+# Refresh installed agent SKILL.md copies after upgrading (auto-updates unmodified managed copies; add --force to overwrite local edits)
+pleb skill install
 ```
 
-After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation. If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local state under `~/.pleb/` (`auth.json`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
+After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation. `pleb skill install` and `pleb setup` track each managed `SKILL.md` checksum in `.pleb-skill.sha256`, so unmodified older bundled skills refresh automatically without `--force` while local customizations remain protected (`pleb status` reports `up_to_date`, `stale`, or `modified` skill copies). If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local state under `~/.pleb/` (`auth.json`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
 
 ### Verifying the Installation
 
