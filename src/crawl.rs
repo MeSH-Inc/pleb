@@ -11,11 +11,9 @@ use url::Url;
 
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
-use crate::extract::{
-    self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml,
-};
-use crate::fetch::{self, sanitize_diagnostic_origin, ContentOutcome, FetchError};
-use crate::policy::SourceMode;
+use crate::extract::{self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat};
+use crate::fetch::{self, sanitize_diagnostic_origin, ContentOutcome, FetchError, FetchOptions};
+use crate::policy::{RenderMode, SourceMode};
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
@@ -463,6 +461,7 @@ pub async fn crawl(
         &collected[0].2.url,
         0,
         0 < options.max_depth,
+        options.include_document_leaves,
         &policy,
         max_discovered_urls,
         &mut visited,
@@ -588,6 +587,7 @@ pub async fn crawl(
                 &item.page.url,
                 item.depth,
                 enqueue_next_depth,
+                options.include_document_leaves,
                 &policy,
                 max_discovered_urls,
                 &mut visited,
@@ -666,13 +666,39 @@ async fn fetch_and_extract_page(
     collect_links: bool,
     authorized_seed_origin: Option<&CanonicalOrigin>,
 ) -> std::result::Result<Option<FetchedCrawlPage>, FetchError> {
-    let html_result = fetch::fetch_html(ctx, &url, options.respect_robots).await?;
+    let fetch_opts = FetchOptions {
+        render: if ctx.is_authenticated() {
+            RenderMode::Cronet
+        } else {
+            RenderMode::Auto
+        },
+        source: if ctx.is_authenticated() {
+            SourceMode::None
+        } else {
+            options.source
+        },
+        respect_robots: options.respect_robots,
+        no_cache: options.no_cache,
+        apply_rewrites: !ctx.is_authenticated(),
+        extract: ExtractOptions {
+            format: options.format,
+            mode: options.extract_mode,
+            max_bytes: Some(per_page_max_bytes),
+            focus: options.focus.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
 
-    if html_result.status_code >= 400 || html_result.html.is_empty() {
+    let nav = fetch::fetch_document_with_links(ctx, &url, &fetch_opts, collect_links).await?;
+    let out = nav.output;
+    if out.status_code >= 400
+        || (out.content.is_empty() && out.content_outcome == ContentOutcome::Complete)
+    {
         return Ok(None);
     }
 
-    let page_url = Url::parse(&html_result.url).unwrap_or_else(|_| fallback_url.clone());
+    let page_url = Url::parse(&out.final_url).unwrap_or_else(|_| fallback_url.clone());
     // Spec §4.1: verify every authenticated child's final origin matches the
     // validated initial seed origin before collecting content or enqueueing links.
     if let Some(auth_origin) = authorized_seed_origin {
@@ -680,67 +706,32 @@ async fn fetch_and_extract_page(
             return Ok(None);
         }
     }
-    let is_html = extract::is_html_content_type(html_result.content_type.as_deref());
-    let parsed_doc = if is_html {
-        Some(
-            html_result
-                .parsed
-                .unwrap_or_else(|| ParsedHtml::parse(&html_result.html)),
-        )
-    } else {
-        None
-    };
 
-    let links = if collect_links {
-        parsed_doc
-            .as_ref()
-            .map(|doc| doc.links_with_titles(&page_url))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let opts = ExtractOptions {
-        format: options.format,
-        mode: options.extract_mode,
-        max_bytes: Some(per_page_max_bytes),
-        ..Default::default()
-    };
-    let extracted = extract::extract_document_parsed(
-        &html_result.html,
-        parsed_doc,
-        &page_url,
-        html_result.content_type.as_deref(),
-        &opts,
-    )
-    .map_err(FetchError::Transport)?;
-
-    let content_bytes = extracted.content.len();
-    let requested_url = (html_result.url != url).then_some(url.clone());
+    let requested_url = (out.final_url != url).then_some(url.clone());
     Ok(Some(FetchedCrawlPage {
         depth,
         discovery_sequence,
         requested_url: url,
         page: CrawlPage {
-            url: html_result.url,
+            url: out.final_url,
             requested_url,
-            representation_url: None,
+            representation_url: out.representation_url,
             alias_urls: Vec::new(),
-            content_type: html_result.content_type,
-            title: extracted.title,
-            content: extracted.content,
-            content_bytes,
+            content_type: out.content_type,
+            title: out.title,
+            content: out.content,
+            content_bytes: out.content_bytes,
             depth,
-            status_code: html_result.status_code,
-            strategy: html_result.strategy,
-            content_outcome: html_result.content_outcome,
-            cached: false,
-            truncated: extracted.truncated,
-            next_offset: extracted.next_offset,
-            acquired_sha256: html_result.acquired_sha256,
-            warning: html_result.warning,
+            status_code: out.status_code,
+            strategy: out.strategy,
+            content_outcome: out.content_outcome,
+            cached: out.cached,
+            truncated: out.truncated,
+            next_offset: out.next_offset,
+            acquired_sha256: out.acquired_sha256,
+            warning: out.warning,
         },
-        links,
+        links: nav.discovered_links_with_titles,
     }))
 }
 
@@ -750,6 +741,7 @@ fn enqueue_discovered_links(
     parent_url: &str,
     parent_depth: u32,
     enqueue_pages: bool,
+    include_document_leaves: bool,
     policy: &DiscoveryPolicy<'_>,
     max_discovered_urls: usize,
     visited: &mut HashSet<String>,
@@ -769,12 +761,23 @@ fn enqueue_discovered_links(
                     seen_leaves,
                     document_leaves,
                     &link,
-                    norm,
+                    norm.clone(),
                     parent_url,
                     kind,
                     title,
                     child_depth,
                 );
+                if include_document_leaves && enqueue_pages && !visited.contains(&norm) {
+                    if *urls_discovered >= max_discovered_urls {
+                        *hit_discovery_limit = true;
+                        continue;
+                    }
+                    visited.insert(norm);
+                    *urls_discovered += 1;
+                    let seq = *next_discovery_seq;
+                    *next_discovery_seq += 1;
+                    queue.push_back((link.to_string(), seq));
+                }
             }
             CandidateKind::Page(norm) => {
                 if !enqueue_pages || visited.contains(&norm) {
@@ -928,11 +931,39 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     let mut seed_links: Vec<(Url, Option<String>)> = Vec::new();
     let mut seed_parent_url = start_url.to_string();
 
+    let map_fetch_opts = FetchOptions {
+        render: if ctx.is_authenticated() {
+            RenderMode::Cronet
+        } else {
+            RenderMode::Auto
+        },
+        source: if ctx.is_authenticated() {
+            SourceMode::None
+        } else {
+            SourceMode::Auto
+        },
+        respect_robots: options.respect_robots,
+        no_cache: options.no_cache,
+        apply_rewrites: !ctx.is_authenticated(),
+        extract: ExtractOptions {
+            format: OutputFormat::Markdown,
+            mode: ExtractMode::Clean,
+            max_bytes: Some(256),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
     if max_attempts > 0 {
         pages_attempted += 1;
-        match fetch::fetch_html(ctx, start_url, options.respect_robots).await {
-            Ok(html_result) if html_result.status_code < 400 && !html_result.html.is_empty() => {
-                let final_url = Url::parse(&html_result.url).unwrap_or_else(|_| parsed.clone());
+        match fetch::fetch_document_with_links(ctx, start_url, &map_fetch_opts, true).await {
+            Ok(nav)
+                if nav.output.status_code < 400
+                    && (!nav.output.content.is_empty()
+                        || nav.output.content_outcome != ContentOutcome::Complete) =>
+            {
+                let final_url =
+                    Url::parse(&nav.output.final_url).unwrap_or_else(|_| parsed.clone());
                 let seed_origin_ok = if let Some(ref auth_origin) = authorized_seed_origin {
                     CanonicalOrigin::from_url(&final_url).ok().as_ref() == Some(auth_origin)
                 } else {
@@ -960,16 +991,10 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     visited.insert(normalize_url(start_url));
                     visited.insert(normalize_crawl_url(&final_url));
                     discovered.push(final_url.to_string());
-
-                    if extract::is_html_content_type(html_result.content_type.as_deref()) {
-                        let doc = html_result
-                            .parsed
-                            .unwrap_or_else(|| ParsedHtml::parse(&html_result.html));
-                        seed_links = doc.links_with_titles(&final_url);
-                    }
+                    seed_links = nav.discovered_links_with_titles;
                 }
             }
-            Ok(html_result) if html_result.status_code >= 400 => {
+            Ok(nav) if nav.output.status_code >= 400 => {
                 let failure_url = if ctx.is_authenticated() {
                     sanitize_diagnostic_origin(start_url)
                 } else {
@@ -978,7 +1003,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 failed_pages.push(CrawlFailure {
                     url: failure_url,
                     depth: 0,
-                    error: format!("HTTP {}", html_result.status_code),
+                    error: format!("HTTP {}", nav.output.status_code),
                     kind: "http_error".to_string(),
                 });
             }
@@ -1048,9 +1073,15 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         }
         pages_attempted += 1;
 
-        let html_result = match fetch::fetch_html(ctx, &url, options.respect_robots).await {
-            Ok(r) if r.status_code < 400 && !r.html.is_empty() => r,
-            Ok(r) if r.status_code >= 400 => {
+        let nav = match fetch::fetch_document_with_links(ctx, &url, &map_fetch_opts, true).await {
+            Ok(n)
+                if n.output.status_code < 400
+                    && (!n.output.content.is_empty()
+                        || n.output.content_outcome != ContentOutcome::Complete) =>
+            {
+                n
+            }
+            Ok(n) if n.output.status_code >= 400 => {
                 remove_discovered_url(&mut discovered, &url);
                 let failure_url = if ctx.is_authenticated() {
                     sanitize_diagnostic_origin(&url)
@@ -1060,7 +1091,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                 failed_pages.push(CrawlFailure {
                     url: failure_url,
                     depth,
-                    error: format!("HTTP {}", r.status_code),
+                    error: format!("HTTP {}", n.output.status_code),
                     kind: "http_error".to_string(),
                 });
                 continue;
@@ -1073,11 +1104,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             }
         };
 
-        if !extract::is_html_content_type(html_result.content_type.as_deref()) {
-            continue;
-        }
-
-        let page_url = Url::parse(&html_result.url).unwrap_or_else(|_| seed_base_url.clone());
+        let page_url = Url::parse(&nav.output.final_url).unwrap_or_else(|_| seed_base_url.clone());
         if !policy.allows_origin(&page_url) {
             remove_discovered_url(&mut discovered, &url);
             continue;
@@ -1116,12 +1143,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             }
         }
 
-        let doc = html_result
-            .parsed
-            .unwrap_or_else(|| ParsedHtml::parse(&html_result.html));
-        let links = doc.links_with_titles(&page_url);
         admit_map_links(
-            links,
+            nav.discovered_links_with_titles,
             page_url.as_str(),
             depth,
             limit,

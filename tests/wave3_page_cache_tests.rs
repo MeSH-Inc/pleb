@@ -8,6 +8,7 @@ use tokio::net::TcpListener;
 
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::context::{clear_state_dir, RuntimeConfig, RuntimeContext};
+use pleb::crawl::{crawl, map, CrawlOptions, DocumentLeafKind, MapOptions};
 use pleb::extract::ExtractOptions;
 use pleb::fetch::{fetch_document, ContentOutcome, FetchError, FetchOptions};
 use pleb::policy::page_cache::page_cache_stats;
@@ -933,6 +934,613 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         "bare 304 must not renew local 3600s max-TTL cap: stored={}, refreshed={}",
         stale_cap.expires_at_unix,
         refreshed_cap.expires_at_unix
+    );
+
+    server.abort();
+}
+
+fn build_wave3_text_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+    for (i, text) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ));
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+    }
+    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[tokio::test]
+async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let child_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_html_hits = Arc::new(AtomicUsize::new(0));
+    let mirror_md_hits = Arc::new(AtomicUsize::new(0));
+    let nav_child_hits = Arc::new(AtomicUsize::new(0));
+    let pdf_hits = Arc::new(AtomicUsize::new(0));
+    let csv_hits = Arc::new(AtomicUsize::new(0));
+
+    let pdf_bytes = Arc::new(build_wave3_text_pdf(&[
+        "Spec cover summary page.",
+        "Page two governing latency SLA: PDF_LEAF_EVIDENCE_4419.",
+    ]));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let idx_h = Arc::clone(&index_hits);
+    let ch_h = Arc::clone(&child_hits);
+    let mh_h = Arc::clone(&mirror_html_hits);
+    let mm_h = Arc::clone(&mirror_md_hits);
+    let nc_h = Arc::clone(&nav_child_hits);
+    let p_h = Arc::clone(&pdf_hits);
+    let c_h = Arc::clone(&csv_hits);
+    let pdf_srv = Arc::clone(&pdf_bytes);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let idx_h = Arc::clone(&idx_h);
+            let ch_h = Arc::clone(&ch_h);
+            let mh_h = Arc::clone(&mh_h);
+            let mm_h = Arc::clone(&mm_h);
+            let nc_h = Arc::clone(&nc_h);
+            let p_h = Arc::clone(&p_h);
+            let c_h = Arc::clone(&c_h);
+            let pdf_srv = Arc::clone(&pdf_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let cacheable = |ct: &str, body: &[u8]| -> Vec<u8> {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                };
+
+                let resp = match path {
+                    "/index" => {
+                        idx_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Docs Index</title></head><body><main>\
+                              <h1>Docs Index</h1>\
+                              <a href=\"/guide\">Cacheable Guide</a>\
+                              <a href=\"/spec.pdf\">Architecture PDF</a>\
+                              <a href=\"/metrics.csv\">Metrics CSV</a>\
+                              </main></body></html>",
+                        )
+                    }
+                    "/guide" => {
+                        ch_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Guide</title></head><body><main>\
+                              <h1>Cacheable Guide</h1><p>Shared representation across map, crawl, and fetch.</p>\
+                              </main></body></html>",
+                        )
+                    }
+                    "/mirror-index" => {
+                        mh_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Mirror Page</title>\
+                              <link rel=\"alternate\" type=\"text/markdown\" href=\"/mirror-index.md\">\
+                              </head><body><nav><a href=\"/nav-only-child\">Sidebar Nav Child</a></nav>\
+                              <main><p>HTML shell with sidebar navigation.</p></main></body></html>",
+                        )
+                    }
+                    "/mirror-index.md" => {
+                        mm_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/markdown; charset=utf-8",
+                            b"# Clean Mirror Content\n\nMirror body deliberately omits sidebar nav links.\n",
+                        )
+                    }
+                    "/nav-only-child" => {
+                        nc_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/html; charset=utf-8",
+                            b"<!doctype html><html><head><title>Nav Child</title></head><body><main>\
+                              <p>Discovered exclusively from navigational HTML before Markdown mirror substitution.</p>\
+                              </main></body></html>",
+                        )
+                    }
+                    "/spec.pdf" => {
+                        p_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable("application/pdf", &pdf_srv)
+                    }
+                    "/metrics.csv" => {
+                        c_h.fetch_add(1, Ordering::SeqCst);
+                        cacheable(
+                            "text/csv; charset=utf-8",
+                            b"region,p99_ms\nus-west,37\neu-central,52\n",
+                        )
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing".to_vec(),
+                };
+                let _ = socket.write_all(&resp).await;
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+        use_daemon: false,
+        allow_local_page_cache_for_tests: true,
+        no_web_bot_auth: true,
+        pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Anonymous map -> crawl -> fetch shares ONE origin body read for /index and /guide,
+    //    and inventories /spec.pdf + /metrics.csv without downloading their bytes.
+    let map_res = map(
+        &ctx,
+        &format!("{base}/index"),
+        MapOptions {
+            limit: 20,
+            use_sitemap: false,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(pdf_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(csv_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(map_res.document_leaves.len(), 2);
+    assert_eq!(map_res.document_leaves[0].kind, DocumentLeafKind::Pdf);
+    assert_eq!(map_res.document_leaves[1].kind, DocumentLeafKind::Csv);
+
+    let crawl_res = crawl(
+        &ctx,
+        &format!("{base}/index"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 10,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl_res.pages.len(), 2);
+    assert!(
+        crawl_res.pages[0].cached,
+        "crawl seed should hit page-cache populated by map"
+    );
+    assert!(
+        crawl_res.pages[1].cached,
+        "crawl child should hit page-cache populated by map"
+    );
+    assert_eq!(index_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(pdf_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(csv_hits.load(Ordering::SeqCst), 0);
+
+    let follow_guide = fetch_document(&ctx, &format!("{base}/guide"), &FetchOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        follow_guide.cached,
+        "follow-up fetch must hit shared page-cache"
+    );
+    assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Follow-up fetch reads a named PDF page and known CSV cell discovered during inventory.
+    let pdf_page2 = fetch_document(
+        &ctx,
+        &map_res.document_leaves[0].url,
+        &FetchOptions {
+            respect_robots: false,
+            extract: ExtractOptions {
+                section: Some("Page 2".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pdf_page2.content_outcome, ContentOutcome::Complete);
+    assert!(pdf_page2.content.contains("PDF_LEAF_EVIDENCE_4419"));
+    assert!(!pdf_page2.content.contains("Spec cover summary page"));
+    assert_eq!(pdf_hits.load(Ordering::SeqCst), 1);
+
+    let csv_out = fetch_document(
+        &ctx,
+        &map_res.document_leaves[1].url,
+        &FetchOptions {
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(csv_out.content.contains("us-west"));
+    assert!(csv_out.content.contains("37"));
+    assert_eq!(csv_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Opt-in `include_document_leaves: true` reads PDF + CSV directly inside crawl (hitting cache!).
+    let crawl_with_leaves = crawl(
+        &ctx,
+        &format!("{base}/index"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 10,
+            respect_robots: false,
+            include_document_leaves: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl_with_leaves.pages.len(), 4);
+    let pdf_crawl_page = crawl_with_leaves
+        .pages
+        .iter()
+        .find(|p| p.url.ends_with("/spec.pdf"))
+        .expect("PDF leaf collected when include_document_leaves=true");
+    assert!(pdf_crawl_page.content.contains("PDF_LEAF_EVIDENCE_4419"));
+    assert!(pdf_crawl_page.cached);
+    let csv_crawl_page = crawl_with_leaves
+        .pages
+        .iter()
+        .find(|p| p.url.ends_with("/metrics.csv"))
+        .expect("CSV leaf collected when include_document_leaves=true");
+    assert!(csv_crawl_page.content.contains("eu-central"));
+    assert!(csv_crawl_page.cached);
+    assert_eq!(pdf_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(csv_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Navigational HTML links are preserved during Markdown mirror negotiation.
+    let mirror_crawl = crawl(
+        &ctx,
+        &format!("{base}/mirror-index"),
+        CrawlOptions {
+            max_depth: 1,
+            max_pages: 5,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mirror_crawl.pages.len(), 2);
+    assert_eq!(mirror_crawl.pages[0].strategy, "markdown_mirror");
+    assert_eq!(
+        mirror_crawl.pages[0].representation_url.as_deref(),
+        Some(format!("{base}/mirror-index.md").as_str())
+    );
+    assert!(mirror_crawl.pages[0]
+        .content
+        .contains("Clean Mirror Content"));
+    assert_eq!(mirror_crawl.pages[1].url, format!("{base}/nav-only-child"));
+    assert!(mirror_crawl.pages[1]
+        .content
+        .contains("navigational HTML before Markdown mirror substitution"));
+    assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_md_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(nav_child_hits.load(Ordering::SeqCst), 1);
+
+    // Follow-up fetch of /mirror-index hits cached markdown_mirror with zero extra origin reads.
+    let mirror_follow = fetch_document(
+        &ctx,
+        &format!("{base}/mirror-index"),
+        &FetchOptions {
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(mirror_follow.cached);
+    assert_eq!(mirror_follow.strategy, "markdown_mirror");
+    assert_eq!(mirror_html_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_md_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wave3_crawl_cache_inverse_security_guards() {
+    let no_store_hits = Arc::new(AtomicUsize::new(0));
+    let set_cookie_redir_hits = Arc::new(AtomicUsize::new(0));
+    let robots_target_hits = Arc::new(AtomicUsize::new(0));
+    let auth_page_hits = Arc::new(AtomicUsize::new(0));
+    let disallow_robots = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let localhost_base = format!("http://localhost:{port}");
+
+    let ns_h = Arc::clone(&no_store_hits);
+    let sc_h = Arc::clone(&set_cookie_redir_hits);
+    let rt_h = Arc::clone(&robots_target_hits);
+    let ap_h = Arc::clone(&auth_page_hits);
+    let dis_r = Arc::clone(&disallow_robots);
+    let base_srv = base.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let ns_h = Arc::clone(&ns_h);
+            let sc_h = Arc::clone(&sc_h);
+            let rt_h = Arc::clone(&rt_h);
+            let ap_h = Arc::clone(&ap_h);
+            let dis_r = Arc::clone(&dis_r);
+            let base_srv = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let resp = match path {
+                    "/robots.txt" => {
+                        let body = if dis_r.load(Ordering::SeqCst) {
+                            "User-agent: *\nDisallow: /robots-guarded\n"
+                        } else {
+                            "User-agent: *\nAllow: /\n"
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/no-store" => {
+                        let n = ns_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        let body = format!(
+                            "<html><body><main><p>No-store generation {n}</p></main></body></html>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/cookie-redirect" => {
+                        sc_h.fetch_add(1, Ordering::SeqCst);
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base_srv}/cookie-target\r\nSet-Cookie: sid=ephemeral; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    }
+                    "/cookie-target" => {
+                        let body = "<html><body><main><p>Redirect target after Set-Cookie hop.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/robots-guarded" => {
+                        rt_h.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><body><main><p>Robots-checked cached body.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/auth-only" => {
+                        ap_h.fetch_add(1, Ordering::SeqCst);
+                        let body = "<html><body><main><p>Private authenticated payload.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing".to_string(),
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    let ctx = cache_ctx(&dir);
+
+    // 1. `no-store` is never served from cache across crawl -> fetch.
+    let ns_crawl = crawl(
+        &ctx,
+        &format!("{base}/no-store"),
+        CrawlOptions {
+            max_depth: 0,
+            max_pages: 1,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ns_crawl.pages[0].cached);
+    let ns_fetch = fetch_document(
+        &ctx,
+        &format!("{base}/no-store"),
+        &FetchOptions {
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ns_fetch.cached);
+    assert_eq!(no_store_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Redirect hop with Set-Cookie never admits entry to page-cache.
+    let sc_crawl = crawl(
+        &ctx,
+        &format!("{base}/cookie-redirect"),
+        CrawlOptions {
+            max_depth: 0,
+            max_pages: 1,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!sc_crawl.pages[0].cached);
+    let sc_fetch = fetch_document(
+        &ctx,
+        &format!("{base}/cookie-redirect"),
+        &FetchOptions {
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!sc_fetch.cached);
+    assert_eq!(set_cookie_redir_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Post-crawl robots.txt disallow blocks follow-up fetch even when cached.
+    let rg_crawl = crawl(
+        &ctx,
+        &format!("{base}/robots-guarded"),
+        CrawlOptions {
+            max_depth: 0,
+            max_pages: 1,
+            respect_robots: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rg_crawl.pages.len(), 1);
+    assert_eq!(robots_target_hits.load(Ordering::SeqCst), 1);
+
+    drop(ctx);
+    disallow_robots.store(true, Ordering::SeqCst);
+    let ctx2 = cache_ctx(&dir);
+    let blocked = fetch_document(
+        &ctx2,
+        &format!("{base}/robots-guarded"),
+        &FetchOptions {
+            respect_robots: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(blocked, FetchError::RobotsDisallowed { .. }));
+
+    // 4. Authenticated crawl never reads or writes page-cache.
+    let auth_dir = HermeticStateDir::new();
+    let pin = CookieDomainPin::parse("localhost").unwrap();
+    let jar = PinnedCookieJar::from_json_bytes(
+        br#"{"cookies":[{"name":"sid","value":"auth-tok","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+        pin,
+    )
+    .unwrap();
+    let auth_ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: auth_dir.path().to_path_buf(),
+            use_daemon: false,
+            allow_local_page_cache_for_tests: true,
+            no_web_bot_auth: true,
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+    let a1 = crawl(
+        &auth_ctx,
+        &format!("{localhost_base}/auth-only"),
+        CrawlOptions {
+            max_depth: 0,
+            max_pages: 1,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!a1.pages[0].cached);
+    let a2 = fetch_document(
+        &auth_ctx,
+        &format!("{localhost_base}/auth-only"),
+        &FetchOptions {
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!a2.cached);
+    assert_eq!(auth_page_hits.load(Ordering::SeqCst), 2);
+    let stats = page_cache_stats(auth_dir.path());
+    assert_eq!(
+        stats.entries, 0,
+        "authenticated crawl must write zero page-cache entries"
     );
 
     server.abort();

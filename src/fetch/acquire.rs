@@ -181,6 +181,7 @@ fn cached_entry_to_acquired_page(
         imperative_tools: Vec::new(),
         capture_meta: Default::default(),
         pending_pdf_cache: None,
+        navigational_links: Vec::new(),
     }
 }
 
@@ -857,6 +858,7 @@ pub(super) async fn acquire_page(
     apply_rewrites: bool,
     public_only: bool,
     authorized_origin: Option<&CanonicalOrigin>,
+    collect_links: bool,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let start = Instant::now();
     if public_only {
@@ -1481,6 +1483,7 @@ pub(super) async fn acquire_page(
                             imperative_tools: Vec::new(),
                             capture_meta: Default::default(),
                             pending_pdf_cache,
+                            navigational_links: Vec::new(),
                         });
                     }
                     if let Some(detected_mime) =
@@ -1678,6 +1681,7 @@ pub(super) async fn acquire_page(
             imperative_tools: Vec::new(),
             capture_meta: Default::default(),
             pending_pdf_cache: None,
+            navigational_links: Vec::new(),
         }
     };
 
@@ -1720,12 +1724,21 @@ pub(super) async fn acquire_page(
                 )
                 .await?
                 {
+                    let nav_links = if collect_links {
+                        let nav_base =
+                            url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+                        parsed_html
+                            .get_or_insert_with(|| ParsedHtml::parse(&body))
+                            .links_with_titles(&nav_base)
+                    } else {
+                        Vec::new()
+                    };
                     // Propagate ALL hop disqualifications (Set-Cookie, private, no-store,
                     // unsupported Vary, incomplete evidence) from the initial HTML hop into mirror cache admission.
                     mirror_evidence.had_set_cookie_any_hop |= cache_evidence.had_set_cookie_any_hop;
                     mirror_evidence.disqualified_any_hop |=
                         crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
-                    return Ok(record_network_page(
+                    let mut mirror_page = record_network_page(
                         mirror_body,
                         final_url,
                         Some(mirror_base_url),
@@ -1733,7 +1746,9 @@ pub(super) async fn acquire_page(
                         "markdown_mirror",
                         None,
                         &mirror_evidence,
-                    ));
+                    );
+                    mirror_page.navigational_links = nav_links;
+                    return Ok(mirror_page);
                 }
             }
 
@@ -1829,6 +1844,7 @@ pub(super) async fn acquire_page(
                 imperative_tools: Vec::new(),
                 capture_meta: Default::default(),
                 pending_pdf_cache: None,
+                navigational_links: Vec::new(),
             })
         }
         ResponseClassification::Blocked { status, reason } => {
@@ -2184,6 +2200,7 @@ fn classify_rendered_result(
                 imperative_tools,
                 capture_meta,
                 pending_pdf_cache: None,
+                navigational_links: Vec::new(),
             })
         }
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
@@ -2205,6 +2222,7 @@ fn classify_rendered_result(
             imperative_tools,
             capture_meta,
             pending_pdf_cache: None,
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
             url: final_url,
@@ -2303,6 +2321,7 @@ pub(super) fn classify_cdp_attach_result(
             imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
             body: res.html.into_bytes(),
@@ -2322,6 +2341,7 @@ pub(super) fn classify_cdp_attach_result(
             imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
+            navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
             url: res.final_url,

@@ -419,34 +419,40 @@ pub struct FetchHtmlResult {
 pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
     pub discovered_links: Vec<url::Url>,
+    pub discovered_links_with_titles: Vec<(url::Url, Option<String>)>,
 }
 
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
-/// Wave 3 wires zero-extra-parse HTML link capture directly from `acquire_page`
-/// so eligible anonymous reads share `<state_dir>/page-cache/` with `fetch_document`.
+/// Shares canonical acquisition, RFC 9111 anonymous page caching, PDF worker
+/// supervision, and structured-data projection with `fetch_document`, while
+/// extracting outgoing HTML links before optional Markdown mirror substitution.
 pub async fn fetch_document_with_links(
     ctx: &RuntimeContext,
     url: &str,
     options: &FetchOptions,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let output = fetch_document(ctx, url, options).await?;
-    let discovered_links = if collect_links
-        && crate::extract::is_html_content_type(output.content_type.as_deref())
-        && options.extract.format == OutputFormat::Html
-    {
-        let base = url::Url::parse(&output.final_url)
-            .ok()
-            .or_else(|| url::Url::parse(url).ok());
-        base.map(|b| ParsedHtml::parse(&output.content).links(&b))
-            .unwrap_or_default()
+    let start = Instant::now();
+    if options.extract.format == OutputFormat::Raw {
+        return Err(FetchError::Transport(anyhow::anyhow!(
+            "use fetch_raw for OutputFormat::Raw"
+        )));
+    }
+    let is_axtree = options.extract.format == OutputFormat::Axtree;
+    validate_axtree_prereqs(ctx, options, is_axtree)?;
+
+    let result =
+        fetch_navigated_with_links(ctx, url, options, is_axtree, start, collect_links).await;
+    if ctx.is_authenticated() {
+        result
+            .map(|mut nav| {
+                nav.output = sanitize_authenticated_fetch_output(options, nav.output);
+                nav
+            })
+            .map_err(sanitize_authenticated_error)
     } else {
-        Vec::new()
-    };
-    Ok(FetchedNavigationDocument {
-        output,
-        discovered_links,
-    })
+        result
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +500,7 @@ struct AcquiredPage {
     pub(super) imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
+    pub(super) navigational_links: Vec<(url::Url, Option<String>)>,
 }
 
 /// Target for `fetch_target`: either a normal URL navigation or a passive loopback CDP attach.
@@ -700,19 +707,11 @@ pub async fn fetch_document(
     fetch_target(ctx, FetchTarget::Navigate(url.to_string()), options).await
 }
 
-pub async fn fetch_target(
+fn validate_axtree_prereqs(
     ctx: &RuntimeContext,
-    target: FetchTarget,
     options: &FetchOptions,
-) -> std::result::Result<FetchOutput, FetchError> {
-    let start = Instant::now();
-    if options.extract.format == OutputFormat::Raw {
-        return Err(FetchError::Transport(anyhow::anyhow!(
-            "use fetch_raw for OutputFormat::Raw"
-        )));
-    }
-
-    let is_axtree = options.extract.format == OutputFormat::Axtree;
+    is_axtree: bool,
+) -> std::result::Result<(), FetchError> {
     if is_axtree {
         if matches!(options.render, RenderMode::Cronet | RenderMode::Cef) {
             return Err(FetchError::CdpUnavailable(
@@ -732,10 +731,29 @@ pub async fn fetch_target(
             ));
         }
     }
+    Ok(())
+}
+
+pub async fn fetch_target(
+    ctx: &RuntimeContext,
+    target: FetchTarget,
+    options: &FetchOptions,
+) -> std::result::Result<FetchOutput, FetchError> {
+    let start = Instant::now();
+    if options.extract.format == OutputFormat::Raw {
+        return Err(FetchError::Transport(anyhow::anyhow!(
+            "use fetch_raw for OutputFormat::Raw"
+        )));
+    }
+
+    let is_axtree = options.extract.format == OutputFormat::Axtree;
+    validate_axtree_prereqs(ctx, options, is_axtree)?;
 
     let result = match target {
         FetchTarget::Navigate(ref url) => {
-            fetch_navigated(ctx, url, options, is_axtree, start).await
+            fetch_navigated_with_links(ctx, url, options, is_axtree, start, false)
+                .await
+                .map(|nav| nav.output)
         }
         FetchTarget::AttachCdp {
             ref expected_origin,
@@ -846,16 +864,28 @@ async fn fetch_attached_cdp(
         .map(str::to_string)
         .unwrap_or_else(|| res.final_url.clone());
     let page = classify_cdp_attach_result(expected_origin, res)?;
-    extract_and_finalize_page(ctx, &requested_url, page, options, is_axtree, None, start).await
+    extract_and_finalize_page_with_links(
+        ctx,
+        &requested_url,
+        page,
+        options,
+        is_axtree,
+        None,
+        start,
+        false,
+    )
+    .await
+    .map(|nav| nav.output)
 }
 
-async fn fetch_navigated(
+async fn fetch_navigated_with_links(
     ctx: &RuntimeContext,
     url: &str,
     options: &FetchOptions,
     is_axtree: bool,
     start: Instant,
-) -> std::result::Result<FetchOutput, FetchError> {
+    collect_links: bool,
+) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     let has_browser_actions =
         options.reveal != crate::transport::RevealPolicy::None || options.scroll_steps > 0;
     if options.scroll_steps > crate::transport::reveal::MAX_SCROLL_STEPS {
@@ -951,7 +981,26 @@ async fn fetch_navigated(
             )
             .await?
             {
-                return Ok(output);
+                let discovered_links_with_titles = if collect_links {
+                    let base = output
+                        .representation_url
+                        .as_deref()
+                        .and_then(|u| url::Url::parse(u).ok())
+                        .or_else(|| url::Url::parse(&output.final_url).ok());
+                    base.map(|b| extract_markdown_links_with_titles(&output.content, &b))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let discovered_links = discovered_links_with_titles
+                    .iter()
+                    .map(|(u, _)| u.clone())
+                    .collect();
+                return Ok(FetchedNavigationDocument {
+                    output,
+                    discovered_links,
+                    discovered_links_with_titles,
+                });
             }
         }
     }
@@ -970,10 +1019,11 @@ async fn fetch_navigated(
         options.apply_rewrites && !ctx.is_authenticated(),
         options.public_only,
         authorized_origin.as_ref(),
+        collect_links,
     )
     .await?;
 
-    extract_and_finalize_page(
+    extract_and_finalize_page_with_links(
         ctx,
         url,
         page,
@@ -981,19 +1031,22 @@ async fn fetch_navigated(
         is_axtree,
         authorized_origin.as_ref(),
         start,
+        collect_links,
     )
     .await
 }
 
-async fn extract_and_finalize_page(
+#[allow(clippy::too_many_arguments)]
+async fn extract_and_finalize_page_with_links(
     ctx: &RuntimeContext,
     url: &str,
-    page: AcquiredPage,
+    mut page: AcquiredPage,
     options: &FetchOptions,
     is_axtree: bool,
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
-) -> std::result::Result<FetchOutput, FetchError> {
+    collect_links: bool,
+) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     let acquired_sha256 = sha256_hex(&page.body);
     let representation_url = page
         .extract_base_url
@@ -1081,32 +1134,69 @@ async fn extract_and_finalize_page(
             warning = Some("authenticated page returned with advisory warning".to_string());
         }
         let content_bytes = pdf_res.document.content.len();
-        return Ok(FetchOutput {
-            url: url.to_string(),
-            final_url: page.final_url,
-            representation_url,
-            status_code: page.status_code,
-            content_type: page.content_type,
-            title: pdf_res.document.title,
-            content: pdf_res.document.content,
-            content_bytes,
-            strategy: page.strategy,
-            content_outcome: pdf_res.content_outcome,
-            acquired_sha256,
-            escalated: page.escalated,
-            cached: page.cached,
-            truncated: pdf_res.document.truncated,
-            next_offset: pdf_res.document.next_offset,
-            slice_origin: pdf_res.document.slice_origin,
-            timing_ms: start.elapsed().as_millis() as u64,
-            warning,
-            resources: Vec::new(),
-            tools: Vec::new(),
-            ui_gates: Vec::new(),
+        return Ok(FetchedNavigationDocument {
+            output: FetchOutput {
+                url: url.to_string(),
+                final_url: page.final_url,
+                representation_url,
+                status_code: page.status_code,
+                content_type: page.content_type,
+                title: pdf_res.document.title,
+                content: pdf_res.document.content,
+                content_bytes,
+                strategy: page.strategy,
+                content_outcome: pdf_res.content_outcome,
+                acquired_sha256,
+                escalated: page.escalated,
+                cached: page.cached,
+                truncated: pdf_res.document.truncated,
+                next_offset: pdf_res.document.next_offset,
+                slice_origin: pdf_res.document.slice_origin,
+                timing_ms: start.elapsed().as_millis() as u64,
+                warning,
+                resources: Vec::new(),
+                tools: Vec::new(),
+                ui_gates: Vec::new(),
+            },
+            discovered_links: Vec::new(),
+            discovered_links_with_titles: Vec::new(),
         });
     }
 
     let extract_url = page.extract_base_url.as_ref().unwrap_or(&final_url_parsed);
+    let mut decoded_body_cache: Option<String> = None;
+    let discovered_links_with_titles = if collect_links {
+        if !page.navigational_links.is_empty() {
+            std::mem::take(&mut page.navigational_links)
+        } else if extract::is_html_content_type(page.content_type.as_deref()) {
+            let body_text = decoded_body_cache.get_or_insert_with(|| {
+                crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+            });
+            let parsed = page
+                .parsed
+                .get_or_insert_with(|| ParsedHtml::parse(body_text));
+            parsed.links_with_titles(&final_url_parsed)
+        } else if crate::policy::is_markdown_content_type(page.content_type.as_deref())
+            || matches!(
+                page.strategy.as_str(),
+                "markdown_negotiated" | "markdown_mirror"
+            )
+        {
+            let body_text = decoded_body_cache.get_or_insert_with(|| {
+                crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+            });
+            extract_markdown_links_with_titles(body_text, extract_url)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let discovered_links: Vec<url::Url> = discovered_links_with_titles
+        .iter()
+        .map(|(u, _)| u.clone())
+        .collect();
+
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
         || options.tools == ToolPolicy::Manifest;
@@ -1143,7 +1233,9 @@ async fn extract_and_finalize_page(
         }
     };
     let mut extracted = if page.parsed.is_some() {
-        let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
+        let body_text = decoded_body_cache.unwrap_or_else(|| {
+            crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+        });
         extract::extract_document_parsed(
             &body_text,
             page.parsed,
@@ -1286,29 +1378,107 @@ async fn extract_and_finalize_page(
     }
 
     let content_bytes = extracted.content.len();
-    Ok(FetchOutput {
-        url: url.to_string(),
-        final_url: page.final_url,
-        representation_url,
-        status_code: page.status_code,
-        content_type: page.content_type,
-        title: extracted.title,
-        content: extracted.content,
-        content_bytes,
-        strategy: page.strategy,
-        content_outcome: page.content_outcome,
-        acquired_sha256,
-        escalated: page.escalated,
-        cached: page.cached,
-        truncated: extracted.truncated,
-        next_offset: extracted.next_offset,
-        slice_origin: extracted.slice_origin,
-        timing_ms: start.elapsed().as_millis() as u64,
-        warning,
-        resources: extracted.resources,
-        tools: extracted.tools,
-        ui_gates: extracted.ui_gates,
+    Ok(FetchedNavigationDocument {
+        output: FetchOutput {
+            url: url.to_string(),
+            final_url: page.final_url,
+            representation_url,
+            status_code: page.status_code,
+            content_type: page.content_type,
+            title: extracted.title,
+            content: extracted.content,
+            content_bytes,
+            strategy: page.strategy,
+            content_outcome: page.content_outcome,
+            acquired_sha256,
+            escalated: page.escalated,
+            cached: page.cached,
+            truncated: extracted.truncated,
+            next_offset: extracted.next_offset,
+            slice_origin: extracted.slice_origin,
+            timing_ms: start.elapsed().as_millis() as u64,
+            warning,
+            resources: extracted.resources,
+            tools: extracted.tools,
+            ui_gates: extracted.ui_gates,
+        },
+        discovered_links,
+        discovered_links_with_titles,
     })
+}
+
+/// Extracts fence-aware inline `[label](href)` links from Markdown representations
+/// (used for `markdown_negotiated` and cached `markdown_mirror` hits).
+fn extract_markdown_links_with_titles(
+    markdown: &str,
+    base: &url::Url,
+) -> Vec<(url::Url, Option<String>)> {
+    let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut open_fence: Option<(char, usize)> = None;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fc, fl)) = open_fence {
+            let t = line.trim();
+            if t.len() >= fl && t.chars().all(|c| c == fc) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let fl = trimmed.chars().take_while(|&c| c == fc).count();
+            if fl >= 3 {
+                open_fence = Some((fc, fl));
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+                if let Some(close_bracket_rel) = line[i + 1..].find("](") {
+                    let label_end = i + 1 + close_bracket_rel;
+                    let href_start = label_end + 2;
+                    if let Some(close_paren_rel) = line[href_start..].find(')') {
+                        let href_end = href_start + close_paren_rel;
+                        let raw_href = line[href_start..href_end]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(|c| c == '<' || c == '>');
+                        if !raw_href.is_empty() && !raw_href.starts_with('#') {
+                            if let crate::extract::url::ResolvedUrl::Resolved(cleaned) =
+                                crate::extract::url::resolve_and_clean_url(raw_href, base)
+                            {
+                                if let Ok(resolved) = url::Url::parse(&cleaned) {
+                                    if matches!(resolved.scheme(), "http" | "https") {
+                                        let norm =
+                                            crate::extract::url::normalize_crawl_url(&resolved);
+                                        if seen.insert(norm) {
+                                            let collapsed: String = line[i + 1..label_end]
+                                                .split_whitespace()
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                            let title = (!collapsed.is_empty())
+                                                .then(|| collapsed.chars().take(120).collect());
+                                            links.push((resolved, title));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        i = href_end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    links
 }
 
 fn merge_warning(dst: &mut Option<String>, src: Option<String>) {
@@ -1350,6 +1520,7 @@ pub async fn fetch_html(
             apply_rewrites,
             false,
             authorized_origin.as_ref(),
+            false,
         )
         .await?;
         let final_path = url::Url::parse(&page.final_url)

@@ -2,10 +2,11 @@ use pleb::extract::webmcp::{
     format_webmcp_manifest_markdown, MAX_ENUM_VALUES, MAX_SCHEMA_BYTES, MAX_SCHEMA_PROPERTIES,
 };
 use pleb::extract::{
-    decode_text_bytes, detect_binary_content, extract_document_parsed,
+    decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
     format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExpandPolicy,
     ExtractMode, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind,
 };
+use pleb::fetch::ContentOutcome;
 use pleb::policy::{classify_response_with_context, is_safe_redirect_url, ResponseClassification};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -879,6 +880,60 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
     (id, spec, out)
 }
 
+fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+    for (i, text) in pages.iter().enumerate() {
+        let content_id = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ));
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+    }
+    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+/// Fixtures added after the original 72-case HTML/binary baseline cohort (`v0.4.0`).
+/// Reporting both cohorts prevents fixture-mix changes from masking signal-density regressions.
+const POST_BASELINE_HTML_FIXTURES: &[&str] = &["frontier_table_header_spans"];
+
 #[test]
 fn corpus_evaluation_scorecard() {
     let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
@@ -894,6 +949,7 @@ fn corpus_evaluation_scorecard() {
     let (mut f_cls_sum, mut f_rec_sum, mut f_sup_sum) = (0.0f64, 0.0f64, 0.0f64);
     let (mut f_cls_n, mut f_rec_n, mut f_sup_n) = (0usize, 0usize, 0usize);
     let mut densities = Vec::new();
+    let mut baseline_densities = Vec::new();
     let mut ratchet_errors = Vec::new();
 
     // Inline binary magic-byte ratchet cases (exit code 5 / unsupported_content_type).
@@ -923,12 +979,124 @@ fn corpus_evaluation_scorecard() {
         }
     }
 
+    // Milestone 11 Wave 3: scored valid PDF, CSV, TSV, and NDJSON ratchet contracts.
+    {
+        ratchet_total += 1;
+        let pdf_bytes = build_minimal_text_pdf(&[
+            "Page one introduction overview.",
+            "Page two governing limit PDF_RATCHET_MARKER_8821.",
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pleb_exe = Path::new(env!("CARGO_BIN_EXE_pleb"));
+        let full_pdf = rt.block_on(pleb::extract::pdf::extract_pdf_supervised(
+            &pdf_bytes,
+            &ExtractOptions::default(),
+            Some(pleb_exe),
+        ));
+        let page2_pdf = rt.block_on(pleb::extract::pdf::extract_pdf_supervised(
+            &pdf_bytes,
+            &ExtractOptions {
+                section: Some("Page 2".to_string()),
+                ..Default::default()
+            },
+            Some(pleb_exe),
+        ));
+        match (full_pdf, page2_pdf) {
+            (Ok(full), Ok(p2))
+                if full.content_outcome == ContentOutcome::Complete
+                    && full
+                        .document
+                        .content
+                        .contains("Page one introduction overview")
+                    && full.document.content.contains("PDF_RATCHET_MARKER_8821")
+                    && p2.document.content.contains("PDF_RATCHET_MARKER_8821")
+                    && !p2
+                        .document
+                        .content
+                        .contains("Page one introduction overview") =>
+            {
+                ratchet_pass += 1;
+            }
+            (full, p2) => ratchet_errors.push(format!(
+                "structured_valid_pdf: failed contract (full={:?}, p2={:?})",
+                full.map(|r| (r.content_outcome, r.document.content)),
+                p2.map(|r| r.document.content)
+            )),
+        }
+    }
+    {
+        ratchet_total += 1;
+        let csv = b"region,sla,note\nus-west,99.95,\"pipe|cell\"\neu-central,99.90,steady\n";
+        let url = Url::parse("https://data.example.com/metrics.csv").unwrap();
+        match extract_document_bytes(csv, &url, Some("text/csv"), &ExtractOptions::default()) {
+            Ok(doc)
+                if doc.content.contains("| region | sla | note |")
+                    && doc.content.contains("us-west")
+                    && doc.content.contains("pipe\\|cell")
+                    && doc.content.contains("eu-central")
+                    && !has_unclosed_fence(&doc.content) =>
+            {
+                ratchet_pass += 1;
+            }
+            other => ratchet_errors.push(format!("structured_csv: failed contract ({other:?})")),
+        }
+    }
+    {
+        ratchet_total += 1;
+        let tsv = b"metric\tvalue\tp99_ms\nrequests\t1200\t14\nerrors\t2\t41\n";
+        let url = Url::parse("https://data.example.com/report.tsv").unwrap();
+        match extract_document_bytes(
+            tsv,
+            &url,
+            Some("text/plain; charset=utf-8"),
+            &ExtractOptions::default(),
+        ) {
+            Ok(doc)
+                if doc.content.contains("| metric | value | p99_ms |")
+                    && doc.content.contains("1200")
+                    && doc.content.contains("41")
+                    && !has_unclosed_fence(&doc.content) =>
+            {
+                ratchet_pass += 1;
+            }
+            other => ratchet_errors.push(format!("structured_tsv: failed contract ({other:?})")),
+        }
+    }
+    {
+        ratchet_total += 1;
+        let ndjson = b"{\"service\":\"edge\",\"rps\":4200,\"healthy\":true}\n{\"service\":\"ingest\",\"rps\":850,\"healthy\":false}\n";
+        let url = Url::parse("https://data.example.com/events.ndjson").unwrap();
+        match extract_document_bytes(
+            ndjson,
+            &url,
+            Some("application/x-ndjson"),
+            &ExtractOptions::default(),
+        ) {
+            Ok(doc)
+                if doc.content.contains("edge")
+                    && doc.content.contains("4200")
+                    && doc.content.contains("ingest")
+                    && doc.content.contains("850")
+                    && !has_unclosed_fence(&doc.content) =>
+            {
+                ratchet_pass += 1;
+            }
+            other => ratchet_errors.push(format!("structured_ndjson: failed contract ({other:?})")),
+        }
+    }
+
     let mut frontier_total = 0usize;
     let mut frontier_pass = 0usize;
     for path in &paths {
         let (id, spec, out) = evaluate_fixture(path);
         if let Some(d) = out.md_density {
             densities.push(d);
+            if !POST_BASELINE_HTML_FIXTURES.contains(&id.as_str()) {
+                baseline_densities.push(d);
+            }
         }
         if spec.tier == "ratchet" {
             ratchet_total += 1;
@@ -976,8 +1144,17 @@ fn corpus_evaluation_scorecard() {
     } else {
         densities.iter().sum::<f64>() / densities.len() as f64
     };
+    let baseline_density = if baseline_densities.is_empty() {
+        0.0
+    } else {
+        baseline_densities.iter().sum::<f64>() / baseline_densities.len() as f64
+    };
     println!(
-        "[SCORECARD] ratchet={ratchet_pass}/{ratchet_total} ({ratchet_rate:.3}) frontier={frontier_pass}/{frontier_total} frontier_cls={f_cls} frontier_recall={f_rec} frontier_suppress={f_sup} signal_density={density:.3}"
+        "[SCORECARD] ratchet={ratchet_pass}/{ratchet_total} ({ratchet_rate:.3}) frontier={frontier_pass}/{frontier_total} frontier_cls={f_cls} frontier_recall={f_rec} frontier_suppress={f_sup} signal_density={density:.3} baseline_signal_density={baseline_density:.3}"
+    );
+    assert!(
+        baseline_density + 1e-6 >= 0.522,
+        "Original 72-case baseline cohort signal_density regressed: {baseline_density:.4} < 0.522"
     );
     assert!(
         ratchet_errors.is_empty() && (ratchet_rate - 1.0).abs() < f64::EPSILON,
