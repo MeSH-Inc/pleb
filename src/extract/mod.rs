@@ -106,6 +106,9 @@ impl Default for ExtractOptions {
 pub struct SliceOrigin {
     pub start_offset: usize,
     pub prefix_bytes: usize,
+    /// Exact number of original source bytes contained in `content` immediately
+    /// following `prefix_bytes` (excluding any synthetic truncation suffix).
+    pub source_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,7 +190,7 @@ pub fn extract_document_bytes(
 ) -> Result<ExtractedDocument> {
     let mime = extract_mime(content_type);
     let is_json_feed_candidate = mime.as_deref() == Some("application/json")
-        && body[..body.len().min(64 * 1024)]
+        && body
             .windows(b"jsonfeed.org/version/1".len())
             .any(|w| w == b"jsonfeed.org/version/1");
     if !is_json_feed_candidate {
@@ -763,6 +766,7 @@ pub(crate) fn apply_projection_or_slice(
             slice_origin: SliceOrigin {
                 start_offset: working_str.len(),
                 prefix_bytes: 0,
+                source_bytes: 0,
             },
             warning,
         };
@@ -778,6 +782,7 @@ pub(crate) fn apply_projection_or_slice(
             slice_origin: SliceOrigin {
                 start_offset: working_str.len(),
                 prefix_bytes: 0,
+                source_bytes: 0,
             },
             warning: Some(format!(
                 "offset {} exceeds extracted content length ({} bytes)",
@@ -815,6 +820,7 @@ pub(crate) fn apply_projection_or_slice(
                 slice_origin: SliceOrigin {
                     start_offset: start,
                     prefix_bytes,
+                    source_bytes: rem.len(),
                 },
                 warning: None,
             }
@@ -836,6 +842,7 @@ pub(crate) fn apply_projection_or_slice(
                         slice_origin: SliceOrigin {
                             start_offset: start,
                             prefix_bytes: fp.len(),
+                            source_bytes: consumed_orig,
                         },
                         warning: None,
                     };
@@ -851,6 +858,7 @@ pub(crate) fn apply_projection_or_slice(
                 slice_origin: SliceOrigin {
                     start_offset: start,
                     prefix_bytes: 0,
+                    source_bytes: consumed,
                 },
                 warning: None,
             }
@@ -866,6 +874,7 @@ pub(crate) fn apply_projection_or_slice(
                 slice_origin: SliceOrigin {
                     start_offset: start,
                     prefix_bytes: 0,
+                    source_bytes: consumed,
                 },
                 warning: None,
             }

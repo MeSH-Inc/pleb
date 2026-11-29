@@ -1008,11 +1008,23 @@ fn format_mcp_batch_output(
                 } else {
                     raw.len()
                 };
-                // Subtract any synthetic prefix bytes (e.g. reopened Markdown code fence) so
-                // continuation counts exact original source bytes.
-                delivered_source_bytes = exact_end.saturating_sub(slice_origins[idx].prefix_bytes);
-                let prefix = &raw[..exact_end];
-                if exact_end > 0 {
+                // Subtract synthetic prefix bytes (e.g. reopened fence) and clamp to
+                // `source_bytes` (excluding any synthetic truncation suffix from extraction)
+                // so continuation counts exact original source bytes without skipping.
+                let origin = slice_origins[idx];
+                let raw_delivered = exact_end.saturating_sub(origin.prefix_bytes);
+                delivered_source_bytes = if origin.source_bytes > 0 {
+                    raw_delivered.min(origin.source_bytes)
+                } else {
+                    raw_delivered
+                };
+                let slice_end = if further_shortened && origin.source_bytes > 0 {
+                    exact_end.min(origin.prefix_bytes.saturating_add(origin.source_bytes))
+                } else {
+                    exact_end
+                };
+                let prefix = &raw[..slice_end];
+                if slice_end > 0 {
                     if further_shortened {
                         let suffix = if char_trunc && exact_end == char_end {
                             format!("\n\n[... truncated to {max_chars_per_url} chars]")
