@@ -553,7 +553,11 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
             ],
             "DOM.getDocument" => {
                 let root = doc_id.fetch_add(1, Ordering::Relaxed);
-                vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": root } }))]
+                vec![rpc_ok(
+                    id,
+                    session_id,
+                    json!({ "root": { "nodeId": root } }),
+                )]
             }
             "DOM.querySelector" => {
                 let sel = params["selector"].as_str().unwrap_or("");
@@ -573,7 +577,12 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
                     "*" => {
                         // Roots 100 and 101 simulate stale documents during two consecutive replacements.
                         if node_id == 100 || node_id == 101 {
-                            vec![rpc_err(id, session_id, -32000, "Node with given id not found")]
+                            vec![rpc_err(
+                                id,
+                                session_id,
+                                -32000,
+                                "Node with given id not found",
+                            )]
                         } else {
                             vec![rpc_ok(id, session_id, json!({ "nodeId": 123 }))]
                         }

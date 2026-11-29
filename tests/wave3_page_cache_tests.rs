@@ -784,5 +784,105 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     };
     assert_eq!(still_v2.body, b"NEW_V2");
 
+    // 5. Replacement 200 store with expected_revision cannot resurrect an evicted entry.
+    cache
+        .evict_if_matches(gen_snap, &key, still_v2.revision)
+        .unwrap();
+    assert!(
+        !cache
+            .store(
+                gen_snap,
+                Some(still_v2.revision),
+                &key,
+                &pleb::policy::PageCacheStoreInput {
+                    request_url: "https://cas.example.com/doc".to_string(),
+                    final_url: "https://cas.example.com/doc".to_string(),
+                    extract_base_url: None,
+                    status_code: 200,
+                    content_type: Some("text/html".to_string()),
+                    strategy: "reqwest".to_string(),
+                    content_outcome: pleb::fetch::ContentOutcome::Complete,
+                    body: b"ZOMBIE_200".to_vec(),
+                },
+                &ev_new,
+                1_005,
+            )
+            .unwrap(),
+        "replacement 200 store must not resurrect an entry evicted under the same generation"
+    );
+    assert!(matches!(
+        cache.lookup(&key, 1_005),
+        pleb::policy::PageCacheLookup::Miss
+    ));
+
+    // 6. Header-light 304 (no Cache-Control/Date/Age/Expires) preserves elapsed age instead of extending freshness.
+    let key_hl = pleb::policy::PageCacheKey::build(
+        &url::Url::parse("https://cas.example.com/header-light").unwrap(),
+        pleb::policy::SourceMode::Auto,
+        true,
+        "text/html",
+        "gzip",
+        "ua",
+        false,
+    )
+    .key_hex();
+    let key_pub = pleb::policy::PageCacheKey::build(
+        &url::Url::parse("https://cas.example.com/header-light").unwrap(),
+        pleb::policy::SourceMode::Auto,
+        true,
+        "text/html",
+        "gzip",
+        "ua",
+        true,
+    )
+    .key_hex();
+    assert_ne!(
+        key_hl, key_pub,
+        "public_only cache provenance must partition cache keys"
+    );
+    let ev_60 = pleb::transport::HttpCacheEvidence {
+        etag: Some("\"hl1\"".to_string()),
+        cache_control: vec!["max-age=60".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    assert!(cache
+        .store(
+            gen_snap,
+            None,
+            &key_hl,
+            &pleb::policy::PageCacheStoreInput {
+                request_url: "https://cas.example.com/header-light".to_string(),
+                final_url: "https://cas.example.com/header-light".to_string(),
+                extract_base_url: None,
+                status_code: 200,
+                content_type: Some("text/html".to_string()),
+                strategy: "reqwest".to_string(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"HEADER_LIGHT".to_vec(),
+            },
+            &ev_60,
+            2_000,
+        )
+        .unwrap());
+    let (pleb::policy::PageCacheLookup::Stale(stale_hl), _) =
+        cache.lookup_with_generation(&key_hl, 2_070)
+    else {
+        panic!("expected stale entry at t=2070");
+    };
+    let bare_304 = pleb::transport::HttpCacheEvidence {
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    let refreshed_hl = cache
+        .refresh_on_304(gen_snap, &key_hl, &stale_hl, &bare_304, 2_070)
+        .unwrap()
+        .expect("header-light 304 should refresh with carried age");
+    assert!(
+        refreshed_hl.expires_at_unix <= 2_070,
+        "header-light 304 must not extend freshness past now; got expires_at={}",
+        refreshed_hl.expires_at_unix
+    );
+
     server.abort();
 }

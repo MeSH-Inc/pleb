@@ -175,15 +175,24 @@ pub fn extract_document_bytes(
 ) -> Result<ExtractedDocument> {
     let mime = extract_mime(content_type);
     if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
-        if options.format == OutputFormat::Axtree {
-            bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
+        let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
+        let bounded = if byte_truncated {
+            &body[..data::MAX_DATA_EXTRACT_BYTES]
+        } else {
+            body
+        };
+        let decoded = decode_text_bytes(bounded, content_type);
+        let mut doc = extract_document(&decoded, page_url, content_type, options)?;
+        if byte_truncated {
+            doc.truncated = true;
+            let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
+            doc.warning = Some(match doc.warning.take() {
+                Some(prev) if prev.contains(&size_warning) => prev,
+                Some(prev) => format!("{size_warning}; {prev}"),
+                None => size_warning,
+            });
         }
-        return Ok(data::extract_structured_data_bytes(
-            body,
-            content_type,
-            data_format,
-            options,
-        ));
+        return Ok(doc);
     }
     let decoded = decode_text_bytes(body, content_type);
     extract_document(&decoded, page_url, content_type, options)

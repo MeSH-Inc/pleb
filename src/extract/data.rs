@@ -147,27 +147,58 @@ impl BoundedWriter {
     fn push_line(&mut self, s: &str) -> bool {
         self.push_str(s) && self.push_str("\n")
     }
+
+    fn escape_md_cell(&mut self, raw: &str, max_chars: usize) -> String {
+        let (cell, trunc) = escape_md_cell(raw, max_chars);
+        if trunc {
+            self.mark_structural_truncation();
+        }
+        cell
+    }
+
+    fn escape_md_heading(&mut self, raw: &str, max_chars: usize) -> String {
+        let (cell, trunc) = escape_md_cell(raw, max_chars);
+        if trunc {
+            self.mark_structural_truncation();
+        }
+        let trimmed = cell.trim_start_matches('\\').trim_start_matches('#').trim();
+        if trimmed.is_empty() {
+            "field".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn escape_text_cell(&mut self, raw: &str, max_chars: usize) -> String {
+        let (cell, trunc) = escape_text_cell(raw, max_chars);
+        if trunc {
+            self.mark_structural_truncation();
+        }
+        cell
+    }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::new();
     for (idx, ch) in s.chars().enumerate() {
         if idx >= max_chars {
             out.push('…');
-            break;
+            return (out, true);
         }
         out.push(ch);
     }
-    out
+    (out, false)
 }
 
-fn escape_md_cell(raw: &str, max_chars: usize) -> String {
+fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
     let mut count = 0usize;
     let mut last_space = false;
+    let mut truncated = false;
     for ch in raw.chars() {
         if count >= max_chars {
             cleaned.push('…');
+            truncated = true;
             break;
         }
         let normalized = if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
@@ -193,30 +224,23 @@ fn escape_md_cell(raw: &str, max_chars: usize) -> String {
         count += 1;
     }
     let trimmed = cleaned.trim();
-    if trimmed.starts_with('#') {
+    let result = if trimmed.starts_with('#') {
         format!("\\{trimmed}")
     } else {
         trimmed.to_string()
-    }
+    };
+    (result, truncated)
 }
 
-fn escape_md_heading(raw: &str, max_chars: usize) -> String {
-    let cell = escape_md_cell(raw, max_chars);
-    let trimmed = cell.trim_start_matches('\\').trim_start_matches('#').trim();
-    if trimmed.is_empty() {
-        "field".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn escape_text_cell(raw: &str, max_chars: usize) -> String {
+fn escape_text_cell(raw: &str, max_chars: usize) -> (String, bool) {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 8));
     let mut count = 0usize;
     let mut last_space = false;
+    let mut truncated = false;
     for ch in raw.chars() {
         if count >= max_chars {
             cleaned.push('…');
+            truncated = true;
             break;
         }
         if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
@@ -231,7 +255,7 @@ fn escape_text_cell(raw: &str, max_chars: usize) -> String {
             count += 1;
         }
     }
-    cleaned.trim().to_string()
+    (cleaned.trim().to_string(), truncated)
 }
 
 fn escape_html_bounded(raw: &str, budget: usize) -> (String, bool) {
@@ -512,7 +536,7 @@ fn write_md_table(
     }
     let header_cells: Vec<String> = headers
         .iter()
-        .map(|h| escape_md_cell(h, MAX_DATA_CELL_CHARS))
+        .map(|h| w.escape_md_cell(h, MAX_DATA_CELL_CHARS))
         .collect();
     let sep_cells: Vec<&str> = vec!["---"; headers.len()];
     w.push_line(&format!("| {} |", header_cells.join(" | ")));
@@ -524,7 +548,7 @@ fn write_md_table(
         let mut cells = Vec::with_capacity(headers.len());
         for idx in 0..headers.len() {
             let raw = row.get(idx).map(String::as_str).unwrap_or("");
-            cells.push(escape_md_cell(raw, MAX_DATA_CELL_CHARS));
+            cells.push(w.escape_md_cell(raw, MAX_DATA_CELL_CHARS));
         }
         w.push_line(&format!("| {} |", cells.join(" | ")));
     }
@@ -548,7 +572,7 @@ fn write_text_table(
     }
     let header_cells: Vec<String> = headers
         .iter()
-        .map(|h| escape_text_cell(h, MAX_DATA_CELL_CHARS))
+        .map(|h| w.escape_text_cell(h, MAX_DATA_CELL_CHARS))
         .collect();
     w.push_line(&header_cells.join("\t"));
     for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
@@ -558,7 +582,7 @@ fn write_text_table(
         let mut cells = Vec::with_capacity(headers.len());
         for idx in 0..headers.len() {
             let raw = row.get(idx).map(String::as_str).unwrap_or("");
-            cells.push(escape_text_cell(raw, MAX_DATA_CELL_CHARS));
+            cells.push(w.escape_text_cell(raw, MAX_DATA_CELL_CHARS));
         }
         w.push_line(&cells.join("\t"));
     }
@@ -587,8 +611,8 @@ fn write_vertical_records_md(
             if w.is_full() {
                 break;
             }
-            let ek = escape_md_cell(k, MAX_DATA_CELL_CHARS);
-            let ev = escape_md_cell(v, MAX_DATA_CELL_CHARS);
+            let ek = w.escape_md_cell(k, MAX_DATA_CELL_CHARS);
+            let ev = w.escape_md_cell(v, MAX_DATA_CELL_CHARS);
             w.push_line(&format!("- **{ek}**: {ev}"));
         }
         w.push_line("");
@@ -615,8 +639,8 @@ fn write_vertical_records_text(
             if w.is_full() {
                 break;
             }
-            let ek = escape_text_cell(k, MAX_DATA_CELL_CHARS);
-            let ev = escape_text_cell(v, MAX_DATA_CELL_CHARS);
+            let ek = w.escape_text_cell(k, MAX_DATA_CELL_CHARS);
+            let ev = w.escape_text_cell(v, MAX_DATA_CELL_CHARS);
             w.push_line(&format!("{ek}: {ev}"));
         }
         w.push_line("");
@@ -641,6 +665,7 @@ fn write_json_array(
         return;
     }
     if depth >= MAX_DATA_NESTING_DEPTH {
+        w.mark_structural_truncation();
         w.push_line(&format!(
             "{}[{} items; max nesting depth reached]{}",
             if is_md { "_" } else { "" },
@@ -705,16 +730,11 @@ fn write_json_array(
         }
         let summary = scalar_summary(item);
         if is_md {
-            w.push_line(&format!(
-                "- {}",
-                escape_md_cell(&summary, MAX_DATA_CELL_CHARS)
-            ));
+            let cell = w.escape_md_cell(&summary, MAX_DATA_CELL_CHARS);
+            w.push_line(&format!("- {cell}"));
         } else {
-            w.push_line(&format!(
-                "{}. {}",
-                idx + 1,
-                escape_text_cell(&summary, MAX_DATA_CELL_CHARS)
-            ));
+            let cell = w.escape_text_cell(&summary, MAX_DATA_CELL_CHARS);
+            w.push_line(&format!("{}. {cell}", idx + 1));
         }
     }
     if arr.len() > MAX_DATA_TABLE_ROWS {
@@ -777,11 +797,9 @@ fn write_json_object(
                 if w.is_full() {
                     break;
                 }
-                w.push_line(&format!(
-                    "{}: {}",
-                    escape_text_cell(&row[0], MAX_DATA_CELL_CHARS),
-                    escape_text_cell(&row[1], MAX_DATA_CELL_CHARS)
-                ));
+                let k = w.escape_text_cell(&row[0], MAX_DATA_CELL_CHARS);
+                let v = w.escape_text_cell(&row[1], MAX_DATA_CELL_CHARS);
+                w.push_line(&format!("{k}: {v}"));
             }
         }
         w.push_line("");
@@ -793,11 +811,12 @@ fn write_json_object(
             break;
         }
         if is_md {
-            let h = escape_md_heading(key, 128);
+            let h = w.escape_md_heading(key, 128);
             w.push_line(&format!("{hashes} {h}"));
             w.push_line("");
         } else {
-            w.push_line(&format!("[{}]", escape_text_cell(key, 128)));
+            let k = w.escape_text_cell(key, 128);
+            w.push_line(&format!("[{k}]"));
         }
         match val {
             Value::Array(arr) => {
@@ -809,9 +828,11 @@ fn write_json_object(
             _ => {
                 let s = scalar_summary(val);
                 if is_md {
-                    w.push_line(&escape_md_cell(&s, MAX_DATA_CELL_CHARS));
+                    let cell = w.escape_md_cell(&s, MAX_DATA_CELL_CHARS);
+                    w.push_line(&cell);
                 } else {
-                    w.push_line(&escape_text_cell(&s, MAX_DATA_CELL_CHARS));
+                    let cell = w.escape_text_cell(&s, MAX_DATA_CELL_CHARS);
+                    w.push_line(&cell);
                 }
             }
         }
@@ -882,7 +903,7 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
                     let preview: Vec<String> = cols
                         .iter()
                         .take(12)
-                        .map(|c| escape_md_cell(c, 64))
+                        .map(|c| escape_md_cell(c, 64).0)
                         .collect();
                     let extra = if wide || cols.len() > 12 { ", …" } else { "" };
                     w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
@@ -902,11 +923,13 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
                 w.push_line("");
                 w.push_line("## Value");
                 w.push_line("");
-                w.push_line(&escape_md_cell(&s, MAX_DATA_CELL_CHARS));
+                let cell = w.escape_md_cell(&s, MAX_DATA_CELL_CHARS);
+                w.push_line(&cell);
             } else {
                 w.push_line("");
                 w.push_line("[Value]");
-                w.push_line(&escape_text_cell(&s, MAX_DATA_CELL_CHARS));
+                let cell = w.escape_text_cell(&s, MAX_DATA_CELL_CHARS);
+                w.push_line(&cell);
             }
         }
     }
@@ -1038,6 +1061,7 @@ fn project_delimited(
         .has_headers(true)
         .from_reader(body.as_bytes());
 
+    let mut cell_truncated = false;
     let (mut headers, mut total_cols): (Vec<String>, usize) = match reader.headers() {
         Ok(hdr) => {
             let count = hdr.len();
@@ -1050,7 +1074,9 @@ fn project_delimited(
                     if t.is_empty() {
                         format!("col_{}", i + 1)
                     } else {
-                        truncate_chars(t, 128)
+                        let (tr, did_trunc) = truncate_chars(t, 128);
+                        cell_truncated |= did_trunc;
+                        tr
                     }
                 })
                 .collect();
@@ -1089,7 +1115,11 @@ fn project_delimited(
                     rows.push(
                         r.iter()
                             .take(MAX_DATA_TOP_KEYS)
-                            .map(|cell| truncate_chars(cell, MAX_DATA_CELL_CHARS))
+                            .map(|cell| {
+                                let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
+                                cell_truncated |= did_trunc;
+                                tr
+                            })
                             .collect(),
                     );
                 }
@@ -1137,11 +1167,8 @@ fn project_delimited(
                 if w.is_full() {
                     break;
                 }
-                w.push_line(&format!(
-                    "- col_{}: {}",
-                    idx + 1,
-                    escape_md_cell(col, MAX_DATA_CELL_CHARS)
-                ));
+                let cell = w.escape_md_cell(col, MAX_DATA_CELL_CHARS);
+                w.push_line(&format!("- col_{}: {cell}", idx + 1));
             }
             w.push_line("");
             w.push_line("## Records");
@@ -1174,7 +1201,8 @@ fn project_delimited(
     let truncated = w.any_truncated()
         || input_too_large
         || total_rows > MAX_DATA_TABLE_ROWS
-        || dropped_extra_cols;
+        || dropped_extra_cols
+        || cell_truncated;
     let warning = if input_too_large {
         Some(DataWarningKind::InputTooLarge.message(format))
     } else if had_parse_error {
@@ -1210,24 +1238,6 @@ pub fn extract_structured_data(
         body
     };
     extract_structured_data_slice(slice, format, options, input_too_large)
-}
-
-/// Apply `MAX_DATA_EXTRACT_BYTES` BEFORE UTF-8/charset decoding so oversized
-/// structured payloads never allocate a full decoded `String`.
-pub fn extract_structured_data_bytes(
-    raw_bytes: &[u8],
-    content_type: Option<&str>,
-    format: DataFormat,
-    options: &ExtractOptions,
-) -> ExtractedDocument {
-    let input_too_large = raw_bytes.len() > MAX_DATA_EXTRACT_BYTES;
-    let bounded = if input_too_large {
-        &raw_bytes[..MAX_DATA_EXTRACT_BYTES]
-    } else {
-        raw_bytes
-    };
-    let decoded = crate::extract::decode_text_bytes(bounded, content_type);
-    extract_structured_data_slice(&decoded, format, options, input_too_large)
 }
 
 fn extract_structured_data_slice(

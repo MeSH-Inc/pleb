@@ -1042,7 +1042,6 @@ async fn extract_and_finalize_page(
         });
     }
 
-    let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
     let extract_url = page.extract_base_url.as_ref().unwrap_or(&final_url_parsed);
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
@@ -1079,13 +1078,23 @@ async fn extract_and_finalize_page(
             ..options.extract.clone()
         }
     };
-    let mut extracted = extract::extract_document_parsed(
-        &body_text,
-        page.parsed,
-        extract_url,
-        page.content_type.as_deref(),
-        &initial_extract_opts,
-    )?;
+    let mut extracted = if page.parsed.is_some() {
+        let body_text = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
+        extract::extract_document_parsed(
+            &body_text,
+            page.parsed,
+            extract_url,
+            page.content_type.as_deref(),
+            &initial_extract_opts,
+        )?
+    } else {
+        extract::extract_document_bytes(
+            &page.body,
+            extract_url,
+            page.content_type.as_deref(),
+            &initial_extract_opts,
+        )?
+    };
 
     if is_axtree {
         extracted.content = page.axtree_text.ok_or_else(|| {
@@ -1142,6 +1151,11 @@ async fn extract_and_finalize_page(
         merge_warning(&mut warning, page.capture_meta.reveal_warning);
     }
     if ctx.is_authenticated() {
+        if options.extract.section.is_some() && extracted.content.starts_with("<!-- Section ") {
+            // Never disclose document headings or nested JSON keys inside authenticated miss comments.
+            extracted.content =
+                "<!-- Requested section was not found in authenticated document. -->".to_string();
+        }
         if extracted.warning.take().is_some() {
             let safe_msg = if options.extract.section.is_some() {
                 "requested section was not found in authenticated document"
@@ -1197,6 +1211,14 @@ async fn extract_and_finalize_page(
         } else {
             merge_warning(&mut warning, extracted.warning.take());
         }
+    }
+
+    if ctx.is_authenticated()
+        && options.extract.section.is_some()
+        && extracted.content.starts_with("<!-- Section ")
+    {
+        extracted.content =
+            "<!-- Requested section was not found in authenticated document. -->".to_string();
     }
 
     let content_bytes = extracted.content.len();

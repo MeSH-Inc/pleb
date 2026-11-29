@@ -628,7 +628,10 @@ impl TransportClient {
         idle_timeout: Duration,
         verbose: bool,
     ) -> Self {
-        let has_explicit_proxy = proxy.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+        let has_explicit_proxy = proxy
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         Self {
             backend: TransportBackend::Daemon {
                 state_dir,

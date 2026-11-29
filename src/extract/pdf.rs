@@ -30,9 +30,6 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
     "HOME",
     "LANG",
     "LC_ALL",
-    "LD_LIBRARY_PATH",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
     "PLEB_TEST_PDF_WORKER_SLEEP_MS",
 ];
 

@@ -645,7 +645,66 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         warn.contains("requested section was not found"),
         "expected allowlisted section warning, got: {warn}"
     );
+    let full_serialized = serde_json::to_string(&auth_out).unwrap();
+    assert!(
+        !full_serialized.contains("SECRET_AUDIT_KEY_999"),
+        "authenticated --section miss must never leak JSON keys in content or serialized output: {full_serialized}"
+    );
     server.abort();
+
+    // 4b. Offline application/json JSON Feed must preserve feed precedence (not generic JSON table),
+    // and oversized cells / depth-capped arrays must set truncated = true.
+    let jfeed = br#"{"version":"https://jsonfeed.org/version/1.1","title":"Engineering Feed","items":[{"id":"1","title":"Post One","content_text":"Hello feed"}]}"#;
+    let jfeed_doc = pleb::extract::extract_document_bytes(
+        jfeed,
+        &url::Url::parse("https://example.com/feed.json").unwrap(),
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        jfeed_doc.content.contains("Engineering Feed") && jfeed_doc.content.contains("Post One"),
+        "expected JSON Feed projection, got: {}",
+        jfeed_doc.content
+    );
+    assert!(
+        !jfeed_doc.content.contains("- Format: JSON"),
+        "JSON Feed must not bypass feed precedence into generic JSON table: {}",
+        jfeed_doc.content
+    );
+    let long_cell_json = format!(r#"{{"note":"{}"}}"#, "X".repeat(800));
+    let cell_doc = pleb::extract::extract_document_bytes(
+        long_cell_json.as_bytes(),
+        &url::Url::parse("https://example.com/cell.json").unwrap(),
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        cell_doc.truncated,
+        "oversized cell ellipsis must report truncated=true"
+    );
+    let mut deep_arr_json = String::new();
+    for _ in 0..17 {
+        deep_arr_json.push_str(r#"{"n":"#);
+    }
+    deep_arr_json.push_str("[1,2,3,4,5,6,7,8,9,10]");
+    for _ in 0..17 {
+        deep_arr_json.push('}');
+    }
+    let deep_doc = pleb::extract::extract_document_bytes(
+        deep_arr_json.as_bytes(),
+        &url::Url::parse("https://example.com/deep.json").unwrap(),
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        deep_doc.content.contains("max nesting depth reached") && deep_doc.truncated,
+        "max-nesting-depth array summary must report truncated=true; got truncated={}, content={}",
+        deep_doc.truncated,
+        deep_doc.content
+    );
 
     // 5. Dropping a slow PDF worker future cancels, kills/reaps the child, and still lets subsequent PDFs run.
     let pdf = build_text_pdf(&["Cancel Recovery OK"]);

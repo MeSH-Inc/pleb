@@ -739,6 +739,91 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         );
     }
 
+    // 5. BOM-prefixed inline %PDF-1.4 with explicit text/plain must still be rejected (-32602).
+    let bom_pdf_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 205,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {
+                    "content": "\u{FEFF}%PDF-1.4\n1 0 obj\n<<>>\nendobj\n",
+                    "content_type": "text/plain"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bom_pdf_resp["error"]["code"],
+        json!(-32602),
+        "BOM-prefixed inline PDF must be rejected even with text/plain: {bom_pdf_resp}"
+    );
+
+    // 6. Non-zero offset batch continuation advances forward (never backward to 0 + slice).
+    let offset_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 206,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "urls": [format!("http://127.0.0.1:{}/esc-1", addr.port())],
+                    "render": "cronet",
+                    "offset": 500,
+                    "max_chars_per_url": 100
+                }
+            }
+        }),
+    )
+    .await;
+    let offset_text = offset_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let next_off: usize = offset_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Next-Offset: "))
+        .expect("expected Next-Offset on truncated batch slice")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        next_off > 500,
+        "batch Next-Offset with offset=500 must advance past 500, got {next_off} in:\n{offset_text}"
+    );
+
+    // 7. Oversized JSON-RPC id that leaves insufficient room for mandatory batch headers fails preflight (-32602).
+    let giant_id = "I".repeat(256 * 1024);
+    let giant_id_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": giant_id,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "urls": [format!("http://127.0.0.1:{}/esc-1", addr.port())],
+                    "render": "cronet"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        giant_id_resp["error"]["code"],
+        json!(-32602),
+        "oversized JSON-RPC id leaving insufficient batch header room must fail preflight: {}",
+        giant_id_resp["error"]
+    );
+
     server.abort();
     drop(writer);
     let _ = handle.await;

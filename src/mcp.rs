@@ -155,7 +155,7 @@ where
         let req_id = id.expect("checked id.is_some()");
         let params = obj.get("params");
 
-        match dispatch_method(&ctx, method, params).await {
+        match dispatch_method(&ctx, &req_id, method, params).await {
             Ok(result) => write_json_result(&mut writer, req_id, result).await?,
             Err(rpc_err) => {
                 write_json_error(&mut writer, req_id, rpc_err.code, rpc_err.message).await?;
@@ -227,6 +227,7 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value)
 
 async fn dispatch_method(
     ctx: &Arc<RuntimeContext>,
+    req_id: &Value,
     method: &str,
     params: Option<&Value>,
 ) -> std::result::Result<Value, RpcError> {
@@ -272,7 +273,7 @@ async fn dispatch_method(
                     ))
                 }
             };
-            call_tool(ctx, name, &args).await
+            call_tool(ctx, req_id, name, &args).await
         }
         other => Err(RpcError::method_not_found(other)),
     }
@@ -475,11 +476,12 @@ fn tool_definitions() -> Value {
 
 async fn call_tool(
     ctx: &Arc<RuntimeContext>,
+    req_id: &Value,
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     match name {
-        "pleb_fetch" => call_fetch(ctx, args).await,
+        "pleb_fetch" => call_fetch(ctx, req_id, args).await,
         "pleb_extract" => call_extract(ctx, args).await,
         "pleb_search" => call_search(ctx, args).await,
         "pleb_crawl" => call_crawl(ctx, args).await,
@@ -491,6 +493,7 @@ async fn call_tool(
 
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
+    req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let no_navigate = opt_bool(args, "no_navigate")?.unwrap_or(false);
@@ -661,6 +664,26 @@ async fn call_fetch(
         }
 
         let item_count = validated_urls.len();
+        // Preflight-check that the caller's JSON-RPC `id` leaves enough room inside the
+        // 256 KiB wire cap for the mandatory per-item index/URL/status headers before fetching.
+        let min_headers_skeleton: String = (1..=item_count)
+            .map(|i| {
+                format!(
+                    "---\n## [{i}/{item_count}] {}\nStatus: 200 | Strategy: cronet | Bytes: 0 | Time: 0ms\n\n",
+                    clamp_meta_field(&validated_urls[i - 1], 256)
+                )
+            })
+            .collect();
+        let min_wire_bytes = serialized_tool_ok_envelope_len(
+            req_id,
+            &format!("Batch Results: {item_count} URL(s)\n\n{min_headers_skeleton}"),
+        );
+        if min_wire_bytes > MAX_MCP_BATCH_RESPONSE_BYTES {
+            return Err(RpcError::invalid_params(
+                "request 'id' leaves insufficient space for mandatory batch headers within the 256 KiB response limit",
+            ));
+        }
+
         let per_url_char_cap = max_chars_per_url
             .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
             .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
@@ -705,7 +728,8 @@ async fn call_fetch(
         .await;
         results.sort_by_key(|(idx, _)| *idx);
         let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
-        let rendered = format_mcp_batch_output(&ordered, per_url_char_cap, metadata_only);
+        let rendered =
+            format_mcp_batch_output(req_id, &ordered, per_url_char_cap, offset, metadata_only);
         return Ok(tool_ok(rendered));
     }
 
@@ -836,24 +860,14 @@ async fn call_fetch(
     }
 }
 
-fn slice_unicode_chars(s: &str, max_chars: usize) -> (String, bool) {
-    let mut end_byte = s.len();
-    let mut truncated = false;
+/// Return `(end_byte, char_truncated)` for the prefix of `s` up to `max_chars` Unicode scalars.
+fn char_limit_byte_end(s: &str, max_chars: usize) -> (usize, bool) {
     for (idx, (byte_pos, _)) in s.char_indices().enumerate() {
         if idx == max_chars {
-            end_byte = byte_pos;
-            truncated = true;
-            break;
+            return (byte_pos, true);
         }
     }
-    if truncated {
-        (
-            format!("{}\n\n[... truncated to {max_chars} chars]", &s[..end_byte]),
-            true,
-        )
-    } else {
-        (s.to_string(), false)
-    }
+    (s.len(), false)
 }
 
 fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
@@ -872,26 +886,29 @@ fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn json_serialized_mcp_text_len(text: &str) -> usize {
-    // Reserve worst-case JSON-RPC 2.0 envelope + id + newline overhead (256 bytes)
-    // on top of the exact JSON-encoded tool_ok text string.
-    const RPC_ENVELOPE_OVERHEAD: usize = 256;
-    serde_json::to_string(text)
-        .map(|s| s.len())
-        .unwrap_or(text.len())
-        .saturating_add(RPC_ENVELOPE_OVERHEAD)
+fn serialized_tool_ok_envelope_len(req_id: &Value, text: &str) -> usize {
+    let envelope = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": tool_ok(text.to_string()),
+    });
+    // Include the trailing NDJSON newline emitted by `write_json_line`.
+    serde_json::to_string(&envelope)
+        .map(|s| s.len().saturating_add(1))
+        .unwrap_or(usize::MAX)
 }
 
 fn format_mcp_batch_output(
+    req_id: &Value,
     items: &[BatchItemResult],
     max_chars_per_url: usize,
+    requested_offset: usize,
     metadata_only: bool,
 ) -> String {
     let total = items.len();
     let mut base_headers: Vec<String> = Vec::with_capacity(total);
     let mut raw_bodies: Vec<Option<String>> = Vec::with_capacity(total);
     let mut orig_next_offsets: Vec<Option<usize>> = Vec::with_capacity(total);
-    let mut start_offsets: Vec<usize> = Vec::with_capacity(total);
 
     for (idx, item) in items.iter().enumerate() {
         let ordinal = idx + 1;
@@ -920,13 +937,6 @@ fn format_mcp_batch_output(
                 }
                 base_headers.push(hdr);
                 orig_next_offsets.push(s.next_offset);
-                // Estimate start offset when extraction returned next_offset on a slice.
-                let delivered_len = s.content.as_deref().map_or(s.content_bytes, str::len);
-                start_offsets.push(
-                    s.next_offset
-                        .map(|n| n.saturating_sub(delivered_len))
-                        .unwrap_or(0),
-                );
                 if metadata_only {
                     raw_bodies.push(None);
                 } else {
@@ -943,7 +953,6 @@ fn format_mcp_batch_output(
                 );
                 base_headers.push(hdr);
                 orig_next_offsets.push(None);
-                start_offsets.push(0);
                 raw_bodies.push(None);
             }
         }
@@ -962,38 +971,38 @@ fn format_mcp_batch_output(
             let mut delivered_source_bytes = 0usize;
 
             if let Some(ref raw) = raw_bodies[idx] {
-                let (sliced, char_trunc) = slice_unicode_chars(raw, max_chars_per_url);
-                if char_trunc {
+                let (char_end, char_trunc) = char_limit_byte_end(raw, max_chars_per_url);
+                let byte_cap = per_body_byte_cap.unwrap_or(raw.len());
+                let raw_limit = char_end.min(byte_cap);
+                let exact_end = if raw_limit < raw.len() {
                     further_shortened = true;
-                }
-                let final_body = if let Some(cap) = per_body_byte_cap {
-                    if cap == 0 {
-                        further_shortened = true;
-                        String::new()
-                    } else if sliced.len() > cap {
-                        further_shortened = true;
-                        let (trimmed, _) = crate::extract::truncate_utf8(&sliced, cap);
-                        trimmed
-                    } else {
-                        sliced
+                    let mut cut = raw_limit;
+                    while cut > 0 && !raw.is_char_boundary(cut) {
+                        cut -= 1;
                     }
+                    cut
                 } else {
-                    sliced
+                    raw.len()
                 };
-                // Compute how many bytes of `raw` were actually delivered before truncation marker.
-                let delivered_prefix = final_body
-                    .split("\n\n[... truncated")
-                    .next()
-                    .unwrap_or(&final_body);
-                delivered_source_bytes = delivered_prefix.len().min(raw.len());
-                if !final_body.is_empty() {
-                    rendered_body = Some(final_body);
+                delivered_source_bytes = exact_end;
+                let prefix = &raw[..exact_end];
+                if exact_end > 0 {
+                    if further_shortened {
+                        let suffix = if char_trunc && exact_end == char_end {
+                            format!("\n\n[... truncated to {max_chars_per_url} chars]")
+                        } else {
+                            "\n\n[... truncated for batch wire limit]".to_string()
+                        };
+                        rendered_body = Some(format!("{prefix}{suffix}"));
+                    } else {
+                        rendered_body = Some(prefix.to_string());
+                    }
                 }
             }
 
             if further_shortened {
                 if delivered_source_bytes > 0 {
-                    let next_off = start_offsets[idx].saturating_add(delivered_source_bytes);
+                    let next_off = requested_offset.saturating_add(delivered_source_bytes);
                     out.push_str(&format!("Next-Offset: {next_off}\n"));
                 }
             } else if let Some(next_off) = orig_next_offsets[idx] {
@@ -1011,18 +1020,19 @@ fn format_mcp_batch_output(
     };
 
     let candidate = assemble(None);
-    if json_serialized_mcp_text_len(&candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+    if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         return candidate;
     }
 
     if let Some(mut hi) = MAX_MCP_BATCH_RESPONSE_BYTES.checked_div(success_body_count) {
-        // Binary-search the largest per-body byte cap whose serialized JSON-RPC envelope fits within 256 KiB.
+        // Binary-search the largest per-body byte cap whose actual serialized JSON-RPC envelope
+        // (including caller `id` and trailing newline) fits within 256 KiB.
         let mut lo = 0usize;
         let mut best = assemble(Some(0));
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             let attempt = assemble(Some(mid));
-            if json_serialized_mcp_text_len(&attempt) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+            if serialized_tool_ok_envelope_len(req_id, &attempt) <= MAX_MCP_BATCH_RESPONSE_BYTES {
                 best = attempt;
                 lo = mid.saturating_add(1);
             } else if mid == 0 {
@@ -1031,13 +1041,13 @@ fn format_mcp_batch_output(
                 hi = mid - 1;
             }
         }
-        if json_serialized_mcp_text_len(&best) <= MAX_MCP_BATCH_RESPONSE_BYTES {
+        if serialized_tool_ok_envelope_len(req_id, &best) <= MAX_MCP_BATCH_RESPONSE_BYTES {
             return best;
         }
     }
 
     let mut fallback = assemble(Some(0));
-    while json_serialized_mcp_text_len(&fallback) > MAX_MCP_BATCH_RESPONSE_BYTES
+    while serialized_tool_ok_envelope_len(req_id, &fallback) > MAX_MCP_BATCH_RESPONSE_BYTES
         && !fallback.is_empty()
     {
         let next_len = fallback.len().saturating_sub(256);
@@ -1123,12 +1133,11 @@ async fn call_extract(
         let ct = explicit_ct.clone().unwrap_or_else(|| {
             fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
         });
-        let trimmed_inline = bytes
-            .strip_prefix(&[0xEF, 0xBB, 0xBF])
-            .unwrap_or(&bytes)
+        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let trimmed_inline = without_bom
             .iter()
             .position(|b| !b.is_ascii_whitespace())
-            .map(|i| &bytes[i..])
+            .map(|i| &without_bom[i..])
             .unwrap_or(&[]);
         let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
         let is_textual_with_embedded_marker = !starts_with_pdf
@@ -1266,35 +1275,53 @@ fn resolve_artifact_type_and_limit(
     ext: Option<&str>,
     url_path: &str,
 ) -> (String, usize) {
+    // Derive ONE canonical representation type from the bounded prefix, explicit MIME,
+    // basename extension, and URL path so read budget and extraction always agree (§5.1).
     let explicit_mime = crate::extract::extract_mime(explicit_ct);
+    let declared_html = matches!(
+        explicit_mime.as_deref(),
+        Some("text/html" | "application/xhtml+xml")
+    );
+    if declared_html || crate::extract::has_positive_html_prefix(prefix) {
+        let ct = if declared_html {
+            explicit_ct
+                .unwrap_or("text/html; charset=utf-8")
+                .to_string()
+        } else {
+            "text/html; charset=utf-8".to_string()
+        };
+        return (ct, crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+    }
+
     let inferred = fetch::infer_offline_content_type(ext, url_path);
     let is_octet_or_none = matches!(
         explicit_mime.as_deref(),
         None | Some("application/octet-stream")
     );
-    let is_pdf_magic = !crate::extract::has_positive_html_prefix(prefix)
-        && crate::artifacts::has_pdf_magic(prefix);
-
-    let effective_ct = if is_pdf_magic
+    let pdf_candidate_path = ext == Some("pdf") || crate::extract::url_path_ends_with_pdf(url_path);
+    let is_verified_pdf = crate::artifacts::has_pdf_magic(prefix)
         && (matches!(
             explicit_mime.as_deref(),
             Some("application/pdf" | "application/x-pdf")
-        ) || (is_octet_or_none
-            && (ext == Some("pdf") || crate::extract::url_path_ends_with_pdf(url_path))))
-    {
-        "application/pdf".to_string()
-    } else if let Some(ct) = explicit_ct {
+        ) || (is_octet_or_none && pdf_candidate_path));
+
+    if is_verified_pdf {
+        return (
+            "application/pdf".to_string(),
+            crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES,
+        );
+    }
+
+    let effective_ct = if let Some(ct) = explicit_ct {
         ct.to_string()
     } else {
         inferred.to_string()
     };
-
     let eff_mime = crate::extract::extract_mime(Some(&effective_ct));
     let limit = if matches!(
         eff_mime.as_deref(),
         Some("application/pdf" | "application/x-pdf")
-    ) || (is_pdf_magic && is_octet_or_none)
-    {
+    ) {
         crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES
     } else if crate::extract::data::detect_data_format(eff_mime.as_deref()).is_some() {
         crate::extract::data::MAX_DATA_EXTRACT_BYTES

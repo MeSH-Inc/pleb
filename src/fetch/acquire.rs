@@ -694,11 +694,7 @@ async fn fetch_validated_mirror(
                         Some(TransportErrorKind::RedirectBlocked | TransportErrorKind::LoadError)
                     )
                 {
-                    return Err(map_transport_error(
-                        current_mirror.as_str(),
-                        err,
-                        max_bytes,
-                    ));
+                    return Err(map_transport_error(current_mirror.as_str(), err, max_bytes));
                 }
                 return Ok(None);
             }
@@ -1483,7 +1479,19 @@ pub(super) async fn acquire_page(
                 }
             }
 
-            let body = resp.text();
+            // Avoid decoding full multi-MiB structured data bodies (JSON/NDJSON/CSV/TSV)
+            // during HTML classification; extraction bounds raw bytes before UTF-8 decoding.
+            let is_structured_data = !is_html
+                && extract::data::detect_data_format(
+                    extract::extract_mime(content_type.as_deref()).as_deref(),
+                )
+                .is_some();
+            let body = if is_structured_data {
+                let prefix_len = resp.body.len().min(64 * 1024);
+                extract::decode_text_bytes(&resp.body[..prefix_len], content_type.as_deref())
+            } else {
+                resp.text()
+            };
             let raw_body = resp.body;
             let mut parsed_html = None;
             if status == 200
