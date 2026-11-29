@@ -275,6 +275,7 @@ async fn authenticated_runtime_touches_zero_state_dir_and_rotates_cookies_safely
             extract_mode: ExtractMode::Clean,
             respect_robots: true,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await

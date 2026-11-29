@@ -412,6 +412,43 @@ pub struct FetchHtmlResult {
     pub parsed: Option<ParsedHtml>,
 }
 
+/// Shared acquisition result carrying both the extracted `FetchOutput` and
+/// outgoing navigational links discovered from HTML before optional Markdown
+/// mirror substitution (Milestone 11 §2.3).
+#[derive(Debug, Clone)]
+pub struct FetchedNavigationDocument {
+    pub output: FetchOutput,
+    pub discovered_links: Vec<url::Url>,
+}
+
+/// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
+/// Wave 3 wires zero-extra-parse HTML link capture directly from `acquire_page`
+/// so eligible anonymous reads share `<state_dir>/page-cache/` with `fetch_document`.
+pub async fn fetch_document_with_links(
+    ctx: &RuntimeContext,
+    url: &str,
+    options: &FetchOptions,
+    collect_links: bool,
+) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    let output = fetch_document(ctx, url, options).await?;
+    let discovered_links = if collect_links
+        && crate::extract::is_html_content_type(output.content_type.as_deref())
+        && options.extract.format == OutputFormat::Html
+    {
+        let base = url::Url::parse(&output.final_url)
+            .ok()
+            .or_else(|| url::Url::parse(url).ok());
+        base.map(|b| ParsedHtml::parse(&output.content).links(&b))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(FetchedNavigationDocument {
+        output,
+        discovered_links,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct FetchRawResult {
     pub bytes: Vec<u8>,

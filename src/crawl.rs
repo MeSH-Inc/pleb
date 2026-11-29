@@ -1,6 +1,6 @@
 use anyhow::Result;
 use flate2::read::GzDecoder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::io::Read;
@@ -15,12 +15,56 @@ use crate::extract::{
     self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml,
 };
 use crate::fetch::{self, sanitize_diagnostic_origin, ContentOutcome, FetchError};
+use crate::policy::SourceMode;
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
 const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
 const MAX_SITEMAP_DEPTH: usize = 3;
 const MAX_SITEMAPS: usize = 64;
 const MAX_SITEMAP_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_CRAWL_PER_PAGE_MAX_BYTES: usize = 10_000;
+pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 1_000;
+pub const DEFAULT_MAP_MAX_ATTEMPTS: u32 = 20;
+
+/// Explicit termination reason for `crawl` and `map` exploration runs (Milestone 11 §2.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraversalStopReason {
+    /// Discovery frontier emptied naturally within all configured limits.
+    #[default]
+    FrontierExhausted,
+    /// Returned page or URL count reached the configured result limit (`max_pages` / `limit`).
+    ResultLimitReached,
+    /// Attempted page acquisitions (including seed, failures, skips, and cache hits) reached `max_attempts`.
+    AttemptLimitReached,
+    /// Queued frontier discoveries reached `max_discovered_urls`.
+    DiscoveryLimitReached,
+    /// Aggregate output byte budget (`max_output_bytes`) was reached.
+    OutputBudgetReached,
+}
+
+/// Non-HTML document or structured-data leaf type discovered during traversal (Milestone 11 §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentLeafKind {
+    Pdf,
+    Json,
+    Ndjson,
+    Csv,
+    Tsv,
+    Feed,
+}
+
+/// Supported non-HTML document or dataset discovered during `map`/`crawl` inventory.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredDocumentLeaf {
+    pub url: String,
+    pub parent_url: String,
+    pub kind: DocumentLeafKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub depth: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct CrawlOptions {
@@ -30,18 +74,60 @@ pub struct CrawlOptions {
     pub extract_mode: ExtractMode,
     pub respect_robots: bool,
     pub path_filter: Option<String>,
+    pub max_attempts: Option<u32>,
+    pub max_discovered_urls: Option<usize>,
+    pub max_output_bytes: Option<usize>,
+    pub per_page_max_bytes: Option<usize>,
+    pub focus: Option<String>,
+    pub source: SourceMode,
+    pub no_cache: bool,
+    pub include_document_leaves: bool,
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: 1,
+            max_pages: 10,
+            format: OutputFormat::Markdown,
+            extract_mode: ExtractMode::Clean,
+            respect_robots: true,
+            path_filter: None,
+            max_attempts: None,
+            max_discovered_urls: None,
+            max_output_bytes: None,
+            per_page_max_bytes: None,
+            focus: None,
+            source: SourceMode::Auto,
+            no_cache: false,
+            include_document_leaves: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlPage {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub representation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alias_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
     pub title: Option<String>,
     pub content: String,
+    pub content_bytes: usize,
     pub depth: u32,
     pub status_code: u16,
     pub strategy: String,
     pub content_outcome: ContentOutcome,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub acquired_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -60,8 +146,21 @@ pub struct CrawlResult {
     pub pages: Vec<CrawlPage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_pages: Vec<CrawlFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_leaves: Vec<DiscoveredDocumentLeaf>,
     pub urls_discovered: usize,
+    pub pages_attempted: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sitemaps_fetched: usize,
+    pub output_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub remaining_frontier: usize,
+    pub stop_reason: TraversalStopReason,
     pub timing_ms: u64,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 struct FetchedCrawlPage {
@@ -72,7 +171,7 @@ struct FetchedCrawlPage {
 }
 
 enum CrawlAttempt {
-    Page(FetchedCrawlPage),
+    Page(Box<FetchedCrawlPage>),
     Skipped,
     Failed {
         discovery_sequence: usize,
@@ -101,7 +200,13 @@ pub async fn crawl(
         return Ok(CrawlResult {
             pages: Vec::new(),
             failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
             urls_discovered: 0,
+            pages_attempted: 0,
+            sitemaps_fetched: 0,
+            output_bytes: 0,
+            remaining_frontier: 0,
+            stop_reason: TraversalStopReason::ResultLimitReached,
             timing_ms: start.elapsed().as_millis() as u64,
         });
     }
@@ -125,7 +230,13 @@ pub async fn crawl(
         return Ok(CrawlResult {
             pages: Vec::new(),
             failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
             urls_discovered: 0,
+            pages_attempted: 1,
+            sitemaps_fetched: 0,
+            output_bytes: 0,
+            remaining_frontier: 0,
+            stop_reason: TraversalStopReason::FrontierExhausted,
             timing_ms: start.elapsed().as_millis() as u64,
         });
     };
@@ -219,7 +330,7 @@ pub async fn crawl(
                     )
                     .await
                     {
-                        Ok(Some(page)) => CrawlAttempt::Page(page),
+                        Ok(Some(page)) => CrawlAttempt::Page(Box::new(page)),
                         Ok(None) => CrawlAttempt::Skipped,
                         Err(e) => {
                             let failure_url = if ctx.is_authenticated() {
@@ -250,7 +361,7 @@ pub async fn crawl(
 
             if let Some(outcome) = poll_next_ready(&mut in_flight).await {
                 match outcome {
-                    CrawlAttempt::Page(fetched) => wave_results.push(fetched),
+                    CrawlAttempt::Page(fetched) => wave_results.push(*fetched),
                     CrawlAttempt::Skipped => reserved_slots = reserved_slots.saturating_sub(1),
                     CrawlAttempt::Failed {
                         discovery_sequence,
@@ -289,13 +400,26 @@ pub async fn crawl(
 
     collected.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
-    let pages = collected.into_iter().map(|(_, _, page)| page).collect();
-    let failed_pages = failed.into_iter().map(|(_, _, f)| f).collect();
+    let pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
+    let failed_pages: Vec<CrawlFailure> = failed.into_iter().map(|(_, _, f)| f).collect();
+    let output_bytes: usize = pages.iter().map(|p| p.content_bytes).sum();
+    let pages_attempted = pages.len().saturating_add(failed_pages.len());
+    let stop_reason = if pages.len() >= max_pages {
+        TraversalStopReason::ResultLimitReached
+    } else {
+        TraversalStopReason::FrontierExhausted
+    };
 
     Ok(CrawlResult {
         pages,
         failed_pages,
+        document_leaves: Vec::new(),
         urls_discovered,
+        pages_attempted,
+        sitemaps_fetched: 0,
+        output_bytes,
+        remaining_frontier: 0,
+        stop_reason,
         timing_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -360,18 +484,27 @@ async fn fetch_and_extract_page(
     )
     .map_err(FetchError::Transport)?;
 
+    let content_bytes = extracted.content.len();
+    let requested_url = (html_result.url != url).then_some(url);
     Ok(Some(FetchedCrawlPage {
         depth,
         discovery_sequence,
         page: CrawlPage {
             url: html_result.url,
+            requested_url,
+            representation_url: None,
+            alias_urls: Vec::new(),
+            content_type: html_result.content_type,
             title: extracted.title,
             content: extracted.content,
+            content_bytes,
             depth,
             status_code: html_result.status_code,
             strategy: html_result.strategy,
             content_outcome: html_result.content_outcome,
+            cached: false,
             truncated: extracted.truncated,
+            next_offset: extracted.next_offset,
             acquired_sha256: html_result.acquired_sha256,
             warning: html_result.warning,
         },
@@ -475,6 +608,21 @@ pub struct MapOptions {
     pub use_sitemap: bool,
     pub respect_robots: bool,
     pub path_filter: Option<String>,
+    pub max_attempts: Option<u32>,
+    pub no_cache: bool,
+}
+
+impl Default for MapOptions {
+    fn default() -> Self {
+        Self {
+            limit: 100,
+            use_sitemap: true,
+            respect_robots: true,
+            path_filter: None,
+            max_attempts: None,
+            no_cache: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -482,6 +630,16 @@ pub struct MapResult {
     pub urls: Vec<String>,
     pub timing_ms: u64,
     pub from_sitemap: usize,
+    pub pages_attempted: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sitemaps_fetched: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_pages: Vec<CrawlFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_leaves: Vec<DiscoveredDocumentLeaf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_final_origin: Option<String>,
+    pub stop_reason: TraversalStopReason,
 }
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
@@ -571,10 +729,23 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
 
     discovered.sort();
 
+    let stop_reason = if discovered.len() >= limit {
+        TraversalStopReason::ResultLimitReached
+    } else if pages_fetched >= 20 {
+        TraversalStopReason::AttemptLimitReached
+    } else {
+        TraversalStopReason::FrontierExhausted
+    };
     Ok(MapResult {
         urls: discovered,
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap,
+        pages_attempted: pages_fetched,
+        sitemaps_fetched: 0,
+        failed_pages: Vec::new(),
+        document_leaves: Vec::new(),
+        seed_final_origin: Some(origin),
+        stop_reason,
     })
 }
 

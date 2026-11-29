@@ -522,6 +522,7 @@ async fn crawl_updates_origin_after_seed_redirect() {
             extract_mode: ExtractMode::Clean,
             respect_robots: false,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await
@@ -614,6 +615,7 @@ async fn crawl_enforces_max_pages_and_deterministic_order_under_concurrency() {
             extract_mode: ExtractMode::Clean,
             respect_robots: false,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await
@@ -687,6 +689,7 @@ async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
         extract_mode: ExtractMode::Clean,
         respect_robots: false,
         path_filter: None,
+        ..Default::default()
     };
 
     let seed_err = crawl(&ctx, &format!("{base}/missing-seed"), opts.clone())
@@ -930,6 +933,7 @@ async fn map_resolves_recursive_sitemapindex_guards_and_gzip_sitemaps() {
             use_sitemap: true,
             respect_robots: true,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await
@@ -1017,6 +1021,7 @@ async fn adversarial_corrupt_gzip_sitemap_is_skipped_without_breaking_valid_site
             use_sitemap: true,
             respect_robots: true,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await
@@ -3160,6 +3165,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
             extract_mode: ExtractMode::Clean,
             respect_robots: false,
             path_filter: None,
+            ..Default::default()
         },
     )
     .await

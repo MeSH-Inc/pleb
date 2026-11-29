@@ -1644,6 +1644,7 @@ async fn call_crawl(
         extract_mode,
         respect_robots,
         path_filter,
+        ..Default::default()
     };
 
     match crawl::crawl(ctx, &url, opts).await {
@@ -1677,6 +1678,7 @@ async fn call_map(
         use_sitemap,
         respect_robots,
         path_filter,
+        ..Default::default()
     };
 
     match crawl::map(ctx, &url, opts).await {

@@ -1870,6 +1870,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 extract_mode: extract,
                 respect_robots: !no_robots,
                 path_filter,
+                ..Default::default()
             };
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
@@ -1915,6 +1916,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 use_sitemap: !no_sitemap,
                 respect_robots: !no_robots,
                 path_filter,
+                ..Default::default()
             };
             let result = crawl::map(&ctx, &url, options)
                 .await
