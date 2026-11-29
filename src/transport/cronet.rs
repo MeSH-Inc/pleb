@@ -287,9 +287,11 @@ impl Engine {
                         .downcast_ref::<TransportError>()
                         .is_some_and(|te| te.retryable);
                     if attempt == 0 && retryable && remaining_after >= Duration::from_millis(250) {
+                        let safe_origin = crate::fetch::sanitize_diagnostic_origin(url);
+                        let kind = super::transport_error_kind(&err);
                         tracing::debug!(
-                            url,
-                            error = %err,
+                            origin = %safe_origin,
+                            ?kind,
                             "retrying transient Cronet error once"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -320,9 +322,15 @@ impl Engine {
     ) -> Result<()> {
         let c_url = CString::new(url)?;
         let c_method = CString::new("GET").expect("static GET has no NUL");
-        let mut c_headers = Vec::with_capacity(headers.len());
+        let mut c_headers: Vec<(CString, Vec<u8>)> = Vec::with_capacity(headers.len());
         for (name, value) in headers {
-            c_headers.push((CString::new(*name)?, CString::new(value.as_str())?));
+            let mut val_bytes = value.as_bytes().to_vec();
+            if val_bytes.contains(&0) {
+                crate::auth::zeroize_bytes(&mut val_bytes);
+                bail!("header value contains NUL byte");
+            }
+            val_bytes.push(0);
+            c_headers.push((CString::new(*name)?, val_bytes));
         }
 
         let in_flight_guard = InFlightGuard::new(&self.in_flight);
@@ -360,12 +368,13 @@ impl Engine {
             let params = ffi::Cronet_UrlRequestParams_Create();
             ffi::Cronet_UrlRequestParams_http_method_set(params, c_method.as_ptr());
 
-            for (cn, cv) in &c_headers {
+            for (cn, cv) in &mut c_headers {
                 let h = ffi::Cronet_HttpHeader_Create();
                 ffi::Cronet_HttpHeader_name_set(h, cn.as_ptr());
-                ffi::Cronet_HttpHeader_value_set(h, cv.as_ptr());
+                ffi::Cronet_HttpHeader_value_set(h, cv.as_ptr() as ffi::Cronet_String);
                 ffi::Cronet_UrlRequestParams_request_headers_add(params, h);
                 ffi::Cronet_HttpHeader_Destroy(h);
+                crate::auth::zeroize_bytes(cv);
             }
 
             let request = ffi::Cronet_UrlRequest_Create();
@@ -401,6 +410,46 @@ impl Engine {
     }
 }
 
+struct DeferredEngineTeardown {
+    engine: ffi::Cronet_EnginePtr,
+    executor: ffi::Cronet_ExecutorPtr,
+    executor_ctx: *mut ExecutorSender,
+    executor_thread: Option<std::thread::JoinHandle<()>>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
+}
+
+unsafe impl Send for DeferredEngineTeardown {}
+
+unsafe fn finalize_native_engine_teardown(
+    engine: ffi::Cronet_EnginePtr,
+    executor: ffi::Cronet_ExecutorPtr,
+    executor_ctx: *mut ExecutorSender,
+    executor_thread: Option<std::thread::JoinHandle<()>>,
+) -> bool {
+    let shutdown_rc = ffi::Cronet_Engine_Shutdown(engine);
+    if shutdown_rc != ffi::RESULT_SUCCESS {
+        tracing::warn!(
+            "Cronet_Engine_Shutdown returned {}; keeping native handles alive to avoid UAF",
+            shutdown_rc
+        );
+        return false;
+    }
+    ffi::Cronet_Engine_Destroy(engine);
+
+    if !executor_ctx.is_null() {
+        let sender = &*executor_ctx;
+        let _ = lock_unpoisoned(&sender.tx).take();
+    }
+    if let Some(handle) = executor_thread {
+        let _ = handle.join();
+    }
+    ffi::Cronet_Executor_Destroy(executor);
+    if !executor_ctx.is_null() {
+        drop(Box::from_raw(executor_ctx));
+    }
+    true
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.in_flight;
@@ -414,40 +463,46 @@ impl Drop for Engine {
         drop(guard);
 
         if timeout_res.timed_out() && remaining > 0 {
-            // Never destroy native Cronet engine/executor while callbacks remain
-            // active; leaking handles prevents a native UAF on late callbacks.
-            tracing::warn!(
-                "Cronet Engine dropped with {} in-flight request(s) still active; deferring native teardown",
-                remaining
-            );
+            // Transfer ownership to an off-network cleanup thread that waits
+            // for terminal completion, shuts down Cronet, and joins the worker.
+            let deferred = DeferredEngineTeardown {
+                engine: self.engine,
+                executor: self.executor,
+                executor_ctx: self.executor_ctx,
+                executor_thread: self.executor_thread.take(),
+                in_flight: Arc::clone(&self.in_flight),
+            };
+            self.executor_ctx = std::ptr::null_mut();
+            let _ = std::thread::Builder::new()
+                .name("pleb-cronet-drain".to_string())
+                .spawn(move || {
+                    let deferred = deferred;
+                    let (lock, cvar) = &*deferred.in_flight;
+                    let mut guard = lock_unpoisoned(lock);
+                    while *guard > 0 {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    drop(guard);
+                    unsafe {
+                        let _ = finalize_native_engine_teardown(
+                            deferred.engine,
+                            deferred.executor,
+                            deferred.executor_ctx,
+                            deferred.executor_thread,
+                        );
+                    }
+                });
             return;
         }
 
+        let thread = self.executor_thread.take();
+        let ctx = self.executor_ctx;
+        self.executor_ctx = std::ptr::null_mut();
         unsafe {
-            let shutdown_rc = ffi::Cronet_Engine_Shutdown(self.engine);
-            if shutdown_rc != ffi::RESULT_SUCCESS {
-                tracing::warn!(
-                    "Cronet_Engine_Shutdown returned {}; keeping native handles alive to avoid UAF",
-                    shutdown_rc
-                );
-                return;
-            }
-            ffi::Cronet_Engine_Destroy(self.engine);
-
-            // Signal executor worker thread to drain and exit only after Cronet
-            // engine shutdown has completed.
-            if !self.executor_ctx.is_null() {
-                let sender = &*self.executor_ctx;
-                let _ = lock_unpoisoned(&sender.tx).take();
-            }
-            if let Some(handle) = self.executor_thread.take() {
-                let _ = handle.join();
-            }
-            ffi::Cronet_Executor_Destroy(self.executor);
-            if !self.executor_ctx.is_null() {
-                drop(Box::from_raw(self.executor_ctx));
-                self.executor_ctx = std::ptr::null_mut();
-            }
+            let _ = finalize_native_engine_teardown(self.engine, self.executor, ctx, thread);
         }
     }
 }
@@ -678,15 +733,27 @@ unsafe extern "C" fn on_response_started(
 
         let buffer = ffi::Cronet_Buffer_Create();
         ffi::Cronet_Buffer_InitWithAlloc(buffer, READ_BUFFER_SIZE);
-        // Cronet_UrlRequest_Read only takes buffer ownership on RESULT_SUCCESS;
-        // on non-success (ILLEGAL_STATE / ILLEGAL_ARGUMENT), destroy the buffer
-        // and terminate the request via cancellation.
-        if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
-            ffi::Cronet_Buffer_Destroy(buffer);
+        // Only reclaim `buffer` when Cronet returns a pre-wrap validation error
+        // (ILLEGAL_ARGUMENT or ILLEGAL_STATE / ILLEGAL_STATE_UNEXPECTED_READ),
+        // leaving ownership with the caller.
+        let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
+        if rc != ffi::RESULT_SUCCESS {
+            if read_error_retains_buffer_ownership(rc) {
+                ffi::Cronet_Buffer_Destroy(buffer);
+            }
             state.read_failed.store(true, Ordering::SeqCst);
             cancel_state_request(state);
         }
     });
+}
+
+fn read_error_retains_buffer_ownership(rc: std::os::raw::c_int) -> bool {
+    matches!(
+        rc,
+        ffi::RESULT_ILLEGAL_ARGUMENT
+            | ffi::RESULT_ILLEGAL_STATE
+            | ffi::RESULT_ILLEGAL_STATE_UNEXPECTED_READ
+    ) || ((-299..=-100).contains(&rc))
 }
 
 unsafe extern "C" fn on_read_completed(
@@ -719,9 +786,12 @@ unsafe extern "C" fn on_read_completed(
         }
 
         // Reuse the existing allocated buffer directly; Cronet takes ownership on
-        // RESULT_SUCCESS. On error, reclaim buffer and terminate the request.
-        if ffi::Cronet_UrlRequest_Read(request, buffer) != ffi::RESULT_SUCCESS {
-            ffi::Cronet_Buffer_Destroy(buffer);
+        // RESULT_SUCCESS. Reclaim only on pre-wrap error codes and terminate.
+        let rc = ffi::Cronet_UrlRequest_Read(request, buffer);
+        if rc != ffi::RESULT_SUCCESS {
+            if read_error_retains_buffer_ownership(rc) {
+                ffi::Cronet_Buffer_Destroy(buffer);
+            }
             state.read_failed.store(true, Ordering::SeqCst);
             cancel_state_request(state);
         }

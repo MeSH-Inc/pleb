@@ -432,12 +432,16 @@ impl RuntimeContext {
         if let Some(ref cached) = *guard {
             return cached.clone();
         }
+        let is_authenticated = self.is_authenticated();
         let renderer = self.configured_cdp_url().map(|cdp_url| {
-            Arc::new(CdpRenderer::new(
-                cdp_url,
-                self.config.state_dir.clone(),
-                self.config.proxy.clone(),
-            ))
+            Arc::new(
+                CdpRenderer::new(
+                    cdp_url,
+                    self.config.state_dir.clone(),
+                    self.config.proxy.clone(),
+                )
+                .with_env_only_access_creds(is_authenticated),
+            )
         });
         *guard = Some(renderer.clone());
         renderer

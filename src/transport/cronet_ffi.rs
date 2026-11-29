@@ -16,6 +16,9 @@ pub type Cronet_ClientContext = *mut c_void;
 pub type Cronet_String = *const c_char;
 
 pub const RESULT_SUCCESS: c_int = 0;
+pub const RESULT_ILLEGAL_ARGUMENT: c_int = -100;
+pub const RESULT_ILLEGAL_STATE: c_int = -200;
+pub const RESULT_ILLEGAL_STATE_UNEXPECTED_READ: c_int = -204;
 pub const HTTP_CACHE_MODE_DISABLED: c_int = 0;
 pub const HTTP_CACHE_MODE_DISK: c_int = 3;
 

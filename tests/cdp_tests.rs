@@ -2698,6 +2698,16 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
                 "httpOnly": false,
                 "secure": true,
                 "sameSite": "Lax"
+            },
+            {
+                "name": "sibling_sid",
+                "value": "SECRET_SIBLING_3",
+                "domain": "other.app.example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Lax"
             }
         ],
         "origins": [
@@ -2775,9 +2785,10 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
                     json!({ "sessionId": "sess-auth-1" }),
                 )]
             }
-            "Target.disposeBrowserContext" | "Target.closeTarget" | "Target.detachFromTarget" => {
+            "Target.disposeBrowserContext" | "Target.detachFromTarget" => {
                 vec![rpc_ok(id, session_id, json!({}))]
             }
+            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": true }))],
             "Page.enable"
             | "Network.enable"
             | "Fetch.enable"
@@ -2798,16 +2809,44 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
                 json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
             )],
             "Page.navigate" => vec![
-                // Simulate unauthorized popup child target attaching during navigation.
+                // Simulate unauthorized popup child target attaching (paused) during navigation.
                 rpc_event(
                     None,
                     "Target.attachedToTarget",
                     json!({
                         "sessionId": "child-popup-sess",
+                        "waitingForDebugger": true,
                         "targetInfo": {
                             "targetId": "child-popup-tgt",
                             "browserContextId": "ctx-ephemeral-1"
                         }
+                    }),
+                ),
+                // Simulate Response-stage Document pause to verify additive CSP injection.
+                rpc_event(
+                    sid,
+                    "Fetch.requestPaused",
+                    json!({
+                        "requestId": "req-doc-resp",
+                        "frameId": "main-frame",
+                        "resourceType": "Document",
+                        "responseStatusCode": 200,
+                        "responseHeaders": [
+                            { "name": "Content-Type", "value": "text/html" }
+                        ],
+                        "request": { "url": "https://app.example.com/docs/intro" }
+                    }),
+                ),
+                // Simulate blocked third-party image requested by the main frame
+                // (must fail ONLY the image, NOT abort the main document render).
+                rpc_event(
+                    sid,
+                    "Fetch.requestPaused",
+                    json!({
+                        "requestId": "req-third-party-img",
+                        "frameId": "main-frame",
+                        "resourceType": "Image",
+                        "request": { "url": "https://cdn.other.example.org/logo.png" }
                     }),
                 ),
                 // Simulate passive same-origin JSON XHR that must NOT be indexed under auth.
@@ -2918,7 +2957,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert!(info_idx < cookies_idx);
 
     // Verify Network.setCookies preserved host_only (url, no domain, no expires)
-    // vs domain cookie (domain + expires).
+    // vs domain cookie (leading-dot domain + expires) and NEVER seeded sibling_sid.
     let set_cookies = &rpcs[cookies_idx].params["cookies"].as_array().unwrap();
     assert_eq!(set_cookies.len(), 2);
     assert_eq!(set_cookies[0]["name"], "host_sid");
@@ -2928,20 +2967,37 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     assert_eq!(set_cookies[0]["sameSite"], "Strict");
 
     assert_eq!(set_cookies[1]["name"], "dom_sid");
-    assert_eq!(set_cookies[1]["domain"], "app.example.com");
+    assert_eq!(set_cookies[1]["domain"], ".app.example.com");
     assert!(set_cookies[1].get("expires").is_some());
+
+    // Verify off-origin image was individually failed without aborting the render.
+    assert!(rpcs.iter().any(|r| {
+        r.method == "Fetch.failRequest" && r.params["requestId"] == "req-third-party-img"
+    }));
+    // Verify Document response received additive CSP constraining WebSockets & child frames.
+    let cont_resp = rpcs
+        .iter()
+        .find(|r| r.method == "Fetch.continueResponse" && r.params["requestId"] == "req-doc-resp")
+        .expect("expected Fetch.continueResponse on Document response pause");
+    let resp_headers = cont_resp.params["responseHeaders"].as_array().unwrap();
+    let csp_hdr = resp_headers
+        .iter()
+        .find(|h| h["name"] == "Content-Security-Policy")
+        .expect("expected injected Content-Security-Policy header");
+    let csp_val = csp_hdr["value"].as_str().unwrap();
+    assert!(csp_val.contains("connect-src https://app.example.com wss://app.example.com"));
+    assert!(csp_val.contains("frame-src 'none'"));
+    assert!(csp_val.contains("worker-src 'none'"));
 
     // Verify localStorage bootstrap was added AND removed after load.
     assert!(methods.contains(&"Page.addScriptToEvaluateOnNewDocument"));
     assert!(methods.contains(&"Page.removeScriptToEvaluateOnNewDocument"));
 
-    // Verify unauthorized child popup target was closed & detached.
+    // Verify unauthorized child popup target was closed without premature detach.
     assert!(rpcs.iter().any(|r| {
         r.method == "Target.closeTarget" && r.params["targetId"] == "child-popup-tgt"
     }));
-    assert!(rpcs.iter().any(|r| {
-        r.method == "Target.detachFromTarget" && r.params["sessionId"] == "child-popup-sess"
-    }));
+    assert!(!rpcs.iter().any(|r| r.method == "Target.detachFromTarget"));
 
     // 3. Mismatched browserContextId from Target.getTargetInfo must abort BEFORE
     // sending any cookies AND still call Target.disposeBrowserContext in teardown.
@@ -3050,4 +3106,155 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         nf_methods.last().map(String::as_str),
         Some("Target.disposeBrowserContext")
     );
+
+    // 5. Target.closeTarget returning {"success": false} fails loudly and still disposes context.
+    let h_close_fail: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
+        let sid = session_id.as_deref();
+        match method {
+            "Target.createBrowserContext" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "browserContextId": "ctx-ephemeral-4" }),
+            )],
+            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-4" }))],
+            "Target.getTargetInfo" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "targetInfo": { "targetId": "tgt-4", "browserContextId": "ctx-ephemeral-4" } }),
+            )],
+            "Target.attachToTarget" => {
+                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-4" }))]
+            }
+            "Target.closeTarget" => vec![rpc_ok(id, session_id, json!({ "success": false }))],
+            "Page.getFrameTree" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+            )],
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                vec![rpc_ok(id, session_id, json!({ "identifier": "ls-4" }))]
+            }
+            "Page.navigate" => vec![
+                rpc_event(
+                    None,
+                    "Target.attachedToTarget",
+                    json!({
+                        "sessionId": "child-sess-4",
+                        "waitingForDebugger": true,
+                        "targetInfo": {
+                            "targetId": "child-tgt-4",
+                            "browserContextId": "ctx-ephemeral-4"
+                        }
+                    }),
+                ),
+                rpc_ok(id, session_id, json!({ "frameId": "main-frame" })),
+                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+            ],
+            _ => vec![rpc_ok(id, session_id, json!({}))],
+        }
+    });
+    let (ws_cf, _p, log_cf) = spawn_mock_cdp_server(h_close_fail).await;
+    let dir_cf = TempDir::new();
+    let ctx_cf = mk_ctx(format!("{ws_cf}/devtools/browser"), &dir_cf);
+    let err_cf = fetch_target(
+        &ctx_cf,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    wait_for_close_frame(&log_cf).await;
+    assert!(matches!(err_cf, FetchError::CdpUnavailable(_)));
+    let cf_methods: Vec<String> = log_cf
+        .lock()
+        .unwrap()
+        .rpcs
+        .iter()
+        .map(|r| r.method.clone())
+        .collect();
+    assert_eq!(
+        cf_methods.last().map(String::as_str),
+        Some("Target.disposeBrowserContext")
+    );
+
+    // 6. Target.disposeBrowserContext RPC failure must fail loudly (no silent leak).
+    let h_dispose_fail: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
+        let sid = session_id.as_deref();
+        match method {
+            "Target.createBrowserContext" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "browserContextId": "ctx-ephemeral-5" }),
+            )],
+            "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-5" }))],
+            "Target.getTargetInfo" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "targetInfo": { "targetId": "tgt-5", "browserContextId": "ctx-ephemeral-5" } }),
+            )],
+            "Target.attachToTarget" => {
+                vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-5" }))]
+            }
+            "Target.disposeBrowserContext" => {
+                vec![rpc_err(id, session_id, -32000, "Failed to dispose context")]
+            }
+            "Page.getFrameTree" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+            )],
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                vec![rpc_ok(id, session_id, json!({ "identifier": "ls-5" }))]
+            }
+            "Page.navigate" => vec![
+                rpc_event(
+                    sid,
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-5",
+                        "frameId": "main-frame",
+                        "type": "Document",
+                        "response": {
+                            "url": "https://app.example.com/docs/intro",
+                            "status": 200,
+                            "mimeType": "text/html",
+                            "headers": { "Content-Type": "text/html" }
+                        }
+                    }),
+                ),
+                rpc_ok(id, session_id, json!({ "frameId": "main-frame" })),
+                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+            ],
+            "Runtime.evaluate" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )],
+            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
+            "DOM.getOuterHTML" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "outerHTML": "<html><body><main>Ok</main></body></html>" }),
+            )],
+            _ => vec![rpc_ok(id, session_id, json!({}))],
+        }
+    });
+    let (ws_df, _p, log_df) = spawn_mock_cdp_server(h_dispose_fail).await;
+    let dir_df = TempDir::new();
+    let ctx_df = mk_ctx(format!("{ws_df}/devtools/browser"), &dir_df);
+    let err_df = fetch_target(
+        &ctx_df,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    wait_for_close_frame(&log_df).await;
+    assert!(matches!(err_df, FetchError::CdpUnavailable(_)));
 }

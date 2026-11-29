@@ -515,11 +515,11 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    // 5. Mixed out-of-pin batch rejected upfront -> exit 1, zero stdout.
+    // 5. Mixed out-of-pin batch rejected upfront at preflight -> exit 1, zero stdout.
     let out = base_cmd()
         .args([
-            "--jsonl",
             "fetch",
+            "--jsonl",
             "--storage-state",
             state_file.to_str().unwrap(),
             "--cookie-domain",
@@ -531,6 +531,48 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("outside --cookie-domain"));
+
+    // 5b. Single-URL --jsonl -o <path> writes private 0600 file and leaves stdout empty,
+    // and RUST_LOG=trace + -v never leaks cookie values into stderr.
+    let jsonl_file = out_dir.join("single.jsonl");
+    let out_jsonl = base_cmd()
+        .env("RUST_LOG", "trace,tungstenite=trace")
+        .args([
+            "-v",
+            "fetch",
+            "--jsonl",
+            "-o",
+            jsonl_file.to_str().unwrap(),
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/start"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_jsonl.status.success(),
+        "single-URL --jsonl -o failed: {}",
+        String::from_utf8_lossy(&out_jsonl.stderr)
+    );
+    assert!(
+        out_jsonl.stdout.is_empty(),
+        "expected empty stdout with --jsonl -o, got: {}",
+        String::from_utf8_lossy(&out_jsonl.stdout)
+    );
+    let stderr_str = String::from_utf8_lossy(&out_jsonl.stderr);
+    assert!(!stderr_str.contains("init_secret_1"));
+    assert!(!stderr_str.contains("rotated_secret_2"));
+    let jsonl_body = std::fs::read_to_string(&jsonl_file).unwrap();
+    assert!(jsonl_body.contains("Authenticated Vault"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(&jsonl_file).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // 6. --storage-state - piped via stdin + private atomic -o file (0600).
     let out_file = out_dir.join("fetched.md");
@@ -626,6 +668,260 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
     );
     let crawl_json: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
     assert_eq!(crawl_json["pages"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[tokio::test]
+async fn authenticated_http_redirect_blocks_second_origin_with_zero_requests_received() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Second-origin listener (different port on localhost) must receive ZERO requests.
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second_listener.local_addr().unwrap().port();
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits_bg = Arc::clone(&second_hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = second_listener.accept().await {
+            second_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nleak")
+                .await;
+        }
+    });
+
+    // Primary-origin listener redirects to second_port.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = primary_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{second_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let state_dir = temp_dir("cross-origin");
+    let jar = localhost_jar(serde_json::json!([{
+        "name": "sid",
+        "value": "CROSS_ORIGIN_SECRET",
+        "domain": "localhost",
+        "path": "/",
+        "expires": -1,
+        "httpOnly": true,
+        "secure": false,
+        "sameSite": "Lax"
+    }]));
+    let ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+
+    let err = fetch_document(
+        &ctx,
+        &format!("http://localhost:{primary_port}/start"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("redirect_blocked"),
+        "expected redirect_blocked error, got: {err}"
+    );
+    assert_eq!(
+        second_hits.load(Ordering::SeqCst),
+        0,
+        "second-origin listener must receive ZERO requests on cross-origin redirect"
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon() {
+    let seen_cookies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_cookies);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let cookie_val = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            seen_bg.lock().unwrap().push(cookie_val);
+            let body = "<html><head><title>Daemon Coexist</title></head><body><main><h1>OK</h1><p>Verified authenticated response.</p></main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let state_dir = temp_dir("referer-daemon");
+    let out_dir = temp_dir("referer-out");
+    let state_file = state_dir.join("state.json");
+    let state_json = serde_json::json!({
+        "cookies": [
+            {
+                "name": "strict_c",
+                "value": "S1",
+                "domain": "localhost",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": true,
+                "secure": false,
+                "sameSite": "Strict"
+            },
+            {
+                "name": "lax_c",
+                "value": "L1",
+                "domain": "localhost",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": true,
+                "secure": false,
+                "sameSite": "Lax"
+            }
+        ],
+        "origins": []
+    });
+    std::fs::write(&state_file, state_json.to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 1. Cross-site --referer on --stage must withhold SameSite=Strict and SameSite=Lax cookies.
+    let jar = PinnedCookieJar::from_path(&state_file, CookieDomainPin::parse("localhost").unwrap())
+        .unwrap();
+    let ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        jar,
+        Some(out_dir.clone()),
+    )
+    .unwrap();
+    let _staged = fetch_staged_asset(
+        &ctx,
+        &format!("http://localhost:{port}/asset.html"),
+        Some("https://other.example.org/page"),
+        false,
+    )
+    .await
+    .expect("cross-site referer stage fetch should succeed without leaking cookies");
+    {
+        let cookies = seen_cookies.lock().unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert!(
+            cookies[0].is_empty(),
+            "cross-site referer must withhold Strict/Lax cookies on subresource --stage, saw: {:?}",
+            cookies[0]
+        );
+    }
+
+    // 2. Same-site --referer sends Strict and Lax cookies.
+    let _staged_same = fetch_staged_asset(
+        &ctx,
+        &format!("http://localhost:{port}/asset2.html"),
+        Some(&format!("http://localhost:{port}/parent")),
+        false,
+    )
+    .await
+    .unwrap();
+    {
+        let cookies = seen_cookies.lock().unwrap();
+        assert_eq!(cookies.len(), 2);
+        assert!(cookies[1].contains("strict_c=S1"));
+        assert!(cookies[1].contains("lax_c=L1"));
+    }
+
+    // 3. Authenticated CLI fetch coexists with a live pleb daemon on the same --state-dir
+    // and never routes through the daemon or touches daemon site cache.
+    #[cfg(unix)]
+    {
+        let daemon_dir = state_dir.clone();
+        let daemon_handle = tokio::spawn(async move {
+            pleb::daemon::run_daemon(daemon_dir, Duration::from_secs(30), false).await
+        });
+
+        let mut before = None;
+        for _ in 0..80 {
+            if let Some(status) = pleb::daemon::daemon_ping(&state_dir).await {
+                before = Some(status);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let before = before.expect("daemon failed to start and answer ping");
+        assert_eq!(before.cronet_slots, 0);
+
+        let bin = env!("CARGO_BIN_EXE_pleb");
+        let auth_fetch = tokio::process::Command::new(bin)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .args([
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "fetch",
+                "--storage-state",
+                state_file.to_str().unwrap(),
+                "--cookie-domain",
+                "localhost",
+                &format!("http://localhost:{port}/coexist"),
+            ])
+            .output()
+            .await
+            .unwrap();
+
+        let after = pleb::daemon::daemon_ping(&state_dir)
+            .await
+            .expect("daemon should still be alive after authenticated fetch");
+        assert_eq!(
+            after.cronet_slots, 0,
+            "authenticated fetch must never initialize or route through the shared daemon"
+        );
+        let _ = pleb::daemon::daemon_stop(&state_dir).await;
+        let _ = daemon_handle.await;
+
+        assert!(
+            auth_fetch.status.success(),
+            "authenticated fetch failed while daemon was running: {}",
+            String::from_utf8_lossy(&auth_fetch.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&auth_fetch.stdout)
+                .contains("Verified authenticated response."),
+            "expected authenticated body"
+        );
+        assert!(
+            !state_dir.join("site-cache.json").exists(),
+            "authenticated fetch must never write site-cache.json"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&state_dir);
     let _ = std::fs::remove_dir_all(&out_dir);

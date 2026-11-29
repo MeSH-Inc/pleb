@@ -250,7 +250,7 @@ pub struct ResponseTooLargeError {
     pub limit_bytes: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub final_url: String,
@@ -260,6 +260,18 @@ pub struct HttpResponse {
     pub set_cookies: Vec<String>,
     pub diagnostics: DiagnosticHeaders,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("final_url", &self.final_url)
+            .field("content_type", &self.content_type)
+            .field("set_cookie_count", &self.set_cookies.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpResponse {

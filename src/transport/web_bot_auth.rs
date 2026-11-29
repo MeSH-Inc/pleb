@@ -366,6 +366,7 @@ pub async fn execute_guarded_get(
     session: &crate::context::AuthenticatedSession,
     purpose: crate::auth::storage_state::RequestPurpose,
     authorized_origin: &crate::auth::storage_state::CanonicalOrigin,
+    explicit_initiating_site: Option<&crate::auth::storage_state::SiteKey>,
 ) -> Result<HttpResponse> {
     use crate::auth::storage_state::{now_unix_secs, CanonicalOrigin, CookieRequestContext};
 
@@ -376,8 +377,9 @@ pub async fn execute_guarded_get(
         ))
     })?;
     let mut current_url = origin_url.clone();
-    let initiating_site = authorized_origin.site_key();
-    let mut cross_site_redirect_occurred = false;
+    let initiating_site = explicit_initiating_site
+        .cloned()
+        .unwrap_or_else(|| authorized_origin.site_key());
     let deadline = tokio::time::Instant::now() + timeout;
 
     for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
@@ -395,28 +397,22 @@ pub async fn execute_guarded_get(
                 "blocked redirect to disallowed or malformed host",
             ))
         })?;
-        if authorized_origin.scheme() == "https" && hop_origin.scheme() != "https" {
+        // Strict exact-origin enforcement on every authenticated hop BEFORE
+        // cookie selection or network I/O (blocks sibling hosts, port changes,
+        // cross-origin redirects, and https->http downgrades).
+        if hop_origin != *authorized_origin {
             return Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::RedirectBlocked,
                 format!(
-                    "blocked https-to-http downgrade from {} to {}",
-                    authorized_origin.serialized(),
-                    hop_origin.serialized()
+                    "blocked authenticated pivot outside authorized origin {}",
+                    authorized_origin.serialized()
                 ),
             )));
         }
-        if hop_origin.site_key() != initiating_site {
-            cross_site_redirect_occurred = true;
-        }
 
-        let hop_referer = if hop_origin == *authorized_origin {
-            opts.referer.clone()
-        } else {
-            None
-        };
         let hop_opts = RequestHeaderOptions {
             accept_markdown: opts.accept_markdown,
-            referer: hop_referer,
+            referer: opts.referer.clone(),
             subresource_dest: opts.subresource_dest,
             web_bot_auth: None,
             disable_redirects: true,
@@ -435,7 +431,7 @@ pub async fn execute_guarded_get(
                 CookieRequestContext {
                     purpose,
                     initiating_site: Some(&initiating_site),
-                    cross_site_redirect_occurred,
+                    cross_site_redirect_occurred: false,
                 },
                 now_unix_secs(),
             )
@@ -471,6 +467,21 @@ pub async fn execute_guarded_get(
         }
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, true)? {
+            let next_origin = CanonicalOrigin::from_url(&next_url).map_err(|_| {
+                anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    "blocked redirect to disallowed or malformed host",
+                ))
+            })?;
+            if next_origin != *authorized_origin {
+                return Err(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    format!(
+                        "blocked authenticated redirect outside authorized origin {}",
+                        authorized_origin.serialized()
+                    ),
+                )));
+            }
             current_url = next_url;
             continue;
         }

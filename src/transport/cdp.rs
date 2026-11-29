@@ -94,6 +94,7 @@ pub struct CdpRenderer {
     cdp_url: String,
     state_dir: PathBuf,
     proxy: Option<String>,
+    env_only_access_creds: bool,
     tls_config: Arc<Mutex<Option<Arc<rustls::ClientConfig>>>>,
 }
 
@@ -103,6 +104,7 @@ impl fmt::Debug for CdpRenderer {
             .field("cdp_url", &self.cdp_url_display())
             .field("state_dir", &self.state_dir)
             .field("has_proxy", &self.proxy.is_some())
+            .field("env_only_access_creds", &self.env_only_access_creds)
             .finish_non_exhaustive()
     }
 }
@@ -113,8 +115,14 @@ impl CdpRenderer {
             cdp_url: cdp_url.into(),
             state_dir,
             proxy,
+            env_only_access_creds: false,
             tls_config: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_env_only_access_creds(mut self, env_only: bool) -> Self {
+        self.env_only_access_creds = env_only;
+        self
     }
 
     pub fn cdp_url_display(&self) -> String {
@@ -169,7 +177,11 @@ impl CdpRenderer {
         deadline: Instant,
     ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, IpAddr, u16)> {
         let access_headers = if ws_url.scheme() == "wss" {
-            resolve_cdp_access_headers(&self.state_dir, ws_url)?
+            if self.env_only_access_creds {
+                resolve_cdp_access_headers_env_only(ws_url)?
+            } else {
+                resolve_cdp_access_headers(&self.state_dir, ws_url)?
+            }
         } else {
             None
         };
@@ -334,8 +346,14 @@ impl CdpRenderer {
         );
 
         let outcome = session.execute(&effective_opts).await;
-        session.teardown().await;
-        outcome
+        let teardown_res = session.teardown().await;
+        match outcome {
+            Ok(result) => {
+                teardown_res?;
+                Ok(result)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Snapshot an already-loaded loopback `/devtools/page/<id>` tab passively without navigating,
@@ -524,6 +542,32 @@ fn origin_and_path_changed(before: &str, after: &str) -> bool {
         || b.host_str() != a.host_str()
         || b.port_or_known_default() != a.port_or_known_default()
         || b.path() != a.path()
+}
+
+fn resolve_cdp_access_headers_env_only(cdp_url: &Url) -> Result<Option<(String, String)>> {
+    let read_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let id = read_env("PLEB_CDP_ACCESS_CLIENT_ID");
+    let secret = read_env("PLEB_CDP_ACCESS_CLIENT_SECRET");
+    let host = read_env("PLEB_CDP_ACCESS_HOST");
+    match (id, secret, host) {
+        (None, None, None) => Ok(None),
+        (Some(id), Some(secret), Some(host)) => {
+            if cdp_access_host_matches(cdp_url, &host) {
+                Ok(Some((id, secret)))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(cdp_err(
+            TransportErrorKind::Network,
+            "incomplete CDP Access environment configuration",
+        )),
+    }
 }
 
 fn resolve_cdp_access_headers(state_dir: &Path, cdp_url: &Url) -> Result<Option<(String, String)>> {
@@ -918,6 +962,7 @@ struct CdpSession {
     session_id: Option<String>,
     auth_seed: Option<Arc<CdpAuthSeed>>,
     ignored_reply_ids: HashSet<i64>,
+    pending_child_close_ids: HashMap<i64, String>,
     unsolicited_events: usize,
     unsolicited_event_bytes: usize,
     state: SessionEventState,
@@ -1010,6 +1055,18 @@ struct AttachedToTargetParams {
     session_id: String,
     #[serde(rename = "targetInfo")]
     target_info: TargetInfoPayload,
+    #[serde(rename = "waitingForDebugger", default)]
+    waiting_for_debugger: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CloseTargetReply {
+    #[serde(default = "default_true")]
+    success: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -1141,6 +1198,16 @@ struct FetchRequestPausedParams {
     frame_id: Option<String>,
     #[serde(rename = "resourceType")]
     resource_type: Option<String>,
+    #[serde(rename = "responseStatusCode", default)]
+    response_status_code: Option<u16>,
+    #[serde(rename = "responseHeaders", default)]
+    response_headers: Option<Vec<FetchHeaderEntry>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FetchHeaderEntry {
+    name: String,
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -1301,6 +1368,7 @@ impl CdpSession {
             session_id: None,
             auth_seed,
             ignored_reply_ids: HashSet::new(),
+            pending_child_close_ids: HashMap::new(),
             unsolicited_events: 0,
             unsolicited_event_bytes: 0,
             state: SessionEventState::default(),
@@ -1521,6 +1589,20 @@ impl CdpSession {
                     if self.ignored_reply_ids.remove(&msg_id) {
                         return Ok(None);
                     }
+                    if self.pending_child_close_ids.remove(&msg_id).is_some() {
+                        let confirmed = serde_json::from_str::<RpcEnvelope<CloseTargetReply>>(raw)
+                            .ok()
+                            .is_some_and(|env| {
+                                env.error.is_none() && env.result.is_some_and(|reply| reply.success)
+                            });
+                        if !confirmed {
+                            self.set_terminal_error(cdp_err(
+                                TransportErrorKind::ProtocolMismatch,
+                                "failed to confirm termination of unauthorized CDP child target",
+                            ));
+                        }
+                        return Ok(None);
+                    }
                     if awaited_id == Some(msg_id) {
                         return Ok(Some(raw.to_string()));
                     }
@@ -1657,32 +1739,31 @@ impl CdpSession {
         {
             return Ok(());
         }
-        // Immediately close and detach any unauthorized child target (popup,
-        // OOPIF, service worker, dedicated worker) before it can execute.
-        if !params.target_info.target_id.is_empty() {
-            let cmd_id = self.alloc_id();
-            self.ignored_reply_ids.insert(cmd_id);
-            let _ = self
-                .send_raw(
-                    cmd_id,
-                    "Target.closeTarget",
-                    serde_json::json!({ "targetId": params.target_info.target_id }),
-                    None,
-                    reply_deadline,
-                )
-                .await;
+        // Require non-empty child targetId and paused-at-start state before
+        // sending Target.closeTarget; never detach while child could still run.
+        if params.target_info.target_id.is_empty() || params.waiting_for_debugger != Some(true) {
+            self.set_terminal_error(cdp_err(
+                TransportErrorKind::ProtocolMismatch,
+                "unauthorized CDP child target attached without valid id or paused debugger state",
+            ));
+            return Ok(());
         }
-        let detach_id = self.alloc_id();
-        self.ignored_reply_ids.insert(detach_id);
-        let _ = self
+        let cmd_id = self.alloc_id();
+        self.pending_child_close_ids
+            .insert(cmd_id, params.target_info.target_id.clone());
+        if let Err(err) = self
             .send_raw(
-                detach_id,
-                "Target.detachFromTarget",
-                serde_json::json!({ "sessionId": params.session_id }),
+                cmd_id,
+                "Target.closeTarget",
+                serde_json::json!({ "targetId": params.target_info.target_id }),
                 None,
                 reply_deadline,
             )
-            .await;
+            .await
+        {
+            self.pending_child_close_ids.remove(&cmd_id);
+            self.set_terminal_error(err);
+        }
         Ok(())
     }
 
@@ -1703,9 +1784,46 @@ impl CdpSession {
                     }
                     return Ok(());
                 };
+                // Response stage (authenticated Document responses): append an
+                // additive CSP header confining WebSocket/connect/frame/worker
+                // targets to the exact authorized origin at Blink's network boundary.
+                if params.response_status_code.is_some() {
+                    if let Some(ref auth) = self.auth_seed {
+                        let mut headers = params.response_headers.unwrap_or_default();
+                        let http_origin = auth.authorized_origin.serialized();
+                        let ws_scheme = if auth.authorized_origin.scheme() == "https" {
+                            "wss"
+                        } else {
+                            "ws"
+                        };
+                        let ws_origin = http_origin
+                            .strip_prefix(auth.authorized_origin.scheme())
+                            .map(|rest| format!("{ws_scheme}{rest}"))
+                            .unwrap_or_else(|| {
+                                format!("{ws_scheme}://{}", auth.authorized_origin.host())
+                            });
+                        headers.push(FetchHeaderEntry {
+                            name: "Content-Security-Policy".to_string(),
+                            value: format!(
+                                "connect-src {http_origin} {ws_origin}; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'"
+                            ),
+                        });
+                        self.send_ignored_session_cmd(
+                            "Fetch.continueResponse",
+                            serde_json::json!({
+                                "requestId": params.request_id,
+                                "responseHeaders": headers,
+                            }),
+                            reply_deadline,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+
                 let is_main_frame = params.resource_type.as_deref() == Some("Document")
-                    || (params.frame_id.is_some()
-                        && params.frame_id.as_deref() == self.state.main_frame_id.as_deref());
+                    && (self.state.main_frame_id.is_none()
+                        || params.frame_id.as_deref() == self.state.main_frame_id.as_deref());
 
                 match self.validate_event_url(&params.request.url, "Fetch.requestPaused") {
                     Ok(_) => {
@@ -2055,12 +2173,15 @@ impl CdpSession {
 
         let mut local_storage_script_id: Option<String> = None;
         if let Some(ref auth) = auth_seed {
-            // Mandatory request interception and child-target containment.
+            // Mandatory request + document-response interception and child-target containment.
             let _: EmptyReply = self
                 .call_auth_protocol_required(
                     "Fetch.enable",
                     serde_json::json!({
-                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+                        "patterns": [
+                            { "urlPattern": "*", "requestStage": "Request" },
+                            { "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" }
+                        ]
                     }),
                     true,
                 )
@@ -2077,7 +2198,7 @@ impl CdpSession {
                 )
                 .await?;
 
-            // Seed pinned non-expired cookies into the disposable context.
+            // Seed pinned non-expired cookies eligible for authorized_origin into the disposable context.
             if !auth.cookies.is_empty() {
                 let cdp_cookies: Vec<serde_json::Value> = auth
                     .cookies
@@ -2097,12 +2218,10 @@ impl CdpSession {
                             obj.insert("expires".to_string(), serde_json::json!(exp));
                         }
                         if c.host_only {
-                            // Host-only cookie: omit `domain` and supply scoped `url`.
-                            let scheme = if c.secure || auth.authorized_origin.scheme() == "https" {
-                                "https"
-                            } else {
-                                "http"
-                            };
+                            // Host-only cookie: omit `domain` and supply scoped `url`
+                            // whose scheme matches `c.secure` so Chromium does not
+                            // upgrade a non-secure host-only cookie.
+                            let scheme = if c.secure { "https" } else { "http" };
                             let host_port = if c.domain == auth.authorized_origin.host()
                                 && ((scheme == "https" && auth.authorized_origin.port() != 443)
                                     || (scheme == "http" && auth.authorized_origin.port() != 80))
@@ -2116,7 +2235,12 @@ impl CdpSession {
                                 serde_json::json!(format!("{scheme}://{host_port}{}", c.path)),
                             );
                         } else {
-                            obj.insert("domain".to_string(), serde_json::json!(c.domain));
+                            // Domain cookie: leading `.` tells Chromium NetworkHandler
+                            // to store a domain-scoped cookie rather than host-only.
+                            obj.insert(
+                                "domain".to_string(),
+                                serde_json::json!(format!(".{}", c.domain)),
+                            );
                         }
                         serde_json::Value::Object(obj)
                     })
@@ -2201,6 +2325,17 @@ impl CdpSession {
                 return Err(anyhow::Error::new(err));
             }
             let _ = self.read_next_message(None, self.deadline).await?;
+        }
+
+        // Wait for any pending child-target close confirmations before continuing.
+        while !self.pending_child_close_ids.is_empty() {
+            if let Some(err) = self.state.terminal_error.take() {
+                return Err(anyhow::Error::new(err));
+            }
+            let _ = self.read_next_message(None, self.deadline).await?;
+        }
+        if let Some(err) = self.state.terminal_error.take() {
+            return Err(anyhow::Error::new(err));
         }
 
         if let Some(script_id) = local_storage_script_id {
@@ -2607,10 +2742,8 @@ impl CdpSession {
     }
 
     async fn verify_local_storage_seeded(&mut self, auth: &CdpAuthSeed) -> Result<()> {
-        let verify_js = build_cdp_local_storage_verify_script(
-            &auth.authorized_origin.serialized(),
-            &auth.local_storage,
-        )?;
+        let verify_js =
+            build_cdp_local_storage_verify_script(&auth.authorized_origin.serialized())?;
         let eval: RuntimeEvaluateReply = self
             .call_required(
                 "Runtime.evaluate",
@@ -2632,17 +2765,18 @@ impl CdpSession {
         Ok(())
     }
 
-    async fn teardown(&mut self) {
+    async fn teardown(&mut self) -> Result<()> {
         if self.ws_broken {
-            return;
+            return Ok(());
         }
         let teardown_deadline = Instant::now() + TEARDOWN_GRACE;
+        let mut disposal_error: Option<anyhow::Error> = None;
         if let Some(ctx_id) = self.created_browser_context_id.take() {
             // Disposing the browser context atomically closes all targets and
-            // destroys its isolated cookies and storage.
+            // destroys its isolated cookies and storage; confirm the RPC reply.
             self.created_target_id = None;
             let id = self.alloc_id();
-            if self
+            match self
                 .send_raw(
                     id,
                     "Target.disposeBrowserContext",
@@ -2651,9 +2785,26 @@ impl CdpSession {
                     teardown_deadline,
                 )
                 .await
-                .is_ok()
             {
-                let _ = self.read_until_reply(id, teardown_deadline).await;
+                Ok(()) => match self.read_until_reply(id, teardown_deadline).await {
+                    Ok(reply_raw) => {
+                        let ok = serde_json::from_str::<RpcEnvelope<serde_json::Value>>(&reply_raw)
+                            .ok()
+                            .is_some_and(|env| env.error.is_none());
+                        if !ok {
+                            disposal_error = Some(cdp_err(
+                                TransportErrorKind::ProtocolMismatch,
+                                "Target.disposeBrowserContext returned an RPC error",
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        disposal_error = Some(err);
+                    }
+                },
+                Err(err) => {
+                    disposal_error = Some(err);
+                }
             }
         } else if self.owns_target {
             if let Some(tid) = self.created_target_id.take() {
@@ -2674,6 +2825,10 @@ impl CdpSession {
             }
         }
         let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close(None)).await;
+        if let Some(err) = disposal_error {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -2705,26 +2860,30 @@ fn build_cdp_local_storage_seed_script(
         "(() => {{\
             if (window !== window.top) return;\
             if (location.origin !== {origin_json} || location.origin === 'null') return;\
-            if (window.__plebLsSeeded) return;\
-            window.__plebLsSeeded = true;\
-            for (const [k, v] of {pairs_json}) {{ window.localStorage.setItem(k, v); }}\
+            try {{\
+                if (window.sessionStorage.getItem('__pleb_ls_seeded') === '1') return;\
+                for (const [k, v] of {pairs_json}) {{\
+                    window.localStorage.setItem(k, v);\
+                    if (window.localStorage.getItem(k) !== v) {{\
+                        window.sessionStorage.setItem('__pleb_ls_seeded', 'err');\
+                        return;\
+                    }}\
+                }}\
+                window.sessionStorage.setItem('__pleb_ls_seeded', '1');\
+            }} catch (_) {{\
+                try {{ window.sessionStorage.setItem('__pleb_ls_seeded', 'err'); }} catch (__) {{}}\
+            }}\
         }})();"
     ))
 }
 
-fn build_cdp_local_storage_verify_script(
-    expected_origin: &str,
-    entries: &[(String, SecretString)],
-) -> Result<String> {
-    let (origin_json, pairs_json) = encode_origin_and_storage_entries(expected_origin, entries)?;
+fn build_cdp_local_storage_verify_script(expected_origin: &str) -> Result<String> {
+    let origin_json = serde_json::to_string(expected_origin)
+        .map_err(|_| cdp_err(TransportErrorKind::LoadError, "failed to encode origin"))?;
     Ok(format!(
         "(() => {{\
             try {{\
-                if (window !== window.top || location.origin !== {origin_json}) return false;\
-                for (const [k, v] of {pairs_json}) {{\
-                    if (window.localStorage.getItem(k) !== v) return false;\
-                }}\
-                return true;\
+                return window === window.top && location.origin === {origin_json} && window.sessionStorage.getItem('__pleb_ls_seeded') === '1';\
             }} catch (_) {{ return false; }}\
         }})()"
     ))

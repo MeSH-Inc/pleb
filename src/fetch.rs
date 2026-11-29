@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::artifacts::{stage_artifact, stage_artifact_in_dir, StagedArtifact};
-use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
+use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose, SiteKey};
 use crate::context::RuntimeContext;
 use crate::extract::{
     self, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml, ResourceDescriptor, ResourceKind,
@@ -325,12 +325,10 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             status,
         },
         FetchError::UnsupportedContentType {
-            url,
-            content_type,
-            byte_count,
+            url, byte_count, ..
         } => FetchError::UnsupportedContentType {
             url: sanitize_diagnostic_origin(&url),
-            content_type,
+            content_type: None,
             byte_count,
         },
         FetchError::CefUnavailable(_) => {
@@ -391,17 +389,17 @@ async fn execute_ctx_http_get(
     opts: &RequestHeaderOptions,
     purpose: RequestPurpose,
     authorized_origin: Option<&CanonicalOrigin>,
+    explicit_initiating_site: Option<&SiteKey>,
 ) -> anyhow::Result<HttpResponse> {
     if let Some(session) = ctx.auth_session() {
         let origin = match authorized_origin {
             Some(o) => o.clone(),
             None => {
-                let parsed = url::Url::parse(url)?;
                 let jar = session
                     .jar
                     .lock()
                     .map_err(|_| anyhow::anyhow!("cookie jar lock poisoned"))?;
-                jar.pin().validate_target_url(&parsed)?
+                jar.pin().validate_target_url_str(url)?
             }
         };
         return execute_guarded_get(
@@ -413,6 +411,7 @@ async fn execute_ctx_http_get(
             session,
             purpose,
             &origin,
+            explicit_initiating_site,
         )
         .await;
     }
@@ -822,8 +821,22 @@ async fn extract_and_finalize_page(
         extracted.tools = extract::webmcp::merge_webmcp_tools(extracted.tools, imperative);
     }
 
-    let mut warning = page.warning;
-    merge_warning(&mut warning, page.capture_meta.reveal_warning);
+    let mut warning = if ctx.is_authenticated() {
+        page.warning
+            .map(|_| "authenticated page returned with advisory warning".to_string())
+    } else {
+        page.warning
+    };
+    if ctx.is_authenticated() {
+        if page.capture_meta.reveal_warning.is_some() {
+            merge_warning(
+                &mut warning,
+                Some("authenticated reveal completed with advisory warning".to_string()),
+            );
+        }
+    } else {
+        merge_warning(&mut warning, page.capture_meta.reveal_warning);
+    }
     merge_warning(&mut warning, extracted.warning.take());
     if needs_enrichment {
         let missing_resources = enrich_document_resources(
@@ -967,6 +980,7 @@ pub async fn fetch_raw(
             &req_opts,
             RequestPurpose::TopLevelNavigation,
             authorized_origin.as_ref(),
+            None,
         )
         .await
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
@@ -1010,12 +1024,15 @@ pub async fn fetch_staged_asset(
         let (parsed, host) = resolve_and_check_robots(ctx, url, false, respect_robots).await?;
         let authorized_origin = validate_authenticated_origin(ctx, &parsed)?;
 
-        let safe_referer = match referer {
+        let (safe_referer, initiating_site) = match referer {
             Some(raw) if !raw.trim().is_empty() => {
                 let parent = parse_http_url(raw.trim())?;
-                compute_safe_referer(&parent, &parsed)
+                let init_site = CanonicalOrigin::from_url(&parent)
+                    .ok()
+                    .map(|o| o.site_key());
+                (compute_safe_referer(&parent, &parsed), init_site)
             }
-            _ => None,
+            _ => (None, None),
         };
         let req_opts = RequestHeaderOptions {
             accept_markdown: false,
@@ -1037,6 +1054,7 @@ pub async fn fetch_staged_asset(
             &req_opts,
             RequestPurpose::Subresource,
             authorized_origin.as_ref(),
+            initiating_site.as_ref(),
         )
         .await
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
@@ -1208,6 +1226,12 @@ struct SelectedSubresource {
     explicit: bool,
 }
 
+enum SubresourceFetchOutcome {
+    Fetched(SelectedSubresource, Box<HttpResponse>),
+    Skipped,
+    ExplicitError(FetchError),
+}
+
 async fn fetch_single_subresource(
     ctx: &RuntimeContext,
     final_url: &url::Url,
@@ -1215,14 +1239,14 @@ async fn fetch_single_subresource(
     item: SelectedSubresource,
     max_sub_bytes: usize,
     respect_robots: bool,
-) -> Option<(SelectedSubresource, HttpResponse)> {
+) -> SubresourceFetchOutcome {
     if respect_robots
         && !ctx
             .robots
             .is_allowed(ctx.robots_client(), item.url.as_str())
             .await
     {
-        return None;
+        return SubresourceFetchOutcome::Skipped;
     }
     let req_opts = RequestHeaderOptions {
         accept_markdown: false,
@@ -1233,6 +1257,7 @@ async fn fetch_single_subresource(
         }),
         ..Default::default()
     };
+    let explicit = item.explicit;
     match execute_ctx_http_get(
         ctx,
         &ctx.client,
@@ -1242,10 +1267,11 @@ async fn fetch_single_subresource(
         &req_opts,
         RequestPurpose::Subresource,
         authorized_origin,
+        None,
     )
     .await
     {
-        Ok(resp) if resp.status < 400 => Some((item, resp)),
+        Ok(resp) if resp.status < 400 => SubresourceFetchOutcome::Fetched(item, Box::new(resp)),
         Ok(resp) => {
             if ctx.is_authenticated() {
                 tracing::debug!(
@@ -1253,6 +1279,12 @@ async fn fetch_single_subresource(
                     status = resp.status,
                     "skipping authenticated subresource"
                 );
+                if explicit {
+                    return SubresourceFetchOutcome::ExplicitError(FetchError::HttpError {
+                        url: resp.final_url,
+                        status: resp.status,
+                    });
+                }
             } else {
                 tracing::debug!(
                     "Skipping subresource {} with HTTP {}",
@@ -1260,7 +1292,7 @@ async fn fetch_single_subresource(
                     resp.status
                 );
             }
-            None
+            SubresourceFetchOutcome::Skipped
         }
         Err(err) => {
             if ctx.is_authenticated() {
@@ -1269,10 +1301,17 @@ async fn fetch_single_subresource(
                     kind = ?transport_error_kind(&err),
                     "skipping authenticated subresource on transport error"
                 );
+                if explicit {
+                    return SubresourceFetchOutcome::ExplicitError(map_transport_error(
+                        item.url.as_str(),
+                        err,
+                        max_sub_bytes,
+                    ));
+                }
             } else {
                 tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
             }
-            None
+            SubresourceFetchOutcome::Skipped
         }
     }
 }
@@ -1404,7 +1443,7 @@ async fn enrich_document_resources(
         .unwrap_or(MAX_SUBRESOURCE_BYTES);
     let respect_robots = options.respect_robots;
 
-    let fetched: Vec<Option<(SelectedSubresource, HttpResponse)>> = if ctx.is_authenticated() {
+    let fetched: Vec<SubresourceFetchOutcome> = if ctx.is_authenticated() {
         let mut results = Vec::with_capacity(selected.len());
         for item in selected {
             results.push(
@@ -1442,7 +1481,9 @@ async fn enrich_document_resources(
                     .unwrap_or_default();
                 let sem = host_semaphore(&host_sems, host_key);
                 async move {
-                    let _permit = sem.acquire_owned().await.ok()?;
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return SubresourceFetchOutcome::Skipped;
+                    };
                     fetch_single_subresource(
                         ctx,
                         final_url,
@@ -1470,8 +1511,12 @@ async fn enrich_document_resources(
         ..Default::default()
     };
 
-    for entry in fetched.into_iter().flatten() {
-        let (item, resp) = entry;
+    for outcome in fetched {
+        let (item, resp) = match outcome {
+            SubresourceFetchOutcome::Fetched(item, resp) => (item, *resp),
+            SubresourceFetchOutcome::Skipped => continue,
+            SubresourceFetchOutcome::ExplicitError(err) => return Err(err),
+        };
         let res_final_url = url::Url::parse(&resp.final_url).unwrap_or_else(|_| item.url.clone());
 
         if item.kind == ResourceKind::Transcript {
@@ -1498,14 +1543,22 @@ async fn enrich_document_resources(
                 }
             }
             if item.explicit {
-                if let Ok(staged) = stage_for_ctx(
+                match stage_for_ctx(
                     ctx,
                     &res_final_url,
                     ct,
                     &resp.body,
                     Some(ResourceKind::Transcript),
                 ) {
-                    record_staged_artifact(&mut resources[item.index], staged, &mut staged_lines);
+                    Ok(staged) => {
+                        record_staged_artifact(
+                            &mut resources[item.index],
+                            staged,
+                            &mut staged_lines,
+                        );
+                    }
+                    Err(err) if ctx.is_authenticated() => return Err(FetchError::Transport(err)),
+                    Err(_) => {}
                 }
             }
             continue;
@@ -1530,6 +1583,9 @@ async fn enrich_document_resources(
             }
             Err(err) => {
                 if ctx.is_authenticated() {
+                    if item.explicit {
+                        return Err(FetchError::Transport(err));
+                    }
                     tracing::debug!(
                         origin = %sanitize_diagnostic_origin(item.url.as_str()),
                         "skipping authenticated resource staging"
@@ -1611,6 +1667,7 @@ async fn try_fetch_raw_source(
         &req_opts,
         RequestPurpose::TopLevelNavigation,
         authorized_origin,
+        None,
     )
     .await
     {
@@ -1723,6 +1780,7 @@ async fn fetch_validated_mirror(
         &req_opts,
         RequestPurpose::TopLevelNavigation,
         authorized_origin,
+        None,
     )
     .await
     {
@@ -1989,6 +2047,7 @@ async fn acquire_page(
                     &req_opts,
                     RequestPurpose::TopLevelNavigation,
                     authorized_origin,
+                    None,
                 )
                 .await
             } else {
@@ -2001,6 +2060,7 @@ async fn acquire_page(
                     &req_opts,
                     RequestPurpose::TopLevelNavigation,
                     authorized_origin,
+                    None,
                 )
                 .await
             };
@@ -2036,6 +2096,7 @@ async fn acquire_page(
                                 &req_opts,
                                 RequestPurpose::TopLevelNavigation,
                                 authorized_origin,
+                                None,
                             )
                             .await
                             .map(|resp| (h1_client.transport_name(), resp)),
@@ -2637,7 +2698,7 @@ async fn acquire_via_cdp(
             .unwrap_or_default();
         Some(Arc::new(crate::transport::cdp::CdpAuthSeed {
             pin: jar.pin().clone(),
-            cookies: jar.cdp_cookies(now),
+            cookies: jar.cdp_cookies_for_origin(&authorized_origin, now),
             authorized_origin,
             local_storage,
         }))

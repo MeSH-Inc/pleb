@@ -59,12 +59,8 @@ pub enum StorageStateError {
     InvalidCookie(String),
     #[error("unsupported security-sensitive cookie field '{0}' in storage state")]
     UnsupportedCookieField(&'static str),
-    #[error("duplicate cookie identity ({name}, {domain}, {path}) in storage state")]
-    DuplicateCookieIdentity {
-        name: String,
-        domain: String,
-        path: String,
-    },
+    #[error("duplicate cookie identity in storage state")]
+    DuplicateCookieIdentity,
     #[error("retained pinned cookie count exceeds limit of {limit}")]
     TooManyPinnedCookies { limit: usize },
     #[error("invalid origin storage entry: {0}")]
@@ -120,9 +116,30 @@ impl CookieDomainPin {
         domain_matches(canonical_host, &self.host)
     }
 
+    /// Validates a raw URL string against this pin (preserving explicit `:80`
+    /// presence on `http://localhost:80` before `Url` normalization strips the
+    /// default port) and returns its exact canonical `(scheme, host, port)` origin.
+    pub fn validate_target_url_str(
+        &self,
+        raw_url: &str,
+    ) -> Result<CanonicalOrigin, StorageStateError> {
+        let parsed = Url::parse(raw_url)
+            .map_err(|_| StorageStateError::InvalidTargetUrl("invalid target URL".to_string()))?;
+        let has_explicit_port = parsed.port().is_some() || raw_url_has_explicit_port(raw_url);
+        self.validate_target_url_with_port_flag(&parsed, has_explicit_port)
+    }
+
     /// Validates an explicitly requested URL against this pin and returns its
     /// exact canonical `(scheme, host, port)` origin.
     pub fn validate_target_url(&self, url: &Url) -> Result<CanonicalOrigin, StorageStateError> {
+        self.validate_target_url_with_port_flag(url, url.port().is_some())
+    }
+
+    fn validate_target_url_with_port_flag(
+        &self,
+        url: &Url,
+        has_explicit_port: bool,
+    ) -> Result<CanonicalOrigin, StorageStateError> {
         let origin = CanonicalOrigin::from_url(url)?;
         if self.is_localhost {
             if origin.host != "localhost" {
@@ -131,7 +148,7 @@ impl CookieDomainPin {
                     pin: self.host.clone(),
                 });
             }
-            if origin.scheme == "http" && url.port().is_none() {
+            if origin.scheme == "http" && !has_explicit_port {
                 return Err(StorageStateError::InvalidTargetUrl(
                     "http://localhost targets must specify an explicit port".to_string(),
                 ));
@@ -272,9 +289,9 @@ impl SameSite {
             "Strict" => Ok(Self::Strict),
             "Lax" => Ok(Self::Lax),
             "None" => Ok(Self::None),
-            _ => Err(StorageStateError::InvalidCookie(format!(
-                "invalid sameSite value '{raw}' (expected Strict, Lax, or None)"
-            ))),
+            _ => Err(StorageStateError::InvalidCookie(
+                "invalid sameSite value (expected Strict, Lax, or None)".to_string(),
+            )),
         }
     }
 
@@ -562,7 +579,10 @@ pub(crate) fn read_storage_state_path(path: &Path) -> Result<ZeroizingBytes, Sto
             return Err(StorageStateError::InsecurePermissions { mode });
         }
 
-        read_storage_state_reader(file)
+        let cap_hint = (meta.len() as usize)
+            .min(MAX_STORAGE_STATE_BYTES)
+            .saturating_add(1);
+        read_storage_state_reader_with_capacity(file, cap_hint)
     }
     #[cfg(not(unix))]
     {
@@ -577,7 +597,15 @@ pub(crate) fn read_storage_state_path(path: &Path) -> Result<ZeroizingBytes, Sto
 pub(crate) fn read_storage_state_reader<R: Read>(
     reader: R,
 ) -> Result<ZeroizingBytes, StorageStateError> {
-    let mut buf = ZeroizingBytes::new(Vec::new());
+    read_storage_state_reader_with_capacity(reader, 64 * 1024)
+}
+
+fn read_storage_state_reader_with_capacity<R: Read>(
+    reader: R,
+    initial_capacity: usize,
+) -> Result<ZeroizingBytes, StorageStateError> {
+    let cap = initial_capacity.min(MAX_STORAGE_STATE_BYTES + 1);
+    let mut buf = ZeroizingBytes::new(Vec::with_capacity(cap));
     let mut limited = reader.take(MAX_STORAGE_STATE_BYTES as u64 + 1);
     limited
         .read_to_end(&mut buf.0)
@@ -723,12 +751,8 @@ impl PinnedCookieJar {
                 canonical_domain.clone(),
                 raw_cookie.path.clone(),
             );
-            if !seen_identities.insert(identity.clone()) {
-                return Err(StorageStateError::DuplicateCookieIdentity {
-                    name: identity.0,
-                    domain: identity.1,
-                    path: identity.2,
-                });
+            if !seen_identities.insert(identity) {
+                return Err(StorageStateError::DuplicateCookieIdentity);
             }
 
             // Drop expired cookies after schema/identity validation.
@@ -850,14 +874,17 @@ impl PinnedCookieJar {
         }
     }
 
-    /// Preflight check for CDP mode: require at least one non-expired pinned
-    /// cookie OR non-empty `localStorage` matching `target_origin`.
+    /// Preflight check for CDP mode: require at least one non-expired cookie
+    /// eligible for `target_origin` OR non-empty `localStorage` matching
+    /// `target_origin`.
     pub fn ensure_usable_for_cdp(
         &self,
         target_origin: &CanonicalOrigin,
         now_unix: f64,
     ) -> Result<(), StorageStateError> {
-        if self.has_usable_http_cookies(now_unix)
+        if !self
+            .cdp_cookies_for_origin(target_origin, now_unix)
+            .is_empty()
             || self
                 .origins
                 .get(target_origin)
@@ -874,7 +901,43 @@ impl PinnedCookieJar {
         self.origins.get(origin).map(Vec::as_slice)
     }
 
-    /// Returns non-expired cookies for CDP `Network.setCookies` seeding.
+    /// Returns non-expired cookies eligible for `target_origin` only (never
+    /// seeding unrelated sibling-host cookies into the disposable CDP context).
+    pub fn cdp_cookies_for_origin(
+        &self,
+        target_origin: &CanonicalOrigin,
+        now_unix: f64,
+    ) -> Vec<CdpCookieSeed> {
+        self.cookies
+            .iter()
+            .filter(|c| {
+                if c.expires.is_some_and(|exp| exp <= now_unix) {
+                    return false;
+                }
+                if c.secure && target_origin.scheme != "https" {
+                    return false;
+                }
+                if c.host_only {
+                    target_origin.host == c.domain
+                } else {
+                    domain_matches(&target_origin.host, &c.domain)
+                }
+            })
+            .map(|c| CdpCookieSeed {
+                name: c.name.clone(),
+                value: SecretString::new(c.value.as_str()),
+                domain: c.domain.clone(),
+                host_only: c.host_only,
+                path: c.path.clone(),
+                expires: c.expires,
+                http_only: c.http_only,
+                secure: c.secure,
+                same_site: c.same_site,
+            })
+            .collect()
+    }
+
+    /// Returns all non-expired pinned cookies (primarily for unit inspection).
     pub fn cdp_cookies(&self, now_unix: f64) -> Vec<CdpCookieSeed> {
         self.cookies
             .iter()
@@ -1049,36 +1112,38 @@ impl PinnedCookieJar {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((attr_name, attr_val)) = trimmed.split_once('=') {
-                let k = attr_name.trim();
-                let v = attr_val.trim();
-                if k.eq_ignore_ascii_case("domain") {
+            let (raw_k, raw_v) = match trimmed.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (trimmed, None),
+            };
+            if raw_k.eq_ignore_ascii_case("secure") {
+                secure = true;
+            } else if raw_k.eq_ignore_ascii_case("httponly") {
+                http_only = true;
+            } else if raw_k.eq_ignore_ascii_case("partitioned") {
+                partitioned = true;
+            } else if let Some(v) = raw_v {
+                if raw_k.eq_ignore_ascii_case("domain") {
                     if !v.is_empty() {
                         domain_attr = Some(v);
                     }
-                } else if k.eq_ignore_ascii_case("path") {
+                } else if raw_k.eq_ignore_ascii_case("path") {
                     if v.starts_with('/') && is_valid_cookie_path(v) {
                         path_attr = Some(v);
                     }
-                } else if k.eq_ignore_ascii_case("max-age") {
+                } else if raw_k.eq_ignore_ascii_case("max-age") {
                     if let Ok(secs) = v.parse::<i64>() {
                         max_age = Some(secs);
                     }
-                } else if k.eq_ignore_ascii_case("expires") {
+                } else if raw_k.eq_ignore_ascii_case("expires") {
                     if let Some(ts) = parse_rfc6265_http_date(v) {
                         expires_attr = Some(ts);
                     }
-                } else if k.eq_ignore_ascii_case("samesite") {
+                } else if raw_k.eq_ignore_ascii_case("samesite") {
                     if let Some(ss) = SameSite::parse_set_cookie_attr(v) {
                         same_site = ss;
                     }
                 }
-            } else if trimmed.eq_ignore_ascii_case("secure") {
-                secure = true;
-            } else if trimmed.eq_ignore_ascii_case("httponly") {
-                http_only = true;
-            } else if trimmed.eq_ignore_ascii_case("partitioned") {
-                partitioned = true;
             }
         }
 
@@ -1115,11 +1180,16 @@ impl PinnedCookieJar {
             (setting_origin.host.clone(), true)
         };
 
+        let explicit_path_is_root = path_attr == Some("/");
         let path = match path_attr {
             Some(p) => p.to_string(),
             None => rfc6265_default_path(setting_raw_path),
         };
 
+        // RFC 6265bis §4.1.3: __Host- requires an EXPLICIT Path=/ attribute.
+        if starts_with_ascii_ci(name, "__Host-") && !explicit_path_is_root {
+            return;
+        }
         if validate_cookie_prefixes(name, secure, host_only, &path).is_err() {
             return;
         }
@@ -1135,18 +1205,30 @@ impl PinnedCookieJar {
             expires_attr
         };
 
+        // Purge expired entries before secure-overlay and capacity checks.
+        self.cookies
+            .retain(|c| c.expires.is_none_or(|exp| exp > now_unix));
+
+        // RFC 6265bis §5.7: non-HTTPS origin must not shadow or overwrite ANY
+        // live same-name Secure cookie whose domain and path overlap.
+        if setting_origin.scheme != "https" {
+            let shadows_secure = self.cookies.iter().any(|existing| {
+                existing.secure
+                    && existing.name == name
+                    && (domain_matches(&domain, &existing.domain)
+                        || domain_matches(&existing.domain, &domain))
+                    && (rfc6265_path_matches(&path, &existing.path)
+                        || rfc6265_path_matches(&existing.path, &path))
+            });
+            if shadows_secure {
+                return;
+            }
+        }
+
         let existing_idx = self
             .cookies
             .iter()
             .position(|c| c.name == name && c.domain == domain && c.path == path);
-
-        // RFC 6265bis §5.3: non-HTTPS origin must not overwrite/delete an
-        // existing Secure cookie.
-        if let Some(idx) = existing_idx {
-            if self.cookies[idx].secure && setting_origin.scheme != "https" {
-                return;
-            }
-        }
 
         if expires.is_some_and(|exp| exp <= now_unix) {
             if let Some(idx) = existing_idx {
@@ -1276,14 +1358,38 @@ pub(crate) fn canonicalize_strict_dns_host(
         return Err("hostname must have at least two labels".to_string());
     }
 
-    // Offline Public Suffix List validation (ICANN + PRIVATE + wildcard + exceptions).
-    if psl::domain(canonical.as_bytes()).is_none() {
+    // Offline Public Suffix List validation (ICANN + PRIVATE + wildcard + exceptions)
+    // plus explicit shared cloud hosting suffix rejection (`amazonaws.com`).
+    if canonical == "amazonaws.com" || psl::domain(canonical.as_bytes()).is_none() {
         return Err(format!(
-            "'{canonical}' is a public suffix and cannot be used as a cookie domain"
+            "'{canonical}' is a public or shared suffix and cannot be used as a cookie domain"
         ));
     }
 
     Ok(canonical)
+}
+
+fn raw_url_has_explicit_port(raw_url: &str) -> bool {
+    let Some((_, rest)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return host_port
+            .split_once("]:")
+            .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    host_port
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
@@ -1349,15 +1455,16 @@ fn validate_cookie_prefixes(
     host_only: bool,
     path: &str,
 ) -> Result<(), StorageStateError> {
-    if name.starts_with("__Secure-") && !secure {
-        return Err(StorageStateError::InvalidCookie(format!(
-            "cookie '{name}' violates __Secure- prefix (requires secure=true)"
-        )));
+    if starts_with_ascii_ci(name, "__Secure-") && !secure {
+        return Err(StorageStateError::InvalidCookie(
+            "cookie violates __Secure- prefix (requires secure=true)".to_string(),
+        ));
     }
-    if name.starts_with("__Host-") && (!secure || !host_only || path != "/") {
-        return Err(StorageStateError::InvalidCookie(format!(
-            "cookie '{name}' violates __Host- prefix (requires secure=true, host_only=true, path='/')"
-        )));
+    if starts_with_ascii_ci(name, "__Host-") && (!secure || !host_only || path != "/") {
+        return Err(StorageStateError::InvalidCookie(
+            "cookie violates __Host- prefix (requires secure=true, host_only=true, path='/')"
+                .to_string(),
+        ));
     }
     Ok(())
 }
@@ -1497,33 +1604,30 @@ fn parse_hms(token: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn parse_month_name(token: &str) -> Option<u32> {
-    if token.len() < 3 {
-        return None;
-    }
-    let prefix = &token[..3];
-    if prefix.eq_ignore_ascii_case("jan") {
+    let prefix = token.as_bytes().get(..3)?;
+    if prefix.eq_ignore_ascii_case(b"jan") {
         Some(1)
-    } else if prefix.eq_ignore_ascii_case("feb") {
+    } else if prefix.eq_ignore_ascii_case(b"feb") {
         Some(2)
-    } else if prefix.eq_ignore_ascii_case("mar") {
+    } else if prefix.eq_ignore_ascii_case(b"mar") {
         Some(3)
-    } else if prefix.eq_ignore_ascii_case("apr") {
+    } else if prefix.eq_ignore_ascii_case(b"apr") {
         Some(4)
-    } else if prefix.eq_ignore_ascii_case("may") {
+    } else if prefix.eq_ignore_ascii_case(b"may") {
         Some(5)
-    } else if prefix.eq_ignore_ascii_case("jun") {
+    } else if prefix.eq_ignore_ascii_case(b"jun") {
         Some(6)
-    } else if prefix.eq_ignore_ascii_case("jul") {
+    } else if prefix.eq_ignore_ascii_case(b"jul") {
         Some(7)
-    } else if prefix.eq_ignore_ascii_case("aug") {
+    } else if prefix.eq_ignore_ascii_case(b"aug") {
         Some(8)
-    } else if prefix.eq_ignore_ascii_case("sep") {
+    } else if prefix.eq_ignore_ascii_case(b"sep") {
         Some(9)
-    } else if prefix.eq_ignore_ascii_case("oct") {
+    } else if prefix.eq_ignore_ascii_case(b"oct") {
         Some(10)
-    } else if prefix.eq_ignore_ascii_case("nov") {
+    } else if prefix.eq_ignore_ascii_case(b"nov") {
         Some(11)
-    } else if prefix.eq_ignore_ascii_case("dec") {
+    } else if prefix.eq_ignore_ascii_case(b"dec") {
         Some(12)
     } else {
         None
@@ -1591,6 +1695,7 @@ mod tests {
             "co.uk",
             "github.io",
             "workers.dev",
+            "amazonaws.com",
             "s3.amazonaws.com",
             "us-east-1.compute.amazonaws.com",
             "foo.ck", // wildcard PSL rule *.ck
@@ -1665,11 +1770,10 @@ mod tests {
 
         let lh = CookieDomainPin::parse("localhost").unwrap();
         assert!(lh
-            .validate_target_url(&Url::parse("http://localhost:8080/a").unwrap())
+            .validate_target_url_str("http://localhost:8080/a")
             .is_ok());
-        assert!(lh
-            .validate_target_url(&Url::parse("http://localhost/a").unwrap())
-            .is_err());
+        assert!(lh.validate_target_url_str("http://localhost:80/a").is_ok());
+        assert!(lh.validate_target_url_str("http://localhost/a").is_err());
     }
 
     #[test]
@@ -1873,7 +1977,7 @@ mod tests {
                 pin.clone(),
                 NOW
             ),
-            Err(StorageStateError::DuplicateCookieIdentity { .. })
+            Err(StorageStateError::DuplicateCookieIdentity)
         ));
 
         // Same name with distinct paths is preserved and ordered longest-path first.
@@ -2041,6 +2145,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hdr_after.as_str(), "csrf=tok123");
+        // Valued Partitioned=1 rejected, case-insensitive __host- without
+        // explicit Path=/ rejected, and malformed UTF-8 Expires never panics.
+        jar.apply_set_cookie_headers(
+            &app,
+            "/",
+            &[
+                "p2=1; Path=/; Secure; Partitioned=1",
+                "__host-bad=1; Secure",
+                "utf8_date=1; Path=/; Secure; Expires=Thu, 01 \u{FFFD} 2099 00:00:00 GMT",
+            ],
+            NOW + 25.0,
+        );
+        let hdr_extra = jar
+            .cookie_header_for(
+                &app,
+                "/",
+                CookieRequestContext::top_level(None, false),
+                NOW + 25.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!hdr_extra.as_str().contains("p2="));
+        assert!(!hdr_extra.as_str().contains("__host-bad="));
+        assert!(hdr_extra.as_str().contains("utf8_date=1"));
     }
 
     #[test]

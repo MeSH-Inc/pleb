@@ -629,7 +629,17 @@ fn main() -> ExitCode {
         }
     };
 
-    init_tracing(cli.verbose);
+    let is_auth_cmd = matches!(
+        &cli.command,
+        Command::Fetch {
+            storage_state: Some(_),
+            ..
+        } | Command::Crawl {
+            storage_state: Some(_),
+            ..
+        }
+    );
+    init_tracing(cli.verbose, is_auth_cmd);
     let json_error_mode = cli.json || matches!(&cli.command, Command::Fetch { jsonl: true, .. });
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -1136,9 +1146,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         "--storage-state cannot be combined with --no-navigate",
                     ));
                 }
-                if render == RenderMode::Cdp && format == OutputFormat::Raw {
+                if render == RenderMode::Cdp && (format == OutputFormat::Raw || stage) {
                     return Err(CliError::invalid_input(
-                        "--storage-state cannot combine --render cdp with --format raw",
+                        "--storage-state cannot combine --render cdp with --format raw or --stage",
                     ));
                 }
                 let requires_cdp = has_browser_actions
@@ -1289,7 +1299,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
                     let encoded = serde_json::to_string(&item)
                         .map_err(|e| CliError::runtime("serialization_error", e))?;
-                    println!("{encoded}");
+                    if let Some(ref path) = output {
+                        write_cli_output_file(
+                            path,
+                            format!("{encoded}\n").as_bytes(),
+                            ctx.is_authenticated(),
+                        )?;
+                    } else {
+                        println!("{encoded}");
+                    }
                 } else if json {
                     let encoded = if metadata_only {
                         serde_json::to_string(&FetchMetadataOutput::from(&res))
@@ -1309,8 +1327,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     }
                 } else {
                     if !quiet {
-                        if let Some(title) = &res.title {
-                            eprintln!("Title: {}", title);
+                        if !ctx.is_authenticated() {
+                            if let Some(title) = &res.title {
+                                eprintln!("Title: {}", title);
+                            }
                         }
                         if opts.resources == ResourcePolicy::None && opts.stage_resources.is_empty()
                         {
@@ -1367,6 +1387,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 concurrency,
                 metadata_only,
             };
+            let batch_is_authenticated = ctx.is_authenticated();
             let mut results =
                 fetch::fetch_batch(Arc::new(ctx), target_urls, batch_opts, |_, item| {
                     if jsonl {
@@ -1395,7 +1416,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         BatchItemResult::Success(s) => {
                             if !quiet {
                                 if let Some(ref warning) = s.warning {
-                                    eprintln!("warning [{}]: {}", s.url, warning);
+                                    let warn_url = if batch_is_authenticated {
+                                        fetch::sanitize_diagnostic_origin(&s.url)
+                                    } else {
+                                        s.url.clone()
+                                    };
+                                    eprintln!("warning [{}]: {}", warn_url, warning);
                                 }
                             }
                             if printed_any {
@@ -2270,14 +2296,26 @@ fn print_auth_statuses(statuses: &AuthStatusJson) {
     );
 }
 
-fn init_tracing(verbose: bool) {
-    let default_spec = if verbose {
-        "warn,pleb=debug,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+fn init_tracing(verbose: bool, authenticated: bool) {
+    let filter = if authenticated {
+        // Non-overridable allowlist under AuthenticatedRuntime: ignore RUST_LOG
+        // so dependency wire tracers (tungstenite, hyper, reqwest, rustls) can
+        // never dump Cookie/localStorage/CDP frame payloads.
+        let auth_spec = if verbose {
+            "off,pleb=debug"
+        } else {
+            "off,pleb=warn"
+        };
+        tracing_subscriber::EnvFilter::new(auth_spec)
     } else {
-        "warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+        let default_spec = if verbose {
+            "warn,pleb=debug,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+        } else {
+            "warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+        };
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec))
     };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -2636,17 +2674,10 @@ fn preflight_authenticated_context(
 
     let mut validated_origins = Vec::with_capacity(target_urls.len());
     for raw in target_urls {
-        let parsed = url::Url::parse(raw)
-            .map_err(|_| CliError::invalid_input("invalid target URL in authenticated request"))?;
         let origin = pin
-            .validate_target_url(&parsed)
+            .validate_target_url_str(raw)
             .map_err(|e| CliError::invalid_input(e.to_string()))?;
         validated_origins.push(origin);
-    }
-
-    if let Some(ref out_dir) = output_dir {
-        pleb::context::ensure_private_dir(out_dir)
-            .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
     }
 
     let jar = if storage_state_path == Path::new("-") {
@@ -2667,12 +2698,35 @@ fn preflight_authenticated_context(
             .map_err(|e| CliError::invalid_input(e.to_string()))?;
     }
 
+    // Validate/create private --output-dir ONLY after storage state and usable
+    // credential checks pass, so rejected invocations never modify directory modes.
+    if let Some(ref out_dir) = output_dir {
+        #[cfg(not(unix))]
+        {
+            let _ = out_dir;
+            return Err(CliError::invalid_input(
+                "private authenticated --output-dir staging is not yet supported on this platform",
+            ));
+        }
+        #[cfg(unix)]
+        pleb::context::ensure_private_dir(out_dir)
+            .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
+    }
+
     RuntimeContext::new_authenticated(config, jar, output_dir)
         .map_err(|e| CliError::runtime("context_error", e))
 }
 
 fn write_cli_output_file(path: &Path, bytes: &[u8], private_atomic: bool) -> Result<(), CliError> {
     if private_atomic {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, bytes);
+            return Err(CliError::invalid_input(
+                "private authenticated -o file writes are not yet supported on this platform",
+            ));
+        }
+        #[cfg(unix)]
         pleb::context::write_private_file_atomic(path, bytes)
             .map_err(|e| CliError::runtime("io_error", e))
     } else {
