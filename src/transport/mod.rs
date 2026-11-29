@@ -203,9 +203,11 @@ pub(crate) fn effective_response_body_limit(
         mime.as_deref(),
         Some("application/pdf" | "application/x-pdf")
     );
-    let is_pdf_url = url::Url::parse(final_url)
-        .ok()
-        .is_some_and(|u| crate::extract::url_path_ends_with_pdf(u.path()));
+    let is_octet_or_none = matches!(mime.as_deref(), None | Some("application/octet-stream"));
+    let is_pdf_url = is_octet_or_none
+        && url::Url::parse(final_url)
+            .ok()
+            .is_some_and(|u| crate::extract::url_path_ends_with_pdf(u.path()));
     if is_pdf_ct || is_pdf_url {
         pdf_cap
     } else {

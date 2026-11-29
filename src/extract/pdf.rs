@@ -345,6 +345,7 @@ pub async fn extract_pdf_supervised_with_timeout(
         content: raw_content,
         truncated: resp.meta.truncated,
         next_offset: None,
+        slice_origin: Default::default(),
         warning: resp.meta.warning_kind.map(|w| w.message().to_string()),
         resources: Vec::new(),
         tools: Vec::new(),

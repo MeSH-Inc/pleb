@@ -31,6 +31,8 @@ pub struct BatchItemSuccess {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(skip)]
+    pub slice_origin: crate::extract::SliceOrigin,
     pub timing_ms: u64,
     pub content_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +87,7 @@ impl BatchItemResult {
                 cached: out.cached,
                 truncated: out.truncated,
                 next_offset: out.next_offset,
+                slice_origin: out.slice_origin,
                 timing_ms: out.timing_ms,
                 content_bytes: out.content_bytes,
                 warning: out.warning,

@@ -689,8 +689,12 @@ impl PageCache {
         if !is_valid_key_hex(key_hex) {
             return Ok(None);
         }
+        let has_new_freshness = !evidence_304.cache_control.is_empty()
+            || evidence_304.expires.is_some()
+            || evidence_304.date.is_some()
+            || evidence_304.age_secs.is_some();
         let merged = merge_304_evidence(stale, evidence_304, now_unix);
-        let Some(expires_at_unix) = evaluate_admission_expiry(
+        let Some(raw_expires_at_unix) = evaluate_admission_expiry(
             &merged,
             304,
             ContentOutcome::Complete,
@@ -701,6 +705,13 @@ impl PageCache {
         ) else {
             let _ = self.evict_if_matches(expected_gen, key_hex, stale.revision);
             return Ok(None);
+        };
+        let expires_at_unix = if has_new_freshness {
+            raw_expires_at_unix
+        } else {
+            // Header-light 304 supplied no new freshness evidence: never renew past stored expiry
+            // (including when the initial record hit the local 3600s max-TTL cap).
+            raw_expires_at_unix.min(stale.expires_at_unix)
         };
 
         let new_revision = next_record_revision();

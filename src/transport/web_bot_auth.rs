@@ -347,6 +347,10 @@ pub async fn execute_signed_get(
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
         resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
 
+        if opts.disable_redirects {
+            return Ok(resp);
+        }
+
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
         {
             current_url = next_url;
@@ -482,6 +486,10 @@ pub async fn execute_guarded_get(
                     now_unix_secs(),
                 );
             }
+        }
+
+        if opts.disable_redirects {
+            return Ok(resp);
         }
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, true)? {

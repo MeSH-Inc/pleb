@@ -798,7 +798,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         "batch Next-Offset with offset=500 must advance past 500, got {next_off} in:\n{offset_text}"
     );
 
-    // 7. Oversized JSON-RPC id that leaves insufficient room for mandatory batch headers fails preflight (-32602).
+    // 7. Oversized JSON-RPC id is rejected at the request boundary with bounded id:null (-32600).
     let giant_id = "I".repeat(256 * 1024);
     let giant_id_resp = send_rpc(
         &mut writer,
@@ -819,9 +819,13 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     .await;
     assert_eq!(
         giant_id_resp["error"]["code"],
-        json!(-32602),
-        "oversized JSON-RPC id leaving insufficient batch header room must fail preflight: {}",
-        giant_id_resp["error"]
+        json!(-32600),
+        "oversized JSON-RPC id must be rejected at request boundary with -32600: {giant_id_resp}"
+    );
+    assert_eq!(giant_id_resp["id"], Value::Null);
+    assert!(
+        serde_json::to_vec(&giant_id_resp).unwrap().len() <= 512,
+        "oversized id rejection line must stay strictly bounded"
     );
 
     server.abort();

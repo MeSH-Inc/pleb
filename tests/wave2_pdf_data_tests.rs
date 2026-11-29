@@ -652,6 +652,64 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     );
     server.abort();
 
+    // 4a. Authenticated PDF --section miss must also redact both content and warning.
+    let pdf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pdf_addr = pdf_listener.local_addr().unwrap();
+    let auth_pdf_bytes = build_text_pdf(&["CONFIDENTIAL_PDF_PAGE_TEXT"]);
+    let pdf_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = pdf_listener.accept().await else {
+                break;
+            };
+            let body = auth_pdf_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    let pdf_auth_ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            pdf_worker_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            ..Default::default()
+        },
+        pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(
+            jar_json.as_bytes(),
+            pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap(),
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let pdf_auth_out = fetch_document(
+        &pdf_auth_ctx,
+        &format!("http://localhost:{}/secret.pdf", pdf_addr.port()),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            extract: ExtractOptions {
+                section: Some("MissingPdfSection".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pdf_serialized = serde_json::to_string(&pdf_auth_out).unwrap();
+    assert!(
+        !pdf_serialized.contains("Page 1") && !pdf_serialized.contains("Available sections"),
+        "authenticated PDF --section miss must redact heading list in both content and warning: {pdf_serialized}"
+    );
+    pdf_server.abort();
+
     // 4b. Offline application/json JSON Feed must preserve feed precedence (not generic JSON table),
     // and oversized cells / depth-capped arrays must set truncated = true.
     let jfeed = br#"{"version":"https://jsonfeed.org/version/1.1","title":"Engineering Feed","items":[{"id":"1","title":"Post One","content_text":"Hello feed"}]}"#;

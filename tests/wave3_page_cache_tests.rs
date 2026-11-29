@@ -883,6 +883,57 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
         "header-light 304 must not extend freshness past now; got expires_at={}",
         refreshed_hl.expires_at_unix
     );
+    // Also verify max-age=7200 (capped at 3600) cannot renew another 3600s on a bare 304.
+    let key_cap = pleb::policy::PageCacheKey::build(
+        &url::Url::parse("https://cas.example.com/max-ttl-cap").unwrap(),
+        pleb::policy::SourceMode::Auto,
+        true,
+        "text/html",
+        "gzip",
+        "ua",
+        false,
+    )
+    .key_hex();
+    let ev_7200 = pleb::transport::HttpCacheEvidence {
+        etag: Some("\"cap1\"".to_string()),
+        cache_control: vec!["max-age=7200".to_string()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    assert!(cache
+        .store(
+            gen_snap,
+            None,
+            &key_cap,
+            &pleb::policy::PageCacheStoreInput {
+                request_url: "https://cas.example.com/max-ttl-cap".to_string(),
+                final_url: "https://cas.example.com/max-ttl-cap".to_string(),
+                extract_base_url: None,
+                status_code: 200,
+                content_type: Some("text/html".to_string()),
+                strategy: "reqwest".to_string(),
+                content_outcome: pleb::fetch::ContentOutcome::Complete,
+                body: b"CAP_7200".to_vec(),
+            },
+            &ev_7200,
+            3_000,
+        )
+        .unwrap());
+    let (pleb::policy::PageCacheLookup::Stale(stale_cap), _) =
+        cache.lookup_with_generation(&key_cap, 6_601)
+    else {
+        panic!("expected stale entry after 3600s local cap");
+    };
+    let refreshed_cap = cache
+        .refresh_on_304(gen_snap, &key_cap, &stale_cap, &bare_304, 6_601)
+        .unwrap()
+        .expect("bare 304 should refresh bounded by stored expiry");
+    assert!(
+        refreshed_cap.expires_at_unix <= stale_cap.expires_at_unix,
+        "bare 304 must not renew local 3600s max-TTL cap: stored={}, refreshed={}",
+        stale_cap.expires_at_unix,
+        refreshed_cap.expires_at_unix
+    );
 
     server.abort();
 }

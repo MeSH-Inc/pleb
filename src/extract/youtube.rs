@@ -133,6 +133,7 @@ pub fn extract_youtube_watch(
         content,
         truncated,
         next_offset: None,
+        slice_origin: Default::default(),
         warning: None,
         resources,
         tools: Vec::new(),

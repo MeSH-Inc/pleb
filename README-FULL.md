@@ -119,7 +119,7 @@ With Cronet on Linux (`x86_64` or `aarch64`):
 cargo install --path . --features cronet --locked
 ```
 
-Linux `--features cronet` binaries link dynamically against `libcronet.so` with `-Wl,-rpath,$ORIGIN` and the checkout `lib/linux_<arch>` directory. If you relocate an installed binary and delete the source checkout, copy `lib/linux_<arch>/libcronet.so` next to the binary or set `LD_LIBRARY_PATH`.
+Linux `--features cronet` binaries link dynamically against `libcronet.so` with `-Wl,-rpath,$ORIGIN` and the checkout `lib/linux_<arch>` directory. If you relocate an installed binary and delete the source checkout, copy `lib/linux_<arch>/libcronet.so` next to the binary so `$ORIGIN` resolves it for both `pleb` and its env-scrubbed PDF worker subprocess (do not rely on `LD_LIBRARY_PATH`).
 
 Without Cronet (`reqwest` with `rustls` TLS fallback):
 

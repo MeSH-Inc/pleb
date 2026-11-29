@@ -327,6 +327,7 @@ pub(super) async fn try_fetch_raw_source(
                         cached: true,
                         truncated: extracted.truncated,
                         next_offset: extracted.next_offset,
+                        slice_origin: extracted.slice_origin,
                         timing_ms: start.elapsed().as_millis() as u64,
                         warning: extracted.warning,
                         resources: extracted.resources,
@@ -392,6 +393,7 @@ pub(super) async fn try_fetch_raw_source(
         }
     };
 
+    let mut skip_cache_admit = false;
     if sent_validators && (resp.status == 304 || matches!(resp.status, 301 | 302 | 303 | 307 | 308))
     {
         if resp.status == 304 && resp.final_url == req_url {
@@ -460,6 +462,7 @@ pub(super) async fn try_fetch_raw_source(
                             cached: true,
                             truncated: extracted.truncated,
                             next_offset: extracted.next_offset,
+                            slice_origin: extracted.slice_origin,
                             timing_ms: start.elapsed().as_millis() as u64,
                             warning: extracted.warning,
                             resources: extracted.resources,
@@ -471,6 +474,11 @@ pub(super) async fn try_fetch_raw_source(
             }
         }
         // Unconditional retry when 304 invalidated/raced or conditional request redirected.
+        // If a 304 refresh lost a revision/eviction race, skip cache admission on the retry
+        // so it can never overwrite the winning revision or resurrect an evicted entry.
+        if resp.status == 304 {
+            skip_cache_admit = true;
+        }
         stale_entry = None;
         let hop_disqualified =
             crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
@@ -527,39 +535,41 @@ pub(super) async fn try_fetch_raw_source(
         return Ok(None);
     }
 
-    if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
-        if resp.status == 200 && can_admit_final_urls(ctx, &resp.final_url, None) {
-            let stored = ctx
-                .page_cache
-                .store(
-                    gen,
-                    stale_entry.as_ref().map(|e| e.revision),
-                    key_hex,
-                    &crate::policy::PageCacheStoreInput {
-                        request_url: candidate.raw_url.to_string(),
-                        final_url: resp.final_url.clone(),
-                        extract_base_url: None,
-                        status_code: resp.status,
-                        content_type: resp.content_type.clone(),
-                        strategy: "raw_source".to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: resp.body.clone(),
-                    },
-                    &resp.cache_evidence,
-                    crate::policy::page_cache::now_unix_secs(),
-                )
-                .unwrap_or(false);
-            if !stored {
-                if let Some(ref stale) = stale_entry {
-                    let _ = ctx
-                        .page_cache
-                        .evict_if_matches(gen, key_hex, stale.revision);
+    if !skip_cache_admit {
+        if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
+            if resp.status == 200 && can_admit_final_urls(ctx, &resp.final_url, None) {
+                let stored = ctx
+                    .page_cache
+                    .store(
+                        gen,
+                        stale_entry.as_ref().map(|e| e.revision),
+                        key_hex,
+                        &crate::policy::PageCacheStoreInput {
+                            request_url: candidate.raw_url.to_string(),
+                            final_url: resp.final_url.clone(),
+                            extract_base_url: None,
+                            status_code: resp.status,
+                            content_type: resp.content_type.clone(),
+                            strategy: "raw_source".to_string(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: resp.body.clone(),
+                        },
+                        &resp.cache_evidence,
+                        crate::policy::page_cache::now_unix_secs(),
+                    )
+                    .unwrap_or(false);
+                if !stored {
+                    if let Some(ref stale) = stale_entry {
+                        let _ = ctx
+                            .page_cache
+                            .evict_if_matches(gen, key_hex, stale.revision);
+                    }
                 }
+            } else if let Some(ref stale) = stale_entry {
+                let _ = ctx
+                    .page_cache
+                    .evict_if_matches(gen, key_hex, stale.revision);
             }
-        } else if let Some(ref stale) = stale_entry {
-            let _ = ctx
-                .page_cache
-                .evict_if_matches(gen, key_hex, stale.revision);
         }
     }
 
@@ -607,6 +617,7 @@ pub(super) async fn try_fetch_raw_source(
         cached: false,
         truncated: extracted.truncated,
         next_offset: extracted.next_offset,
+        slice_origin: extracted.slice_origin,
         timing_ms,
         warning: extracted.warning,
         resources: extracted.resources,
@@ -1052,6 +1063,7 @@ pub(super) async fn acquire_page(
     let mut retried_429 = false;
     let mut retried_network = false;
     let mut retried_unconditional = false;
+    let mut skip_cache_admit = false;
     let mut used_http1_fallback = false;
     let mut any_hop_set_cookie = false;
     let mut any_hop_disqualified = false;
@@ -1341,6 +1353,10 @@ pub(super) async fn acquire_page(
                         }
                     }
                 }
+                // 304 lost a revision/eviction race or changed URI: retry unconditionally
+                // and skip cache admission so the retry cannot overwrite a newer record or
+                // resurrect an evicted entry.
+                skip_cache_admit = true;
                 stale_entry = None;
                 retried_unconditional = true;
                 current_url = url_str.to_string();
@@ -1413,7 +1429,8 @@ pub(super) async fn acquire_page(
                         };
                         let pending_pdf_cache = match (actual_key, cache_gen) {
                             (Some(key_hex), Some(gen))
-                                if status == 200
+                                if !skip_cache_admit
+                                    && status == 200
                                     && !retried_406
                                     && can_admit_final_urls(ctx, &final_url, None) =>
                             {
@@ -1594,50 +1611,52 @@ pub(super) async fn acquire_page(
                                parsed,
                                admit_evidence: &crate::transport::HttpCacheEvidence|
      -> AcquiredPage {
-        if let (Some(key_hex), Some(gen)) = (actual_admit_key.as_ref(), cache_gen) {
-            if status == 200
-                && !retried_406
-                && can_admit_final_urls(ctx, &final_url, extract_base_url.as_ref())
-            {
-                let expected_revision = if actual_admit_key.as_deref() == cache_key.as_deref() {
-                    stale_entry.as_ref().map(|e| e.revision)
-                } else {
-                    None
-                };
-                let stored = ctx
-                    .page_cache
-                    .store(
-                        gen,
-                        expected_revision,
-                        key_hex,
-                        &crate::policy::PageCacheStoreInput {
-                            request_url: url_str.to_string(),
-                            final_url: final_url.clone(),
-                            extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
-                            status_code: status,
-                            content_type: content_type.clone(),
-                            strategy: strategy.to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            body: body.clone(),
-                        },
-                        admit_evidence,
-                        crate::policy::page_cache::now_unix_secs(),
-                    )
-                    .unwrap_or(false);
-                if !stored {
-                    if let Some(ref stale) = stale_entry {
-                        if let Some(orig_key) = cache_key.as_ref() {
-                            let _ = ctx
-                                .page_cache
-                                .evict_if_matches(gen, orig_key, stale.revision);
+        if !skip_cache_admit {
+            if let (Some(key_hex), Some(gen)) = (actual_admit_key.as_ref(), cache_gen) {
+                if status == 200
+                    && !retried_406
+                    && can_admit_final_urls(ctx, &final_url, extract_base_url.as_ref())
+                {
+                    let expected_revision = if actual_admit_key.as_deref() == cache_key.as_deref() {
+                        stale_entry.as_ref().map(|e| e.revision)
+                    } else {
+                        None
+                    };
+                    let stored = ctx
+                        .page_cache
+                        .store(
+                            gen,
+                            expected_revision,
+                            key_hex,
+                            &crate::policy::PageCacheStoreInput {
+                                request_url: url_str.to_string(),
+                                final_url: final_url.clone(),
+                                extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
+                                status_code: status,
+                                content_type: content_type.clone(),
+                                strategy: strategy.to_string(),
+                                content_outcome: ContentOutcome::Complete,
+                                body: body.clone(),
+                            },
+                            admit_evidence,
+                            crate::policy::page_cache::now_unix_secs(),
+                        )
+                        .unwrap_or(false);
+                    if !stored {
+                        if let Some(ref stale) = stale_entry {
+                            if let Some(orig_key) = cache_key.as_ref() {
+                                let _ =
+                                    ctx.page_cache
+                                        .evict_if_matches(gen, orig_key, stale.revision);
+                            }
                         }
                     }
-                }
-            } else if let Some(ref stale) = stale_entry {
-                if let Some(orig_key) = cache_key.as_ref() {
-                    let _ = ctx
-                        .page_cache
-                        .evict_if_matches(gen, orig_key, stale.revision);
+                } else if let Some(ref stale) = stale_entry {
+                    if let Some(orig_key) = cache_key.as_ref() {
+                        let _ = ctx
+                            .page_cache
+                            .evict_if_matches(gen, orig_key, stale.revision);
+                    }
                 }
             }
         }

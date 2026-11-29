@@ -387,6 +387,8 @@ pub struct FetchOutput {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+    #[serde(skip)]
+    pub slice_origin: crate::extract::SliceOrigin,
     pub timing_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -710,10 +712,34 @@ pub async fn fetch_target(
         }
     };
     if ctx.is_authenticated() {
-        result.map_err(sanitize_authenticated_error)
+        result
+            .map(|out| sanitize_authenticated_fetch_output(options, out))
+            .map_err(sanitize_authenticated_error)
     } else {
         result
     }
+}
+
+/// Redact authenticated `FetchOutput` diagnostics across EVERY return path
+/// (HTML, structured data, PDF, and same-origin raw-source rewrites) so missing
+/// `--section` projections or warnings can never disclose document headings/keys.
+fn sanitize_authenticated_fetch_output(
+    options: &FetchOptions,
+    mut out: FetchOutput,
+) -> FetchOutput {
+    if options.extract.section.is_some() && out.content.starts_with("<!-- Section ") {
+        out.content =
+            "<!-- Requested section was not found in authenticated document. -->".to_string();
+        out.content_bytes = out.content.len();
+        out.warning = Some("requested section was not found in authenticated document".to_string());
+    } else if out.strategy == "raw_source" && out.warning.is_some() {
+        out.warning = Some(if options.extract.section.is_some() {
+            "requested section was not found in authenticated document".to_string()
+        } else {
+            "authenticated extraction completed with advisory warning".to_string()
+        });
+    }
+    out
 }
 
 async fn fetch_attached_cdp(
@@ -1034,6 +1060,7 @@ async fn extract_and_finalize_page(
             cached: page.cached,
             truncated: pdf_res.document.truncated,
             next_offset: pdf_res.document.next_offset,
+            slice_origin: pdf_res.document.slice_origin,
             timing_ms: start.elapsed().as_millis() as u64,
             warning,
             resources: Vec::new(),
@@ -1238,6 +1265,7 @@ async fn extract_and_finalize_page(
         cached: page.cached,
         truncated: extracted.truncated,
         next_offset: extracted.next_offset,
+        slice_origin: extracted.slice_origin,
         timing_ms: start.elapsed().as_millis() as u64,
         warning,
         resources: extracted.resources,

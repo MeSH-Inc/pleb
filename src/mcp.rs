@@ -135,7 +135,21 @@ where
             continue;
         };
 
+        const MAX_MCP_ID_BYTES: usize = 1024;
         let id = obj.get("id").cloned();
+        if let Some(ref req_id) = id {
+            let id_len = serde_json::to_string(req_id).map_or(usize::MAX, |s| s.len());
+            if id_len > MAX_MCP_ID_BYTES {
+                write_json_error(
+                    &mut writer,
+                    Value::Null,
+                    -32600,
+                    format!("invalid request: 'id' exceeds {MAX_MCP_ID_BYTES} byte limit"),
+                )
+                .await?;
+                continue;
+            }
+        }
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
             if let Some(req_id) = id {
                 write_json_error(
@@ -902,22 +916,28 @@ fn format_mcp_batch_output(
     req_id: &Value,
     items: &[BatchItemResult],
     max_chars_per_url: usize,
-    requested_offset: usize,
+    _requested_offset: usize,
     metadata_only: bool,
 ) -> String {
     let total = items.len();
-    let mut base_headers: Vec<String> = Vec::with_capacity(total);
+    let mut full_headers: Vec<String> = Vec::with_capacity(total);
+    let mut minimal_headers: Vec<String> = Vec::with_capacity(total);
     let mut raw_bodies: Vec<Option<String>> = Vec::with_capacity(total);
     let mut orig_next_offsets: Vec<Option<usize>> = Vec::with_capacity(total);
+    let mut slice_origins: Vec<crate::extract::SliceOrigin> = Vec::with_capacity(total);
 
     for (idx, item) in items.iter().enumerate() {
         let ordinal = idx + 1;
         match item {
             BatchItemResult::Success(s) => {
-                let mut hdr = format!(
-                    "---\n## [{ordinal}/{total}] {}\n",
-                    clamp_meta_field(&s.url, 256)
+                let url_clamped = clamp_meta_field(&s.url, 256);
+                let cached_part = if s.cached { " | Cached: true" } else { "" };
+                let status_line = format!(
+                    "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms\n",
+                    s.status_code, s.strategy, cached_part, s.content_bytes, s.timing_ms
                 );
+                let min_hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n{status_line}");
+                let mut hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n");
                 if let Some(ref title) = s.title {
                     hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
                 }
@@ -927,16 +947,14 @@ fn format_mcp_batch_output(
                         clamp_meta_field(&s.final_url, 256)
                     ));
                 }
-                let cached_part = if s.cached { " | Cached: true" } else { "" };
-                hdr.push_str(&format!(
-                    "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms\n",
-                    s.status_code, s.strategy, cached_part, s.content_bytes, s.timing_ms
-                ));
+                hdr.push_str(&status_line);
                 if let Some(ref warning) = s.warning {
                     hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
                 }
-                base_headers.push(hdr);
+                minimal_headers.push(min_hdr);
+                full_headers.push(hdr);
                 orig_next_offsets.push(s.next_offset);
+                slice_origins.push(s.slice_origin);
                 if metadata_only {
                     raw_bodies.push(None);
                 } else {
@@ -944,15 +962,21 @@ fn format_mcp_batch_output(
                 }
             }
             BatchItemResult::Failure(f) => {
+                let url_clamped = clamp_meta_field(&f.url, 256);
+                let min_hdr = format!(
+                    "---\n## [{ordinal}/{total}] {url_clamped}\nError: kind={}, exit_code={}\n",
+                    f.kind, f.exit_code
+                );
                 let hdr = format!(
-                    "---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})\n",
-                    clamp_meta_field(&f.url, 256),
+                    "---\n## [{ordinal}/{total}] {url_clamped}\nError: {} (kind={}, exit_code={})\n",
                     clamp_meta_field(&f.error, 240),
                     f.kind,
                     f.exit_code
                 );
-                base_headers.push(hdr);
+                minimal_headers.push(min_hdr);
+                full_headers.push(hdr);
                 orig_next_offsets.push(None);
+                slice_origins.push(Default::default());
                 raw_bodies.push(None);
             }
         }
@@ -961,11 +985,11 @@ fn format_mcp_batch_output(
     let summary = format!("Batch Results: {total} URL(s)\n\n");
     let success_body_count = raw_bodies.iter().filter(|b| b.is_some()).count();
 
-    let assemble = |per_body_byte_cap: Option<usize>| -> String {
+    let assemble_with_headers = |headers: &[String], per_body_byte_cap: Option<usize>| -> String {
         let mut out = String::new();
         out.push_str(&summary);
         for idx in 0..total {
-            out.push_str(&base_headers[idx]);
+            out.push_str(&headers[idx]);
             let mut rendered_body: Option<String> = None;
             let mut further_shortened = false;
             let mut delivered_source_bytes = 0usize;
@@ -984,7 +1008,9 @@ fn format_mcp_batch_output(
                 } else {
                     raw.len()
                 };
-                delivered_source_bytes = exact_end;
+                // Subtract any synthetic prefix bytes (e.g. reopened Markdown code fence) so
+                // continuation counts exact original source bytes.
+                delivered_source_bytes = exact_end.saturating_sub(slice_origins[idx].prefix_bytes);
                 let prefix = &raw[..exact_end];
                 if exact_end > 0 {
                     if further_shortened {
@@ -1002,7 +1028,9 @@ fn format_mcp_batch_output(
 
             if further_shortened {
                 if delivered_source_bytes > 0 {
-                    let next_off = requested_offset.saturating_add(delivered_source_bytes);
+                    let next_off = slice_origins[idx]
+                        .start_offset
+                        .saturating_add(delivered_source_bytes);
                     out.push_str(&format!("Next-Offset: {next_off}\n"));
                 }
             } else if let Some(next_off) = orig_next_offsets[idx] {
@@ -1019,19 +1047,30 @@ fn format_mcp_batch_output(
         out.trim_end().to_string()
     };
 
-    let candidate = assemble(None);
+    let candidate = assemble_with_headers(&full_headers, None);
     if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
         return candidate;
     }
+
+    // Choose full headers if mandatory + optional headers fit; otherwise drop optional fields
+    // first so every item's mandatory index/URL/status header is preserved.
+    let active_headers: &[String] =
+        if serialized_tool_ok_envelope_len(req_id, &assemble_with_headers(&full_headers, Some(0)))
+            <= MAX_MCP_BATCH_RESPONSE_BYTES
+        {
+            &full_headers
+        } else {
+            &minimal_headers
+        };
 
     if let Some(mut hi) = MAX_MCP_BATCH_RESPONSE_BYTES.checked_div(success_body_count) {
         // Binary-search the largest per-body byte cap whose actual serialized JSON-RPC envelope
         // (including caller `id` and trailing newline) fits within 256 KiB.
         let mut lo = 0usize;
-        let mut best = assemble(Some(0));
+        let mut best = assemble_with_headers(active_headers, Some(0));
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let attempt = assemble(Some(mid));
+            let attempt = assemble_with_headers(active_headers, Some(mid));
             if serialized_tool_ok_envelope_len(req_id, &attempt) <= MAX_MCP_BATCH_RESPONSE_BYTES {
                 best = attempt;
                 lo = mid.saturating_add(1);
@@ -1046,15 +1085,7 @@ fn format_mcp_batch_output(
         }
     }
 
-    let mut fallback = assemble(Some(0));
-    while serialized_tool_ok_envelope_len(req_id, &fallback) > MAX_MCP_BATCH_RESPONSE_BYTES
-        && !fallback.is_empty()
-    {
-        let next_len = fallback.len().saturating_sub(256);
-        let (clamped, _) = crate::extract::truncate_utf8(&fallback, next_len);
-        fallback = clamped;
-    }
-    fallback
+    assemble_with_headers(&minimal_headers, Some(0))
 }
 
 async fn call_extract(

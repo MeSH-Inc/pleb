@@ -98,12 +98,23 @@ impl Default for ExtractOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Source-document byte origin for a projected or sliced output body.
+/// Preserves the effective starting offset (after UTF-8 boundary and fence alignment)
+/// plus the length of any synthetic prefix (such as a reopened Markdown code fence)
+/// so downstream formatters can compute exact continuation offsets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SliceOrigin {
+    pub start_offset: usize,
+    pub prefix_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub title: Option<String>,
     pub content: String,
     pub truncated: bool,
     pub next_offset: Option<usize>,
+    pub slice_origin: SliceOrigin,
     pub warning: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub tools: Vec<WebMcpToolDescriptor>,
@@ -144,6 +155,7 @@ pub fn wrap_raw_code_document(
         content: proj.content,
         truncated: proj.truncated,
         next_offset: proj.next_offset,
+        slice_origin: proj.slice_origin,
         warning: proj.warning,
         resources: Vec::new(),
         tools: Vec::new(),
@@ -174,25 +186,31 @@ pub fn extract_document_bytes(
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
     let mime = extract_mime(content_type);
-    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
-        let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
-        let bounded = if byte_truncated {
-            &body[..data::MAX_DATA_EXTRACT_BYTES]
-        } else {
-            body
-        };
-        let decoded = decode_text_bytes(bounded, content_type);
-        let mut doc = extract_document(&decoded, page_url, content_type, options)?;
-        if byte_truncated {
-            doc.truncated = true;
-            let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
-            doc.warning = Some(match doc.warning.take() {
-                Some(prev) if prev.contains(&size_warning) => prev,
-                Some(prev) => format!("{size_warning}; {prev}"),
-                None => size_warning,
-            });
+    let is_json_feed_candidate = mime.as_deref() == Some("application/json")
+        && body[..body.len().min(64 * 1024)]
+            .windows(b"jsonfeed.org/version/1".len())
+            .any(|w| w == b"jsonfeed.org/version/1");
+    if !is_json_feed_candidate {
+        if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+            let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
+            let bounded = if byte_truncated {
+                &body[..data::MAX_DATA_EXTRACT_BYTES]
+            } else {
+                body
+            };
+            let decoded = decode_text_bytes(bounded, content_type);
+            let mut doc = extract_document(&decoded, page_url, content_type, options)?;
+            if byte_truncated {
+                doc.truncated = true;
+                let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
+                doc.warning = Some(match doc.warning.take() {
+                    Some(prev) if prev.contains(&size_warning) => prev,
+                    Some(prev) => format!("{size_warning}; {prev}"),
+                    None => size_warning,
+                });
+            }
+            return Ok(doc);
         }
-        return Ok(doc);
     }
     let decoded = decode_text_bytes(body, content_type);
     extract_document(&decoded, page_url, content_type, options)
@@ -287,6 +305,7 @@ fn extract_document_core(
         doc.content = proj.content;
         doc.truncated |= proj.truncated;
         doc.next_offset = proj.next_offset;
+        doc.slice_origin = proj.slice_origin;
         if let Some(w) = proj.warning {
             doc.warning = Some(match doc.warning.take() {
                 Some(prev) => format!("{prev}; {w}"),
@@ -347,6 +366,7 @@ fn extract_document_parsed_inner(
             content,
             truncated,
             next_offset: None,
+            slice_origin: Default::default(),
             warning: None,
             resources: Vec::new(),
             tools: Vec::new(),
@@ -401,6 +421,7 @@ fn extract_document_parsed_inner(
         content,
         truncated,
         next_offset: None,
+        slice_origin: Default::default(),
         warning: None,
         resources,
         tools,
@@ -566,6 +587,7 @@ pub fn finalize_extracted_document(
         doc.content = proj.content;
         doc.truncated |= proj.truncated;
         doc.next_offset = proj.next_offset;
+        doc.slice_origin = proj.slice_origin;
         if let Some(w) = proj.warning {
             doc.warning = Some(match doc.warning.take() {
                 Some(prev) => format!("{prev}; {w}"),
@@ -682,6 +704,7 @@ pub(crate) struct ProjectionResult {
     pub content: String,
     pub truncated: bool,
     pub next_offset: Option<usize>,
+    pub slice_origin: SliceOrigin,
     pub warning: Option<String>,
 }
 
@@ -701,6 +724,7 @@ pub(crate) fn apply_projection_or_slice(
                 content: projected,
                 truncated,
                 next_offset: None,
+                slice_origin: SliceOrigin::default(),
                 warning: None,
             };
         }
@@ -715,6 +739,7 @@ pub(crate) fn apply_projection_or_slice(
                     content: sec.content,
                     truncated: false,
                     next_offset: None,
+                    slice_origin: SliceOrigin::default(),
                     warning: sec.warning,
                 };
             }
@@ -735,6 +760,10 @@ pub(crate) fn apply_projection_or_slice(
             content: String::new(),
             truncated: false,
             next_offset: None,
+            slice_origin: SliceOrigin {
+                start_offset: working_str.len(),
+                prefix_bytes: 0,
+            },
             warning,
         };
     }
@@ -746,6 +775,10 @@ pub(crate) fn apply_projection_or_slice(
             content: String::new(),
             truncated: false,
             next_offset: None,
+            slice_origin: SliceOrigin {
+                start_offset: working_str.len(),
+                prefix_bytes: 0,
+            },
             warning: Some(format!(
                 "offset {} exceeds extracted content length ({} bytes)",
                 options.offset,
@@ -771,14 +804,18 @@ pub(crate) fn apply_projection_or_slice(
     let rem = &working_str[start..];
     match options.max_bytes {
         None => {
-            let out = match fence_prefix {
-                Some(fp) => format!("{fp}{rem}"),
-                None => rem.to_string(),
+            let (out, prefix_bytes) = match fence_prefix {
+                Some(fp) => (format!("{fp}{rem}"), fp.len()),
+                None => (rem.to_string(), 0),
             };
             ProjectionResult {
                 content: out,
                 truncated: false,
                 next_offset: None,
+                slice_origin: SliceOrigin {
+                    start_offset: start,
+                    prefix_bytes,
+                },
                 warning: None,
             }
         }
@@ -796,6 +833,10 @@ pub(crate) fn apply_projection_or_slice(
                         content: out,
                         truncated: trunc,
                         next_offset,
+                        slice_origin: SliceOrigin {
+                            start_offset: start,
+                            prefix_bytes: fp.len(),
+                        },
                         warning: None,
                     };
                 }
@@ -807,6 +848,10 @@ pub(crate) fn apply_projection_or_slice(
                 content: out,
                 truncated: trunc,
                 next_offset,
+                slice_origin: SliceOrigin {
+                    start_offset: start,
+                    prefix_bytes: 0,
+                },
                 warning: None,
             }
         }
@@ -818,6 +863,10 @@ pub(crate) fn apply_projection_or_slice(
                 content: out,
                 truncated: trunc,
                 next_offset,
+                slice_origin: SliceOrigin {
+                    start_offset: start,
+                    prefix_bytes: 0,
+                },
                 warning: None,
             }
         }
