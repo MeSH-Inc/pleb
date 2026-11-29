@@ -1147,6 +1147,63 @@ function runReveal(setupFn, cfg) {
     if (!navRes.navigated || !navRes.warning) {
         throw new Error('navigation abort failed: ' + JSON.stringify(navRes));
     }
+
+    // 5. Sandpack/CodeMirror-style tablist with no aria-controls and no role="tabpanel"
+    // nested several wrappers deep inside a single-tablist widget container.
+    let activeFile = 'App.js';
+    const editorBody = {
+        nodeType: 1, tagName: 'DIV',
+        get childNodes() { return [{ nodeType: 3, nodeValue: activeFile === 'App.js' ? 'export default App' : 'export function createConnection() {}' }]; },
+        get outerHTML() { return '<pre><code>' + (activeFile === 'App.js' ? 'export default App' : 'export function createConnection() {}') + '</code></pre>'; },
+        getAttribute: () => null,
+        hasAttribute: () => false,
+        getBoundingClientRect: () => ({ width: 500, height: 120 }),
+    };
+    const spAppTab = mkBtn('App.js', { role: 'tab', 'aria-selected': 'true' },
+        (sel, self) => (sel === 'main' ? self : null),
+        () => { activeFile = 'App.js'; });
+    const spChatTab = mkBtn('chat.js', { role: 'tab', 'aria-selected': 'false' },
+        (sel, self) => (sel === 'main' ? self : null),
+        () => { activeFile = 'chat.js'; });
+    const spTablist = {
+        nodeType: 1, tagName: 'DIV',
+        querySelectorAll: () => [spAppTab, spChatTab],
+        closest: () => null,
+        getAttribute: () => null,
+        hasAttribute: () => false,
+        getBoundingClientRect: () => ({ width: 200, height: 40 }),
+    };
+    const spHeader = {
+        nodeType: 1, tagName: 'DIV',
+        children: [spTablist],
+        contains: (n) => n === spHeader || n === spTablist || n === spAppTab || n === spChatTab,
+        querySelector: () => null,
+        querySelectorAll: (s) => s === '[role="tablist"]' ? [spTablist] : [],
+        getAttribute: () => null,
+        hasAttribute: () => false,
+    };
+    spTablist.parentElement = spHeader;
+    const spWidget = {
+        nodeType: 1, tagName: 'DIV',
+        children: [spHeader, editorBody],
+        contains: (n) => n === spWidget || spHeader.contains(n) || n === editorBody,
+        querySelector: () => null,
+        querySelectorAll: (s) => s === '[role="tablist"]' ? [spTablist] : [],
+        getAttribute: () => null,
+        hasAttribute: () => false,
+    };
+    spHeader.parentElement = spWidget;
+    editorBody.parentElement = spWidget;
+    const spRes = await runReveal((sb) => {
+        sb.document.querySelectorAll = (sel) => {
+            if (sel.includes('main')) return [{ nodeType: 1, contains: () => true }];
+            if (sel === '[role="tablist"]') return [spTablist];
+            return [];
+        };
+    }, { mode: 'tabs', scrollSteps: 0, budgetMs: 3000 });
+    if (!spRes.revealed_panels.some(p => p.label === 'chat.js' && p.html.includes('createConnection'))) {
+        throw new Error('non-tabpanel Sandpack tablist reveal failed: ' + JSON.stringify(spRes));
+    }
 })().catch((e) => {
     console.error(e);
     process.exit(1);
