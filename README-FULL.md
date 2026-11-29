@@ -210,15 +210,15 @@ CLI / Library Call
 | :--- | :--- |
 | `src/main.rs` | `clap` CLI definition, subcommand dispatch, TTY/stdin secret reading, JSON/text output and error envelopes |
 | `src/lib.rs` | Public Rust library surface (`pleb`) exposing all subsystems |
-| `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, and `pleb_status` |
+| `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch` (single, passive `no_navigate`, and public batch `urls`), `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract` (offline inline or confined artifact FD), and `pleb_status` |
 | `src/setup.rs` | Claude Code and Codex MCP + skill registration helper (`pleb setup`) |
 | `src/context.rs` | `RuntimeConfig`, `RuntimeContext`, private directory/lock helpers (`0o700`/`0o600`), atomic writes, and `session clear` |
-| `src/fetch.rs` | Single-URL, raw, direct-stage, and concurrent batch fetch orchestration, resource enrichment, and `FetchError` exit mapping |
+| `src/fetch/` | Single-URL acquisition (`acquire.rs`), raw/direct-stage/extraction dispatch (`mod.rs`), concurrent batch orchestration (`batch.rs`), and resource enrichment (`resources.rs`) |
 | `src/crawl.rs` | Bounded concurrent wave crawler (`pleb crawl`) and sitemap/`robots.txt` URL mapper (`pleb map`) |
-| `src/transport/` | `TransportClient`, Chrome 154 headers, RFC 9421 Web Bot Auth (`web_bot_auth.rs`), Cronet FFI (`cronet.rs`, `cronet_ffi.rs`), CEF manager (`cef.rs`), async WebSocket CDP / Kitesurf renderer (`cdp.rs`), typed `TransportError` |
-| `src/daemon/` | Persistent Unix-socket transport daemon (`protocol.rs`, `server.rs`, `client.rs`) handling `Ping`, `Shutdown`, `HttpGet`, and `CefRender` |
-| `src/policy/` | Response classifier (`classify.rs`), strategy planner (`mod.rs`), host/mirror/raw-source resolver (`source.rs`), `site-rules.json` loader (`rules.rs`), per-site strategy cache (`cache.rs`), and `robots.txt` cache (`robots.rs`) |
-| `src/extract/` | Single-parse HTML pruning (`dom.rs`), Markdown conversion and compaction (`markdown.rs`), WebMCP tool indexing (`webmcp.rs`), CDP accessibility tree formatter (`axtree.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
+| `src/transport/` | `TransportClient`, Chrome 154 headers, RFC 9421 Web Bot Auth (`web_bot_auth.rs`), Cronet FFI (`cronet.rs`, `cronet_ffi.rs`), CEF manager (`cef.rs`), async WebSocket CDP / Kitesurf renderer (`cdp/`), typed `TransportError` |
+| `src/daemon/` | Persistent Unix-socket transport daemon (`protocol.rs` v6, `server.rs`, `client.rs`) handling `Ping`, `Shutdown`, `HttpGet`, and `CefRender` |
+| `src/policy/` | Response classifier (`classify.rs`), strategy planner (`mod.rs`), host/mirror/raw-source resolver (`source.rs`), `site-rules.json` loader (`rules.rs`), per-site strategy cache (`cache.rs`), strictly anonymous RFC 9111 HTTP pagination cache (`page_cache.rs`), and `robots.txt` cache (`robots.rs`) |
+| `src/extract/` | Single-parse HTML pruning (`dom.rs`), Markdown conversion and compaction (`markdown.rs`), supervised native PDF worker (`pdf.rs`), structured JSON/NDJSON/CSV/TSV projector (`data.rs`), WebMCP tool indexing (`webmcp.rs`), CDP accessibility tree formatter (`axtree.rs`), native Markdown (`native_markdown.rs`), URL hygiene (`url.rs`), charset decoding (`charset.rs`), feeds (`feed.rs`), transcripts (`transcript.rs`), YouTube watch extraction (`youtube.rs`), and resource salience indexing (`resources.rs`) |
 | `src/artifacts.rs` | Content-addressed `<state_dir>/artifacts/` store, magic-byte validation, disguised-HTML rejection, and `256 MiB` LRU eviction |
 | `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider HTTP adapters (`providers.rs`), and locked health/cooldown/pacing state (`state.rs`) |
 | `src/auth.rs` | 3-tier credential resolution (`env` -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), secret zeroization, and status reporting |
@@ -229,7 +229,7 @@ CLI / Library Call
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `06`) |
+| `docs/` | Milestone architecture specifications (`01` through `10`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---
@@ -406,10 +406,12 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 ### Non-HTML First-Class Formats
 
 - **Native Markdown (`text/markdown`)**: Strips leading YAML frontmatter in `clean`/`article` modes (promoting `title` to `# Heading`), resolves relative links and reference definitions outside fenced code blocks, strips inline HTML/MDX tags when emitting `--format text`, compacts whitespace, and applies fence-safe `--max-bytes` truncation.
+- **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, while encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
+- **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--format raw`.
 - **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Automatically converted into compact Markdown digests in `clean`/`article` modes (pass `--extract full` or `--format raw` for verbatim XML/JSON).
 - **YouTube watch pages**: Extracts title, channel, duration, description, and prioritized caption tracks directly from `ytInitialPlayerResponse` over Cronet without launching CEF.
 - **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Strips timing cues, metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
-- **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
+- **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/encrypted PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
 
 ### Extraction Modes and Context Controls
 
@@ -555,6 +557,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--scroll <N>` | `0..=20` *(default `0`)* | Progressive downward viewport scroll steps over CEF `v6-meta` or navigated CDP with quiet-window waits and stagnation early exit (rejects `--no-navigate`, `--render cronet`, `--stage`, and `--format raw`). |
 | `--render <MODE>` | `auto` *(default)*, `cef`, `cdp`, `cronet` | Aliases: `browser`/`render`/`js` (`cef`), `kitesurf`/`remote` (`cdp`), `network`/`fast`/`no-js`/`nojs` (`cronet`). |
 | `--no-navigate` | flag | Document-bound passive snapshot of an already-loaded loopback `ws://127.0.0.1\|localhost\|[::1]/.../devtools/page/<id>` tab (`--render cdp` required; optional positional `[URL]` asserts expected origin; emits `strategy: "cdp_attach"` and `status_code: 0`; never mutates layout, writes `site-cache.json`, or runs `Fetch.enable`/`Page.navigate`). |
+| `--no-cache` | flag | Bypass the strictly anonymous RFC 9111 HTTP pagination cache (`<state_dir>/page-cache/`, `64 MiB` LRU, conditional `304` revalidation). Cache is automatically disabled for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, and `private`/`no-store` responses. |
 | `--source <MODE>` | `auto` *(default)*, `negotiate`, `none` | Structured source and Markdown mirror policy. |
 | `--resources <POLICY>` | `none` *(default)*, `manifest`, `transcripts`, `diagrams`, `all` | Linked resource enrichment policy. |
 | `--tools <POLICY>` | `none` *(default)*, `manifest` | WebMCP tool indexing policy (`manifest` appends `## Page Tools (WebMCP)`). |
@@ -591,14 +594,15 @@ In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbe
 
 ### `pleb extract`
 
-Extract clean Markdown, plain text, or sanitized HTML offline from `stdin` (`-`, default) or a local file (`<INPUT>`) without initializing `~/.pleb`, touching Keychain, or spawning `daemon.sock`.
+Extract clean Markdown, plain text, or sanitized HTML offline from `stdin` (`-`, default) or a local file (`<INPUT>`)—supporting HTML, PDF, JSON/NDJSON, CSV/TSV, Markdown, feeds, and transcripts—without initializing `~/.pleb`, touching Keychain, or spawning `daemon.sock`.
 
 ```bash
 node dump-page.mjs | pleb extract --url https://docs.example.com/api --expand tabs --focus "rate limits"
 pleb extract ./snapshot.html --url https://docs.example.com/api --json
+pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (required `http://`/`https://` origin metadata, never fetched), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects binary inputs and magic headers with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML.
+Accepts `--url <URL>` (required `http://`/`https://` origin metadata, never fetched), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -650,8 +654,8 @@ pleb search --extra-snippets "cronet http2"
 ```bash
 pleb setup                  # Register `pleb mcp`, Claude Code WebFetch hook (--hooks redirect|fallback|none, default redirect), and skill (--target, --scope, --skip-skill, --remove, --dry-run)
 pleb hook claude-webfetch  # Claude Code WebFetch hook adapter (--mode redirect|fallback)
-pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch, pleb_search, pleb_crawl, pleb_map, pleb_status)
-pleb status                 # Binary, Cronet, CEF, daemon, state dir, search providers (--json supported)
+pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls + max_chars_per_url + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_status; recoverable >4 MiB frames)
+pleb status                 # Binary, Cronet, CEF, daemon, page cache, state dir, search providers (--json supported)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
 pleb daemon run             # Run daemon in foreground (auto-started on demand; honors --daemon-idle-timeout)
@@ -692,6 +696,7 @@ pleb skill install          # Write bundled SKILL.md into local agent skill dire
 | `data/` | `0o700` | Yes | Proxy-partitioned Cronet HTTP cache and cookies |
 | `cef-cache/` | `0o700` | Yes | Proxy-partitioned CEF browser profile/cache |
 | `artifacts/` | `0o700` / `0o600` | Yes | Content-addressed staged binaries (`256 MiB` LRU cap) |
+| `page-cache/`, `page-cache.lock`, `page-cache.gen` | `0o700` / `0o600` | Yes | Strictly anonymous RFC 9111 HTTP pagination cache (`64 MiB` LRU cap, single-record `.plebcache` with SHA-256 integrity) |
 | `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
 | `site-cache.json` | `0o600` | Yes | Learned per-host transport strategy cache |
 | `search-state.json` | `0o600` | Yes | Search provider cooldowns, burst timestamps, and monthly request counts |
@@ -725,7 +730,7 @@ When an error is a block or challenge, `"block_reason"` is included on `stderr` 
 
 ## JSON Output Schemas
 
-All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output structs (`src/fetch.rs`, `src/extract/resources.rs`, `src/search/mod.rs`, `src/crawl.rs`, and `src/main.rs`).
+All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output structs (`src/fetch/`, `src/extract/resources.rs`, `src/search/mod.rs`, `src/crawl.rs`, and `src/main.rs`).
 
 ### `FetchOutput` and `FetchMetadataOutput` (`pleb fetch --json`)
 
@@ -740,8 +745,8 @@ All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output
 | `content` | `string` | Extracted Markdown, text, HTML, or accessibility tree (`axtree`) (**omitted** with `--metadata-only`) |
 | `content_bytes` | `number` | Byte length of `content` (still populated with `--metadata-only`) |
 | `strategy` | `string` | Acquisition strategy (`cronet`, `reqwest`, `cef`, `cdp`, `cdp_attach`, `raw_source`, `markdown_mirror`, `markdown_negotiated`) |
-| `content_outcome` | `string` | Machine-readable completeness classification (`complete` or `incomplete_shell`) |
-| `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of the acquired source body prior to extraction/truncation |
+| `content_outcome` | `string` | Machine-readable completeness classification (`complete`, `incomplete_shell`, or `image_only_document`) |
+| `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of the acquired raw source bytes prior to decoding/extraction/truncation |
 | `escalated` | `boolean` | `true` when transport fell back to HTTP/1.1 or escalated from primary HTTP to CEF or CDP |
 | `truncated` | `boolean` | `true` when `--max-bytes` truncated output |
 | `next_offset` | `number` | Next continuation byte offset for `--offset` when `--max-bytes` stops before the end of the extracted document (**omitted** when complete or absent) |
@@ -766,6 +771,7 @@ Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimite
 | `title` | `string \| null` | Extracted document title if present |
 | `content` | `string` | Extracted content (**omitted** with `--metadata-only`) |
 | `content_bytes` | `number` | Byte length of `content` |
+| `content_outcome` | `string` | Machine-readable completeness classification (`complete`, `incomplete_shell`, or `image_only_document`) |
 | `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of raw input bytes prior to charset decode |
 | `truncated`, `next_offset?`, `timing_ms`, `warning?` | — | Same truncation/projection semantics as `FetchOutput` |
 | `resources`, `tools`, `ui_gates` | arrays | Indexed resources, declarative WebMCP tools, and UI gates (**omitted** when empty) |
@@ -812,7 +818,7 @@ Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimite
 
 ### `StatusJson`, `DaemonStatusJson`, and `SearchProviderStatus`
 
-- **`pleb status --json`** (`StatusJson`): `version` (`string`), `cronet_enabled` (`boolean`), `cef_renderer` (`{ status, path, found_protocol, expected_protocol }`), `cdp_renderer` (`{ configured, url, prefer_cdp, proxy_blocked, access, status_error }`), `daemon` (`DaemonStatusJson`), `state_dir` (`string`), `search_providers` (map of provider name to `SearchProviderStatus`), `agent_identity` (`AgentIdentityStatus`).
+- **`pleb status --json`** (`StatusJson`): `version` (`string`), `cronet_enabled` (`boolean`), `cef_renderer` (`{ status, path, found_protocol, expected_protocol }`), `cdp_renderer` (`{ configured, url, prefer_cdp, proxy_blocked, access, status_error }`), `daemon` (`DaemonStatusJson`), `state_dir` (`string`), `page_cache` (`{ entries, bytes }`), `search_providers` (map of provider name to `SearchProviderStatus`), `agent_identity` (`AgentIdentityStatus`).
 - **`pleb daemon status --json`** (`DaemonStatusJson`): `supported` (`boolean`), `running` (`boolean`), `pid` (`number | null`), `protocol_version` (`number | null`), `build_id` (`string | null`), `active_requests` (`number`), `cronet_slots` (`number`), `cef_renderers_alive` (`number`).
 - **`pleb auth status --json`** (`AuthStatusJson`): flattened top-level search provider keys (`brave`, `tavily`, `serper`, `exa`, `searxng` -> `SearchProviderStatus`), plus `agent_identity` (`web_bot_auth_enabled`, `jwk_configured`, `jwk_source`, `agent_configured`, `agent_source`, `keyid`, `status_error`) and `cdp_access` (`configured`, `client_id_configured`, `client_id_source`, `client_secret_configured`, `client_secret_source`, `host_configured`, `host_source`, `access_host`, `status_error`).
 
@@ -865,6 +871,7 @@ The milestone specifications in `docs/` record point-in-time design history (ear
 - [docs/07-ui-gated-disclosure-and-escalation.md](docs/07-ui-gated-disclosure-and-escalation.md) — Historical Milestone 7 design specification (UI-gated disclosure rescue, `ui_gates`, `pleb extract`, passive `--no-navigate`).
 - [docs/08-declarative-reveal-scroll-and-dataset-indexing.md](docs/08-declarative-reveal-scroll-and-dataset-indexing.md) — Milestone 8 design specification (declarative `--reveal`, bounded `--scroll`, passive XHR `Dataset` indexing, CEF `v6-meta`).
 - [docs/09-domain-pinned-storage-state-handoff.md](docs/09-domain-pinned-storage-state-handoff.md) — Milestone 9 design specification (domain-pinned `storageState.json` handoff, `AuthenticatedRuntime`, disposable CDP `BrowserContext` isolation).
+- [docs/10-document-completeness-cache-and-mcp-ergonomics.md](docs/10-document-completeness-cache-and-mcp-ergonomics.md) — Milestone 10 design specification (supervised native PDF + structured data extraction, strictly anonymous RFC 9111 HTTP pagination cache, MCP batch `pleb_fetch` + confined offline `pleb_extract`, and Linux CEF parity).
 
 ---
 

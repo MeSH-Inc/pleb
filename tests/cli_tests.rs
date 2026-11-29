@@ -522,6 +522,8 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
     assert_eq!(val["cdp_renderer"]["configured"], false);
     assert_eq!(val["cdp_renderer"]["prefer_cdp"], false);
     assert_eq!(val["agent_identity"]["jwk_configured"], false);
+    assert_eq!(val["page_cache"]["entries"], 0);
+    assert_eq!(val["page_cache"]["bytes"], 0);
 
     // README.md, README-FULL.md, llms.txt, and llms-full.txt must maintain canonical branding,
     // valid relative file links, valid heading anchors, and CLI/schema contract parity without retired identifiers.
@@ -825,6 +827,13 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--storage-state",
         "--cookie-domain",
         "--output-dir",
+        "--no-cache",
+        "page_cache",
+        "page-cache/",
+        "image_only_document",
+        "pleb_extract",
+        "max_chars_per_url",
+        "NDJSON",
     ] {
         assert!(
             readme_full.contains(required),
@@ -876,6 +885,12 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--storage-state",
         "--cookie-domain",
         "--output-dir",
+        "--no-cache",
+        "page_cache",
+        "image_only_document",
+        "pleb_extract",
+        "max_chars_per_url",
+        "NDJSON",
     ] {
         assert!(
             llms_full_txt.contains(required),
@@ -997,6 +1012,13 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--storage-state",
         "--cookie-domain",
         "--output-dir",
+        "--no-cache",
+        "page_cache",
+        "page-cache/",
+        "image_only_document",
+        "pleb_extract",
+        "max_chars_per_url",
+        "NDJSON",
     ] {
         assert!(
             skill_md.contains(required),

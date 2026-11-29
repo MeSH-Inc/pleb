@@ -28,11 +28,12 @@ See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-set
 pleb setup --hooks fallback
 pleb status
 
-# Fetch as clean Markdown (auto-escalates 403/JS shells to CEF/CDP when available)
+# Fetch as clean Markdown (auto-escalates 403/JS shells to CEF/CDP; extracts HTML, PDF, JSON/NDJSON/CSV, feeds, and transcripts)
 pleb fetch https://example.com
 pleb fetch --expand tabs --focus "rate limit retry" https://docs.example.com/api
+pleb fetch --section "Page 2" https://example.com/spec.pdf
 
-# Extract offline HTML from Playwright or stdin, passively snapshot an open loopback CDP tab, or hand off domain-pinned storageState.json
+# Extract offline HTML/PDF/JSON/CSV from Playwright or stdin, passively snapshot an open loopback CDP tab, or hand off domain-pinned storageState.json
 node dump-page.mjs | pleb extract --url https://docs.example.com/api --expand tabs --focus "rate limits"
 pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
 pleb fetch --storage-state ./auth.json --cookie-domain app.example.com https://app.example.com/dashboard
