@@ -5,7 +5,10 @@
 ## Install and Harness Setup
 
 ```bash
-# macOS arm64 or Linux with Chromium 154 Cronet (recommended for Chrome TLS/HTTP2/QUIC)
+# Homebrew — prebuilt Chromium 154 Cronet binary on macOS arm64 & Linux x86_64 (no Rust required)
+brew install MeSH-Inc/tap/pleb
+
+# Or build from a repository checkout with Chromium 154 Cronet
 ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
 cargo install --path . --features cronet --locked
 

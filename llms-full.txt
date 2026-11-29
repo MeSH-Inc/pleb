@@ -23,23 +23,29 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
 
 ## Installation Modes
 
-1. **Quick binary install (pure-Rust `reqwest`/`rustls` default, works anywhere without a repo checkout):**
+1. **Prebuilt Chromium 154 Cronet binary (recommended; no Rust toolchain required on macOS `arm64` & Linux `x86_64`):**
+   ```bash
+   brew install MeSH-Inc/tap/pleb
+   pleb setup
+   ```
+   Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.30` floor).
+2. **Quick source install from `crates.io` (pure-Rust `reqwest`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
    cargo install pleb
    pleb skill install
    ```
-2. **macOS Apple Silicon or Linux with Chromium 154 Cronet (requires a source checkout for `scripts/*.sh`):**
+3. **Repository checkout with Chromium 154 Cronet:**
    ```bash
    ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
    cargo install --path . --features cronet --locked
    ```
-   - **Linux note**: Cronet binaries link dynamically against `libcronet.so` with an `$ORIGIN` and repo `lib/linux_<arch>` rpath. If you move or install the binary elsewhere (such as `~/.cargo/bin/pleb`) and remove the checkout, copy `lib/linux_<arch>/libcronet.so` beside the binary or set `LD_LIBRARY_PATH`.
-3. **Optional local offscreen CEF renderer (`v6-meta`, requires a source checkout):**
+   - **Linux note**: Cronet binaries link dynamically against `libcronet.so` with an `$ORIGIN` rpath (release archives set `PLEB_RELEASE_RPATH=1` to omit the checkout path). Keep `libcronet.so` beside `pleb` when relocating so `$ORIGIN` resolves it for both `pleb` and its env-scrubbed PDF worker subprocess.
+4. **Optional local offscreen CEF renderer (`v6-meta`, bundled in release archives under `share/pleb/` or from a checkout):**
    ```bash
    bash scripts/install-cef-mac.sh --force     # macOS arm64 (~/.pleb/cef/pleb-renderer.app)
    bash scripts/install-cef-linux.sh --force   # Linux x86_64/aarch64 (Ozone headless when DISPLAY is unset)
    ```
-4. **Agent skill installer (`~/.agents`, `~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`):**
+5. **Agent skill installer (`~/.agents`, `~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`):**
    - From any installed binary: `pleb skill install [--dir <PATH>] [--force]`
    - From a source checkout (symlinks `skills/pleb`): `bash scripts/install-skill.sh`
 

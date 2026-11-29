@@ -99,6 +99,14 @@ Methodology notes:
 
 ### Building and Installing `pleb`
 
+**Recommended (prebuilt Chromium 154 Cronet, no Rust toolchain required):**
+
+- **Homebrew** (macOS Apple Silicon `arm64` and Linux `x86_64` install prebuilt Cronet archives directly; unsupported platforms fall back to building pure-Rust `reqwest` from source):
+  ```bash
+  brew install MeSH-Inc/tap/pleb
+  ```
+- **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` or `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz` (plus `.sha256`) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum, and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
+
 From `crates.io` (pure-Rust `reqwest` with `rustls` TLS fallback):
 
 ```bash
@@ -190,7 +198,7 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
 - **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz`.
-- **Homebrew tap template**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the pure-Rust `pleb` binary alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), and [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), printing `pleb skill install`, CEF, and Cronet source-build instructions in `caveats`.
+- **Homebrew tap formula**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the verified prebuilt Chromium 154 Cronet archives directly on macOS `arm64` and Linux `x86_64` (keeping `libcronet.so` beside `pleb` in `libexec` on Linux) alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), and `THIRD_PARTY_NOTICES.md`, falling back to a pure-Rust source build only on platforms without a prebuilt archive or `--HEAD`.
 - **Verification**: Check crate packaging contents before publishing with `cargo package --list`.
 
 ---

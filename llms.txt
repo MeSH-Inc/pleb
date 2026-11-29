@@ -16,9 +16,9 @@
 - [Cargo.toml](Cargo.toml): Crate manifest (`pleb`, default `reqwest` with cookies, optional `--features cronet`)
 - [AGENTS.md](AGENTS.md): Build rules, host binary sync, hermetic test isolation, and standing non-regression gates
 - [data/site-rules.json](data/site-rules.json): Bundled host rewrites and mandatory CEF overrides
-- [scripts/](scripts/): Cronet downloaders, CEF `v6-meta` installers, and skill install helper
-- [LICENSE](LICENSE): MIT license and `wickproject/wick` attribution
+- [scripts/](scripts/): Cronet downloaders, CEF `v6-meta` installers, release packager/smoke harness, and skill install helper
+- [LICENSE](LICENSE): MIT license and `wickproject/wick` attribution (`THIRD_PARTY_NOTICES.md` covers bundled Cronet notices)
 
 ## Optional
 
-- [docs/](docs/): Historical Milestone 1–11 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
+- [docs/](docs/): Historical Milestone 1–12 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
