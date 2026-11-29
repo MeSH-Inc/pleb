@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod classify;
+pub mod page_cache;
 pub mod robots;
 pub mod rules;
 pub mod source;
@@ -9,6 +10,9 @@ pub use classify::{
     classify_response, classify_response_with_context, classify_response_with_headers,
     classify_response_with_parsed, detect_challenge, detect_interstitial_challenge,
     detect_js_shell, parse_retry_after_secs, BlockReason, ResponseClassification,
+};
+pub use page_cache::{
+    PageCache, PageCacheKey, PageCacheLookup, PageCacheStats, PageCacheStoreInput,
 };
 pub use rules::{parent_domain, SiteRule, SiteRules};
 pub use source::{

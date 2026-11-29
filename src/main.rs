@@ -152,6 +152,9 @@ enum Command {
         /// Disable host rewrite rules (from site-rules.json) and forge raw-source rewrites
         #[arg(long)]
         no_rewrite: bool,
+        /// Bypass the local unauthenticated HTTP pagination cache (no reads, no writes)
+        #[arg(long)]
+        no_cache: bool,
         /// Strip image references from markdown output
         #[arg(long)]
         no_images: bool,
@@ -603,6 +606,7 @@ struct StatusJson {
     cdp_renderer: CdpStatusJson,
     daemon: DaemonStatusJson,
     state_dir: String,
+    page_cache: pleb::policy::PageCacheStats,
     search_providers: BTreeMap<String, SearchProviderStatus>,
     agent_identity: auth::AgentIdentityStatus,
 }
@@ -794,6 +798,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 auth::agent_identity_status_from_results(&all_creds, config.no_web_bot_auth);
             let cdp_access = auth::cdp_access_status_from_results(&all_creds);
             let cdp_renderer = build_cdp_status(&config, cdp_access);
+            let page_cache = pleb::policy::page_cache::page_cache_stats(&config.state_dir);
 
             if json {
                 let payload = StatusJson {
@@ -803,6 +808,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     cdp_renderer,
                     daemon: daemon_json,
                     state_dir: config.state_dir.display().to_string(),
+                    page_cache,
                     search_providers,
                     agent_identity,
                 };
@@ -839,6 +845,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 print_cdp_status(&cdp_renderer);
                 print_daemon_status(&daemon_json);
                 println!("State dir: {}", config.state_dir.display());
+                println!(
+                    "Page cache: {} entries ({} bytes)",
+                    page_cache.entries, page_cache.bytes
+                );
                 println!(
                     "Agent identity: {}",
                     format_agent_identity_summary(&agent_identity)
@@ -966,6 +976,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             wait_for_selector,
             respect_robots,
             no_rewrite,
+            no_cache,
             no_images,
             no_links,
             max_bytes,
@@ -1286,7 +1297,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 wait_for_selector,
                 respect_robots,
                 apply_rewrites: !no_rewrite,
-                no_cache: false,
+                no_cache,
             };
 
             if !batch_mode {
@@ -1376,10 +1387,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         if let Some(next_offset) = res.next_offset {
                             eprintln!("Next-Offset: {}", next_offset);
                         }
-                        eprintln!(
-                            "Status: {} | Strategy: {} | Time: {}ms\n",
-                            res.status_code, res.strategy, res.timing_ms
-                        );
+                        if res.cached {
+                            eprintln!(
+                                "Status: {} | Strategy: {} | Cached: true | Time: {}ms\n",
+                                res.status_code, res.strategy, res.timing_ms
+                            );
+                        } else {
+                            eprintln!(
+                                "Status: {} | Strategy: {} | Time: {}ms\n",
+                                res.status_code, res.strategy, res.timing_ms
+                            );
+                        }
                     }
                     if let Some(ref path) = output {
                         write_cli_output_file(

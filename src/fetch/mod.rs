@@ -759,6 +759,8 @@ async fn fetch_navigated(
         is_axtree,
         options.reveal,
         options.scroll_steps,
+        options.no_cache,
+        options.apply_rewrites && !ctx.is_authenticated(),
         authorized_origin.as_ref(),
     )
     .await?;
@@ -1042,6 +1044,8 @@ pub async fn fetch_html(
             false,
             crate::transport::RevealPolicy::None,
             0,
+            true,
+            apply_rewrites,
             authorized_origin.as_ref(),
         )
         .await?;

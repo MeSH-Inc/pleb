@@ -54,6 +54,7 @@ pub struct RuntimeConfig {
     pub cdp_url: Option<String>,
     pub cdp_timeout: Duration,
     pub prefer_cdp: bool,
+    pub allow_local_page_cache_for_tests: bool,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -78,6 +79,10 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("cdp_url", &redacted_cdp)
             .field("cdp_timeout", &self.cdp_timeout)
             .field("prefer_cdp", &self.prefer_cdp)
+            .field(
+                "allow_local_page_cache_for_tests",
+                &self.allow_local_page_cache_for_tests,
+            )
             .finish()
     }
 }
@@ -100,6 +105,7 @@ impl Default for RuntimeConfig {
             cdp_url: None,
             cdp_timeout: Duration::from_secs(60),
             prefer_cdp: false,
+            allow_local_page_cache_for_tests: false,
         }
     }
 }
@@ -263,6 +269,7 @@ pub struct RuntimeContext {
     pub cef: CefRenderer,
     pub rules: SiteRules,
     pub site_cache: SiteCache,
+    pub page_cache: crate::policy::PageCache,
     pub robots: RobotsCache,
     robots_client: Option<TransportClient>,
     auth_session: Option<Arc<AuthenticatedSession>>,
@@ -292,12 +299,14 @@ impl RuntimeContext {
         let robots_client =
             TransportClient::new_anonymous_cookieless(config.proxy.as_deref(), config.timeout)?;
 
+        let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
         Ok(Self {
             config,
             client,
             cef: CefRenderer::disabled(),
             rules: SiteRules::empty(),
             site_cache: SiteCache::disabled(),
+            page_cache,
             robots: RobotsCache::new(),
             robots_client: Some(robots_client),
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
@@ -369,6 +378,7 @@ impl RuntimeContext {
         .with_renderer_executable(config.cef_renderer_executable.clone());
         let rules = SiteRules::load(&config.state_dir);
         let site_cache = SiteCache::load(config.state_dir.join("site-cache.json"));
+        let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
         let robots = RobotsCache::new();
 
         Ok(Self {
@@ -377,6 +387,7 @@ impl RuntimeContext {
             cef,
             rules,
             site_cache,
+            page_cache,
             robots,
             robots_client: None,
             auth_session: None,
@@ -517,6 +528,7 @@ pub fn clear_state_dir(state_dir: &Path) -> Result<()> {
     }
     drop(lock_file);
 
+    crate::policy::page_cache::clear_page_cache(state_dir)?;
     crate::search::clear_search_state(state_dir)?;
     Ok(())
 }

@@ -268,6 +268,7 @@ fn tool_definitions() -> Value {
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
                     "no_rewrite": { "type": "boolean", "description": "Disable URL rewriting rules (default false)" },
+                    "no_cache": { "type": "boolean", "description": "Bypass the local unauthenticated HTTP pagination cache (default false)" },
                     "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" },
                     "tools": {
                         "type": "string",
@@ -404,6 +405,7 @@ async fn call_fetch(
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
     let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
     let no_rewrite = opt_bool(args, "no_rewrite")?.unwrap_or(false);
+    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
     let wait_for_selector = opt_nonempty_str(args, "wait_for_selector")?;
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(false);
@@ -504,6 +506,7 @@ async fn call_fetch(
         wait_for_selector,
         respect_robots,
         apply_rewrites: !no_rewrite,
+        no_cache,
         ..Default::default()
     };
 
@@ -522,10 +525,17 @@ async fn call_fetch(
                 lines.push(format!("Title: {title}"));
             }
             lines.push(format!("URL: {}", res.final_url));
-            lines.push(format!(
-                "Status: {} | Strategy: {} | Bytes: {} | Time: {}ms",
-                res.status_code, res.strategy, res.content_bytes, res.timing_ms
-            ));
+            if res.cached {
+                lines.push(format!(
+                    "Status: {} | Strategy: {} | Cached: true | Bytes: {} | Time: {}ms",
+                    res.status_code, res.strategy, res.content_bytes, res.timing_ms
+                ));
+            } else {
+                lines.push(format!(
+                    "Status: {} | Strategy: {} | Bytes: {} | Time: {}ms",
+                    res.status_code, res.strategy, res.content_bytes, res.timing_ms
+                ));
+            }
             if resources == ResourcePolicy::None && !has_stage_request {
                 if let Some(cue) = fetch::format_resource_cue_with_hint(
                     &res.resources,
