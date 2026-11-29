@@ -2677,10 +2677,10 @@ impl CdpSession {
     }
 }
 
-fn build_cdp_local_storage_seed_script(
+fn encode_origin_and_storage_entries(
     expected_origin: &str,
     entries: &[(String, SecretString)],
-) -> Result<String> {
+) -> Result<(String, String)> {
     let origin_json = serde_json::to_string(expected_origin)
         .map_err(|_| cdp_err(TransportErrorKind::LoadError, "failed to encode origin"))?;
     let pairs: Vec<(&str, &str)> = entries
@@ -2693,14 +2693,21 @@ fn build_cdp_local_storage_seed_script(
             "failed to encode localStorage",
         )
     })?;
+    Ok((origin_json, pairs_json))
+}
+
+fn build_cdp_local_storage_seed_script(
+    expected_origin: &str,
+    entries: &[(String, SecretString)],
+) -> Result<String> {
+    let (origin_json, pairs_json) = encode_origin_and_storage_entries(expected_origin, entries)?;
     Ok(format!(
         "(() => {{\
             if (window !== window.top) return;\
             if (location.origin !== {origin_json} || location.origin === 'null') return;\
             if (window.__plebLsSeeded) return;\
             window.__plebLsSeeded = true;\
-            const entries = {pairs_json};\
-            for (const [k, v] of entries) {{ window.localStorage.setItem(k, v); }}\
+            for (const [k, v] of {pairs_json}) {{ window.localStorage.setItem(k, v); }}\
         }})();"
     ))
 }
@@ -2709,24 +2716,12 @@ fn build_cdp_local_storage_verify_script(
     expected_origin: &str,
     entries: &[(String, SecretString)],
 ) -> Result<String> {
-    let origin_json = serde_json::to_string(expected_origin)
-        .map_err(|_| cdp_err(TransportErrorKind::LoadError, "failed to encode origin"))?;
-    let pairs: Vec<(&str, &str)> = entries
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let pairs_json = serde_json::to_string(&pairs).map_err(|_| {
-        cdp_err(
-            TransportErrorKind::LoadError,
-            "failed to encode localStorage",
-        )
-    })?;
+    let (origin_json, pairs_json) = encode_origin_and_storage_entries(expected_origin, entries)?;
     Ok(format!(
         "(() => {{\
             try {{\
                 if (window !== window.top || location.origin !== {origin_json}) return false;\
-                const entries = {pairs_json};\
-                for (const [k, v] of entries) {{\
+                for (const [k, v] of {pairs_json}) {{\
                     if (window.localStorage.getItem(k) !== v) return false;\
                 }}\
                 return true;\

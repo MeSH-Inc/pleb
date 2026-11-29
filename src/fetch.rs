@@ -1208,6 +1208,75 @@ struct SelectedSubresource {
     explicit: bool,
 }
 
+async fn fetch_single_subresource(
+    ctx: &RuntimeContext,
+    final_url: &url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
+    item: SelectedSubresource,
+    max_sub_bytes: usize,
+    respect_robots: bool,
+) -> Option<(SelectedSubresource, HttpResponse)> {
+    if respect_robots
+        && !ctx
+            .robots
+            .is_allowed(ctx.robots_client(), item.url.as_str())
+            .await
+    {
+        return None;
+    }
+    let req_opts = RequestHeaderOptions {
+        accept_markdown: false,
+        referer: compute_safe_referer(final_url, &item.url),
+        subresource_dest: Some(match item.kind {
+            ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
+            _ => SubresourceDest::Asset,
+        }),
+        ..Default::default()
+    };
+    match execute_ctx_http_get(
+        ctx,
+        &ctx.client,
+        item.url.as_str(),
+        ctx.config.timeout,
+        max_sub_bytes,
+        &req_opts,
+        RequestPurpose::Subresource,
+        authorized_origin,
+    )
+    .await
+    {
+        Ok(resp) if resp.status < 400 => Some((item, resp)),
+        Ok(resp) => {
+            if ctx.is_authenticated() {
+                tracing::debug!(
+                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                    status = resp.status,
+                    "skipping authenticated subresource"
+                );
+            } else {
+                tracing::debug!(
+                    "Skipping subresource {} with HTTP {}",
+                    item.url,
+                    resp.status
+                );
+            }
+            None
+        }
+        Err(err) => {
+            if ctx.is_authenticated() {
+                tracing::debug!(
+                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
+                    kind = ?transport_error_kind(&err),
+                    "skipping authenticated subresource on transport error"
+                );
+            } else {
+                tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
+            }
+            None
+        }
+    }
+}
+
 async fn enrich_document_resources(
     ctx: &RuntimeContext,
     final_url: &url::Url,
@@ -1338,65 +1407,27 @@ async fn enrich_document_resources(
     let fetched: Vec<Option<(SelectedSubresource, HttpResponse)>> = if ctx.is_authenticated() {
         let mut results = Vec::with_capacity(selected.len());
         for item in selected {
-            if respect_robots
-                && !ctx
-                    .robots
-                    .is_allowed(ctx.robots_client(), item.url.as_str())
-                    .await
-            {
-                results.push(None);
-                continue;
-            }
-            let req_opts = RequestHeaderOptions {
-                accept_markdown: false,
-                referer: compute_safe_referer(final_url, &item.url),
-                subresource_dest: Some(match item.kind {
-                    ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
-                    _ => SubresourceDest::Asset,
-                }),
-                ..Default::default()
-            };
-            match execute_ctx_http_get(
-                ctx,
-                &ctx.client,
-                item.url.as_str(),
-                ctx.config.timeout,
-                max_sub_bytes,
-                &req_opts,
-                RequestPurpose::Subresource,
-                authorized_origin,
-            )
-            .await
-            {
-                Ok(resp) if resp.status < 400 => results.push(Some((item, resp))),
-                Ok(resp) => {
-                    tracing::debug!(
-                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
-                        status = resp.status,
-                        "skipping authenticated subresource"
-                    );
-                    results.push(None);
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
-                        kind = ?transport_error_kind(&err),
-                        "skipping authenticated subresource on transport error"
-                    );
-                    results.push(None);
-                }
-            }
+            results.push(
+                fetch_single_subresource(
+                    ctx,
+                    final_url,
+                    authorized_origin,
+                    item,
+                    max_sub_bytes,
+                    respect_robots,
+                )
+                .await,
+            );
         }
         results
     } else {
-        let mut subresource_signer: Option<Arc<crate::transport::web_bot_auth::WebBotAuthSigner>> =
-            None;
+        // Pre-warm signer cache once so invalid Web Bot Auth config fails loud.
         for item in &selected {
-            if let Some(signer) = ctx
+            if ctx
                 .web_bot_auth_signer_for_url(&item.url)
                 .map_err(FetchError::Transport)?
+                .is_some()
             {
-                subresource_signer = Some(signer);
                 break;
             }
         }
@@ -1410,50 +1441,17 @@ async fn enrich_document_resources(
                     .map(str::to_ascii_lowercase)
                     .unwrap_or_default();
                 let sem = host_semaphore(&host_sems, host_key);
-                let signer = subresource_signer.clone();
                 async move {
                     let _permit = sem.acquire_owned().await.ok()?;
-                    if respect_robots
-                        && !ctx
-                            .robots
-                            .is_allowed(ctx.robots_client(), item.url.as_str())
-                            .await
-                    {
-                        return None;
-                    }
-                    let req_opts = RequestHeaderOptions {
-                        accept_markdown: false,
-                        referer: compute_safe_referer(final_url, &item.url),
-                        subresource_dest: Some(match item.kind {
-                            ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
-                            _ => SubresourceDest::Asset,
-                        }),
-                        ..Default::default()
-                    };
-                    match execute_signed_get(
-                        &ctx.client,
-                        item.url.as_str(),
-                        ctx.config.timeout,
+                    fetch_single_subresource(
+                        ctx,
+                        final_url,
+                        authorized_origin,
+                        item,
                         max_sub_bytes,
-                        &req_opts,
-                        signer.as_deref(),
+                        respect_robots,
                     )
                     .await
-                    {
-                        Ok(resp) if resp.status < 400 => Some((item, resp)),
-                        Ok(resp) => {
-                            tracing::debug!(
-                                "Skipping subresource {} with HTTP {}",
-                                item.url,
-                                resp.status
-                            );
-                            None
-                        }
-                        Err(err) => {
-                            tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
-                            None
-                        }
-                    }
                 }
             })
             .collect();

@@ -223,6 +223,70 @@ fn safe_hop_referer(referer: Option<&str>, next_url: &Url) -> Option<String> {
     Some(raw.to_string())
 }
 
+fn resolve_hop_redirect(
+    resp: &HttpResponse,
+    origin_url: &Url,
+    current_url: &Url,
+    hop: usize,
+    forbid_downgrade_and_userinfo: bool,
+) -> Result<Option<Url>> {
+    if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(raw_loc) = resp
+        .location_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let next_url = current_url.join(raw_loc).map_err(|_| {
+        anyhow::Error::new(TransportError::new(
+            TransportErrorKind::RedirectBlocked,
+            "blocked malformed redirect location",
+        ))
+    })?;
+    if forbid_downgrade_and_userinfo {
+        if !next_url.username().is_empty() || next_url.password().is_some() {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "blocked redirect containing URL userinfo",
+            )));
+        }
+        if (origin_url.scheme() == "https" || current_url.scheme() == "https")
+            && next_url.scheme() != "https"
+        {
+            return Err(anyhow::Error::new(TransportError::new(
+                TransportErrorKind::RedirectBlocked,
+                "blocked https-to-http redirect downgrade",
+            )));
+        }
+    }
+    if !crate::policy::is_safe_redirect_url(origin_url, &next_url)
+        || !crate::policy::is_safe_redirect_url(current_url, &next_url)
+    {
+        let target_desc = if forbid_downgrade_and_userinfo {
+            crate::auth::storage_state::CanonicalOrigin::from_url(&next_url)
+                .map(|o| o.serialized())
+                .unwrap_or_else(|_| "disallowed-target".to_string())
+        } else {
+            next_url.to_string()
+        };
+        return Err(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::RedirectBlocked,
+            format!("blocked unsafe redirect to {target_desc}"),
+        )));
+    }
+    if hop == MAX_SIGNED_REDIRECT_HOPS {
+        return Err(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::LoadError,
+            format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
+        )));
+    }
+    Ok(Some(next_url))
+}
+
 pub async fn execute_signed_get(
     client: &TransportClient,
     url: &str,
@@ -267,36 +331,10 @@ pub async fn execute_signed_get(
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
 
-        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(raw_loc) = resp
-                .location_header
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let next_url = current_url.join(raw_loc).map_err(|_| {
-                    anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        "blocked malformed redirect location",
-                    ))
-                })?;
-                if !crate::policy::is_safe_redirect_url(&origin_url, &next_url)
-                    || !crate::policy::is_safe_redirect_url(&current_url, &next_url)
-                {
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        format!("blocked unsafe redirect to {next_url}"),
-                    )));
-                }
-                if hop == MAX_SIGNED_REDIRECT_HOPS {
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::LoadError,
-                        format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
-                    )));
-                }
-                current_url = next_url;
-                continue;
-            }
+        if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
+        {
+            current_url = next_url;
+            continue;
         }
 
         return Ok(resp);
@@ -432,53 +470,9 @@ pub async fn execute_guarded_get(
             }
         }
 
-        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(raw_loc) = resp
-                .location_header
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let next_url = current_url.join(raw_loc).map_err(|_| {
-                    anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        "blocked malformed redirect location",
-                    ))
-                })?;
-                if !next_url.username().is_empty() || next_url.password().is_some() {
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        "blocked redirect containing URL userinfo",
-                    )));
-                }
-                if (origin_url.scheme() == "https" || current_url.scheme() == "https")
-                    && next_url.scheme() != "https"
-                {
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        "blocked https-to-http redirect downgrade",
-                    )));
-                }
-                if !crate::policy::is_safe_redirect_url(&origin_url, &next_url)
-                    || !crate::policy::is_safe_redirect_url(&current_url, &next_url)
-                {
-                    let safe_target = CanonicalOrigin::from_url(&next_url)
-                        .map(|o| o.serialized())
-                        .unwrap_or_else(|_| "disallowed-target".to_string());
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::RedirectBlocked,
-                        format!("blocked unsafe redirect to {safe_target}"),
-                    )));
-                }
-                if hop == MAX_SIGNED_REDIRECT_HOPS {
-                    return Err(anyhow::Error::new(TransportError::new(
-                        TransportErrorKind::LoadError,
-                        format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
-                    )));
-                }
-                current_url = next_url;
-                continue;
-            }
+        if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, true)? {
+            current_url = next_url;
+            continue;
         }
 
         return Ok(resp);

@@ -385,11 +385,9 @@ impl TransportClient {
     ) -> Result<Self> {
         let no_redirect_client =
             build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?;
-        let inner =
-            build_reqwest_client(proxy, reqwest::redirect::Policy::none(), http1_only, false)?;
         Ok(Self {
             backend: TransportBackend::Reqwest {
-                inner,
+                inner: no_redirect_client.clone(),
                 no_redirect_client,
             },
             default_timeout: timeout,
