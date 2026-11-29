@@ -1071,7 +1071,60 @@ function runReveal(setupFn, cfg) {
         throw new Error('tab panels not captured: ' + JSON.stringify(res));
     }
 
-    // 3. Path mutation aborts cleanly with warning.
+    // 3. Multi-tablist synchronized container scoping (Docusaurus pattern): each tablist resolves its own tightest container, not the whole article.
+    let syncVal = 'npm';
+    const makeSyncGroup = (npmCmd, yarnCmd) => {
+        const panel = {
+            nodeType: 1, tagName: 'DIV',
+            get outerHTML() { return '<div role="tabpanel"><p>' + (syncVal === 'npm' ? npmCmd : yarnCmd) + '</p></div>'; },
+            getAttribute: (k) => k === 'role' ? 'tabpanel' : null,
+            hasAttribute: () => false,
+            getBoundingClientRect: () => ({ width: 400, height: 60 }),
+        };
+        const tNpm = mkBtn('npm', { role: 'tab', 'aria-selected': 'true' },
+            (sel, self) => (sel === 'main' ? self : null),
+            () => { syncVal = 'npm'; });
+        const tYarn = mkBtn('yarn', { role: 'tab', 'aria-selected': 'false' },
+            (sel, self) => (sel === 'main' ? self : null),
+            () => { syncVal = 'yarn'; });
+        const container = {
+            nodeType: 1,
+            querySelector: (s) => s === '[role="tabpanel"]' ? panel : null,
+            querySelectorAll: (s) => s === '[role="tabpanel"]' ? [panel] : [],
+        };
+        const tl = {
+            nodeType: 1,
+            parentElement: container,
+            querySelectorAll: () => [tNpm, tYarn],
+            closest: () => null,
+            getAttribute: () => null,
+            hasAttribute: () => false,
+            getBoundingClientRect: () => ({ width: 200, height: 40 }),
+        };
+        return { tl, panel, container };
+    };
+    const g1 = makeSyncGroup('npm init', 'yarn create');
+    const g2 = makeSyncGroup('npm test', 'yarn test');
+    const articleParent = {
+        nodeType: 1,
+        querySelector: (s) => s === '[role="tabpanel"]' ? g1.panel : null,
+        querySelectorAll: (s) => s === '[role="tabpanel"]' ? [g1.panel, g2.panel] : [],
+    };
+    g1.container.parentElement = articleParent;
+    g2.container.parentElement = articleParent;
+    const syncRes = await runReveal((sb) => {
+        sb.document.querySelectorAll = (sel) => {
+            if (sel.includes('main')) return [{ nodeType: 1, contains: () => true }];
+            if (sel === '[role="tablist"]') return [g1.tl, g2.tl];
+            return [];
+        };
+    }, { mode: 'tabs', scrollSteps: 0, budgetMs: 3000 });
+    if (!syncRes.revealed_panels.some(p => p.html.includes('yarn create'))
+        || !syncRes.revealed_panels.some(p => p.html.includes('yarn test'))) {
+        throw new Error('synchronized multi-tablist scoping failed: ' + JSON.stringify(syncRes));
+    }
+
+    // 4. Path mutation aborts cleanly with warning.
     const navTab = mkBtn('Pricing', { role: 'tab', 'aria-selected': 'false' },
         (sel, self) => (sel === 'main' ? self : null),
         () => {});

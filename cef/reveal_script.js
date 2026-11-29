@@ -390,6 +390,18 @@ async function __plebRevealAndScroll(cfg) {
     return map;
   }
 
+  function findTablistScope(tl) {
+    var cur = tl && tl.parentElement ? tl.parentElement : null;
+    for (var depth = 0; cur && depth < 4; depth++) {
+      if (cur === document.body || cur === document.documentElement) break;
+      if (typeof cur.querySelector === "function" && cur.querySelector('[role="tabpanel"]')) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return (tl && tl.parentElement) || document.body || document.documentElement;
+  }
+
   function findChangedVisibleTabpanel(scopeRoot, prevHtmls) {
     var root = scopeRoot || document.body || document.documentElement;
     if (!root || !root.querySelectorAll) return null;
@@ -432,7 +444,7 @@ async function __plebRevealAndScroll(cfg) {
       }
       if (toClick.length === 0) continue;
 
-      var scopeRoot = (tl.parentElement && tl.parentElement.parentElement) || tl.parentElement || document.body;
+      var scopeRoot = findTablistScope(tl);
       var tlMeta = nearestSectionHeading(tl);
 
       if (activeTab) {

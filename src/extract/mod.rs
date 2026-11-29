@@ -455,7 +455,15 @@ pub fn merge_revealed_panels(
             continue;
         }
 
-        let heading = format!("{kind_prefix}: {clean_label}");
+        let clean_section = snap
+            .section_heading
+            .as_deref()
+            .and_then(ui_gates::sanitize_cue_label_pub)
+            .filter(|s| !s.eq_ignore_ascii_case(&clean_label));
+        let heading = match clean_section {
+            Some(sec) => format!("{kind_prefix}: {clean_label} — {sec}"),
+            None => format!("{kind_prefix}: {clean_label}"),
+        };
         let level = usize::from(snap.heading_level.clamp(2, 6));
         match format {
             OutputFormat::Markdown => {
