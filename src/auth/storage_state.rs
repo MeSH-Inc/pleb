@@ -1636,28 +1636,11 @@ fn parse_month_name(token: &str) -> Option<u32> {
 
 /// Howard Hinnant's civil-from-date algorithm returning days since 1970-01-01.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day > max_day {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
+    let days = crate::search::days_from_civil(year, month, day);
+    (crate::search::civil_from_days(days) == (year, month, day)).then_some(days)
 }
 
 trait SerdeCategoryMessage {

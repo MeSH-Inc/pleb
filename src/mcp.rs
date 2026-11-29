@@ -630,26 +630,7 @@ async fn call_fetch(
             "'expand' cannot be combined with format 'axtree'",
         ));
     }
-    if focus.is_some() && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
-        return Err(RpcError::invalid_params(
-            "'focus' is only supported with format 'markdown' or 'text'",
-        ));
-    }
-    if section.is_some() && focus.is_some() {
-        return Err(RpcError::invalid_params(
-            "'section' cannot be combined with 'focus'",
-        ));
-    }
-    if offset > 0 && focus.is_some() {
-        return Err(RpcError::invalid_params(
-            "'offset' cannot be combined with 'focus'",
-        ));
-    }
-    if section.is_some() && format != OutputFormat::Markdown {
-        return Err(RpcError::invalid_params(
-            "'section' is only supported with format 'markdown'",
-        ));
-    }
+    validate_extract_projection_params(format, focus.is_some(), section.is_some(), offset)?;
 
     let has_stage_request = !stage_resources.is_empty();
 
@@ -785,24 +766,13 @@ async fn call_fetch(
                 lines.push(format!("Title: {title}"));
             }
             lines.push(format!("URL: {}", res.final_url));
-            if res.cached {
-                lines.push(format!(
-                    "Status: {} | Strategy: {} | Cached: true | Bytes: {} | Time: {}ms",
-                    res.status_code, res.strategy, res.content_bytes, res.timing_ms
-                ));
-            } else {
-                lines.push(format!(
-                    "Status: {} | Strategy: {} | Bytes: {} | Time: {}ms",
-                    res.status_code, res.strategy, res.content_bytes, res.timing_ms
-                ));
-            }
+            let cached_part = if res.cached { " | Cached: true" } else { "" };
+            lines.push(format!(
+                "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms",
+                res.status_code, res.strategy, cached_part, res.content_bytes, res.timing_ms
+            ));
             if res.content_outcome != ContentOutcome::Complete {
-                let outcome_str = match res.content_outcome {
-                    ContentOutcome::Complete => "complete",
-                    ContentOutcome::IncompleteShell => "incomplete_shell",
-                    ContentOutcome::ImageOnlyDocument => "image_only_document",
-                };
-                lines.push(format!("Content-Outcome: {outcome_str}"));
+                lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
             }
             if resources == ResourcePolicy::None && !has_stage_request {
                 if let Some(cue) = fetch::format_resource_cue_with_hint(
@@ -1031,26 +1001,7 @@ async fn call_extract(
     let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
     let explicit_ct = opt_nonempty_str(args, "content_type")?;
 
-    if focus.is_some() && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
-        return Err(RpcError::invalid_params(
-            "'focus' is only supported with format 'markdown' or 'text'",
-        ));
-    }
-    if section.is_some() && focus.is_some() {
-        return Err(RpcError::invalid_params(
-            "'section' cannot be combined with 'focus'",
-        ));
-    }
-    if offset > 0 && focus.is_some() {
-        return Err(RpcError::invalid_params(
-            "'offset' cannot be combined with 'focus'",
-        ));
-    }
-    if section.is_some() && format != OutputFormat::Markdown {
-        return Err(RpcError::invalid_params(
-            "'section' is only supported with format 'markdown'",
-        ));
-    }
+    validate_extract_projection_params(format, focus.is_some(), section.is_some(), offset)?;
 
     let (raw_bytes, inferred_ext): (Vec<u8>, Option<String>) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
@@ -1073,19 +1024,9 @@ async fn call_extract(
         (bytes, ext)
     };
 
-    let mut content_type = explicit_ct.unwrap_or_else(|| {
-        infer_mcp_extract_content_type(inferred_ext.as_deref(), parsed_url.path()).to_string()
+    let initial_content_type = explicit_ct.unwrap_or_else(|| {
+        fetch::infer_offline_content_type(inferred_ext.as_deref(), parsed_url.path()).to_string()
     });
-    let declared_html = matches!(
-        crate::extract::extract_mime(Some(&content_type)).as_deref(),
-        Some("text/html" | "application/xhtml+xml")
-    );
-    let sniffed_html = crate::extract::has_positive_html_prefix(&raw_bytes);
-    if sniffed_html && !declared_html {
-        content_type = "text/html; charset=utf-8".to_string();
-    }
-
-    let acquired_sha256 = fetch::sha256_hex(&raw_bytes);
     let extract_opts = ExtractOptions {
         format,
         mode,
@@ -1098,77 +1039,39 @@ async fn call_extract(
         offset,
     };
 
-    let (doc, content_outcome) = if !declared_html
-        && !sniffed_html
-        && crate::extract::is_verified_pdf_payload(
-            Some(&content_type),
-            parsed_url.path(),
-            &raw_bytes,
-        ) {
-        match crate::extract::pdf::extract_pdf_supervised(
-            &raw_bytes,
-            &extract_opts,
-            ctx.config.pdf_worker_executable.as_deref(),
-        )
-        .await
-        {
-            Ok(pdf_res) => (pdf_res.document, pdf_res.content_outcome),
-            Err(worker_err) => {
-                let reason = worker_err.into_unsupported_reason();
-                return Ok(tool_error(json!({
-                    "error": format!("unsupported content ({reason}, application/pdf) ({} bytes)", raw_bytes.len()),
-                    "kind": "unsupported_content_type",
-                    "exit_code": 5,
-                })));
-            }
-        }
-    } else {
-        if let Some(detected_mime) = crate::extract::detect_binary_content_with_magic_sniff(
-            Some(&content_type),
-            &raw_bytes,
-            true,
-        ) {
+    let offline = match fetch::extract_offline_bytes(
+        &raw_bytes,
+        &parsed_url,
+        initial_content_type,
+        &extract_opts,
+        resources == ResourcePolicy::Manifest,
+        tools == crate::policy::ToolPolicy::Manifest,
+        ctx.config.pdf_worker_executable.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
             return Ok(tool_error(json!({
-                "error": format!(
-                    "unsupported binary content ({}) in offline extract ({} bytes)",
-                    detected_mime.as_deref().unwrap_or("binary"),
-                    raw_bytes.len()
-                ),
+                "error": error,
                 "kind": "unsupported_content_type",
                 "exit_code": 5,
             })));
         }
-
-        let initial_opts = ExtractOptions {
-            max_bytes: None,
-            focus: None,
-            section: None,
-            offset: 0,
-            ..extract_opts.clone()
-        };
-        let mut doc = match crate::extract::extract_document_bytes(
-            &raw_bytes,
-            &parsed_url,
-            Some(&content_type),
-            &initial_opts,
-        ) {
-            Ok(doc) => doc,
-            Err(err) => {
-                return Ok(tool_error(json!({
-                    "error": err.to_string(),
-                    "kind": "extract_error",
-                    "exit_code": 1,
-                })));
-            }
-        };
-        crate::extract::finalize_extracted_document(
-            &mut doc,
-            &extract_opts,
-            resources == ResourcePolicy::Manifest,
-            tools == crate::policy::ToolPolicy::Manifest,
-        );
-        (doc, ContentOutcome::Complete)
+        Err(fetch::OfflineExtractError::Extract(err)) => {
+            return Ok(tool_error(json!({
+                "error": err.to_string(),
+                "kind": "extract_error",
+                "exit_code": 1,
+            })));
+        }
     };
+    let fetch::OfflineExtractResult {
+        document: doc,
+        content_type,
+        content_outcome,
+        acquired_sha256,
+    } = offline;
 
     let mut lines = Vec::new();
     if let Some(ref title) = doc.title {
@@ -1181,12 +1084,7 @@ async fn call_extract(
         acquired_sha256
     ));
     if content_outcome != ContentOutcome::Complete {
-        let outcome_str = match content_outcome {
-            ContentOutcome::Complete => "complete",
-            ContentOutcome::IncompleteShell => "incomplete_shell",
-            ContentOutcome::ImageOnlyDocument => "image_only_document",
-        };
-        lines.push(format!("Content-Outcome: {outcome_str}"));
+        lines.push(format!("Content-Outcome: {}", content_outcome.as_str()));
     }
     if let Some(ref warning) = doc.warning {
         lines.push(format!("Warning: {warning}"));
@@ -1202,21 +1100,33 @@ async fn call_extract(
     Ok(tool_ok(text))
 }
 
-fn infer_mcp_extract_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
-    match ext {
-        Some("pdf") => return "application/pdf",
-        Some("json") => return "application/json",
-        Some("ndjson" | "jsonl") => return "application/x-ndjson",
-        Some("csv") => return "text/csv",
-        Some("tsv") => return "text/tab-separated-values",
-        Some("md" | "markdown") => return "text/markdown; charset=utf-8",
-        Some("txt") => return "text/plain; charset=utf-8",
-        _ => {}
+fn validate_extract_projection_params(
+    format: OutputFormat,
+    has_focus: bool,
+    has_section: bool,
+    offset: usize,
+) -> std::result::Result<(), RpcError> {
+    if has_focus && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
+        return Err(RpcError::invalid_params(
+            "'focus' is only supported with format 'markdown' or 'text'",
+        ));
     }
-    if crate::extract::url_path_ends_with_pdf(url_path) {
-        return "application/pdf";
+    if has_section && has_focus {
+        return Err(RpcError::invalid_params(
+            "'section' cannot be combined with 'focus'",
+        ));
     }
-    "text/html; charset=utf-8"
+    if offset > 0 && has_focus {
+        return Err(RpcError::invalid_params(
+            "'offset' cannot be combined with 'focus'",
+        ));
+    }
+    if has_section && format != OutputFormat::Markdown {
+        return Err(RpcError::invalid_params(
+            "'section' is only supported with format 'markdown'",
+        ));
+    }
+    Ok(())
 }
 
 fn artifact_read_limit(explicit_ct: Option<&str>, ext: Option<&str>) -> usize {

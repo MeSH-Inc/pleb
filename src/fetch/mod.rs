@@ -222,6 +222,123 @@ pub enum ContentOutcome {
     ImageOnlyDocument,
 }
 
+impl ContentOutcome {
+    /// Returns the canonical snake_case string name for this outcome.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::IncompleteShell => "incomplete_shell",
+            Self::ImageOnlyDocument => "image_only_document",
+        }
+    }
+}
+
+/// Infer an offline extraction MIME type from a lowercase file extension or URL path.
+pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
+    match ext {
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("ndjson" | "jsonl") => "application/x-ndjson",
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
+        Some("md" | "markdown") => "text/markdown; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ if extract::url_path_ends_with_pdf(url_path) => "application/pdf",
+        _ => "text/html; charset=utf-8",
+    }
+}
+
+/// Result of offline byte extraction shared by `pleb extract` and MCP `pleb_extract`.
+pub struct OfflineExtractResult {
+    pub document: extract::ExtractedDocument,
+    pub content_type: String,
+    pub content_outcome: ContentOutcome,
+    pub acquired_sha256: String,
+}
+
+/// Typed failure from offline byte extraction.
+pub enum OfflineExtractError {
+    UnsupportedContent(String),
+    Extract(anyhow::Error),
+}
+
+/// Run the canonical §5.1 offline extraction pipeline (HTML/PDF/data/binary guard + projection).
+pub async fn extract_offline_bytes(
+    raw_bytes: &[u8],
+    parsed_url: &url::Url,
+    initial_content_type: String,
+    extract_opts: &ExtractOptions,
+    include_resource_manifest: bool,
+    include_tool_manifest: bool,
+    pdf_worker_executable: Option<&std::path::Path>,
+) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    let mut content_type = initial_content_type;
+    let declared_html = matches!(
+        extract::extract_mime(Some(&content_type)).as_deref(),
+        Some("text/html" | "application/xhtml+xml")
+    );
+    let sniffed_html = extract::has_positive_html_prefix(raw_bytes);
+    if sniffed_html && !declared_html {
+        content_type = "text/html; charset=utf-8".to_string();
+    }
+    let acquired_sha256 = sha256_hex(raw_bytes);
+
+    let (document, content_outcome) = if !declared_html
+        && !sniffed_html
+        && extract::is_verified_pdf_payload(Some(&content_type), parsed_url.path(), raw_bytes)
+    {
+        let pdf_res =
+            extract::pdf::extract_pdf_supervised(raw_bytes, extract_opts, pdf_worker_executable)
+                .await
+                .map_err(|worker_err| {
+                    let reason = worker_err.into_unsupported_reason();
+                    OfflineExtractError::UnsupportedContent(format!(
+                "unsupported content ({reason}, application/pdf) in offline extract ({} bytes)",
+                raw_bytes.len()
+            ))
+                })?;
+        (pdf_res.document, pdf_res.content_outcome)
+    } else {
+        if let Some(detected_mime) =
+            extract::detect_binary_content_with_magic_sniff(Some(&content_type), raw_bytes, true)
+        {
+            return Err(OfflineExtractError::UnsupportedContent(format!(
+                "unsupported binary content ({}) in offline extract ({} bytes)",
+                detected_mime.as_deref().unwrap_or("binary"),
+                raw_bytes.len()
+            )));
+        }
+        let initial_opts = ExtractOptions {
+            max_bytes: None,
+            focus: None,
+            section: None,
+            offset: 0,
+            ..extract_opts.clone()
+        };
+        let mut doc = extract::extract_document_bytes(
+            raw_bytes,
+            parsed_url,
+            Some(&content_type),
+            &initial_opts,
+        )
+        .map_err(OfflineExtractError::Extract)?;
+        extract::finalize_extracted_document(
+            &mut doc,
+            extract_opts,
+            include_resource_manifest,
+            include_tool_manifest,
+        );
+        (doc, ContentOutcome::Complete)
+    };
+
+    Ok(OfflineExtractResult {
+        document,
+        content_type,
+        content_outcome,
+        acquired_sha256,
+    })
+}
+
 /// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);

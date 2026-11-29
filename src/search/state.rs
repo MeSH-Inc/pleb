@@ -137,55 +137,7 @@ pub fn parse_retry_after(header_value: &str, now_secs: u64) -> Option<u64> {
         return Some(secs.clamp(5, 300));
     }
 
-    // RFC 9110 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
-        return None;
-    }
-    if !parts[0].ends_with(',') {
-        return None;
-    }
-    let day: u32 = parts[1].parse().ok()?;
-    let month: u32 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    if parts[3].len() != 4 {
-        return None;
-    }
-    let year: i64 = parts[3].parse().ok()?;
-    if year < 1970 {
-        return None;
-    }
-    let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3 {
-        return None;
-    }
-    let hour: u64 = hms[0].parse().ok()?;
-    let min: u64 = hms[1].parse().ok()?;
-    let sec: u64 = hms[2].parse().ok()?;
-    if hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    if days < 0 || civil_from_days(days) != (year, month, day) {
-        return None;
-    }
-    let target_secs = (days as u64)
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + min * 60 + sec.min(59))?;
+    let target_secs = crate::policy::page_cache::parse_http_date_unix(trimmed)?;
     let delta = target_secs.saturating_sub(now_secs);
     Some(delta.clamp(5, 300))
 }
