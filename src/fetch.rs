@@ -2610,13 +2610,53 @@ async fn acquire_via_cdp(
         .config
         .max_response_bytes
         .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+    let auth_seed = if let Some(session) = ctx.auth_session() {
+        let parsed = url::Url::parse(url).map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let jar = session
+            .jar
+            .lock()
+            .map_err(|_| FetchError::Transport(anyhow::anyhow!("cookie jar lock poisoned")))?;
+        let authorized_origin = jar
+            .pin()
+            .validate_target_url(&parsed)
+            .map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let now = crate::auth::storage_state::now_unix_secs();
+        jar.ensure_usable_for_cdp(&authorized_origin, now)
+            .map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let local_storage = jar
+            .local_storage_for(&authorized_origin)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.name.clone(),
+                            crate::auth::SecretString::new(e.value.as_str()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Arc::new(crate::transport::cdp::CdpAuthSeed {
+            pin: jar.pin().clone(),
+            cookies: jar.cdp_cookies(now),
+            authorized_origin,
+            local_storage,
+        }))
+    } else {
+        None
+    };
+    let allow_local_targets = auth_seed
+        .as_deref()
+        .is_some_and(|seed| seed.pin.is_localhost());
     let opts = CdpRenderOptions {
         wait_for_selector: wait_for_selector.map(|s| s.to_string()),
         capture_axtree,
         max_response_bytes: max_bytes,
-        allow_local_targets: false,
+        allow_local_targets,
         reveal,
         scroll_steps,
+        auth_seed,
     };
     let res = cdp
         .render(url, &opts, ctx.config.cdp_timeout)

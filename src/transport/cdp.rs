@@ -18,7 +18,8 @@ use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream,
 use url::Url;
 
 use super::{ResponseTooLargeError, TransportError, TransportErrorKind};
-use crate::auth::{resolve_credentials, CredentialProvider};
+use crate::auth::storage_state::{CanonicalOrigin, CdpCookieSeed, CookieDomainPin};
+use crate::auth::{resolve_credentials, CredentialProvider, SecretString};
 use crate::extract::is_html_content_type;
 use crate::extract::webmcp::sanitize_webmcp_tool;
 use crate::extract::{WebMcpToolAnnotations, WebMcpToolDescriptor, WebMcpToolSource};
@@ -45,6 +46,26 @@ const PAGE_STATE_FALLBACK_SETTLE: Duration = Duration::from_millis(250);
 const CDP_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const CDP_ERR_SERVER_ERROR: i64 = -32000;
 
+/// Secret-redacted authenticated session seed for disposable CDP
+/// `BrowserContext` rendering (Milestone 9 §4.2).
+pub struct CdpAuthSeed {
+    pub authorized_origin: CanonicalOrigin,
+    pub pin: CookieDomainPin,
+    pub cookies: Vec<CdpCookieSeed>,
+    pub local_storage: Vec<(String, SecretString)>,
+}
+
+impl fmt::Debug for CdpAuthSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdpAuthSeed")
+            .field("authorized_origin", &self.authorized_origin)
+            .field("pin", &self.pin)
+            .field("cookie_count", &self.cookies.len())
+            .field("local_storage_count", &self.local_storage.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CdpRenderOptions {
     pub wait_for_selector: Option<String>,
@@ -53,6 +74,7 @@ pub struct CdpRenderOptions {
     pub allow_local_targets: bool,
     pub reveal: RevealPolicy,
     pub scroll_steps: usize,
+    pub auth_seed: Option<Arc<CdpAuthSeed>>,
 }
 
 #[derive(Debug, Clone)]
@@ -258,8 +280,19 @@ impl CdpRenderer {
             ));
         }
 
-        let cdp_url = validate_cdp_url(&self.cdp_url)?;
-        let target_url = validate_target_url(url, &cdp_url, options)?;
+        let cdp_url = if options.auth_seed.is_some() {
+            validate_browser_cdp_url(&self.cdp_url)?
+        } else {
+            validate_cdp_url(&self.cdp_url)?
+        };
+        let allow_local_targets = options.allow_local_targets
+            || options
+                .auth_seed
+                .as_deref()
+                .is_some_and(|seed| seed.pin.is_localhost());
+        let mut effective_opts = options.clone();
+        effective_opts.allow_local_targets = allow_local_targets;
+        let target_url = validate_target_url(url, &cdp_url, &effective_opts)?;
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
             scraper::Selector::parse(selector).map_err(|_| {
@@ -295,11 +328,12 @@ impl CdpRenderer {
             peer_ip,
             port,
             target_url,
-            options.allow_local_targets,
+            allow_local_targets,
             is_page_endpoint,
+            options.auth_seed.clone(),
         );
 
-        let outcome = session.execute(options).await;
+        let outcome = session.execute(&effective_opts).await;
         session.teardown().await;
         outcome
     }
@@ -357,6 +391,24 @@ impl CdpRenderer {
 }
 
 /// Validate a loopback `ws://` `/devtools/page/<nonempty-id>` CDP endpoint for passive attach.
+/// Positively validates a browser-level `/devtools/browser` CDP endpoint
+/// required for authenticated disposable `BrowserContext` isolation.
+pub fn validate_browser_cdp_url(raw: &str) -> Result<Url> {
+    let parsed = validate_cdp_url(raw)?;
+    let path = parsed.path();
+    let is_browser_endpoint = path == "/devtools/browser"
+        || path
+            .strip_prefix("/devtools/browser/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+    if !is_browser_endpoint {
+        return Err(cdp_err(
+            TransportErrorKind::ProtocolMismatch,
+            "authenticated --render cdp requires a browser-level /devtools/browser CDP endpoint (page-level /devtools/page endpoints are rejected)",
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn validate_loopback_page_cdp_url(raw: &str) -> Result<Url> {
     let parsed = validate_cdp_url(raw)?;
     if parsed.scheme() != "ws" {
@@ -861,8 +913,10 @@ struct CdpSession {
     is_page_endpoint: bool,
     next_id: i64,
     owns_target: bool,
+    created_browser_context_id: Option<String>,
     created_target_id: Option<String>,
     session_id: Option<String>,
+    auth_seed: Option<Arc<CdpAuthSeed>>,
     ignored_reply_ids: HashSet<i64>,
     unsolicited_events: usize,
     unsolicited_event_bytes: usize,
@@ -924,6 +978,39 @@ struct RpcEventEnvelope<P> {
 
 #[derive(Deserialize)]
 struct EmptyReply {}
+
+#[derive(Deserialize)]
+struct CreateBrowserContextReply {
+    #[serde(rename = "browserContextId")]
+    browser_context_id: String,
+}
+
+#[derive(Deserialize)]
+struct TargetInfoReply {
+    #[serde(rename = "targetInfo")]
+    target_info: TargetInfoPayload,
+}
+
+#[derive(Deserialize)]
+struct TargetInfoPayload {
+    #[serde(rename = "targetId", default)]
+    target_id: String,
+    #[serde(rename = "browserContextId", default)]
+    browser_context_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AddScriptOnNewDocumentReply {
+    identifier: String,
+}
+
+#[derive(Deserialize)]
+struct AttachedToTargetParams {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "targetInfo")]
+    target_info: TargetInfoPayload,
+}
 
 #[derive(Deserialize)]
 struct CreateTargetReply {
@@ -1196,6 +1283,7 @@ impl CdpSession {
         initial_target_url: Url,
         allow_local_targets: bool,
         is_page_endpoint: bool,
+        auth_seed: Option<Arc<CdpAuthSeed>>,
     ) -> Self {
         Self {
             ws,
@@ -1208,8 +1296,10 @@ impl CdpSession {
             is_page_endpoint,
             next_id: 1,
             owns_target: false,
+            created_browser_context_id: None,
             created_target_id: None,
             session_id: None,
+            auth_seed,
             ignored_reply_ids: HashSet::new(),
             unsolicited_events: 0,
             unsolicited_event_bytes: 0,
@@ -1440,7 +1530,10 @@ impl CdpSession {
                 self.account_unsolicited(raw.len())?;
 
                 if let Some(method) = header.method.as_deref() {
-                    if self.session_id.as_deref() == header.session_id.as_deref() {
+                    if self.auth_seed.is_some() && method == "Target.attachedToTarget" {
+                        self.handle_attached_child_target(raw, reply_deadline)
+                            .await?;
+                    } else if self.session_id.as_deref() == header.session_id.as_deref() {
                         self.handle_event(method, raw, reply_deadline).await?;
                     }
                 } else if let Some(err) = header.error {
@@ -1514,7 +1607,83 @@ impl CdpSession {
                 "remote wss:// CDP blocked local or private URL",
             ));
         }
+        if let Some(ref auth) = self.auth_seed {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(cdp_err(
+                    TransportErrorKind::RedirectBlocked,
+                    "authenticated CDP blocked URL with userinfo",
+                ));
+            }
+            if auth.authorized_origin.scheme() == "https" && parsed.scheme() != "https" {
+                return Err(cdp_err(
+                    TransportErrorKind::RedirectBlocked,
+                    "authenticated CDP blocked https-to-http downgrade",
+                ));
+            }
+            let event_origin = CanonicalOrigin::from_url(&parsed).map_err(|_| {
+                cdp_err(
+                    TransportErrorKind::RedirectBlocked,
+                    "authenticated CDP blocked invalid or IP-literal host",
+                )
+            })?;
+            if event_origin != auth.authorized_origin {
+                return Err(cdp_err(
+                    TransportErrorKind::RedirectBlocked,
+                    format!(
+                        "authenticated CDP blocked off-origin request to {}",
+                        event_origin.serialized()
+                    ),
+                ));
+            }
+        }
         Ok(parsed)
+    }
+
+    async fn handle_attached_child_target(
+        &mut self,
+        raw: &str,
+        reply_deadline: Instant,
+    ) -> Result<()> {
+        let Some(params) = parse_event_params::<AttachedToTargetParams>(raw) else {
+            self.set_terminal_error(cdp_err(
+                TransportErrorKind::ProtocolMismatch,
+                "malformed Target.attachedToTarget event in authenticated CDP session",
+            ));
+            return Ok(());
+        };
+        // Never abort our own main target session.
+        if self.session_id.as_deref() == Some(params.session_id.as_str())
+            || self.created_target_id.as_deref() == Some(params.target_info.target_id.as_str())
+        {
+            return Ok(());
+        }
+        // Immediately close and detach any unauthorized child target (popup,
+        // OOPIF, service worker, dedicated worker) before it can execute.
+        if !params.target_info.target_id.is_empty() {
+            let cmd_id = self.alloc_id();
+            self.ignored_reply_ids.insert(cmd_id);
+            let _ = self
+                .send_raw(
+                    cmd_id,
+                    "Target.closeTarget",
+                    serde_json::json!({ "targetId": params.target_info.target_id }),
+                    None,
+                    reply_deadline,
+                )
+                .await;
+        }
+        let detach_id = self.alloc_id();
+        self.ignored_reply_ids.insert(detach_id);
+        let _ = self
+            .send_raw(
+                detach_id,
+                "Target.detachFromTarget",
+                serde_json::json!({ "sessionId": params.session_id }),
+                None,
+                reply_deadline,
+            )
+            .await;
+        Ok(())
     }
 
     async fn handle_event(
@@ -1526,6 +1695,12 @@ impl CdpSession {
         match method {
             "Fetch.requestPaused" => {
                 let Some(params) = parse_event_params::<FetchRequestPausedParams>(raw) else {
+                    if self.auth_seed.is_some() {
+                        self.set_terminal_error(cdp_err(
+                            TransportErrorKind::ProtocolMismatch,
+                            "malformed Fetch.requestPaused event in authenticated CDP session",
+                        ));
+                    }
                     return Ok(());
                 };
                 let is_main_frame = params.resource_type.as_deref() == Some("Document")
@@ -1613,7 +1788,8 @@ impl CdpSession {
                     == Some(params.request_id.as_str())
                     && params.resource_type.as_deref() == Some("Document"));
                 if !matches_main {
-                    if is_xhr_get
+                    if self.auth_seed.is_none()
+                        && is_xhr_get
                         && (200..300).contains(&params.response.status)
                         && self.state.captured_datasets.len() < MAX_RAW_CAPTURED_DATASETS
                     {
@@ -1766,7 +1942,67 @@ impl CdpSession {
         let needs_layout = options.capture_axtree
             || options.reveal != RevealPolicy::None
             || options.scroll_steps > 0;
-        if !self.is_page_endpoint {
+        let auth_seed = self.auth_seed.clone();
+        if let Some(ref auth) = auth_seed {
+            // 1. Create a disposable BrowserContext so imported credentials never
+            // touch the default browser profile or other tabs.
+            let ctx_reply: CreateBrowserContextReply = self
+                .call_auth_protocol_required(
+                    "Target.createBrowserContext",
+                    serde_json::json!({ "disposeOnDetach": true }),
+                    false,
+                )
+                .await?;
+            let ctx_id = ctx_reply.browser_context_id.trim().to_string();
+            if ctx_id.is_empty() {
+                return Err(cdp_err(
+                    TransportErrorKind::ProtocolMismatch,
+                    "Target.createBrowserContext returned an empty browserContextId",
+                ));
+            }
+            self.created_browser_context_id = Some(ctx_id.clone());
+
+            let created: CreateTargetReply = self
+                .call_auth_protocol_required(
+                    "Target.createTarget",
+                    serde_json::json!({
+                        "url": "about:blank",
+                        "browserContextId": ctx_id,
+                    }),
+                    false,
+                )
+                .await?;
+            self.created_target_id = Some(created.target_id.clone());
+            self.owns_target = true;
+
+            // Verify target context ownership BEFORE sending any secrets.
+            let target_info: TargetInfoReply = self
+                .call_auth_protocol_required(
+                    "Target.getTargetInfo",
+                    serde_json::json!({ "targetId": created.target_id }),
+                    false,
+                )
+                .await?;
+            if target_info.target_info.browser_context_id.as_deref() != Some(ctx_id.as_str()) {
+                return Err(cdp_err(
+                    TransportErrorKind::ProtocolMismatch,
+                    "created CDP target is not bound to disposable browserContextId",
+                ));
+            }
+
+            let attached: AttachTargetReply = self
+                .call_auth_protocol_required(
+                    "Target.attachToTarget",
+                    serde_json::json!({
+                        "targetId": created.target_id,
+                        "flatten": true
+                    }),
+                    false,
+                )
+                .await?;
+            self.session_id = Some(attached.session_id);
+            let _ = auth;
+        } else if !self.is_page_endpoint {
             let created: CreateTargetReply = self
                 .call_required(
                     "Target.createTarget",
@@ -1817,15 +2053,109 @@ impl CdpSession {
         }
         self.state.main_frame_id = Some(frame_tree.frame_tree.frame.id);
 
-        let _ = self
-            .call_best_effort(
-                "Fetch.enable",
-                serde_json::json!({
-                    "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
-                }),
-                true,
-            )
-            .await?;
+        let mut local_storage_script_id: Option<String> = None;
+        if let Some(ref auth) = auth_seed {
+            // Mandatory request interception and child-target containment.
+            let _: EmptyReply = self
+                .call_auth_protocol_required(
+                    "Fetch.enable",
+                    serde_json::json!({
+                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+                    }),
+                    true,
+                )
+                .await?;
+            let _: EmptyReply = self
+                .call_auth_protocol_required(
+                    "Target.setAutoAttach",
+                    serde_json::json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true
+                    }),
+                    true,
+                )
+                .await?;
+
+            // Seed pinned non-expired cookies into the disposable context.
+            if !auth.cookies.is_empty() {
+                let cdp_cookies: Vec<serde_json::Value> = auth
+                    .cookies
+                    .iter()
+                    .map(|c| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("name".to_string(), serde_json::json!(c.name));
+                        obj.insert("value".to_string(), serde_json::json!(c.value.as_str()));
+                        obj.insert("path".to_string(), serde_json::json!(c.path));
+                        obj.insert("httpOnly".to_string(), serde_json::json!(c.http_only));
+                        obj.insert("secure".to_string(), serde_json::json!(c.secure));
+                        obj.insert(
+                            "sameSite".to_string(),
+                            serde_json::json!(c.same_site.as_cdp_str()),
+                        );
+                        if let Some(exp) = c.expires {
+                            obj.insert("expires".to_string(), serde_json::json!(exp));
+                        }
+                        if c.host_only {
+                            // Host-only cookie: omit `domain` and supply scoped `url`.
+                            let scheme = if c.secure || auth.authorized_origin.scheme() == "https" {
+                                "https"
+                            } else {
+                                "http"
+                            };
+                            let host_port = if c.domain == auth.authorized_origin.host()
+                                && ((scheme == "https" && auth.authorized_origin.port() != 443)
+                                    || (scheme == "http" && auth.authorized_origin.port() != 80))
+                            {
+                                format!("{}:{}", c.domain, auth.authorized_origin.port())
+                            } else {
+                                c.domain.clone()
+                            };
+                            obj.insert(
+                                "url".to_string(),
+                                serde_json::json!(format!("{scheme}://{host_port}{}", c.path)),
+                            );
+                        } else {
+                            obj.insert("domain".to_string(), serde_json::json!(c.domain));
+                        }
+                        serde_json::Value::Object(obj)
+                    })
+                    .collect();
+                let _: EmptyReply = self
+                    .call_auth_protocol_required(
+                        "Network.setCookies",
+                        serde_json::json!({ "cookies": cdp_cookies }),
+                        true,
+                    )
+                    .await?;
+            }
+
+            // One-shot top-level localStorage bootstrap for the exact authorized origin.
+            if !auth.local_storage.is_empty() {
+                let script = build_cdp_local_storage_seed_script(
+                    &auth.authorized_origin.serialized(),
+                    &auth.local_storage,
+                )?;
+                let added: AddScriptOnNewDocumentReply = self
+                    .call_auth_protocol_required(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        serde_json::json!({ "source": script }),
+                        true,
+                    )
+                    .await?;
+                local_storage_script_id = Some(added.identifier);
+            }
+        } else {
+            let _ = self
+                .call_best_effort(
+                    "Fetch.enable",
+                    serde_json::json!({
+                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+                    }),
+                    true,
+                )
+                .await?;
+        }
         let _ = self
             .call_best_effort("WebMCP.enable", serde_json::json!({}), true)
             .await?;
@@ -1871,6 +2201,19 @@ impl CdpSession {
                 return Err(anyhow::Error::new(err));
             }
             let _ = self.read_next_message(None, self.deadline).await?;
+        }
+
+        if let Some(script_id) = local_storage_script_id {
+            let _: EmptyReply = self
+                .call_auth_protocol_required(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    serde_json::json!({ "identifier": script_id }),
+                    true,
+                )
+                .await?;
+            if let Some(ref auth) = auth_seed {
+                self.verify_local_storage_seeded(auth).await?;
+            }
         }
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
@@ -2247,12 +2590,72 @@ impl CdpSession {
         format_bounded_axtree_outcome(outcome, max_bytes)
     }
 
+    async fn call_auth_protocol_required<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &mut self,
+        method: &str,
+        params: P,
+        use_session: bool,
+    ) -> Result<R> {
+        match self.call_typed(method, params, use_session).await? {
+            RpcCallOutcome::Ok(r) => Ok(r),
+            RpcCallOutcome::RpcErr(err) => Err(rpc_failure_err(
+                &format!("CDP {method}"),
+                &err,
+                TransportErrorKind::ProtocolMismatch,
+            )),
+        }
+    }
+
+    async fn verify_local_storage_seeded(&mut self, auth: &CdpAuthSeed) -> Result<()> {
+        let verify_js = build_cdp_local_storage_verify_script(
+            &auth.authorized_origin.serialized(),
+            &auth.local_storage,
+        )?;
+        let eval: RuntimeEvaluateReply = self
+            .call_required(
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": verify_js,
+                    "returnByValue": true,
+                }),
+                true,
+            )
+            .await?;
+        if eval.exception_details.is_some()
+            || eval.result.value != Some(serde_json::Value::Bool(true))
+        {
+            return Err(cdp_err(
+                TransportErrorKind::LoadError,
+                "authenticated CDP localStorage seeding verification failed",
+            ));
+        }
+        Ok(())
+    }
+
     async fn teardown(&mut self) {
         if self.ws_broken {
             return;
         }
         let teardown_deadline = Instant::now() + TEARDOWN_GRACE;
-        if self.owns_target {
+        if let Some(ctx_id) = self.created_browser_context_id.take() {
+            // Disposing the browser context atomically closes all targets and
+            // destroys its isolated cookies and storage.
+            self.created_target_id = None;
+            let id = self.alloc_id();
+            if self
+                .send_raw(
+                    id,
+                    "Target.disposeBrowserContext",
+                    serde_json::json!({ "browserContextId": ctx_id }),
+                    None,
+                    teardown_deadline,
+                )
+                .await
+                .is_ok()
+            {
+                let _ = self.read_until_reply(id, teardown_deadline).await;
+            }
+        } else if self.owns_target {
             if let Some(tid) = self.created_target_id.take() {
                 let id = self.alloc_id();
                 if self
@@ -2272,6 +2675,64 @@ impl CdpSession {
         }
         let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close(None)).await;
     }
+}
+
+fn build_cdp_local_storage_seed_script(
+    expected_origin: &str,
+    entries: &[(String, SecretString)],
+) -> Result<String> {
+    let origin_json = serde_json::to_string(expected_origin)
+        .map_err(|_| cdp_err(TransportErrorKind::LoadError, "failed to encode origin"))?;
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let pairs_json = serde_json::to_string(&pairs).map_err(|_| {
+        cdp_err(
+            TransportErrorKind::LoadError,
+            "failed to encode localStorage",
+        )
+    })?;
+    Ok(format!(
+        "(() => {{\
+            if (window !== window.top) return;\
+            if (location.origin !== {origin_json} || location.origin === 'null') return;\
+            if (window.__plebLsSeeded) return;\
+            window.__plebLsSeeded = true;\
+            const entries = {pairs_json};\
+            for (const [k, v] of entries) {{ window.localStorage.setItem(k, v); }}\
+        }})();"
+    ))
+}
+
+fn build_cdp_local_storage_verify_script(
+    expected_origin: &str,
+    entries: &[(String, SecretString)],
+) -> Result<String> {
+    let origin_json = serde_json::to_string(expected_origin)
+        .map_err(|_| cdp_err(TransportErrorKind::LoadError, "failed to encode origin"))?;
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let pairs_json = serde_json::to_string(&pairs).map_err(|_| {
+        cdp_err(
+            TransportErrorKind::LoadError,
+            "failed to encode localStorage",
+        )
+    })?;
+    Ok(format!(
+        "(() => {{\
+            try {{\
+                if (window !== window.top || location.origin !== {origin_json}) return false;\
+                const entries = {pairs_json};\
+                for (const [k, v] of entries) {{\
+                    if (window.localStorage.getItem(k) !== v) return false;\
+                }}\
+                return true;\
+            }} catch (_) {{ return false; }}\
+        }})()"
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2672,3 +2672,382 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         "expected CdpUnavailable for -32601, got {err_32601:?}"
     );
 }
+
+#[tokio::test]
+async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and_teardown() {
+    use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+
+    let state_json = serde_json::json!({
+        "cookies": [
+            {
+                "name": "host_sid",
+                "value": "SECRET_HOST_1",
+                "domain": "app.example.com",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Strict"
+            },
+            {
+                "name": "dom_sid",
+                "value": "SECRET_DOM_2",
+                "domain": ".app.example.com",
+                "path": "/docs",
+                "expires": 1950000000,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }
+        ],
+        "origins": [
+            {
+                "origin": "https://app.example.com",
+                "localStorage": [{ "name": "auth_theme", "value": "SECRET_LS_VAL" }]
+            }
+        ]
+    });
+    let mk_ctx = |cdp_url: String, dir: &TempDir| {
+        let pin = CookieDomainPin::parse("app.example.com").unwrap();
+        let jar = PinnedCookieJar::from_json_bytes(&serde_json::to_vec(&state_json).unwrap(), pin)
+            .unwrap();
+        RuntimeContext::new_authenticated(
+            RuntimeConfig {
+                state_dir: dir.path().to_path_buf(),
+                cdp_url: Some(cdp_url),
+                timeout: Duration::from_secs(10),
+                cdp_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+            jar,
+            None,
+        )
+        .unwrap()
+    };
+
+    // 1. Page-level /devtools/page/<id> endpoint is rejected before connecting.
+    let dir_page = TempDir::new();
+    let ctx_page = mk_ctx(
+        "ws://127.0.0.1:9222/devtools/page/abc".to_string(),
+        &dir_page,
+    );
+    let err_page = fetch_target(
+        &ctx_page,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_page, FetchError::CdpUnavailable(_)));
+
+    // 2. Full authenticated disposable BrowserContext happy path + child-target
+    // blocking + passive XHR suppression + localStorage script removal & verify.
+    let auth_html = "<!doctype html><html><head><title>Auth Docs</title></head>\
+        <body><main><h1>Authenticated Docs</h1><p>Disposable CDP context verified.</p></main></body></html>";
+    let h_ok: RpcHandler = Arc::new(move |id, method, session_id, _, _| {
+        let sid = session_id.as_deref();
+        match method {
+            "Target.createBrowserContext" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "browserContextId": "ctx-ephemeral-1" }),
+            )],
+            "Target.createTarget" => {
+                vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-auth-1" }))]
+            }
+            "Target.getTargetInfo" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({
+                    "targetInfo": {
+                        "targetId": "tgt-auth-1",
+                        "browserContextId": "ctx-ephemeral-1"
+                    }
+                }),
+            )],
+            "Target.attachToTarget" => {
+                vec![rpc_ok(
+                    id,
+                    session_id,
+                    json!({ "sessionId": "sess-auth-1" }),
+                )]
+            }
+            "Target.disposeBrowserContext" | "Target.closeTarget" | "Target.detachFromTarget" => {
+                vec![rpc_ok(id, session_id, json!({}))]
+            }
+            "Page.enable"
+            | "Network.enable"
+            | "Fetch.enable"
+            | "Target.setAutoAttach"
+            | "Network.setCookies"
+            | "Page.removeScriptToEvaluateOnNewDocument"
+            | "WebMCP.enable" => vec![rpc_ok(id, session_id, json!({}))],
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                vec![rpc_ok(
+                    id,
+                    session_id,
+                    json!({ "identifier": "ls-script-1" }),
+                )]
+            }
+            "Page.getFrameTree" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+            )],
+            "Page.navigate" => vec![
+                // Simulate unauthorized popup child target attaching during navigation.
+                rpc_event(
+                    None,
+                    "Target.attachedToTarget",
+                    json!({
+                        "sessionId": "child-popup-sess",
+                        "targetInfo": {
+                            "targetId": "child-popup-tgt",
+                            "browserContextId": "ctx-ephemeral-1"
+                        }
+                    }),
+                ),
+                // Simulate passive same-origin JSON XHR that must NOT be indexed under auth.
+                rpc_event(
+                    sid,
+                    "Network.requestWillBeSent",
+                    json!({
+                        "requestId": "req-xhr",
+                        "frameId": "main-frame",
+                        "type": "XHR",
+                        "request": { "url": "https://app.example.com/api/me.json", "method": "GET" }
+                    }),
+                ),
+                rpc_event(
+                    sid,
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-xhr",
+                        "frameId": "main-frame",
+                        "type": "XHR",
+                        "response": {
+                            "url": "https://app.example.com/api/me.json",
+                            "status": 200,
+                            "mimeType": "application/json",
+                            "encodedDataLength": 1024.0,
+                            "headers": { "Content-Type": "application/json" }
+                        }
+                    }),
+                ),
+                rpc_event(
+                    sid,
+                    "Network.responseReceived",
+                    json!({
+                        "requestId": "req-doc",
+                        "frameId": "main-frame",
+                        "type": "Document",
+                        "response": {
+                            "url": "https://app.example.com/docs/intro",
+                            "status": 200,
+                            "mimeType": "text/html",
+                            "headers": { "Content-Type": "text/html" }
+                        }
+                    }),
+                ),
+                rpc_ok(
+                    id,
+                    session_id,
+                    json!({ "frameId": "main-frame", "loaderId": "req-doc" }),
+                ),
+                rpc_event(sid, "Page.loadEventFired", json!({ "timestamp": 1.0 })),
+            ],
+            "Runtime.evaluate" => vec![rpc_ok(
+                id,
+                session_id,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )],
+            "Kitesurf.getPageState" => vec![rpc_ok(id, session_id, json!({ "seq": 1 }))],
+            "DOM.getDocument" => vec![rpc_ok(id, session_id, json!({ "root": { "nodeId": 1 } }))],
+            "DOM.getOuterHTML" => vec![rpc_ok(id, session_id, json!({ "outerHTML": auth_html }))],
+            _ => vec![rpc_ok(id, session_id, json!({}))],
+        }
+    });
+    let (ws_ok, _p, log_ok) = spawn_mock_cdp_server(h_ok).await;
+    let dir_ok = TempDir::new();
+    let ctx_ok = mk_ctx(format!("{ws_ok}/devtools/browser"), &dir_ok);
+    let out = fetch_target(
+        &ctx_ok,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            resources: ResourcePolicy::Manifest,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("authenticated disposable CDP render should succeed");
+    wait_for_close_frame(&log_ok).await;
+
+    assert!(out.content.contains("Authenticated Docs"));
+    // Passive XHR dataset indexing must be suppressed under auth.
+    assert!(
+        out.resources.is_empty(),
+        "expected passive XHR datasets to be suppressed under auth, got {:?}",
+        out.resources
+    );
+
+    let rpcs = log_ok.lock().unwrap().rpcs.clone();
+    let methods: Vec<&str> = rpcs.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods.first(), Some(&"Target.createBrowserContext"));
+    assert_eq!(methods.last(), Some(&"Target.disposeBrowserContext"));
+
+    // Verify Target.createTarget received browserContextId.
+    let create_tgt = rpcs
+        .iter()
+        .find(|r| r.method == "Target.createTarget")
+        .unwrap();
+    assert_eq!(create_tgt.params["browserContextId"], "ctx-ephemeral-1");
+
+    // Verify Target.getTargetInfo ran BEFORE Network.setCookies.
+    let info_idx = methods
+        .iter()
+        .position(|m| *m == "Target.getTargetInfo")
+        .unwrap();
+    let cookies_idx = methods
+        .iter()
+        .position(|m| *m == "Network.setCookies")
+        .unwrap();
+    assert!(info_idx < cookies_idx);
+
+    // Verify Network.setCookies preserved host_only (url, no domain, no expires)
+    // vs domain cookie (domain + expires).
+    let set_cookies = &rpcs[cookies_idx].params["cookies"].as_array().unwrap();
+    assert_eq!(set_cookies.len(), 2);
+    assert_eq!(set_cookies[0]["name"], "host_sid");
+    assert!(set_cookies[0].get("domain").is_none());
+    assert_eq!(set_cookies[0]["url"], "https://app.example.com/");
+    assert!(set_cookies[0].get("expires").is_none());
+    assert_eq!(set_cookies[0]["sameSite"], "Strict");
+
+    assert_eq!(set_cookies[1]["name"], "dom_sid");
+    assert_eq!(set_cookies[1]["domain"], "app.example.com");
+    assert!(set_cookies[1].get("expires").is_some());
+
+    // Verify localStorage bootstrap was added AND removed after load.
+    assert!(methods.contains(&"Page.addScriptToEvaluateOnNewDocument"));
+    assert!(methods.contains(&"Page.removeScriptToEvaluateOnNewDocument"));
+
+    // Verify unauthorized child popup target was closed & detached.
+    assert!(rpcs.iter().any(|r| {
+        r.method == "Target.closeTarget" && r.params["targetId"] == "child-popup-tgt"
+    }));
+    assert!(rpcs.iter().any(|r| {
+        r.method == "Target.detachFromTarget" && r.params["sessionId"] == "child-popup-sess"
+    }));
+
+    // 3. Mismatched browserContextId from Target.getTargetInfo must abort BEFORE
+    // sending any cookies AND still call Target.disposeBrowserContext in teardown.
+    let h_mismatch: RpcHandler = Arc::new(move |id, method, session_id, _, _| match method {
+        "Target.createBrowserContext" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({ "browserContextId": "ctx-ephemeral-2" }),
+        )],
+        "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-bad" }))],
+        "Target.getTargetInfo" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({
+                "targetInfo": {
+                    "targetId": "tgt-bad",
+                    "browserContextId": "default-context-wrong"
+                }
+            }),
+        )],
+        "Target.disposeBrowserContext" => vec![rpc_ok(id, session_id, json!({}))],
+        _ => vec![rpc_ok(id, session_id, json!({}))],
+    });
+    let (ws_mm, _p, log_mm) = spawn_mock_cdp_server(h_mismatch).await;
+    let dir_mm = TempDir::new();
+    let ctx_mm = mk_ctx(format!("{ws_mm}/devtools/browser"), &dir_mm);
+    let err_mm = fetch_target(
+        &ctx_mm,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    wait_for_close_frame(&log_mm).await;
+    assert!(matches!(err_mm, FetchError::CdpUnavailable(_)));
+    let mm_methods: Vec<String> = log_mm
+        .lock()
+        .unwrap()
+        .rpcs
+        .iter()
+        .map(|r| r.method.clone())
+        .collect();
+    assert!(!mm_methods.iter().any(|m| m == "Network.setCookies"));
+    assert_eq!(
+        mm_methods.last().map(String::as_str),
+        Some("Target.disposeBrowserContext")
+    );
+
+    // 4. Fetch.enable -32601 is terminal in authenticated CDP and still disposes context.
+    let h_no_fetch: RpcHandler = Arc::new(move |id, method, session_id, _, _| match method {
+        "Target.createBrowserContext" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({ "browserContextId": "ctx-ephemeral-3" }),
+        )],
+        "Target.createTarget" => vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-3" }))],
+        "Target.getTargetInfo" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({ "targetInfo": { "targetId": "tgt-3", "browserContextId": "ctx-ephemeral-3" } }),
+        )],
+        "Target.attachToTarget" => vec![rpc_ok(id, session_id, json!({ "sessionId": "sess-3" }))],
+        "Page.enable" | "Network.enable" | "Target.disposeBrowserContext" => {
+            vec![rpc_ok(id, session_id, json!({}))]
+        }
+        "Page.getFrameTree" => vec![rpc_ok(
+            id,
+            session_id,
+            json!({ "frameTree": { "frame": { "id": "main-frame" } } }),
+        )],
+        "Fetch.enable" => vec![rpc_err(
+            id,
+            session_id,
+            -32601,
+            "Fetch.enable not supported",
+        )],
+        _ => vec![rpc_ok(id, session_id, json!({}))],
+    });
+    let (ws_nf, _p, log_nf) = spawn_mock_cdp_server(h_no_fetch).await;
+    let dir_nf = TempDir::new();
+    let ctx_nf = mk_ctx(format!("{ws_nf}/devtools/browser"), &dir_nf);
+    let err_nf = fetch_target(
+        &ctx_nf,
+        FetchTarget::Navigate("https://app.example.com/docs/intro".to_string()),
+        &FetchOptions {
+            render: RenderMode::Cdp,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    wait_for_close_frame(&log_nf).await;
+    assert!(matches!(err_nf, FetchError::CdpUnavailable(_)));
+    let nf_methods: Vec<String> = log_nf
+        .lock()
+        .unwrap()
+        .rpcs
+        .iter()
+        .map(|r| r.method.clone())
+        .collect();
+    assert!(!nf_methods.iter().any(|m| m == "Network.setCookies"));
+    assert_eq!(
+        nf_methods.last().map(String::as_str),
+        Some("Target.disposeBrowserContext")
+    );
+}
