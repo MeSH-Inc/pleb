@@ -415,3 +415,218 @@ async fn ephemeral_reqwest_and_http1_clients_never_replay_ambient_cookies() {
         assert_eq!(String::from_utf8_lossy(&r2.body), "NONE");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (port, _log) = spawn_auth_test_server().await;
+    let bin = env!("CARGO_BIN_EXE_pleb");
+    let state_dir = temp_dir("cli-state");
+    let out_dir = temp_dir("cli-out");
+
+    let valid_json = serde_json::json!({
+        "cookies": [{
+            "name": "sid",
+            "value": "init_secret_1",
+            "domain": "localhost",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": true,
+            "secure": false,
+            "sameSite": "Lax"
+        }]
+    })
+    .to_string();
+    let state_file = out_dir.join("storage.json");
+    std::fs::write(&state_file, &valid_json).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let base_cmd = || {
+        let mut cmd = Command::new(bin);
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(&state_dir);
+        cmd
+    };
+
+    // 1. Missing --cookie-domain -> exit 1 (invalid_input).
+    let out = base_cmd()
+        .args([
+            "--json",
+            "fetch",
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            &format!("http://localhost:{port}/start"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_input"));
+
+    // 2. --render cef rejected upfront -> exit 1.
+    let out = base_cmd()
+        .args([
+            "fetch",
+            "--render",
+            "cef",
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/start"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // 3. --storage-state - + stdin URLs ('-') rejected -> exit 1.
+    let out = base_cmd()
+        .args([
+            "fetch",
+            "--storage-state",
+            "-",
+            "--cookie-domain",
+            "localhost",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // 4. --stage without --output-dir rejected upfront -> exit 1.
+    let out = base_cmd()
+        .args([
+            "fetch",
+            "--stage",
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/asset.png"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    // 5. Mixed out-of-pin batch rejected upfront -> exit 1, zero stdout.
+    let out = base_cmd()
+        .args([
+            "--jsonl",
+            "fetch",
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/start"),
+            "https://other.example.com/page",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+
+    // 6. --storage-state - piped via stdin + private atomic -o file (0600).
+    let out_file = out_dir.join("fetched.md");
+    let mut child = base_cmd()
+        .args([
+            "--quiet",
+            "fetch",
+            "--storage-state",
+            "-",
+            "--cookie-domain",
+            "localhost",
+            "-o",
+            out_file.to_str().unwrap(),
+            &format!("http://localhost:{port}/start"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(valid_json.as_bytes())
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "stdin storageState fetch failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let saved = std::fs::read_to_string(&out_file).unwrap();
+    assert!(saved.contains("Authenticated Vault"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = std::fs::metadata(&out_file).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 7. Authenticated --stage with explicit private --output-dir succeeds and
+    // leaves state_dir completely untouched.
+    let stage_out = out_dir.join("staged-dir");
+    let res = base_cmd()
+        .args([
+            "--quiet",
+            "fetch",
+            "--stage",
+            "--output-dir",
+            stage_out.to_str().unwrap(),
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/asset.png"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "authenticated --stage failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let staged_path = String::from_utf8_lossy(&res.stdout).trim().to_string();
+    assert!(staged_path.starts_with(stage_out.to_str().unwrap()));
+    assert!(!state_dir.join("data").exists());
+    assert!(!state_dir.join("artifacts").exists());
+    assert!(!state_dir.join("site-cache.json").exists());
+
+    // 8. Authenticated `pleb crawl` CLI end-to-end with cookie rotation.
+    let res = base_cmd()
+        .args([
+            "--json",
+            "crawl",
+            "--depth",
+            "1",
+            "--max-pages",
+            "4",
+            "--storage-state",
+            state_file.to_str().unwrap(),
+            "--cookie-domain",
+            "localhost",
+            &format!("http://localhost:{port}/start"),
+        ])
+        .output()
+        .unwrap();
+    // /start redirects to /dashboard (same origin http://localhost:port), then crawls /page2!
+    assert!(
+        res.status.success(),
+        "authenticated crawl failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let crawl_json: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(crawl_json["pages"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

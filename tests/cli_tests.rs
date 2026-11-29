@@ -822,6 +822,9 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--reveal",
         "--scroll",
         "Network XHR",
+        "--storage-state",
+        "--cookie-domain",
+        "--output-dir",
     ] {
         assert!(
             readme_full.contains(required),
@@ -870,6 +873,9 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--reveal",
         "--scroll",
         "Network XHR",
+        "--storage-state",
+        "--cookie-domain",
+        "--output-dir",
     ] {
         assert!(
             llms_full_txt.contains(required),
@@ -988,6 +994,9 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "--reveal",
         "--scroll",
         "Network XHR",
+        "--storage-state",
+        "--cookie-domain",
+        "--output-dir",
     ] {
         assert!(
             skill_md.contains(required),

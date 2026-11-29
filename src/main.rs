@@ -19,7 +19,7 @@ use pleb::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -182,6 +182,15 @@ enum Command {
         /// Write output to file path instead of stdout (created only after fetch succeeds)
         #[arg(short = 'o', long, conflicts_with = "metadata_only")]
         output: Option<PathBuf>,
+        /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
+        #[arg(long, value_name = "PATH|-")]
+        storage_state: Option<PathBuf>,
+        /// Bare DNS hostname pinning cookie eligibility when --storage-state is provided
+        #[arg(long, value_name = "HOST")]
+        cookie_domain: Option<String>,
+        /// Private (0700) output directory required for authenticated --stage, --stage-resources, or --resources diagrams|all
+        #[arg(long, value_name = "DIR")]
+        output_dir: Option<PathBuf>,
     },
     /// Extract clean Markdown, text, or HTML offline from stdin or a local file
     Extract {
@@ -287,6 +296,12 @@ enum Command {
         /// Ignore robots.txt restrictions during crawl
         #[arg(long)]
         no_robots: bool,
+        /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
+        #[arg(long, value_name = "PATH|-")]
+        storage_state: Option<PathBuf>,
+        /// Bare DNS hostname pinning cookie eligibility when --storage-state is provided
+        #[arg(long, value_name = "HOST")]
+        cookie_domain: Option<String>,
     },
     /// Discover URLs on a website via sitemap.xml and up to 20 HTML pages
     Map {
@@ -940,7 +955,20 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             jsonl,
             metadata_only,
             output,
+            storage_state,
+            cookie_domain,
+            output_dir,
         } => {
+            if storage_state.is_some() != cookie_domain.is_some() {
+                return Err(CliError::invalid_input(
+                    "--storage-state and --cookie-domain must be provided together",
+                ));
+            }
+            if output_dir.is_some() && storage_state.is_none() {
+                return Err(CliError::invalid_input(
+                    "--output-dir can only be used with --storage-state",
+                ));
+            }
             if metadata_only && !(json || jsonl) {
                 return Err(CliError::invalid_input(
                     "--metadata-only requires --json or --jsonl",
@@ -958,6 +986,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             let batch_mode = !no_navigate && (is_stdin || urls.len() > 1);
+            let is_authenticated = storage_state.is_some();
+            if is_authenticated && is_stdin && storage_state.as_deref() == Some(Path::new("-")) {
+                return Err(CliError::invalid_input(
+                    "--storage-state - cannot be combined with reading URLs from stdin ('-')",
+                ));
+            }
             let mut expected_attach_origin: Option<String> = None;
             if no_navigate {
                 if urls.len() > 1 {
@@ -1085,22 +1119,85 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
 
-            let target_urls = if is_stdin {
-                let mut stdin_buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut stdin_buf)
-                    .map_err(|e| CliError::runtime("io_error", e))?;
-                let parsed = fetch::parse_batch_stdin(&stdin_buf);
-                if parsed.is_empty() {
-                    return Err(CliError::invalid_input("no URLs provided on stdin"));
+            let stage_resources: Vec<String> = stage_resources
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if is_authenticated {
+                if render == RenderMode::Cef {
+                    return Err(CliError::invalid_input(
+                        "--storage-state cannot be combined with --render cef",
+                    ));
                 }
-                parsed
+                if no_navigate {
+                    return Err(CliError::invalid_input(
+                        "--storage-state cannot be combined with --no-navigate",
+                    ));
+                }
+                if render == RenderMode::Cdp && format == OutputFormat::Raw {
+                    return Err(CliError::invalid_input(
+                        "--storage-state cannot combine --render cdp with --format raw",
+                    ));
+                }
+                let requires_cdp = has_browser_actions
+                    || wait_for_selector.is_some()
+                    || format == OutputFormat::Axtree;
+                if requires_cdp && render != RenderMode::Cdp {
+                    return Err(CliError::invalid_input(
+                        "with --storage-state, browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp",
+                    ));
+                }
+                if render == RenderMode::Cdp {
+                    let effective_cdp = effective_cdp_url_for_config(&config).ok_or_else(|| {
+                        CliError::invalid_input(
+                            "authenticated --render cdp requires --cdp-url or PLEB_CDP_URL pointing to a /devtools/browser endpoint",
+                        )
+                    })?;
+                    pleb::transport::cdp::validate_browser_cdp_url(&effective_cdp)
+                        .map_err(|e| CliError::invalid_input(e.to_string()))?;
+                }
+                let writes_staged = stage
+                    || !stage_resources.is_empty()
+                    || matches!(resources, ResourcePolicy::Diagrams | ResourcePolicy::All);
+                if writes_staged && output_dir.is_none() {
+                    return Err(CliError::invalid_input(
+                        "authenticated staging (--stage, --stage-resources, --resources diagrams|all) requires an explicit private --output-dir <DIR>",
+                    ));
+                }
+            }
+
+            let target_urls = if is_stdin {
+                if is_authenticated {
+                    read_bounded_auth_batch_stdin()?
+                } else {
+                    let mut stdin_buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut stdin_buf)
+                        .map_err(|e| CliError::runtime("io_error", e))?;
+                    let parsed = fetch::parse_batch_stdin(&stdin_buf);
+                    if parsed.is_empty() {
+                        return Err(CliError::invalid_input("no URLs provided on stdin"));
+                    }
+                    parsed
+                }
             } else {
                 urls
             };
 
-            let ctx =
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+            let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
+                preflight_authenticated_context(
+                    config,
+                    &ss_path,
+                    &cd_host,
+                    &target_urls,
+                    render == RenderMode::Cdp,
+                    output_dir,
+                )?
+            } else {
+                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
+            };
 
             if stage {
                 let url = &target_urls[0];
@@ -1136,8 +1233,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     );
                 }
                 if let Some(ref path) = output {
-                    std::fs::write(path, &res.bytes)
-                        .map_err(|e| CliError::runtime("io_error", e))?;
+                    write_cli_output_file(path, &res.bytes, ctx.is_authenticated())?;
                 } else {
                     std::io::stdout()
                         .write_all(&res.bytes)
@@ -1145,12 +1241,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-
-            let stage_resources: Vec<String> = stage_resources
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
 
             let opts = FetchOptions {
                 extract: pleb::extract::ExtractOptions {
@@ -1209,8 +1299,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     .map_err(|e| CliError::runtime("serialization_error", e))?;
 
                     if let Some(ref path) = output {
-                        std::fs::write(path, format!("{encoded}\n"))
-                            .map_err(|e| CliError::runtime("io_error", e))?;
+                        write_cli_output_file(
+                            path,
+                            format!("{encoded}\n").as_bytes(),
+                            ctx.is_authenticated(),
+                        )?;
                     } else {
                         println!("{}", encoded);
                     }
@@ -1257,8 +1350,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         );
                     }
                     if let Some(ref path) = output {
-                        std::fs::write(path, res.content.as_bytes())
-                            .map_err(|e| CliError::runtime("io_error", e))?;
+                        write_cli_output_file(
+                            path,
+                            res.content.as_bytes(),
+                            ctx.is_authenticated(),
+                        )?;
                     } else {
                         print!("{}", res.content);
                     }
@@ -1692,9 +1788,26 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             extract,
             path_filter,
             no_robots,
+            storage_state,
+            cookie_domain,
         } => {
-            let ctx =
-                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+            if storage_state.is_some() != cookie_domain.is_some() {
+                return Err(CliError::invalid_input(
+                    "--storage-state and --cookie-domain must be provided together",
+                ));
+            }
+            let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
+                preflight_authenticated_context(
+                    config,
+                    &ss_path,
+                    &cd_host,
+                    std::slice::from_ref(&url),
+                    false,
+                    None,
+                )?
+            } else {
+                RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
+            };
             let options = crawl::CrawlOptions {
                 max_depth: depth.min(5),
                 max_pages: max_pages.min(50),
@@ -1706,7 +1819,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
                     Ok(fetch_err) => CliError::from_fetch(fetch_err),
-                    Err(other) => CliError::runtime("crawl_error", other),
+                    Err(other) => {
+                        if ctx.is_authenticated() {
+                            CliError::runtime(
+                                "crawl_error",
+                                anyhow::anyhow!("authenticated crawl failed"),
+                            )
+                        } else {
+                            CliError::runtime("crawl_error", other)
+                        }
+                    }
                 }
             })?;
             if json {
@@ -2455,6 +2577,107 @@ fn install_bundled_skill_targets(
         });
     }
     Ok(entries)
+}
+
+fn effective_cdp_url_for_config(config: &RuntimeConfig) -> Option<String> {
+    config
+        .cdp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("PLEB_CDP_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {
+    use pleb::auth::storage_state::{MAX_AUTH_BATCH_BYTES, MAX_AUTH_BATCH_URLS};
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_AUTH_BATCH_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| CliError::runtime("io_error", e))?;
+    if raw.len() > MAX_AUTH_BATCH_BYTES {
+        return Err(CliError::invalid_input(format!(
+            "authenticated batch stdin exceeds {MAX_AUTH_BATCH_BYTES} byte limit"
+        )));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| CliError::invalid_input("authenticated batch stdin must be valid UTF-8"))?;
+    let parsed = fetch::parse_batch_stdin(&text);
+    if parsed.is_empty() {
+        return Err(CliError::invalid_input("no URLs provided on stdin"));
+    }
+    if parsed.len() > MAX_AUTH_BATCH_URLS {
+        return Err(CliError::invalid_input(format!(
+            "authenticated batch URL count ({}) exceeds limit of {MAX_AUTH_BATCH_URLS}",
+            parsed.len()
+        )));
+    }
+    Ok(parsed)
+}
+
+fn preflight_authenticated_context(
+    config: RuntimeConfig,
+    storage_state_path: &Path,
+    cookie_domain: &str,
+    target_urls: &[String],
+    use_cdp: bool,
+    output_dir: Option<PathBuf>,
+) -> Result<RuntimeContext, CliError> {
+    use pleb::auth::storage_state::{now_unix_secs, CookieDomainPin, PinnedCookieJar};
+
+    let pin = CookieDomainPin::parse(cookie_domain)
+        .map_err(|e| CliError::invalid_input(e.to_string()))?;
+
+    let mut validated_origins = Vec::with_capacity(target_urls.len());
+    for raw in target_urls {
+        let parsed = url::Url::parse(raw)
+            .map_err(|_| CliError::invalid_input("invalid target URL in authenticated request"))?;
+        let origin = pin
+            .validate_target_url(&parsed)
+            .map_err(|e| CliError::invalid_input(e.to_string()))?;
+        validated_origins.push(origin);
+    }
+
+    if let Some(ref out_dir) = output_dir {
+        pleb::context::ensure_private_dir(out_dir)
+            .map_err(|e| CliError::invalid_input(format!("invalid --output-dir: {e}")))?;
+    }
+
+    let jar = if storage_state_path == Path::new("-") {
+        PinnedCookieJar::from_reader(std::io::stdin().lock(), pin)
+    } else {
+        PinnedCookieJar::from_path(storage_state_path, pin)
+    }
+    .map_err(|e| CliError::invalid_input(e.to_string()))?;
+
+    let now = now_unix_secs();
+    if use_cdp {
+        for origin in &validated_origins {
+            jar.ensure_usable_for_cdp(origin, now)
+                .map_err(|e| CliError::invalid_input(e.to_string()))?;
+        }
+    } else {
+        jar.ensure_usable_for_http(now)
+            .map_err(|e| CliError::invalid_input(e.to_string()))?;
+    }
+
+    RuntimeContext::new_authenticated(config, jar, output_dir)
+        .map_err(|e| CliError::runtime("context_error", e))
+}
+
+fn write_cli_output_file(path: &Path, bytes: &[u8], private_atomic: bool) -> Result<(), CliError> {
+    if private_atomic {
+        pleb::context::write_private_file_atomic(path, bytes)
+            .map_err(|e| CliError::runtime("io_error", e))
+    } else {
+        std::fs::write(path, bytes).map_err(|e| CliError::runtime("io_error", e))
+    }
 }
 
 fn emit_cli_error(err: &CliError, json: bool) {

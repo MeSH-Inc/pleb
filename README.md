@@ -32,9 +32,10 @@ pleb status
 pleb fetch https://example.com
 pleb fetch --expand tabs --focus "rate limit retry" https://docs.example.com/api
 
-# Extract offline HTML from Playwright or stdin, or passively snapshot an open loopback CDP tab
+# Extract offline HTML from Playwright or stdin, passively snapshot an open loopback CDP tab, or hand off domain-pinned storageState.json
 node dump-page.mjs | pleb extract --url https://docs.example.com/api --expand tabs --focus "rate limits"
 pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
+pleb fetch --storage-state ./auth.json --cookie-domain app.example.com https://app.example.com/dashboard
 
 # Search across providers (or DuckDuckGo) and pipe URLs into concurrent batch fetch
 pleb search --urls-only -n 5 "rust async runtime" | pleb fetch - --jsonl --concurrency 4

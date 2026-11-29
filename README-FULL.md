@@ -572,7 +572,10 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--concurrency <N>` | `1..=16` *(default `4`)* | Batch mode concurrency (hard cap of `2` concurrent fetches per host). |
 | `--jsonl` | flag | Stream one JSON result object per completed URL (conflicts with `--json`). |
 | `--metadata-only` | flag | Omit `content` while retaining metadata, `warning`, `resources`, `tools`, and `ui_gates` (requires `--json` or `--jsonl`; conflicts with `-o`). |
-| `-o`, `--output <PATH>` | file path | Write output to a file on single-URL fetch (created only after success). |
+| `-o`, `--output <PATH>` | file path | Write output to a file on single-URL fetch (created only after success; written atomically at `0o600` when `--storage-state` is active). |
+| `--storage-state <PATH\|->` | `0o600` file path or `-` (`stdin`) | Ephemeral domain-pinned Playwright `storageState.json` handoff (requires `--cookie-domain`; CLI-only, omitted from MCP; runs in an isolated `AuthenticatedRuntime` with zero `~/.pleb`, daemon, CEF, `site-cache.json`, or Web Bot Auth access; supports ephemeral HTTP or disposable-context `--render cdp` on `/devtools/browser` endpoints). |
+| `--cookie-domain <HOST>` | bare DNS hostname | Mandatory non-public-suffix pin (offline Mozilla PSL, plus exact `localhost` with explicit port for local tests) paired with `--storage-state`. |
+| `--output-dir <DIR>` | private (`0o700`) directory | Required destination directory whenever authenticated `--stage`, `--stage-resources`, or `--resources diagrams\|all` writes staged files (authenticated runs never write into `~/.pleb/artifacts/`). |
 
 In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `UI-Gated: ... | untrusted labels: ...` on `stderr` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
 
@@ -861,6 +864,7 @@ The milestone specifications in `docs/` record point-in-time design history (ear
 - [docs/06-agent-identity-webmcp-and-cdp-renderer.md](docs/06-agent-identity-webmcp-and-cdp-renderer.md) — Historical Milestone 6 design specification.
 - [docs/07-ui-gated-disclosure-and-escalation.md](docs/07-ui-gated-disclosure-and-escalation.md) — Historical Milestone 7 design specification (UI-gated disclosure rescue, `ui_gates`, `pleb extract`, passive `--no-navigate`).
 - [docs/08-declarative-reveal-scroll-and-dataset-indexing.md](docs/08-declarative-reveal-scroll-and-dataset-indexing.md) — Milestone 8 design specification (declarative `--reveal`, bounded `--scroll`, passive XHR `Dataset` indexing, CEF `v6-meta`).
+- [docs/09-domain-pinned-storage-state-handoff.md](docs/09-domain-pinned-storage-state-handoff.md) — Milestone 9 design specification (domain-pinned `storageState.json` handoff, `AuthenticatedRuntime`, disposable CDP `BrowserContext` isolation).
 
 ---
 

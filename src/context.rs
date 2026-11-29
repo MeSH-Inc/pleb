@@ -191,13 +191,17 @@ pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> 
     Ok(lock_file)
 }
 
-pub(crate) fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("path has no parent directory: {}", path.display()),
-        )
-    })?;
+pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path has no parent directory: {}", path.display()),
+            ));
+        }
+    };
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
