@@ -361,6 +361,28 @@ fn merge_alias_into_page(canonical: &mut CrawlPage, duplicate_requested_url: &st
     }
 }
 
+fn empty_crawl_result(
+    extract_mode: ExtractMode,
+    pages_attempted: usize,
+    stop_reason: TraversalStopReason,
+    start: Instant,
+) -> CrawlResult {
+    CrawlResult {
+        pages: Vec::new(),
+        extract_mode,
+        failed_pages: Vec::new(),
+        document_leaves: Vec::new(),
+        omitted_document_leaves: 0,
+        urls_discovered: 0,
+        pages_attempted,
+        sitemaps_fetched: 0,
+        output_bytes: 0,
+        remaining_frontier: 0,
+        stop_reason,
+        timing_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
 pub async fn crawl(
     ctx: &RuntimeContext,
     start_url: &str,
@@ -381,53 +403,22 @@ pub async fn crawl(
         .per_page_max_bytes
         .unwrap_or(DEFAULT_CRAWL_PER_PAGE_MAX_BYTES);
 
-    if max_pages == 0 {
-        return Ok(CrawlResult {
-            pages: Vec::new(),
-            extract_mode: options.extract_mode,
-            failed_pages: Vec::new(),
-            document_leaves: Vec::new(),
-            omitted_document_leaves: 0,
-            urls_discovered: 0,
-            pages_attempted: 0,
-            sitemaps_fetched: 0,
-            output_bytes: 0,
-            remaining_frontier: 0,
-            stop_reason: TraversalStopReason::ResultLimitReached,
-            timing_ms: start.elapsed().as_millis() as u64,
-        });
-    }
-    if max_attempts == 0 {
-        return Ok(CrawlResult {
-            pages: Vec::new(),
-            extract_mode: options.extract_mode,
-            failed_pages: Vec::new(),
-            document_leaves: Vec::new(),
-            omitted_document_leaves: 0,
-            urls_discovered: 0,
-            pages_attempted: 0,
-            sitemaps_fetched: 0,
-            output_bytes: 0,
-            remaining_frontier: 0,
-            stop_reason: TraversalStopReason::AttemptLimitReached,
-            timing_ms: start.elapsed().as_millis() as u64,
-        });
-    }
-    if options.max_output_bytes == Some(0) {
-        return Ok(CrawlResult {
-            pages: Vec::new(),
-            extract_mode: options.extract_mode,
-            failed_pages: Vec::new(),
-            document_leaves: Vec::new(),
-            omitted_document_leaves: 0,
-            urls_discovered: 0,
-            pages_attempted: 0,
-            sitemaps_fetched: 0,
-            output_bytes: 0,
-            remaining_frontier: 0,
-            stop_reason: TraversalStopReason::OutputBudgetReached,
-            timing_ms: start.elapsed().as_millis() as u64,
-        });
+    let stop_reason = if max_pages == 0 {
+        Some(TraversalStopReason::ResultLimitReached)
+    } else if max_attempts == 0 {
+        Some(TraversalStopReason::AttemptLimitReached)
+    } else if options.max_output_bytes == Some(0) {
+        Some(TraversalStopReason::OutputBudgetReached)
+    } else {
+        None
+    };
+    if let Some(stop_reason) = stop_reason {
+        return Ok(empty_crawl_result(
+            options.extract_mode,
+            0,
+            stop_reason,
+            start,
+        ));
     }
 
     let mut visited: HashSet<String> = HashSet::new();
@@ -453,20 +444,12 @@ pub async fn crawl(
     .await
     .map_err(anyhow::Error::new)?
     else {
-        return Ok(CrawlResult {
-            pages: Vec::new(),
-            extract_mode: options.extract_mode,
-            failed_pages: Vec::new(),
-            document_leaves: Vec::new(),
-            omitted_document_leaves: 0,
-            urls_discovered: 0,
-            pages_attempted: attempts_used,
-            sitemaps_fetched: 0,
-            output_bytes: 0,
-            remaining_frontier: 0,
-            stop_reason: TraversalStopReason::FrontierExhausted,
-            timing_ms: start.elapsed().as_millis() as u64,
-        });
+        return Ok(empty_crawl_result(
+            options.extract_mode,
+            attempts_used,
+            TraversalStopReason::FrontierExhausted,
+            start,
+        ));
     };
 
     // Under AuthenticatedRuntime, stay strictly bound to the validated initial
@@ -923,6 +906,48 @@ pub(crate) fn extract_mode_arg(mode: ExtractMode, prefix: &str) -> String {
     }
 }
 
+fn append_traversal_sections(
+    out: &mut String,
+    leaves: &[DiscoveredDocumentLeaf],
+    failures: &[CrawlFailure],
+    limit: usize,
+) -> (usize, usize) {
+    let mut omitted_leaves = 0;
+    let mut omitted_failures = 0;
+    if !leaves.is_empty() {
+        out.push_str("\n## Discovered Document Leaves\n");
+        for leaf in leaves {
+            let title = leaf
+                .title
+                .as_ref()
+                .map_or_else(String::new, |title| format!(" — {title}"));
+            let row = format!("- [{}] {}{title}\n", leaf.kind.as_str(), leaf.url);
+            if out.len() + row.len() <= limit {
+                out.push_str(&row);
+            } else {
+                omitted_leaves += 1;
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        out.push_str("\n## Failed Pages\n");
+        for fail in failures {
+            let row = format!(
+                "- {} (kind={}, depth={}): {}\n",
+                fail.url, fail.kind, fail.depth, fail.error
+            );
+            if out.len() + row.len() <= limit {
+                out.push_str(&row);
+            } else {
+                omitted_failures += 1;
+            }
+        }
+    }
+
+    (omitted_leaves, omitted_failures)
+}
+
 pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     let mut out = format!(
         "# Crawl Results: {}\nCrawled {} pages ({} attempted, stop_reason: {}) in {:.1}s",
@@ -956,8 +981,6 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         REPORT_LIMIT - OMISSION_RESERVE,
     ));
     let mut omitted_pages = 0;
-    let mut omitted_leaves = 0;
-    let mut omitted_failures = 0;
     for (i, page) in result.pages.iter().enumerate() {
         let mut body = String::new();
         if page.cached {
@@ -995,36 +1018,12 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
         out.push_str(&section);
     }
 
-    if !result.document_leaves.is_empty() {
-        out.push_str("\n## Discovered Document Leaves\n");
-        for leaf in &result.document_leaves {
-            let title = leaf
-                .title
-                .as_ref()
-                .map_or_else(String::new, |title| format!(" — {title}"));
-            let row = format!("- [{}] {}{title}\n", leaf.kind.as_str(), leaf.url);
-            if out.len() + row.len() <= REPORT_LIMIT - OMISSION_RESERVE {
-                out.push_str(&row);
-            } else {
-                omitted_leaves += 1;
-            }
-        }
-    }
-
-    if !result.failed_pages.is_empty() {
-        out.push_str("\n## Failed Pages\n");
-        for fail in &result.failed_pages {
-            let row = format!(
-                "- {} (kind={}, depth={}): {}\n",
-                fail.url, fail.kind, fail.depth, fail.error
-            );
-            if out.len() + row.len() <= REPORT_LIMIT - OMISSION_RESERVE {
-                out.push_str(&row);
-            } else {
-                omitted_failures += 1;
-            }
-        }
-    }
+    let (omitted_leaves, omitted_failures) = append_traversal_sections(
+        &mut out,
+        &result.document_leaves,
+        &result.failed_pages,
+        REPORT_LIMIT - OMISSION_RESERVE,
+    );
 
     if omitted_pages + omitted_leaves + omitted_failures > 0 {
         out.push_str(&format!(
@@ -1455,30 +1454,12 @@ pub fn format_map_output(result: &MapResult, host: &str) -> String {
         out.push_str(&format!("- {}\n", url));
     }
 
-    if !result.document_leaves.is_empty() {
-        out.push_str("\n## Discovered Document Leaves\n");
-        for leaf in &result.document_leaves {
-            match leaf.title.as_deref() {
-                Some(title) => out.push_str(&format!(
-                    "- [{}] {} — {}\n",
-                    leaf.kind.as_str(),
-                    leaf.url,
-                    title
-                )),
-                None => out.push_str(&format!("- [{}] {}\n", leaf.kind.as_str(), leaf.url)),
-            }
-        }
-    }
-
-    if !result.failed_pages.is_empty() {
-        out.push_str("\n## Failed Pages\n");
-        for fail in &result.failed_pages {
-            out.push_str(&format!(
-                "- {} (kind={}, depth={}): {}\n",
-                fail.url, fail.kind, fail.depth, fail.error
-            ));
-        }
-    }
+    append_traversal_sections(
+        &mut out,
+        &result.document_leaves,
+        &result.failed_pages,
+        usize::MAX,
+    );
 
     if result.omitted_document_leaves > 0 {
         out.push_str(&format!(

@@ -400,18 +400,6 @@ pub struct FetchOutput {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
-pub struct FetchHtmlResult {
-    pub html: String,
-    pub url: String,
-    pub status_code: u16,
-    pub content_type: Option<String>,
-    pub strategy: String,
-    pub content_outcome: ContentOutcome,
-    pub acquired_sha256: String,
-    pub warning: Option<String>,
-    pub parsed: Option<ParsedHtml>,
-}
-
 /// Shared acquisition result carrying both the extracted `FetchOutput` and
 /// outgoing navigational links discovered from HTML before optional Markdown
 /// mirror substitution (Milestone 11 §2.3).
@@ -1434,71 +1422,6 @@ fn merge_warning(dst: &mut Option<String>, src: Option<String>) {
         Some(existing) => format!("{existing}; {msg}"),
         None => msg,
     });
-}
-
-pub async fn fetch_html(
-    ctx: &RuntimeContext,
-    url: &str,
-    respect_robots: bool,
-) -> std::result::Result<FetchHtmlResult, FetchError> {
-    let inner = async {
-        let apply_rewrites = !ctx.is_authenticated();
-        let (effective, _) =
-            resolve_and_check_robots(ctx, url, apply_rewrites, respect_robots, false).await?;
-        let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
-        let render_mode = if ctx.is_authenticated() {
-            RenderMode::Cronet
-        } else {
-            RenderMode::Auto
-        };
-        let page = acquire_page(
-            ctx,
-            &effective,
-            render_mode,
-            SourceMode::None,
-            None,
-            respect_robots,
-            false,
-            crate::transport::RevealPolicy::None,
-            0,
-            true,
-            apply_rewrites,
-            false,
-            authorized_origin.as_ref(),
-            false,
-        )
-        .await?;
-        let final_path = url::Url::parse(&page.final_url)
-            .map(|u| u.path().to_string())
-            .unwrap_or_default();
-        if extract::is_verified_pdf_payload(page.content_type.as_deref(), &final_path, &page.body) {
-            return Err(FetchError::UnsupportedContentType {
-                url: page.final_url,
-                content_type: page.content_type,
-                byte_count: page.body.len(),
-                reason: UnsupportedContentReason::BinaryPayload,
-            });
-        }
-        let acquired_sha256 = sha256_hex(&page.body);
-        let html = crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref());
-        Ok(FetchHtmlResult {
-            html,
-            url: page.final_url,
-            status_code: page.status_code,
-            content_type: page.content_type,
-            strategy: page.strategy,
-            content_outcome: page.content_outcome,
-            acquired_sha256,
-            warning: page.warning,
-            parsed: page.parsed,
-        })
-    }
-    .await;
-    if ctx.is_authenticated() {
-        inner.map_err(sanitize_authenticated_error)
-    } else {
-        inner
-    }
 }
 
 pub async fn fetch_raw(

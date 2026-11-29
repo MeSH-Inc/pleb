@@ -1,3 +1,7 @@
+mod common;
+
+use common::build_minimal_text_pdf;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -944,56 +948,6 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     server.abort();
 }
 
-fn build_wave3_text_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut objects: Vec<String> = Vec::new();
-    let kids: Vec<String> = (0..pages.len())
-        .map(|i| format!("{} 0 R", 4 + i * 2))
-        .collect();
-    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
-    objects.push(format!(
-        "<< /Type /Pages /Kids [{}] /Count {} >>",
-        kids.join(" "),
-        pages.len()
-    ));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
-    for (i, text) in pages.iter().enumerate() {
-        let content_id = 5 + i * 2;
-        objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
-        ));
-        let escaped = text
-            .replace('\\', "\\\\")
-            .replace('(', "\\(")
-            .replace(')', "\\)");
-        let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
-        objects.push(format!(
-            "<< /Length {} >>\nstream\n{stream}\nendstream",
-            stream.len()
-        ));
-    }
-    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
-    let mut offsets = Vec::with_capacity(objects.len());
-    for (idx, body) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
-    }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for off in offsets {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    pdf
-}
-
 #[tokio::test]
 async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
     let index_hits = Arc::new(AtomicUsize::new(0));
@@ -1004,7 +958,7 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
     let pdf_hits = Arc::new(AtomicUsize::new(0));
     let csv_hits = Arc::new(AtomicUsize::new(0));
 
-    let pdf_bytes = Arc::new(build_wave3_text_pdf(&[
+    let pdf_bytes = Arc::new(build_minimal_text_pdf(&[
         "Spec cover summary page.",
         "Page two governing latency SLA: PDF_LEAF_EVIDENCE_4419.",
     ]));

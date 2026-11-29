@@ -1727,6 +1727,65 @@ fn slice_markdown_body_for_wire(
     )
 }
 
+fn append_mcp_traversal_sections(
+    out: &mut String,
+    leaves: &[crawl::DiscoveredDocumentLeaf],
+    failures: &[crawl::CrawlFailure],
+    max_leaves: usize,
+    max_failures: usize,
+    section_prefix: &str,
+    leaf_follow_up: &str,
+) {
+    if !leaves.is_empty() {
+        out.push_str(section_prefix);
+        out.push_str("## Discovered Document Leaves\n");
+        let shown = leaves.len().min(max_leaves);
+        for leaf in &leaves[..shown] {
+            out.push_str(&format!(
+                "- [{}] {}",
+                leaf.kind.as_str(),
+                wire_url(&leaf.url)
+            ));
+            if let Some(title) = &leaf.title {
+                out.push_str(" — ");
+                out.push_str(&clamp_meta_field(title, 120));
+            }
+            out.push_str(leaf_follow_up);
+            out.push('\n');
+        }
+        if shown < leaves.len() {
+            out.push_str(&format!(
+                "*... {} more document leaves omitted for 256 KiB MCP wire limit*\n",
+                leaves.len() - shown
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        out.push_str(if leaves.is_empty() {
+            section_prefix
+        } else {
+            "\n"
+        });
+        out.push_str("## Failed Pages\n");
+        let shown = failures.len().min(max_failures);
+        for fail in &failures[..shown] {
+            out.push_str(&format!(
+                "- {} (kind={}, depth={}): {}\n",
+                wire_url(&fail.url),
+                fail.kind,
+                fail.depth,
+                clamp_meta_field(&fail.error, 200)
+            ));
+        }
+        if shown < failures.len() {
+            out.push_str(&format!(
+                "*... {} more failed pages omitted for 256 KiB MCP wire limit*\n",
+                failures.len() - shown
+            ));
+        }
+    }
+}
+
 fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &str) -> String {
     let total = result.pages.len();
     let mut summary = format!(
@@ -1801,55 +1860,6 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
         full_headers.push(hdr);
     }
 
-    let append_leaves_and_failures = |out: &mut String, max_leaves: usize, max_failures: usize| {
-        if !result.document_leaves.is_empty() {
-            out.push_str("## Discovered Document Leaves\n");
-            let take_n = result.document_leaves.len().min(max_leaves);
-            for leaf in &result.document_leaves[..take_n] {
-                let u = wire_url(&leaf.url);
-                match leaf.title.as_deref() {
-                    Some(title) => out.push_str(&format!(
-                        "- [{}] {} — {} (follow up with pleb_fetch)\n",
-                        leaf.kind.as_str(),
-                        u,
-                        clamp_meta_field(title, 120)
-                    )),
-                    None => out.push_str(&format!(
-                        "- [{}] {} (follow up with pleb_fetch)\n",
-                        leaf.kind.as_str(),
-                        u
-                    )),
-                }
-            }
-            if take_n < result.document_leaves.len() {
-                out.push_str(&format!(
-                    "*... {} more document leaves omitted for 256 KiB MCP wire limit*\n",
-                    result.document_leaves.len() - take_n
-                ));
-            }
-            out.push('\n');
-        }
-        if !result.failed_pages.is_empty() {
-            out.push_str("## Failed Pages\n");
-            let take_n = result.failed_pages.len().min(max_failures);
-            for fail in &result.failed_pages[..take_n] {
-                out.push_str(&format!(
-                    "- {} (kind={}, depth={}): {}\n",
-                    wire_url(&fail.url),
-                    fail.kind,
-                    fail.depth,
-                    clamp_meta_field(&fail.error, 200)
-                ));
-            }
-            if take_n < result.failed_pages.len() {
-                out.push_str(&format!(
-                    "*... {} more failed pages omitted for 256 KiB MCP wire limit*\n",
-                    result.failed_pages.len() - take_n
-                ));
-            }
-        }
-    };
-
     let assemble = |headers: &[String],
                     per_body_cap: Option<usize>,
                     max_pages_shown: usize,
@@ -1886,7 +1896,15 @@ fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &s
                 total - shown
             ));
         }
-        append_leaves_and_failures(&mut out, max_leaves, max_failures);
+        append_mcp_traversal_sections(
+            &mut out,
+            &result.document_leaves,
+            &result.failed_pages,
+            max_leaves,
+            max_failures,
+            "",
+            " (follow up with pleb_fetch)",
+        );
         out.trim_end().to_string()
     };
 
@@ -2007,47 +2025,15 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
                 result.urls.len() - shown_urls
             ));
         }
-        if !result.document_leaves.is_empty() {
-            out.push_str("\n## Discovered Document Leaves\n");
-            let shown_leaves = result.document_leaves.len().min(max_leaves);
-            for leaf in &result.document_leaves[..shown_leaves] {
-                let u = wire_url(&leaf.url);
-                match leaf.title.as_deref() {
-                    Some(title) => out.push_str(&format!(
-                        "- [{}] {} — {}\n",
-                        leaf.kind.as_str(),
-                        u,
-                        clamp_meta_field(title, 120)
-                    )),
-                    None => out.push_str(&format!("- [{}] {}\n", leaf.kind.as_str(), u)),
-                }
-            }
-            if shown_leaves < result.document_leaves.len() {
-                out.push_str(&format!(
-                    "*... {} more document leaves omitted for 256 KiB MCP wire limit*\n",
-                    result.document_leaves.len() - shown_leaves
-                ));
-            }
-        }
-        if !result.failed_pages.is_empty() {
-            out.push_str("\n## Failed Pages\n");
-            let shown_fails = result.failed_pages.len().min(max_failures);
-            for fail in &result.failed_pages[..shown_fails] {
-                out.push_str(&format!(
-                    "- {} (kind={}, depth={}): {}\n",
-                    wire_url(&fail.url),
-                    fail.kind,
-                    fail.depth,
-                    clamp_meta_field(&fail.error, 200)
-                ));
-            }
-            if shown_fails < result.failed_pages.len() {
-                out.push_str(&format!(
-                    "*... {} more failed pages omitted for 256 KiB MCP wire limit*\n",
-                    result.failed_pages.len() - shown_fails
-                ));
-            }
-        }
+        append_mcp_traversal_sections(
+            &mut out,
+            &result.document_leaves,
+            &result.failed_pages,
+            max_leaves,
+            max_failures,
+            "\n",
+            "",
+        );
         out.trim_end().to_string()
     };
 

@@ -1,3 +1,7 @@
+mod common;
+
+use common::build_minimal_text_pdf;
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,45 +46,6 @@ impl Drop for HermeticStateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn pdf_escape_literal(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
-
-/// Build a minimal, spec-valid PDF 1.4 containing one page per entry in `pages`.
-fn build_text_pdf(pages: &[&str]) -> Vec<u8> {
-    let mut objects: Vec<String> = Vec::new();
-    // 1: Catalog, 2: Pages, 3: Font
-    let page_count = pages.len();
-    let kids: Vec<String> = (0..page_count)
-        .map(|i| format!("{} 0 R", 4 + i * 2))
-        .collect();
-    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
-    objects.push(format!(
-        "<< /Type /Pages /Kids [{}] /Count {} >>",
-        kids.join(" "),
-        page_count
-    ));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
-
-    for (i, text) in pages.iter().enumerate() {
-        let content_id = 5 + i * 2;
-        objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
-        ));
-        let escaped = pdf_escape_literal(text);
-        let stream = format!("BT\n/F1 14 Tf\n72 720 Td\n({escaped}) Tj\nET\n");
-        objects.push(format!(
-            "<< /Length {} >>\nstream\n{}endstream",
-            stream.len(),
-            stream
-        ));
-    }
-
-    assemble_pdf(&objects, None)
 }
 
 /// Build a minimal, spec-valid PDF 1.4 with a single page containing only an Image XObject (zero text).
@@ -204,7 +169,7 @@ fn test_ctx(dir: &HermeticStateDir) -> RuntimeContext {
 
 #[tokio::test]
 async fn online_pdf_fetch_extracts_multipage_markdown_supports_section_and_octet_stream_pdf() {
-    let pdf_bytes = build_text_pdf(&[
+    let pdf_bytes = build_minimal_text_pdf(&[
         "Executive Summary on Page One",
         "Architecture Appendix on Page Two",
     ]);
@@ -401,7 +366,7 @@ async fn pdf_worker_timeout_kills_reaps_child_and_releases_semaphore_slot() {
     std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
     std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let pdf_bytes = build_text_pdf(&["Fast follow-up"]);
+    let pdf_bytes = build_minimal_text_pdf(&["Fast follow-up"]);
     let start = Instant::now();
     let err = extract_pdf_supervised_with_timeout(
         &pdf_bytes,
@@ -655,7 +620,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     // 4a. Authenticated PDF --section miss must also redact both content and warning.
     let pdf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pdf_addr = pdf_listener.local_addr().unwrap();
-    let auth_pdf_bytes = build_text_pdf(&["CONFIDENTIAL_PDF_PAGE_TEXT"]);
+    let auth_pdf_bytes = build_minimal_text_pdf(&["CONFIDENTIAL_PDF_PAGE_TEXT"]);
     let pdf_server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = pdf_listener.accept().await else {
@@ -798,7 +763,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     );
 
     // 5. Dropping a slow PDF worker future cancels, kills/reaps the child, and still lets subsequent PDFs run.
-    let pdf = build_text_pdf(&["Cancel Recovery OK"]);
+    let pdf = build_minimal_text_pdf(&["Cancel Recovery OK"]);
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));
     let extract_opts = ExtractOptions::default();
     let cancelled_fut = pleb::extract::pdf::extract_pdf_supervised_with_timeout(
