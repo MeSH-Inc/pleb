@@ -152,6 +152,27 @@ pleb skill install [--dir <PATH>] [--force]   # works anywhere (binary-only or s
 bash scripts/install-skill.sh                 # source-checkout symlink helper
 ```
 
+### Upgrading
+
+`pleb` cuts releases frequently (fixes, extraction improvements, and milestone capabilities). Because `pleb` is zero-telemetry, it never performs background update checks; upgrade through the same channel you installed from:
+
+```bash
+# Homebrew tap (MeSH-Inc/tap)
+brew upgrade pleb
+
+# crates.io (pure-Rust reqwest/rustls)
+cargo install pleb --locked
+
+# Repository checkout with Chromium 154 Cronet
+git pull --rebase
+cargo install --path . --features cronet --locked
+
+# Refresh installed agent SKILL.md copies after upgrading
+pleb skill install --force
+```
+
+After binary replacement, any running `daemon.sock` process restarts automatically on the next `pleb` invocation via compile-time `PLEB_BUILD_ID` validation. If a release updates the optional CEF renderer (`pleb status` reports a protocol mismatch), stop the daemon and rebuild CEF (`pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` or `install-cef-linux.sh --force`). Local state under `~/.pleb/` (`auth.json`, `page-cache/`, `artifacts/`, `site-rules.json`) is preserved across upgrades.
+
 ### Verifying the Installation
 
 ```bash
