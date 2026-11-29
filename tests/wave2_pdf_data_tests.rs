@@ -764,6 +764,39 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         deep_doc.content
     );
 
+    // 4c. text/plain served at a .csv/.tsv URL projects into structured Markdown tables,
+    // while text/plain at a .txt URL remains plain-text passthrough (inverse guard).
+    let raw_csv = b"sepal_length,sepal_width,species\n5.1,3.5,setosa\n4.9,3.0,versicolor\n";
+    let csv_plain_doc = pleb::extract::extract_document_bytes(
+        raw_csv,
+        &url::Url::parse("https://raw.githubusercontent.com/org/repo/main/iris.csv").unwrap(),
+        Some("text/plain; charset=utf-8"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        csv_plain_doc
+            .content
+            .contains("| sepal_length | sepal_width | species |"),
+        "text/plain .csv URL must project into Markdown table: {}",
+        csv_plain_doc.content
+    );
+    let txt_plain_doc = pleb::extract::extract_document_bytes(
+        raw_csv,
+        &url::Url::parse("https://raw.githubusercontent.com/org/repo/main/notes.txt").unwrap(),
+        Some("text/plain; charset=utf-8"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !txt_plain_doc.content.contains("## Summary")
+            && txt_plain_doc
+                .content
+                .contains("sepal_length,sepal_width,species"),
+        "text/plain .txt URL must stay raw passthrough: {}",
+        txt_plain_doc.content
+    );
+
     // 5. Dropping a slow PDF worker future cancels, kills/reaps the child, and still lets subsequent PDFs run.
     let pdf = build_text_pdf(&["Cancel Recovery OK"]);
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_pleb"));

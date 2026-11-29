@@ -828,6 +828,44 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         "oversized id rejection line must stay strictly bounded"
     );
 
+    // 8. Truncating a Markdown batch item mid-code-fence closes the fence cleanly so
+    // subsequent batch items are never swallowed into the code block.
+    let fence_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 208,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {
+                    "urls": [
+                        format!("http://127.0.0.1:{}/esc-1", addr.port()),
+                        format!("http://127.0.0.1:{}/esc-2", addr.port())
+                    ],
+                    "render": "cronet",
+                    "max_chars_per_url": 60
+                }
+            }
+        }),
+    )
+    .await;
+    let fence_text = fence_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let fence_count = fence_text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(
+        fence_count % 2,
+        0,
+        "truncated Markdown batch items must close open fences evenly (found {fence_count}):\n{fence_text}"
+    );
+    assert!(
+        fence_text.contains("## [2/2]"),
+        "second batch item header must remain visible outside code fences"
+    );
+
     server.abort();
     drop(writer);
     let _ = handle.await;

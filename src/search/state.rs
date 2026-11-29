@@ -27,14 +27,14 @@ pub struct ProviderHealthEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SkippedProvider {
+pub struct SkippedProvider {
     pub provider: ConcreteProvider,
     pub cooldown_remaining_secs: u64,
     pub last_error_status: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum DispatchDecision {
+pub enum DispatchDecision {
     Selected {
         provider: ConcreteProvider,
         wait_ms: u64,
@@ -236,7 +236,7 @@ pub(crate) async fn reserve_dispatch(
     .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
 }
 
-pub(crate) fn reserve_dispatch_sync(
+pub fn reserve_dispatch_sync(
     state_dir: &Path,
     ordered_candidates: &[ConcreteProvider],
     fingerprints: &BTreeMap<ConcreteProvider, String>,

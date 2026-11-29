@@ -1614,6 +1614,15 @@ fn serialize_pruned_html(
                     );
                     return;
                 }
+                if try_emit_normalized_span_table(
+                    node,
+                    in_interactive,
+                    rescued,
+                    math_only_nodes,
+                    out,
+                ) {
+                    return;
+                }
             }
 
             out.push('<');
@@ -2298,6 +2307,226 @@ fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
         }
     }
     has_nested_table
+}
+
+fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
+    el.attr(attr)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(32))
+        .unwrap_or(1)
+}
+
+/// Normalize HTML data tables that use `colspan`/`rowspan`, `<th scope="row">`,
+/// mixed `<th>`/`<td>` first rows, or ragged row widths into an explicit uniform
+/// HTML table grid before `htmd` converts it to Markdown so cells are never dropped
+/// or shifted under spanning headers.
+fn try_emit_normalized_span_table<'a>(
+    table: NodeRef<'a, Node>,
+    in_interactive: bool,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &HashSet<NodeId>,
+    out: &mut String,
+) -> bool {
+    struct RawCell<'a> {
+        node: NodeRef<'a, Node>,
+        is_th: bool,
+        is_scope_row: bool,
+        colspan: usize,
+        rowspan: usize,
+    }
+    struct RawRow<'a> {
+        from_thead: bool,
+        cells: Vec<RawCell<'a>>,
+    }
+
+    let mut caption_node: Option<NodeRef<'a, Node>> = None;
+    let mut rows: Vec<RawRow<'a>> = Vec::new();
+    let mut has_any_th = false;
+    let mut has_any_thead = false;
+    let mut has_spans = false;
+
+    let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
+        let mut cells = Vec::new();
+        for cell in tr.children() {
+            if let Node::Element(cel) = cell.value() {
+                if matches!(cel.name(), "th" | "td") {
+                    let is_th = cel.name() == "th";
+                    let is_scope_row = cel.attr("scope").is_some_and(|s| {
+                        matches!(s.trim().to_ascii_lowercase().as_str(), "row" | "rowgroup")
+                    });
+                    let colspan = parse_table_span_attr(cel, "colspan");
+                    let rowspan = parse_table_span_attr(cel, "rowspan");
+                    has_any_th |= is_th;
+                    has_spans |= colspan > 1 || rowspan > 1;
+                    cells.push(RawCell {
+                        node: cell,
+                        is_th,
+                        is_scope_row,
+                        colspan,
+                        rowspan,
+                    });
+                }
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(RawRow { from_thead, cells });
+        }
+    };
+
+    for child in table.children() {
+        let Node::Element(el) = child.value() else {
+            continue;
+        };
+        match el.name() {
+            "caption" if caption_node.is_none() => caption_node = Some(child),
+            "thead" => {
+                has_any_thead = true;
+                for tr in child.children() {
+                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
+                        push_tr(tr, true);
+                    }
+                }
+            }
+            "tbody" | "tfoot" => {
+                for tr in child.children() {
+                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
+                        push_tr(tr, false);
+                    }
+                }
+            }
+            "tr" => push_tr(child, false),
+            _ => {}
+        }
+    }
+
+    if rows.is_empty() || (!has_any_th && !has_any_thead) {
+        return false;
+    }
+
+    let row0 = &rows[0];
+    let row0_all_th = row0.cells.iter().all(|c| c.is_th);
+    let row0_has_scope_row = row0.cells.iter().any(|c| c.is_scope_row);
+    let row0_col_header = (row0.from_thead || row0_all_th) && !row0_has_scope_row;
+    let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
+    if !has_spans && row0_col_header && !ragged {
+        return false;
+    }
+
+    let mut grid: Vec<Vec<(bool, String)>> = Vec::with_capacity(rows.len());
+    let mut active_rowspans: Vec<(usize, String)> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for raw_row in &rows {
+        let mut out_row: Vec<(bool, String)> = Vec::new();
+        let mut col = 0usize;
+
+        let flush_active = |col: &mut usize,
+                            active: &mut Vec<(usize, String)>,
+                            out_row: &mut Vec<(bool, String)>| {
+            while *col < active.len() && active[*col].0 > 0 {
+                let carried = active[*col].1.clone();
+                active[*col].0 -= 1;
+                out_row.push((false, carried));
+                *col += 1;
+            }
+        };
+
+        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        for cell in &raw_row.cells {
+            flush_active(&mut col, &mut active_rowspans, &mut out_row);
+            let mut cell_html = String::new();
+            for ch in cell.node.children() {
+                serialize_pruned_html(
+                    ch,
+                    in_interactive,
+                    false,
+                    rescued,
+                    math_only_nodes,
+                    &mut cell_html,
+                );
+            }
+            let bold_row_hdr = cell.is_th && !row0_col_header;
+            for offset in 0..cell.colspan {
+                let text = if offset == 0 {
+                    cell_html.clone()
+                } else {
+                    String::new()
+                };
+                if col >= active_rowspans.len() {
+                    active_rowspans.resize(col + 1, (0, String::new()));
+                }
+                if cell.rowspan > 1 {
+                    active_rowspans[col] = (cell.rowspan - 1, String::new());
+                }
+                out_row.push((bold_row_hdr && offset == 0, text));
+                col += 1;
+            }
+        }
+        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        max_cols = max_cols.max(out_row.len());
+        grid.push(out_row);
+    }
+
+    if max_cols == 0 {
+        return false;
+    }
+
+    if let Some(cap) = caption_node {
+        let mut cap_html = String::new();
+        for ch in cap.children() {
+            serialize_pruned_html(
+                ch,
+                in_interactive,
+                false,
+                rescued,
+                math_only_nodes,
+                &mut cap_html,
+            );
+        }
+        if !cap_html.trim().is_empty() {
+            out.push_str("<p><strong>");
+            out.push_str(cap_html.trim());
+            out.push_str("</strong></p>");
+        }
+    }
+
+    out.push_str("<table><thead><tr>");
+    let body_start = if row0_col_header {
+        for c in 0..max_cols {
+            out.push_str("<th>");
+            if let Some((_, html)) = grid[0].get(c) {
+                out.push_str(html);
+            }
+            out.push_str("</th>");
+        }
+        1
+    } else {
+        for _ in 0..max_cols {
+            out.push_str("<th></th>");
+        }
+        0
+    };
+    out.push_str("</tr></thead><tbody>");
+    for row in &grid[body_start..] {
+        out.push_str("<tr>");
+        for c in 0..max_cols {
+            out.push_str("<td>");
+            if let Some((bold, html)) = row.get(c) {
+                if *bold && !html.trim().is_empty() {
+                    out.push_str("<strong>");
+                    out.push_str(html);
+                    out.push_str("</strong>");
+                } else {
+                    out.push_str(html);
+                }
+            }
+            out.push_str("</td>");
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</tbody></table>");
+    true
 }
 
 fn emit_unwrapped_layout_table(

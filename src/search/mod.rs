@@ -47,7 +47,7 @@ pub enum SearchProvider {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum ConcreteProvider {
+pub enum ConcreteProvider {
     Brave,
     Tavily,
     Serper,

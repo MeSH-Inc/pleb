@@ -17,6 +17,11 @@ pub fn html_to_compact_markdown(
     }
     let mut builder = HtmlToMarkdown::builder().skip_tags(tags_to_skip);
 
+    builder = builder.add_handler(
+        vec!["th", "td"],
+        |handlers: &dyn Handlers, element: Element| Some(handlers.walk_children(element.node)),
+    );
+
     builder = builder.add_handler(vec!["svg"], |_handlers: &dyn Handlers, element: Element| {
         for attr in element.attrs.iter() {
             if attr.name.local.as_ref() == "aria-label" {
@@ -671,6 +676,10 @@ impl FenceTracker {
             return FenceLine::Opening;
         }
         FenceLine::Outside
+    }
+
+    pub(crate) fn closing_fence(&self) -> Option<String> {
+        self.0.map(|(fc, fl)| fc.to_string().repeat(fl))
     }
 }
 

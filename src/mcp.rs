@@ -742,8 +742,14 @@ async fn call_fetch(
         .await;
         results.sort_by_key(|(idx, _)| *idx);
         let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
-        let rendered =
-            format_mcp_batch_output(req_id, &ordered, per_url_char_cap, offset, metadata_only);
+        let rendered = format_mcp_batch_output(
+            req_id,
+            &ordered,
+            per_url_char_cap,
+            offset,
+            metadata_only,
+            format == OutputFormat::Markdown,
+        );
         return Ok(tool_ok(rendered));
     }
 
@@ -918,6 +924,7 @@ fn format_mcp_batch_output(
     max_chars_per_url: usize,
     _requested_offset: usize,
     metadata_only: bool,
+    is_markdown: bool,
 ) -> String {
     let total = items.len();
     let mut full_headers: Vec<String> = Vec::with_capacity(total);
@@ -1026,12 +1033,25 @@ fn format_mcp_batch_output(
                 let prefix = &raw[..slice_end];
                 if slice_end > 0 {
                     if further_shortened {
+                        let mut closing = String::new();
+                        if is_markdown {
+                            let mut tracker = crate::extract::markdown::FenceTracker::default();
+                            for line in prefix.lines() {
+                                tracker.step(line);
+                            }
+                            if let Some(close_fence) = tracker.closing_fence() {
+                                if !prefix.ends_with('\n') {
+                                    closing.push('\n');
+                                }
+                                closing.push_str(&close_fence);
+                            }
+                        }
                         let suffix = if char_trunc && exact_end == char_end {
                             format!("\n\n[... truncated to {max_chars_per_url} chars]")
                         } else {
                             "\n\n[... truncated for batch wire limit]".to_string()
                         };
-                        rendered_body = Some(format!("{prefix}{suffix}"));
+                        rendered_body = Some(format!("{prefix}{closing}{suffix}"));
                     } else {
                         rendered_body = Some(prefix.to_string());
                     }

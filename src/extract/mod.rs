@@ -182,6 +182,22 @@ pub(crate) fn longest_backtick_run(s: &str) -> usize {
     best
 }
 
+fn effective_data_format(mime: Option<&str>, page_url: &::url::Url) -> Option<data::DataFormat> {
+    if let Some(fmt) = data::detect_data_format(mime) {
+        return Some(fmt);
+    }
+    if mime == Some("text/plain") {
+        let path = page_url.path().trim_end_matches('/');
+        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".csv") {
+            return Some(data::DataFormat::Csv);
+        }
+        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".tsv") {
+            return Some(data::DataFormat::Tsv);
+        }
+    }
+    None
+}
+
 pub fn extract_document_bytes(
     body: &[u8],
     page_url: &::url::Url,
@@ -194,7 +210,7 @@ pub fn extract_document_bytes(
             .windows(b"jsonfeed.org/version/1".len())
             .any(|w| w == b"jsonfeed.org/version/1");
     if !is_json_feed_candidate {
-        if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+        if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
             let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
             let bounded = if byte_truncated {
                 &body[..data::MAX_DATA_EXTRACT_BYTES]
@@ -293,7 +309,7 @@ fn extract_document_core(
         &inner_opts,
     )?;
     let is_structured_data =
-        data::detect_data_format(extract_mime(content_type).as_deref()).is_some();
+        effective_data_format(extract_mime(content_type).as_deref(), page_url).is_some();
     if options.mode != ExtractMode::Full
         && options.format != OutputFormat::Html
         && (is_structured_data || !is_passthrough_non_html(content_type))
@@ -348,7 +364,7 @@ fn extract_document_parsed_inner(
         return feed::extract_feed(body, page_url, mime.as_deref(), options);
     }
 
-    if let Some(data_format) = data::detect_data_format(mime.as_deref()) {
+    if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
         return Ok(data::extract_structured_data(body, data_format, options));
     }
 

@@ -1074,20 +1074,58 @@ async fn brave_burst_spillover_and_intent_routing() {
     .unwrap();
     assert_eq!(r1.provider, "brave");
 
-    // 2. Immediate second general query (< 1100ms) -> Brave burst demoted -> spills to Tavily!
-    let r2 = search_with_endpoints(
-        &ctx,
-        "rust tokio tutorial",
-        &SearchOptions {
-            limit: 3,
-            provider: SearchProvider::Auto,
-            ..SearchOptions::default()
-        },
-        &endpoints,
+    // 2. Deterministic Brave burst spillover boundary (1099ms demotes to Tavily; 1100ms stays Brave).
+    let burst_dir = temp_state_dir();
+    let ordered = [
+        pleb::search::ConcreteProvider::Brave,
+        pleb::search::ConcreteProvider::Tavily,
+    ];
+    let mut fps = std::collections::BTreeMap::new();
+    fps.insert(pleb::search::ConcreteProvider::Brave, "b-fp".to_string());
+    fps.insert(pleb::search::ConcreteProvider::Tavily, "t-fp".to_string());
+    let d1 = pleb::search::state::reserve_dispatch_sync(&burst_dir, &ordered, &fps, 10_000, 10_000)
+        .unwrap();
+    assert!(matches!(
+        d1,
+        pleb::search::state::DispatchDecision::Selected {
+            provider: pleb::search::ConcreteProvider::Brave,
+            wait_ms: 0,
+            ..
+        }
+    ));
+    let d2 = pleb::search::state::reserve_dispatch_sync(
+        &burst_dir,
+        &ordered,
+        &fps,
+        10_000 + 1_099,
+        10_000,
     )
-    .await
     .unwrap();
-    assert_eq!(r2.provider, "tavily");
+    assert!(matches!(
+        d2,
+        pleb::search::state::DispatchDecision::Selected {
+            provider: pleb::search::ConcreteProvider::Tavily,
+            wait_ms: 0,
+            ..
+        }
+    ));
+    let d3 = pleb::search::state::reserve_dispatch_sync(
+        &burst_dir,
+        &ordered,
+        &fps,
+        10_000 + 1_100,
+        10_000,
+    )
+    .unwrap();
+    assert!(matches!(
+        d3,
+        pleb::search::state::DispatchDecision::Selected {
+            provider: pleb::search::ConcreteProvider::Brave,
+            wait_ms: 0,
+            ..
+        }
+    ));
+    let _ = std::fs::remove_dir_all(&burst_dir);
 
     // 3. Lexical needle query -> routes to Serper (Exact order: Searxng -> Serper -> ...)
     let r3 = search_with_endpoints(
