@@ -4,7 +4,7 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.4.1.tar.gz"
+  url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.5.0.tar.gz"
   sha256 "9aa79e92a68dd860f06974460af429aa7158135daec37fba5e5830435399904b"
   license "MIT"
   head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
