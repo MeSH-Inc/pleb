@@ -23,7 +23,7 @@ pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL: usize = 12_000;
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
-pub const MAX_MCP_EXTRACT_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
 
@@ -398,7 +398,7 @@ fn tool_definitions() -> Value {
                     "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section or offset)" },
                     "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus)" },
                     "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (default and ceiling 262144; pass Next-Offset as offset to continue)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
                     "no_rewrite": { "type": "boolean", "description": "Disable URL rewriting rules (default false)" },
@@ -509,7 +509,7 @@ fn tool_definitions() -> Value {
                     "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section or offset)" },
                     "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus)" },
                     "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (default 262144)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (default and ceiling 262144)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
                     "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" }
@@ -808,6 +808,7 @@ async fn call_fetch(
         }
     }
 
+    let max_bytes = document_max_bytes(max_bytes, focus.is_some());
     let opts = FetchOptions {
         extract: ExtractOptions {
             format,
@@ -1203,11 +1204,7 @@ async fn call_extract(
     let focus = opt_nonempty_str(args, "focus")?;
     let section = opt_nonempty_str(args, "section")?;
     let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
-    let max_bytes = Some(
-        opt_positive_usize(args, "max_bytes")?
-            .unwrap_or(MAX_MCP_EXTRACT_OUTPUT_BYTES)
-            .min(MAX_MCP_EXTRACT_OUTPUT_BYTES),
-    );
+    let max_bytes = document_max_bytes(opt_positive_usize(args, "max_bytes")?, focus.is_some());
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
     let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
     let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
@@ -1330,6 +1327,17 @@ async fn call_extract(
         format!("{}\n\n{}", lines.join("\n"), doc.content)
     };
     Ok(tool_ok(text))
+}
+
+/// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
+/// `pleb_extract`): explicit values are capped at the document budget, `focus` keeps its
+/// own default projection budget, and every other request gets the full document budget.
+fn document_max_bytes(requested: Option<usize>, has_focus: bool) -> Option<usize> {
+    match requested {
+        Some(bytes) => Some(bytes.min(MAX_MCP_DOCUMENT_OUTPUT_BYTES)),
+        None if has_focus => None,
+        None => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
+    }
 }
 
 fn validate_extract_projection_params(

@@ -74,6 +74,18 @@ async fn spawn_mcp_test_origin() -> String {
                         out.extend_from_slice(png);
                         out
                     }
+                    "/large" => {
+                        let paragraphs: String = (0..4000)
+                            .map(|i| format!("<p>Paragraph {i} carries enough prose to exceed the document budget.</p>"))
+                            .collect();
+                        let body = format!("<html><head><title>Large</title></head><body><main><h1>Large</h1>{paragraphs}</main></body></html>");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .into_bytes()
+                    }
                     "/waf" => concat!(
                         "HTTP/1.1 403 Forbidden\r\n",
                         "Content-Type: text/html\r\n",
@@ -496,6 +508,63 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn mcp_single_fetch_defaults_to_document_byte_budget() {
+    let base = spawn_mcp_test_origin().await;
+    let state_dir = hermetic_dir("mcp-budget");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(5),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
+    let mut writer = client_out;
+    let mut reader = BufReader::new(client_in);
+
+    for (id, arguments) in [
+        (
+            1,
+            json!({ "url": format!("{base}/large"), "render": "cronet" }),
+        ),
+        (
+            2,
+            json!({ "url": format!("{base}/large"), "render": "cronet", "max_bytes": 10_000_000 }),
+        ),
+    ] {
+        let resp = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "pleb_fetch", "arguments": arguments }
+            }),
+        )
+        .await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let (header, body) = text.split_once("\n\n").unwrap();
+        assert!(
+            body.len() <= pleb::mcp::MAX_MCP_DOCUMENT_OUTPUT_BYTES,
+            "id={id} body={}",
+            body.len()
+        );
+        assert!(header.contains("Next-Offset: "), "id={id} header={header}");
+    }
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 #[tokio::test]
 async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     use std::os::unix::fs::PermissionsExt;
