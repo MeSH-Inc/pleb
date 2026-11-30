@@ -140,6 +140,8 @@ Notes:
 
 ## Environment Variables
 
+Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`, `no`, or `off` to disable. Flag-backed variables (`PLEB_NO_DAEMON`, `PLEB_NO_WEB_BOT_AUTH`, `PLEB_PREFER_CDP`) reject any other value.
+
 | Variable | Effect |
 | :--- | :--- |
 | `PLEB_HOME` | Default path for `--state-dir` (fallback `~/.pleb`). |
@@ -152,7 +154,7 @@ Notes:
 | `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST` | Host-scoped Cloudflare Access credentials for `wss://` CDP endpoints. |
 | `PLEB_NO_WEB_BOT_AUTH` | Disables Web Bot Auth request signing (`--no-web-bot-auth`). |
 | `PLEB_CDP_URL`, `PLEB_CDP_TIMEOUT`, `PLEB_PREFER_CDP` | Default WebSocket CDP endpoint, timeout seconds, and `--render auto` preference. |
-| `PLEB_NO_KEYCHAIN=1` *(or `true`)* | Disables macOS Keychain reads/writes (uses `<state_dir>/credentials.json` under `--storage auto`). |
+| `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (uses `<state_dir>/credentials.json` under `--storage auto`). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary. |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef`. |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit `pleb` executable path spawned for `daemon.sock`. |

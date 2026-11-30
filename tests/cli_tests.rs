@@ -1580,6 +1580,37 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
 }
 
 #[tokio::test]
+async fn boolean_env_flags_accept_documented_numeric_values() {
+    let state_dir = temp_dir();
+    let status = |value: &'static str| {
+        Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_DAEMON", value)
+            .env("PLEB_NO_WEB_BOT_AUTH", value)
+            .env("PLEB_PREFER_CDP", value)
+            .arg("--state-dir")
+            .arg(state_dir.path())
+            .args(["status", "--json"])
+            .output()
+    };
+    for (value, enabled) in [("1", true), ("0", false), ("yes", true), ("off", false)] {
+        let out = status(value).await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "PLEB_*={value}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["cdp_renderer"]["prefer_cdp"], enabled, "{value}");
+    }
+    let out = status("bogus").await.unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid value 'bogus'"));
+}
+
+#[tokio::test]
 async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};

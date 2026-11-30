@@ -783,11 +783,6 @@ fn extract_protocol_version(bytes: &[u8]) -> Option<String> {
         })
 }
 
-fn is_no_home_cef_enabled() -> bool {
-    std::env::var("PLEB_NO_HOME_CEF")
-        .is_ok_and(|val| val == "1" || val.eq_ignore_ascii_case("true"))
-}
-
 pub fn find_renderer_in(state_dir: &Path) -> Option<PathBuf> {
     find_renderer_with_override(state_dir, None)
 }
@@ -809,7 +804,7 @@ pub fn find_renderer_with_override(
         }
     }
 
-    let no_home_cef = is_no_home_cef_enabled();
+    let no_home_cef = crate::context::env_flag_enabled("PLEB_NO_HOME_CEF");
     let mut candidates = Vec::new();
 
     if !no_home_cef {

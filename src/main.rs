@@ -50,7 +50,7 @@ struct Cli {
     cef_timeout: u64,
 
     /// Disable RFC 9421 Web Bot Auth request signing
-    #[arg(long, global = true, env = "PLEB_NO_WEB_BOT_AUTH")]
+    #[arg(long, global = true, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_arg)]
     no_web_bot_auth: bool,
 
     /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
@@ -62,7 +62,7 @@ struct Cli {
     cdp_timeout: u64,
 
     /// Prefer CDP over local CEF during --render auto escalation
-    #[arg(long, global = true, env = "PLEB_PREFER_CDP")]
+    #[arg(long, global = true, env = "PLEB_PREFER_CDP", value_parser = parse_flag_arg)]
     prefer_cdp: bool,
 
     /// Directory for local cache and session state
@@ -70,7 +70,7 @@ struct Cli {
     state_dir: Option<PathBuf>,
 
     /// Disable persistent background daemon sharing for this command
-    #[arg(long, global = true, env = "PLEB_NO_DAEMON")]
+    #[arg(long, global = true, env = "PLEB_NO_DAEMON", value_parser = parse_flag_arg)]
     no_daemon: bool,
 
     /// Idle timeout in seconds for the auto-spawned background daemon
@@ -96,6 +96,12 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+/// Parses boolean flag values (including `PLEB_*` environment values) with the shared vocabulary.
+fn parse_flag_arg(value: &str) -> Result<bool, String> {
+    pleb::context::parse_flag_value(value)
+        .ok_or_else(|| "expected 1, true, yes, on, 0, false, no, or off".to_string())
 }
 
 #[derive(Subcommand)]

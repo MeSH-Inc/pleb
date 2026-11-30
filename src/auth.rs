@@ -510,15 +510,8 @@ pub fn validate_credential(provider: CredentialProvider, raw: &str) -> Result<Se
     }
 }
 
-fn is_truthy_env_flag(value: &str) -> bool {
-    let trimmed = value.trim();
-    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-}
-
 fn keychain_disabled() -> bool {
-    std::env::var(NO_KEYCHAIN_ENV)
-        .ok()
-        .is_some_and(|v| is_truthy_env_flag(&v))
+    crate::context::env_flag_enabled(NO_KEYCHAIN_ENV)
 }
 
 fn keychain_enabled() -> bool {
@@ -1857,11 +1850,13 @@ mod vault_tests {
         );
         assert!(decode_hex_vault_key("not-hex").is_err());
 
-        for truthy in ["1", "true", "TRUE", " True "] {
-            assert!(is_truthy_env_flag(truthy), "expected truthy for {truthy:?}");
+        use crate::context::parse_flag_value;
+        for truthy in ["1", "true", "TRUE", " True ", "yes", "On"] {
+            assert_eq!(parse_flag_value(truthy), Some(true), "{truthy:?}");
         }
-        for falsy in ["", "0", "false", "FALSE", "yes", "on"] {
-            assert!(!is_truthy_env_flag(falsy), "expected falsy for {falsy:?}");
+        for falsy in ["", "0", "false", "FALSE", "no", "off"] {
+            assert_eq!(parse_flag_value(falsy), Some(false), "{falsy:?}");
         }
+        assert_eq!(parse_flag_value("maybe"), None);
     }
 }

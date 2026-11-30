@@ -116,6 +116,22 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Parses one boolean flag value from the shared `PLEB_*` vocabulary: `1`, `true`, `yes`,
+/// or `on` enable; `0`, `false`, `no`, `off`, or empty disable (trimmed, ASCII
+/// case-insensitive). Returns `None` for anything else.
+pub fn parse_flag_value(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+/// Reports whether boolean environment flag `name` is set to an enabling value.
+pub fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| parse_flag_value(&v) == Some(true))
+}
+
 pub fn default_state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("PLEB_HOME") {
         let path = PathBuf::from(dir);
