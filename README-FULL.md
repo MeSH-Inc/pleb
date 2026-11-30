@@ -448,9 +448,9 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 
 | Control | Behavior |
 | :--- | :--- |
-| `--extract clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). |
+| `--extract clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). In every non-HTML output format, `clean` and `article` also remove invisible Unicode tag characters (`U+E0000`–`U+E007F`) and bidirectional overrides/isolates from every content type, including Markdown, plain text, feeds, transcripts, and raw source files. |
 | `--extract article` | Applies all `clean` pruning, then scopes output to the primary `<article>` (single or `>= 65%` dominant), `<main>` / `[role="main"]`, or highest non-link-text container. |
-| `--extract full` | Keeps the full document body (including YAML frontmatter and verbatim feed/transcript payloads), stripping only executable `<script>`/`<style>`/`<noscript>`/`<template>` and `<pre>` UI noise. |
+| `--extract full` | Keeps the full document body (including YAML frontmatter and verbatim feed/transcript payloads and invisible Unicode), stripping only executable `<script>`/`<style>`/`<noscript>`/`<template>` and `<pre>` UI noise. |
 | `--max-bytes <N>` | Hard UTF-8 byte cap with line-boundary and balanced code-fence closing before `[... truncated]`. |
 | `--no-images` / `--no-links` | Drops image tags or unwraps anchors to plain text when context budget is tight. |
 

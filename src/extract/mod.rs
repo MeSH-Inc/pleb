@@ -191,13 +191,17 @@ pub fn wrap_raw_code_document(
     language: Option<&str>,
     options: &ExtractOptions,
 ) -> ExtractedDocument {
+    let mut code = code.to_string();
+    if strips_concealed_unicode(options) {
+        strip_concealed_unicode(&mut code);
+    }
     let raw = if options.format == OutputFormat::Markdown {
-        let fence = "`".repeat((longest_backtick_run(code) + 1).max(3));
+        let fence = "`".repeat((longest_backtick_run(&code) + 1).max(3));
         let lang = language.unwrap_or("");
         let trimmed_code = code.trim_end_matches('\n');
         format!("# {filename}\n\n{fence}{lang}\n{trimmed_code}\n{fence}")
     } else {
-        code.to_string()
+        code
     };
     let proj = apply_projection_or_slice(&raw, options);
     ExtractedDocument {
@@ -296,6 +300,13 @@ pub(crate) fn is_concealed_unicode(c: char) -> bool {
     )
 }
 
+/// Clean and article extraction drop concealed Unicode (tag characters and bidi
+/// overrides/isolates) from every textual output, whatever the source content type;
+/// `Full` mode and HTML output stay verbatim.
+fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
+    options.mode != ExtractMode::Full && options.format != OutputFormat::Html
+}
+
 fn strip_concealed_unicode(s: &mut String) {
     if s.chars().any(is_concealed_unicode) {
         s.retain(|c| !is_concealed_unicode(c));
@@ -353,12 +364,7 @@ fn extract_document_core(
         content_type,
         &inner_opts,
     )?;
-    let is_structured_data =
-        effective_data_format(extract_mime(content_type).as_deref(), page_url).is_some();
-    if options.mode != ExtractMode::Full
-        && options.format != OutputFormat::Html
-        && (is_structured_data || !is_passthrough_non_html(content_type))
-    {
+    if strips_concealed_unicode(options) {
         strip_concealed_unicode(&mut doc.content);
         if let Some(title) = doc.title.as_mut() {
             strip_concealed_unicode(title);

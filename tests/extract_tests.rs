@@ -2710,6 +2710,39 @@ fn concealed_channel_stripping_preserves_benign_styles_webmcp_and_full_mode() {
 }
 
 #[test]
+fn concealed_unicode_is_stripped_from_every_cleaned_content_type() {
+    let url = Url::parse("https://example.com/source").unwrap();
+    let hidden = "\u{E0049}\u{202E}\u{2066}";
+    let is_hidden = |c: char| hidden.contains(c);
+    let cases = [
+        ("text/markdown", format!("# Doc\n\nVisible{hidden} prose.\n")),
+        ("text/plain", format!("Visible{hidden} prose.\n")),
+        (
+            "application/rss+xml",
+            format!("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Feed</title><item><title>Item</title><description>Visible{hidden} prose.</description></item></channel></rss>"),
+        ),
+        (
+            "text/vtt",
+            format!("WEBVTT\n\n00:00.000 --> 00:01.000\nVisible{hidden} prose.\n"),
+        ),
+    ];
+    for (content_type, body) in cases {
+        let doc =
+            extract_document(&body, &url, Some(content_type), &ExtractOptions::default()).unwrap();
+        assert!(
+            doc.content.contains("Visible prose."),
+            "{content_type}: {}",
+            doc.content
+        );
+        assert!(!doc.content.chars().any(is_hidden), "{content_type}");
+    }
+    let code = format!("fn main() {{}} // {hidden}\n");
+    let wrapped =
+        wrap_raw_code_document("main.rs", &code, Some("rust"), &ExtractOptions::default());
+    assert!(!wrapped.content.chars().any(is_hidden));
+}
+
+#[test]
 fn focus_projection_recovers_late_sections_splits_identifiers_and_enforces_byte_and_fence_bounds() {
     use pleb::extract::focus::focus_document;
     use pleb::extract::markdown::open_fence_at;
