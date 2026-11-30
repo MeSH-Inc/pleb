@@ -1145,6 +1145,57 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
+async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let origin = spawn_escalation_origin_server().await;
+    for path in ["/js-shell", "/blocked-page"] {
+        let state_dir = temp_state_dir();
+        let cef_dir = state_dir.path().join("cef");
+        std::fs::create_dir_all(&cef_dir).unwrap();
+        let renderer_bin = cef_dir.join("pleb-renderer");
+        let script = r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+import json, sys
+
+sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "error": None}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>"
+    hdr = {"status_code": 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(html)
+    sys.stdout.buffer.flush()
+"#;
+        std::fs::write(&renderer_bin, script).unwrap();
+        std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            cef_timeout: Duration::from_secs(10),
+            cef_renderer_executable: Some(renderer_bin),
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let result =
+            fetch_document(&ctx, &format!("{origin}{path}"), &FetchOptions::default()).await;
+        assert!(
+            matches!(result, Err(FetchError::Challenge { .. })),
+            "{path}: expected FetchError::Challenge, got {:?}",
+            result.map(|out| out.warning)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn auto_mode_fails_fast_on_cronet_challenge_without_escalating_to_cef() {
     use std::os::unix::fs::PermissionsExt;
 

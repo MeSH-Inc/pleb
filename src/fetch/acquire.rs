@@ -967,7 +967,7 @@ pub(super) async fn acquire_page(
                 if matches!(err, FetchError::Timeout { .. }) {
                     ctx.site_cache.record(host, "cdp_timeout", timing_ms);
                 }
-                if is_non_fallback_cdp_fetch_error(&err) || !plan.allow_cronet_fallback {
+                if is_non_fallback_render_error(&err) || !plan.allow_cronet_fallback {
                     return Err(err);
                 }
                 tracing::warn!(
@@ -1811,6 +1811,9 @@ pub(super) async fn acquire_page(
                         RendererEscalation::Completed(res) => return *res,
                         RendererEscalation::Unavailable(err) => return Err(err),
                         RendererEscalation::RenderFailed(err) => {
+                            if is_non_fallback_render_error(&err) {
+                                return Err(err);
+                            }
                             tracing::warn!(
                                 "JS shell detected ({}) on {} and CEF escalation failed: {}",
                                 reason,
@@ -1837,7 +1840,7 @@ pub(super) async fn acquire_page(
                             RendererEscalation::Completed(res) => return *res,
                             RendererEscalation::Unavailable(err) => return Err(err),
                             RendererEscalation::RenderFailed(err) => {
-                                if is_non_fallback_cdp_fetch_error(&err) {
+                                if is_non_fallback_render_error(&err) {
                                     return Err(err);
                                 }
                                 tracing::warn!(
@@ -1888,6 +1891,20 @@ pub(super) async fn acquire_page(
             })
         }
         ResponseClassification::Blocked { status, reason } => {
+            // A challenge or HTTP error the renderer observed at the target is the verdict;
+            // any other render failure keeps the original network block.
+            let render_failure = |backend: &str, err: FetchError| match err {
+                FetchError::Challenge { .. } | FetchError::HttpError { .. } => err,
+                _ => FetchError::Blocked {
+                    url: final_url.clone(),
+                    status,
+                    reason,
+                    detail: format_block_detail(
+                        &format!("network blocked and {backend} escalation failed: {err}"),
+                        &diagnostics,
+                    ),
+                },
+            };
             match plan.escalation {
                 EscalationBackend::Cef => {
                     match try_cef_escalation(ctx, host, start, &final_url, effective_selector).await
@@ -1895,15 +1912,7 @@ pub(super) async fn acquire_page(
                         RendererEscalation::Completed(res) => return *res,
                         RendererEscalation::Unavailable(err) => return Err(err),
                         RendererEscalation::RenderFailed(err) => {
-                            return Err(FetchError::Blocked {
-                                url: final_url,
-                                status,
-                                reason,
-                                detail: format_block_detail(
-                                    &format!("network blocked and CEF escalation failed: {}", err),
-                                    &diagnostics,
-                                ),
-                            });
+                            return Err(render_failure("CEF", err));
                         }
                     }
                 }
@@ -1923,24 +1932,7 @@ pub(super) async fn acquire_page(
                             RendererEscalation::Completed(res) => return *res,
                             RendererEscalation::Unavailable(err) => return Err(err),
                             RendererEscalation::RenderFailed(err) => {
-                                if matches!(
-                                    err,
-                                    FetchError::Challenge { .. } | FetchError::HttpError { .. }
-                                ) {
-                                    return Err(err);
-                                }
-                                return Err(FetchError::Blocked {
-                                    url: final_url,
-                                    status,
-                                    reason,
-                                    detail: format_block_detail(
-                                        &format!(
-                                            "network blocked and CDP escalation failed: {}",
-                                            err
-                                        ),
-                                        &diagnostics,
-                                    ),
-                                });
+                                return Err(render_failure("CDP", err));
                             }
                         }
                     }
@@ -2457,7 +2449,9 @@ fn challenge_error_from_cdp(result: CdpRenderResult, reason: String) -> FetchErr
     }
 }
 
-fn is_non_fallback_cdp_fetch_error(err: &FetchError) -> bool {
+/// Reports whether a browser render error is a verdict about the target (or an unusable
+/// request) that must surface as-is instead of falling back to unrendered network content.
+fn is_non_fallback_render_error(err: &FetchError) -> bool {
     match err {
         FetchError::CdpUnavailable(_)
         | FetchError::Challenge { .. }
