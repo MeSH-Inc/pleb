@@ -45,7 +45,7 @@ pub fn format_resource_cue(resources: &[ResourceDescriptor], surface: Surface) -
     }
     let manifest = surface.param("resources", "manifest");
     let hint = match surface {
-        Surface::CliExtract => format!("pass {manifest}"),
+        Surface::CliExtract | Surface::McpExtract => format!("pass {manifest}"),
         Surface::CliFetch | Surface::McpFetch => {
             format!(
                 "pass {manifest} or {}",

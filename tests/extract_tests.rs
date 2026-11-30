@@ -4415,6 +4415,114 @@ fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_d
 }
 
 #[test]
+fn markdown_projections_share_setext_and_atx_heading_boundaries() {
+    use pleb::extract::{extract_outline, format_sections_cue, Surface};
+
+    let filler = "A paragraph with enough text to trigger a sections cue. ".repeat(240);
+    let markdown = format!(
+        "Guide\n=\n\nIntroduction.\n\n---\n\n  Details\n   --- \t\n\n    # indented comment\n\t# tab comment\n\n{filler}\n\n```markdown\n# Fenced heading\n\nFenced Setext\n====\n```\n\n   ## Appendix\n\nAppendix body."
+    );
+    let outline = extract_outline(&markdown);
+    assert_eq!(outline.content.lines().count(), 3, "{}", outline.content);
+    assert!(outline.content.contains("- # Guide ("));
+    assert!(outline.content.contains("- ## Details ("));
+    assert!(outline.content.contains("- ## Appendix ("));
+
+    let url = Url::parse("https://example.org/guide.md").unwrap();
+    let section = |heading: &str| {
+        let doc = extract_document(
+            &markdown,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                section: Some(heading.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.warning, None);
+        doc.content
+    };
+    let guide = section("Guide");
+    assert!(guide.starts_with("# Guide\n\nIntroduction.\n\n---"));
+    assert!(guide.contains("## Appendix\n\nAppendix body."));
+    let details = section("Details");
+    assert!(details.starts_with("## Details\n\n    # indented comment\n\t# tab comment"));
+    assert!(!details.contains("Appendix body."));
+
+    let cue = format_sections_cue(&markdown, markdown.len(), Surface::CliFetch).unwrap();
+    assert!(cue.contains("3 headings): Details | Appendix"), "{cue}");
+}
+
+#[test]
+fn setext_scanner_rejects_non_heading_blocks() {
+    use pleb::extract::extract_outline;
+
+    for preceding in [
+        "prose on the first line\nprose on the second line",
+        "> Quoted text",
+        "- List item",
+        "* List item",
+        "+ List item",
+        "10. List item",
+        "2) List item",
+        "| Table cell |",
+        "* * *",
+        "    Indented code",
+        "\tIndented code",
+    ] {
+        let markdown = format!("{preceding}\n---\n\n## Real heading");
+        let outline = extract_outline(&markdown);
+        assert_eq!(
+            outline.content.lines().count(),
+            1,
+            "{markdown}\n{}",
+            outline.content
+        );
+        assert!(outline.content.starts_with("- ## Real heading ("));
+    }
+    let leading_rule = "---\n\nHeading after rule\n---\n\nBody";
+    let outline = extract_outline(leading_rule);
+    assert!(outline.content.starts_with("- ## Heading after rule ("));
+
+    let frontmatter = "---\ntitle: Guide\n\nsummary: Metadata only\n---\n\n## Heading";
+    let outline = extract_outline(frontmatter);
+    assert_eq!(outline.content.lines().count(), 1, "{}", outline.content);
+    assert!(outline.content.starts_with("- ## Heading ("));
+}
+
+#[test]
+fn truncated_markdown_retains_whole_document_sections_cue() {
+    use pleb::extract::{format_sections_cue, Surface, SECTIONS_CUE_MIN_BYTES};
+
+    let filler = "Details about the document. ".repeat(500);
+    let markdown = format!("# Guide\n\n{filler}\n\n## Setup\n\nInstall.\n\n## Usage\n\nRun.");
+    assert!(markdown.len() >= SECTIONS_CUE_MIN_BYTES);
+    let url = Url::parse("https://example.org/guide.md").unwrap();
+    let options = ExtractOptions {
+        max_bytes: Some(2000),
+        ..Default::default()
+    };
+    let doc = extract_document(&markdown, &url, Some("text/markdown"), &options).unwrap();
+    assert!(doc.truncated);
+    assert!(doc.content.len() <= 2000);
+    assert!(!doc.content.contains("## Setup"));
+
+    let cue = options
+        .sections_cue(
+            doc.pre_slice_sections.as_ref(),
+            &doc.content,
+            Surface::CliExtract,
+        )
+        .unwrap();
+    assert_eq!(
+        Some(&cue),
+        format_sections_cue(&markdown, markdown.len(), Surface::CliExtract).as_ref()
+    );
+    assert!(cue.contains("3 headings): Setup | Usage"), "{cue}");
+}
+
+#[test]
 fn section_miss_respects_small_byte_budgets_without_continuation() {
     let url = Url::parse("https://example.org/guide.md").unwrap();
     for max in [8, 32] {

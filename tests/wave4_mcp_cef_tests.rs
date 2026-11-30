@@ -298,6 +298,39 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
     assert!(text.contains("truncated to 24 chars"));
     assert!(text.contains("Error: HTTP 404"));
 
+    assert!(text.contains("Next-Offset: "), "{text}");
+
+    for projection in [
+        json!({"outline": true}),
+        json!({"focus": "payload"}),
+        json!({"section": "Missing section"}),
+    ] {
+        let mut arguments = json!({
+            "urls": [format!("{base}/fast-2")],
+            "render": "cronet",
+            "max_chars_per_url": 8
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(projection.as_object().unwrap().clone());
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("truncated to 8 chars"), "{text}");
+        assert!(!text.contains("Next-Offset:"), "{text}");
+    }
+
     // 2. Wire envelope cap <= 256 KiB across three 120 KB pages while preserving all 3 headers.
     let huge_resp = send_rpc(
         &mut writer,

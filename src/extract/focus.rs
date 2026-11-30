@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::markdown::{
-    open_fence_at, split_atx_heading, truncate_markdown, FenceLine, FenceTracker,
+    is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading, truncate_markdown,
+    FenceLine, FenceTracker,
 };
-use super::{floor_char_boundary, Surface};
+use super::{native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, Surface};
 
 /// Default byte budget (~4,000 tokens) when `--focus` is used without explicit `--max-bytes`.
 pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
@@ -11,11 +13,10 @@ pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
 /// Minimum extracted Markdown byte length before emitting a compact `Sections:` navigation cue.
 pub const SECTIONS_CUE_MIN_BYTES: usize = 12_000;
 
-const MAX_CUE_HEADING_BYTES: usize = 64;
 const MAX_SECTIONS_CUE_LIST_BYTES: usize = 340;
 
 struct SectionBlock<'a> {
-    heading: &'a str,
+    heading: Cow<'a, str>,
     level: u8,
     body: String,
 }
@@ -42,7 +43,7 @@ pub fn extract_outline(markdown: &str) -> OutlineResult {
         .iter()
         .enumerate()
         .filter_map(|(idx, sec)| {
-            let label = normalize_heading_label(sec.heading);
+            let label = normalize_heading_label(&sec.heading);
             (!label.is_empty()).then_some((idx, sec.level, label))
         })
         .collect();
@@ -84,55 +85,90 @@ pub fn format_sections_cue(
     content_bytes: usize,
     surface: Surface,
 ) -> Option<String> {
-    if content_bytes < SECTIONS_CUE_MIN_BYTES {
-        return None;
-    }
-    let (_, sections) = split_sections(markdown);
-    let headings: Vec<(u8, String)> = sections
-        .iter()
-        .filter_map(|sec| {
-            let label = sanitize_cue_heading(&normalize_heading_label(sec.heading));
-            (!label.is_empty()).then_some((sec.level, label))
-        })
-        .collect();
-    if headings.len() < 2 {
-        return None;
-    }
+    PreSliceSections::scan(markdown, content_bytes).map(|sections| sections.format(surface))
+}
 
-    let h2_labels: Vec<String> = headings
-        .iter()
-        .filter(|(lvl, _)| *lvl == 2)
-        .map(|(_, l)| l.clone())
-        .collect();
-    let display_labels: Vec<String> = if h2_labels.len() >= 2 {
-        h2_labels
-    } else {
-        let shallow: Vec<String> = headings
-            .iter()
-            .filter(|(lvl, _)| *lvl <= 3)
-            .map(|(_, l)| l.clone())
-            .collect();
-        if shallow.len() >= 2 {
-            shallow
-        } else {
-            headings.into_iter().map(|(_, l)| l).collect()
+/// Bounded heading summary for navigation after slicing the document body.
+#[derive(Debug, Clone)]
+pub struct PreSliceSections {
+    content_bytes: usize,
+    heading_count: usize,
+    summary: String,
+}
+
+impl PreSliceSections {
+    pub(super) fn scan(markdown: &str, content_bytes: usize) -> Option<Self> {
+        if content_bytes < SECTIONS_CUE_MIN_BYTES {
+            return None;
         }
-    };
+        let (_, sections) = split_sections(markdown);
+        let headings: Vec<(u8, String)> = sections
+            .iter()
+            .filter_map(|sec| {
+                let label = sanitize_cue_label(&normalize_heading_label(&sec.heading))?;
+                Some((sec.level, label))
+            })
+            .collect();
+        if headings.len() < 2 {
+            return None;
+        }
 
-    let summary =
-        format_bounded_label_list(&display_labels, MAX_SECTIONS_CUE_LIST_BYTES, "sections");
-    let section_arg = surface.param("section", "<heading>");
-    let focus_arg = surface.param("focus", "<query>");
-    let outline_arg = match surface {
-        Surface::McpFetch => "outline=true",
-        Surface::CliFetch | Surface::CliExtract => "--outline",
-    };
+        let h2_labels: Vec<String> = headings
+            .iter()
+            .filter(|(lvl, _)| *lvl == 2)
+            .map(|(_, label)| label.clone())
+            .collect();
+        let display_labels = if h2_labels.len() >= 2 {
+            h2_labels
+        } else {
+            let shallow: Vec<String> = headings
+                .iter()
+                .filter(|(lvl, _)| *lvl <= 3)
+                .map(|(_, label)| label.clone())
+                .collect();
+            if shallow.len() >= 2 {
+                shallow
+            } else {
+                headings.into_iter().map(|(_, label)| label).collect()
+            }
+        };
 
-    Some(format!(
-        "Sections ({}, {} headings): {summary} — pass {section_arg}, {focus_arg}, or {outline_arg}",
-        format_byte_size(content_bytes),
-        sections.len()
-    ))
+        Some(Self {
+            content_bytes,
+            heading_count: sections.len(),
+            summary: format_bounded_label_list(
+                &display_labels,
+                MAX_SECTIONS_CUE_LIST_BYTES,
+                "sections",
+            ),
+        })
+    }
+
+    fn format(&self, surface: Surface) -> String {
+        let section_arg = surface.param("section", "<heading>");
+        let focus_arg = surface.param("focus", "<query>");
+        let outline_arg = match surface {
+            Surface::McpFetch | Surface::McpExtract => "outline=true",
+            Surface::CliFetch | Surface::CliExtract => "--outline",
+        };
+        format!(
+            "Sections ({}, {} headings): {} — pass {section_arg}, {focus_arg}, or {outline_arg}",
+            format_byte_size(self.content_bytes),
+            self.heading_count,
+            self.summary,
+        )
+    }
+
+    pub(super) fn format_or_scan(
+        summary: Option<&Self>,
+        markdown: &str,
+        surface: Surface,
+    ) -> Option<String> {
+        match summary {
+            Some(summary) => Some(summary.format(surface)),
+            None => format_sections_cue(markdown, markdown.len(), surface),
+        }
+    }
 }
 
 fn section_subtree_bytes(sections: &[SectionBlock<'_>], root_idx: usize) -> usize {
@@ -153,27 +189,12 @@ fn section_subtree_bytes(sections: &[SectionBlock<'_>], root_idx: usize) -> usiz
     total
 }
 
-fn format_byte_size(bytes: usize) -> String {
+pub(super) fn format_byte_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     }
-}
-
-fn sanitize_cue_heading(label: &str) -> String {
-    let cleaned: String = label
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.len() <= MAX_CUE_HEADING_BYTES {
-        return cleaned;
-    }
-    let cut = floor_char_boundary(&cleaned, MAX_CUE_HEADING_BYTES.saturating_sub(3));
-    format!("{}…", cleaned[..cut].trim_end())
 }
 
 /// Extract exact Markdown section(s) matching `selector` (exact -> prefix -> substring,
@@ -183,7 +204,7 @@ pub fn extract_section(markdown: &str, selector: &str) -> SectionExtractResult {
     let query_lower = normalize_heading_label(selector).to_ascii_lowercase();
     let labels: Vec<String> = sections
         .iter()
-        .map(|s| normalize_heading_label(s.heading))
+        .map(|s| normalize_heading_label(&s.heading))
         .collect();
     let lowers: Vec<String> = labels.iter().map(|l| l.to_ascii_lowercase()).collect();
 
@@ -304,7 +325,7 @@ pub fn focus_document(
 
     let heading_tokens: Vec<Vec<String>> = sections
         .iter()
-        .map(|s| tokenize_terms(&strip_inline_markdown_links(s.heading)))
+        .map(|s| tokenize_terms(&strip_inline_markdown_links(&s.heading)))
         .collect();
     let doc_tokens: Vec<Vec<String>> = sections
         .iter()
@@ -489,7 +510,7 @@ fn format_bounded_toc(
         .enumerate()
         .filter(|(idx, _)| !selected.contains(idx))
         .filter_map(|(_, s)| {
-            let norm = normalize_heading_label(s.heading);
+            let norm = normalize_heading_label(&s.heading);
             (!norm.is_empty()).then_some(norm)
         })
         .collect();
@@ -544,42 +565,105 @@ fn join_subblocks(blocks: &[String], chosen: &[usize]) -> String {
     parts.join("\n\n")
 }
 
-fn split_sections<'a>(markdown: &'a str) -> (String, Vec<SectionBlock<'a>>) {
-    let mut preamble = Vec::new();
+fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
+    let (frontmatter, body) = parse_leading_frontmatter(markdown)
+        .map_or(("", markdown), |frontmatter| {
+            markdown.split_at(frontmatter.end_offset)
+        });
+    let mut preamble: Vec<&str> = frontmatter.lines().collect();
     let mut sections = Vec::new();
-    let mut cur_heading: Option<(&'a str, u8)> = None;
-    let mut cur_lines: Vec<&'a str> = Vec::new();
+    let mut heading = None;
+    let mut section_lines = Vec::new();
     let mut fence = FenceTracker::default();
+    let mut previous_blank = frontmatter.is_empty();
+    let mut lines = body.lines().peekable();
 
-    let flush = |heading: Option<(&'a str, u8)>,
-                 lines: &mut Vec<&'a str>,
-                 out: &mut Vec<SectionBlock<'a>>| {
-        if let Some((heading, level)) = heading {
-            out.push(SectionBlock {
-                heading,
-                level,
-                body: lines.join("\n").trim().to_string(),
-            });
-            lines.clear();
-        }
-    };
-
-    for line in markdown.lines() {
-        if fence.step(line) == FenceLine::Outside {
-            if let Some((level, _, _)) = split_atx_heading(line.trim_start()) {
-                flush(cur_heading.take(), &mut cur_lines, &mut sections);
-                cur_heading = Some((line, level));
-                continue;
+    while let Some(line) = lines.next() {
+        let start = block_line_start(line);
+        let outside_fence = fence.step(start.unwrap_or("")) == FenceLine::Outside;
+        let next_heading = start.filter(|_| outside_fence).and_then(|start| {
+            if let Some((level, _, _)) = split_atx_heading(start) {
+                return Some((Cow::Borrowed(start), level));
             }
-        }
-        if cur_heading.is_some() {
-            cur_lines.push(line);
+            if previous_blank && is_setext_heading_text(start) {
+                if let Some(level) = lines.peek().and_then(|next| setext_level(next)) {
+                    lines.next();
+                    let hashes = if level == 1 { "#" } else { "##" };
+                    return Some((Cow::Owned(format!("{hashes} {}", start.trim_end())), level));
+                }
+            }
+            None
+        });
+        previous_blank = line.trim().is_empty();
+
+        if let Some(next_heading) = next_heading {
+            if let Some((heading, level)) = heading.replace(next_heading) {
+                sections.push(section_block(heading, level, &section_lines));
+                section_lines.clear();
+            }
+        } else if heading.is_some() {
+            section_lines.push(line);
         } else {
             preamble.push(line);
         }
     }
-    flush(cur_heading, &mut cur_lines, &mut sections);
-    (preamble.join("\n").trim().to_string(), sections)
+    if let Some((heading, level)) = heading {
+        sections.push(section_block(heading, level, &section_lines));
+    }
+    (join_section_lines(&preamble), sections)
+}
+
+fn section_block<'a>(heading: Cow<'a, str>, level: u8, lines: &[&str]) -> SectionBlock<'a> {
+    SectionBlock {
+        heading,
+        level,
+        body: join_section_lines(lines),
+    }
+}
+
+fn join_section_lines(lines: &[&str]) -> String {
+    let start = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(lines.len());
+    lines[start..].join("\n").trim_end().to_string()
+}
+
+fn block_line_start(line: &str) -> Option<&str> {
+    let start = line.trim_start_matches(' ');
+    (line.len() - start.len() <= 3 && !start.starts_with('\t')).then_some(start)
+}
+
+fn setext_level(line: &str) -> Option<u8> {
+    let underline = block_line_start(line)?.trim_end_matches([' ', '\t']);
+    let marker = *underline.as_bytes().first()?;
+    let level = match marker {
+        b'=' => 1,
+        b'-' => 2,
+        _ => return None,
+    };
+    underline
+        .bytes()
+        .all(|byte| byte == marker)
+        .then_some(level)
+}
+
+fn is_setext_heading_text(line: &str) -> bool {
+    if line.trim().is_empty()
+        || line.starts_with(['>', '|', '<'])
+        || is_empty_atx_heading(line)
+        || is_thematic_break(line, false)
+    {
+        return false;
+    }
+    let marker = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let ordered = marker.len() < line.len() && marker.starts_with(['.', ')']);
+    let unordered = line.starts_with(['-', '*', '+']);
+    if ordered || unordered {
+        let after_marker = &marker[1..];
+        return !after_marker.is_empty() && !after_marker.starts_with([' ', '\t']);
+    }
+    true
 }
 
 fn split_subblocks(body: &str) -> Vec<String> {

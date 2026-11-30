@@ -207,6 +207,64 @@ async fn fresh_hit_serves_section_offset_focus_no_cache_bypasses_and_status_repo
 }
 
 #[tokio::test]
+async fn outline_and_section_share_a_cached_markdown_response() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/guide.md", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let body =
+            "Guide\n=====\n\nSetup\n-----\n\nInstall the client.\n\n## Usage\n\nRun the client.";
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = [0; 4096];
+            if socket.read(&mut buffer).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            origin_hits.fetch_add(1, Ordering::SeqCst);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nCache-Control: public, max-age=120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let dir = HermeticStateDir::new();
+    let ctx = cache_ctx(&dir);
+    let options = FetchOptions {
+        render: RenderMode::Cronet,
+        extract: ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let outline = fetch_document(&ctx, &url, &options).await.unwrap();
+    assert!(!outline.cached);
+    assert!(outline.content.contains("- ## Setup ("));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let section = fetch_document(
+        &ctx,
+        &url,
+        &FetchOptions {
+            extract: ExtractOptions {
+                section: Some("Setup".into()),
+                ..Default::default()
+            },
+            ..options
+        },
+    )
+    .await
+    .unwrap();
+    assert!(section.cached);
+    assert_eq!(section.acquired_sha256, outline.acquired_sha256);
+    assert_eq!(section.content, "## Setup\n\nInstall the client.");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn stale_entry_revalidates_304_and_evicts_when_304_declares_no_store() {
     let reval_hits = Arc::new(AtomicUsize::new(0));
     let revoke_hits = Arc::new(AtomicUsize::new(0));

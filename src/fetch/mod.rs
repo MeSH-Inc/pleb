@@ -395,6 +395,8 @@ pub struct FetchOutput {
     pub next_offset: Option<usize>,
     #[serde(skip)]
     pub slice_origin: crate::extract::SliceOrigin,
+    #[serde(skip)]
+    pub pre_slice_sections: Option<crate::extract::PreSliceSections>,
     pub timing_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1138,6 +1140,7 @@ async fn extract_and_finalize_page_with_links(
                 truncated: pdf_res.document.truncated,
                 next_offset: pdf_res.document.next_offset,
                 slice_origin: pdf_res.document.slice_origin,
+                pre_slice_sections: pdf_res.document.pre_slice_sections,
                 timing_ms: start.elapsed().as_millis() as u64,
                 warning,
                 resources: Vec::new(),
@@ -1342,6 +1345,7 @@ async fn extract_and_finalize_page_with_links(
             truncated: extracted.truncated,
             next_offset: extracted.next_offset,
             slice_origin: extracted.slice_origin,
+            pre_slice_sections: extracted.pre_slice_sections,
             timing_ms: start.elapsed().as_millis() as u64,
             warning,
             resources: extracted.resources,

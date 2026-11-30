@@ -507,6 +507,112 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
+#[tokio::test]
+async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
+    let dir = hermetic_dir("mcp-extract-cues");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
+            cef_renderer_executable: Some(dir.join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_in);
+
+    let response = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    let tool_list = response["result"]["tools"].as_array().unwrap();
+    for name in ["pleb_fetch", "pleb_extract"] {
+        let tool = tool_list.iter().find(|tool| tool["name"] == name).unwrap();
+        let description = tool["inputSchema"]["properties"]["max_bytes"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(description.contains("ceiling 262144"), "{description}");
+        assert!(
+            description.contains("default 262144, or 16000 when focus is set"),
+            "{description}"
+        );
+    }
+
+    let filler = "Architecture reference and documentation. ".repeat(350);
+    let html = format!(
+        r#"<html><head><title>Guide</title></head><body><main>
+        <h1>Guide</h1><p>{filler}</p>
+        <h2>Architecture</h2>
+        <img src="/diagram.png" width="640" height="480" alt="Architecture diagram">
+        <h2>Examples</h2>
+        <div role="tablist">
+            <button role="tab" aria-selected="true" aria-controls="python">Python</button>
+            <button role="tab" aria-selected="false" aria-controls="rust">Rust</button>
+        </div>
+        <div role="tabpanel" id="python">Visible Python example.</div>
+        <div role="tabpanel" id="rust" hidden>Hidden Rust example.</div>
+        <form toolname="search_docs" tooldescription="Search documentation" action="/search">
+            <input name="query"><button type="submit">Search</button>
+        </form>
+        </main></body></html>"#
+    );
+    for (id, policy) in [(2, "none"), (3, "manifest")] {
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"pleb_extract","arguments":{
+                    "content":html,"url":"https://example.org/guide",
+                    "content_type":"text/html","max_bytes":2000,"resources":policy,"tools":policy
+                }
+            }}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let (header, body) = text.split_once("\n\n").unwrap();
+        assert!(body.len() <= 2000 && !body.contains("## Architecture"));
+        assert!(header.contains("Architecture | Examples"), "{header}");
+        assert!(header.contains("section=\"<heading>\""), "{header}");
+
+        assert!(
+            header.contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\")"),
+            "{header}"
+        );
+        assert!(!header.contains("--"));
+        if policy == "manifest" {
+            assert!(!header.contains("Resources:"));
+            assert!(!header.contains("Tools:"));
+        } else {
+            let resources = header
+                .lines()
+                .find(|line| line.starts_with("Resources:"))
+                .unwrap();
+            assert!(resources.contains("resources=\"manifest\""), "{resources}");
+            assert!(!resources.contains("stage_resources"), "{resources}");
+            let tools = header
+                .lines()
+                .find(|line| line.starts_with("Tools:"))
+                .unwrap();
+            assert!(
+                tools.contains("search_docs") && tools.contains("tools=\"manifest\""),
+                "{tools}"
+            );
+        }
+    }
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_single_fetch_defaults_to_document_byte_budget() {

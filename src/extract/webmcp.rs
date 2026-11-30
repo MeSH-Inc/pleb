@@ -732,7 +732,9 @@ pub fn format_webmcp_cue(
         return None;
     }
     let hint = match surface {
-        super::Surface::McpFetch => format!("pass {}", surface.param("tools", "manifest")),
+        super::Surface::McpFetch | super::Surface::McpExtract => {
+            format!("pass {}", surface.param("tools", "manifest"))
+        }
         super::Surface::CliFetch | super::Surface::CliExtract => {
             format!("pass {} or --json", surface.param("tools", "manifest"))
         }

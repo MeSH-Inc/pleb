@@ -61,7 +61,7 @@ pub(crate) fn extract_native_markdown_with_bases(
                     )
                 }
             } else {
-                let trimmed = compacted_body.trim();
+                let trimmed = compacted_body.trim_end();
                 let has_matching_h1 = |t: &str| {
                     starts_with_title_heading(trimmed, t)
                         || first_h1
@@ -100,14 +100,14 @@ pub(crate) fn extract_native_markdown_with_bases(
     }
 }
 
-struct Frontmatter {
+pub(super) struct Frontmatter {
     title: Option<String>,
-    end_offset: usize,
+    pub(super) end_offset: usize,
 }
 
 /// Parse leading YAML frontmatter strictly at byte 0 (`---\n...\n---` or `---\r\n...\r\n---`),
 /// capped to the first 4 KiB so mid-document `---` horizontal rules are never misclassified.
-fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
+pub(super) fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
     let content_start = if body.starts_with("---\n") {
         4
     } else if body.starts_with("---\r\n") {
@@ -139,6 +139,20 @@ fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
     let close_start = close_start?;
     let end_offset = end_offset?;
     let yaml_block = &body[content_start..close_start];
+    // A leading horizontal rule can also be followed by a Setext underline.
+    // Require a YAML entry before treating the text between those markers as metadata.
+    let first_entry = yaml_block
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    if !first_entry.starts_with(['{', '['])
+        && !first_entry.starts_with("- ")
+        && !first_entry.split_once(':').is_some_and(|(key, value)| {
+            !key.is_empty() && (value.is_empty() || value.starts_with([' ', '\t']))
+        })
+    {
+        return None;
+    }
     let title = extract_yaml_title(yaml_block);
 
     Some(Frontmatter { title, end_offset })

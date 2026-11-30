@@ -310,10 +310,16 @@ pub fn format_ui_gates_cue(
                     "escalate to browser or attach via pleb fetch --no-navigate"
                 }
                 super::Surface::McpFetch => "escalate to browser or attach via no_navigate=true",
+                super::Surface::McpExtract => {
+                    "escalate to browser or attach via pleb_fetch no_navigate=true"
+                }
             }
             .to_string(),
         })
-    } else if surface == super::Surface::McpFetch {
+    } else if matches!(
+        surface,
+        super::Surface::McpFetch | super::Surface::McpExtract
+    ) {
         None
     } else {
         Some("pass --json for gate details".to_string())

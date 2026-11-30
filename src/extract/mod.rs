@@ -18,7 +18,9 @@ pub mod youtube;
 pub use axtree::format_axtree_from_cdp_json;
 pub use charset::decode_text_bytes;
 pub use dom::ParsedHtml;
-pub use focus::{extract_outline, format_sections_cue, OutlineResult, SECTIONS_CUE_MIN_BYTES};
+pub use focus::{
+    extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
+};
 pub use markdown::truncate_markdown;
 pub use resources::{
     format_resource_manifest_markdown, resource_identifier, ResourceDescriptor, ResourceKind,
@@ -45,13 +47,15 @@ pub enum Surface {
     CliExtract,
     /// `pleb_fetch` MCP tool arguments.
     McpFetch,
+    /// `pleb_extract` MCP tool arguments.
+    McpExtract,
 }
 
 impl Surface {
     /// Spells parameter `name` (snake_case) set to `value` for this interface.
     pub fn param(self, name: &str, value: &str) -> String {
         match self {
-            Self::McpFetch => format!("{name}=\"{value}\""),
+            Self::McpFetch | Self::McpExtract => format!("{name}=\"{value}\""),
             Self::CliFetch | Self::CliExtract => format!("--{} {value}", name.replace('_', "-")),
         }
     }
@@ -60,6 +64,7 @@ impl Surface {
     pub fn fetch_action(self, name: &str, value: &str) -> String {
         match self {
             Self::CliExtract => format!("re-fetch with pleb fetch {}", self.param(name, value)),
+            Self::McpExtract => format!("re-fetch with pleb_fetch {}", self.param(name, value)),
             Self::CliFetch | Self::McpFetch => format!("pass {}", self.param(name, value)),
         }
     }
@@ -140,6 +145,25 @@ impl ExtractOptions {
             || self.offset > 0
     }
 
+    fn shows_sections_cue(&self) -> bool {
+        self.format == OutputFormat::Markdown
+            && !self.outline
+            && self.section.is_none()
+            && self.focus.is_none()
+    }
+
+    pub fn sections_cue(
+        &self,
+        summary: Option<&PreSliceSections>,
+        content: &str,
+        surface: Surface,
+    ) -> Option<String> {
+        if !self.shows_sections_cue() {
+            return None;
+        }
+        PreSliceSections::format_or_scan(summary, content, surface)
+    }
+
     pub fn without_projection_or_slice(&self) -> Self {
         Self {
             max_bytes: None,
@@ -217,6 +241,7 @@ pub struct ExtractedDocument {
     pub truncated: bool,
     pub next_offset: Option<usize>,
     pub slice_origin: SliceOrigin,
+    pub pre_slice_sections: Option<PreSliceSections>,
     pub warning: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
     pub tools: Vec<WebMcpToolDescriptor>,
@@ -753,6 +778,11 @@ fn finalize_document(
         }
     }
     sanitize_extracted_document(doc, options);
+    doc.pre_slice_sections = if options.shows_sections_cue() {
+        PreSliceSections::scan(&doc.content, doc.content.len())
+    } else {
+        None
+    };
     let projection = match selection {
         AppliedSelection::Outline => options
             .max_bytes
@@ -772,6 +802,8 @@ fn finalize_document(
     };
     if let Some(projection) = projection {
         apply_document_projection(doc, projection);
+    } else if !matches!(selection, AppliedSelection::Outline) {
+        doc.slice_origin.source_bytes = doc.content.len();
     }
 }
 

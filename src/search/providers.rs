@@ -629,7 +629,7 @@ struct TavilyResult {
     content: String,
 }
 
-pub(crate) fn parse_tavily_json(
+pub fn parse_tavily_json(
     json_str: &str,
     max: usize,
     extra_snippets: bool,
@@ -644,22 +644,16 @@ pub(crate) fn parse_tavily_json(
             if title.is_empty() || url.is_empty() {
                 return None;
             }
-            let (snippet, extras) = if extra_snippets && r.content.contains(" [...] ") {
-                let mut chunks: Vec<String> = r
-                    .content
-                    .split(" [...] ")
-                    .map(clean_html_text)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if chunks.is_empty() {
-                    (String::new(), Vec::new())
-                } else {
-                    let first = chunks.remove(0);
-                    chunks.truncate(super::MAX_EXTRA_SNIPPETS);
-                    (first, chunks)
-                }
+            let mut chunks = r
+                .content
+                .split(" [...] ")
+                .map(clean_html_text)
+                .filter(|chunk| !chunk.is_empty());
+            let snippet = chunks.next().unwrap_or_default();
+            let extras = if extra_snippets {
+                chunks.take(super::MAX_EXTRA_SNIPPETS).collect()
             } else {
-                (clean_html_text(&r.content), Vec::new())
+                Vec::new()
             };
             Some(SearchResult {
                 title,

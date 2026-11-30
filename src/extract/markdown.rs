@@ -149,7 +149,7 @@ fn split_document_whitespace(text: &str) -> (&str, &str, &str) {
 
 pub(crate) fn split_atx_heading(trimmed_start: &str) -> Option<(u8, &str, &str)> {
     let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) || !trimmed_start[hashes..].starts_with(' ') {
+    if !(1..=6).contains(&hashes) || !trimmed_start[hashes..].starts_with([' ', '\t']) {
         return None;
     }
     let heading_text = trimmed_start[hashes + 1..].trim();
@@ -493,13 +493,13 @@ pub fn compact_markdown(md: &str) -> String {
     out_lines.join("\n")
 }
 
-fn is_empty_atx_heading(line: &str) -> bool {
+pub(super) fn is_empty_atx_heading(line: &str) -> bool {
     let t = line.trim();
     let hashes = t.bytes().take_while(|&b| b == b'#').count();
     (1..=6).contains(&hashes) && t[hashes..].trim().is_empty()
 }
 
-fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
+pub(super) fn is_thematic_break(line: &str, allow_setext_dash: bool) -> bool {
     let t = line.trim();
     let Some(m) = t.bytes().find(|b| !b.is_ascii_whitespace()) else {
         return false;

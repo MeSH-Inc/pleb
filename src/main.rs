@@ -1451,18 +1451,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             if let Some(title) = &res.title {
                                 eprintln!("Title: {}", title);
                             }
-                            if opts.extract.format == OutputFormat::Markdown
-                                && !opts.extract.outline
-                                && opts.extract.section.is_none()
-                                && opts.extract.focus.is_none()
-                            {
-                                if let Some(cue) = pleb::extract::format_sections_cue(
-                                    &res.content,
-                                    res.content_bytes,
-                                    Surface::CliFetch,
-                                ) {
-                                    eprintln!("{cue}");
-                                }
+                            if let Some(cue) = opts.extract.sections_cue(
+                                res.pre_slice_sections.as_ref(),
+                                &res.content,
+                                Surface::CliFetch,
+                            ) {
+                                eprintln!("{cue}");
                             }
                         }
                         if opts.resources == ResourcePolicy::None && opts.stage_resources.is_empty()
@@ -1745,18 +1739,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     if let Some(ref title) = doc.title {
                         eprintln!("Title: {title}");
                     }
-                    if format == OutputFormat::Markdown
-                        && !outline
-                        && extract_opts.section.is_none()
-                        && extract_opts.focus.is_none()
-                    {
-                        if let Some(cue) = pleb::extract::format_sections_cue(
-                            &doc.content,
-                            content_bytes,
-                            Surface::CliExtract,
-                        ) {
-                            eprintln!("{cue}");
-                        }
+                    if let Some(cue) = extract_opts.sections_cue(
+                        doc.pre_slice_sections.as_ref(),
+                        &doc.content,
+                        Surface::CliExtract,
+                    ) {
+                        eprintln!("{cue}");
                     }
                     if resources == ResourcePolicy::None {
                         if let Some(cue) =

@@ -708,7 +708,7 @@ impl Outline {
                 let entry = format!(
                     "  - ## {} ({})",
                     self.section,
-                    byte_size(self.section_bytes)
+                    focus::format_byte_size(self.section_bytes)
                 );
                 self.entries_bytes += entry.len() + 1;
                 self.entries.push(entry);
@@ -724,7 +724,7 @@ impl Outline {
         writer.push_complete_line(&format!(
             "- # {} ({})",
             self.title,
-            byte_size(self.title_bytes)
+            focus::format_byte_size(self.title_bytes)
         ));
         for entry in self.entries {
             writer.push_complete_line(&entry);
@@ -735,14 +735,6 @@ impl Outline {
         if self.omitted {
             writer.mark_truncated();
         }
-    }
-}
-
-fn byte_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
     }
 }
 

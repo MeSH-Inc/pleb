@@ -5,8 +5,9 @@ use pleb::search::{
     clean_ddg_url, clear_provider_cooldown, clear_search_state, days_from_civil,
     deduplicate_search_results, format_results, format_search_status_line, format_urls_only,
     is_lexical_needle, normalize_site, parse_brave_json, parse_ddg_html, parse_retry_after,
-    provider_health_summary, search_provider_statuses, search_with_endpoints, Freshness,
-    ProviderEndpoints, SearchMode, SearchOptions, SearchProvider, SearchResponse, SearchResult,
+    parse_tavily_json, provider_health_summary, search_provider_statuses, search_with_endpoints,
+    Freshness, ProviderEndpoints, SearchMode, SearchOptions, SearchProvider, SearchResponse,
+    SearchResult,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -308,6 +309,26 @@ fn parse_brave_json_extracts_extra_snippets_and_limits_results() {
     assert!(json.contains("extra_snippets"));
     let second_only = serde_json::to_string(&results[1]).unwrap();
     assert!(!second_only.contains("extra_snippets"));
+}
+
+#[test]
+fn parse_tavily_json_keeps_only_requested_excerpts() {
+    for content in [
+        "first chunk [...] second chunk [...] third chunk",
+        "<b></b> [...] first chunk [...] second chunk [...] third chunk",
+    ] {
+        let payload = serde_json::json!({
+            "results": [{"title": "Result", "url": "https://example.org", "content": content}]
+        })
+        .to_string();
+        let compact = parse_tavily_json(&payload, 1, false).unwrap();
+        let expanded = parse_tavily_json(&payload, 1, true).unwrap();
+
+        assert_eq!(compact[0].snippet, "first chunk");
+        assert!(compact[0].extra_snippets.is_empty());
+        assert_eq!(expanded[0].snippet, "first chunk");
+        assert_eq!(expanded[0].extra_snippets, ["second chunk", "third chunk"]);
+    }
 }
 
 #[test]
@@ -1232,7 +1253,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
     })
     .await;
 
-    // Serper (slot 1): tie-a at rank 1, shared at rank 2 (richer snippet!)
+    // Serper (slot 1): preferred alias at rank 1, shared at rank 2.
     let (serper_base, serper_reqs, serper_srv) = spawn_mock_server(|_, idx| {
         if idx == 1 {
             // Second test call simulates partial failure (HTTP 500)
@@ -1242,7 +1263,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
             200,
             r#"{
               "organic": [
-                { "title": "Serper Unique", "link": "https://tie-s.example", "snippet": "Serper tie" },
+                { "title": "Protocol migration guide | Docs", "link": "https://tie-s.example", "snippet": "Migrate storage clients by updating the connection profile and restarting each reader individually." },
                 { "title": "Shared Guide", "link": "https://shared.example/guide", "snippet": "Much richer and longer primary snippet from Serper", "sitelinks": [
                   { "title": "S1", "snippet": "Extra 5" },
                   { "title": "S2", "snippet": "Extra 6 should be capped" }
@@ -1253,13 +1274,13 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
     })
     .await;
 
-    // Exa (slot 2): exa-only at rank 1
+    // Exa (slot 2): alternate URL for the Serper rank-1 result.
     let (exa_base, exa_reqs, exa_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
             200,
             r#"{
               "results": [
-                { "title": "Exa Unique", "url": "https://tie-e.example", "highlights": ["Exa tie"] }
+                { "title": "Protocol migration guide - Archive", "url": "https://tie-e.example", "highlights": ["Migrate storage clients by updating the connection profile and restarting each reader individually."] }
               ]
             }"#,
         )
@@ -1316,7 +1337,10 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
         // Tie at score 1/61 between Serper (slot 1, rank 1) and Exa (slot 2, rank 1):
         // Serper wins on first_provider_slot (1 < 2)!
         assert_eq!(resp.results[1].url, "https://tie-s.example");
-        assert_eq!(resp.results[2].url, "https://tie-e.example");
+        assert_eq!(resp.results[1].alternate_urls, ["https://tie-e.example"]);
+        assert_eq!(resp.collapsed_duplicates, 1);
+        // The Brave result backfills the slot vacated by the Exa alias.
+        assert_eq!(resp.results[2].url, "https://tie-b.example");
 
         // Sub-provider limit was limit.max(10).min(20) == 10
         assert!(brave_reqs.lock().unwrap()[0].target.contains("count=10"));
@@ -1453,6 +1477,71 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
     assert!(deduped[2].alternate_urls.is_empty());
 }
 
+#[test]
+fn search_deduplication_preserves_reference_siblings_and_primary_evidence() {
+    let result = |path: &str, title: &str, snippet: String, extra: &str| SearchResult {
+        title: title.into(),
+        url: format!("https://docs.example/{path}"),
+        snippet,
+        extra_snippets: vec![extra.into()],
+        alternate_urls: vec![],
+    };
+
+    let boilerplate = "Use this reference for the current API guide ";
+    assert_eq!(boilerplate.len(), 45);
+    let list = result(
+        "list",
+        "API Reference - List Pets - Acme",
+        format!("{boilerplate}List the pets in the current account."),
+        "Primary excerpt",
+    );
+    let delete = result(
+        "delete",
+        "API Reference - Delete Pet - Acme",
+        format!("{boilerplate}Delete a pet by its identifier."),
+        "Delete excerpt",
+    );
+    let (siblings, collapsed) = deduplicate_search_results(vec![list.clone(), delete], 2, true);
+    assert_eq!(siblings.len(), 2);
+    assert_eq!(collapsed, 0);
+
+    // Identical text still leaves distinct title cores when separators are mixed.
+    let sibling = result(
+        "create",
+        "API Reference | Create Pet - Acme",
+        list.snippet.clone(),
+        "Create excerpt",
+    );
+    let (siblings, collapsed) = deduplicate_search_results(vec![list.clone(), sibling], 2, true);
+    assert_eq!(siblings.len(), 2);
+    assert_eq!(collapsed, 0);
+
+    // A 45-character boilerplate prefix alone cannot merge results with identical titles.
+    let short_overlap = result(
+        "older",
+        &list.title,
+        format!("{boilerplate}Review changes before upgrading."),
+        "Previous edition",
+    );
+    let (_, collapsed) = deduplicate_search_results(vec![list.clone(), short_overlap], 2, true);
+    assert_eq!(collapsed, 0);
+
+    let alias = result(
+        "list-pets",
+        "API Reference - List Pets | Archive",
+        format!("{} Use the page token to continue.", list.snippet),
+        "Alias excerpt",
+    );
+    let alias_url = alias.url.clone();
+    let (retained, collapsed) = deduplicate_search_results(vec![list.clone(), alias], 2, true);
+    assert_eq!(collapsed, 1);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].url, list.url);
+    assert_eq!(retained[0].snippet, list.snippet);
+    assert_eq!(retained[0].extra_snippets, list.extra_snippets);
+    assert_eq!(retained[0].alternate_urls, [alias_url]);
+}
+
 #[tokio::test]
 async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_and_dedup() {
     let _env_lock = ENV_LOCK.lock().await;
@@ -1527,11 +1616,7 @@ async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_
     assert_eq!(expanded.results.len(), 1);
     assert_eq!(
         expanded.results[0].extra_snippets,
-        vec![
-            "Unrequested excerpt one",
-            "Unrequested excerpt two",
-            "Duplicate excerpt"
-        ]
+        vec!["Unrequested excerpt one", "Unrequested excerpt two"]
     );
 
     brave_srv.abort();

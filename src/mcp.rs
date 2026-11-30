@@ -399,7 +399,7 @@ fn tool_definitions() -> Value {
                     "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus or outline)" },
                     "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
                     "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus or outline)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (default and ceiling 262144; pass Next-Offset as offset to continue)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (ceiling 262144; default 262144, or 16000 when focus is set; pass Next-Offset as offset to continue)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
                     "no_rewrite": { "type": "boolean", "description": "Disable URL rewriting rules (default false)" },
@@ -511,7 +511,7 @@ fn tool_definitions() -> Value {
                     "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus or outline)" },
                     "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
                     "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus or outline)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (default and ceiling 262144)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (ceiling 262144; default 262144, or 16000 when focus is set)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
                     "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" }
@@ -781,7 +781,6 @@ async fn call_fetch(
             req_id,
             &ordered,
             per_url_char_cap,
-            offset,
             metadata_only,
             format == OutputFormat::Markdown,
         );
@@ -869,39 +868,29 @@ async fn call_fetch(
             if res.content_outcome != ContentOutcome::Complete {
                 lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
             }
-            if format == OutputFormat::Markdown
-                && !outline
-                && opts.extract.section.is_none()
-                && opts.extract.focus.is_none()
-            {
-                if let Some(cue) = crate::extract::format_sections_cue(
-                    &res.content,
-                    res.content_bytes,
-                    Surface::McpFetch,
-                ) {
-                    lines.push(cue);
-                }
-            }
-            if resources == ResourcePolicy::None && !has_stage_request {
-                if let Some(cue) = fetch::format_resource_cue(&res.resources, Surface::McpFetch) {
-                    lines.push(cue);
-                }
-            }
-            if tools == crate::policy::ToolPolicy::None {
-                if let Some(cue) = crate::extract::format_webmcp_cue(&res.tools, Surface::McpFetch)
-                {
-                    lines.push(cue);
-                }
-            }
-            let allow_expand_hint = matches!(mode, ExtractMode::Clean | ExtractMode::Article)
-                && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
-            if let Some(cue) = crate::extract::format_ui_gates_cue(
-                &res.ui_gates,
-                allow_expand_hint,
+            if let Some(cue) = opts.extract.sections_cue(
+                res.pre_slice_sections.as_ref(),
+                &res.content,
                 Surface::McpFetch,
             ) {
                 lines.push(cue);
             }
+            append_discovery_cues(
+                &mut lines,
+                &opts.extract,
+                if resources == ResourcePolicy::None && !has_stage_request {
+                    &res.resources
+                } else {
+                    &[]
+                },
+                if tools == crate::policy::ToolPolicy::None {
+                    &res.tools
+                } else {
+                    &[]
+                },
+                &res.ui_gates,
+                Surface::McpFetch,
+            );
             if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
                 lines.push(staged);
             }
@@ -922,6 +911,27 @@ async fn call_fetch(
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
     }
+}
+
+fn append_discovery_cues(
+    lines: &mut Vec<String>,
+    options: &ExtractOptions,
+    resources: &[crate::extract::ResourceDescriptor],
+    tools: &[crate::extract::WebMcpToolDescriptor],
+    ui_gates: &[crate::extract::UiGateDescriptor],
+    surface: Surface,
+) {
+    let allow_expand = matches!(options.mode, ExtractMode::Clean | ExtractMode::Article)
+        && matches!(options.format, OutputFormat::Markdown | OutputFormat::Text);
+    lines.extend(
+        [
+            fetch::format_resource_cue(resources, surface),
+            crate::extract::format_webmcp_cue(tools, surface),
+            crate::extract::format_ui_gates_cue(ui_gates, allow_expand, surface),
+        ]
+        .into_iter()
+        .flatten(),
+    );
 }
 
 /// Return `(end_byte, char_truncated)` for the prefix of `s` up to `max_chars` Unicode scalars.
@@ -970,7 +980,6 @@ fn format_mcp_batch_output(
     req_id: &Value,
     items: &[BatchItemResult],
     max_chars_per_url: usize,
-    _requested_offset: usize,
     metadata_only: bool,
     is_markdown: bool,
 ) -> String {
@@ -1067,12 +1076,9 @@ fn format_mcp_batch_output(
                 // `source_bytes` (excluding any synthetic truncation suffix from extraction)
                 // so continuation counts exact original source bytes without skipping.
                 let origin = slice_origins[idx];
-                let raw_delivered = exact_end.saturating_sub(origin.prefix_bytes);
-                delivered_source_bytes = if origin.source_bytes > 0 {
-                    raw_delivered.min(origin.source_bytes)
-                } else {
-                    raw_delivered
-                };
+                delivered_source_bytes = exact_end
+                    .saturating_sub(origin.prefix_bytes)
+                    .min(origin.source_bytes);
                 let slice_end = if further_shortened && origin.source_bytes > 0 {
                     exact_end.min(origin.prefix_bytes.saturating_add(origin.source_bytes))
                 } else {
@@ -1320,17 +1326,29 @@ async fn call_extract(
     if content_outcome != ContentOutcome::Complete {
         lines.push(format!("Content-Outcome: {}", content_outcome.as_str()));
     }
-    if format == OutputFormat::Markdown
-        && !outline
-        && extract_opts.section.is_none()
-        && extract_opts.focus.is_none()
-    {
-        if let Some(cue) =
-            crate::extract::format_sections_cue(&doc.content, doc.content.len(), Surface::McpFetch)
-        {
-            lines.push(cue);
-        }
+    if let Some(cue) = extract_opts.sections_cue(
+        doc.pre_slice_sections.as_ref(),
+        &doc.content,
+        Surface::McpExtract,
+    ) {
+        lines.push(cue);
     }
+    append_discovery_cues(
+        &mut lines,
+        &extract_opts,
+        if resources == ResourcePolicy::None {
+            &doc.resources
+        } else {
+            &[]
+        },
+        if tools == crate::policy::ToolPolicy::None {
+            &doc.tools
+        } else {
+            &[]
+        },
+        &doc.ui_gates,
+        Surface::McpExtract,
+    );
     if let Some(ref warning) = doc.warning {
         lines.push(format!("Warning: {warning}"));
     }

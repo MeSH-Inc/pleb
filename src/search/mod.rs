@@ -12,7 +12,7 @@ use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential
 use crate::context::RuntimeContext;
 use crate::extract::url::normalize_crawl_url;
 
-pub use providers::{clean_ddg_url, parse_brave_json, parse_ddg_html};
+pub use providers::{clean_ddg_url, parse_brave_json, parse_ddg_html, parse_tavily_json};
 pub use state::{
     civil_from_days, clear_provider_cooldown, clear_search_state, days_from_civil,
     parse_retry_after, provider_health_summary, ProviderHealthEntry,
@@ -1003,7 +1003,7 @@ async fn search_federated(
 
     successes.sort_by_key(|(slot, _, _)| *slot);
     let providers_used: Vec<&'static str> = successes.iter().map(|(_, p, _)| p.as_str()).collect();
-    let results = fuse_rrf(successes, count, options.extra_snippets);
+    let results = fuse_rrf(successes, options.extra_snippets);
 
     Ok(SearchResponse {
         provider: "federated",
@@ -1030,7 +1030,6 @@ struct FusedEntry {
 
 fn fuse_rrf(
     provider_results: Vec<(usize, ConcreteProvider, Vec<SearchResult>)>,
-    limit: usize,
     include_extra_snippets: bool,
 ) -> Vec<SearchResult> {
     let mut fused: HashMap<String, FusedEntry> = HashMap::new();
@@ -1121,7 +1120,6 @@ fn fuse_rrf(
 
     ranked
         .into_iter()
-        .take(limit)
         .map(|entry| SearchResult {
             title: entry.title,
             url: entry.url,
@@ -1159,27 +1157,32 @@ pub fn deduplicate_search_results(
         let title_tokens = significant_title_tokens(&title_core);
         let norm_snippet = normalize_dedup_text(&item.snippet);
 
-        let dup_idx = kept.iter().position(|existing| {
-            existing.canonical_url == canonical_url
-                || is_near_duplicate_result(
-                    &existing.title_core,
-                    &existing.title_tokens,
-                    &existing.norm_snippet,
-                    &title_core,
-                    &title_tokens,
-                    &norm_snippet,
-                )
-        });
+        let dup_idx = kept
+            .iter()
+            .position(|entry| entry.canonical_url == canonical_url)
+            .or_else(|| {
+                kept.iter().position(|entry| {
+                    is_near_duplicate_result(
+                        &entry.title_core,
+                        &entry.title_tokens,
+                        &entry.norm_snippet,
+                        &title_core,
+                        &title_tokens,
+                        &norm_snippet,
+                    )
+                })
+            });
 
         if let Some(idx) = dup_idx {
             collapsed += 1;
             let entry = &mut kept[idx];
-            if entry.canonical_url != canonical_url
-                && entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
-                && entry.result.url != item.url
-                && !entry.result.alternate_urls.contains(&item.url)
-            {
-                entry.result.alternate_urls.push(item.url);
+            if entry.canonical_url != canonical_url {
+                if entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
+                    && !entry.result.alternate_urls.contains(&item.url)
+                {
+                    entry.result.alternate_urls.push(item.url);
+                }
+                continue;
             }
             if entry.result.snippet.len() < item.snippet.len() {
                 let displaced = std::mem::replace(&mut entry.result.snippet, item.snippet);
@@ -1221,12 +1224,19 @@ pub fn deduplicate_search_results(
 
 fn strip_title_brand_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    for sep in [" | ", " — ", " – ", " :: ", " · ", " - "] {
-        if let Some((head, _)) = trimmed.split_once(sep) {
-            let head = head.trim();
-            if head.chars().count() >= 12 {
-                return head;
-            }
+    let trailing_split = [" | ", " — ", " – ", " :: ", " · ", " - "]
+        .into_iter()
+        .filter_map(|separator| trimmed.rsplit_once(separator))
+        .max_by_key(|(head, _)| head.len());
+    if let Some((head, suffix)) = trailing_split {
+        let head = head.trim_end();
+        let suffix = suffix.trim();
+        if head.chars().count() >= 12
+            && !suffix.is_empty()
+            && suffix.chars().count() <= 32
+            && suffix.split_whitespace().count() <= 4
+        {
+            return head;
         }
     }
     trimmed
@@ -1278,10 +1288,10 @@ fn is_near_duplicate_result(
     let prefix = shared_prefix_chars(a_snippet, b_snippet);
     let min_snip = a_snippet.chars().count().min(b_snippet.chars().count());
 
-    // Case 1: identical title core (>= 12 chars) plus identical snippet (>= 24 chars) or 40+ char prefix.
+    let strong_prefix = prefix >= 80 || (prefix >= 48 && prefix * 5 >= min_snip * 3);
     if a_title.chars().count() >= 12
         && a_title == b_title
-        && (prefix >= 40 || (min_snip >= 24 && a_snippet == b_snippet))
+        && (strong_prefix || (min_snip >= 24 && a_snippet == b_snippet))
     {
         return true;
     }
