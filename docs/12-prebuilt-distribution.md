@@ -120,4 +120,3 @@ Every Milestone 12 commit and release candidate must satisfy:
 - `untyped_error_matches == 0` across `src/transport/` and `src/daemon/`
 - `README.md` / `README-FULL.md` CLI and environment contract parity (`tests/cli_tests.rs`)
 - `scripts/test-release.sh <archive>` passing on every target before publication
-- 5-to-1 Subtraction Ratio maintained across efficacy commits on `main`

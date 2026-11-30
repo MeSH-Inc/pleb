@@ -174,4 +174,4 @@ pub struct FetchedNavigationDocument {
 - Original-cohort `signal_density >= 0.522`.
 - `untyped_error_matches == 0` across `src/transport/` and `src/daemon/` (recursively).
 - Hermetic tests only (`/tmp/pleb-t-<pid>-<seq>` `0o700`, `PLEB_NO_HOME_CEF=1`, `PLEB_NO_KEYCHAIN=1`, `env!("CARGO_BIN_EXE_pleb")`).
-- 5-to-1 Subtraction Pass at wave closeout before cutting `v0.5.0`.
+- Subtraction Pass at wave closeout before cutting `v0.5.0`.

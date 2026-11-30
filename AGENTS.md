@@ -20,7 +20,7 @@ pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned
 ### Tier 1 — Single-Defect Flywheel (Default: 1 Agent on `main`)
 1. **Fixture First**: Capture a minimal (`< 15 KB`), sanitized HTML/text reproducer in `tests/corpus/frontier_<slug>.html` with a line-1 `<!-- pleb-fixture: {"tier":"frontier", ...} -->` contract. Verify `cargo test --test corpus_evaluation` preserves `ratchet == 1.000` while recording the new `"frontier"` failure before editing `src/`.
 2. **Structural Fix**: Solve the general HTML5 / ARIA / CSS / HTTP pattern in `src/extract/`, `src/policy/`, or `cef/`, paired with an inverse false-positive test. Reserve `data/site-rules.json` strictly for structural host/source rewrites or mandatory `render = "cef"` overrides that cannot be inferred from response bytes.
-3. **Promote & Budget**: Promote `"tier"` from `"frontier"` to `"ratchet"`, verify `cargo fmt --check`, `cargo clippy --all-targets --features cronet -- -D warnings`, and `cargo test --features cronet`, and hold net growth `<= 40` lines per defect class (deduplicating adjacent helpers in the same commit if exceeded).
+3. **Promote**: Promote `"tier"` from `"frontier"` to `"ratchet"` and verify `cargo fmt --check`, `cargo clippy --all-targets --features cronet -- -D warnings`, and `cargo test --features cronet`.
 
 ### Tier 2 — Batch Canary Wave (3-Worker `/swarm`)
 - **Trigger**: `>= 5` `"frontier"` fixtures accumulate, Chromium/Cronet/CEF SDK versions bump, or an out-of-loop 20–30 URL live domain audit is warranted.
@@ -35,4 +35,3 @@ pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned
 - `ratchet == 1.000` across all `tests/corpus/` and binary magic-byte cases in `tests/corpus_evaluation.rs`.
 - `untyped_error_matches == 0`: all cross-layer transport/daemon/CEF errors use `TransportError` / `TransportErrorKind` (zero `.contains(` / `.starts_with(` string sniffing).
 - `README.md` and `README-FULL.md` CLI and environment contract parity verified by `tests/cli_tests.rs`.
-- **5-to-1 Subtraction Ratio**: every 5 efficacy commits on `main` are followed by 1 pure Subtraction Commit (`ratchet == 1.000`, `signal_density` non-decreasing, net negative lines, preserving `///` doc comments, `debug_assert!`, and `tests/*.rs` `pub` items).
