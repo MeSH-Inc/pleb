@@ -74,7 +74,9 @@ pub(crate) fn strip_controls_and_bidi(raw: &str) -> String {
     raw.chars().filter(|&ch| !is_stripped_control(ch)).collect()
 }
 
-fn sanitize_collapsed_text(raw: &str, max_bytes: usize) -> String {
+/// Strips control and bidi characters, collapses whitespace runs to single spaces, and caps
+/// the result at `max_bytes` on a character boundary.
+pub(crate) fn sanitize_collapsed_text(raw: &str, max_bytes: usize) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {

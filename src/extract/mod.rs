@@ -555,7 +555,7 @@ pub fn merge_revealed_panels(
     let mut appended = String::new();
 
     for snap in panels {
-        let Some(clean_label) = ui_gates::sanitize_cue_label_pub(&snap.label) else {
+        let Some(clean_label) = ui_gates::sanitize_cue_label(&snap.label) else {
             continue;
         };
         let (gate_kind, kind_prefix) = match snap.kind {
@@ -599,7 +599,7 @@ pub fn merge_revealed_panels(
         let clean_section = snap
             .section_heading
             .as_deref()
-            .and_then(ui_gates::sanitize_cue_label_pub)
+            .and_then(ui_gates::sanitize_cue_label)
             .filter(|s| !s.eq_ignore_ascii_case(&clean_label));
         let heading = match clean_section {
             Some(sec) => format!("{kind_prefix}: {clean_label} — {sec}"),

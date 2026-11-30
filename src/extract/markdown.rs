@@ -659,6 +659,20 @@ pub(crate) enum FenceLine {
     Closing,
 }
 
+/// Returns the text that closes a code fence left open at the end of `prefix` (a newline when
+/// needed, then the fence), or an empty string when every fence is closed.
+pub(crate) fn fence_closure(prefix: &str) -> String {
+    let mut tracker = FenceTracker::default();
+    for line in prefix.lines() {
+        tracker.step(line);
+    }
+    match tracker.closing_fence() {
+        Some(fence) if prefix.ends_with('\n') => fence,
+        Some(fence) => format!("\n{fence}"),
+        None => String::new(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FenceTracker(Option<(char, usize)>);
 

@@ -1057,19 +1057,11 @@ fn format_mcp_batch_output(
                 let prefix = &raw[..slice_end];
                 if slice_end > 0 {
                     if further_shortened {
-                        let mut closing = String::new();
-                        if is_markdown {
-                            let mut tracker = crate::extract::markdown::FenceTracker::default();
-                            for line in prefix.lines() {
-                                tracker.step(line);
-                            }
-                            if let Some(close_fence) = tracker.closing_fence() {
-                                if !prefix.ends_with('\n') {
-                                    closing.push('\n');
-                                }
-                                closing.push_str(&close_fence);
-                            }
-                        }
+                        let closing = if is_markdown {
+                            crate::extract::markdown::fence_closure(prefix)
+                        } else {
+                            String::new()
+                        };
                         let suffix = if char_trunc && exact_end == char_end {
                             format!("\n\n[... truncated to {max_chars_per_url} chars]")
                         } else {
@@ -1648,19 +1640,10 @@ fn clamp_wire_text_to_envelope(req_id: &Value, text: &str) -> String {
             cut -= 1;
         }
         let prefix = &text[..cut];
-        let mut tracker = crate::extract::markdown::FenceTracker::default();
-        for line in prefix.lines() {
-            tracker.step(line);
-        }
-        let mut candidate = String::with_capacity(cut + suffix.len() + 16);
-        candidate.push_str(prefix);
-        if let Some(close_fence) = tracker.closing_fence() {
-            if !prefix.ends_with('\n') {
-                candidate.push('\n');
-            }
-            candidate.push_str(&close_fence);
-        }
-        candidate.push_str(suffix);
+        let candidate = format!(
+            "{prefix}{}{suffix}",
+            crate::extract::markdown::fence_closure(prefix)
+        );
         if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
             best = candidate;
             lo = mid + 1;
@@ -1692,17 +1675,10 @@ fn slice_markdown_body_for_wire(
     };
     let cut = crate::extract::floor_char_boundary(raw, end);
     let prefix = &raw[..cut];
-    let mut tracker = crate::extract::markdown::FenceTracker::default();
-    for line in prefix.lines() {
-        tracker.step(line);
-    }
-    let mut out = prefix.to_string();
-    if let Some(close_fence) = tracker.closing_fence() {
-        if !prefix.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&close_fence);
-    }
+    let mut out = format!(
+        "{prefix}{}",
+        crate::extract::markdown::fence_closure(prefix)
+    );
     if shortened && cut > 0 {
         out.push_str("\n\n[... truncated for 256 KiB MCP wire limit]");
     }

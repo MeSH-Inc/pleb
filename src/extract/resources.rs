@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 use url::Url;
 
 use super::dom::{
-    collapse_inline_whitespace, collect_raw_text, parse_html_dimension, resolve_img_src,
-    resolve_picture_image,
+    collapse_inline_whitespace, collapse_non_empty, collapsed_node_text, parse_html_dimension,
+    resolve_img_src, resolve_picture_image,
 };
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 
@@ -145,7 +145,7 @@ fn index_head_citation_pdf(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
         if pdf_url.is_none() && name.eq_ignore_ascii_case("citation_pdf_url") {
             pdf_url = Some(content);
         } else if citation_title.is_none() && name.eq_ignore_ascii_case("citation_title") {
-            citation_title = clean_optional_text(content);
+            citation_title = collapse_non_empty(content);
         }
     }
     let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx.base_url)) else {
@@ -218,7 +218,7 @@ fn walk_for_resources(
     }
 
     if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-        if let Some(heading) = extract_node_clean_text(node) {
+        if let Some(heading) = collapsed_node_text(node) {
             ctx.current_heading = Some(heading);
         }
     }
@@ -311,7 +311,7 @@ fn first_article_heading(node: NodeRef<'_, Node>) -> Option<String> {
                     .attr("slot")
                     .is_some_and(|s| s.eq_ignore_ascii_case("title"));
             if is_heading {
-                if let Some(heading) = extract_node_clean_text(child) {
+                if let Some(heading) = collapsed_node_text(child) {
                     return Some(heading);
                 }
             }
@@ -369,11 +369,11 @@ fn maybe_index_image(
         return;
     }
 
-    let alt_clean = alt.and_then(clean_optional_text);
-    let title_clean = title.and_then(clean_optional_text);
+    let alt_clean = alt.and_then(collapse_non_empty);
+    let title_clean = title.and_then(collapse_non_empty);
     let label = if in_figure {
         figure_caption
-            .and_then(clean_optional_text)
+            .and_then(collapse_non_empty)
             .or_else(|| alt_clean.clone())
             .or(title_clean)
     } else {
@@ -441,8 +441,8 @@ fn maybe_index_track(el: &scraper::node::Element, ctx: &mut ResourceIndexContext
 
     let label = el
         .attr("label")
-        .and_then(clean_optional_text)
-        .or_else(|| el.attr("srclang").and_then(clean_optional_text));
+        .and_then(collapse_non_empty)
+        .or_else(|| el.attr("srclang").and_then(collapse_non_empty));
 
     let mime_hint = if path_lower.ends_with(".srt") {
         Some("application/x-subrip".to_string())
@@ -478,8 +478,7 @@ fn maybe_index_anchor(
         return;
     };
 
-    let label =
-        extract_node_clean_text(node).or_else(|| el.attr("title").and_then(clean_optional_text));
+    let label = collapsed_node_text(node).or_else(|| el.attr("title").and_then(collapse_non_empty));
 
     ctx.push(
         kind,
@@ -584,23 +583,13 @@ fn find_figcaption_text(figure: NodeRef<'_, Node>) -> Option<String> {
     for desc in figure.descendants() {
         if let Node::Element(el) = desc.value() {
             if el.name() == "figcaption" {
-                if let Some(text) = extract_node_clean_text(desc) {
+                if let Some(text) = collapsed_node_text(desc) {
                     return Some(text);
                 }
             }
         }
     }
     None
-}
-
-fn extract_node_clean_text(node: NodeRef<'_, Node>) -> Option<String> {
-    let mut raw = String::new();
-    collect_raw_text(node, &mut raw);
-    clean_optional_text(&raw)
-}
-
-pub(crate) fn clean_optional_text_pub(raw: &str) -> Option<String> {
-    clean_optional_text(raw)
 }
 
 pub(crate) fn sanitize_dataset_stem(url: &Url) -> String {
@@ -618,12 +607,6 @@ pub(crate) fn sanitize_dataset_stem(url: &Url) -> String {
     } else {
         clean
     }
-}
-
-fn clean_optional_text(raw: &str) -> Option<String> {
-    let collapsed = collapse_inline_whitespace(raw);
-    let trimmed = collapsed.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn format_resource_manifest_markdown(resources: &[ResourceDescriptor]) -> String {

@@ -151,45 +151,12 @@ fn plural(n: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-pub(crate) fn sanitize_cue_label_pub(raw: &str) -> Option<String> {
-    sanitize_cue_label(raw)
-}
-
-fn sanitize_cue_label(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_UI_GATE_LABEL_BYTES));
-    let mut pending_space = false;
-    for ch in raw.chars() {
-        if super::webmcp::is_stripped_control(ch) {
-            if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        if ch == '"' {
-            out.push('\'');
-        } else {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() <= MAX_UI_GATE_LABEL_BYTES {
-        return Some(trimmed.to_string());
-    }
-    let end = floor_char_boundary(trimmed, MAX_UI_GATE_LABEL_BYTES);
-    Some(trimmed[..end].trim_end().to_string())
+/// Sanitizes an untrusted control label for cue output; double quotes become single quotes
+/// so labels can be quoted safely.
+pub(crate) fn sanitize_cue_label(raw: &str) -> Option<String> {
+    let label =
+        super::webmcp::sanitize_collapsed_text(raw, MAX_UI_GATE_LABEL_BYTES).replace('"', "'");
+    (!label.is_empty()).then_some(label)
 }
 
 /// Format a concise single-line `UI-Gated:` cue separating the action summary from untrusted labels.

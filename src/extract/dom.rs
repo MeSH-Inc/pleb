@@ -1099,7 +1099,7 @@ fn walk_bounded_visible_text(
     }
 }
 
-fn collapse_non_empty(raw: &str) -> Option<String> {
+pub(crate) fn collapse_non_empty(raw: &str) -> Option<String> {
     let collapsed = collapse_inline_whitespace(raw);
     let trimmed = collapsed.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())

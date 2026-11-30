@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use url::Url;
 
-use crate::extract::resources::{clean_optional_text_pub, sanitize_dataset_stem};
+use crate::extract::dom::collapse_non_empty;
+use crate::extract::resources::sanitize_dataset_stem;
 use crate::extract::url::{resolve_and_clean_url, ResolvedUrl};
 use crate::extract::{
     resource_identifier, ExpandPolicy, ResourceDescriptor, ResourceKind, ResourceSalience,
@@ -279,7 +280,7 @@ pub fn filter_and_index_xhr_datasets(
         }
 
         let label_stem = sanitize_dataset_stem(&clean_parsed);
-        let label = clean_optional_text_pub(&format!("XHR JSON: {label_stem}"));
+        let label = collapse_non_empty(&format!("XHR JSON: {label_stem}"));
         resources.push(ResourceDescriptor {
             identifier,
             kind: ResourceKind::Dataset,
