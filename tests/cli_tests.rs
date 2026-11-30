@@ -1230,6 +1230,19 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         );
     }
 
+    assert!(
+        search_help_txt.contains("Global Options:"),
+        "`pleb search --help` should group shared flags under Global Options:\n{search_help_txt}"
+    );
+    let options_pos = search_help_txt.find("Options:").unwrap();
+    let global_pos = search_help_txt.find("Global Options:").unwrap();
+    let provider_pos = search_help_txt.find("--provider").unwrap();
+    let cef_pos = search_help_txt.find("--cef-timeout").unwrap();
+    assert!(
+        options_pos < provider_pos && provider_pos < global_pos && global_pos < cef_pos,
+        "subcommand search flags should appear before Global Options:\n{search_help_txt}"
+    );
+
     let auth_help = Command::new(pleb_bin)
         .args(["auth", "--help"])
         .output()
@@ -2653,5 +2666,201 @@ async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(*requests.lock().unwrap(), ["/challenge"]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_outline_sections_cue_and_search_telemetry_header() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move {
+        let block = "Detailed protocol specification paragraph with exact edge cases. ".repeat(120);
+        let big_html = format!(
+            "<!doctype html><html><head><title>Large Spec</title></head><body><main>\
+             <h1>Large Spec</h1>\
+             <h2>Overview</h2><p>{block}</p>\
+             <h2>Compatibility Matrix</h2><p>{block}</p>\
+             <h3>Unsupported Clauses</h3><p>List of refused statements.</p>\
+             </main></body></html>"
+        );
+        let searxng_json = r#"{
+          "results": [
+            {
+              "title": "Spec Overview | Docs",
+              "url": "https://docs.example/protocols/spec",
+              "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
+            },
+            {
+              "title": "Spec Overview | REST",
+              "url": "https://docs.example/rest/spec",
+              "content": "Comprehensive protocol specification covering queries, writes, DDL, and transactions."
+            }
+          ]
+        }"#;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let big_html = big_html.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body) = if path.starts_with("/search") {
+                    ("application/json", searxng_json.as_bytes())
+                } else {
+                    ("text/html; charset=utf-8", big_html.as_bytes())
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            });
+        }
+    });
+
+    let state_dir = temp_dir();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    // 1. Large fetch emits `Sections (...)` cue on stderr before full body.
+    let full = Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--no-daemon",
+            "fetch",
+            "--render",
+            "cronet",
+            &format!("{base}/spec"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(full.status.code(), Some(0));
+    let full_err = String::from_utf8_lossy(&full.stderr);
+    assert!(
+        full_err.contains("Sections (")
+            && full_err.contains("Overview | Compatibility Matrix")
+            && full_err.contains("--outline"),
+        "expected Sections cue on stderr, got:\n{full_err}"
+    );
+
+    // 2. `--outline` returns compact indented heading tree with sizes and suppresses `Sections:` cue.
+    let outline = Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--no-daemon",
+            "fetch",
+            "--render",
+            "cronet",
+            "--outline",
+            &format!("{base}/spec"),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(outline.status.code(), Some(0));
+    let outline_out = String::from_utf8_lossy(&outline.stdout);
+    let outline_err = String::from_utf8_lossy(&outline.stderr);
+    assert!(outline_out.contains("- # Large Spec ("));
+    assert!(outline_out.contains("  - ## Overview ("));
+    assert!(outline_out.contains("    - ### Unsupported Clauses ("));
+    assert!(!outline_out.contains("Detailed protocol specification paragraph"));
+    assert!(!outline_err.contains("Sections ("));
+
+    // 3. Invalid `--outline` flag combinations exit 1.
+    for bad in [
+        vec![
+            "fetch",
+            "--outline",
+            "--focus",
+            "q",
+            &format!("{base}/spec"),
+        ],
+        vec![
+            "fetch",
+            "--outline",
+            "--section",
+            "Overview",
+            &format!("{base}/spec"),
+        ],
+        vec![
+            "fetch",
+            "--outline",
+            "--offset",
+            "10",
+            &format!("{base}/spec"),
+        ],
+        vec![
+            "fetch",
+            "--outline",
+            "--format",
+            "text",
+            &format!("{base}/spec"),
+        ],
+        vec!["fetch", "--outline", "--stage", &format!("{base}/spec")],
+    ] {
+        let out = Command::new(pleb_bin)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .args(["--state-dir"])
+            .arg(&state_dir)
+            .args(["--no-daemon"])
+            .args(&bad)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {bad:?}");
+    }
+
+    // 4. `pleb search` emits stderr telemetry header, deduplicates alias URLs, and respects `-q`.
+    let search_out = Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("SEARXNG_URL", &base)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["search", "--provider", "searxng", "-n", "6", "spec"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(search_out.status.code(), Some(0));
+    let search_err = String::from_utf8_lossy(&search_out.stderr);
+    let search_txt = String::from_utf8_lossy(&search_out.stdout);
+    assert!(
+        search_err.contains("Provider: searxng | Results: 1/6 (1 duplicate collapsed) | Time:"),
+        "unexpected search stderr:\n{search_err}"
+    );
+    assert!(search_txt.contains("Also at: https://docs.example/rest/spec"));
+
+    let quiet_search = Command::new(pleb_bin)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("SEARXNG_URL", &base)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args(["-q", "search", "--provider", "searxng", "-n", "6", "spec"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(quiet_search.status.code(), Some(0));
+    assert!(quiet_search.stderr.is_empty());
+
     server.abort();
 }

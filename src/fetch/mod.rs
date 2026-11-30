@@ -337,13 +337,7 @@ pub async fn extract_offline_bytes(
                 raw_bytes.len()
             )));
         }
-        let initial_opts = ExtractOptions {
-            max_bytes: None,
-            focus: None,
-            section: None,
-            offset: 0,
-            ..extract_opts.clone()
-        };
+        let initial_opts = extract_opts.without_projection_or_slice();
         let mut doc = extract::extract_document_bytes(
             raw_bytes,
             parsed_url,
@@ -1192,10 +1186,7 @@ async fn extract_and_finalize_page_with_links(
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
         || options.tools == ToolPolicy::Manifest;
-    let has_slice_or_projection = options.extract.max_bytes.is_some()
-        || options.extract.focus.is_some()
-        || options.extract.section.is_some()
-        || options.extract.offset > 0;
+    let has_slice_or_projection = options.extract.has_projection_or_slice();
     let has_revealed_panels =
         !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
     let effective_expand = options.reveal.implies_expand(options.extract.expand);
@@ -1203,20 +1194,12 @@ async fn extract_and_finalize_page_with_links(
         ExtractOptions {
             format: OutputFormat::Html,
             expand: effective_expand,
-            max_bytes: None,
-            focus: None,
-            section: None,
-            offset: 0,
-            ..options.extract.clone()
+            ..options.extract.without_projection_or_slice()
         }
     } else if (needs_enrichment || has_revealed_panels) && has_slice_or_projection {
         ExtractOptions {
             expand: effective_expand,
-            max_bytes: None,
-            focus: None,
-            section: None,
-            offset: 0,
-            ..options.extract.clone()
+            ..options.extract.without_projection_or_slice()
         }
     } else {
         ExtractOptions {

@@ -34,64 +34,96 @@ use std::time::Duration;
 )]
 struct Cli {
     /// SOCKS5/HTTP proxy URL (e.g., socks5://localhost:1080)
-    #[arg(long, global = true, env = "PLEB_PROXY")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        env = "PLEB_PROXY"
+    )]
     proxy: Option<String>,
 
     /// Network request timeout in seconds
-    #[arg(long, global = true, default_value = "30")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        default_value = "30"
+    )]
     timeout: u64,
 
     /// Maximum HTTP response body bytes to read (defaults: 16 MiB document, 128 MiB raw)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     max_response_bytes: Option<usize>,
 
     /// CEF render timeout in seconds
-    #[arg(long, global = true, default_value = "60")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        default_value = "60"
+    )]
     cef_timeout: u64,
 
     /// Disable RFC 9421 Web Bot Auth request signing
-    #[arg(long, global = true, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_arg)]
+    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_arg)]
     no_web_bot_auth: bool,
 
     /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
-    #[arg(long, global = true, env = "PLEB_CDP_URL")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        env = "PLEB_CDP_URL"
+    )]
     cdp_url: Option<String>,
 
     /// CDP render timeout in seconds
-    #[arg(long, global = true, env = "PLEB_CDP_TIMEOUT", default_value = "60")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        env = "PLEB_CDP_TIMEOUT",
+        default_value = "60"
+    )]
     cdp_timeout: u64,
 
     /// Prefer CDP over local CEF during --render auto escalation
-    #[arg(long, global = true, env = "PLEB_PREFER_CDP", value_parser = parse_flag_arg)]
+    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_PREFER_CDP", value_parser = parse_flag_arg)]
     prefer_cdp: bool,
 
     /// Directory for local cache and session state
-    #[arg(long, global = true, env = "PLEB_HOME")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        env = "PLEB_HOME"
+    )]
     state_dir: Option<PathBuf>,
 
     /// Disable persistent background daemon sharing for this command
-    #[arg(long, global = true, env = "PLEB_NO_DAEMON", value_parser = parse_flag_arg)]
+    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_NO_DAEMON", value_parser = parse_flag_arg)]
     no_daemon: bool,
 
     /// Idle timeout in seconds for the auto-spawned background daemon
     #[arg(
         long,
         global = true,
+        help_heading = "Global Options",
         env = "PLEB_DAEMON_IDLE_SECONDS",
         default_value = "300"
     )]
     daemon_idle_timeout: u64,
 
     /// Enable verbose diagnostic logging to stderr
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Global Options")]
     verbose: bool,
 
     /// Suppress non-error status metadata lines on stderr
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Global Options")]
     quiet: bool,
 
     /// Emit structured JSON output on stdout and JSON error envelopes on stderr
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     json: bool,
 
     #[command(subcommand)]
@@ -176,6 +208,9 @@ enum Command {
         /// Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections)
         #[arg(long)]
         section: Option<String>,
+        /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
+        #[arg(long)]
+        outline: bool,
         /// Start byte offset within the extracted content for fence-safe sequential continuation (requires --format md, text, html, or axtree)
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -242,6 +277,9 @@ enum Command {
         /// Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections)
         #[arg(long)]
         section: Option<String>,
+        /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
+        #[arg(long)]
+        outline: bool,
         /// Start byte offset within the extracted content for fence-safe sequential continuation
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -1038,6 +1076,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             max_bytes,
             focus,
             section,
+            outline,
             offset,
             concurrency,
             jsonl,
@@ -1195,7 +1234,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             let focus = normalize_optional_query(focus);
             let section = normalize_optional_query(section);
-            validate_projection_flags(format, &focus, &section, offset, stage)?;
+            validate_projection_flags(format, &focus, &section, outline, offset, stage)?;
             if batch_mode && output.is_some() {
                 return Err(CliError::invalid_input(
                     "--output cannot be combined with batch mode",
@@ -1340,6 +1379,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     max_bytes,
                     focus,
                     section,
+                    outline,
                     offset,
                 },
                 render,
@@ -1410,6 +1450,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         if !ctx.is_authenticated() {
                             if let Some(title) = &res.title {
                                 eprintln!("Title: {}", title);
+                            }
+                            if opts.extract.format == OutputFormat::Markdown
+                                && !opts.extract.outline
+                                && opts.extract.section.is_none()
+                                && opts.extract.focus.is_none()
+                            {
+                                if let Some(cue) = pleb::extract::format_sections_cue(
+                                    &res.content,
+                                    res.content_bytes,
+                                    Surface::CliFetch,
+                                ) {
+                                    eprintln!("{cue}");
+                                }
                             }
                         }
                         if opts.resources == ResourcePolicy::None && opts.stage_resources.is_empty()
@@ -1554,6 +1607,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             max_bytes,
             focus,
             section,
+            outline,
             offset,
             max_input_bytes,
             metadata_only,
@@ -1584,7 +1638,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             let focus = normalize_optional_query(focus);
             let section = normalize_optional_query(section);
-            validate_projection_flags(format, &focus, &section, offset, false)?;
+            validate_projection_flags(format, &focus, &section, outline, offset, false)?;
 
             let parsed_url = fetch::offline_base_url(url.as_deref())
                 .map_err(|e| CliError::runtime("invalid_url", e))?;
@@ -1629,6 +1683,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 max_bytes,
                 focus,
                 section,
+                outline,
                 offset,
             };
 
@@ -1689,6 +1744,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 if !quiet {
                     if let Some(ref title) = doc.title {
                         eprintln!("Title: {title}");
+                    }
+                    if format == OutputFormat::Markdown
+                        && !outline
+                        && extract_opts.section.is_none()
+                        && extract_opts.focus.is_none()
+                    {
+                        if let Some(cue) = pleb::extract::format_sections_cue(
+                            &doc.content,
+                            content_bytes,
+                            Surface::CliExtract,
+                        ) {
+                            eprintln!("{cue}");
+                        }
                     }
                     if resources == ResourcePolicy::None {
                         if let Some(cue) =
@@ -1755,13 +1823,26 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let response = search::search(&ctx, &query, &opts)
                 .await
                 .map_err(|e| CliError::runtime("search_error", e))?;
+            let effective_limit = limit.clamp(1, 20);
             if urls_only {
+                if !quiet {
+                    eprintln!(
+                        "{}",
+                        search::format_search_status_line(&response, effective_limit)
+                    );
+                }
                 if !response.results.is_empty() {
                     println!("{}", search::format_urls_only(&response));
                 }
             } else if json {
                 print_json(&response)?;
             } else {
+                if !quiet {
+                    eprintln!(
+                        "{}\n",
+                        search::format_search_status_line(&response, effective_limit)
+                    );
+                }
                 println!("{}", search::format_results(&response));
             }
             Ok(ExitCode::SUCCESS)
@@ -2544,6 +2625,7 @@ fn validate_projection_flags(
     format: OutputFormat,
     focus: &Option<String>,
     section: &Option<String>,
+    outline: bool,
     offset: usize,
     stage: bool,
 ) -> Result<(), CliError> {
@@ -2551,6 +2633,7 @@ fn validate_projection_flags(
         format,
         focus.is_some(),
         section.is_some(),
+        outline,
         offset,
         stage,
     )

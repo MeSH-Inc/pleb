@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
 use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential};
@@ -30,6 +30,7 @@ const SERPER_SEARCH_ENDPOINT: &str = "https://google.serper.dev/search";
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_EXTRA_SNIPPETS: usize = 5;
+const MAX_ALTERNATE_URLS: usize = 3;
 const RRF_K: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -160,6 +161,16 @@ pub struct SearchResult {
     pub snippet: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_urls: Vec<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,6 +179,14 @@ pub struct SearchResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers_used: Vec<&'static str>,
     pub results: Vec<SearchResult>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timing_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub paced_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub collapsed_duplicates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_from: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -597,11 +616,14 @@ pub async fn search_with_endpoints(
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
+    let start = Instant::now();
     let count = options.limit.clamp(1, 20);
 
-    match options.provider {
-        SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await,
-        SearchProvider::Federated => search_federated(ctx, query, count, options, endpoints).await,
+    let mut response = match options.provider {
+        SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await?,
+        SearchProvider::Federated => {
+            search_federated(ctx, query, count, options, endpoints).await?
+        }
         explicit => {
             let provider = match explicit {
                 SearchProvider::Brave => ConcreteProvider::Brave,
@@ -612,9 +634,15 @@ pub async fn search_with_endpoints(
                 SearchProvider::DuckDuckGo => ConcreteProvider::DuckDuckGo,
                 SearchProvider::Auto | SearchProvider::Federated => unreachable!(),
             };
-            search_explicit(ctx, provider, query, count, options, endpoints).await
+            search_explicit(ctx, provider, query, count, options, endpoints).await?
         }
-    }
+    };
+    let (deduped, collapsed) =
+        deduplicate_search_results(response.results, count, options.extra_snippets);
+    response.results = deduped;
+    response.collapsed_duplicates = collapsed;
+    response.timing_ms = start.elapsed().as_millis() as u64;
+    Ok(response)
 }
 
 async fn search_explicit(
@@ -668,6 +696,10 @@ async fn search_explicit(
                 provider: provider.as_str(),
                 providers_used: vec![],
                 results,
+                timing_ms: 0,
+                paced_ms: 0,
+                collapsed_duplicates: 0,
+                fallback_from: vec![],
             })
         }
         Err(failure) => {
@@ -704,6 +736,7 @@ async fn search_auto(
     let mut tried = Vec::new();
     let mut attempts: Vec<ProviderAttempt> = Vec::new();
     let mut skipped_recorded: HashSet<ConcreteProvider> = HashSet::new();
+    let mut total_paced_ms = 0u64;
 
     loop {
         let remaining: Vec<ConcreteProvider> = configured_order
@@ -738,6 +771,7 @@ async fn search_auto(
         record_skipped_attempts(&mut attempts, &mut skipped_recorded, skipped);
 
         if wait_ms > 0 {
+            total_paced_ms = total_paced_ms.saturating_add(wait_ms);
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
 
@@ -754,10 +788,24 @@ async fn search_auto(
                     DispatchOutcome::Success,
                 )
                 .await?;
+                let mut fallback_from: Vec<&'static str> = Vec::new();
+                for attempt in &attempts {
+                    let name = match attempt {
+                        ProviderAttempt::Skipped { provider, .. }
+                        | ProviderAttempt::Failed { provider, .. } => provider.as_str(),
+                    };
+                    if name != provider.as_str() && !fallback_from.contains(&name) {
+                        fallback_from.push(name);
+                    }
+                }
                 return Ok(SearchResponse {
                     provider: provider.as_str(),
                     providers_used: vec![],
                     results,
+                    timing_ms: 0,
+                    paced_ms: total_paced_ms,
+                    collapsed_duplicates: 0,
+                    fallback_from,
                 });
             }
             Err(failure) => {
@@ -822,6 +870,12 @@ async fn search_federated(
         bail!("{}", format_all_attempts_failed(&attempts));
     }
 
+    let max_paced_ms = reservation
+        .selected
+        .iter()
+        .map(|(_, _, wait_ms)| *wait_ms)
+        .max()
+        .unwrap_or(0);
     let sub_limit = count.clamp(10, 20);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
 
@@ -955,6 +1009,10 @@ async fn search_federated(
         provider: "federated",
         providers_used,
         results,
+        timing_ms: 0,
+        paced_ms: max_paced_ms,
+        collapsed_duplicates: 0,
+        fallback_from: vec![],
     })
 }
 
@@ -1019,14 +1077,18 @@ fn fuse_rrf(
                             );
                         }
                     }
-                    for extra in item.extra_snippets {
-                        push_unique_extra(&mut entry.extra_snippets, &entry.snippet, extra);
+                    if include_extra_snippets {
+                        for extra in item.extra_snippets {
+                            push_unique_extra(&mut entry.extra_snippets, &entry.snippet, extra);
+                        }
                     }
                 }
                 None => {
                     let mut extras = Vec::new();
-                    for extra in item.extra_snippets {
-                        push_unique_extra(&mut extras, &item.snippet, extra);
+                    if include_extra_snippets {
+                        for extra in item.extra_snippets {
+                            push_unique_extra(&mut extras, &item.snippet, extra);
+                        }
                     }
                     fused.insert(
                         canonical.clone(),
@@ -1065,8 +1127,176 @@ fn fuse_rrf(
             url: entry.url,
             snippet: entry.snippet,
             extra_snippets: entry.extra_snippets,
+            alternate_urls: Vec::new(),
         })
         .collect()
+}
+
+/// Collapse exact canonical-URL duplicates and near-duplicate URL aliases/cross-posts
+/// (preserving higher-ranked items and recording distinct alias URLs in `alternate_urls`).
+pub fn deduplicate_search_results(
+    results: Vec<SearchResult>,
+    limit: usize,
+    include_extra_snippets: bool,
+) -> (Vec<SearchResult>, usize) {
+    struct KeptEntry {
+        canonical_url: String,
+        title_core: String,
+        title_tokens: HashSet<String>,
+        norm_snippet: String,
+        result: SearchResult,
+    }
+
+    let mut kept: Vec<KeptEntry> = Vec::with_capacity(results.len().min(limit));
+    let mut collapsed = 0usize;
+
+    for item in results {
+        let canonical_url = url::Url::parse(&item.url)
+            .ok()
+            .map(|u| normalize_crawl_url(&u))
+            .unwrap_or_else(|| item.url.clone());
+        let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
+        let title_tokens = significant_title_tokens(&title_core);
+        let norm_snippet = normalize_dedup_text(&item.snippet);
+
+        let dup_idx = kept.iter().position(|existing| {
+            existing.canonical_url == canonical_url
+                || is_near_duplicate_result(
+                    &existing.title_core,
+                    &existing.title_tokens,
+                    &existing.norm_snippet,
+                    &title_core,
+                    &title_tokens,
+                    &norm_snippet,
+                )
+        });
+
+        if let Some(idx) = dup_idx {
+            collapsed += 1;
+            let entry = &mut kept[idx];
+            if entry.canonical_url != canonical_url
+                && entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
+                && entry.result.url != item.url
+                && !entry.result.alternate_urls.contains(&item.url)
+            {
+                entry.result.alternate_urls.push(item.url);
+            }
+            if entry.result.snippet.len() < item.snippet.len() {
+                let displaced = std::mem::replace(&mut entry.result.snippet, item.snippet);
+                entry.norm_snippet = norm_snippet;
+                if include_extra_snippets && !displaced.is_empty() {
+                    push_unique_extra(
+                        &mut entry.result.extra_snippets,
+                        &entry.result.snippet,
+                        displaced,
+                    );
+                }
+            }
+            if include_extra_snippets {
+                for extra in item.extra_snippets {
+                    push_unique_extra(
+                        &mut entry.result.extra_snippets,
+                        &entry.result.snippet,
+                        extra,
+                    );
+                }
+            }
+            continue;
+        }
+
+        if kept.len() >= limit {
+            continue;
+        }
+        kept.push(KeptEntry {
+            canonical_url,
+            title_core,
+            title_tokens,
+            norm_snippet,
+            result: item,
+        });
+    }
+
+    (kept.into_iter().map(|e| e.result).collect(), collapsed)
+}
+
+fn strip_title_brand_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for sep in [" | ", " — ", " – ", " :: ", " · ", " - "] {
+        if let Some((head, _)) = trimmed.split_once(sep) {
+            let head = head.trim();
+            if head.chars().count() >= 12 {
+                return head;
+            }
+        }
+    }
+    trimmed
+}
+
+fn normalize_dedup_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn significant_title_tokens(norm_title: &str) -> HashSet<String> {
+    norm_title
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn shared_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+fn is_near_duplicate_result(
+    a_title: &str,
+    a_tokens: &HashSet<String>,
+    a_snippet: &str,
+    b_title: &str,
+    b_tokens: &HashSet<String>,
+    b_snippet: &str,
+) -> bool {
+    if a_snippet.is_empty() || b_snippet.is_empty() {
+        return false;
+    }
+    let prefix = shared_prefix_chars(a_snippet, b_snippet);
+    let min_snip = a_snippet.chars().count().min(b_snippet.chars().count());
+
+    // Case 1: identical title core (>= 12 chars) plus identical snippet (>= 24 chars) or 40+ char prefix.
+    if a_title.chars().count() >= 12
+        && a_title == b_title
+        && (prefix >= 40 || (min_snip >= 24 && a_snippet == b_snippet))
+    {
+        return true;
+    }
+
+    // Case 2: cross-post with slightly tweaked title but 96+ chars of verbatim shared snippet prefix
+    // and >= 60% containment on significant title tokens.
+    if prefix >= 96 && !a_tokens.is_empty() && !b_tokens.is_empty() {
+        let overlap = a_tokens.intersection(b_tokens).count();
+        let smaller = a_tokens.len().min(b_tokens.len());
+        if overlap * 5 >= smaller * 3 {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn push_unique_extra(extras: &mut Vec<String>, primary_snippet: &str, candidate: String) {
@@ -1159,6 +1389,52 @@ pub fn format_urls_only(response: &SearchResponse) -> String {
         .join("\n")
 }
 
+pub fn format_search_status_line(response: &SearchResponse, requested_limit: usize) -> String {
+    let provider_part = if !response.providers_used.is_empty() {
+        format!(
+            "{} ({})",
+            response.provider,
+            response.providers_used.join(", ")
+        )
+    } else if !response.fallback_from.is_empty() {
+        format!(
+            "{} (fallback from {})",
+            response.provider,
+            response.fallback_from.join(", ")
+        )
+    } else {
+        response.provider.to_string()
+    };
+
+    let results_part = if response.collapsed_duplicates > 0 {
+        let noun = if response.collapsed_duplicates == 1 {
+            "duplicate"
+        } else {
+            "duplicates"
+        };
+        format!(
+            "{}/{} ({} {noun} collapsed)",
+            response.results.len(),
+            requested_limit,
+            response.collapsed_duplicates
+        )
+    } else {
+        format!("{}/{}", response.results.len(), requested_limit)
+    };
+
+    if response.paced_ms > 0 {
+        format!(
+            "Provider: {provider_part} | Results: {results_part} | Paced: {}ms | Time: {}ms",
+            response.paced_ms, response.timing_ms
+        )
+    } else {
+        format!(
+            "Provider: {provider_part} | Results: {results_part} | Time: {}ms",
+            response.timing_ms
+        )
+    }
+}
+
 pub fn format_results(response: &SearchResponse) -> String {
     if response.results.is_empty() {
         return "No results found.".to_string();
@@ -1172,6 +1448,9 @@ pub fn format_results(response: &SearchResponse) -> String {
         }
         for extra in &r.extra_snippets {
             out.push_str(&format!("   > {}\n", extra));
+        }
+        if !r.alternate_urls.is_empty() {
+            out.push_str(&format!("   Also at: {}\n", r.alternate_urls.join(", ")));
         }
         out.push('\n');
     }

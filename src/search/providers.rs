@@ -295,7 +295,8 @@ async fn search_brave(
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json");
     let body = execute_provider_request(ConcreteProvider::Brave, req, now_secs).await?;
-    parse_brave_json(&body, limit).map_err(|err| parse_failure(ConcreteProvider::Brave, err))
+    parse_brave_json(&body, limit, options.extra_snippets)
+        .map_err(|err| parse_failure(ConcreteProvider::Brave, err))
 }
 
 #[derive(Serialize)]
@@ -572,7 +573,11 @@ struct BraveWebResult {
     extra_snippets: Vec<String>,
 }
 
-pub fn parse_brave_json(json_str: &str, max: usize) -> Result<Vec<SearchResult>> {
+pub fn parse_brave_json(
+    json_str: &str,
+    max: usize,
+    extra_snippets: bool,
+) -> Result<Vec<SearchResult>> {
     let payload: BraveApiPayload = serde_json::from_str(json_str)?;
     let raw_results = payload.web.map(|w| w.results).unwrap_or_default();
 
@@ -584,17 +589,22 @@ pub fn parse_brave_json(json_str: &str, max: usize) -> Result<Vec<SearchResult>>
             if title.is_empty() || url.is_empty() {
                 return None;
             }
-            let extra_snippets = r
-                .extra_snippets
-                .into_iter()
-                .map(|s| clean_html_text(&s))
-                .filter(|s| !s.is_empty())
-                .collect();
+            let extra_snippets = if extra_snippets {
+                r.extra_snippets
+                    .into_iter()
+                    .map(|s| clean_html_text(&s))
+                    .filter(|s| !s.is_empty())
+                    .take(super::MAX_EXTRA_SNIPPETS)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Some(SearchResult {
                 title,
                 url,
                 snippet: clean_html_text(&r.description),
                 extra_snippets,
+                alternate_urls: Vec::new(),
             })
         })
         .take(max)
@@ -645,6 +655,7 @@ pub(crate) fn parse_tavily_json(
                     (String::new(), Vec::new())
                 } else {
                     let first = chunks.remove(0);
+                    chunks.truncate(super::MAX_EXTRA_SNIPPETS);
                     (first, chunks)
                 }
             } else {
@@ -655,6 +666,7 @@ pub(crate) fn parse_tavily_json(
                 url,
                 snippet,
                 extra_snippets: extras,
+                alternate_urls: Vec::new(),
             })
         })
         .take(max)
@@ -723,6 +735,7 @@ pub(crate) fn parse_serper_json(
                             Some(sl_title)
                         }
                     })
+                    .take(super::MAX_EXTRA_SNIPPETS)
                     .collect()
             } else {
                 Vec::new()
@@ -732,6 +745,7 @@ pub(crate) fn parse_serper_json(
                 url,
                 snippet: clean_html_text(&r.snippet),
                 extra_snippets: extras,
+                alternate_urls: Vec::new(),
             })
         })
         .take(max)
@@ -788,7 +802,11 @@ pub(crate) fn parse_exa_json(
                 .cloned()
                 .unwrap_or_else(|| clean_html_text(&r.text));
             let extras = if extra_snippets && cleaned_highlights.len() > 1 {
-                cleaned_highlights[1..].to_vec()
+                cleaned_highlights
+                    .into_iter()
+                    .skip(1)
+                    .take(super::MAX_EXTRA_SNIPPETS)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -797,6 +815,7 @@ pub(crate) fn parse_exa_json(
                 url,
                 snippet,
                 extra_snippets: extras,
+                alternate_urls: Vec::new(),
             })
         })
         .take(max)
@@ -836,6 +855,7 @@ pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<Searc
                 url,
                 snippet: clean_html_text(&r.content),
                 extra_snippets: Vec::new(),
+                alternate_urls: Vec::new(),
             })
         })
         .take(max)
@@ -892,6 +912,7 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
             url,
             snippet,
             extra_snippets: Vec::new(),
+            alternate_urls: Vec::new(),
         });
     }
 

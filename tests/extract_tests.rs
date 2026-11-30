@@ -4368,3 +4368,40 @@ fn multi_entry_feed_excerpt_handles_leading_code_fence_and_trailing_heading() {
     assert!(!doc.content.contains("## Context…"));
     assert!(doc.content.contains("Opening release note sentence."));
 }
+
+#[test]
+fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_docs() {
+    use pleb::extract::{extract_outline, format_sections_cue, Surface, SECTIONS_CUE_MIN_BYTES};
+
+    let filler = "Detailed reference paragraph explaining protocol behavior. ".repeat(140);
+    let md = format!(
+        "# Wire Protocol\n\nIntro paragraph.\n\n## Overview\n\n{filler}\n\n## Details\n\nBody.\n\n### Edge Cases\n\n{filler}"
+    );
+
+    let outline = extract_outline(&md);
+    assert!(outline.has_headings);
+    assert!(outline.warning.is_none());
+    assert!(outline.content.contains("- # Wire Protocol ("));
+    assert!(outline.content.contains("  - ## Overview ("));
+    assert!(outline.content.contains("  - ## Details ("));
+    assert!(outline.content.contains("    - ### Edge Cases ("));
+
+    // Below threshold -> no cue
+    assert!(format_sections_cue(&md, SECTIONS_CUE_MIN_BYTES - 1, Surface::CliFetch).is_none());
+    // Above threshold -> cue spelled per surface
+    let cli_cue = format_sections_cue(&md, md.len(), Surface::CliFetch).unwrap();
+    assert!(cli_cue.starts_with("Sections ("));
+    assert!(cli_cue.contains("Overview | Details"));
+    assert!(cli_cue.contains("--section <heading>, --focus <query>, or --outline"));
+
+    let mcp_cue = format_sections_cue(&md, md.len(), Surface::McpFetch).unwrap();
+    assert!(mcp_cue.contains("section=\"<heading>\", focus=\"<query>\", or outline=true"));
+
+    // Document with no headings -> explicit comment + warning, no sections cue
+    let bare = "Just plain prose without headings.\n".repeat(400);
+    let bare_outline = extract_outline(&bare);
+    assert!(!bare_outline.has_headings);
+    assert!(bare_outline.warning.is_some());
+    assert!(bare_outline.content.contains("no Markdown headings"));
+    assert!(format_sections_cue(&bare, bare.len(), Surface::CliFetch).is_none());
+}

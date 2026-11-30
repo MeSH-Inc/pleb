@@ -601,8 +601,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--no-images` / `--no-links` | flags | Omit images or unwrap links in Markdown output. |
 | `--max-bytes <N>` | integer | UTF-8 byte cap with fence-safe Markdown truncation (emits `Next-Offset:` / `next_offset` when more content remains). |
 | `--focus <QUERY>` | string | Query-focused BM25 section projection over Markdown/text with a bounded collapsed-section map (uses `--max-bytes` or default `16,000` bytes; rejects `--stage`, `--format html`, `--format raw`, and `--format axtree`). |
-| `--section <SELECTOR>` | string | Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections; requires `--format markdown`; rejects `--focus` and `--stage`). |
-| `--offset <BYTES>` | `usize` *(default `0`)* | Start byte offset within extracted content for fence-safe continuation (typically from a prior `Next-Offset` / `next_offset`; rejects `--focus`, `--stage`, and `--format raw`). |
+| `--section <SELECTOR>` | string | Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections; requires `--format markdown`; rejects `--focus`, `--outline`, and `--stage`). |
+| `--outline` | flag | Return a compact indented Markdown heading outline with subtree byte sizes instead of full body (requires `--format markdown`; rejects `--focus`, `--section`, `--offset`, and `--stage`). |
+| `--offset <BYTES>` | `usize` *(default `0`)* | Start byte offset within extracted content for fence-safe continuation (typically from a prior `Next-Offset` / `next_offset`; rejects `--focus`, `--outline`, `--stage`, and `--format raw`). |
 | `--concurrency <N>` | `1..=16` *(default `4`)* | Batch mode concurrency (hard cap of `2` concurrent fetches per host). |
 | `--jsonl` | flag | Stream one JSON result object per completed URL (conflicts with `--json`). |
 | `--metadata-only` | flag | Omit `content` while retaining metadata, `warning`, `resources`, `tools`, and `ui_gates` (requires `--json` or `--jsonl`; conflicts with `-o`). |
@@ -611,7 +612,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-domain <HOST>` | bare DNS hostname | Mandatory non-public-suffix pin (offline Mozilla PSL, plus exact `localhost` with explicit port for local tests) paired with `--storage-state`. |
 | `--output-dir <DIR>` | private (`0o700`) directory | Required destination directory whenever authenticated `--stage`, `--stage-resources`, or `--resources diagrams\|all` writes staged files (authenticated runs never write into `~/.pleb/artifacts/`). |
 
-In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `UI-Gated: ... | untrusted labels: ...` on `stderr` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
+In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large Markdown pages (`>= 12 KiB` with `2+` headings, when unauthenticated) and `UI-Gated: ... | untrusted labels: ...` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
 
 #### Deterministic Escalation Matrix
 
@@ -633,7 +634,7 @@ pleb extract ./snapshot.html --url https://docs.example.com/api --json
 pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
+Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -654,8 +655,10 @@ pleb search --extra-snippets "cronet http2"
 | `--mode <MODE>` | `auto` *(default)*, `exact`, `semantic` | Steers provider routing order in `--provider auto`. |
 | `--freshness <WINDOW>` | `day`, `week`, `month`, `year` | Filters results by recency where supported. |
 | `--site <DOMAIN>` | domain string | Strips scheme/slashes and prepends `site:<domain>`. |
-| `--extra-snippets` | flag | Requests additional snippet excerpts from supported providers. |
+| `--extra-snippets` | flag | Requests additional snippet excerpts from supported providers (suppressed by default even when a provider returns extras). |
 | `--urls-only` | flag | Prints one bare URL per line (empty `stdout` on zero results; conflicts with `--json`). |
+
+Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` telemetry header on `stderr` (suppressed by `-q`) and collapse duplicate URL aliases and cross-posts into `Also at:` / `alternate_urls`.
 
 ### `pleb auth`
 
@@ -846,8 +849,8 @@ Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimite
 
 ### `SearchResponse` and `SearchResult` (`pleb search --json`)
 
-- **`SearchResponse`**: `provider` (`string`), `providers_used` (`string[]`, omitted when empty), `results` (`SearchResult[]`).
-- **`SearchResult`**: `title` (`string`), `url` (`string`), `snippet` (`string`), `extra_snippets` (`string[]`, omitted when empty).
+- **`SearchResponse`**: `provider` (`string`), `providers_used` (`string[]`, omitted when empty), `results` (`SearchResult[]`), `timing_ms` (`number`, omitted when `0`), `paced_ms` (`number`, omitted when `0`), `collapsed_duplicates` (`number`, omitted when `0`), `fallback_from` (`string[]`, omitted when empty).
+- **`SearchResult`**: `title` (`string`), `url` (`string`), `snippet` (`string`), `extra_snippets` (`string[]`, omitted when empty), `alternate_urls` (`string[]`, omitted when empty).
 
 ### `StatusJson`, `DaemonStatusJson`, and `SearchProviderStatus`
 

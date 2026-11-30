@@ -1354,6 +1354,14 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     for key in ["urls_only", "extra_snippets"] {
         assert!(search_props.contains_key(key), "pleb_search missing {key}");
     }
+    assert!(
+        find_props("pleb_fetch").contains_key("outline"),
+        "pleb_fetch missing outline"
+    );
+    assert!(
+        find_props("pleb_extract").contains_key("outline"),
+        "pleb_extract missing outline"
+    );
 
     // 3. `pleb_crawl` under heavy escaping + Unicode + near-ceiling caller ID stays strictly <= 256 KiB on the wire.
     let large_id = "id_".repeat(300);

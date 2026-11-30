@@ -18,6 +18,7 @@ pub mod youtube;
 pub use axtree::format_axtree_from_cdp_json;
 pub use charset::decode_text_bytes;
 pub use dom::ParsedHtml;
+pub use focus::{extract_outline, format_sections_cue, OutlineResult, SECTIONS_CUE_MIN_BYTES};
 pub use markdown::truncate_markdown;
 pub use resources::{
     format_resource_manifest_markdown, resource_identifier, ResourceDescriptor, ResourceKind,
@@ -109,6 +110,7 @@ pub struct ExtractOptions {
     pub max_bytes: Option<usize>,
     pub focus: Option<String>,
     pub section: Option<String>,
+    pub outline: bool,
     pub offset: usize,
 }
 
@@ -123,7 +125,29 @@ impl Default for ExtractOptions {
             max_bytes: None,
             focus: None,
             section: None,
+            outline: false,
             offset: 0,
+        }
+    }
+}
+
+impl ExtractOptions {
+    pub fn has_projection_or_slice(&self) -> bool {
+        self.max_bytes.is_some()
+            || self.focus.is_some()
+            || self.section.is_some()
+            || self.outline
+            || self.offset > 0
+    }
+
+    pub fn without_projection_or_slice(&self) -> Self {
+        Self {
+            max_bytes: None,
+            focus: None,
+            section: None,
+            outline: false,
+            offset: 0,
+            ..self.clone()
         }
     }
 }
@@ -133,6 +157,7 @@ pub fn validate_projection_options(
     format: OutputFormat,
     has_focus: bool,
     has_section: bool,
+    outline: bool,
     offset: usize,
     stage: bool,
 ) -> std::result::Result<(), &'static str> {
@@ -140,6 +165,20 @@ pub fn validate_projection_options(
         return Err(
             "focus is only supported with format markdown or text (cannot be combined with stage, html, raw, or axtree)",
         );
+    }
+    if outline && (stage || format != OutputFormat::Markdown) {
+        return Err(
+            "outline is only supported with format markdown (cannot be combined with stage, text, html, raw, or axtree)",
+        );
+    }
+    if outline && has_focus {
+        return Err("outline cannot be combined with focus");
+    }
+    if outline && has_section {
+        return Err("outline cannot be combined with section");
+    }
+    if outline && offset > 0 {
+        return Err("outline cannot be combined with offset");
     }
     if has_section && has_focus {
         return Err("section cannot be combined with focus");
@@ -370,18 +409,9 @@ fn extract_document_core(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
-    let defer_slice = options.focus.is_some()
-        || options.section.is_some()
-        || options.offset > 0
-        || options.max_bytes.is_some();
+    let defer_slice = options.has_projection_or_slice();
     let inner_opts = if defer_slice {
-        ExtractOptions {
-            max_bytes: None,
-            focus: None,
-            section: None,
-            offset: 0,
-            ..options.clone()
-        }
+        options.without_projection_or_slice()
     } else {
         options.clone()
     };
@@ -424,10 +454,7 @@ fn extract_document_parsed_inner(
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
     debug_assert!(
-        options.max_bytes.is_none()
-            && options.focus.is_none()
-            && options.section.is_none()
-            && options.offset == 0,
+        !options.has_projection_or_slice(),
         "extract_document_core applies byte limits and projections after extraction"
     );
     if options.format == OutputFormat::Raw {
@@ -669,11 +696,7 @@ pub fn finalize_extracted_document(
             doc.content.push_str(manifest.trim());
         }
     }
-    let has_slice_or_projection = options.max_bytes.is_some()
-        || options.focus.is_some()
-        || options.section.is_some()
-        || options.offset > 0;
-    if has_slice_or_projection {
+    if options.has_projection_or_slice() {
         let proj = apply_projection_or_slice(&doc.content, options);
         doc.content = proj.content;
         doc.truncated |= proj.truncated;
@@ -812,6 +835,27 @@ pub(crate) fn apply_projection_or_slice(
                 warning: None,
             };
         }
+    }
+
+    if options.outline && options.format == OutputFormat::Markdown {
+        let outline = focus::extract_outline(content);
+        if let Some(max) = options.max_bytes {
+            let (out, trunc, _) = markdown::truncate_markdown_with_offset(&outline.content, max);
+            return ProjectionResult {
+                content: out,
+                truncated: trunc,
+                next_offset: None,
+                slice_origin: SliceOrigin::default(),
+                warning: outline.warning,
+            };
+        }
+        return ProjectionResult {
+            content: outline.content,
+            truncated: false,
+            next_offset: None,
+            slice_origin: SliceOrigin::default(),
+            warning: outline.warning,
+        };
     }
 
     let mut working: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(content);

@@ -395,9 +395,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Comma-separated stable resource IDs from a prior Resources cue or resources='manifest' (e.g., \"r_a1b2c3d4\") or exact resource URLs to download locally (returns local file paths in a Staged header; transcripts are also inlined). Re-fetches the page on each call."
                     },
-                    "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section or offset)" },
-                    "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus)" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus)" },
+                    "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section, outline, or offset)" },
+                    "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus or outline)" },
+                    "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus or outline)" },
                     "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (default and ceiling 262144; pass Next-Offset as offset to continue)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
@@ -506,9 +507,10 @@ fn tool_definitions() -> Value {
                         "enum": ["none", "manifest"],
                         "description": "WebMCP tool manifest policy (default none)"
                     },
-                    "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section or offset)" },
-                    "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus)" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus)" },
+                    "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section, outline, or offset)" },
+                    "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus or outline)" },
+                    "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus or outline)" },
                     "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (default and ceiling 262144)" },
                     "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
                     "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
@@ -640,6 +642,7 @@ async fn call_fetch(
     let stage_resources = opt_string_list(args, "stage_resources")?;
     let focus = opt_nonempty_str(args, "focus")?;
     let section = opt_nonempty_str(args, "section")?;
+    let outline = opt_bool(args, "outline")?.unwrap_or(false);
     let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
     let max_bytes = opt_positive_usize(args, "max_bytes")?;
     let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
@@ -672,7 +675,13 @@ async fn call_fetch(
             "'expand' cannot be combined with format 'axtree'",
         ));
     }
-    validate_extract_projection_params(format, focus.is_some(), section.is_some(), offset)?;
+    validate_extract_projection_params(
+        format,
+        focus.is_some(),
+        section.is_some(),
+        outline,
+        offset,
+    )?;
 
     let has_stage_request = !stage_resources.is_empty();
 
@@ -737,6 +746,7 @@ async fn call_fetch(
                 max_bytes,
                 focus,
                 section,
+                outline,
                 offset,
             },
             render,
@@ -819,6 +829,7 @@ async fn call_fetch(
             max_bytes,
             focus,
             section,
+            outline,
             offset,
         },
         render,
@@ -857,6 +868,19 @@ async fn call_fetch(
             ));
             if res.content_outcome != ContentOutcome::Complete {
                 lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
+            }
+            if format == OutputFormat::Markdown
+                && !outline
+                && opts.extract.section.is_none()
+                && opts.extract.focus.is_none()
+            {
+                if let Some(cue) = crate::extract::format_sections_cue(
+                    &res.content,
+                    res.content_bytes,
+                    Surface::McpFetch,
+                ) {
+                    lines.push(cue);
+                }
             }
             if resources == ResourcePolicy::None && !has_stage_request {
                 if let Some(cue) = fetch::format_resource_cue(&res.resources, Surface::McpFetch) {
@@ -1176,6 +1200,7 @@ async fn call_extract(
     let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
     let focus = opt_nonempty_str(args, "focus")?;
     let section = opt_nonempty_str(args, "section")?;
+    let outline = opt_bool(args, "outline")?.unwrap_or(false);
     let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
     let max_bytes = document_max_bytes(opt_positive_usize(args, "max_bytes")?, focus.is_some());
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
@@ -1183,7 +1208,13 @@ async fn call_extract(
     let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
     let explicit_ct = opt_nonempty_str(args, "content_type")?;
 
-    validate_extract_projection_params(format, focus.is_some(), section.is_some(), offset)?;
+    validate_extract_projection_params(
+        format,
+        focus.is_some(),
+        section.is_some(),
+        outline,
+        offset,
+    )?;
 
     let (raw_bytes, initial_content_type): (Vec<u8>, String) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
@@ -1238,6 +1269,7 @@ async fn call_extract(
         max_bytes,
         focus,
         section,
+        outline,
         offset,
     };
 
@@ -1288,6 +1320,17 @@ async fn call_extract(
     if content_outcome != ContentOutcome::Complete {
         lines.push(format!("Content-Outcome: {}", content_outcome.as_str()));
     }
+    if format == OutputFormat::Markdown
+        && !outline
+        && extract_opts.section.is_none()
+        && extract_opts.focus.is_none()
+    {
+        if let Some(cue) =
+            crate::extract::format_sections_cue(&doc.content, doc.content.len(), Surface::McpFetch)
+        {
+            lines.push(cue);
+        }
+    }
     if let Some(ref warning) = doc.warning {
         lines.push(format!("Warning: {warning}"));
     }
@@ -1317,10 +1360,18 @@ fn validate_extract_projection_params(
     format: OutputFormat,
     has_focus: bool,
     has_section: bool,
+    outline: bool,
     offset: usize,
 ) -> std::result::Result<(), RpcError> {
-    crate::extract::validate_projection_options(format, has_focus, has_section, offset, false)
-        .map_err(RpcError::invalid_params)
+    crate::extract::validate_projection_options(
+        format,
+        has_focus,
+        has_section,
+        outline,
+        offset,
+        false,
+    )
+    .map_err(RpcError::invalid_params)
 }
 
 fn resolve_artifact_type_and_limit(
@@ -1613,7 +1664,8 @@ async fn call_search(
             let formatted = if urls_only {
                 search::format_urls_only(&resp)
             } else {
-                search::format_results(&resp)
+                let status = search::format_search_status_line(&resp, limit);
+                format!("{status}\n\n{}", search::format_results(&resp))
             };
             Ok(tool_ok(formatted))
         }

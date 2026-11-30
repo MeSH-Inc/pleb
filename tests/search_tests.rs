@@ -2,11 +2,11 @@ use pleb::auth::CredentialProvider;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::search::{
     build_brave_search_url, build_ddg_search_url, build_effective_query, civil_from_days,
-    clean_ddg_url, clear_provider_cooldown, clear_search_state, days_from_civil, format_results,
-    format_urls_only, is_lexical_needle, normalize_site, parse_brave_json, parse_ddg_html,
-    parse_retry_after, provider_health_summary, search_provider_statuses, search_with_endpoints,
-    Freshness, ProviderEndpoints, SearchMode, SearchOptions, SearchProvider, SearchResponse,
-    SearchResult,
+    clean_ddg_url, clear_provider_cooldown, clear_search_state, days_from_civil,
+    deduplicate_search_results, format_results, format_search_status_line, format_urls_only,
+    is_lexical_needle, normalize_site, parse_brave_json, parse_ddg_html, parse_retry_after,
+    provider_health_summary, search_provider_statuses, search_with_endpoints, Freshness,
+    ProviderEndpoints, SearchMode, SearchOptions, SearchProvider, SearchResponse, SearchResult,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -286,7 +286,16 @@ fn parse_brave_json_extracts_extra_snippets_and_limits_results() {
       }
     }"#;
 
-    let results = parse_brave_json(payload, 2).unwrap();
+    // Default (extra_snippets = false) suppresses extra_snippets even if Brave returns them.
+    let compact = parse_brave_json(payload, 2, false).unwrap();
+    assert_eq!(compact.len(), 2);
+    assert!(compact[0].extra_snippets.is_empty());
+    assert!(!serde_json::to_string(&compact[0])
+        .unwrap()
+        .contains("extra_snippets"));
+
+    // Opt-in (extra_snippets = true) extracts and cleans extra_snippets.
+    let results = parse_brave_json(payload, 2, true).unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].title, "First & Best");
     assert_eq!(results[0].url, "https://a.example");
@@ -343,12 +352,20 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         provider: "brave",
         providers_used: vec![],
         results: vec![],
+        timing_ms: 42,
+        paced_ms: 0,
+        collapsed_duplicates: 0,
+        fallback_from: vec![],
     };
     assert_eq!(format_results(&empty), "No results found.");
     assert_eq!(format_urls_only(&empty), "");
+    assert_eq!(
+        format_search_status_line(&empty, 8),
+        "Provider: brave | Results: 0/8 | Time: 42ms"
+    );
 
     let populated = SearchResponse {
-        provider: "brave",
+        provider: "tavily",
         providers_used: vec![],
         results: vec![
             SearchResult {
@@ -356,22 +373,33 @@ fn search_query_normalization_freshness_urls_and_formatting() {
                 url: "https://example.com".to_string(),
                 snippet: "A sample result".to_string(),
                 extra_snippets: vec!["More context".to_string()],
+                alternate_urls: vec!["https://mirror.example/example".to_string()],
             },
             SearchResult {
                 title: "Two".to_string(),
                 url: "https://two.example".to_string(),
                 snippet: "Second".to_string(),
                 extra_snippets: vec![],
+                alternate_urls: vec![],
             },
         ],
+        timing_ms: 1410,
+        paced_ms: 950,
+        collapsed_duplicates: 2,
+        fallback_from: vec!["brave"],
     };
     let formatted = format_results(&populated);
     assert!(formatted.contains("1. [Example](https://example.com)"));
     assert!(formatted.contains("A sample result"));
     assert!(formatted.contains("> More context"));
+    assert!(formatted.contains("Also at: https://mirror.example/example"));
     assert_eq!(
         format_urls_only(&populated),
         "https://example.com\nhttps://two.example"
+    );
+    assert_eq!(
+        format_search_status_line(&populated, 8),
+        "Provider: tavily (fallback from brave) | Results: 2/8 (2 duplicates collapsed) | Paced: 950ms | Time: 1410ms"
     );
 }
 
@@ -1345,5 +1373,167 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
     serper_srv.abort();
     exa_srv.abort();
     ddg_srv.abort();
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_false_positives() {
+    let input = vec![
+        SearchResult {
+            title: "PostgreSQL and MySQL compatibility matrix | SurrealDB Docs".to_string(),
+            url: "https://surrealdb.com/docs/reference/protocols/sql-compatibility".to_string(),
+            snippet: "The PostgreSQL dialect accepts the column type, the distance operators and the hnsw indexes of the pgvector extension.".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        // Same-host alias URL with identical title core and snippet
+        SearchResult {
+            title: "PostgreSQL and MySQL compatibility matrix | REST API | Database".to_string(),
+            url: "https://surrealdb.com/docs/reference/rest-api/sql-compatibility".to_string(),
+            snippet: "The PostgreSQL dialect accepts the column type, the distance operators and the hnsw indexes of the pgvector extension.".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        // Tracking-param duplicate of #1 -> collapsed without adding to alternate_urls
+        SearchResult {
+            title: "PostgreSQL and MySQL compatibility matrix".to_string(),
+            url: "https://surrealdb.com/docs/reference/protocols/sql-compatibility?utm_source=test".to_string(),
+            snippet: "Short".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        // Cross-post pair: slightly modified title, verbatim shared prose >= 96 chars
+        SearchResult {
+            title: "How to use Surrealism to build your own SurrealDB extensions | SurrealDB".to_string(),
+            url: "https://surrealdb.com/blog/how-to-use-surrealism".to_string(),
+            snippet: "Being able to add functions just like that means that new functionality can be added today to your existing SurrealDB version with two DEFINE statements.".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        SearchResult {
+            title: "How to use Surrealism to build your own custom SurrealDB extensions - DEV Community".to_string(),
+            url: "https://dev.to/surrealdb/how-to-use-surrealism-1dj8".to_string(),
+            snippet: "Being able to add functions just like that means that new functionality can be added today to your existing SurrealDB version with two DEFINE statements.".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+        // Distinct page on same site must NOT be collapsed
+        SearchResult {
+            title: "Postgres wire protocol | SurrealDB Docs".to_string(),
+            url: "https://surrealdb.com/docs/reference/protocols/postgres-protocol".to_string(),
+            snippet: "Connect with standard Postgres clients and drivers over wire protocol v3.".to_string(),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+    ];
+
+    let (deduped, collapsed) = deduplicate_search_results(input, 8, false);
+    assert_eq!(collapsed, 3);
+    assert_eq!(deduped.len(), 3);
+    assert_eq!(
+        deduped[0].url,
+        "https://surrealdb.com/docs/reference/protocols/sql-compatibility"
+    );
+    assert_eq!(
+        deduped[0].alternate_urls,
+        vec!["https://surrealdb.com/docs/reference/rest-api/sql-compatibility"]
+    );
+    assert_eq!(
+        deduped[1].url,
+        "https://surrealdb.com/blog/how-to-use-surrealism"
+    );
+    assert_eq!(
+        deduped[1].alternate_urls,
+        vec!["https://dev.to/surrealdb/how-to-use-surrealism-1dj8"]
+    );
+    assert_eq!(
+        deduped[2].url,
+        "https://surrealdb.com/docs/reference/protocols/postgres-protocol"
+    );
+    assert!(deduped[2].alternate_urls.is_empty());
+}
+
+#[tokio::test]
+async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_and_dedup() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let state_dir = temp_state_dir();
+
+    let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{
+              "web": {
+                "results": [
+                  {
+                    "title": "Compatibility matrix | Docs",
+                    "url": "https://docs.example/protocols/compat",
+                    "description": "Feature-by-feature compatibility matrix covering queries, writes, DDL, and transactions.",
+                    "extra_snippets": ["Unrequested excerpt one", "Unrequested excerpt two"]
+                  },
+                  {
+                    "title": "Compatibility matrix | REST",
+                    "url": "https://docs.example/rest/compat",
+                    "description": "Feature-by-feature compatibility matrix covering queries, writes, DDL, and transactions.",
+                    "extra_snippets": ["Duplicate excerpt"]
+                  }
+                ]
+              }
+            }"#,
+        )
+    })
+    .await;
+
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        ..ProviderEndpoints::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "b-key")]);
+
+    let compact = search_with_endpoints(
+        &ctx,
+        "compat matrix",
+        &SearchOptions {
+            limit: 6,
+            provider: SearchProvider::Brave,
+            extra_snippets: false,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(compact.results.len(), 1);
+    assert_eq!(compact.collapsed_duplicates, 1);
+    assert!(compact.results[0].extra_snippets.is_empty());
+    assert_eq!(
+        compact.results[0].alternate_urls,
+        vec!["https://docs.example/rest/compat"]
+    );
+
+    let expanded = search_with_endpoints(
+        &ctx,
+        "compat matrix",
+        &SearchOptions {
+            limit: 6,
+            provider: SearchProvider::Brave,
+            extra_snippets: true,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(expanded.results.len(), 1);
+    assert_eq!(
+        expanded.results[0].extra_snippets,
+        vec![
+            "Unrequested excerpt one",
+            "Unrequested excerpt two",
+            "Duplicate excerpt"
+        ]
+    );
+
+    brave_srv.abort();
     let _ = std::fs::remove_dir_all(&state_dir);
 }

@@ -3,9 +3,16 @@ use std::collections::{HashMap, HashSet};
 use super::markdown::{
     open_fence_at, split_atx_heading, truncate_markdown, FenceLine, FenceTracker,
 };
+use super::{floor_char_boundary, Surface};
 
 /// Default byte budget (~4,000 tokens) when `--focus` is used without explicit `--max-bytes`.
 pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
+
+/// Minimum extracted Markdown byte length before emitting a compact `Sections:` navigation cue.
+pub const SECTIONS_CUE_MIN_BYTES: usize = 12_000;
+
+const MAX_CUE_HEADING_BYTES: usize = 64;
+const MAX_SECTIONS_CUE_LIST_BYTES: usize = 340;
 
 struct SectionBlock<'a> {
     heading: &'a str,
@@ -18,6 +25,155 @@ pub struct SectionExtractResult {
     pub content: String,
     pub matched: bool,
     pub warning: Option<String>,
+}
+
+/// Result of building a Markdown heading outline with per-section subtree byte sizes.
+pub struct OutlineResult {
+    pub content: String,
+    pub has_headings: bool,
+    pub warning: Option<String>,
+}
+
+/// Build a compact indented Markdown heading outline with subtree byte sizes so callers can
+/// follow up directly with `--section "<heading>"` or `--focus "<query>"`.
+pub fn extract_outline(markdown: &str) -> OutlineResult {
+    let (_, sections) = split_sections(markdown);
+    let entries: Vec<(usize, u8, String)> = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sec)| {
+            let label = normalize_heading_label(sec.heading);
+            (!label.is_empty()).then_some((idx, sec.level, label))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return OutlineResult {
+            content: format!(
+                "<!-- Document has no Markdown headings ({} bytes). -->",
+                markdown.len()
+            ),
+            has_headings: false,
+            warning: Some("document has no Markdown headings for outline".to_string()),
+        };
+    }
+
+    let min_level = entries.iter().map(|(_, lvl, _)| *lvl).min().unwrap_or(1);
+    let mut lines = Vec::with_capacity(entries.len());
+    for (idx, level, label) in entries {
+        let subtree_bytes = section_subtree_bytes(&sections, idx);
+        let indent = "  ".repeat(usize::from(level.saturating_sub(min_level)));
+        let hashes = "#".repeat(usize::from(level));
+        lines.push(format!(
+            "{indent}- {hashes} {label} ({})",
+            format_byte_size(subtree_bytes)
+        ));
+    }
+
+    OutlineResult {
+        content: lines.join("\n"),
+        has_headings: true,
+        warning: None,
+    }
+}
+
+/// Format a compact one-line `Sections:` cue for large Markdown documents (>= `SECTIONS_CUE_MIN_BYTES`
+/// with at least 2 headings), spelling flags/arguments for `surface`.
+pub fn format_sections_cue(
+    markdown: &str,
+    content_bytes: usize,
+    surface: Surface,
+) -> Option<String> {
+    if content_bytes < SECTIONS_CUE_MIN_BYTES {
+        return None;
+    }
+    let (_, sections) = split_sections(markdown);
+    let headings: Vec<(u8, String)> = sections
+        .iter()
+        .filter_map(|sec| {
+            let label = sanitize_cue_heading(&normalize_heading_label(sec.heading));
+            (!label.is_empty()).then_some((sec.level, label))
+        })
+        .collect();
+    if headings.len() < 2 {
+        return None;
+    }
+
+    let h2_labels: Vec<String> = headings
+        .iter()
+        .filter(|(lvl, _)| *lvl == 2)
+        .map(|(_, l)| l.clone())
+        .collect();
+    let display_labels: Vec<String> = if h2_labels.len() >= 2 {
+        h2_labels
+    } else {
+        let shallow: Vec<String> = headings
+            .iter()
+            .filter(|(lvl, _)| *lvl <= 3)
+            .map(|(_, l)| l.clone())
+            .collect();
+        if shallow.len() >= 2 {
+            shallow
+        } else {
+            headings.into_iter().map(|(_, l)| l).collect()
+        }
+    };
+
+    let summary =
+        format_bounded_label_list(&display_labels, MAX_SECTIONS_CUE_LIST_BYTES, "sections");
+    let section_arg = surface.param("section", "<heading>");
+    let focus_arg = surface.param("focus", "<query>");
+    let outline_arg = match surface {
+        Surface::McpFetch => "outline=true",
+        Surface::CliFetch | Surface::CliExtract => "--outline",
+    };
+
+    Some(format!(
+        "Sections ({}, {} headings): {summary} — pass {section_arg}, {focus_arg}, or {outline_arg}",
+        format_byte_size(content_bytes),
+        sections.len()
+    ))
+}
+
+fn section_subtree_bytes(sections: &[SectionBlock<'_>], root_idx: usize) -> usize {
+    let root_level = sections[root_idx].level;
+    let mut total = 0usize;
+    for (offset, sec) in sections[root_idx..].iter().enumerate() {
+        if offset > 0 && sec.level <= root_level {
+            break;
+        }
+        if offset > 0 {
+            total += 2; // "\n\n" between sections
+        }
+        total += sec.heading.len();
+        if !sec.body.is_empty() {
+            total += 2 + sec.body.len();
+        }
+    }
+    total
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+fn sanitize_cue_heading(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.len() <= MAX_CUE_HEADING_BYTES {
+        return cleaned;
+    }
+    let cut = floor_char_boundary(&cleaned, MAX_CUE_HEADING_BYTES.saturating_sub(3));
+    format!("{}…", cleaned[..cut].trim_end())
 }
 
 /// Extract exact Markdown section(s) matching `selector` (exact -> prefix -> substring,
