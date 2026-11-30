@@ -337,21 +337,21 @@ pub async fn extract_offline_bytes(
                 raw_bytes.len()
             )));
         }
-        let initial_opts = extract_opts.without_projection_or_slice();
-        let mut doc = extract::extract_document_bytes(
+        let draft = extract::extract_document_bytes_draft(
             raw_bytes,
             parsed_url,
             Some(&content_type),
-            &initial_opts,
+            extract_opts,
         )
         .map_err(OfflineExtractError::Extract)?;
-        extract::finalize_extracted_document(
-            &mut doc,
-            extract_opts,
-            include_resource_manifest,
-            include_tool_manifest,
-        );
-        (doc, ContentOutcome::Complete)
+        (
+            draft.finalize(
+                extract_opts,
+                include_resource_manifest,
+                include_tool_manifest,
+            ),
+            ContentOutcome::Complete,
+        )
     };
 
     Ok(OfflineExtractResult {
@@ -1186,32 +1186,23 @@ async fn extract_and_finalize_page_with_links(
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
         || options.tools == ToolPolicy::Manifest;
-    let has_slice_or_projection = options.extract.has_projection_or_slice();
     let has_revealed_panels =
         !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
     let effective_expand = options.reveal.implies_expand(options.extract.expand);
-    let initial_extract_opts = if is_axtree {
-        ExtractOptions {
-            format: OutputFormat::Html,
-            expand: effective_expand,
-            ..options.extract.without_projection_or_slice()
-        }
-    } else if (needs_enrichment || has_revealed_panels) && has_slice_or_projection {
-        ExtractOptions {
-            expand: effective_expand,
-            ..options.extract.without_projection_or_slice()
-        }
-    } else {
-        ExtractOptions {
-            expand: effective_expand,
-            ..options.extract.clone()
-        }
+    let initial_extract_opts = ExtractOptions {
+        format: if is_axtree {
+            OutputFormat::Html
+        } else {
+            options.extract.format
+        },
+        expand: effective_expand,
+        ..options.extract.clone()
     };
-    let mut extracted = if page.parsed.is_some() {
+    let mut draft = if page.parsed.is_some() {
         let body_text = decoded_body_cache.unwrap_or_else(|| {
             crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
         });
-        extract::extract_document_parsed(
+        extract::extract_document_parsed_draft(
             &body_text,
             page.parsed,
             extract_url,
@@ -1219,13 +1210,14 @@ async fn extract_and_finalize_page_with_links(
             &initial_extract_opts,
         )?
     } else {
-        extract::extract_document_bytes(
+        extract::extract_document_bytes_draft(
             &page.body,
             extract_url,
             page.content_type.as_deref(),
             &initial_extract_opts,
         )?
     };
+    let extracted = &mut draft.document;
 
     if is_axtree {
         extracted.content = page.axtree_text.ok_or_else(|| {
@@ -1238,7 +1230,7 @@ async fn extract_and_finalize_page_with_links(
             ..options.extract.clone()
         };
         extract::merge_revealed_panels(
-            &mut extracted,
+            extracted,
             &page.capture_meta.revealed_panels,
             page.capture_meta.reveal_capped,
             extract_url,
@@ -1262,7 +1254,8 @@ async fn extract_and_finalize_page_with_links(
             .into_iter()
             .filter(|t| t.source == extract::WebMcpToolSource::Imperative)
             .collect();
-        extracted.tools = extract::webmcp::merge_webmcp_tools(extracted.tools, imperative);
+        extracted.tools =
+            extract::webmcp::merge_webmcp_tools(std::mem::take(&mut extracted.tools), imperative);
     }
 
     let mut warning = if ctx.is_authenticated() {
@@ -1280,23 +1273,6 @@ async fn extract_and_finalize_page_with_links(
         }
     } else {
         merge_warning(&mut warning, page.capture_meta.reveal_warning);
-    }
-    if ctx.is_authenticated() {
-        if options.extract.section.is_some() && extracted.content.starts_with("<!-- Section ") {
-            // Never disclose document headings or nested JSON keys inside authenticated miss comments.
-            extracted.content =
-                "<!-- Requested section was not found in authenticated document. -->".to_string();
-        }
-        if extracted.warning.take().is_some() {
-            let safe_msg = if options.extract.section.is_some() {
-                "requested section was not found in authenticated document"
-            } else {
-                "authenticated extraction completed with advisory warning"
-            };
-            merge_warning(&mut warning, Some(safe_msg.to_string()));
-        }
-    } else {
-        merge_warning(&mut warning, extracted.warning.take());
     }
     if needs_enrichment {
         let missing_resources = enrich_document_resources(
@@ -1320,36 +1296,31 @@ async fn extract_and_finalize_page_with_links(
     let append_tools_manifest = options.tools == ToolPolicy::Manifest;
     // `enrich_document_resources` already appends the resource manifest when `ResourcePolicy::Manifest`,
     // so only pass `append_tools_manifest` + final projection/slice here.
-    if ((needs_enrichment || has_revealed_panels) && has_slice_or_projection)
-        || (is_axtree && has_slice_or_projection)
-        || append_tools_manifest
-    {
-        extract::finalize_extracted_document(
-            &mut extracted,
-            &options.extract,
-            false,
-            append_tools_manifest,
-        );
-        if ctx.is_authenticated() {
-            if extracted.warning.take().is_some() {
-                let safe_msg = if options.extract.section.is_some() {
-                    "requested section was not found in authenticated document"
-                } else {
-                    "authenticated extraction completed with advisory warning"
-                };
-                merge_warning(&mut warning, Some(safe_msg.to_string()));
-            }
-        } else {
-            merge_warning(&mut warning, extracted.warning.take());
+    let mut extracted = draft.finalize(&options.extract, false, append_tools_manifest);
+    if ctx.is_authenticated() {
+        if extracted.warning.take().is_some() {
+            let safe_msg = if options.extract.section.is_some() {
+                "requested section was not found in authenticated document"
+            } else {
+                "authenticated extraction completed with advisory warning"
+            };
+            merge_warning(&mut warning, Some(safe_msg.to_string()));
         }
+    } else {
+        merge_warning(&mut warning, extracted.warning.take());
     }
 
     if ctx.is_authenticated()
         && options.extract.section.is_some()
         && extracted.content.starts_with("<!-- Section ")
     {
-        extracted.content =
-            "<!-- Requested section was not found in authenticated document. -->".to_string();
+        let diagnostic = "<!-- Requested section was not found in authenticated document. -->";
+        let (content, truncated) = options.extract.max_bytes.map_or_else(
+            || (diagnostic.to_owned(), false),
+            |max| extract::truncate_markdown(diagnostic, max),
+        );
+        extracted.content = content;
+        extracted.truncated |= truncated;
     }
 
     let content_bytes = extracted.content.len();

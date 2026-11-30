@@ -343,13 +343,7 @@ pub async fn extract_pdf_supervised_with_timeout(
     let mut doc = ExtractedDocument::plain(None, raw_content, resp.meta.truncated)
         .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
 
-    let has_slice_or_projection = options.max_bytes.is_some()
-        || options.focus.is_some()
-        || options.section.is_some()
-        || options.offset > 0;
-    if has_slice_or_projection {
-        crate::extract::finalize_extracted_document(&mut doc, options, false, false);
-    }
+    crate::extract::finalize_extracted_document(&mut doc, options, false, false);
 
     Ok(PdfExtractionResult {
         document: doc,

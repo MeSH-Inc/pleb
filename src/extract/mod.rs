@@ -321,6 +321,21 @@ pub fn extract_document_bytes(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
+    Ok(
+        extract_document_bytes_draft(body, page_url, content_type, options)?
+            .finalize(options, false, false),
+    )
+}
+
+pub(crate) fn extract_document_bytes_draft(
+    body: &[u8],
+    page_url: &::url::Url,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ExtractedDocumentDraft> {
+    let extract = |decoded: &str| {
+        extract_document_core(decoded, None, page_url, page_url, content_type, options)
+    };
     let mime = extract_mime(content_type);
     let is_json_feed_candidate = mime.as_deref() == Some("application/json")
         && body
@@ -335,8 +350,9 @@ pub fn extract_document_bytes(
                 body
             };
             let decoded = decode_text_bytes(bounded, content_type);
-            let mut doc = extract_document(&decoded, page_url, content_type, options)?;
+            let mut draft = extract(&decoded)?;
             if byte_truncated {
+                let doc = &mut draft.document;
                 doc.truncated = true;
                 let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
                 doc.warning = Some(match doc.warning.take() {
@@ -345,11 +361,11 @@ pub fn extract_document_bytes(
                     None => size_warning,
                 });
             }
-            return Ok(doc);
+            return Ok(draft);
         }
     }
     let decoded = decode_text_bytes(body, content_type);
-    extract_document(&decoded, page_url, content_type, options)
+    extract(&decoded)
 }
 
 pub fn extract_document(
@@ -370,9 +386,10 @@ pub(crate) fn is_concealed_unicode(c: char) -> bool {
 
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
 /// overrides/isolates) from every textual output, whatever the source content type;
-/// `Full` mode and HTML output stay verbatim.
+/// `Full` mode, HTML output, and raw output preserve these characters.
 fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
-    options.mode != ExtractMode::Full && options.format != OutputFormat::Html
+    options.mode != ExtractMode::Full
+        && !matches!(options.format, OutputFormat::Html | OutputFormat::Raw)
 }
 
 fn strip_concealed_unicode(s: &mut String) {
@@ -388,6 +405,19 @@ pub fn extract_document_parsed(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
+    Ok(
+        extract_document_parsed_draft(body, parsed, page_url, content_type, options)?
+            .finalize(options, false, false),
+    )
+}
+
+pub(crate) fn extract_document_parsed_draft(
+    body: &str,
+    parsed: Option<ParsedHtml>,
+    page_url: &::url::Url,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ExtractedDocumentDraft> {
     extract_document_core(body, parsed, page_url, page_url, content_type, options)
 }
 
@@ -398,7 +428,50 @@ pub(crate) fn extract_document_with_link_base(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
-    extract_document_core(body, None, page_url, link_base_url, content_type, options)
+    Ok(
+        extract_document_core(body, None, page_url, link_base_url, content_type, options)?
+            .finalize(options, false, false),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum AppliedSelection {
+    None,
+    Section,
+    Outline,
+}
+
+/// Holds renderer output while callers append manifests or browser-captured content.
+pub(crate) struct ExtractedDocumentDraft {
+    pub(crate) document: ExtractedDocument,
+    selection: AppliedSelection,
+}
+
+impl From<ExtractedDocument> for ExtractedDocumentDraft {
+    fn from(document: ExtractedDocument) -> Self {
+        Self {
+            document,
+            selection: AppliedSelection::None,
+        }
+    }
+}
+
+impl ExtractedDocumentDraft {
+    pub(crate) fn finalize(
+        mut self,
+        options: &ExtractOptions,
+        append_resources_manifest: bool,
+        append_tools_manifest: bool,
+    ) -> ExtractedDocument {
+        finalize_document(
+            &mut self.document,
+            options,
+            append_resources_manifest,
+            append_tools_manifest,
+            self.selection,
+        );
+        self.document
+    }
 }
 
 fn extract_document_core(
@@ -408,55 +481,7 @@ fn extract_document_core(
     link_base_url: &::url::Url,
     content_type: Option<&str>,
     options: &ExtractOptions,
-) -> Result<ExtractedDocument> {
-    let defer_slice = options.has_projection_or_slice();
-    let inner_opts = if defer_slice {
-        options.without_projection_or_slice()
-    } else {
-        options.clone()
-    };
-    let mut doc = extract_document_parsed_inner(
-        body,
-        parsed,
-        page_url,
-        link_base_url,
-        content_type,
-        &inner_opts,
-    )?;
-    if strips_concealed_unicode(options) {
-        strip_concealed_unicode(&mut doc.content);
-        if let Some(title) = doc.title.as_mut() {
-            strip_concealed_unicode(title);
-        }
-    }
-    if defer_slice {
-        let proj = apply_projection_or_slice(&doc.content, options);
-        doc.content = proj.content;
-        doc.truncated |= proj.truncated;
-        doc.next_offset = proj.next_offset;
-        doc.slice_origin = proj.slice_origin;
-        if let Some(w) = proj.warning {
-            doc.warning = Some(match doc.warning.take() {
-                Some(prev) => format!("{prev}; {w}"),
-                None => w,
-            });
-        }
-    }
-    Ok(doc)
-}
-
-fn extract_document_parsed_inner(
-    body: &str,
-    parsed: Option<ParsedHtml>,
-    page_url: &::url::Url,
-    link_base_url: &::url::Url,
-    content_type: Option<&str>,
-    options: &ExtractOptions,
-) -> Result<ExtractedDocument> {
-    debug_assert!(
-        !options.has_projection_or_slice(),
-        "extract_document_core applies byte limits and projections after extraction"
-    );
+) -> Result<ExtractedDocumentDraft> {
     if options.format == OutputFormat::Raw {
         bail!("OutputFormat::Raw must use raw byte passthrough, not extract_document");
     }
@@ -465,24 +490,39 @@ fn extract_document_parsed_inner(
     }
 
     let mime = extract_mime(content_type);
-    if native_markdown::is_markdown_mime(mime.as_deref()) {
-        return native_markdown::extract_native_markdown_with_bases(
+    let inner = options.without_projection_or_slice();
+    let mut draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
+        native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
+            .into()
+    } else if feed::is_feed_document(mime.as_deref(), body) {
+        feed::extract_feed(body, page_url, mime.as_deref(), &inner)?.into()
+    } else if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
+        data::extract_structured_data_draft(body, data_format, options)
+    } else {
+        extract_document_parsed_inner(
             body,
-            link_base_url,
+            parsed,
             page_url,
-            options,
-        );
-    }
+            content_type,
+            mime.as_deref(),
+            &inner,
+        )?
+        .into()
+    };
 
-    if feed::is_feed_document(mime.as_deref(), body) {
-        return feed::extract_feed(body, page_url, mime.as_deref(), options);
-    }
+    sanitize_extracted_document(&mut draft.document, options);
+    Ok(draft)
+}
 
-    if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
-        return Ok(data::extract_structured_data(body, data_format, options));
-    }
-
-    if transcript::is_transcript_document(mime.as_deref(), body) {
+fn extract_document_parsed_inner(
+    body: &str,
+    parsed: Option<ParsedHtml>,
+    page_url: &::url::Url,
+    content_type: Option<&str>,
+    mime: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ExtractedDocument> {
+    if transcript::is_transcript_document(mime, body) {
         return transcript::extract_transcript(body, options);
     }
 
@@ -678,6 +718,22 @@ pub fn finalize_extracted_document(
     append_resources_manifest: bool,
     append_tools_manifest: bool,
 ) {
+    finalize_document(
+        doc,
+        options,
+        append_resources_manifest,
+        append_tools_manifest,
+        AppliedSelection::None,
+    );
+}
+
+fn finalize_document(
+    doc: &mut ExtractedDocument,
+    options: &ExtractOptions,
+    append_resources_manifest: bool,
+    append_tools_manifest: bool,
+    selection: AppliedSelection,
+) {
     if append_resources_manifest && !doc.resources.is_empty() {
         let manifest = resources::format_resource_manifest_markdown(&doc.resources);
         if !manifest.trim().is_empty() {
@@ -696,18 +752,48 @@ pub fn finalize_extracted_document(
             doc.content.push_str(manifest.trim());
         }
     }
-    if options.has_projection_or_slice() {
-        let proj = apply_projection_or_slice(&doc.content, options);
-        doc.content = proj.content;
-        doc.truncated |= proj.truncated;
-        doc.next_offset = proj.next_offset;
-        doc.slice_origin = proj.slice_origin;
-        if let Some(w) = proj.warning {
-            doc.warning = Some(match doc.warning.take() {
-                Some(prev) => format!("{prev}; {w}"),
-                None => w,
-            });
+    sanitize_extracted_document(doc, options);
+    let projection = match selection {
+        AppliedSelection::Outline => options
+            .max_bytes
+            .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
+        AppliedSelection::Section => {
+            let slicing = ExtractOptions {
+                section: None,
+                ..options.clone()
+            };
+            slicing
+                .has_projection_or_slice()
+                .then(|| apply_projection_or_slice(&doc.content, &slicing))
         }
+        AppliedSelection::None => options
+            .has_projection_or_slice()
+            .then(|| apply_projection_or_slice(&doc.content, options)),
+    };
+    if let Some(projection) = projection {
+        apply_document_projection(doc, projection);
+    }
+}
+
+fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOptions) {
+    if strips_concealed_unicode(options) {
+        strip_concealed_unicode(&mut doc.content);
+        if let Some(title) = &mut doc.title {
+            strip_concealed_unicode(title);
+        }
+    }
+}
+
+fn apply_document_projection(doc: &mut ExtractedDocument, projection: ProjectionResult) {
+    doc.content = projection.content;
+    doc.truncated |= projection.truncated;
+    doc.next_offset = projection.next_offset;
+    doc.slice_origin = projection.slice_origin;
+    if let Some(warning) = projection.warning {
+        doc.warning = Some(match doc.warning.take() {
+            Some(previous) => format!("{previous}; {warning}"),
+            None => warning,
+        });
     }
 }
 
@@ -815,6 +901,27 @@ pub(crate) struct ProjectionResult {
     pub warning: Option<String>,
 }
 
+fn bounded_markdown_projection(
+    content: &str,
+    max_bytes: Option<usize>,
+    warning: Option<String>,
+) -> ProjectionResult {
+    let (content, truncated) = match max_bytes {
+        Some(max) => {
+            let (content, truncated, _) = markdown::truncate_markdown_with_offset(content, max);
+            (content, truncated)
+        }
+        None => (content.to_owned(), false),
+    };
+    ProjectionResult {
+        content,
+        truncated,
+        next_offset: None,
+        slice_origin: SliceOrigin::default(),
+        warning,
+    }
+}
+
 pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
@@ -839,23 +946,7 @@ pub(crate) fn apply_projection_or_slice(
 
     if options.outline && options.format == OutputFormat::Markdown {
         let outline = focus::extract_outline(content);
-        if let Some(max) = options.max_bytes {
-            let (out, trunc, _) = markdown::truncate_markdown_with_offset(&outline.content, max);
-            return ProjectionResult {
-                content: out,
-                truncated: trunc,
-                next_offset: None,
-                slice_origin: SliceOrigin::default(),
-                warning: outline.warning,
-            };
-        }
-        return ProjectionResult {
-            content: outline.content,
-            truncated: false,
-            next_offset: None,
-            slice_origin: SliceOrigin::default(),
-            warning: outline.warning,
-        };
+        return bounded_markdown_projection(&outline.content, options.max_bytes, outline.warning);
     }
 
     let mut working: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(content);
@@ -863,13 +954,7 @@ pub(crate) fn apply_projection_or_slice(
         if options.format == OutputFormat::Markdown {
             let sec = focus::extract_section(working.as_ref(), selector);
             if !sec.matched {
-                return ProjectionResult {
-                    content: sec.content,
-                    truncated: false,
-                    next_offset: None,
-                    slice_origin: SliceOrigin::default(),
-                    warning: sec.warning,
-                };
+                return bounded_markdown_projection(&sec.content, options.max_bytes, sec.warning);
             }
             working = std::borrow::Cow::Owned(sec.content);
         }

@@ -1,10 +1,12 @@
+mod common;
+
 use pleb::extract::markdown::{compact_markdown, open_fence_at};
 use pleb::extract::url::{clean_url, resolve_and_clean_url, ResolvedUrl};
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document, extract_document_bytes,
-    format_resource_manifest_markdown, resource_identifier, truncate_markdown, truncate_utf8,
-    wrap_raw_code_document, ExtractMode, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind,
-    ResourceSalience,
+    finalize_extracted_document, format_resource_manifest_markdown, resource_identifier,
+    truncate_markdown, truncate_utf8, wrap_raw_code_document, ExtractMode, ExtractOptions,
+    OutputFormat, ParsedHtml, ResourceKind, ResourceSalience,
 };
 use url::Url;
 
@@ -4364,7 +4366,13 @@ fn multi_entry_feed_excerpt_handles_leading_code_fence_and_trailing_heading() {
     )
     .unwrap();
     assert!(doc.content.contains("let value = 42;"));
-    assert_eq!(doc.content.matches("```").count() % 2, 0);
+    assert!(doc.content.contains("\n```\n…"));
+    let second_heading = doc.content.find("## Heading Post").unwrap();
+    assert!(open_fence_at(&doc.content, second_heading).is_none());
+    let (_, excerpt) = doc.content[..second_heading]
+        .split_once("## Code Post\n\n")
+        .unwrap();
+    assert!(excerpt.trim().len() <= 500);
     assert!(!doc.content.contains("## Context…"));
     assert!(doc.content.contains("Opening release note sentence."));
 }
@@ -4404,4 +4412,331 @@ fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_d
     assert!(bare_outline.warning.is_some());
     assert!(bare_outline.content.contains("no Markdown headings"));
     assert!(format_sections_cue(&bare, bare.len(), Surface::CliFetch).is_none());
+}
+
+#[test]
+fn section_miss_respects_small_byte_budgets_without_continuation() {
+    let url = Url::parse("https://example.org/guide.md").unwrap();
+    for max in [8, 32] {
+        let doc = extract_document(
+            "# Document\n\nContent",
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                section: Some("Absent section".into()),
+                max_bytes: Some(max),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(doc.content.len() <= max, "{:?}", doc.content);
+        assert!(doc.truncated);
+        assert!(doc.next_offset.is_none());
+        assert!(doc.warning.unwrap().contains("not found"));
+    }
+}
+
+#[test]
+fn assembled_resource_manifest_follows_concealed_unicode_policy() {
+    let url = Url::parse("https://example.org/docs").unwrap();
+    let body = "<title>Gu\u{2066}ide</title><main><h1>Downloads</h1><p>Download the
+                <a href='/manual.pdf'>Re\u{2066}ference</a> for the complete instructions.</p></main>";
+    for mode in [ExtractMode::Clean, ExtractMode::Full] {
+        let options = ExtractOptions {
+            mode,
+            ..Default::default()
+        };
+        let mut doc = extract_document(body, &url, Some("text/html"), &options).unwrap();
+        finalize_extracted_document(&mut doc, &options, true, false);
+        let (_, manifest) = doc.content.split_once("## Linked Resources").unwrap();
+        let expected_label = if mode == ExtractMode::Clean {
+            "Reference"
+        } else {
+            "Re\u{2066}ference"
+        };
+        let expected_title = if mode == ExtractMode::Clean {
+            "Guide"
+        } else {
+            "Gu\u{2066}ide"
+        };
+        assert!(manifest.contains(expected_label), "{manifest}");
+        assert_eq!(manifest.contains('\u{2066}'), mode == ExtractMode::Full);
+        assert_eq!(doc.title.as_deref(), Some(expected_title));
+    }
+}
+
+#[tokio::test]
+async fn bare_pdf_outline_lists_pages_without_body() {
+    use pleb::extract::pdf::extract_pdf_supervised;
+    let pdf = common::build_minimal_text_pdf(&["First page text", "Second page text"]);
+    let result = extract_pdf_supervised(
+        &pdf,
+        &ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap();
+    let lines = result.document.content.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("- ## Page 1 ("));
+    assert!(lines[1].starts_with("- ## Page 2 ("));
+}
+
+#[tokio::test]
+async fn pdf_text_follows_concealed_unicode_policy_without_projection() {
+    use pleb::extract::pdf::extract_pdf_supervised;
+    let mapping =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapType 2 def\n\
+        1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+        1 beginbfchar\n<58> <2066>\nendbfchar\nendcmap\n\
+        CMapName currentdict /CMap defineresource pop\nend\nend\n";
+    let pdf = common::build_text_pdf(&["ReXference"], Some(mapping));
+    for (mode, format, expected) in [
+        (ExtractMode::Clean, OutputFormat::Markdown, "Reference"),
+        (
+            ExtractMode::Full,
+            OutputFormat::Markdown,
+            "Re\u{2066}ference",
+        ),
+        (ExtractMode::Clean, OutputFormat::Html, "Re\u{2066}ference"),
+        (ExtractMode::Clean, OutputFormat::Raw, "Re\u{2066}ference"),
+    ] {
+        let result = extract_pdf_supervised(
+            &pdf,
+            &ExtractOptions {
+                mode,
+                format,
+                ..Default::default()
+            },
+            Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.document.content.contains(expected),
+            "{mode:?}/{format:?}: {:?}",
+            result.document.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn openapi_operation_selection_and_outline_reach_beyond_overview_cap() {
+    let paths = (0..900)
+        .map(|index| {
+            (
+                format!("/p{index:04}"),
+                serde_json::json!({"get": {
+                    "operationId": format!("operation{index}"),
+                    "description": "Read the record and its linked objects. ".repeat(7),
+                    "responses": {"200": {"description": "Found"}}
+                }}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let body = serde_json::json!({"openapi": "3.1.0", "paths": paths}).to_string();
+    assert!(body.len() < 4 * 1024 * 1024);
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    let overview = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(overview.truncated);
+    assert!(!overview.content.contains("## GET /p0899"));
+
+    let selected = ExtractOptions {
+        section: Some("get /P0899".into()),
+        ..Default::default()
+    };
+    let section = extract_document(&body, &url, Some("application/json"), &selected).unwrap();
+    assert!(section.content.starts_with("## GET /p0899\n"));
+    assert!(section.content.contains("operation899"));
+    assert!(!section.content.contains("## GET /p0898"));
+    assert_eq!(section.warning, None);
+    assert!(!section.truncated);
+
+    let outline = ExtractOptions {
+        outline: true,
+        ..Default::default()
+    };
+    let doc = extract_document(&body, &url, Some("application/json"), &outline).unwrap();
+    assert!(doc.content.starts_with("- # OpenAPI Specification ("));
+    assert!(doc.content.contains("  - ## GET /p0899 ("));
+    assert_eq!(doc.content.matches("  - ## GET /p").count(), 900);
+    assert_eq!(doc.warning, None);
+    assert!(!doc.truncated);
+    assert!(doc.next_offset.is_none());
+
+    let limited = ExtractOptions {
+        max_bytes: Some(128),
+        ..outline
+    };
+    let Ok(offline) = pleb::fetch::extract_offline_bytes(
+        body.as_bytes(),
+        &url,
+        "application/json".into(),
+        &limited,
+        true,
+        true,
+        None,
+    )
+    .await
+    else {
+        panic!("offline OpenAPI extraction failed");
+    };
+    assert!(offline
+        .document
+        .content
+        .starts_with("- # OpenAPI Specification ("));
+    assert!(offline.document.content.len() <= 128);
+    assert!(offline.document.truncated);
+    assert!(offline.document.next_offset.is_none());
+    let Ok(offline) = pleb::fetch::extract_offline_bytes(
+        body.as_bytes(),
+        &url,
+        "application/json".into(),
+        &selected,
+        false,
+        false,
+        None,
+    )
+    .await
+    else {
+        panic!("offline OpenAPI extraction failed");
+    };
+    assert_eq!(offline.document.content, section.content);
+}
+
+#[test]
+fn openapi_discloses_skipped_path_references() {
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    for (reference, reason) in [
+        ("https://elsewhere.example.org/paths.json", "external ref"),
+        ("#/paths/~1missing", "unresolved ref"),
+        ("#/paths/~1skipped", "cyclic ref"),
+        ("#/components/pathItems/First", "ref depth limit"),
+    ] {
+        let body = serde_json::json!({
+            "openapi": "3.1.0",
+            "paths": {"/skipped": {"$ref": reference}},
+            "components": {"pathItems": {
+                "First": {"$ref": "#/components/pathItems/Second"},
+                "Second": {"$ref": "#/components/pathItems/Third"},
+                "Third": {"$ref": "#/components/pathItems/Fourth"},
+                "Fourth": {"$ref": "#/components/pathItems/Fifth"},
+                "Fifth": {"get": {}}
+            }}
+        })
+        .to_string();
+        let doc = extract_document(
+            &body,
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(doc.content.contains("/skipped"), "{}", doc.content);
+        assert!(doc.content.contains(reason), "{}", doc.content);
+        assert!(doc.warning.unwrap().contains("1 unresolved Path Item"));
+    }
+}
+
+#[test]
+fn openapi_inherits_security_with_explicit_operation_override() {
+    let body = r#"{
+        "openapi":"3.1.0",
+        "security":[{"catalogAuth":["read"]}],
+        "paths":{"/items":{"get":{},"post":{"security":[]}}}
+    }"#;
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    for (method, security) in [("GET", "catalogAuth (read)"), ("POST", "none")] {
+        let options = ExtractOptions {
+            section: Some(format!("{method} /items")),
+            ..Default::default()
+        };
+        let doc = extract_document(body, &url, Some("application/json"), &options).unwrap();
+        assert!(
+            doc.content.contains(&format!("Security: {security}")),
+            "{}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn openapi_nullable_array_object_and_map_shortcuts_keep_null() {
+    let body = r#"{
+        "openapi":"3.1.0",
+        "paths":{},
+        "components":{"schemas":{
+            "Record":{"type":["object","null"],"required":["id"],"properties":{"id":{"type":"string"}}},
+            "Names":{"type":["array","null"],"items":{"type":"string"}},
+            "Labels":{"type":"object","nullable":true,"additionalProperties":{"type":"string"}}
+        }}
+    }"#;
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    let doc = extract_document(
+        body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let rendered = doc.content.replace("\\|", "|");
+    for shape in [
+        "{id*: string} | null",
+        "string[] | null",
+        "map<string, string> | null",
+    ] {
+        assert!(rendered.contains(shape), "missing {shape}: {}", doc.content);
+    }
+}
+
+#[test]
+fn openapi_outline_matches_markdown_outline_and_bounds_large_heading_sets() {
+    let overview = extract_openapi_fixture(&ExtractOptions::default());
+    let outline = extract_openapi_fixture(&ExtractOptions {
+        outline: true,
+        ..Default::default()
+    });
+    assert_eq!(outline, pleb::extract::extract_outline(&overview).content);
+    let schemas = extract_openapi_fixture(&ExtractOptions {
+        section: Some("Schemas".into()),
+        ..Default::default()
+    });
+    assert!(schemas.starts_with("## Schemas\n"));
+
+    let paths = (0..900)
+        .map(|index| {
+            (
+                format!("/p{index:04}/{}", "segment/".repeat(25)),
+                serde_json::json!({"get": {}}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let body = serde_json::json!({"openapi": "3.1.0", "paths": paths}).to_string();
+    let doc = extract_document(
+        &body,
+        &Url::parse("https://api.example.org/openapi.json").unwrap(),
+        Some("application/json"),
+        &ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(doc.content.len() <= 128 * 1024);
+    assert!(doc.truncated);
+    assert_eq!(
+        doc.warning.as_deref(),
+        Some("JSON projection truncated to bounded output limits")
+    );
+    assert!(doc.next_offset.is_none());
+    assert!(doc.content.lines().all(|line| line.ends_with(')')));
 }

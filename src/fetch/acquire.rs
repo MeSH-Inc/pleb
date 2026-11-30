@@ -995,7 +995,10 @@ pub(super) async fn acquire_page(
                 if matches!(err, FetchError::Timeout { .. }) {
                     ctx.site_cache.record(host, "cef_timeout", timing_ms);
                 }
-                if matches!(err, FetchError::CefUnavailable(_)) || !plan.allow_cronet_fallback {
+                if is_non_fallback_render_error(&err)
+                    || matches!(err, FetchError::CefUnavailable(_))
+                    || !plan.allow_cronet_fallback
+                {
                     return Err(err);
                 }
                 tracing::warn!(

@@ -1,5 +1,10 @@
 /// Build a minimal, spec-valid PDF 1.4 containing one page per entry in `pages`.
 pub fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
+    build_text_pdf(pages, None)
+}
+
+/// Build a text PDF whose font optionally declares a ToUnicode CMap.
+pub fn build_text_pdf(pages: &[&str], mapping: Option<&str>) -> Vec<u8> {
     let mut objects: Vec<String> = Vec::new();
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", 4 + i * 2))
@@ -10,7 +15,12 @@ pub fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
         kids.join(" "),
         pages.len()
     ));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+    let font_mapping = mapping.map_or_else(String::new, |_| {
+        format!(" /ToUnicode {} 0 R", 4 + pages.len() * 2)
+    });
+    objects.push(format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica{font_mapping} >>"
+    ));
     for (i, text) in pages.iter().enumerate() {
         let content_id = 5 + i * 2;
         objects.push(format!(
@@ -24,6 +34,12 @@ pub fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
         objects.push(format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
+        ));
+    }
+    if let Some(mapping) = mapping {
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{mapping}endstream",
+            mapping.len()
         ));
     }
     let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);

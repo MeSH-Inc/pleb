@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::data::BoundedWriter;
-use super::OutputFormat;
+use super::data::{escape_md_cell, BoundedWriter};
+use super::{
+    focus, strip_concealed_unicode, AppliedSelection, ExtractMode, ExtractOptions, OutputFormat,
+};
 
 pub(super) const MAX_OPENAPI_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_REF_DEPTH: usize = 4;
@@ -13,6 +16,31 @@ const MAX_SCHEMA_FIELDS: usize = 8;
 const METHODS: [&str; 8] = [
     "get", "post", "put", "patch", "delete", "head", "options", "trace",
 ];
+
+#[derive(Clone, Copy)]
+pub(super) enum Selection<'a> {
+    None,
+    Section(&'a str),
+    Outline,
+}
+
+impl<'a> Selection<'a> {
+    pub(super) fn from_options(options: &'a ExtractOptions) -> Self {
+        if options.format != OutputFormat::Markdown
+            || !matches!(options.mode, ExtractMode::Clean | ExtractMode::Article)
+            || options.focus.is_some()
+        {
+            return Self::None;
+        }
+        if options.outline {
+            Self::Outline
+        } else if let Some(selector) = options.section.as_deref() {
+            Self::Section(selector)
+        } else {
+            Self::None
+        }
+    }
+}
 
 pub(super) struct Specification<'a> {
     root: &'a Value,
@@ -58,13 +86,17 @@ impl<'a> Specification<'a> {
             .filter(|title| !title.is_empty())
     }
 
-    fn operations(&self) -> impl Iterator<Item = Operation<'a>> + '_ {
-        self.paths
-            .iter()
-            .filter(|(path, _)| path.starts_with('/'))
-            .flat_map(|(path, item)| {
-                let item = self.resolve(item, &[]).unwrap_or(item);
-                METHODS.into_iter().filter_map(move |method| {
+    pub(super) fn render(
+        &self,
+        writer: &mut BoundedWriter,
+        format: OutputFormat,
+        selection: Selection<'_>,
+    ) -> (AppliedSelection, Option<String>) {
+        let mut operations = Vec::new();
+        let mut unresolved = Vec::new();
+        for (path, item) in self.paths.iter().filter(|(path, _)| path.starts_with('/')) {
+            match self.resolve(item, &[]) {
+                Ok(item) => operations.extend(METHODS.into_iter().filter_map(|method| {
                     let detail = item.get(method).filter(|detail| detail.is_object())?;
                     Some(Operation {
                         method,
@@ -72,21 +104,77 @@ impl<'a> Specification<'a> {
                         item,
                         detail,
                     })
-                })
-            })
-    }
+                })),
+                Err(reason) => unresolved.push((path.as_str(), reason)),
+            }
+        }
+        let warning = unresolved.first().map(|(path, reason)| {
+            let mut path = clipped(path, 120);
+            strip_concealed_unicode(&mut path);
+            format!(
+                "skipped {} unresolved Path Item reference(s), including {path:?} ({reason})",
+                unresolved.len(),
+            )
+        });
 
-    pub(super) fn render(&self, writer: &mut BoundedWriter, format: OutputFormat) {
+        let title = self.title().unwrap_or("OpenAPI Specification");
+        let schemas = if self.swagger {
+            &self.root["definitions"]
+        } else {
+            &self.root["components"]["schemas"]
+        };
+        let schemas = schemas.as_object().filter(|schemas| !schemas.is_empty());
         let mut output = Projection {
             writer,
             markdown: format == OutputFormat::Markdown,
+            outline: matches!(selection, Selection::Outline).then(Outline::default),
         };
-        output.heading(1, self.title().unwrap_or("OpenAPI Specification"));
+
+        if let Selection::Section(selector) = selection {
+            let heading = |label: &str| {
+                let (mut label, _) = escape_md_cell(label, label.len().max(1));
+                strip_concealed_unicode(&mut label);
+                label
+            };
+            let titles: Vec<_> = operations
+                .iter()
+                .map(|operation| format!("## {}", heading(&operation.heading())))
+                .collect();
+            let mut headings = format!("# {}\n## Operations\n", heading(title));
+            if !unresolved.is_empty() {
+                headings.push_str("## Unresolved Paths\n");
+            }
+            if schemas.is_some() {
+                headings.push_str("## Schemas\n");
+            }
+            let overview_bytes = headings.len();
+            for title in &titles {
+                writeln!(headings, "{title}").expect("writing to a String");
+            }
+            let matched = focus::extract_section(&headings, selector);
+            let matched: HashSet<_> = matched.content.lines().collect();
+            if !headings[..overview_bytes]
+                .lines()
+                .any(|title| matched.contains(title))
+                && titles.iter().any(|title| matched.contains(title.as_str()))
+            {
+                for (operation, title) in operations.into_iter().zip(titles) {
+                    if matched.contains(title.as_str()) {
+                        self.operation(&mut output, operation);
+                        if output.is_full() {
+                            break;
+                        }
+                    }
+                }
+                return (AppliedSelection::Section, warning);
+            }
+        }
+
+        output.heading(1, title);
         self.metadata(&mut output);
         output.heading(2, "Operations");
         output.table(["Method", "Path", "Operation ID", "Summary", "Tags"]);
-        let mut operations = self.operations();
-        for operation in operations.by_ref().take(MAX_INDEX_OPERATIONS) {
+        for operation in operations.iter().take(MAX_INDEX_OPERATIONS) {
             let detail = operation.detail;
             output.row([
                 &operation.method.to_ascii_uppercase(),
@@ -96,31 +184,40 @@ impl<'a> Specification<'a> {
                 &strings(&detail["tags"]).join(", "),
             ]);
         }
-        if operations.next().is_some() {
+        if operations.len() > MAX_INDEX_OPERATIONS {
             output.line("");
             output.line("Additional operations appear in the sections below.");
         }
-
-        for operation in self.operations() {
-            if output.writer.is_full() {
-                return;
+        if !unresolved.is_empty() {
+            output.heading(2, "Unresolved Paths");
+            output.table(["Path", "Reason"]);
+            for (path, reason) in unresolved {
+                if output.is_full() {
+                    break;
+                }
+                output.row([path, reason]);
+            }
+        }
+        for operation in operations {
+            if output.is_full() {
+                break;
             }
             self.operation(&mut output, operation);
         }
-
-        let schemas = if self.swagger {
-            &self.root["definitions"]
-        } else {
-            &self.root["components"]["schemas"]
-        };
-        if let Some(schemas) = schemas.as_object().filter(|schemas| !schemas.is_empty()) {
+        if let Some(schemas) = schemas.filter(|_| !output.is_full()) {
             output.heading(2, "Schemas");
             for (name, schema) in schemas {
-                if output.writer.is_full() {
+                if output.is_full() {
                     break;
                 }
                 output.bullet(&clipped(name, 100), &self.named_shape(schema));
             }
+        }
+        if let Some(outline) = output.outline {
+            outline.write(output.writer);
+            (AppliedSelection::Outline, warning)
+        } else {
+            (AppliedSelection::None, warning)
         }
     }
 
@@ -189,20 +286,18 @@ impl<'a> Specification<'a> {
 
     fn operation(&self, output: &mut Projection<'_>, operation: Operation<'a>) {
         let detail = operation.detail;
-        output.heading(
-            2,
-            &format!(
-                "{} {}",
-                operation.method.to_ascii_uppercase(),
-                operation.path
-            ),
-        );
+        output.heading(2, &operation.heading());
         output.bullet("Operation ID", text(&detail["operationId"]));
         output.bullet("Tags", &strings(&detail["tags"]).join(", "));
         if detail["deprecated"].as_bool() == Some(true) {
             output.bullet("Deprecated", "yes");
         }
-        if let Some(security) = detail.get("security").filter(|value| value.is_array()) {
+        let security = detail.get("security").or_else(|| {
+            self.root
+                .get("security")
+                .filter(|value| items(value).next().is_some())
+        });
+        if let Some(security) = security.filter(|value| value.is_array()) {
             let alternatives = preview(
                 items(security)
                     .filter(|value| value.is_object())
@@ -478,9 +573,16 @@ impl<'a> Specification<'a> {
 
         let mut lineage = ancestors.to_vec();
         lineage.push(schema);
-        if kind == "array" || schema["items"].is_object() {
+        let has_type = |kind| items(&schema["type"]).any(|value| value.as_str() == Some(kind));
+        let nullable = if schema["nullable"].as_bool() == Some(true) || has_type("null") {
+            " | null"
+        } else {
+            ""
+        };
+        if kind == "array" || has_type("array") || schema["items"].is_object() {
             let element = self.shape(&schema["items"], depth + 1, &lineage);
-            return format!("{}[]", if element.is_empty() { "any" } else { &element });
+            let element = if element.is_empty() { "any" } else { &element };
+            return format!("{element}[]{nullable}");
         }
         if let Some(properties) = schema["properties"].as_object() {
             let fields = preview(
@@ -491,11 +593,12 @@ impl<'a> Specification<'a> {
                 }),
                 MAX_SCHEMA_FIELDS,
             );
-            return format!("{{{}}}", fields.join(", "));
+            return format!("{{{}}}{nullable}", fields.join(", "));
         }
         if schema["additionalProperties"].is_object() {
             let val = self.shape(&schema["additionalProperties"], depth + 1, &lineage);
-            return format!("map<string, {}>", if val.is_empty() { "any" } else { &val });
+            let val = if val.is_empty() { "any" } else { &val };
+            return format!("map<string, {val}>{nullable}");
         }
         for (keyword, separator) in [("allOf", " & "), ("oneOf", " | "), ("anyOf", " | ")] {
             let alternatives = preview(
@@ -547,18 +650,127 @@ struct Operation<'a> {
     detail: &'a Value,
 }
 
+impl Operation<'_> {
+    fn heading(&self) -> String {
+        format!("{} {}", self.method.to_ascii_uppercase(), self.path)
+    }
+}
+
+/// Count the rendered bytes of each heading subtree while retaining only outline entries.
+/// The title is the sole level-one heading, and all other headings are its direct children.
+#[derive(Default)]
+struct Outline {
+    title: String,
+    title_bytes: usize,
+    section: String,
+    section_bytes: usize,
+    pending_blank_lines: usize,
+    has_body: bool,
+    entries: Vec<String>,
+    entries_bytes: usize,
+    omitted: bool,
+}
+
+impl Outline {
+    fn heading(&mut self, level: usize, title: String) {
+        self.finish_section();
+        if level == 1 {
+            self.title.clone_from(&title);
+        }
+        self.section_bytes = level + 1 + title.len();
+        self.section = title;
+        self.pending_blank_lines = 0;
+        self.has_body = false;
+    }
+
+    fn line(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            self.pending_blank_lines += 1;
+        } else {
+            self.section_bytes += line.len()
+                + if self.has_body {
+                    1 + self.pending_blank_lines
+                } else {
+                    2
+                };
+            self.pending_blank_lines = 0;
+            self.has_body = true;
+        }
+    }
+
+    fn finish_section(&mut self) {
+        if self.section_bytes == 0 {
+            return;
+        }
+        if self.title_bytes != 0 {
+            self.title_bytes += 2;
+            if self.entries_bytes < MAX_OPENAPI_OUTPUT_BYTES {
+                let entry = format!(
+                    "  - ## {} ({})",
+                    self.section,
+                    byte_size(self.section_bytes)
+                );
+                self.entries_bytes += entry.len() + 1;
+                self.entries.push(entry);
+            } else {
+                self.omitted = true;
+            }
+        }
+        self.title_bytes += self.section_bytes;
+    }
+
+    fn write(mut self, writer: &mut BoundedWriter) {
+        self.finish_section();
+        writer.push_complete_line(&format!(
+            "- # {} ({})",
+            self.title,
+            byte_size(self.title_bytes)
+        ));
+        for entry in self.entries {
+            writer.push_complete_line(&entry);
+            if writer.is_full() {
+                break;
+            }
+        }
+        if self.omitted {
+            writer.mark_truncated();
+        }
+    }
+}
+
+fn byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
 struct Projection<'a> {
     writer: &'a mut BoundedWriter,
     markdown: bool,
+    outline: Option<Outline>,
 }
 
 impl Projection<'_> {
+    fn is_full(&self) -> bool {
+        self.outline.is_none() && self.writer.is_full()
+    }
+
     fn line(&mut self, line: &str) {
-        self.writer.push_complete_line(line);
+        if let Some(outline) = &mut self.outline {
+            outline.line(line);
+        } else {
+            self.writer.push_complete_line(line);
+        }
     }
 
     fn cell(&mut self, cell: &str, limit: usize) -> String {
-        if self.markdown {
+        if self.outline.is_some() {
+            let (mut cell, _) = escape_md_cell(cell, limit);
+            strip_concealed_unicode(&mut cell);
+            cell
+        } else if self.markdown {
             self.writer.escape_md_cell(cell, limit)
         } else {
             self.writer.escape_text_cell(cell, limit)
@@ -567,6 +779,10 @@ impl Projection<'_> {
 
     fn heading(&mut self, level: usize, title: &str) {
         let title = self.cell(title, 512);
+        if let Some(outline) = &mut self.outline {
+            outline.heading(level, title);
+            return;
+        }
         self.line("");
         if self.markdown {
             self.line(&format!("{} {title}", "#".repeat(level)));

@@ -1066,7 +1066,39 @@ async fn adversarial_fetch_document_decodes_windows1252_over_http() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cef_challenge_interstitial_fails_fast_without_retry() {
+    assert_cef_challenge_is_terminal(RenderMode::Cef).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_cef_primary_challenge_does_not_fall_back_to_http() {
+    assert_cef_challenge_is_terminal(RenderMode::Auto).await;
+}
+
+#[cfg(unix)]
+async fn assert_cef_challenge_is_terminal(render: RenderMode) {
     use std::os::unix::fs::PermissionsExt;
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/challenge", listener.local_addr().unwrap());
+    let http_requests = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&http_requests);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            if socket.read(&mut request).await.unwrap_or(0) > 0 {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(&http_response(
+                        "200 OK",
+                        "text/html",
+                        b"<main>Network response</main>",
+                    ))
+                    .await;
+            }
+        }
+    });
 
     let state_dir = temp_state_dir();
     let cef_dir = state_dir.path().join("cef");
@@ -1114,20 +1146,37 @@ for raw in sys.stdin:
         timeout: Duration::from_secs(10),
         cef_timeout: Duration::from_secs(10),
         cef_renderer_executable: Some(renderer_bin),
+        daemon_executable: Some(PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        no_web_bot_auth: true,
         ..Default::default()
     })
     .unwrap();
 
-    let err = fetch_document(
+    ctx.site_cache.record("127.0.0.1", "cef", 1);
+    let cached = ctx.site_cache.get("127.0.0.1").unwrap();
+    let plan = pleb::policy::plan_strategy(
+        render,
+        ctx.rules.get("127.0.0.1"),
+        Some(&cached),
+        ctx.cef.is_available(),
+        false,
+        false,
+    );
+    assert_eq!(plan.primary, pleb::policy::PrimaryTransport::Cef);
+    assert_eq!(plan.allow_cronet_fallback, render == RenderMode::Auto);
+
+    let result = fetch_document(
         &ctx,
-        "https://protected.example/challenge",
+        &url,
         &FetchOptions {
-            render: RenderMode::Cef,
+            render,
             ..Default::default()
         },
     )
-    .await
-    .unwrap_err();
+    .await;
+    server.abort();
+    assert_eq!(http_requests.load(Ordering::SeqCst), 0);
+    let err = result.unwrap_err();
 
     assert!(
         matches!(err, FetchError::Challenge { status: 403, .. }),

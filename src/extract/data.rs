@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use super::{
     floor_char_boundary, longest_backtick_run, ExtractMode, ExtractOptions, ExtractedDocument,
-    OutputFormat,
+    ExtractedDocumentDraft, OutputFormat,
 };
 
 pub const MAX_DATA_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
@@ -116,6 +116,10 @@ impl BoundedWriter {
         }
     }
 
+    pub(super) fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
     fn mark_structural_truncation(&mut self) {
         self.structural_truncated = true;
     }
@@ -198,7 +202,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     (out, false)
 }
 
-fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
+pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
     let mut count = 0usize;
     let mut last_space = false;
@@ -857,7 +861,13 @@ fn write_json_object(
     }
 }
 
-fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> ExtractedDocument {
+fn project_json(
+    body: &str,
+    options: &ExtractOptions,
+    input_too_large: bool,
+) -> ExtractedDocumentDraft {
+    use super::openapi::{Selection, Specification, MAX_OPENAPI_OUTPUT_BYTES};
+
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
@@ -866,24 +876,33 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
                 DataFormat::Json,
                 options,
                 input_too_large.then_some(DataWarningKind::InputTooLarge),
-            );
+            )
+            .into();
         }
     };
-    if let Some(api) = super::openapi::Specification::detect(&val) {
-        let mut writer = BoundedWriter::new(super::openapi::MAX_OPENAPI_OUTPUT_BYTES);
-        api.render(&mut writer, options.format);
+    if let Some(api) = Specification::detect(&val) {
+        let mut writer = BoundedWriter::new(MAX_OPENAPI_OUTPUT_BYTES);
+        let (selection, references_warning) = api.render(
+            &mut writer,
+            options.format,
+            Selection::from_options(options),
+        );
         let truncated = writer.any_truncated() || input_too_large;
-        return ExtractedDocument::plain(
-            api.title().map(str::to_owned),
-            writer.buf.trim().to_owned(),
-            truncated,
-        )
-        .with_warning(data_warning(
-            DataFormat::Json,
-            input_too_large,
-            false,
-            writer.truncated,
-        ));
+        let output_warning =
+            data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
+        let warning = match (output_warning, references_warning) {
+            (Some(output), Some(references)) => Some(format!("{output}; {references}")),
+            (output, references) => output.or(references),
+        };
+        return ExtractedDocumentDraft {
+            document: ExtractedDocument::plain(
+                api.title().map(str::to_owned),
+                writer.buf.trim().to_owned(),
+                truncated,
+            )
+            .with_warning(warning),
+            selection,
+        };
     }
     let is_md = options.format == OutputFormat::Markdown;
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
@@ -956,9 +975,14 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
     }
 
     let truncated = w.any_truncated() || input_too_large;
-    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
-        data_warning(DataFormat::Json, input_too_large, false, w.truncated),
-    )
+    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+        .with_warning(data_warning(
+            DataFormat::Json,
+            input_too_large,
+            false,
+            w.truncated,
+        ))
+        .into()
 }
 
 fn project_ndjson(
@@ -1202,11 +1226,20 @@ fn project_delimited(
     )
 }
 
+/// Extract and finalize a structured document independently of the HTML extraction pipeline.
 pub fn extract_structured_data(
     body: &str,
     format: DataFormat,
     options: &ExtractOptions,
 ) -> ExtractedDocument {
+    extract_structured_data_draft(body, format, options).finalize(options, false, false)
+}
+
+pub(super) fn extract_structured_data_draft(
+    body: &str,
+    format: DataFormat,
+    options: &ExtractOptions,
+) -> ExtractedDocumentDraft {
     let input_too_large = body.len() > MAX_DATA_EXTRACT_BYTES;
     let slice = if input_too_large {
         let cut = floor_char_boundary(body, MAX_DATA_EXTRACT_BYTES);
@@ -1214,24 +1247,15 @@ pub fn extract_structured_data(
     } else {
         body
     };
-    extract_structured_data_slice(slice, format, options, input_too_large)
-}
-
-fn extract_structured_data_slice(
-    slice: &str,
-    format: DataFormat,
-    options: &ExtractOptions,
-    input_too_large: bool,
-) -> ExtractedDocument {
     if options.format == OutputFormat::Html || options.mode == ExtractMode::Full {
-        return render_full_mode(slice, format, options, input_too_large);
+        return render_full_mode(slice, format, options, input_too_large).into();
     }
 
     match format {
         DataFormat::Json => project_json(slice, options, input_too_large),
-        DataFormat::Ndjson => project_ndjson(slice, options, input_too_large),
+        DataFormat::Ndjson => project_ndjson(slice, options, input_too_large).into(),
         DataFormat::Csv | DataFormat::Tsv => {
-            project_delimited(slice, format, options, input_too_large)
+            project_delimited(slice, format, options, input_too_large).into()
         }
     }
 }

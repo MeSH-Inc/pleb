@@ -113,13 +113,20 @@ fn excerpt(mut body: String, feed: &ParsedFeed, item: &FeedItem, markdown: bool)
         .unwrap_or(prefix.len());
     let mut fence_close = None;
     if markdown {
-        if let Some((ch, len, start, _)) = super::markdown::open_fence_at(prefix, cut) {
+        if let Some((ch, len, start, end)) = super::markdown::open_fence_at(prefix, cut) {
             if start > 0 {
                 cut = start;
             } else {
                 let close = ch.to_string().repeat(len);
-                cut = super::floor_char_boundary(prefix, cut.saturating_sub(close.len() + 1));
-                fence_close = Some(close);
+                cut = super::floor_char_boundary(
+                    prefix,
+                    cut.min(limit.saturating_sub(close.len() + 2)),
+                );
+                if cut < end {
+                    cut = 0;
+                } else {
+                    fence_close = Some(close);
+                }
             }
         } else if let Some(start) = prefix[..cut].rfind('[') {
             let tail = &prefix[start..cut];
@@ -145,6 +152,7 @@ fn excerpt(mut body: String, feed: &ParsedFeed, item: &FeedItem, markdown: bool)
     if let Some(close) = fence_close {
         body.push('\n');
         body.push_str(&close);
+        body.push('\n');
     }
     body.push('…');
     body
