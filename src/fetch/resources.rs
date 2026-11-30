@@ -11,16 +11,13 @@ use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{
     self, ExtractMode, ExtractOptions, OutputFormat, ResourceDescriptor, ResourceKind,
-    ResourceSalience,
+    ResourceSalience, Surface,
 };
 use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
 use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions, SubresourceDest};
 
-/// Formats a one-line resource summary with a caller-specific action hint.
-pub fn format_resource_cue_with_hint(
-    resources: &[ResourceDescriptor],
-    hint: &str,
-) -> Option<String> {
+/// Formats the one-line `Resources:` summary with an action spelled for `surface`.
+pub fn format_resource_cue(resources: &[ResourceDescriptor], surface: Surface) -> Option<String> {
     let kind_order = [
         (ResourceKind::Diagram, "diagram", "diagrams"),
         (ResourceKind::Transcript, "transcript", "transcripts"),
@@ -44,17 +41,19 @@ pub fn format_resource_cue_with_hint(
     }
 
     if parts.is_empty() {
-        None
-    } else {
-        Some(format!("Resources: {} — {hint}", parts.join(", ")))
+        return None;
     }
-}
-
-pub fn format_resource_cue(resources: &[ResourceDescriptor]) -> Option<String> {
-    format_resource_cue_with_hint(
-        resources,
-        "pass --resources manifest or --stage-resources <ids>",
-    )
+    let manifest = surface.param("resources", "manifest");
+    let hint = match surface {
+        Surface::CliExtract => format!("pass {manifest}"),
+        Surface::CliFetch | Surface::McpFetch => {
+            format!(
+                "pass {manifest} or {}",
+                surface.param("stage_resources", "<ids>")
+            )
+        }
+    };
+    Some(format!("Resources: {} — {hint}", parts.join(", ")))
 }
 
 pub fn format_staged_resources_line(resources: &[ResourceDescriptor]) -> Option<String> {

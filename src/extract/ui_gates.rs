@@ -193,11 +193,11 @@ fn sanitize_cue_label(raw: &str) -> Option<String> {
 }
 
 /// Format a concise single-line `UI-Gated:` cue separating the action summary from untrusted labels.
-pub fn format_ui_gates_cue_with_hint(
+/// Formats the `UI-Gated:` cue line with an action spelled for `surface`.
+pub fn format_ui_gates_cue(
     gates: &[UiGateDescriptor],
     allow_expand_hint: bool,
-    expand_flag_hint: Option<&str>,
-    escalate_hint: &str,
+    surface: super::Surface,
 ) -> Option<String> {
     if gates.is_empty() {
         return None;
@@ -330,19 +330,33 @@ pub fn format_ui_gates_cue_with_hint(
             in_dom_total
         ));
     } else if !has_non_in_dom && allow_expand_hint {
-        let mode_flag = expand_flag_hint.unwrap_or(if has_in_dom_disclosure {
-            "--expand all"
-        } else {
-            "--expand tabs"
-        });
-        format!("pass {mode_flag}")
+        let mode = if has_in_dom_disclosure { "all" } else { "tabs" };
+        Some(format!("pass {}", surface.param("expand", mode)))
     } else if has_non_in_dom {
-        escalate_hint.to_string()
+        Some(match (unmounted_tabs > 0, unmounted_disclosures > 0) {
+            (true, true) => surface.fetch_action("reveal", "all"),
+            (true, false) => surface.fetch_action("reveal", "tabs"),
+            (false, true) => surface.fetch_action("reveal", "disclosures"),
+            (false, false) => match surface {
+                super::Surface::CliFetch => "escalate to browser or attach via --no-navigate",
+                super::Surface::CliExtract => {
+                    "escalate to browser or attach via pleb fetch --no-navigate"
+                }
+                super::Surface::McpFetch => "escalate to browser or attach via no_navigate=true",
+            }
+            .to_string(),
+        })
+    } else if surface == super::Surface::McpFetch {
+        None
     } else {
-        "pass --json for gate details".to_string()
+        Some("pass --json for gate details".to_string())
     };
 
-    let head = format!("UI-Gated: {} ({action})", summary_parts.join(", "));
+    let summary = summary_parts.join(", ");
+    let head = match action {
+        Some(action) => format!("UI-Gated: {summary} ({action})"),
+        None => format!("UI-Gated: {summary}"),
+    };
     let mut full = if visible_labels.is_empty() {
         head
     } else {
@@ -354,16 +368,6 @@ pub fn format_ui_gates_cue_with_hint(
         full.push_str("...");
     }
     Some(full)
-}
-
-/// Format the default CLI `UI-Gated:` cue line.
-pub fn format_ui_gates_cue(gates: &[UiGateDescriptor], allow_expand_hint: bool) -> Option<String> {
-    format_ui_gates_cue_with_hint(
-        gates,
-        allow_expand_hint,
-        None,
-        "escalate to browser or attach via --no-navigate",
-    )
 }
 
 // ── Single-pass O(N) disclosure & UI-gate analyzer ─────────────

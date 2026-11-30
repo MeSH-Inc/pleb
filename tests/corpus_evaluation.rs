@@ -624,7 +624,12 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 serde_json::to_string(&doc.ui_gates).unwrap_or_default(),
                 format_resource_manifest_markdown(&doc.resources),
                 format_webmcp_manifest_markdown(&doc.tools),
-                format_ui_gates_cue(&doc.ui_gates, allow_expand_hint).unwrap_or_default(),
+                format_ui_gates_cue(
+                    &doc.ui_gates,
+                    allow_expand_hint,
+                    pleb::extract::Surface::CliFetch
+                )
+                .unwrap_or_default(),
             )
             .to_ascii_lowercase();
             for forb in &v.forbidden_all_outputs_substrings {

@@ -4,7 +4,7 @@ use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeCo
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
-use pleb::extract::{format_page_section, ExpandPolicy, ExtractMode, OutputFormat};
+use pleb::extract::{format_page_section, ExpandPolicy, ExtractMode, OutputFormat, Surface};
 use pleb::fetch::{
     self, BatchFetchOptions, BatchItemResult, FetchError, FetchOptions, FetchOutput,
 };
@@ -1413,12 +1413,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         }
                         if opts.resources == ResourcePolicy::None && opts.stage_resources.is_empty()
                         {
-                            if let Some(cue) = fetch::format_resource_cue(&res.resources) {
+                            if let Some(cue) =
+                                fetch::format_resource_cue(&res.resources, Surface::CliFetch)
+                            {
                                 eprintln!("{cue}");
                             }
                         }
                         if opts.tools == ToolPolicy::None {
-                            if let Some(cue) = pleb::extract::webmcp::format_webmcp_cue(&res.tools)
+                            if let Some(cue) =
+                                pleb::extract::format_webmcp_cue(&res.tools, Surface::CliFetch)
                             {
                                 eprintln!("{cue}");
                             }
@@ -1429,9 +1432,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     opts.extract.format,
                                     OutputFormat::Markdown | OutputFormat::Text
                                 );
-                        if let Some(cue) =
-                            pleb::extract::format_ui_gates_cue(&res.ui_gates, allow_expand_hint)
-                        {
+                        if let Some(cue) = pleb::extract::format_ui_gates_cue(
+                            &res.ui_gates,
+                            allow_expand_hint,
+                            Surface::CliFetch,
+                        ) {
                             eprintln!("{cue}");
                         }
                         if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
@@ -1684,21 +1689,27 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         eprintln!("Title: {title}");
                     }
                     if resources == ResourcePolicy::None {
-                        if let Some(cue) = fetch::format_resource_cue(&doc.resources) {
+                        if let Some(cue) =
+                            fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
+                        {
                             eprintln!("{cue}");
                         }
                     }
                     if tools == ToolPolicy::None {
-                        if let Some(cue) = pleb::extract::webmcp::format_webmcp_cue(&doc.tools) {
+                        if let Some(cue) =
+                            pleb::extract::format_webmcp_cue(&doc.tools, Surface::CliExtract)
+                        {
                             eprintln!("{cue}");
                         }
                     }
                     let allow_expand_hint =
                         matches!(extract, ExtractMode::Clean | ExtractMode::Article)
                             && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
-                    if let Some(cue) =
-                        pleb::extract::format_ui_gates_cue(&doc.ui_gates, allow_expand_hint)
-                    {
+                    if let Some(cue) = pleb::extract::format_ui_gates_cue(
+                        &doc.ui_gates,
+                        allow_expand_hint,
+                        Surface::CliExtract,
+                    ) {
                         eprintln!("{cue}");
                     }
                     if let Some(ref warning) = doc.warning {

@@ -1838,7 +1838,9 @@ fn adversarial_canary_inverse_false_positives_preserve_valid_content() {
 
 #[test]
 fn webmcp_declarative_forms_extract_schemas_prune_chrome_and_preserve_normal_forms() {
-    use pleb::extract::{format_webmcp_cue, format_webmcp_manifest_markdown, WebMcpToolSource};
+    use pleb::extract::{
+        format_webmcp_cue, format_webmcp_manifest_markdown, Surface, WebMcpToolSource,
+    };
     use serde_json::json;
 
     let html = r#"<!doctype html>
@@ -2033,16 +2035,16 @@ fn webmcp_declarative_forms_extract_schemas_prune_chrome_and_preserve_normal_for
     assert!(manifest.contains("```json\n{\n  "));
     assert_eq!(format_webmcp_manifest_markdown(&[]), "");
 
-    let cue = format_webmcp_cue(&doc.tools).unwrap();
+    let cue = format_webmcp_cue(&doc.tools, Surface::CliFetch).unwrap();
     assert_eq!(
         cue,
         "Tools: 3 WebMCP tools (nav_search, filter_items, empty_tool) — pass --tools manifest or --json"
     );
     assert_eq!(
-        format_webmcp_cue(&doc.tools[..1]).as_deref(),
-        Some("Tools: 1 WebMCP tool (nav_search) — pass --tools manifest or --json")
+        format_webmcp_cue(&doc.tools[..1], Surface::McpFetch).as_deref(),
+        Some("Tools: 1 WebMCP tool (nav_search) — pass tools=\"manifest\"")
     );
-    assert_eq!(format_webmcp_cue(&[]), None);
+    assert_eq!(format_webmcp_cue(&[], Surface::CliFetch), None);
 }
 
 #[test]
@@ -2620,7 +2622,7 @@ fn webmcp_and_axtree_boundary_and_counterexample_guards() {
     assert_eq!(merged[0].source, WebMcpToolSource::Declarative);
     assert_eq!(merged[0].description, "Valid declarative");
 
-    let cue = format_webmcp_cue(&adv_doc.tools).unwrap();
+    let cue = format_webmcp_cue(&adv_doc.tools, pleb::extract::Surface::CliFetch).unwrap();
     assert!(cue.contains("+24 more"), "unexpected cue: {cue}");
 
     // 5. `format_axtree_from_cdp_json`: deep tree (> 512 depth) terminates cleanly, bidi controls stripped,
@@ -2707,6 +2709,64 @@ fn concealed_channel_stripping_preserves_benign_styles_webmcp_and_full_mode() {
     )
     .unwrap();
     assert!(full.content.contains('\u{E0041}'));
+}
+
+#[test]
+fn ui_gate_cues_name_parameters_of_the_reading_surface() {
+    use pleb::extract::{
+        format_ui_gates_cue, Surface, UiGateDescriptor, UiGateKind, UiGatePresence,
+    };
+    let gate = |kind, presence| UiGateDescriptor {
+        identifier: "g_00000000".to_string(),
+        kind,
+        presence,
+        section_heading: None,
+        in_dom_labels: Vec::new(),
+        unmounted_labels: Vec::new(),
+        gated_count: 2,
+        capped: false,
+        active_label: None,
+        untrusted_content: true,
+    };
+    let in_dom = [gate(UiGateKind::Tablist, UiGatePresence::InDom)];
+    let unmounted = [gate(UiGateKind::Tablist, UiGatePresence::Unmounted)];
+    let modal = [gate(UiGateKind::ModalOverlay, UiGatePresence::Opaque)];
+    let cue = |gates: &[UiGateDescriptor], expand: bool, surface| {
+        format_ui_gates_cue(gates, expand, surface).unwrap()
+    };
+
+    assert_eq!(
+        cue(&in_dom, true, Surface::CliFetch),
+        "UI-Gated: 2 tabs in DOM (pass --expand tabs)"
+    );
+    assert_eq!(
+        cue(&in_dom, true, Surface::McpFetch),
+        "UI-Gated: 2 tabs in DOM (pass expand=\"tabs\")"
+    );
+    assert_eq!(
+        cue(&in_dom, false, Surface::CliFetch),
+        "UI-Gated: 2 tabs in DOM (pass --json for gate details)"
+    );
+    assert_eq!(
+        cue(&in_dom, false, Surface::McpFetch),
+        "UI-Gated: 2 tabs in DOM"
+    );
+    assert_eq!(
+        cue(&unmounted, true, Surface::CliFetch),
+        "UI-Gated: 2 unmounted tabs (pass --reveal tabs)"
+    );
+    assert_eq!(
+        cue(&unmounted, true, Surface::McpFetch),
+        "UI-Gated: 2 unmounted tabs (pass reveal=\"tabs\")"
+    );
+    assert_eq!(
+        cue(&unmounted, true, Surface::CliExtract),
+        "UI-Gated: 2 unmounted tabs (re-fetch with pleb fetch --reveal tabs)"
+    );
+    assert_eq!(
+        cue(&modal, true, Surface::McpFetch),
+        "UI-Gated: 2 modal overlays (escalate to browser or attach via no_navigate=true)"
+    );
 }
 
 #[test]

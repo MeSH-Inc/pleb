@@ -24,16 +24,45 @@ pub use resources::{
     ResourceSalience,
 };
 pub use ui_gates::{
-    format_ui_gates_cue, format_ui_gates_cue_with_hint, reconcile_revealed_gates,
-    ui_gate_identifier, UiGateDescriptor, UiGateKind, UiGatePresence,
+    format_ui_gates_cue, reconcile_revealed_gates, ui_gate_identifier, UiGateDescriptor,
+    UiGateKind, UiGatePresence,
 };
 pub use webmcp::{
-    format_webmcp_cue, format_webmcp_cue_with_hint, format_webmcp_manifest_markdown,
-    merge_webmcp_tools, sanitize_webmcp_tool, WebMcpToolAnnotations, WebMcpToolDescriptor,
-    WebMcpToolSource,
+    format_webmcp_cue, format_webmcp_manifest_markdown, merge_webmcp_tools, sanitize_webmcp_tool,
+    WebMcpToolAnnotations, WebMcpToolDescriptor, WebMcpToolSource,
 };
 
 use anyhow::{bail, Result};
+
+/// The request interface that reads a cue line, so every hint names an argument its reader
+/// can actually pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// `pleb fetch` command-line flags.
+    CliFetch,
+    /// `pleb extract` command-line flags; network actions point at `pleb fetch`.
+    CliExtract,
+    /// `pleb_fetch` MCP tool arguments.
+    McpFetch,
+}
+
+impl Surface {
+    /// Spells parameter `name` (snake_case) set to `value` for this interface.
+    pub fn param(self, name: &str, value: &str) -> String {
+        match self {
+            Self::McpFetch => format!("{name}=\"{value}\""),
+            Self::CliFetch | Self::CliExtract => format!("--{} {value}", name.replace('_', "-")),
+        }
+    }
+
+    /// Spells an action that needs network acquisition, which offline extraction cannot do.
+    pub fn fetch_action(self, name: &str, value: &str) -> String {
+        match self {
+            Self::CliExtract => format!("re-fetch with pleb fetch {}", self.param(name, value)),
+            Self::CliFetch | Self::McpFetch => format!("pass {}", self.param(name, value)),
+        }
+    }
+}
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 

@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use crate::context::RuntimeContext;
 use crate::crawl::{self, CrawlOptions, MapOptions};
-use crate::extract::{ExtractMode, ExtractOptions, OutputFormat};
+use crate::extract::{ExtractMode, ExtractOptions, OutputFormat, Surface};
 use crate::fetch::{
     self, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError, FetchOptions,
 };
@@ -859,28 +859,22 @@ async fn call_fetch(
                 lines.push(format!("Content-Outcome: {}", res.content_outcome.as_str()));
             }
             if resources == ResourcePolicy::None && !has_stage_request {
-                if let Some(cue) = fetch::format_resource_cue_with_hint(
-                    &res.resources,
-                    "pass resources=\"manifest\" or stage_resources=\"<ids>\" to pleb_fetch",
-                ) {
+                if let Some(cue) = fetch::format_resource_cue(&res.resources, Surface::McpFetch) {
                     lines.push(cue);
                 }
             }
             if tools == crate::policy::ToolPolicy::None {
-                if let Some(cue) = crate::extract::webmcp::format_webmcp_cue_with_hint(
-                    &res.tools,
-                    "pass tools=\"manifest\" to pleb_fetch",
-                ) {
+                if let Some(cue) = crate::extract::format_webmcp_cue(&res.tools, Surface::McpFetch)
+                {
                     lines.push(cue);
                 }
             }
             let allow_expand_hint = matches!(mode, ExtractMode::Clean | ExtractMode::Article)
                 && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
-            if let Some(cue) = crate::extract::format_ui_gates_cue_with_hint(
+            if let Some(cue) = crate::extract::format_ui_gates_cue(
                 &res.ui_gates,
                 allow_expand_hint,
-                None,
-                "escalate to browser or attach via no_navigate=true",
+                Surface::McpFetch,
             ) {
                 lines.push(cue);
             }

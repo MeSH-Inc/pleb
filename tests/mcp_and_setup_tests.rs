@@ -1507,7 +1507,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         .unwrap();
     assert!(
         attach_text
-            .contains("UI-Gated: 1 tab in DOM (pass --expand tabs) | untrusted labels: \"Rust\""),
+            .contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\") | untrusted labels: \"Rust\""),
         "text={attach_text}"
     );
     assert!(attach_text.contains("npm install sdk"));
@@ -1556,7 +1556,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         .unwrap();
     assert!(
         meta_text
-            .contains("UI-Gated: 1 tab in DOM (pass --expand tabs) | untrusted labels: \"Rust\""),
+            .contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\") | untrusted labels: \"Rust\""),
         "meta={meta_text}"
     );
     assert!(!meta_text.contains("npm install sdk"));

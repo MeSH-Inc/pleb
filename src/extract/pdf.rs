@@ -62,7 +62,7 @@ impl PdfWarningKind {
                 "one or more PDF pages could not be decoded and were omitted"
             }
             Self::ImageOnly => {
-                "PDF appears to be image-only (scanned) with zero extractable text; use --stage or --format raw --output <path>"
+                "PDF appears to be image-only (scanned) with zero extractable text"
             }
             Self::NoExtractableText => {
                 "PDF contained no extractable text in inspected pages"

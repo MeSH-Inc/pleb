@@ -6,9 +6,7 @@ pub use batch::{
     batch_exit_code, fetch_batch, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
     BatchItemResult, BatchItemSuccess,
 };
-pub use resources::{
-    format_resource_cue, format_resource_cue_with_hint, format_staged_resources_line,
-};
+pub use resources::{format_resource_cue, format_staged_resources_line};
 
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
@@ -69,10 +67,10 @@ fn format_unsupported_content(
     let ct = content_type.unwrap_or("unknown");
     match reason {
         UnsupportedContentReason::BinaryPayload => format!(
-            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); use --stage or --format raw --output <path>"
+            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {url}`"
         ),
         other => format!(
-            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); use --stage or --format raw --output <path>"
+            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {url}`"
         ),
     }
 }
@@ -1927,12 +1925,21 @@ mod tests {
                 content_type: None,
             },
         ];
-        let cue = format_resource_cue(&resources).unwrap();
+        use crate::extract::Surface;
+        let cue = format_resource_cue(&resources, Surface::CliFetch).unwrap();
         assert_eq!(
             cue,
             "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources manifest or --stage-resources <ids>"
         );
-        assert!(format_resource_cue(&resources[1..2]).is_none());
+        assert_eq!(
+            format_resource_cue(&resources, Surface::McpFetch).unwrap(),
+            "Resources: 1 diagram (r1), 1 transcript (r3) — pass resources=\"manifest\" or stage_resources=\"<ids>\""
+        );
+        assert_eq!(
+            format_resource_cue(&resources, Surface::CliExtract).unwrap(),
+            "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources manifest"
+        );
+        assert!(format_resource_cue(&resources[1..2], Surface::CliFetch).is_none());
     }
 
     #[tokio::test]

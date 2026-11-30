@@ -721,10 +721,20 @@ pub fn format_webmcp_manifest_markdown(tools: &[WebMcpToolDescriptor]) -> String
     out.trim_end_matches('\n').to_string()
 }
 
-pub fn format_webmcp_cue_with_hint(tools: &[WebMcpToolDescriptor], hint: &str) -> Option<String> {
+/// Formats the `Tools:` cue line with an action spelled for `surface`.
+pub fn format_webmcp_cue(
+    tools: &[WebMcpToolDescriptor],
+    surface: super::Surface,
+) -> Option<String> {
     if tools.is_empty() {
         return None;
     }
+    let hint = match surface {
+        super::Surface::McpFetch => format!("pass {}", surface.param("tools", "manifest")),
+        super::Surface::CliFetch | super::Surface::CliExtract => {
+            format!("pass {} or --json", surface.param("tools", "manifest"))
+        }
+    };
     let noun = if tools.len() == 1 { "tool" } else { "tools" };
     let mut names: Vec<String> = tools
         .iter()
@@ -739,8 +749,4 @@ pub fn format_webmcp_cue_with_hint(tools: &[WebMcpToolDescriptor], hint: &str) -
         tools.len(),
         names.join(", ")
     ))
-}
-
-pub fn format_webmcp_cue(tools: &[WebMcpToolDescriptor]) -> Option<String> {
-    format_webmcp_cue_with_hint(tools, "pass --tools manifest or --json")
 }
