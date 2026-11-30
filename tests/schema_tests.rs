@@ -445,6 +445,7 @@ fn fetch_output() -> FetchOutput {
         timing_ms: 1,
         warning: None,
         resources: vec![],
+        sections: vec![],
         tools: vec![],
         ui_gates: vec![],
     }

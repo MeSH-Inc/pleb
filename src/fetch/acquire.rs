@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    execute_ctx_http_get, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
-    sha256_hex, AcquiredPage, ContentOutcome, FetchError, FetchOptions, FetchOutput,
-    PendingPdfCacheCommit,
+    acquired_digest, execute_ctx_http_get, parse_http_url, resolve_target_url,
+    sanitize_diagnostic_origin, AcquiredPage, ContentOutcome, FetchError, FetchOptions,
+    FetchOutput, PendingPdfCacheCommit,
 };
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
@@ -211,6 +211,27 @@ fn can_admit_final_urls(
     true
 }
 
+fn revalidate_cached_page(
+    ctx: &RuntimeContext,
+    generation: u64,
+    key: &str,
+    stale: &crate::policy::page_cache::CachedPageEntry,
+    evidence: &crate::transport::HttpCacheEvidence,
+    expected_sha256: Option<&str>,
+) -> Result<Option<crate::policy::page_cache::CachedPageEntry>, FetchError> {
+    let digest = expected_sha256.map(|expected| acquired_digest(&stale.body, Some(expected)));
+    let result = ctx.page_cache.refresh_on_304_with_admission(
+        generation,
+        key,
+        stale,
+        evidence,
+        crate::policy::page_cache::now_unix_secs(),
+        digest.as_ref().is_none_or(Result::is_ok),
+    );
+    digest.transpose()?;
+    Ok(result.ok().flatten())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_fetch_raw_source(
     ctx: &RuntimeContext,
@@ -300,61 +321,27 @@ pub(super) async fn try_fetch_raw_source(
                 )
                 .await?;
                 if entry.body.len() <= max_bytes {
-                    let body = crate::extract::decode_text_bytes(
-                        &entry.body,
-                        entry.content_type.as_deref(),
-                    );
+                    let digest = acquired_digest(&entry.body, options.expected_sha256.as_deref())?;
+                    let body =
+                        extract::decode_text_bytes(&entry.body, entry.content_type.as_deref());
                     discover(&body, entry.content_type.as_deref());
-                    let raw_final_url = url::Url::parse(&entry.final_url)
-                        .unwrap_or_else(|_| candidate.raw_url.clone());
-                    let extracted = match candidate.kind {
-                        RawSourceKind::Code { language }
-                            if !is_markdown_content_type(entry.content_type.as_deref()) =>
-                        {
-                            extract::wrap_raw_code_document(
-                                &candidate.filename,
-                                &body,
-                                language,
-                                &options.extract,
-                            )
-                        }
-                        _ => match extract::extract_document_with_link_base(
-                            &body,
-                            &raw_final_url,
-                            effective_url,
-                            Some("text/markdown"),
-                            &options.extract,
-                        ) {
-                            Ok(doc) => doc,
-                            Err(_) => return Ok(None),
-                        },
-                    };
-                    let acquired_sha256 = sha256_hex(&entry.body);
-                    let content_bytes = extracted.content.len();
-                    return Ok(Some(FetchOutput {
-                        url: original_url.to_string(),
-                        final_url: effective_url.to_string(),
-                        representation_url: Some(entry.final_url),
-                        status_code: entry.status_code,
-                        content_type: entry.content_type,
-                        title: extracted.title.or_else(|| Some(candidate.filename.clone())),
-                        content: extracted.content,
-                        content_bytes,
-                        strategy: "raw_source".to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        acquired_sha256,
-                        escalated: false,
-                        cached: true,
-                        truncated: extracted.truncated,
-                        next_offset: extracted.next_offset,
-                        slice_origin: extracted.slice_origin,
-                        pre_slice_sections: extracted.pre_slice_sections,
-                        timing_ms: start.elapsed().as_millis() as u64,
-                        warning: extracted.warning,
-                        resources: extracted.resources,
-                        tools: extracted.tools,
-                        ui_gates: extracted.ui_gates,
-                    }));
+                    return raw_source_output(
+                        ctx,
+                        original_url,
+                        effective_url,
+                        candidate,
+                        options,
+                        authorized_origin,
+                        start,
+                        &body,
+                        entry.final_url,
+                        entry.status_code,
+                        entry.content_type,
+                        digest,
+                        true,
+                    )
+                    .await
+                    .map(Some);
                 }
             }
             crate::policy::PageCacheLookup::Stale(entry) => {
@@ -421,13 +408,14 @@ pub(super) async fn try_fetch_raw_source(
             if let (Some(stale), Some(key_hex), Some(gen)) =
                 (stale_entry.as_ref(), cache_key.as_ref(), cache_gen)
             {
-                if let Ok(Some(refreshed)) = ctx.page_cache.refresh_on_304(
+                if let Some(refreshed) = revalidate_cached_page(
+                    ctx,
                     gen,
                     key_hex,
                     stale,
                     &resp.cache_evidence,
-                    crate::policy::page_cache::now_unix_secs(),
-                ) {
+                    options.expected_sha256.as_deref(),
+                )? {
                     check_cached_robots(
                         ctx,
                         &refreshed,
@@ -437,61 +425,30 @@ pub(super) async fn try_fetch_raw_source(
                     )
                     .await?;
                     if refreshed.body.len() <= max_bytes {
-                        let body = crate::extract::decode_text_bytes(
+                        let digest =
+                            acquired_digest(&refreshed.body, options.expected_sha256.as_deref())?;
+                        let body = extract::decode_text_bytes(
                             &refreshed.body,
                             refreshed.content_type.as_deref(),
                         );
                         discover(&body, refreshed.content_type.as_deref());
-                        let raw_final_url = url::Url::parse(&refreshed.final_url)
-                            .unwrap_or_else(|_| candidate.raw_url.clone());
-                        let extracted = match candidate.kind {
-                            RawSourceKind::Code { language }
-                                if !is_markdown_content_type(refreshed.content_type.as_deref()) =>
-                            {
-                                extract::wrap_raw_code_document(
-                                    &candidate.filename,
-                                    &body,
-                                    language,
-                                    &options.extract,
-                                )
-                            }
-                            _ => match extract::extract_document_with_link_base(
-                                &body,
-                                &raw_final_url,
-                                effective_url,
-                                Some("text/markdown"),
-                                &options.extract,
-                            ) {
-                                Ok(doc) => doc,
-                                Err(_) => return Ok(None),
-                            },
-                        };
-                        let acquired_sha256 = sha256_hex(&refreshed.body);
-                        let content_bytes = extracted.content.len();
-                        return Ok(Some(FetchOutput {
-                            url: original_url.to_string(),
-                            final_url: effective_url.to_string(),
-                            representation_url: Some(refreshed.final_url),
-                            status_code: 200,
-                            content_type: refreshed.content_type,
-                            title: extracted.title.or_else(|| Some(candidate.filename.clone())),
-                            content: extracted.content,
-                            content_bytes,
-                            strategy: "raw_source".to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            acquired_sha256,
-                            escalated: false,
-                            cached: true,
-                            truncated: extracted.truncated,
-                            next_offset: extracted.next_offset,
-                            slice_origin: extracted.slice_origin,
-                            pre_slice_sections: extracted.pre_slice_sections,
-                            timing_ms: start.elapsed().as_millis() as u64,
-                            warning: extracted.warning,
-                            resources: extracted.resources,
-                            tools: extracted.tools,
-                            ui_gates: extracted.ui_gates,
-                        }));
+                        return raw_source_output(
+                            ctx,
+                            original_url,
+                            effective_url,
+                            candidate,
+                            options,
+                            authorized_origin,
+                            start,
+                            &body,
+                            refreshed.final_url,
+                            200,
+                            refreshed.content_type,
+                            digest,
+                            true,
+                        )
+                        .await
+                        .map(Some);
                     }
                 }
             }
@@ -558,6 +515,7 @@ pub(super) async fn try_fetch_raw_source(
         return Ok(None);
     }
 
+    let digest = acquired_digest(&resp.body, options.expected_sha256.as_deref())?;
     if !skip_cache_admit {
         if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
             if resp.status == 200 && can_admit_final_urls(ctx, &resp.final_url, None) {
@@ -599,57 +557,111 @@ pub(super) async fn try_fetch_raw_source(
 
     let body = resp.text();
     discover(&body, resp.content_type.as_deref());
-    let raw_final_url =
-        url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.raw_url.clone());
-    let extracted = match candidate.kind {
-        RawSourceKind::Code { language }
-            if !is_markdown_content_type(resp.content_type.as_deref()) =>
-        {
-            extract::wrap_raw_code_document(&candidate.filename, &body, language, &options.extract)
+    if let Some(host) = effective_url.host_str() {
+        ctx.site_cache.record(
+            host,
+            ctx.client.transport_name(),
+            start.elapsed().as_millis() as u64,
+        );
+    }
+    raw_source_output(
+        ctx,
+        original_url,
+        effective_url,
+        candidate,
+        options,
+        authorized_origin,
+        start,
+        &body,
+        resp.final_url,
+        resp.status,
+        resp.content_type,
+        digest,
+        false,
+    )
+    .await
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn raw_source_output(
+    ctx: &RuntimeContext,
+    original_url: &str,
+    effective_url: &url::Url,
+    candidate: &RawSourceCandidate,
+    options: &FetchOptions,
+    authorized_origin: Option<&CanonicalOrigin>,
+    start: Instant,
+    body: &str,
+    final_url: String,
+    status_code: u16,
+    content_type: Option<String>,
+    acquired_sha256: String,
+    cached: bool,
+) -> Result<FetchOutput, FetchError> {
+    let raw_final_url = url::Url::parse(&final_url).unwrap_or_else(|_| candidate.raw_url.clone());
+    let mut draft = match candidate.kind {
+        RawSourceKind::Code { language } if !is_markdown_content_type(content_type.as_deref()) => {
+            extract::raw_code_draft(&candidate.filename, body, language, &options.extract)
         }
-        _ => match extract::extract_document_with_link_base(
-            &body,
+        _ => extract::extract_document_core(
+            body,
+            None,
             &raw_final_url,
             effective_url,
             Some("text/markdown"),
             &options.extract,
-        ) {
-            Ok(doc) => doc,
-            Err(_) => return Ok(None),
-        },
+        )?,
     };
-
-    let timing_ms = start.elapsed().as_millis() as u64;
-    if let Some(host) = effective_url.host_str() {
-        ctx.site_cache
-            .record(host, ctx.client.transport_name(), timing_ms);
+    let document = &mut draft.document;
+    if ctx.is_authenticated() {
+        super::sanitize_authenticated_extraction_warning(document);
     }
-    let acquired_sha256 = sha256_hex(&resp.body);
-    let content_bytes = extracted.content.len();
-    Ok(Some(FetchOutput {
+    document.filter_resources(&options.extract.resource_kinds);
+    let missing_resources = super::enrich_document_resources(
+        ctx,
+        &raw_final_url,
+        authorized_origin,
+        &mut document.content,
+        &mut document.resources,
+        options,
+    )
+    .await?;
+    let mut extracted = draft.finish(
+        &options.extract,
+        false,
+        options.tools == super::ToolPolicy::Manifest,
+        ctx.is_authenticated(),
+    );
+    super::merge_warning(
+        &mut extracted.warning,
+        super::missing_resources_warning(&missing_resources),
+    );
+    Ok(FetchOutput {
         url: original_url.to_string(),
         final_url: effective_url.to_string(),
-        representation_url: Some(resp.final_url),
-        status_code: resp.status,
-        content_type: resp.content_type,
+        representation_url: Some(final_url),
+        status_code,
+        content_type,
         title: extracted.title.or_else(|| Some(candidate.filename.clone())),
+        content_bytes: extracted.content.len(),
         content: extracted.content,
-        content_bytes,
         strategy: "raw_source".to_string(),
         content_outcome: ContentOutcome::Complete,
         acquired_sha256,
         escalated: false,
-        cached: false,
+        cached,
         truncated: extracted.truncated,
         next_offset: extracted.next_offset,
         slice_origin: extracted.slice_origin,
         pre_slice_sections: extracted.pre_slice_sections,
-        timing_ms,
+        timing_ms: start.elapsed().as_millis() as u64,
         warning: extracted.warning,
         resources: extracted.resources,
+        sections: extracted.section_matches,
         tools: extracted.tools,
         ui_gates: extracted.ui_gates,
-    }))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -884,6 +896,7 @@ pub(super) async fn acquire_page(
     public_only: bool,
     authorized_origin: Option<&CanonicalOrigin>,
     collect_links: bool,
+    expected_sha256: Option<&str>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let start = Instant::now();
     if public_only {
@@ -1364,13 +1377,14 @@ pub(super) async fn acquire_page(
                     if let (Some(stale), Some(key_hex), Some(gen)) =
                         (stale_entry.as_ref(), cache_key.as_ref(), cache_gen)
                     {
-                        if let Ok(Some(refreshed)) = ctx.page_cache.refresh_on_304(
+                        if let Some(refreshed) = revalidate_cached_page(
+                            ctx,
                             gen,
                             key_hex,
                             stale,
                             &cache_evidence,
-                            crate::policy::page_cache::now_unix_secs(),
-                        ) {
+                            expected_sha256,
+                        )? {
                             let entry_limit = crate::transport::effective_response_body_limit(
                                 crate::transport::BodySizeLimits {
                                     base: max_bytes,
@@ -1648,7 +1662,10 @@ pub(super) async fn acquire_page(
                                parsed,
                                navigational_links: Vec<(url::Url, Option<String>)>,
                                admit_evidence: &crate::transport::HttpCacheEvidence|
-     -> AcquiredPage {
+     -> Result<AcquiredPage, FetchError> {
+        if let Some(expected) = expected_sha256 {
+            acquired_digest(&body, Some(expected))?;
+        }
         if !skip_cache_admit {
             if let (Some(key_hex), Some(gen)) = (actual_admit_key.as_ref(), cache_gen) {
                 if status == 200
@@ -1706,7 +1723,7 @@ pub(super) async fn acquire_page(
         }
         ctx.site_cache
             .record(host, network_strategy, start.elapsed().as_millis() as u64);
-        AcquiredPage {
+        Ok(AcquiredPage {
             body,
             final_url,
             extract_base_url,
@@ -1723,7 +1740,7 @@ pub(super) async fn acquire_page(
             capture_meta: Default::default(),
             pending_pdf_cache: None,
             navigational_links,
-        }
+        })
     };
 
     match classification {
@@ -1732,7 +1749,7 @@ pub(super) async fn acquire_page(
                 && status < 400
                 && is_markdown_content_type(content_type.as_deref())
             {
-                return Ok(record_network_page(
+                return record_network_page(
                     raw_body,
                     final_url,
                     None,
@@ -1741,7 +1758,7 @@ pub(super) async fn acquire_page(
                     None,
                     Vec::new(),
                     &cache_evidence,
-                ));
+                );
             }
 
             if source_mode != SourceMode::None && status == 200 && is_html {
@@ -1784,7 +1801,7 @@ pub(super) async fn acquire_page(
                     mirror_evidence.had_set_cookie_any_hop |= cache_evidence.had_set_cookie_any_hop;
                     mirror_evidence.disqualified_any_hop |=
                         crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
-                    return Ok(record_network_page(
+                    return record_network_page(
                         mirror_body,
                         final_url,
                         Some(mirror_base_url),
@@ -1793,11 +1810,11 @@ pub(super) async fn acquire_page(
                         None,
                         nav_links,
                         &mirror_evidence,
-                    ));
+                    );
                 }
             }
 
-            Ok(record_network_page(
+            record_network_page(
                 raw_body,
                 final_url,
                 None,
@@ -1806,7 +1823,7 @@ pub(super) async fn acquire_page(
                 parsed_html,
                 Vec::new(),
                 &cache_evidence,
-            ))
+            )
         }
         ResponseClassification::JavaScriptShell { reason } => {
             let mut escalation_failure: Option<(&'static str, String)> = None;

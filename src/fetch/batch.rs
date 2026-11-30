@@ -42,6 +42,8 @@ pub struct BatchItemSuccess {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<crate::extract::SectionMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<crate::extract::WebMcpToolDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
@@ -93,6 +95,7 @@ impl BatchItemResult {
                 warning: out.warning,
                 content: (!metadata_only).then_some(out.content),
                 resources: out.resources,
+                sections: out.sections,
                 tools: out.tools,
                 ui_gates: out.ui_gates,
             })),

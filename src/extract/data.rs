@@ -128,6 +128,14 @@ impl BoundedWriter {
         self.truncated || self.structural_truncated
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(super) fn section_bytes_since(&self, start: usize) -> usize {
+        self.buf[start..].trim().len()
+    }
+
     pub(super) fn is_full(&self) -> bool {
         self.truncated || self.buf.len() >= self.limit
     }
@@ -871,6 +879,9 @@ fn project_json(
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
+            if options.mode == ExtractMode::Full {
+                return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
+            }
             return render_malformed_fallback(
                 body,
                 DataFormat::Json,
@@ -881,12 +892,17 @@ fn project_json(
         }
     };
     if let Some(api) = Specification::detect(&val) {
-        let mut writer = BoundedWriter::new(MAX_OPENAPI_OUTPUT_BYTES);
-        let (selection, references_warning) = api.render(
-            &mut writer,
-            options.format,
-            Selection::from_options(options),
-        );
+        let selection = Selection::from_options(options);
+        let limit = if matches!(selection, Selection::Sections(_)) {
+            options
+                .max_bytes
+                .unwrap_or(MAX_OPENAPI_OUTPUT_BYTES)
+                .min(MAX_OPENAPI_OUTPUT_BYTES)
+        } else {
+            MAX_OPENAPI_OUTPUT_BYTES
+        };
+        let mut writer = BoundedWriter::new(limit);
+        let (selection, references_warning) = api.render(&mut writer, options, selection);
         let truncated = writer.any_truncated() || input_too_large;
         let output_warning =
             data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
@@ -903,6 +919,9 @@ fn project_json(
             .with_warning(warning),
             selection,
         };
+    }
+    if options.mode == ExtractMode::Full {
+        return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
     }
     let is_md = options.format == OutputFormat::Markdown;
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
@@ -1247,7 +1266,11 @@ pub(super) fn extract_structured_data_draft(
     } else {
         body
     };
-    if options.format == OutputFormat::Html || options.mode == ExtractMode::Full {
+    let selected_json = format == DataFormat::Json
+        && options.format == OutputFormat::Markdown
+        && !options.sections.is_empty();
+    if options.format == OutputFormat::Html || (options.mode == ExtractMode::Full && !selected_json)
+    {
         return render_full_mode(slice, format, options, input_too_large).into();
     }
 

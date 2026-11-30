@@ -4560,3 +4560,329 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     server.abort();
     foreign_server.abort();
 }
+
+const PROJECTION_HTML: &str = "<!doctype html><html><body><main><h1>Guide</h1><h2>Setup</h2><p>Install the client.</p><img width='900' height='450' src='/arch.png' alt='Architecture diagram'><p><a href='/manual.pdf'>Download the manual</a></p><h2>PrivateHeading</h2><p>Other information.</p></main></body></html>";
+const PROJECTION_MIRROR: &str = "# Guide\n\n## Setup\n\nInstall from the accepted mirror.";
+
+async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let total = Arc::new(AtomicUsize::new(0));
+    let assets = Arc::new(AtomicUsize::new(0));
+    let conditional = Arc::new(AtomicUsize::new(0));
+    let counters = (
+        Arc::clone(&total),
+        Arc::clone(&assets),
+        Arc::clone(&conditional),
+    );
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (total, assets, conditional) = counters.clone();
+            tokio::spawn(async move {
+                let mut bytes = [0; 4096];
+                let size = socket.read(&mut bytes).await.unwrap();
+                if size == 0 {
+                    return;
+                }
+                total.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&bytes[..size]);
+                let route = request.split_whitespace().nth(1).unwrap();
+                let revalidate = request
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
+                let response = match route.split('?').next().unwrap() {
+                    "/stale" if revalidate => {
+                        conditional.fetch_add(1, Ordering::SeqCst);
+                        b"HTTP/1.1 304 Not Modified\r\nETag: \"digest-v1\"\r\nCache-Control: public, max-age=120\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    "/document" | "/stale" | "/with-mirror" => {
+                        let extra = match route.split('?').next().unwrap() {
+                            "/stale" => "Cache-Control: no-cache\r\nETag: \"digest-v1\"\r\n",
+                            "/with-mirror" => "Cache-Control: public, max-age=120\r\nLink: </mirror.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n",
+                            _ => "Cache-Control: public, max-age=120\r\n",
+                        };
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{PROJECTION_HTML}", PROJECTION_HTML.len()).into_bytes()
+                    }
+                    "/mirror.md" => http_response("200 OK", "text/markdown", PROJECTION_MIRROR.as_bytes()),
+                    "/digest.pdf" => http_response("200 OK", "application/pdf", b"%PDF-1.7\n"),
+                    "/openapi.json" => http_response("200 OK", "application/json", br#"{"openapi":"3.1.0","paths":{"/visible":{"get":{"summary":"Keep this operation"}},"/PrivateJsonKey":{"get":{}}}}"#),
+                    "/arch.png" | "/manual.pdf" => {
+                        assets.fetch_add(1, Ordering::SeqCst);
+                        http_response("404 Not Found", "text/plain", b"asset unexpectedly fetched")
+                    }
+                    _ => http_response("404 Not Found", "text/plain", b"not found"),
+                };
+                socket.write_all(&response).await.unwrap();
+            });
+        }
+    });
+    (base, total, assets, conditional)
+}
+
+fn projection_context(state: &TempDir) -> RuntimeContext {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        pdf_worker_executable: Some(state.path().join("missing-pdf-worker")),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() {
+    use pleb::extract::{ResourceKind, Surface};
+    use pleb::policy::ResourcePolicy;
+    let (base, _, assets, _) = spawn_projection_server().await;
+    let state = temp_state_dir();
+    let ctx = projection_context(&state);
+    let url = format!("{base}/document");
+    let options = FetchOptions {
+        render: RenderMode::Cronet,
+        source: SourceMode::None,
+        ..Default::default()
+    };
+    let all = fetch_document(&ctx, &url, &options).await.unwrap();
+    let expected = all
+        .resources
+        .iter()
+        .find(|resource| resource.kind == ResourceKind::Document)
+        .unwrap();
+    let discarded = all
+        .resources
+        .iter()
+        .find(|resource| resource.kind == ResourceKind::Diagram)
+        .unwrap();
+    for resources in [ResourcePolicy::None, ResourcePolicy::Manifest] {
+        let options = FetchOptions {
+            extract: ExtractOptions {
+                resource_kinds: vec![ResourceKind::Document],
+                ..Default::default()
+            },
+            resources,
+            ..options.clone()
+        };
+        let filtered = fetch_document(&ctx, &url, &options).await.unwrap();
+        assert_eq!(filtered.resources.len(), 1);
+        assert_eq!(filtered.resources[0].identifier, expected.identifier);
+        assert!(filtered.content.contains("![Architecture diagram]"));
+        assert!(!filtered.content.contains(&discarded.identifier));
+        assert_eq!(
+            filtered.content.contains(&expected.identifier),
+            resources == ResourcePolicy::Manifest
+        );
+        let cue = pleb::fetch::format_resource_cue(&filtered.resources, Surface::CliFetch)
+            .unwrap_or_default();
+        assert!(!cue.contains(&discarded.identifier));
+        assert_eq!(assets.load(Ordering::SeqCst), 0);
+        let staged = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                stage_resources: vec![discarded.identifier.clone(), discarded.url.clone()],
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        let warning = staged.warning.unwrap();
+        assert!(warning.contains(&discarded.identifier) && warning.contains(&discarded.url));
+        assert_eq!(assets.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
+    use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+    use pleb::fetch::FetchMetadataOutput;
+    let (base, _, _, _) = spawn_projection_server().await;
+    let state = temp_state_dir();
+    let jar = PinnedCookieJar::from_json_bytes(
+        br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+        CookieDomainPin::parse("localhost").unwrap(),
+    ).unwrap();
+    let ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+    let advisory = "requested section was not found in authenticated document";
+    for (route, selector, included, excluded) in [
+        (
+            "/document",
+            "Setup",
+            "Install the client.",
+            "PrivateHeading",
+        ),
+        (
+            "/openapi.json",
+            "GET /visible",
+            "Keep this operation",
+            "PrivateJsonKey",
+        ),
+    ] {
+        for max_bytes in [None, Some(1)] {
+            let result = fetch_document(
+                &ctx,
+                &format!("{base}{route}"),
+                &FetchOptions {
+                    render: RenderMode::Cronet,
+                    source: SourceMode::None,
+                    extract: ExtractOptions {
+                        sections: vec![selector.into(), "Missing".into()],
+                        max_bytes,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.sections[0].matched);
+            assert!(!result.sections[1].matched && !result.sections[1].truncated);
+            assert_eq!(result.sections[1].warning.as_deref(), Some(advisory));
+            let metadata = serde_json::to_value(FetchMetadataOutput::from(&result)).unwrap();
+            assert!(metadata.get("content").is_none());
+            assert_eq!(metadata["sections"][1]["warning"], advisory);
+            assert_eq!(metadata["content_bytes"], result.content.len());
+            assert!(!metadata.to_string().contains(excluded));
+            assert!(!result.content.contains(excluded));
+            if max_bytes.is_none() {
+                assert!(result.content.contains(included));
+            } else {
+                assert!(result.content.len() <= 1);
+            }
+        }
+    }
+    let mismatch = fetch_document(
+        &ctx,
+        &format!("{base}/document?private=secret"),
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            source: SourceMode::None,
+            expected_sha256: Some("0".repeat(64)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mismatch.kind(), "digest_mismatch");
+    assert!(!mismatch.to_string().contains("private=secret"));
+    assert!(!mismatch.to_string().contains("PrivateHeading"));
+}
+
+#[tokio::test]
+async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
+    use pleb::fetch::sha256_hex;
+    use pleb::policy::{page_cache::page_cache_stats, ResourcePolicy};
+    let (base, total, assets, conditional) = spawn_projection_server().await;
+    let state = temp_state_dir();
+    let ctx = projection_context(&state);
+    let selected = |value: String| FetchOptions {
+        render: RenderMode::Cronet,
+        source: SourceMode::Auto,
+        expected_sha256: Some(value),
+        ..Default::default()
+    };
+    let digest = sha256_hex(PROJECTION_HTML.as_bytes());
+    let wrong = "0".repeat(64);
+    let invalid = fetch_document(&ctx, &format!("{base}/document"), &selected("é".repeat(32)))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.kind(), "invalid_input");
+    assert_eq!(total.load(Ordering::SeqCst), 0);
+    let mut mismatch = selected(wrong.clone());
+    mismatch.resources = ResourcePolicy::All;
+    mismatch.stage_resources = vec![format!("{base}/arch.png")];
+    let error = fetch_document(&ctx, &format!("{base}/document"), &mismatch)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "digest_mismatch");
+    assert_eq!(error.exit_code(), 1);
+    assert!(
+        matches!(error, FetchError::DigestMismatch { expected, actual } if expected == wrong && actual == digest)
+    );
+    assert_eq!(total.load(Ordering::SeqCst), 1);
+    assert_eq!(assets.load(Ordering::SeqCst), 0);
+    assert_eq!(page_cache_stats(state.path()).entries, 0);
+
+    let document_url = format!("{base}/document");
+    let ok = fetch_document(&ctx, &document_url, &selected(digest.to_ascii_uppercase()))
+        .await
+        .unwrap();
+    assert_eq!(ok.acquired_sha256, digest);
+    let total_after_http = total.load(Ordering::SeqCst);
+    assert_eq!(
+        fetch_document(&ctx, &document_url, &mismatch)
+            .await
+            .unwrap_err()
+            .kind(),
+        "digest_mismatch"
+    );
+    assert_eq!(total.load(Ordering::SeqCst), total_after_http);
+    assert_eq!(page_cache_stats(state.path()).entries, 1);
+
+    let stale = format!("{base}/stale");
+    fetch_document(&ctx, &stale, &selected(digest.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch_document(&ctx, &stale, &mismatch)
+            .await
+            .unwrap_err()
+            .kind(),
+        "digest_mismatch"
+    );
+    assert_eq!(conditional.load(Ordering::SeqCst), 1);
+    assert!(
+        fetch_document(&ctx, &stale, &selected(digest.clone()))
+            .await
+            .unwrap()
+            .cached
+    );
+    assert_eq!(
+        conditional.load(Ordering::SeqCst),
+        2,
+        "a mismatch must leave the record stale"
+    );
+
+    let mirror = format!("{base}/with-mirror");
+    let error = fetch_document(&ctx, &mirror, &selected(digest))
+        .await
+        .unwrap_err();
+    let mirror_digest = sha256_hex(PROJECTION_MIRROR.as_bytes());
+    assert!(matches!(error, FetchError::DigestMismatch { actual, .. } if actual == mirror_digest));
+    assert_eq!(page_cache_stats(state.path()).entries, 2);
+    let result = fetch_document(&ctx, &mirror, &selected(mirror_digest.clone()))
+        .await
+        .unwrap();
+    assert_eq!(result.strategy, "markdown_mirror");
+    assert_eq!(result.acquired_sha256, mirror_digest);
+
+    let pdf = format!("{base}/digest.pdf");
+    assert_eq!(
+        fetch_document(&ctx, &pdf, &mismatch)
+            .await
+            .unwrap_err()
+            .kind(),
+        "digest_mismatch"
+    );
+    assert_eq!(
+        fetch_document(&ctx, &pdf, &selected(sha256_hex(b"%PDF-1.7\n")))
+            .await
+            .unwrap_err()
+            .kind(),
+        "unsupported_content_type",
+        "matching bytes proceed to the deliberately unavailable worker",
+    );
+    assert_eq!(assets.load(Ordering::SeqCst), 0);
+}

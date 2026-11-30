@@ -211,15 +211,21 @@ enum Command {
         /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
         #[arg(long)]
         focus: Option<String>,
-        /// Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections)
-        #[arg(long)]
-        section: Option<String>,
+        /// Select Markdown sections by heading, including subsections (repeatable)
+        #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
+        sections: Vec<String>,
+        /// Include only resource descriptors of these kinds (repeatable)
+        #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
+        resource_kinds: Vec<pleb::extract::ResourceKind>,
         /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
         #[arg(long)]
         outline: bool,
         /// Start byte offset within the extracted content for fence-safe sequential continuation (requires --format md, text, html, or axtree)
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Require the acquired representation to match this SHA-256 digest
+        #[arg(long = "expect-sha256", value_name = "SHA256")]
+        expected_sha256: Option<String>,
         /// Maximum concurrent requests in batch mode (1-16)
         #[arg(long, default_value = "4")]
         concurrency: usize,
@@ -280,9 +286,12 @@ enum Command {
         /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
         #[arg(long)]
         focus: Option<String>,
-        /// Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections)
-        #[arg(long)]
-        section: Option<String>,
+        /// Select Markdown sections by heading, including subsections (repeatable)
+        #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
+        sections: Vec<String>,
+        /// Include only resource descriptors of these kinds (repeatable)
+        #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
+        resource_kinds: Vec<pleb::extract::ResourceKind>,
         /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
         #[arg(long)]
         outline: bool,
@@ -589,6 +598,8 @@ struct ExtractOutput<'a> {
     warning: Option<&'a str>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     resources: &'a [pleb::extract::ResourceDescriptor],
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    sections: &'a [pleb::extract::SectionMatch],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [pleb::extract::WebMcpToolDescriptor],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -1036,10 +1047,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             no_links,
             max_bytes,
             focus,
-            section,
+            sections,
+            resource_kinds,
             outline,
             offset,
             concurrency,
+            expected_sha256,
             jsonl,
             metadata_only,
             output,
@@ -1074,6 +1087,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             let batch_mode = !no_navigate && (is_stdin || urls.len() > 1);
+            let expected_sha256 = expected_sha256
+                .as_deref()
+                .map(fetch::normalize_sha256_hex)
+                .transpose()
+                .map_err(CliError::invalid_input)?;
+            if expected_sha256.is_some() && (stage || format == OutputFormat::Raw || batch_mode) {
+                return Err(CliError::invalid_input(
+                    "--expect-sha256 cannot be combined with --stage, --format raw, or batch mode",
+                ));
+            }
             let is_authenticated = storage_state.is_some();
             if is_authenticated && is_stdin && storage_state.as_deref() == Some(Path::new("-")) {
                 return Err(CliError::invalid_input(
@@ -1194,8 +1217,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             let focus = normalize_optional_query(focus);
-            let section = normalize_optional_query(section);
-            validate_projection_flags(format, &focus, &section, outline, offset, stage)?;
+            validate_projection_flags(format, &focus, &sections, outline, offset, stage)?;
             if batch_mode && output.is_some() {
                 return Err(CliError::invalid_input(
                     "--output cannot be combined with batch mode",
@@ -1339,7 +1361,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     include_links: !no_links,
                     max_bytes,
                     focus,
-                    section,
+                    sections,
+                    resource_kinds,
                     outline,
                     offset,
                 },
@@ -1356,6 +1379,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 apply_rewrites: !no_rewrite,
                 no_cache,
                 public_only: false,
+                expected_sha256,
             };
 
             if !batch_mode {
@@ -1561,7 +1585,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             no_links,
             max_bytes,
             focus,
-            section,
+            sections,
+            resource_kinds,
             outline,
             offset,
             max_input_bytes,
@@ -1592,8 +1617,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             let focus = normalize_optional_query(focus);
-            let section = normalize_optional_query(section);
-            validate_projection_flags(format, &focus, &section, outline, offset, false)?;
+            validate_projection_flags(format, &focus, &sections, outline, offset, false)?;
 
             let parsed_url = fetch::offline_base_url(url.as_deref())
                 .map_err(|e| CliError::runtime("invalid_url", e))?;
@@ -1637,7 +1661,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 include_links: !no_links,
                 max_bytes,
                 focus,
-                section,
+                sections,
+                resource_kinds,
                 outline,
                 offset,
             };
@@ -1684,6 +1709,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     timing_ms,
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
+                    sections: &doc.section_matches,
                     tools: &doc.tools,
                     ui_gates: &doc.ui_gates,
                 };
@@ -2593,7 +2619,7 @@ fn normalize_optional_query(val: Option<String>) -> Option<String> {
 fn validate_projection_flags(
     format: OutputFormat,
     focus: &Option<String>,
-    section: &Option<String>,
+    sections: &[String],
     outline: bool,
     offset: usize,
     stage: bool,
@@ -2601,7 +2627,7 @@ fn validate_projection_flags(
     pleb::extract::validate_projection_options(
         format,
         focus.is_some(),
-        section.is_some(),
+        sections,
         outline,
         offset,
         stage,

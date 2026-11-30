@@ -578,3 +578,61 @@ fn extract_without_url_keeps_relative_links_and_omits_url_metadata() {
     let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(payload["url"], url);
 }
+
+#[test]
+fn extract_repeatable_section_and_resource_kind_flags() {
+    let home = ShortTempDir::new();
+    let home = home.path().to_str().unwrap();
+    let output = run_with_stdin(
+        &[
+            "extract",
+            "--json",
+            "--metadata-only",
+            "--url",
+            "https://example.com/guide",
+            "--section",
+            "Install",
+            "--section",
+            "Missing",
+            "--resource-kind",
+            "document",
+            "--resource-kind",
+            "schema",
+            "--resources",
+            "manifest",
+            "-",
+        ],
+        TABBED_HTML.as_bytes(),
+        home,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value.get("content").is_none());
+    assert!(value.get("resources").is_none());
+    assert!(value["content_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(value["sections"][0]["matched"], true);
+    assert_eq!(value["sections"][1]["matched"], false);
+
+    for arguments in [
+        vec!["--section", " "],
+        vec![
+            "--section",
+            "Install",
+            "--section",
+            "Missing",
+            "--offset",
+            "1",
+        ],
+    ] {
+        let mut args = vec!["--json", "extract", "-"];
+        args.extend(arguments);
+        let output = run_with_stdin(&args, TABBED_HTML.as_bytes(), home);
+        assert_eq!(output.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["kind"], "invalid_input");
+    }
+}

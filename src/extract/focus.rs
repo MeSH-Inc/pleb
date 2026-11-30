@@ -3,9 +3,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::markdown::{
     is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading, truncate_markdown,
-    FenceLine, FenceTracker,
+    truncate_markdown_with_source, FenceLine, FenceTracker,
 };
-use super::{native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, Surface};
+use super::{
+    native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, SectionMatch, Surface,
+};
 
 /// Default byte budget (~4,000 tokens) when `--focus` is used without explicit `--max-bytes`.
 pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
@@ -200,98 +202,188 @@ pub(super) fn format_byte_size(bytes: usize) -> String {
 /// Extract exact Markdown section(s) matching `selector` (exact -> prefix -> substring,
 /// case-insensitive after link/backslash/whitespace normalization), including nested subsections.
 pub fn extract_section(markdown: &str, selector: &str) -> SectionExtractResult {
-    let (_, sections) = split_sections(markdown);
-    let query_lower = normalize_heading_label(selector).to_ascii_lowercase();
-    let labels: Vec<String> = sections
-        .iter()
-        .map(|s| normalize_heading_label(&s.heading))
-        .collect();
-    let lowers: Vec<String> = labels.iter().map(|l| l.to_ascii_lowercase()).collect();
+    extract_section_with_redaction(markdown, selector, false)
+}
 
-    let matched_roots: Vec<usize> = if query_lower.is_empty() || sections.is_empty() {
-        Vec::new()
-    } else {
-        let exact: Vec<usize> = lowers
+pub(super) fn extract_section_with_redaction(
+    markdown: &str,
+    selector: &str,
+    redact_authenticated_misses: bool,
+) -> SectionExtractResult {
+    let (_, sections) = split_sections(markdown);
+    let (membership, mut matches, available) = select_sections(
+        sections
             .iter()
-            .enumerate()
-            .filter_map(|(i, l)| (l == &query_lower).then_some(i))
-            .collect();
-        if !exact.is_empty() {
-            exact
-        } else {
-            let prefix: Vec<usize> = lowers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| l.starts_with(&query_lower).then_some(i))
-                .collect();
-            if !prefix.is_empty() {
-                prefix
-            } else {
-                lowers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, l)| l.contains(&query_lower).then_some(i))
-                    .collect()
+            .map(|section| (section.heading.as_ref(), section.level)),
+        std::slice::from_ref(&selector),
+        redact_authenticated_misses,
+    );
+    let matched = matches.remove(0);
+    let mut content = String::new();
+    if matched.matched {
+        for (section, mask) in sections.iter().zip(membership) {
+            if mask != 0 {
+                append_section(&mut content, section);
             }
         }
-    };
-
-    if matched_roots.is_empty() {
-        if labels.is_empty() {
-            return SectionExtractResult {
-                content: format!(
-                    "<!-- Section {selector:?} not found (document has no headings). -->"
-                ),
-                matched: false,
-                warning: Some(format!(
-                    "requested section {selector:?} not found; document has no headings"
-                )),
-            };
-        }
-        let avail = format_bounded_label_list(&labels, 560, "sections");
-        return SectionExtractResult {
-            content: format!(
-                "<!-- Section {selector:?} not found. Available sections: {avail} -->"
-            ),
-            matched: false,
-            warning: Some(format!(
-                "requested section {selector:?} not found; available sections: {avail}"
-            )),
+    } else {
+        content = if redact_authenticated_misses {
+            section_miss_comment(AUTHENTICATED_SECTION_MISS)
+        } else if let Some(available) = available {
+            format!("<!-- Section {selector:?} not found. Available sections: {available} -->")
+        } else {
+            format!("<!-- Section {selector:?} not found (document has no headings). -->")
         };
     }
 
-    let mut included = vec![false; sections.len()];
-    for root_idx in matched_roots {
-        if included[root_idx] {
-            continue;
-        }
-        let root_level = sections[root_idx].level;
-        included[root_idx] = true;
-        for (j, sec) in sections.iter().enumerate().skip(root_idx + 1) {
-            if sec.level <= root_level {
-                break;
-            }
-            included[j] = true;
-        }
-    }
-
-    let mut parts = Vec::new();
-    for (idx, sec) in sections.iter().enumerate() {
-        if !included[idx] {
-            continue;
-        }
-        if sec.body.is_empty() {
-            parts.push(sec.heading.to_string());
-        } else {
-            parts.push(format!("{}\n\n{}", sec.heading, sec.body));
-        }
-    }
-
     SectionExtractResult {
-        content: parts.join("\n\n"),
-        matched: true,
-        warning: None,
+        content,
+        matched: matched.matched,
+        warning: matched.warning,
     }
+}
+
+pub(super) const AUTHENTICATED_SECTION_MISS: &str =
+    "requested section was not found in authenticated document";
+
+pub(super) fn section_miss_comment(warning: &str) -> String {
+    format!("<!-- {} -->", warning.replace("--", "—"))
+}
+
+pub(super) fn select_sections(
+    headings: impl IntoIterator<Item = (impl AsRef<str>, u8)>,
+    selectors: &[impl AsRef<str>],
+    redact_authenticated_misses: bool,
+) -> (Vec<u16>, Vec<SectionMatch>, Option<String>) {
+    let (labels, levels): (Vec<_>, Vec<_>) = headings
+        .into_iter()
+        .map(|(heading, level)| (normalize_heading_label(heading.as_ref()), level))
+        .unzip();
+    let lowercase: Vec<_> = labels
+        .iter()
+        .map(|label| label.to_ascii_lowercase())
+        .collect();
+    let mut membership = vec![0; labels.len()];
+    let mut availability = None;
+    let matches = selectors
+        .iter()
+        .enumerate()
+        .map(|(index, selector)| {
+            let selector = selector.as_ref();
+            let query = normalize_heading_label(selector).to_ascii_lowercase();
+            let rank = |label: &String| {
+                if query.is_empty() {
+                    0
+                } else if *label == query {
+                    3
+                } else if label.starts_with(&query) {
+                    2
+                } else if label.contains(&query) {
+                    1
+                } else {
+                    0
+                }
+            };
+            let winning_rank = lowercase.iter().map(rank).max().unwrap_or(0);
+            let matched = winning_rank > 0;
+            if matched {
+                let mut root_level = None;
+                for (position, (level, label)) in levels.iter().zip(&lowercase).enumerate() {
+                    if root_level.is_some_and(|root| *level <= root) {
+                        root_level = None;
+                    }
+                    if root_level.is_none() && rank(label) == winning_rank {
+                        root_level = Some(*level);
+                    }
+                    if root_level.is_some() {
+                        membership[position] |= 1 << index;
+                    }
+                }
+            }
+            let warning = (!matched).then(|| {
+                if redact_authenticated_misses {
+                    return AUTHENTICATED_SECTION_MISS.to_owned();
+                }
+                if labels.is_empty() {
+                    return format!(
+                        "requested section {selector:?} not found; document has no headings"
+                    );
+                }
+                let available = availability
+                    .get_or_insert_with(|| format_bounded_label_list(&labels, 560, "sections"));
+                format!("requested section {selector:?} not found; available sections: {available}")
+            });
+            SectionMatch {
+                selector: selector.to_owned(),
+                matched,
+                content_bytes: 0,
+                truncated: false,
+                warning,
+            }
+        })
+        .collect();
+    (membership, matches, availability)
+}
+
+fn append_section(content: &mut String, section: &SectionBlock<'_>) -> std::ops::Range<usize> {
+    if !content.is_empty() {
+        content.push_str("\n\n");
+    }
+    let start = content.len();
+    content.push_str(&section.heading);
+    if !section.body.is_empty() {
+        content.push_str("\n\n");
+        content.push_str(&section.body);
+    }
+    start..content.len()
+}
+
+pub(super) fn account_section(
+    matches: &mut [SectionMatch],
+    membership: u16,
+    delivered: usize,
+    truncated: bool,
+) {
+    for (index, section) in matches.iter_mut().enumerate() {
+        if membership & (1 << index) != 0 {
+            section.content_bytes += delivered;
+            section.truncated |= truncated;
+        }
+    }
+}
+
+pub(super) fn extract_sections(
+    markdown: &str,
+    selectors: &[String],
+    max_bytes: Option<usize>,
+    redact_authenticated_misses: bool,
+) -> (String, bool, Vec<SectionMatch>) {
+    let (_, sections) = split_sections(markdown);
+    let (membership, mut matches, _) = select_sections(
+        sections
+            .iter()
+            .map(|section| (section.heading.as_ref(), section.level)),
+        selectors,
+        redact_authenticated_misses,
+    );
+    let mut union = String::new();
+    let blocks: Vec<_> = sections
+        .iter()
+        .zip(membership)
+        .filter(|(_, mask)| *mask != 0)
+        .map(|(section, mask)| (mask, append_section(&mut union, section)))
+        .collect();
+    let (content, truncated, _, delivered) =
+        truncate_markdown_with_source(&union, max_bytes.unwrap_or(union.len()));
+    for (mask, block) in blocks {
+        account_section(
+            &mut matches,
+            mask,
+            delivered.min(block.end).saturating_sub(block.start),
+            delivered < block.end,
+        );
+    }
+    (content, truncated, matches)
 }
 
 /// Project a Markdown or plain-text document onto the query-relevant sections within `max_bytes`,

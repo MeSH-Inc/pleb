@@ -114,7 +114,8 @@ pub struct ExtractOptions {
     pub include_links: bool,
     pub max_bytes: Option<usize>,
     pub focus: Option<String>,
-    pub section: Option<String>,
+    pub sections: Vec<String>,
+    pub resource_kinds: Vec<ResourceKind>,
     pub outline: bool,
     pub offset: usize,
 }
@@ -129,7 +130,8 @@ impl Default for ExtractOptions {
             include_links: true,
             max_bytes: None,
             focus: None,
-            section: None,
+            sections: Vec::new(),
+            resource_kinds: Vec::new(),
             outline: false,
             offset: 0,
         }
@@ -137,10 +139,21 @@ impl Default for ExtractOptions {
 }
 
 impl ExtractOptions {
+    pub(crate) fn validate_projection(&self, stage: bool) -> std::result::Result<(), &'static str> {
+        validate_projection_options(
+            self.format,
+            self.focus.is_some(),
+            &self.sections,
+            self.outline,
+            self.offset,
+            stage,
+        )
+    }
+
     pub fn has_projection_or_slice(&self) -> bool {
         self.max_bytes.is_some()
             || self.focus.is_some()
-            || self.section.is_some()
+            || !self.sections.is_empty()
             || self.outline
             || self.offset > 0
     }
@@ -148,7 +161,7 @@ impl ExtractOptions {
     fn shows_sections_cue(&self) -> bool {
         self.format == OutputFormat::Markdown
             && !self.outline
-            && self.section.is_none()
+            && self.sections.is_empty()
             && self.focus.is_none()
     }
 
@@ -168,7 +181,7 @@ impl ExtractOptions {
         Self {
             max_bytes: None,
             focus: None,
-            section: None,
+            sections: Vec::new(),
             outline: false,
             offset: 0,
             ..self.clone()
@@ -180,11 +193,21 @@ impl ExtractOptions {
 pub fn validate_projection_options(
     format: OutputFormat,
     has_focus: bool,
-    has_section: bool,
+    sections: &[String],
     outline: bool,
     offset: usize,
     stage: bool,
 ) -> std::result::Result<(), &'static str> {
+    let has_section = !sections.is_empty();
+    if sections.iter().any(|selector| selector.trim().is_empty()) {
+        return Err("section selectors cannot be empty or whitespace-only");
+    }
+    if sections.len() > MAX_SECTION_SELECTORS {
+        return Err("at most 16 section selectors are supported");
+    }
+    if sections.len() >= 2 && offset > 0 {
+        return Err("offset cannot be combined with multiple section selectors");
+    }
     if has_focus && (stage || !matches!(format, OutputFormat::Markdown | OutputFormat::Text)) {
         return Err(
             "focus is only supported with format markdown or text (cannot be combined with stage, html, raw, or axtree)",
@@ -234,6 +257,18 @@ pub struct SliceOrigin {
     pub source_bytes: usize,
 }
 
+pub const MAX_SECTION_SELECTORS: usize = 16;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SectionMatch {
+    pub selector: String,
+    pub matched: bool,
+    pub content_bytes: usize,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub title: Option<String>,
@@ -244,11 +279,19 @@ pub struct ExtractedDocument {
     pub pre_slice_sections: Option<PreSliceSections>,
     pub warning: Option<String>,
     pub resources: Vec<ResourceDescriptor>,
+    pub section_matches: Vec<SectionMatch>,
     pub tools: Vec<WebMcpToolDescriptor>,
     pub ui_gates: Vec<UiGateDescriptor>,
 }
 
 impl ExtractedDocument {
+    pub(crate) fn filter_resources(&mut self, kinds: &[ResourceKind]) {
+        if !kinds.is_empty() {
+            self.resources
+                .retain(|resource| kinds.contains(&resource.kind));
+        }
+    }
+
     pub(crate) fn plain(title: Option<String>, content: String, truncated: bool) -> Self {
         Self {
             title,
@@ -284,6 +327,15 @@ pub fn wrap_raw_code_document(
     language: Option<&str>,
     options: &ExtractOptions,
 ) -> ExtractedDocument {
+    raw_code_draft(filename, code, language, options).finalize(options, false, false)
+}
+
+pub(crate) fn raw_code_draft(
+    filename: &str,
+    code: &str,
+    language: Option<&str>,
+    options: &ExtractOptions,
+) -> ExtractedDocumentDraft {
     let mut code = code.to_string();
     if strips_concealed_unicode(options) {
         strip_concealed_unicode(&mut code);
@@ -296,16 +348,7 @@ pub fn wrap_raw_code_document(
     } else {
         code
     };
-    let proj = apply_projection_or_slice(&raw, options);
-    ExtractedDocument {
-        title: Some(filename.to_string()),
-        content: proj.content,
-        truncated: proj.truncated,
-        next_offset: proj.next_offset,
-        slice_origin: proj.slice_origin,
-        warning: proj.warning,
-        ..ExtractedDocument::default()
-    }
+    ExtractedDocument::plain(Some(filename.to_string()), raw, false).into()
 }
 
 pub(crate) fn longest_backtick_run(s: &str) -> usize {
@@ -446,24 +489,14 @@ pub(crate) fn extract_document_parsed_draft(
     extract_document_core(body, parsed, page_url, page_url, content_type, options)
 }
 
-pub(crate) fn extract_document_with_link_base(
-    body: &str,
-    page_url: &::url::Url,
-    link_base_url: &::url::Url,
-    content_type: Option<&str>,
-    options: &ExtractOptions,
-) -> Result<ExtractedDocument> {
-    Ok(
-        extract_document_core(body, None, page_url, link_base_url, content_type, options)?
-            .finalize(options, false, false),
-    )
-}
-
-#[derive(Clone, Copy)]
 enum AppliedSelection {
     None,
-    Section,
     Outline,
+    SingleSection {
+        matched: bool,
+        warning: Option<String>,
+    },
+    MultiSection(Vec<SectionMatch>),
 }
 
 /// Holds renderer output while callers append manifests or browser-captured content.
@@ -483,10 +516,25 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
 
 impl ExtractedDocumentDraft {
     pub(crate) fn finalize(
+        self,
+        options: &ExtractOptions,
+        append_resources_manifest: bool,
+        append_tools_manifest: bool,
+    ) -> ExtractedDocument {
+        self.finish(
+            options,
+            append_resources_manifest,
+            append_tools_manifest,
+            false,
+        )
+    }
+
+    pub(crate) fn finish(
         mut self,
         options: &ExtractOptions,
         append_resources_manifest: bool,
         append_tools_manifest: bool,
+        redact_authenticated_misses: bool,
     ) -> ExtractedDocument {
         finalize_document(
             &mut self.document,
@@ -494,12 +542,13 @@ impl ExtractedDocumentDraft {
             append_resources_manifest,
             append_tools_manifest,
             self.selection,
+            redact_authenticated_misses,
         );
         self.document
     }
 }
 
-fn extract_document_core(
+pub(crate) fn extract_document_core(
     body: &str,
     parsed: Option<ParsedHtml>,
     page_url: &::url::Url,
@@ -507,6 +556,9 @@ fn extract_document_core(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocumentDraft> {
+    options
+        .validate_projection(false)
+        .map_err(anyhow::Error::msg)?;
     if options.format == OutputFormat::Raw {
         bail!("OutputFormat::Raw must use raw byte passthrough, not extract_document");
     }
@@ -749,6 +801,7 @@ pub fn finalize_extracted_document(
         append_resources_manifest,
         append_tools_manifest,
         AppliedSelection::None,
+        false,
     );
 }
 
@@ -758,8 +811,11 @@ fn finalize_document(
     append_resources_manifest: bool,
     append_tools_manifest: bool,
     selection: AppliedSelection,
+    redact_authenticated_misses: bool,
 ) {
-    if append_resources_manifest && !doc.resources.is_empty() {
+    doc.filter_resources(&options.resource_kinds);
+    let preselected_union = matches!(selection, AppliedSelection::MultiSection(_));
+    if append_resources_manifest && !preselected_union && !doc.resources.is_empty() {
         let manifest = resources::format_resource_manifest_markdown(&doc.resources);
         if !manifest.trim().is_empty() {
             if !doc.content.trim().is_empty() {
@@ -768,7 +824,7 @@ fn finalize_document(
             doc.content.push_str(manifest.trim());
         }
     }
-    if append_tools_manifest && !doc.tools.is_empty() {
+    if append_tools_manifest && !preselected_union && !doc.tools.is_empty() {
         let manifest = webmcp::format_webmcp_manifest_markdown(&doc.tools);
         if !manifest.trim().is_empty() {
             if !doc.content.trim().is_empty() {
@@ -783,26 +839,86 @@ fn finalize_document(
     } else {
         None
     };
+    let (selection, section_truncated) = match (selection, options.sections.as_slice()) {
+        (AppliedSelection::None, [selector]) => {
+            let section = focus::extract_section_with_redaction(
+                &doc.content,
+                selector,
+                redact_authenticated_misses,
+            );
+            doc.content = section.content;
+            (
+                AppliedSelection::SingleSection {
+                    matched: section.matched,
+                    warning: section.warning,
+                },
+                false,
+            )
+        }
+        (AppliedSelection::None, selectors) if !selectors.is_empty() => {
+            let (content, truncated, matches) = focus::extract_sections(
+                &doc.content,
+                selectors,
+                options.max_bytes,
+                redact_authenticated_misses,
+            );
+            doc.content = content;
+            (AppliedSelection::MultiSection(matches), truncated)
+        }
+        (selection, _) => (selection, false),
+    };
+    let is_outline = matches!(selection, AppliedSelection::Outline);
     let projection = match selection {
+        AppliedSelection::MultiSection(mut matches) => {
+            if redact_authenticated_misses {
+                for section in matches.iter_mut().filter(|section| !section.matched) {
+                    section.warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
+                }
+            }
+            if matches.iter().all(|section| !section.matched) {
+                let comment =
+                    focus::section_miss_comment(matches[0].warning.as_deref().unwrap_or_default());
+                apply_document_projection(
+                    doc,
+                    bounded_markdown_projection(&comment, options.max_bytes, None),
+                );
+            }
+            doc.section_matches = matches;
+            doc.truncated |= section_truncated;
+            doc.next_offset = None;
+            doc.slice_origin = SliceOrigin::default();
+            return;
+        }
+        AppliedSelection::SingleSection {
+            matched: false,
+            mut warning,
+        } => {
+            if redact_authenticated_misses {
+                warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
+                doc.content.clear();
+            }
+            if doc.content.is_empty() {
+                doc.content = focus::section_miss_comment(warning.as_deref().unwrap_or_default());
+            }
+            Some(bounded_markdown_projection(
+                &doc.content,
+                options.max_bytes,
+                warning,
+            ))
+        }
+        AppliedSelection::SingleSection { matched: true, .. } => {
+            Some(apply_projection_or_slice(&doc.content, options))
+        }
         AppliedSelection::Outline => options
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
-        AppliedSelection::Section => {
-            let slicing = ExtractOptions {
-                section: None,
-                ..options.clone()
-            };
-            slicing
-                .has_projection_or_slice()
-                .then(|| apply_projection_or_slice(&doc.content, &slicing))
-        }
         AppliedSelection::None => options
             .has_projection_or_slice()
             .then(|| apply_projection_or_slice(&doc.content, options)),
     };
     if let Some(projection) = projection {
         apply_document_projection(doc, projection);
-    } else if !matches!(selection, AppliedSelection::Outline) {
+    } else if !is_outline {
         doc.slice_origin.source_bytes = doc.content.len();
     }
 }
@@ -981,18 +1097,7 @@ pub(crate) fn apply_projection_or_slice(
         return bounded_markdown_projection(&outline.content, options.max_bytes, outline.warning);
     }
 
-    let mut working: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(content);
-    if let Some(selector) = options.section.as_deref() {
-        if options.format == OutputFormat::Markdown {
-            let sec = focus::extract_section(working.as_ref(), selector);
-            if !sec.matched {
-                return bounded_markdown_projection(&sec.content, options.max_bytes, sec.warning);
-            }
-            working = std::borrow::Cow::Owned(sec.content);
-        }
-    }
-
-    let working_str = working.as_ref();
+    let working_str = content;
     let mut start = options.offset;
     if start >= working_str.len() {
         let warning = (start > 0 && !working_str.is_empty()).then(|| {

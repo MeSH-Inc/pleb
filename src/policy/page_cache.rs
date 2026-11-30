@@ -694,6 +694,25 @@ impl PageCache {
         evidence_304: &HttpCacheEvidence,
         now_unix: u64,
     ) -> Result<Option<CachedPageEntry>> {
+        self.refresh_on_304_with_admission(
+            expected_gen,
+            key_hex,
+            stale,
+            evidence_304,
+            now_unix,
+            true,
+        )
+    }
+
+    pub(crate) fn refresh_on_304_with_admission(
+        &self,
+        expected_gen: u64,
+        key_hex: &str,
+        stale: &CachedPageEntry,
+        evidence_304: &HttpCacheEvidence,
+        now_unix: u64,
+        allow_refresh: bool,
+    ) -> Result<Option<CachedPageEntry>> {
         if !is_valid_key_hex(key_hex) {
             return Ok(None);
         }
@@ -714,6 +733,10 @@ impl PageCache {
             let _ = self.evict_if_matches(expected_gen, key_hex, stale.revision);
             return Ok(None);
         };
+        // A failed representation precondition still honors revocation in the 304.
+        if !allow_refresh {
+            return Ok(None);
+        }
         let expires_at_unix = if has_new_freshness {
             raw_expires_at_unix
         } else {

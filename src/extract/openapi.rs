@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -20,25 +19,47 @@ const METHODS: [&str; 8] = [
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
     None,
-    Section(&'a str),
+    Section(&'a String),
+    Sections(&'a [String]),
     Outline,
 }
 
 impl<'a> Selection<'a> {
     pub(super) fn from_options(options: &'a ExtractOptions) -> Self {
-        if options.format != OutputFormat::Markdown
-            || !matches!(options.mode, ExtractMode::Clean | ExtractMode::Article)
-            || options.focus.is_some()
-        {
+        if options.format != OutputFormat::Markdown || options.focus.is_some() {
             return Self::None;
         }
-        if options.outline {
+        if options.outline && options.mode != ExtractMode::Full {
             Self::Outline
-        } else if let Some(selector) = options.section.as_deref() {
-            Self::Section(selector)
         } else {
-            Self::None
+            match options.sections.as_slice() {
+                [] => Self::None,
+                [selector] => Self::Section(selector),
+                selectors => Self::Sections(selectors),
+            }
         }
+    }
+}
+
+#[derive(Clone)]
+enum Unit<'a> {
+    Title(&'a str),
+    Operations,
+    UnresolvedPaths,
+    Operation(&'a Operation<'a>),
+    Schemas(&'a serde_json::Map<String, Value>),
+}
+
+impl Unit<'_> {
+    fn heading(&self) -> (String, u8) {
+        let (label, level) = match self {
+            Self::Title(title) => (*title, 1),
+            Self::Operations => ("Operations", 2),
+            Self::UnresolvedPaths => ("Unresolved Paths", 2),
+            Self::Schemas(_) => ("Schemas", 2),
+            Self::Operation(operation) => return (operation.heading(), 2),
+        };
+        (label.to_owned(), level)
     }
 }
 
@@ -89,7 +110,7 @@ impl<'a> Specification<'a> {
     pub(super) fn render(
         &self,
         writer: &mut BoundedWriter,
-        format: OutputFormat,
+        options: &ExtractOptions,
         selection: Selection<'_>,
     ) -> (AppliedSelection, Option<String>) {
         let mut operations = Vec::new();
@@ -126,99 +147,117 @@ impl<'a> Specification<'a> {
         let schemas = schemas.as_object().filter(|schemas| !schemas.is_empty());
         let mut output = Projection {
             writer,
-            markdown: format == OutputFormat::Markdown,
+            markdown: options.format == OutputFormat::Markdown,
+            sanitize: options.mode != ExtractMode::Full,
             outline: matches!(selection, Selection::Outline).then(Outline::default),
         };
 
-        if let Selection::Section(selector) = selection {
-            let heading = |label: &str| {
-                let (mut label, _) = escape_md_cell(label, label.len().max(1));
-                strip_concealed_unicode(&mut label);
-                label
-            };
-            let titles: Vec<_> = operations
-                .iter()
-                .map(|operation| format!("## {}", heading(&operation.heading())))
-                .collect();
-            let mut headings = format!("# {}\n## Operations\n", heading(title));
-            if !unresolved.is_empty() {
-                headings.push_str("## Unresolved Paths\n");
+        let units = [Unit::Title(title), Unit::Operations]
+            .into_iter()
+            .chain((!unresolved.is_empty()).then_some(Unit::UnresolvedPaths))
+            .chain(operations.iter().map(Unit::Operation))
+            .chain(schemas.map(Unit::Schemas));
+        let selectors = match selection {
+            Selection::Section(selector) => std::slice::from_ref(selector),
+            Selection::Sections(selectors) => selectors,
+            Selection::None | Selection::Outline => &[],
+        };
+        let (membership, mut matches, _) = if selectors.is_empty() {
+            (Vec::new(), Vec::new(), None)
+        } else {
+            focus::select_sections(
+                units.clone().map(|unit| {
+                    let (label, level) = unit.heading();
+                    let (mut label, _) = escape_md_cell(&label, label.len().max(1));
+                    if output.sanitize {
+                        strip_concealed_unicode(&mut label);
+                    }
+                    (label, level)
+                }),
+                selectors,
+                false,
+            )
+        };
+        for (index, unit) in units.enumerate() {
+            let mask = membership.get(index).copied().unwrap_or(u16::MAX);
+            if mask == 0 {
+                continue;
             }
-            if schemas.is_some() {
-                headings.push_str("## Schemas\n");
+            if output.is_full() {
+                output.writer.mark_truncated();
+                focus::account_section(&mut matches, mask, 0, true);
+                continue;
             }
-            let overview_bytes = headings.len();
-            for title in &titles {
-                writeln!(headings, "{title}").expect("writing to a String");
-            }
-            let matched = focus::extract_section(&headings, selector);
-            let matched: HashSet<_> = matched.content.lines().collect();
-            if !headings[..overview_bytes]
-                .lines()
-                .any(|title| matched.contains(title))
-                && titles.iter().any(|title| matched.contains(title.as_str()))
-            {
-                for (operation, title) in operations.into_iter().zip(titles) {
-                    if matched.contains(title.as_str()) {
-                        self.operation(&mut output, operation);
+            let start = output.writer.len();
+            match unit {
+                Unit::Title(title) => {
+                    output.heading(1, title);
+                    self.metadata(&mut output);
+                }
+                Unit::Operations => {
+                    output.heading(2, "Operations");
+                    output.table(["Method", "Path", "Operation ID", "Summary", "Tags"]);
+                    for operation in operations.iter().take(MAX_INDEX_OPERATIONS) {
+                        let detail = operation.detail;
+                        output.row([
+                            &operation.method.to_ascii_uppercase(),
+                            operation.path,
+                            text(&detail["operationId"]),
+                            &clipped(text(&detail["summary"]), 100),
+                            &strings(&detail["tags"]).join(", "),
+                        ]);
+                    }
+                    if operations.len() > MAX_INDEX_OPERATIONS {
+                        output.line("");
+                        output.line("Additional operations appear in the sections below.");
+                    }
+                }
+                Unit::UnresolvedPaths => {
+                    output.heading(2, "Unresolved Paths");
+                    output.table(["Path", "Reason"]);
+                    for (path, reason) in &unresolved {
                         if output.is_full() {
                             break;
                         }
+                        output.row([path, reason]);
                     }
                 }
-                return (AppliedSelection::Section, warning);
-            }
-        }
-
-        output.heading(1, title);
-        self.metadata(&mut output);
-        output.heading(2, "Operations");
-        output.table(["Method", "Path", "Operation ID", "Summary", "Tags"]);
-        for operation in operations.iter().take(MAX_INDEX_OPERATIONS) {
-            let detail = operation.detail;
-            output.row([
-                &operation.method.to_ascii_uppercase(),
-                operation.path,
-                text(&detail["operationId"]),
-                &clipped(text(&detail["summary"]), 100),
-                &strings(&detail["tags"]).join(", "),
-            ]);
-        }
-        if operations.len() > MAX_INDEX_OPERATIONS {
-            output.line("");
-            output.line("Additional operations appear in the sections below.");
-        }
-        if !unresolved.is_empty() {
-            output.heading(2, "Unresolved Paths");
-            output.table(["Path", "Reason"]);
-            for (path, reason) in unresolved {
-                if output.is_full() {
-                    break;
+                Unit::Operation(operation) => self.operation(&mut output, operation),
+                Unit::Schemas(schemas) => {
+                    output.heading(2, "Schemas");
+                    for (name, schema) in schemas {
+                        if output.is_full() {
+                            break;
+                        }
+                        output.bullet(&clipped(name, 100), &self.named_shape(schema));
+                    }
                 }
-                output.row([path, reason]);
             }
+            focus::account_section(
+                &mut matches,
+                mask,
+                output.writer.section_bytes_since(start),
+                output.is_full(),
+            );
         }
-        for operation in operations {
-            if output.is_full() {
-                break;
-            }
-            self.operation(&mut output, operation);
-        }
-        if let Some(schemas) = schemas.filter(|_| !output.is_full()) {
-            output.heading(2, "Schemas");
-            for (name, schema) in schemas {
-                if output.is_full() {
-                    break;
+        let applied = match selection {
+            Selection::Section(_) => {
+                let section = matches.remove(0);
+                AppliedSelection::SingleSection {
+                    matched: section.matched,
+                    warning: section.warning,
                 }
-                output.bullet(&clipped(name, 100), &self.named_shape(schema));
             }
-        }
-        if let Some(outline) = output.outline {
-            outline.write(output.writer);
-            (AppliedSelection::Outline, warning)
-        } else {
-            (AppliedSelection::None, warning)
-        }
+            Selection::Sections(_) => AppliedSelection::MultiSection(matches),
+            Selection::Outline => {
+                if let Some(outline) = output.outline {
+                    outline.write(output.writer);
+                }
+                AppliedSelection::Outline
+            }
+            Selection::None => AppliedSelection::None,
+        };
+        (applied, warning)
     }
 
     fn metadata(&self, output: &mut Projection<'_>) {
@@ -284,7 +323,7 @@ impl<'a> Specification<'a> {
         output.description(text(&self.root["info"]["description"]));
     }
 
-    fn operation(&self, output: &mut Projection<'_>, operation: Operation<'a>) {
+    fn operation(&self, output: &mut Projection<'_>, operation: &Operation<'a>) {
         let detail = operation.detail;
         output.heading(2, &operation.heading());
         output.bullet("Operation ID", text(&detail["operationId"]));
@@ -741,6 +780,7 @@ impl Outline {
 struct Projection<'a> {
     writer: &'a mut BoundedWriter,
     markdown: bool,
+    sanitize: bool,
     outline: Option<Outline>,
 }
 
@@ -763,7 +803,11 @@ impl Projection<'_> {
             strip_concealed_unicode(&mut cell);
             cell
         } else if self.markdown {
-            self.writer.escape_md_cell(cell, limit)
+            let mut cell = self.writer.escape_md_cell(cell, limit);
+            if self.sanitize {
+                strip_concealed_unicode(&mut cell);
+            }
+            cell
         } else {
             self.writer.escape_text_cell(cell, limit)
         }

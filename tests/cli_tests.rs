@@ -2991,3 +2991,66 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
+    let state = temp_dir();
+    let digest = "0".repeat(64);
+    let url = "http://127.0.0.1:1/unreachable";
+    for arguments in [
+        vec!["--expect-sha256", "invalid", url],
+        vec!["--expect-sha256", &digest, "--stage", url],
+        vec!["--expect-sha256", &digest, "--format", "raw", url],
+        vec!["--expect-sha256", &digest, url, url],
+        vec!["--expect-sha256", &digest, "-"],
+        vec!["--section", "", url],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(state.path())
+            .args(["--json", "fetch"])
+            .args(arguments)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let value: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(value["kind"], "invalid_input", "{value}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
+    let base = spawn_cli_test_server().await;
+    let state = temp_dir();
+    let output_path = state.path().join("existing.txt");
+    fs::write(&output_path, "keep this").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+    let output = command
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .arg("--state-dir")
+        .arg(state.path())
+        .args([
+            "--no-daemon",
+            "--json",
+            "fetch",
+            "--render",
+            "cronet",
+            "--expect-sha256",
+            &"0".repeat(64),
+            "-o",
+        ])
+        .arg(&output_path)
+        .arg(format!("{base}/ok"))
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["kind"], "digest_mismatch", "{error}");
+    assert_eq!(fs::read_to_string(output_path).unwrap(), "keep this");
+}

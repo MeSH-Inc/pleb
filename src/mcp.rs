@@ -511,7 +511,7 @@ async fn call_fetch(
     validate_extract_projection_params(
         format,
         focus.is_some(),
-        section.is_some(),
+        section.as_slice(),
         outline,
         offset,
     )?;
@@ -578,7 +578,8 @@ async fn call_fetch(
                 include_links: !no_links,
                 max_bytes,
                 focus,
-                section,
+                sections: section.into_iter().collect(),
+                resource_kinds: Vec::new(),
                 outline,
                 offset,
             },
@@ -660,7 +661,8 @@ async fn call_fetch(
             include_links: !no_links,
             max_bytes,
             focus,
-            section,
+            sections: section.into_iter().collect(),
+            resource_kinds: Vec::new(),
             outline,
             offset,
         },
@@ -1050,7 +1052,7 @@ async fn call_extract(
     validate_extract_projection_params(
         format,
         focus.is_some(),
-        section.is_some(),
+        section.as_slice(),
         outline,
         offset,
     )?;
@@ -1107,7 +1109,8 @@ async fn call_extract(
         include_links: !no_links,
         max_bytes,
         focus,
-        section,
+        sections: section.into_iter().collect(),
+        resource_kinds: Vec::new(),
         outline,
         offset,
     };
@@ -1210,19 +1213,12 @@ fn document_max_bytes(requested: Option<usize>, has_focus: bool) -> Option<usize
 fn validate_extract_projection_params(
     format: OutputFormat,
     has_focus: bool,
-    has_section: bool,
+    sections: &[String],
     outline: bool,
     offset: usize,
 ) -> std::result::Result<(), RpcError> {
-    crate::extract::validate_projection_options(
-        format,
-        has_focus,
-        has_section,
-        outline,
-        offset,
-        false,
-    )
-    .map_err(RpcError::invalid_params)
+    crate::extract::validate_projection_options(format, has_focus, sections, outline, offset, false)
+        .map_err(RpcError::invalid_params)
 }
 
 fn resolve_artifact_type_and_limit(

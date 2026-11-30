@@ -3344,7 +3344,7 @@ fn section_selector_matches_exact_prefix_substring_and_subsections() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            section: Some("API Reference".to_string()),
+            sections: vec!["API Reference".to_string()],
             ..Default::default()
         },
     )
@@ -3365,7 +3365,7 @@ fn section_selector_matches_exact_prefix_substring_and_subsections() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            section: Some("api".to_string()),
+            sections: vec!["api".to_string()],
             ..Default::default()
         },
     )
@@ -3377,7 +3377,7 @@ fn section_selector_matches_exact_prefix_substring_and_subsections() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            section: Some("Setup".to_string()),
+            sections: vec!["Setup".to_string()],
             ..Default::default()
         },
     )
@@ -3392,7 +3392,7 @@ fn section_selector_matches_exact_prefix_substring_and_subsections() {
             &url,
             Some("text/html"),
             &ExtractOptions {
-                section: Some(missing_sel.to_string()),
+                sections: vec![missing_sel.to_string()],
                 ..Default::default()
             },
         )
@@ -3573,7 +3573,7 @@ fn section_with_offset_paginates_within_section_and_text_paginates() {
             &url,
             Some("text/html"),
             &ExtractOptions {
-                section: Some("Target Section".to_string()),
+                sections: vec!["Target Section".to_string()],
                 max_bytes: Some(90),
                 offset,
                 ..Default::default()
@@ -4015,7 +4015,7 @@ fn openapi_focus_retains_parameters_and_response_under_their_operation() {
 #[test]
 fn openapi_section_isolates_exact_operation() {
     let content = extract_openapi_fixture(&ExtractOptions {
-        section: Some("GET /pet/findByStatus".into()),
+        sections: vec!["GET /pet/findByStatus".into()],
         ..Default::default()
     });
     assert!(content.starts_with("## GET /pet/findByStatus\n"));
@@ -4435,7 +4435,7 @@ fn markdown_projections_share_setext_and_atx_heading_boundaries() {
             &url,
             Some("text/markdown"),
             &ExtractOptions {
-                section: Some(heading.into()),
+                sections: vec![heading.into()],
                 ..Default::default()
             },
         )
@@ -4531,7 +4531,7 @@ fn section_miss_respects_small_byte_budgets_without_continuation() {
             &url,
             Some("text/markdown"),
             &ExtractOptions {
-                section: Some("Absent section".into()),
+                sections: vec!["Absent section".into()],
                 max_bytes: Some(max),
                 ..Default::default()
             },
@@ -4645,7 +4645,11 @@ async fn openapi_operation_selection_and_outline_reach_beyond_overview_cap() {
             )
         })
         .collect::<serde_json::Map<_, _>>();
-    let body = serde_json::json!({"openapi": "3.1.0", "paths": paths}).to_string();
+    let body = serde_json::json!({
+        "openapi": "3.1.0", "paths": paths,
+        "components": {"schemas": {"LastRecord": {"type": "string"}}},
+    })
+    .to_string();
     assert!(body.len() < 4 * 1024 * 1024);
     let url = Url::parse("https://api.example.org/openapi.json").unwrap();
     let overview = extract_document(
@@ -4659,7 +4663,7 @@ async fn openapi_operation_selection_and_outline_reach_beyond_overview_cap() {
     assert!(!overview.content.contains("## GET /p0899"));
 
     let selected = ExtractOptions {
-        section: Some("get /P0899".into()),
+        sections: vec!["get /P0899".into()],
         ..Default::default()
     };
     let section = extract_document(&body, &url, Some("application/json"), &selected).unwrap();
@@ -4668,6 +4672,57 @@ async fn openapi_operation_selection_and_outline_reach_beyond_overview_cap() {
     assert!(!section.content.contains("## GET /p0898"));
     assert_eq!(section.warning, None);
     assert!(!section.truncated);
+
+    let multi = ExtractOptions {
+        sections: ["Schemas", "GET /p0899", "Missing"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Default::default()
+    };
+    let document = extract_document(&body, &url, Some("application/json"), &multi).unwrap();
+    let (operation, schemas) = document.content.split_once("\n\n## Schemas").unwrap();
+    assert!(operation.starts_with("## GET /p0899"));
+    assert!(schemas.contains("LastRecord"));
+    assert_eq!(document.section_matches[1].content_bytes, operation.len());
+    assert_eq!(
+        document.section_matches[0].content_bytes,
+        "## Schemas".len() + schemas.len()
+    );
+    assert!(!document.section_matches[2].matched);
+    assert!(!document.truncated);
+
+    let full = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions {
+            mode: ExtractMode::Full,
+            ..multi.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(full.content, document.content);
+    assert_eq!(full.section_matches, document.section_matches);
+
+    let budgeted = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions {
+            sections: ["OpenAPI Specification", "Schemas", "GET /p0899", "Missing"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(budgeted.content.len() <= 128 * 1024);
+    assert!(budgeted.truncated);
+    for section in &budgeted.section_matches[1..3] {
+        assert!(section.matched && section.truncated);
+        assert_eq!(section.content_bytes, 0);
+    }
+    assert!(!budgeted.section_matches[3].matched);
 
     let outline = ExtractOptions {
         outline: true,
@@ -4765,7 +4820,7 @@ fn openapi_inherits_security_with_explicit_operation_override() {
     let url = Url::parse("https://api.example.org/openapi.json").unwrap();
     for (method, security) in [("GET", "catalogAuth (read)"), ("POST", "none")] {
         let options = ExtractOptions {
-            section: Some(format!("{method} /items")),
+            sections: vec![format!("{method} /items")],
             ..Default::default()
         };
         let doc = extract_document(body, &url, Some("application/json"), &options).unwrap();
@@ -4815,7 +4870,7 @@ fn openapi_outline_matches_markdown_outline_and_bounds_large_heading_sets() {
     });
     assert_eq!(outline, pleb::extract::extract_outline(&overview).content);
     let schemas = extract_openapi_fixture(&ExtractOptions {
-        section: Some("Schemas".into()),
+        sections: vec!["Schemas".into()],
         ..Default::default()
     });
     assert!(schemas.starts_with("## Schemas\n"));
@@ -4847,4 +4902,180 @@ fn openapi_outline_matches_markdown_outline_and_bounds_large_heading_sets() {
     );
     assert!(doc.next_offset.is_none());
     assert!(doc.content.lines().all(|line| line.ends_with(')')));
+}
+
+#[test]
+fn multi_section_projection_deduplicates_and_accounts_for_delivered_source() {
+    let url = Url::parse("https://example.com/guide.md").unwrap();
+    let body = "# Guide\n\n## Authentication\n\nConfigure credentials.\n\n### Tokens\n\nRotate secrets.\n\n## Unselected\n\nOmit this.\n\n## Setup\n\nInstall the client.";
+    let mut options = ExtractOptions {
+        sections: [
+            "Setup",
+            "Auth",
+            "Authentication",
+            "Tokens",
+            "Auth",
+            "Missing",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..Default::default()
+    };
+    let extract =
+        |options: &ExtractOptions| extract_document(body, &url, Some("text/markdown"), options);
+    let document = extract(&options).unwrap();
+    let parent = "## Authentication\n\nConfigure credentials.";
+    let child = "### Tokens\n\nRotate secrets.";
+    let setup = "## Setup\n\nInstall the client.";
+    assert_eq!(document.content, format!("{parent}\n\n{child}\n\n{setup}"));
+    assert_eq!(
+        document
+            .section_matches
+            .iter()
+            .map(|section| section.selector.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Setup",
+            "Auth",
+            "Authentication",
+            "Tokens",
+            "Auth",
+            "Missing"
+        ]
+    );
+    assert_eq!(
+        document
+            .section_matches
+            .iter()
+            .map(|section| section.content_bytes)
+            .collect::<Vec<_>>(),
+        [
+            setup.len(),
+            parent.len() + child.len(),
+            parent.len() + child.len(),
+            child.len(),
+            parent.len() + child.len(),
+            0
+        ]
+    );
+    assert!(!document.section_matches[5].matched);
+
+    options.max_bytes = Some(1);
+    let cut = extract(&options).unwrap();
+    assert_eq!(cut.content, "#");
+    assert!(cut.truncated);
+    assert_eq!(cut.next_offset, None);
+    assert_eq!(cut.slice_origin, Default::default());
+    assert!(cut.section_matches[0].matched && cut.section_matches[0].truncated);
+    assert_eq!(cut.section_matches[0].content_bytes, 0);
+    assert_eq!(cut.section_matches[1].content_bytes, 1);
+    assert!(!cut.section_matches[5].matched && !cut.section_matches[5].truncated);
+
+    options.offset = 1;
+    assert!(extract(&options)
+        .unwrap_err()
+        .to_string()
+        .contains("offset"));
+    options.offset = 0;
+    options.sections = vec![" \t ".into()];
+    assert!(extract(&options)
+        .unwrap_err()
+        .to_string()
+        .contains("whitespace-only"));
+    options.sections = vec!["Auth".into(); pleb::extract::MAX_SECTION_SELECTORS + 1];
+    assert!(extract(&options)
+        .unwrap_err()
+        .to_string()
+        .contains("at most 16"));
+}
+
+#[test]
+fn multi_section_fence_cut_counts_only_delivered_source_bytes() {
+    let url = Url::parse("https://example.com/guide.md").unwrap();
+    let body = format!(
+        "## Example\n\n```text\n{}\n```\n\n## End\n\nDone",
+        "é".repeat(100)
+    );
+    let document = extract_document(
+        &body,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            sections: vec!["Example".into(), "End".into()],
+            max_bytes: Some(90),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(document.content.len() <= 90);
+    assert!(open_fence_at(&document.content, document.content.len()).is_none());
+    let delivered = document.section_matches[0].content_bytes;
+    assert!(body.is_char_boundary(delivered));
+    assert!(document.content.starts_with(&body[..delivered]));
+    assert!(document.content.len() > delivered);
+    assert!(document.section_matches[1].matched && document.section_matches[1].truncated);
+    assert_eq!(document.section_matches[1].content_bytes, 0);
+}
+
+#[tokio::test]
+async fn multi_section_projects_bare_pdf_pages_in_document_order() {
+    let pdf = common::build_text_pdf(&["First page text", "Second page text"], None);
+    let url = Url::parse("https://example.com/document.pdf").unwrap();
+    let Ok(result) = pleb::fetch::extract_offline_bytes(
+        &pdf,
+        &url,
+        "application/pdf".into(),
+        &ExtractOptions {
+            sections: vec!["Page 2".into(), "Page 1".into()],
+            ..Default::default()
+        },
+        false,
+        false,
+        Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    else {
+        panic!("bare PDF extraction failed")
+    };
+    let document = result.document;
+    assert!(
+        document.content.find("First page text").unwrap()
+            < document.content.find("Second page text").unwrap()
+    );
+    assert_eq!(document.section_matches[0].selector, "Page 2");
+    assert!(document
+        .section_matches
+        .iter()
+        .all(|section| section.matched && !section.truncated && section.content_bytes > 0));
+}
+
+#[test]
+fn resource_kind_filter_preserves_identifiers_order_and_inline_images() {
+    let url = Url::parse("https://example.com/guide").unwrap();
+    let html = "<main><h1>Guide</h1><p>Read the manuals.</p><img width='800' height='400' src='/arch.png' alt='Architecture diagram'><p><a href='/one.pdf'>First manual</a> and <a href='/two.pdf'>Second manual</a></p></main>";
+    let all = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    let options = ExtractOptions {
+        resource_kinds: vec![ResourceKind::Document],
+        ..Default::default()
+    };
+    let document = extract_document(html, &url, Some("text/html"), &options).unwrap();
+    assert_eq!(document.content, all.content);
+    assert!(document.content.contains("![Architecture diagram]"));
+    assert_eq!(document.resources.len(), 2);
+    assert_eq!(
+        document
+            .resources
+            .iter()
+            .map(|resource| (&resource.url, &resource.identifier))
+            .collect::<Vec<_>>(),
+        all.resources
+            .iter()
+            .filter(|resource| resource.kind == ResourceKind::Document)
+            .map(|resource| (&resource.url, &resource.identifier))
+            .collect::<Vec<_>>(),
+    );
+    assert!(document
+        .resources
+        .iter()
+        .all(|resource| resource.identifier == resource_identifier(&resource.url)));
 }

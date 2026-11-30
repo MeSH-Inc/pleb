@@ -160,8 +160,23 @@ pub async fn extract_pdf_supervised(
     options: &ExtractOptions,
     worker_executable: Option<&Path>,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
-    extract_pdf_supervised_with_timeout(pdf_bytes, options, worker_executable, PDF_EXTRACT_TIMEOUT)
-        .await
+    extract_pdf_for_document(pdf_bytes, options, worker_executable, false).await
+}
+
+pub(crate) async fn extract_pdf_for_document(
+    pdf_bytes: &[u8],
+    options: &ExtractOptions,
+    worker_executable: Option<&Path>,
+    redact_authenticated_misses: bool,
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
+    extract_pdf_worker(
+        pdf_bytes,
+        options,
+        worker_executable,
+        PDF_EXTRACT_TIMEOUT,
+        redact_authenticated_misses,
+    )
+    .await
 }
 
 pub async fn extract_pdf_supervised_with_timeout(
@@ -169,6 +184,16 @@ pub async fn extract_pdf_supervised_with_timeout(
     options: &ExtractOptions,
     worker_executable: Option<&Path>,
     timeout: Duration,
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
+    extract_pdf_worker(pdf_bytes, options, worker_executable, timeout, false).await
+}
+
+async fn extract_pdf_worker(
+    pdf_bytes: &[u8],
+    options: &ExtractOptions,
+    worker_executable: Option<&Path>,
+    timeout: Duration,
+    redact_authenticated_misses: bool,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
     if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
         return Err(PdfWorkerError::ParseError);
@@ -340,10 +365,11 @@ pub async fn extract_pdf_supervised_with_timeout(
         resp.content
     };
 
-    let mut doc = ExtractedDocument::plain(None, raw_content, resp.meta.truncated)
-        .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
-
-    crate::extract::finalize_extracted_document(&mut doc, options, false, false);
+    let draft = super::ExtractedDocumentDraft::from(
+        ExtractedDocument::plain(None, raw_content, resp.meta.truncated)
+            .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string())),
+    );
+    let doc = draft.finish(options, false, false, redact_authenticated_misses);
 
     Ok(PdfExtractionResult {
         document: doc,

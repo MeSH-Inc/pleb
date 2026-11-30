@@ -204,7 +204,7 @@ async fn online_pdf_fetch_extracts_multipage_markdown_supports_section_and_octet
     let sec_opts = FetchOptions {
         render: RenderMode::Cronet,
         extract: ExtractOptions {
-            section: Some("Page 2".to_string()),
+            sections: vec!["Page 2".to_string()],
             ..Default::default()
         },
         ..Default::default()
@@ -593,7 +593,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         &FetchOptions {
             render: RenderMode::Cronet,
             extract: ExtractOptions {
-                section: Some("NonExistentSection".to_string()),
+                sections: vec!["NonExistentSection".to_string()],
                 ..Default::default()
             },
             ..Default::default()
@@ -660,7 +660,7 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
         &FetchOptions {
             render: RenderMode::Cronet,
             extract: ExtractOptions {
-                section: Some("MissingPdfSection".to_string()),
+                sections: vec!["MissingPdfSection".to_string()],
                 ..Default::default()
             },
             ..Default::default()

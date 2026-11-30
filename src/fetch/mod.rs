@@ -77,6 +77,12 @@ fn format_unsupported_content(
 
 #[derive(Debug, Error)]
 pub enum FetchError {
+    #[error("{0}")]
+    InvalidInput(String),
+
+    #[error("representation SHA-256 mismatch (expected {expected}, actual {actual})")]
+    DigestMismatch { expected: String, actual: String },
+
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
 
@@ -131,7 +137,9 @@ impl FetchError {
             Self::RobotsDisallowed { .. } | Self::Blocked { .. } | Self::Challenge { .. } => 2,
             Self::HttpError { .. } => 3,
             Self::UnsupportedContentType { .. } => 5,
-            Self::InvalidUrl(_)
+            Self::InvalidInput(_)
+            | Self::DigestMismatch { .. }
+            | Self::InvalidUrl(_)
             | Self::CefUnavailable(_)
             | Self::CdpUnavailable(_)
             | Self::Timeout { .. }
@@ -142,6 +150,8 @@ impl FetchError {
 
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::InvalidInput(_) => "invalid_input",
+            Self::DigestMismatch { .. } => "digest_mismatch",
             Self::InvalidUrl(_) => "invalid_url",
             Self::RobotsDisallowed { .. } => "robots_disallowed",
             Self::Blocked { .. } => "blocked",
@@ -187,6 +197,7 @@ pub struct FetchOptions {
     pub scroll_steps: usize,
     pub no_cache: bool,
     pub public_only: bool,
+    pub expected_sha256: Option<String>,
 }
 
 impl Default for FetchOptions {
@@ -206,6 +217,7 @@ impl Default for FetchOptions {
             scroll_steps: 0,
             no_cache: false,
             public_only: false,
+            expected_sha256: None,
         }
     }
 }
@@ -301,6 +313,9 @@ pub async fn extract_offline_bytes(
     include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
+    extract_opts
+        .validate_projection(false)
+        .map_err(|message| OfflineExtractError::Extract(anyhow::Error::msg(message)))?;
     let mut content_type = initial_content_type;
     let declared_html = matches!(
         extract::extract_mime(Some(&content_type)).as_deref(),
@@ -362,6 +377,43 @@ pub async fn extract_offline_bytes(
     })
 }
 
+pub fn normalize_sha256_hex(raw: &str) -> std::result::Result<String, String> {
+    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected SHA-256 must be exactly 64 ASCII hexadecimal digits".to_owned());
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn validate_fetch_options(options: &FetchOptions) -> std::result::Result<(), FetchError> {
+    options
+        .extract
+        .validate_projection(false)
+        .map_err(|message| FetchError::InvalidInput(message.to_owned()))?;
+    if let Some(expected) = options.expected_sha256.as_deref() {
+        normalize_sha256_hex(expected).map_err(FetchError::InvalidInput)?;
+        if options.extract.format == OutputFormat::Raw {
+            return Err(FetchError::InvalidInput(
+                "expected SHA-256 cannot be combined with format raw".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn acquired_digest(
+    bytes: &[u8],
+    expected: Option<&str>,
+) -> std::result::Result<String, FetchError> {
+    let actual = sha256_hex(bytes);
+    if let Some(expected) = expected.filter(|expected| !actual.eq_ignore_ascii_case(expected)) {
+        return Err(FetchError::DigestMismatch {
+            expected: expected.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
 /// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
@@ -403,6 +455,8 @@ pub struct FetchOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<crate::extract::SectionMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<crate::extract::WebMcpToolDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
@@ -432,6 +486,8 @@ pub struct FetchMetadataOutput<'a> {
     warning: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     resources: Vec<crate::extract::ResourceDescriptor>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    sections: &'a [crate::extract::SectionMatch],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tools: Vec<crate::extract::WebMcpToolDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -458,6 +514,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             content_bytes: res.content_bytes,
             warning: res.warning.as_deref(),
             resources: res.resources.clone(),
+            sections: &res.sections,
             tools: res.tools.clone(),
             ui_gates: res.ui_gates.clone(),
         }
@@ -484,6 +541,7 @@ pub async fn fetch_document_with_links(
     options: &FetchOptions,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    validate_fetch_options(options)?;
     let start = Instant::now();
     if options.extract.format == OutputFormat::Raw {
         return Err(FetchError::Transport(anyhow::anyhow!(
@@ -496,12 +554,7 @@ pub async fn fetch_document_with_links(
     let result =
         fetch_navigated_with_links(ctx, url, options, is_axtree, start, collect_links).await;
     if ctx.is_authenticated() {
-        result
-            .map(|mut nav| {
-                nav.output = sanitize_authenticated_fetch_output(options, nav.output);
-                nav
-            })
-            .map_err(sanitize_authenticated_error)
+        result.map_err(sanitize_authenticated_error)
     } else {
         result
     }
@@ -582,6 +635,7 @@ pub fn sanitize_diagnostic_origin(raw: &str) -> String {
 /// status, typed reason / kind, and numeric backend code only).
 pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
     match err {
+        FetchError::InvalidInput(_) | FetchError::DigestMismatch { .. } => err,
         FetchError::InvalidUrl(_) => {
             FetchError::InvalidUrl("invalid authenticated target URL".to_string())
         }
@@ -791,6 +845,7 @@ pub async fn fetch_target(
     target: FetchTarget,
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
+    validate_fetch_options(options)?;
     let start = Instant::now();
     if options.extract.format == OutputFormat::Raw {
         return Err(FetchError::Transport(anyhow::anyhow!(
@@ -819,34 +874,10 @@ pub async fn fetch_target(
         }
     };
     if ctx.is_authenticated() {
-        result
-            .map(|out| sanitize_authenticated_fetch_output(options, out))
-            .map_err(sanitize_authenticated_error)
+        result.map_err(sanitize_authenticated_error)
     } else {
         result
     }
-}
-
-/// Redact authenticated `FetchOutput` diagnostics across EVERY return path
-/// (HTML, structured data, PDF, and same-origin raw-source rewrites) so missing
-/// `--section` projections or warnings can never disclose document headings/keys.
-fn sanitize_authenticated_fetch_output(
-    options: &FetchOptions,
-    mut out: FetchOutput,
-) -> FetchOutput {
-    if options.extract.section.is_some() && out.content.starts_with("<!-- Section ") {
-        out.content =
-            "<!-- Requested section was not found in authenticated document. -->".to_string();
-        out.content_bytes = out.content.len();
-        out.warning = Some("requested section was not found in authenticated document".to_string());
-    } else if out.strategy == "raw_source" && out.warning.is_some() {
-        out.warning = Some(if options.extract.section.is_some() {
-            "requested section was not found in authenticated document".to_string()
-        } else {
-            "authenticated extraction completed with advisory warning".to_string()
-        });
-    }
-    out
 }
 
 async fn fetch_attached_cdp(
@@ -1063,6 +1094,7 @@ async fn fetch_navigated_with_links(
         options.public_only,
         authorized_origin.as_ref(),
         collect_links,
+        options.expected_sha256.as_deref(),
     )
     .await?;
 
@@ -1090,7 +1122,7 @@ async fn extract_and_finalize_page_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let acquired_sha256 = sha256_hex(&page.body);
+    let acquired_sha256 = acquired_digest(&page.body, options.expected_sha256.as_deref())?;
     let representation_url = page
         .extract_base_url
         .as_ref()
@@ -1105,10 +1137,11 @@ async fn extract_and_finalize_page_with_links(
             &page.body,
         )
     {
-        let pdf_res = match extract::pdf::extract_pdf_supervised(
+        let pdf_res = match extract::pdf::extract_pdf_for_document(
             &page.body,
             &options.extract,
             ctx.config.pdf_worker_executable.as_deref(),
+            ctx.is_authenticated(),
         )
         .await
         {
@@ -1168,12 +1201,11 @@ async fn extract_and_finalize_page_with_links(
         }
         let had_page_warning = page.warning.is_some();
         let mut warning = if ctx.is_authenticated() {
-            pdf_res.warning_kind.map(|w| w.message().to_string())
+            None
         } else {
-            let mut w = page.warning;
-            merge_warning(&mut w, pdf_res.document.warning);
-            w
+            page.warning
         };
+        merge_warning(&mut warning, pdf_res.document.warning);
         if ctx.is_authenticated() && warning.is_none() && had_page_warning {
             warning = Some("authenticated page returned with advisory warning".to_string());
         }
@@ -1200,6 +1232,7 @@ async fn extract_and_finalize_page_with_links(
                 timing_ms: start.elapsed().as_millis() as u64,
                 warning,
                 resources: Vec::new(),
+                sections: pdf_res.document.section_matches,
                 tools: Vec::new(),
                 ui_gates: Vec::new(),
             },
@@ -1307,6 +1340,11 @@ async fn extract_and_finalize_page_with_links(
         );
     }
 
+    extracted.filter_resources(&options.extract.resource_kinds);
+    if ctx.is_authenticated() {
+        sanitize_authenticated_extraction_warning(extracted);
+    }
+
     if !page.imperative_tools.is_empty() {
         let imperative: Vec<_> = page
             .imperative_tools
@@ -1343,44 +1381,19 @@ async fn extract_and_finalize_page_with_links(
             options,
         )
         .await?;
-        if !missing_resources.is_empty() {
-            let drift_warning = format!(
-                "requested resource(s) not found in acquired representation: {}",
-                missing_resources.join(", ")
-            );
-            merge_warning(&mut warning, Some(drift_warning));
-        }
+        merge_warning(&mut warning, missing_resources_warning(&missing_resources));
     }
 
     let append_tools_manifest = options.tools == ToolPolicy::Manifest;
     // `enrich_document_resources` already appends the resource manifest when `ResourcePolicy::Manifest`,
     // so only pass `append_tools_manifest` + final projection/slice here.
-    let mut extracted = draft.finalize(&options.extract, false, append_tools_manifest);
-    if ctx.is_authenticated() {
-        if extracted.warning.take().is_some() {
-            let safe_msg = if options.extract.section.is_some() {
-                "requested section was not found in authenticated document"
-            } else {
-                "authenticated extraction completed with advisory warning"
-            };
-            merge_warning(&mut warning, Some(safe_msg.to_string()));
-        }
-    } else {
-        merge_warning(&mut warning, extracted.warning.take());
-    }
-
-    if ctx.is_authenticated()
-        && options.extract.section.is_some()
-        && extracted.content.starts_with("<!-- Section ")
-    {
-        let diagnostic = "<!-- Requested section was not found in authenticated document. -->";
-        let (content, truncated) = options.extract.max_bytes.map_or_else(
-            || (diagnostic.to_owned(), false),
-            |max| extract::truncate_markdown(diagnostic, max),
-        );
-        extracted.content = content;
-        extracted.truncated |= truncated;
-    }
+    let mut extracted = draft.finish(
+        &options.extract,
+        false,
+        append_tools_manifest,
+        ctx.is_authenticated(),
+    );
+    merge_warning(&mut warning, extracted.warning.take());
 
     let content_bytes = extracted.content.len();
     Ok(FetchedNavigationDocument {
@@ -1405,6 +1418,7 @@ async fn extract_and_finalize_page_with_links(
             timing_ms: start.elapsed().as_millis() as u64,
             warning,
             resources: extracted.resources,
+            sections: extracted.section_matches,
             tools: extracted.tools,
             ui_gates: extracted.ui_gates,
         },
@@ -1438,6 +1452,22 @@ fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> Naviga
         }
     });
     links
+}
+
+fn sanitize_authenticated_extraction_warning(document: &mut extract::ExtractedDocument) {
+    if document.warning.is_some() {
+        document.warning =
+            Some("authenticated extraction completed with advisory warning".to_owned());
+    }
+}
+
+fn missing_resources_warning(missing_resources: &[String]) -> Option<String> {
+    (!missing_resources.is_empty()).then(|| {
+        format!(
+            "requested resource(s) not found in acquired representation: {}",
+            missing_resources.join(", ")
+        )
+    })
 }
 
 fn merge_warning(dst: &mut Option<String>, src: Option<String>) {
@@ -1707,6 +1737,19 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if path == "/digest.md" {
+                        let conditional = req
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
+                        let response = if conditional {
+                            "HTTP/1.1 304 Not Modified\r\nCache-Control: public, max-age=120\r\nETag: \"raw-digest\"\r\nConnection: close\r\n\r\n".to_owned()
+                        } else {
+                            let body = "# Forge source\n\nCommitted documentation.";
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nCache-Control: no-cache\r\nETag: \"raw-digest\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     let (status, ct, body): (&str, &str, &[u8]) = match path {
                         "/README.md" => (
                             "200 OK",
@@ -1751,6 +1794,8 @@ mod tests {
             timeout: Duration::from_secs(5),
             cef_timeout: Duration::from_secs(5),
             use_daemon: false,
+            allow_local_page_cache_for_tests: true,
+            no_web_bot_auth: true,
             ..Default::default()
         })
         .unwrap();
@@ -1760,6 +1805,56 @@ mod tests {
             render: RenderMode::Cronet,
             ..Default::default()
         };
+
+        let digest_candidate = RawSourceCandidate {
+            raw_url: url::Url::parse(&format!("{base}/digest.md")).unwrap(),
+            filename: "digest.md".to_string(),
+            kind: RawSourceKind::Markdown,
+        };
+        let fetch_digest = |options| {
+            try_fetch_raw_source(
+                &ctx,
+                effective.as_str(),
+                &effective,
+                &digest_candidate,
+                options,
+                None,
+                Instant::now(),
+                None,
+            )
+        };
+        let wrong_digest = FetchOptions {
+            expected_sha256: Some("0".repeat(64)),
+            ..opts.clone()
+        };
+        let right_digest = FetchOptions {
+            expected_sha256: Some(sha256_hex(b"# Forge source\n\nCommitted documentation.")),
+            ..opts.clone()
+        };
+        assert_eq!(
+            fetch_digest(&wrong_digest).await.unwrap_err().kind(),
+            "digest_mismatch"
+        );
+        assert_eq!(
+            crate::policy::page_cache::page_cache_stats(&state_dir).entries,
+            0
+        );
+        assert!(!fetch_digest(&right_digest).await.unwrap().unwrap().cached);
+        assert_eq!(
+            fetch_digest(&wrong_digest).await.unwrap_err().kind(),
+            "digest_mismatch"
+        );
+        // A mismatching 304 cannot make the stale entry fresh.
+        let cached = fetch_digest(&right_digest).await.unwrap().unwrap();
+        assert!(cached.cached);
+        assert_eq!(
+            cached.acquired_sha256,
+            right_digest.expected_sha256.as_deref().unwrap()
+        );
+        assert_eq!(
+            fetch_digest(&wrong_digest).await.unwrap_err().kind(),
+            "digest_mismatch"
+        );
 
         // 1. Markdown raw source succeeds with strategy == "raw_source".
         let md_cand = RawSourceCandidate {

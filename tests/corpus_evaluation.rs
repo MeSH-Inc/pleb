@@ -488,7 +488,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             include_links: v.include_links,
             max_bytes: v.max_bytes,
             focus: v.focus.clone(),
-            section: v.section.clone(),
+            sections: v.section.clone().into_iter().collect(),
             ..Default::default()
         };
         let doc = extract_document_parsed(
@@ -1033,7 +1033,7 @@ fn corpus_evaluation_scorecard() {
         let page2_pdf = rt.block_on(pleb::extract::pdf::extract_pdf_supervised(
             &pdf_bytes,
             &ExtractOptions {
-                section: Some("Page 2".to_string()),
+                sections: vec!["Page 2".to_string()],
                 ..Default::default()
             },
             Some(pleb_exe),

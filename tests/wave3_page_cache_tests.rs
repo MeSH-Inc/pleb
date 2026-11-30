@@ -121,7 +121,7 @@ async fn fresh_hit_serves_section_offset_focus_no_cache_bypasses_and_status_repo
         &FetchOptions {
             render: RenderMode::Cronet,
             extract: ExtractOptions {
-                section: Some("Architecture".to_string()),
+                sections: vec!["Architecture".to_string()],
                 ..Default::default()
             },
             ..Default::default()
@@ -249,7 +249,7 @@ async fn outline_and_section_share_a_cached_markdown_response() {
         &url,
         &FetchOptions {
             extract: ExtractOptions {
-                section: Some("Setup".into()),
+                sections: vec!["Setup".into()],
                 ..Default::default()
             },
             ..options
@@ -1211,7 +1211,7 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
         &FetchOptions {
             respect_robots: false,
             extract: ExtractOptions {
-                section: Some("Page 2".to_string()),
+                sections: vec!["Page 2".to_string()],
                 ..Default::default()
             },
             ..Default::default()

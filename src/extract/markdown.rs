@@ -288,11 +288,19 @@ pub(crate) fn advance_past_newline(text: &str, idx: usize) -> usize {
 }
 
 pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (String, bool, usize) {
+    let (content, truncated, next_offset, _) = truncate_markdown_with_source(md, max_bytes);
+    (content, truncated, next_offset)
+}
+
+pub(super) fn truncate_markdown_with_source(
+    md: &str,
+    max_bytes: usize,
+) -> (String, bool, usize, usize) {
     if md.len() <= max_bytes {
-        return (md.to_string(), false, md.len());
+        return (md.to_string(), false, md.len(), md.len());
     }
     if max_bytes == 0 {
-        return (String::new(), !md.is_empty(), 0);
+        return (String::new(), !md.is_empty(), 0, 0);
     }
 
     let suffix = if max_bytes <= TRUNCATED_SUFFIX.len() {
@@ -313,8 +321,8 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
         let reserve = 1 + fl + suffix.len();
         let fence_budget = max_bytes.saturating_sub(reserve);
         if candidate_cut <= open_line_end || fence_budget <= open_line_end {
-            let (out, trunc) = rewind_before_fence(md, open_start, max_bytes, suffix);
-            return (out, trunc, open_start);
+            let (out, source_bytes) = rewind_before_fence(md, open_start, max_bytes, suffix);
+            return (out, true, open_start, source_bytes);
         }
 
         let inner_cut = if suffix.is_empty() {
@@ -329,8 +337,8 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
         };
         let prefix = md[..inner_cut].trim_end_matches('\n');
         if prefix.len() < open_line_end.saturating_sub(1) || prefix.len() <= open_start {
-            let (out, trunc) = rewind_before_fence(md, open_start, max_bytes, suffix);
-            return (out, trunc, open_start);
+            let (out, source_bytes) = rewind_before_fence(md, open_start, max_bytes, suffix);
+            return (out, true, open_start, source_bytes);
         }
 
         let mut out = String::with_capacity(prefix.len() + 1 + fl + suffix.len());
@@ -344,7 +352,7 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
         out.push_str(suffix);
         debug_assert!(out.len() <= max_bytes);
         debug_assert!(open_fence_at(&out, out.len()).is_none());
-        return (out, true, advance_past_newline(md, inner_cut));
+        return (out, true, advance_past_newline(md, inner_cut), prefix.len());
     }
 
     let prefix = &md[..candidate_cut];
@@ -353,7 +361,12 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
     out.push_str(suffix);
     debug_assert!(out.len() <= max_bytes);
     debug_assert!(open_fence_at(&out, out.len()).is_none());
-    (out, true, advance_past_newline(md, candidate_cut))
+    (
+        out,
+        true,
+        advance_past_newline(md, candidate_cut),
+        prefix.len(),
+    )
 }
 
 fn rewind_before_fence(
@@ -361,22 +374,22 @@ fn rewind_before_fence(
     open_start: usize,
     max_bytes: usize,
     suffix: &str,
-) -> (String, bool) {
+) -> (String, usize) {
     let clean = md[..open_start].trim_end_matches(['\n', ' ']);
     if clean.is_empty() {
         if suffix.is_empty() {
-            return (String::new(), true);
+            return (String::new(), 0);
         }
         let trimmed_suffix = suffix.trim_start_matches('\n');
         let end = floor_char_boundary(trimmed_suffix, max_bytes);
-        return (trimmed_suffix[..end].to_string(), true);
+        return (trimmed_suffix[..end].to_string(), 0);
     }
     let mut out = String::with_capacity(clean.len() + suffix.len());
     out.push_str(clean);
     out.push_str(suffix);
     debug_assert!(out.len() <= max_bytes);
     debug_assert!(open_fence_at(&out, out.len()).is_none());
-    (out, true)
+    (out, clean.len())
 }
 
 /// Returns `Some((fence_char, fence_len, open_line_start, open_line_end))` if `cut`
