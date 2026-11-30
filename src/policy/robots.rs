@@ -144,17 +144,7 @@ impl RobotsCache {
         };
 
         let mut cache = self.entries.lock().ok()?;
-        if cache.len() >= MAX_HOSTS {
-            cache.retain(|_, e| e.fetched_at.elapsed() < TTL);
-        }
-        cache.insert(
-            cache_key,
-            CacheEntry {
-                body: robots_body.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-
+        cache_robots(&mut cache, cache_key, robots_body.clone(), Instant::now());
         Some(robots_body)
     }
 
@@ -182,6 +172,27 @@ impl RobotsCache {
                 .clone(),
         )
     }
+}
+
+fn cache_robots(
+    cache: &mut HashMap<String, CacheEntry>,
+    cache_key: String,
+    body: String,
+    fetched_at: Instant,
+) {
+    if cache.len() >= MAX_HOSTS {
+        cache.retain(|_, entry| fetched_at.saturating_duration_since(entry.fetched_at) < TTL);
+        if cache.len() >= MAX_HOSTS && !cache.contains_key(&cache_key) {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(key, entry)| (entry.fetched_at, *key))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
+        }
+    }
+    cache.insert(cache_key, CacheEntry { body, fetched_at });
 }
 
 fn origin_for_url(url: &str) -> Option<String> {
@@ -266,4 +277,35 @@ fn parse_crawl_delay(robots_body: &str) -> Option<Duration> {
     }
 
     specific_delay.or(wildcard_delay)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_robots_entries_are_bounded_across_distinct_hosts() {
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        for index in 0..=MAX_HOSTS {
+            cache_robots(
+                &mut cache,
+                format!("https://site-{index:03}.example"),
+                String::new(),
+                now + Duration::from_millis(index as u64),
+            );
+            assert!(cache.len() <= MAX_HOSTS);
+        }
+        assert_eq!(cache.len(), MAX_HOSTS);
+        assert!(!cache.contains_key("https://site-000.example"));
+        let retained = "https://site-001.example";
+        cache_robots(
+            &mut cache,
+            retained.into(),
+            "updated".into(),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(cache.len(), MAX_HOSTS);
+        assert_eq!(cache[retained].body, "updated");
+    }
 }

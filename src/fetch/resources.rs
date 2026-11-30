@@ -18,6 +18,14 @@ use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions,
 
 /// Formats the one-line `Resources:` summary with an action spelled for `surface`.
 pub fn format_resource_cue(resources: &[ResourceDescriptor], surface: Surface) -> Option<String> {
+    format_resource_cue_with_details(resources, surface, true)
+}
+
+pub fn format_resource_cue_with_details(
+    resources: &[ResourceDescriptor],
+    surface: Surface,
+    include_details: bool,
+) -> Option<String> {
     let kind_order = [
         (ResourceKind::Diagram, "diagram", "diagrams"),
         (ResourceKind::Transcript, "transcript", "transcripts"),
@@ -29,14 +37,18 @@ pub fn format_resource_cue(resources: &[ResourceDescriptor], surface: Surface) -
 
     let mut parts = Vec::new();
     for (kind, singular, plural) in kind_order {
-        let ids: Vec<&str> = resources
+        let matching = resources
             .iter()
-            .filter(|r| r.salience == ResourceSalience::High && r.kind == kind)
-            .map(|r| r.identifier.as_str())
-            .collect();
-        if !ids.is_empty() {
-            let word = if ids.len() == 1 { singular } else { plural };
-            parts.push(format!("{} {} ({})", ids.len(), word, ids.join(", ")));
+            .filter(|r| r.salience == ResourceSalience::High && r.kind == kind);
+        let count = matching.clone().count();
+        if count > 0 {
+            let word = if count == 1 { singular } else { plural };
+            let mut part = format!("{count} {word}");
+            if include_details {
+                let ids: Vec<_> = matching.map(|r| r.identifier.as_str()).collect();
+                part.push_str(&format!(" ({})", ids.join(", ")));
+            }
+            parts.push(part);
         }
     }
 
@@ -57,6 +69,19 @@ pub fn format_resource_cue(resources: &[ResourceDescriptor], surface: Surface) -
 }
 
 pub fn format_staged_resources_line(resources: &[ResourceDescriptor]) -> Option<String> {
+    format_staged_resources_line_with_details(resources, true)
+}
+
+pub fn format_staged_resources_line_with_details(
+    resources: &[ResourceDescriptor],
+    include_details: bool,
+) -> Option<String> {
+    if !include_details {
+        let count = resources.iter().filter(|r| r.staged_path.is_some()).count();
+        let noun = if count == 1 { "resource" } else { "resources" };
+        return (count > 0).then(|| format!("Staged: {count} {noun}"));
+    }
+
     let parts: Vec<String> = resources
         .iter()
         .filter_map(|r| {

@@ -715,6 +715,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         error: "404".into(),
     };
     let crawl = serialized(CrawlResult {
+        seed_final_origin: Some("https://example.com".into()),
         pages: vec![CrawlPage {
             url: FINAL_URL.into(),
             requested_url: Some(URL.into()),
@@ -747,13 +748,16 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         stop_reason: TraversalStopReason::AttemptLimitReached,
         timing_ms: 3,
     });
+    assert_eq!(crawl["seed_final_origin"], "https://example.com");
     let mut invalid_crawl = crawl.clone();
     invalid_crawl["pages"][0]["url"] = json!(123);
+    let mut invalid_seed_origin = crawl.clone();
+    invalid_seed_origin["seed_final_origin"] = json!(123);
     check_entry(
         "crawl",
         &operations["crawl"]["outputs"]["cli_json"],
-        &[crawl],
-        &[invalid_crawl],
+        &[without(&crawl, "seed_final_origin"), crawl],
+        &[invalid_crawl, invalid_seed_origin],
     );
 
     let map = serialized(MapResult {

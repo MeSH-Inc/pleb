@@ -132,6 +132,8 @@ The outer document emitted by `pleb schema` is a **contract catalog** (not itsel
 - **Ordering and stable IDs:** Filter `doc.resources` **after** DOM/YouTube indexing and permitted passive network-XHR merging, preserving original `r_<8hex>` URL-hash identifiers and descriptor order, and **before** cue formatting, manifest assembly, JSON serialization, and `--resources`/`--stage-resources` enrichment selection. Filtering does not alter inline Markdown images or rescued SVG text.
 - **Selection and zero-request rules:** Filtering itself performs zero network requests; paired with `resources: none|manifest`, it issues zero asset fetches. If `--stage-resources` names an ID or URL excluded by `resource_kinds`, it takes the existing missing-resource warning path and makes zero fetches for that token. Paired with `--metadata-only`, zero body fields are emitted while preserving `content_bytes`.
 
+Successful `--metadata-only` discovery arrays (`resources`, `tools`, and `ui_gates`) reflect the acquired document as a whole, independent of body projection. With `--storage-state`, diagnostics, stderr cues, and warnings remain redacted.
+
 ### 3.3 Representation Digest Precondition (`--expect-sha256` / `expected_sha256`)
 
 - Add `pub expected_sha256: Option<String>` on `FetchOptions` (`--expect-sha256 <64-hex>` on CLI `pleb fetch`; `expected_sha256` on MCP `pleb_fetch` single-URL and `requests[i]`).

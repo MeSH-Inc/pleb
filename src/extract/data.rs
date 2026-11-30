@@ -103,7 +103,7 @@ pub(super) struct BoundedWriter {
     buf: String,
     limit: usize,
     truncated: bool,
-    structural_truncated: bool,
+    omission_count: usize,
 }
 
 impl BoundedWriter {
@@ -112,20 +112,29 @@ impl BoundedWriter {
             buf: String::new(),
             limit,
             truncated: false,
-            structural_truncated: false,
+            omission_count: 0,
         }
     }
 
     pub(super) fn mark_truncated(&mut self) {
         self.truncated = true;
+        self.omission_count += 1;
     }
 
     fn mark_structural_truncation(&mut self) {
-        self.structural_truncated = true;
+        self.record_structural_omissions(1);
     }
 
-    fn any_truncated(&self) -> bool {
-        self.truncated || self.structural_truncated
+    pub(super) fn record_structural_omissions(&mut self, count: usize) {
+        self.omission_count += count;
+    }
+
+    pub(super) fn omission_count(&self) -> usize {
+        self.omission_count
+    }
+
+    pub(super) fn is_truncated(&self) -> bool {
+        self.omission_count > 0
     }
 
     pub(super) fn len(&self) -> usize {
@@ -146,6 +155,9 @@ impl BoundedWriter {
 
     fn push_str(&mut self, s: &str) -> bool {
         if self.truncated {
+            if !s.is_empty() {
+                self.mark_truncated();
+            }
             return false;
         }
         let rem = self.limit.saturating_sub(self.buf.len());
@@ -155,16 +167,25 @@ impl BoundedWriter {
         } else {
             let cut = floor_char_boundary(s, rem);
             self.buf.push_str(&s[..cut]);
-            self.truncated = true;
+            self.mark_truncated();
             false
         }
     }
 
     pub(super) fn push_complete_line(&mut self, line: &str) {
         if line.len() >= self.limit.saturating_sub(self.buf.len()) {
-            self.truncated = true;
+            self.mark_truncated();
         } else {
             self.push_line(line);
+        }
+    }
+
+    pub(super) fn push_complete(&mut self, prefix: &str, line: &str) {
+        if self.truncated || prefix.len() + line.len() > self.limit.saturating_sub(self.buf.len()) {
+            self.mark_truncated();
+        } else {
+            self.buf.push_str(prefix);
+            self.buf.push_str(line);
         }
     }
 
@@ -907,7 +928,7 @@ fn project_json(
         };
         let mut writer = BoundedWriter::new(limit);
         let (selection, references_warning) = api.render(&mut writer, options, selection);
-        let truncated = writer.any_truncated() || input_too_large;
+        let truncated = writer.is_truncated() || input_too_large;
         let output_warning =
             data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
         let warning = match (output_warning, references_warning) {
@@ -997,7 +1018,7 @@ fn project_json(
         }
     }
 
-    let truncated = w.any_truncated() || input_too_large;
+    let truncated = w.is_truncated() || input_too_large;
     ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
         .with_warning(data_warning(
             DataFormat::Json,
@@ -1074,7 +1095,7 @@ fn project_ndjson(
         w.push_line(&note);
     }
 
-    let truncated = w.any_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
+    let truncated = w.is_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
     ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
         data_warning(
             DataFormat::Ndjson,
@@ -1239,7 +1260,7 @@ fn project_delimited(
         write_text_table(&mut w, &headers, &rows, total_rows);
     }
 
-    let truncated = w.any_truncated()
+    let truncated = w.is_truncated()
         || input_too_large
         || total_rows > MAX_DATA_TABLE_ROWS
         || dropped_extra_cols

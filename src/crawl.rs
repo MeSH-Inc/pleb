@@ -173,6 +173,8 @@ pub struct CrawlFailure {
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlResult {
     pub pages: Vec<CrawlPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_final_origin: Option<String>,
     #[serde(skip)]
     pub extract_mode: ExtractMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -369,6 +371,7 @@ fn empty_crawl_result(
 ) -> CrawlResult {
     CrawlResult {
         pages: Vec::new(),
+        seed_final_origin: None,
         extract_mode,
         failed_pages: Vec::new(),
         document_leaves: Vec::new(),
@@ -470,7 +473,7 @@ pub async fn crawl(
     visited.insert(seed_final_norm.clone());
 
     let policy = DiscoveryPolicy {
-        origin,
+        origin: origin.clone(),
         authorized_seed_origin: authorized_seed_origin.as_ref(),
         path_filter: options.path_filter.as_deref(),
     };
@@ -696,6 +699,7 @@ pub async fn crawl(
 
     Ok(CrawlResult {
         pages,
+        seed_final_origin: Some(origin),
         extract_mode: options.extract_mode,
         failed_pages,
         document_leaves: leaves.leaves,

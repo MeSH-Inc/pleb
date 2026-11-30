@@ -171,6 +171,13 @@ pub enum PageCacheLookup {
     Stale(CachedPageEntry),
 }
 
+#[derive(Debug)]
+pub enum Refresh304Outcome {
+    Refreshed(Box<CachedPageEntry>),
+    AdmissionDeclined,
+    Unusable,
+}
+
 #[derive(Debug, Clone)]
 pub struct PageCacheStoreInput {
     pub request_url: String,
@@ -598,6 +605,28 @@ impl PageCache {
         self.lookup_with_generation(key_hex, now_unix).0
     }
 
+    pub fn can_admit_store(
+        &self,
+        status_code: u16,
+        content_outcome: ContentOutcome,
+        body_len: usize,
+        evidence: &HttpCacheEvidence,
+        now_unix: u64,
+    ) -> bool {
+        status_code == 200
+            && (body_len as u64) < self.max_total_bytes
+            && evaluate_admission_expiry(
+                evidence,
+                status_code,
+                content_outcome,
+                body_len,
+                evidence.etag.as_deref(),
+                evidence.last_modified.as_deref(),
+                now_unix,
+            )
+            .is_some()
+    }
+
     /// Admit and atomically store a new HTTP `200` page record if Phase B passes,
     /// the cache generation has not been bumped by `pleb session clear`, and (when
     /// replacing a stale entry) the on-disk record revision still matches `expected_revision`.
@@ -610,7 +639,29 @@ impl PageCache {
         evidence: &HttpCacheEvidence,
         now_unix: u64,
     ) -> Result<bool> {
-        if !is_valid_key_hex(key_hex) {
+        self.store_with_digest(
+            expected_gen,
+            expected_revision,
+            key_hex,
+            input,
+            evidence,
+            now_unix,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_with_digest(
+        &self,
+        expected_gen: u64,
+        expected_revision: Option<u64>,
+        key_hex: &str,
+        input: &PageCacheStoreInput,
+        evidence: &HttpCacheEvidence,
+        now_unix: u64,
+        body_sha256: Option<&str>,
+    ) -> Result<bool> {
+        if !is_valid_key_hex(key_hex) || input.status_code != 200 {
             return Ok(false);
         }
         let Some(expires_at_unix) = evaluate_admission_expiry(
@@ -646,7 +697,7 @@ impl PageCache {
             stored_at_unix: now_unix,
             expires_at_unix,
             body_len: input.body.len(),
-            body_sha256: sha256_hex(&input.body),
+            body_sha256: body_sha256.map_or_else(|| sha256_hex(&input.body), str::to_owned),
         };
         let encoded = encode_record(&header, &input.body)?;
         if encoded.len() as u64 > self.max_total_bytes {
@@ -694,17 +745,20 @@ impl PageCache {
         evidence_304: &HttpCacheEvidence,
         now_unix: u64,
     ) -> Result<Option<CachedPageEntry>> {
-        self.refresh_on_304_with_admission(
+        match self.refresh_on_304_with_admission(
             expected_gen,
             key_hex,
             stale,
             evidence_304,
             now_unix,
             true,
-        )
+        )? {
+            Refresh304Outcome::Refreshed(entry) => Ok(Some(*entry)),
+            Refresh304Outcome::AdmissionDeclined | Refresh304Outcome::Unusable => Ok(None),
+        }
     }
 
-    pub(crate) fn refresh_on_304_with_admission(
+    pub fn refresh_on_304_with_admission(
         &self,
         expected_gen: u64,
         key_hex: &str,
@@ -712,9 +766,9 @@ impl PageCache {
         evidence_304: &HttpCacheEvidence,
         now_unix: u64,
         allow_refresh: bool,
-    ) -> Result<Option<CachedPageEntry>> {
+    ) -> Result<Refresh304Outcome> {
         if !is_valid_key_hex(key_hex) {
-            return Ok(None);
+            return Ok(Refresh304Outcome::Unusable);
         }
         let has_new_freshness = !evidence_304.cache_control.is_empty()
             || evidence_304.expires.is_some()
@@ -731,11 +785,28 @@ impl PageCache {
             now_unix,
         ) else {
             let _ = self.evict_if_matches(expected_gen, key_hex, stale.revision);
-            return Ok(None);
+            return Ok(Refresh304Outcome::Unusable);
         };
-        // A failed representation precondition still honors revocation in the 304.
+        ensure_private_dir(&self.state_dir)?;
+        let _lock = acquire_private_lock(&self.lock_path())?;
+        if read_generation_file(&self.gen_path()) != expected_gen {
+            return Ok(Refresh304Outcome::Unusable);
+        }
+        let dir = self.cache_dir();
+        if !dir.exists() {
+            return Ok(Refresh304Outcome::Unusable);
+        }
+        let filename = Self::entry_filename(key_hex);
+        let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
+            Ok(Some((entry, _))) => entry,
+            _ => return Ok(Refresh304Outcome::Unusable),
+        };
+        if current.revision != stale.revision {
+            return Ok(Refresh304Outcome::Unusable);
+        }
+
         if !allow_refresh {
-            return Ok(None);
+            return Ok(Refresh304Outcome::AdmissionDeclined);
         }
         let expires_at_unix = if has_new_freshness {
             raw_expires_at_unix
@@ -792,25 +863,7 @@ impl PageCache {
         };
         let encoded = encode_record(&header, &refreshed.body)?;
         if encoded.len() as u64 > self.max_total_bytes {
-            return Ok(None);
-        }
-
-        ensure_private_dir(&self.state_dir)?;
-        let _lock = acquire_private_lock(&self.lock_path())?;
-        if read_generation_file(&self.gen_path()) != expected_gen {
-            return Ok(None);
-        }
-        let dir = self.cache_dir();
-        if !dir.exists() {
-            return Ok(None);
-        }
-        let filename = Self::entry_filename(key_hex);
-        let current = match read_verified_record_anchored(&dir, &filename, key_hex, false) {
-            Ok(Some((entry, _))) => entry,
-            _ => return Ok(None),
-        };
-        if current.revision != stale.revision {
-            return Ok(None);
+            return Ok(Refresh304Outcome::Unusable);
         }
 
         reserve_lru_budget_anchored(
@@ -821,7 +874,7 @@ impl PageCache {
             &filename,
         )?;
         write_record_atomic_anchored(&dir, &filename, &encoded)?;
-        Ok(Some(refreshed))
+        Ok(Refresh304Outcome::Refreshed(Box::new(refreshed)))
     }
 
     /// Evict a cached entry only if both generation and record revision still match.

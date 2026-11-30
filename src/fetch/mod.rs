@@ -7,7 +7,10 @@ pub use batch::{
     parse_batch_stdin, BatchFetchOptions, BatchItemFailure, BatchItemResult, BatchItemSuccess,
     BatchRequest, BatchSummary,
 };
-pub use resources::{format_resource_cue, format_staged_resources_line};
+pub use resources::{
+    format_resource_cue, format_resource_cue_with_details, format_staged_resources_line,
+    format_staged_resources_line_with_details,
+};
 
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
@@ -485,14 +488,14 @@ pub struct FetchMetadataOutput<'a> {
     content_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warning: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    resources: Vec<crate::extract::ResourceDescriptor>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    resources: &'a [extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     sections: &'a [crate::extract::SectionMatch],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<crate::extract::WebMcpToolDescriptor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    ui_gates: Vec<crate::extract::UiGateDescriptor>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [extract::WebMcpToolDescriptor],
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    ui_gates: &'a [extract::UiGateDescriptor],
 }
 
 impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
@@ -514,10 +517,10 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             timing_ms: res.timing_ms,
             content_bytes: res.content_bytes,
             warning: res.warning.as_deref(),
-            resources: res.resources.clone(),
+            resources: &res.resources,
             sections: &res.sections,
-            tools: res.tools.clone(),
-            ui_gates: res.ui_gates.clone(),
+            tools: &res.tools,
+            ui_gates: &res.ui_gates,
         }
     }
 }
@@ -592,6 +595,7 @@ pub(super) struct PendingPdfCacheCommit {
 
 struct AcquiredPage {
     pub(super) body: Vec<u8>,
+    pub(super) acquired_sha256: Option<String>,
     pub(super) final_url: String,
     pub(super) extract_base_url: Option<url::Url>,
     pub(super) status_code: u16,
@@ -1123,7 +1127,10 @@ async fn extract_and_finalize_page_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let acquired_sha256 = acquired_digest(&page.body, options.expected_sha256.as_deref())?;
+    let acquired_sha256 = match page.acquired_sha256.take() {
+        Some(digest) => digest,
+        None => acquired_digest(&page.body, options.expected_sha256.as_deref())?,
+    };
     let representation_url = page
         .extract_base_url
         .as_ref()
@@ -1168,7 +1175,7 @@ async fn extract_and_finalize_page_with_links(
         if let Some(ref commit) = page.pending_pdf_cache {
             let stored = if pdf_res.content_outcome == ContentOutcome::Complete {
                 ctx.page_cache
-                    .store(
+                    .store_with_digest(
                         commit.cache_gen,
                         commit.stale_revision,
                         &commit.key_hex,
@@ -1185,6 +1192,7 @@ async fn extract_and_finalize_page_with_links(
                         },
                         &commit.evidence,
                         crate::policy::page_cache::now_unix_secs(),
+                        Some(&acquired_sha256),
                     )
                     .unwrap_or(false)
             } else {
@@ -1382,7 +1390,10 @@ async fn extract_and_finalize_page_with_links(
             options,
         )
         .await?;
-        merge_warning(&mut warning, missing_resources_warning(&missing_resources));
+        merge_warning(
+            &mut warning,
+            missing_resources_warning(&missing_resources, ctx.is_authenticated()),
+        );
     }
 
     let append_tools_manifest = options.tools == ToolPolicy::Manifest;
@@ -1462,7 +1473,15 @@ fn sanitize_authenticated_extraction_warning(document: &mut extract::ExtractedDo
     }
 }
 
-fn missing_resources_warning(missing_resources: &[String]) -> Option<String> {
+fn missing_resources_warning(missing_resources: &[String], authenticated: bool) -> Option<String> {
+    if authenticated {
+        return (!missing_resources.is_empty()).then(|| {
+            format!(
+                "{} requested resource(s) not found in acquired representation",
+                missing_resources.len()
+            )
+        });
+    }
     (!missing_resources.is_empty()).then(|| {
         format!(
             "requested resource(s) not found in acquired representation: {}",
@@ -1713,6 +1732,19 @@ mod tests {
         assert!(matches!(mapped, FetchError::Transport(_)));
     }
 
+    #[test]
+    fn authenticated_missing_resource_warning_omits_requested_tokens() {
+        let missing = vec!["https://example.com/private/manual.pdf?token=secret".to_owned()];
+        assert_eq!(
+            missing_resources_warning(&missing, true).as_deref(),
+            Some("1 requested resource(s) not found in acquired representation")
+        );
+        assert!(missing_resources_warning(&missing, false)
+            .unwrap()
+            .ends_with(&missing[0]));
+        assert_eq!(missing_resources_warning(&[], true), None);
+    }
+
     #[tokio::test]
     async fn try_fetch_raw_source_handles_markdown_code_404_and_binary_fallback() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1738,6 +1770,24 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if path == "/replacement.md" {
+                        let conditional = req
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
+                        let (body, cache_headers) = if conditional {
+                            ("# Replacement forge content", "Cache-Control: no-store\r\n")
+                        } else {
+                            (
+                                "# Original forge content",
+                                "Cache-Control: no-cache\r\nETag: \"raw-replacement\"\r\n",
+                            )
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\n{cache_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        return;
+                    }
                     if path == "/digest.md" {
                         let conditional = req
                             .lines()
@@ -1786,10 +1836,11 @@ mod tests {
             }
         });
 
-        let state_dir =
-            std::path::PathBuf::from(format!("/tmp/pleb-t-{}-rawsrc", std::process::id()));
+        let state_dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-511", std::process::id()));
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
         let _ = std::fs::remove_dir_all(&state_dir);
-        std::fs::create_dir_all(&state_dir).unwrap();
+        crate::context::ensure_private_dir(&state_dir).unwrap();
         let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
             state_dir: state_dir.clone(),
             timeout: Duration::from_secs(5),
@@ -1855,6 +1906,42 @@ mod tests {
         assert_eq!(
             fetch_digest(&wrong_digest).await.unwrap_err().kind(),
             "digest_mismatch"
+        );
+
+        let replacement_candidate = RawSourceCandidate {
+            raw_url: url::Url::parse(&format!("{base}/replacement.md")).unwrap(),
+            filename: "replacement.md".to_owned(),
+            kind: RawSourceKind::Markdown,
+        };
+        let original_digest = FetchOptions {
+            expected_sha256: Some(sha256_hex(b"# Original forge content")),
+            ..opts.clone()
+        };
+        let fetch_replacement = || {
+            try_fetch_raw_source(
+                &ctx,
+                effective.as_str(),
+                &effective,
+                &replacement_candidate,
+                &original_digest,
+                None,
+                Instant::now(),
+                None,
+            )
+        };
+        let entries_before = crate::policy::page_cache::page_cache_stats(&state_dir).entries;
+        fetch_replacement().await.unwrap().unwrap();
+        assert_eq!(
+            crate::policy::page_cache::page_cache_stats(&state_dir).entries,
+            entries_before + 1
+        );
+        assert!(matches!(
+            fetch_replacement().await,
+            Err(FetchError::DigestMismatch { actual, .. }) if actual == sha256_hex(b"# Replacement forge content")
+        ));
+        assert_eq!(
+            crate::policy::page_cache::page_cache_stats(&state_dir).entries,
+            entries_before
         );
 
         // 1. Markdown raw source succeeds with strategy == "raw_source".

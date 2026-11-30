@@ -27,12 +27,13 @@ pub use resources::{
     ResourceSalience,
 };
 pub use ui_gates::{
-    format_ui_gates_cue, reconcile_revealed_gates, ui_gate_identifier, UiGateDescriptor,
-    UiGateKind, UiGatePresence,
+    format_ui_gates_cue, format_ui_gates_cue_with_details, reconcile_revealed_gates,
+    ui_gate_identifier, UiGateDescriptor, UiGateKind, UiGatePresence,
 };
 pub use webmcp::{
-    format_webmcp_cue, format_webmcp_manifest_markdown, merge_webmcp_tools, sanitize_webmcp_tool,
-    WebMcpToolAnnotations, WebMcpToolDescriptor, WebMcpToolSource,
+    format_webmcp_cue, format_webmcp_cue_with_details, format_webmcp_manifest_markdown,
+    merge_webmcp_tools, sanitize_webmcp_tool, WebMcpToolAnnotations, WebMcpToolDescriptor,
+    WebMcpToolSource,
 };
 
 use anyhow::{bail, Result};
@@ -342,8 +343,11 @@ pub fn wrap_raw_code_document(
     code: &str,
     language: Option<&str>,
     options: &ExtractOptions,
-) -> ExtractedDocument {
-    raw_code_draft(filename, code, language, options).finalize(options, false, false)
+) -> anyhow::Result<ExtractedDocument> {
+    options
+        .validate_projection(false)
+        .map_err(anyhow::Error::msg)?;
+    Ok(raw_code_draft(filename, code, language, options).finalize(options, false, false))
 }
 
 pub(crate) fn raw_code_draft(
@@ -810,7 +814,10 @@ pub fn finalize_extracted_document(
     options: &ExtractOptions,
     append_resources_manifest: bool,
     append_tools_manifest: bool,
-) {
+) -> anyhow::Result<()> {
+    options
+        .validate_projection(false)
+        .map_err(anyhow::Error::msg)?;
     finalize_document(
         doc,
         options,
@@ -819,6 +826,7 @@ pub fn finalize_extracted_document(
         AppliedSelection::None,
         false,
     );
+    Ok(())
 }
 
 fn finalize_document(
@@ -1189,47 +1197,42 @@ pub(crate) fn apply_projection_or_slice(
             }
         }
         Some(max) if options.format == OutputFormat::Markdown => {
-            if let Some(fp) = fence_prefix {
-                if max > fp.len() + 1 {
-                    let prefixed = format!("{fp}{rem}");
-                    let (out, trunc, consumed_prefixed) =
-                        markdown::truncate_markdown_with_offset(&prefixed, max);
-                    let consumed_orig = consumed_prefixed.saturating_sub(fp.len());
-                    let next_offset =
-                        (trunc && consumed_orig > 0 && start + consumed_orig < working_str.len())
-                            .then_some(start + consumed_orig);
-                    return ProjectionResult {
-                        content: out,
-                        truncated: trunc,
-                        next_offset,
-                        slice_origin: SliceOrigin {
-                            start_offset: start,
-                            prefix_bytes: fp.len(),
-                            source_bytes: consumed_orig,
-                        },
-                        warning: None,
-                    };
-                }
-            }
-            let (out, trunc, consumed) = markdown::truncate_markdown_with_offset(rem, max);
-            let next_offset = (trunc && consumed > 0 && start + consumed < working_str.len())
-                .then_some(start + consumed);
+            let (out, trunc, resume, delivered, prefix_bytes) = if let Some(fp) = fence_prefix {
+                let prefixed = format!("{fp}{rem}");
+                let (out, trunc, resume, delivered) =
+                    markdown::truncate_markdown_with_source(&prefixed, max);
+                (
+                    out,
+                    trunc,
+                    resume.saturating_sub(fp.len()),
+                    delivered.saturating_sub(fp.len()),
+                    delivered.min(fp.len()),
+                )
+            } else {
+                let (out, trunc, resume, delivered) =
+                    markdown::truncate_markdown_with_source(rem, max);
+                (out, trunc, resume, delivered, 0)
+            };
+            let next_offset =
+                (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
+                    .then_some(start + resume);
             ProjectionResult {
                 content: out,
                 truncated: trunc,
                 next_offset,
                 slice_origin: SliceOrigin {
                     start_offset: start,
-                    prefix_bytes: 0,
-                    source_bytes: consumed,
+                    prefix_bytes,
+                    source_bytes: delivered,
                 },
                 warning: None,
             }
         }
         Some(max) => {
-            let (out, trunc, consumed) = truncate_utf8_with_offset(rem, max);
-            let next_offset = (trunc && consumed > 0 && start + consumed < working_str.len())
-                .then_some(start + consumed);
+            let (out, trunc, resume, delivered) = truncate_utf8_with_source(rem, max);
+            let next_offset =
+                (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
+                    .then_some(start + resume);
             ProjectionResult {
                 content: out,
                 truncated: trunc,
@@ -1237,7 +1240,7 @@ pub(crate) fn apply_projection_or_slice(
                 slice_origin: SliceOrigin {
                     start_offset: start,
                     prefix_bytes: 0,
-                    source_bytes: consumed,
+                    source_bytes: delivered,
                 },
                 warning: None,
             }
@@ -1251,11 +1254,16 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
 }
 
 pub(crate) fn truncate_utf8_with_offset(text: &str, max_bytes: usize) -> (String, bool, usize) {
+    let (out, truncated, resume, _) = truncate_utf8_with_source(text, max_bytes);
+    (out, truncated, resume)
+}
+
+fn truncate_utf8_with_source(text: &str, max_bytes: usize) -> (String, bool, usize, usize) {
     if text.len() <= max_bytes {
-        return (text.to_string(), false, text.len());
+        return (text.to_string(), false, text.len(), text.len());
     }
     if max_bytes == 0 {
-        return (String::new(), !text.is_empty(), 0);
+        return (String::new(), !text.is_empty(), 0, 0);
     }
 
     if max_bytes <= TRUNCATED_SUFFIX.len() {
@@ -1264,6 +1272,7 @@ pub(crate) fn truncate_utf8_with_offset(text: &str, max_bytes: usize) -> (String
             text[..end].to_string(),
             true,
             markdown::advance_past_newline(text, end),
+            end,
         );
     }
 
@@ -1272,7 +1281,7 @@ pub(crate) fn truncate_utf8_with_offset(text: &str, max_bytes: usize) -> (String
     let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
     out.push_str(&text[..end]);
     out.push_str(TRUNCATED_SUFFIX);
-    (out, true, markdown::advance_past_newline(text, end))
+    (out, true, markdown::advance_past_newline(text, end), end)
 }
 
 pub(crate) fn choose_boundary_cut(text: &str, limit: usize) -> usize {

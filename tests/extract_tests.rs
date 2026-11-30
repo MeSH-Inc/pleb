@@ -850,7 +850,8 @@ fn wrap_raw_code_document_escapes_backtick_fences_and_handles_formats() {
         code_with_ticks,
         Some("rust"),
         &ExtractOptions::default(),
-    );
+    )
+    .unwrap();
     assert_eq!(md_doc.title.as_deref(), Some("example.rs"));
     assert!(md_doc.content.starts_with("# example.rs\n\n````rust\n"));
     assert!(md_doc.content.ends_with("\n````"));
@@ -865,7 +866,8 @@ fn wrap_raw_code_document_escapes_backtick_fences_and_handles_formats() {
             max_bytes: Some(50),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert!(trunc_md.truncated);
     assert!(trunc_md.content.len() <= 50);
     assert!(open_fence_at(&trunc_md.content, trunc_md.content.len()).is_none());
@@ -879,7 +881,8 @@ fn wrap_raw_code_document_escapes_backtick_fences_and_handles_formats() {
             format: OutputFormat::Text,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert_eq!(txt_doc.title.as_deref(), Some("example.rs"));
     assert_eq!(txt_doc.content, code_with_ticks);
 }
@@ -1143,7 +1146,8 @@ fn adversarial_m3_base_hijack_unclosed_frontmatter_five_tick_fence_and_feed_cap(
         four_tick_code,
         Some("markdown"),
         &ExtractOptions::default(),
-    );
+    )
+    .unwrap();
     assert!(
         wrapped.content.contains("`````markdown\n"),
         "expected 5-backtick outer fence: {}",
@@ -2800,7 +2804,7 @@ fn concealed_unicode_is_stripped_from_every_cleaned_content_type() {
     }
     let code = format!("fn main() {{}} // {hidden}\n");
     let wrapped =
-        wrap_raw_code_document("main.rs", &code, Some("rust"), &ExtractOptions::default());
+        wrap_raw_code_document("main.rs", &code, Some("rust"), &ExtractOptions::default()).unwrap();
     assert!(!wrapped.content.chars().any(is_hidden));
 }
 
@@ -4555,7 +4559,7 @@ fn assembled_resource_manifest_follows_concealed_unicode_policy() {
             ..Default::default()
         };
         let mut doc = extract_document(body, &url, Some("text/html"), &options).unwrap();
-        finalize_extracted_document(&mut doc, &options, true, false);
+        finalize_extracted_document(&mut doc, &options, true, false).unwrap();
         let (_, manifest) = doc.content.split_once("## Linked Resources").unwrap();
         let expected_label = if mode == ExtractMode::Clean {
             "Reference"
@@ -5078,4 +5082,138 @@ fn resource_kind_filter_preserves_identifiers_order_and_inline_images() {
         .resources
         .iter()
         .all(|resource| resource.identifier == resource_identifier(&resource.url)));
+}
+
+#[test]
+fn fence_only_slice_does_not_offer_continuation() {
+    for (source, offset) in [
+        ("\n\n```rust\nfn main() {}\n```", 0),
+        (
+            "```rust\n// earlier line\nfn main() {}\n```",
+            "```rust\n// earlier line\n".len(),
+        ),
+    ] {
+        let mut document = pleb::extract::ExtractedDocument {
+            content: source.to_owned(),
+            ..Default::default()
+        };
+        finalize_extracted_document(
+            &mut document,
+            &ExtractOptions {
+                max_bytes: Some(22),
+                offset,
+                ..Default::default()
+            },
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(document.content, "[... truncated]");
+        assert!(document.truncated);
+        assert_eq!(document.next_offset, None);
+        assert_eq!(document.slice_origin.start_offset, offset);
+        assert_eq!(document.slice_origin.source_bytes, 0);
+        assert_eq!(document.slice_origin.prefix_bytes, 0);
+    }
+}
+
+#[test]
+fn text_slice_excludes_skipped_newline_from_delivered_bytes() {
+    let options = ExtractOptions {
+        format: OutputFormat::Text,
+        ..Default::default()
+    };
+    let mut document = pleb::extract::ExtractedDocument {
+        content: "abcdef\nremaining line".to_owned(),
+        ..Default::default()
+    };
+    finalize_extracted_document(
+        &mut document,
+        &ExtractOptions {
+            max_bytes: Some(6),
+            ..options
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(document.content, "abcdef");
+    assert!(document.truncated);
+    assert_eq!(document.next_offset, Some(7));
+    assert_eq!(document.slice_origin.source_bytes, 6);
+}
+
+#[test]
+fn openapi_empty_operation_fits_without_unused_blank_lines() {
+    let url = Url::parse("https://example.com/openapi.json").unwrap();
+    for max_bytes in [9, 12] {
+        let document = extract_document(
+            r#"{"openapi":"3.1.0","paths":{"/a":{"get":{}}}}"#,
+            &url,
+            Some("application/json"),
+            &ExtractOptions {
+                sections: vec!["GET /a".into(), "Missing".into()],
+                max_bytes: Some(max_bytes),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(document.content, "## GET /a");
+        assert!(!document.truncated);
+        let operation = &document.section_matches[0];
+        assert!(operation.matched);
+        assert!(!operation.truncated);
+        assert_eq!(operation.content_bytes, 9);
+        assert!(!document.section_matches[1].matched);
+    }
+}
+
+#[test]
+fn openapi_clipping_marks_only_the_affected_section() {
+    let url = Url::parse("https://example.com/openapi.json").unwrap();
+    let body = serde_json::json!({
+        "openapi": "3.1.0",
+        "paths": {
+            "/a": {"get": {"description": "x".repeat(400)}},
+            "/b": {"get": {"summary": "A complete operation"}}
+        }
+    });
+    let document = extract_document(
+        &body.to_string(),
+        &url,
+        Some("application/json"),
+        &ExtractOptions {
+            sections: vec!["GET /a".into(), "GET /b".into()],
+            max_bytes: Some(1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(document.truncated);
+    assert!(document.content.contains(&format!("{}…", "x".repeat(320))));
+    assert!(document.section_matches[0].truncated);
+    assert!(!document.section_matches[1].truncated);
+    assert!(document.section_matches[1].content_bytes > 9);
+}
+
+#[test]
+fn raw_code_and_finalization_reject_seventeen_selectors() {
+    let options = ExtractOptions {
+        sections: vec!["Private heading".into(); 17],
+        ..Default::default()
+    };
+    let url = Url::parse("https://example.com/code.md").unwrap();
+    let mut document = extract_document(
+        "# Private heading",
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let error = finalize_extracted_document(&mut document, &options, false, false).unwrap_err();
+    assert!(error.to_string().contains("at most 16 section selectors"));
+    assert_eq!(document.content, "# Private heading");
+    let error =
+        wrap_raw_code_document("main.rs", "fn main() {}", Some("rust"), &options).unwrap_err();
+    assert!(error.to_string().contains("at most 16 section selectors"));
 }

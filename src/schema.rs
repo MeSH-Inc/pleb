@@ -657,6 +657,7 @@ fn output_definitions() -> Value {
         "omitted_document_leaves": positive_count, "sitemaps_fetched": positive_count,
     });
     let mut crawl_optional = traversal_optional.clone();
+    crawl_optional["seed_final_origin"] = string.clone();
     crawl_optional["remaining_frontier"] = positive_count.clone();
     let mut map_optional = traversal_optional;
     map_optional["seed_final_origin"] = string.clone();

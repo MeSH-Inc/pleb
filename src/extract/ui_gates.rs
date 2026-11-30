@@ -166,6 +166,15 @@ pub fn format_ui_gates_cue(
     allow_expand_hint: bool,
     surface: super::Surface,
 ) -> Option<String> {
+    format_ui_gates_cue_with_details(gates, allow_expand_hint, surface, true)
+}
+
+pub fn format_ui_gates_cue_with_details(
+    gates: &[UiGateDescriptor],
+    allow_expand_hint: bool,
+    surface: super::Surface,
+    include_details: bool,
+) -> Option<String> {
     if gates.is_empty() {
         return None;
     }
@@ -200,7 +209,7 @@ pub fn format_ui_gates_cue(
                     .iter()
                     .chain(gate.unmounted_labels.iter())
                 {
-                    if visible_labels.len() < MAX_CUE_LABELS {
+                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
                         if let Some(clean) = sanitize_cue_label(label) {
                             visible_labels.push(format!("\"{clean}\""));
                         }
@@ -227,7 +236,7 @@ pub fn format_ui_gates_cue(
                     .iter()
                     .chain(gate.unmounted_labels.iter())
                 {
-                    if visible_labels.len() < MAX_CUE_LABELS {
+                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
                         if let Some(clean) = sanitize_cue_label(label) {
                             visible_labels.push(format!("\"{clean}\""));
                         }
@@ -237,7 +246,7 @@ pub fn format_ui_gates_cue(
             UiGateKind::Pagination => {
                 pagination_count += gate.gated_count;
                 for label in &gate.unmounted_labels {
-                    if visible_labels.len() < MAX_CUE_LABELS {
+                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
                         if let Some(clean) = sanitize_cue_label(label) {
                             visible_labels.push(format!("\"{clean}\""));
                         }

@@ -728,6 +728,14 @@ pub fn format_webmcp_cue(
     tools: &[WebMcpToolDescriptor],
     surface: super::Surface,
 ) -> Option<String> {
+    format_webmcp_cue_with_details(tools, surface, true)
+}
+
+pub fn format_webmcp_cue_with_details(
+    tools: &[WebMcpToolDescriptor],
+    surface: super::Surface,
+    include_details: bool,
+) -> Option<String> {
     if tools.is_empty() {
         return None;
     }
@@ -740,6 +748,9 @@ pub fn format_webmcp_cue(
         }
     };
     let noun = if tools.len() == 1 { "tool" } else { "tools" };
+    if !include_details {
+        return Some(format!("Tools: {} WebMCP {noun} — {hint}", tools.len()));
+    }
     let mut names: Vec<String> = tools
         .iter()
         .take(MAX_CUE_TOOL_NAMES)

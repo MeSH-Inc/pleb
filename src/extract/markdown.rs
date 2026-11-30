@@ -292,6 +292,8 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
     (content, truncated, next_offset)
 }
 
+/// Returns content, truncation, the next source position, and source bytes copied into the output.
+/// The next position can skip a newline or rewind to a fence, and the output can add a fence or suffix.
 pub(super) fn truncate_markdown_with_source(
     md: &str,
     max_bytes: usize,

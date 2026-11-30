@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::rules::parent_domain;
 use crate::context::{acquire_private_lock, write_private_file_atomic};
 
+const MAX_SITE_CACHE_HOSTS: usize = 512;
 const STRATEGY_TTL_SECS: u64 = 7 * 24 * 3600;
 const TIMEOUT_TTL_SECS: u64 = 24 * 3600;
 const DISK_REFRESH_INTERVAL_SECS: u64 = 3600;
@@ -35,7 +36,7 @@ impl SiteCache {
     }
 
     pub fn load(path: PathBuf) -> Self {
-        let entries = match read_cache_map(&path) {
+        let mut entries = match read_cache_map(&path) {
             Ok(map) => map,
             Err(CacheReadError::Corrupt(err)) => {
                 tracing::warn!(
@@ -50,6 +51,7 @@ impl SiteCache {
                 HashMap::new()
             }
         };
+        bound_hosts(&mut entries);
         Self {
             path: Some(path),
             entries: Mutex::new(entries),
@@ -139,6 +141,7 @@ impl SiteCache {
         entry.updated_at_epoch_secs = now_secs;
         entry.strategy = strategy.to_string();
 
+        bound_hosts(&mut merged);
         if let Err(err) = save_atomic(path, &merged) {
             tracing::warn!("failed to save site cache {}: {}", path.display(), err);
         }
@@ -164,6 +167,24 @@ impl SiteCache {
         }
         drop(lock_file);
         Ok(())
+    }
+}
+
+fn bound_hosts(entries: &mut HashMap<String, SiteCacheEntry>) {
+    if entries.len() > MAX_SITE_CACHE_HOSTS {
+        let mut oldest: Vec<_> = entries
+            .iter()
+            .map(|(host, entry)| (entry.updated_at_epoch_secs, host))
+            .collect();
+        oldest.sort_unstable();
+        let evictions: Vec<_> = oldest
+            .into_iter()
+            .take(entries.len() - MAX_SITE_CACHE_HOSTS)
+            .map(|(_, host)| host.clone())
+            .collect();
+        for host in evictions {
+            entries.remove(&host);
+        }
     }
 }
 
@@ -209,4 +230,45 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn site_cache_bounds_distinct_hosts_on_disk_and_in_memory() {
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-510", std::process::id()));
+        crate::context::ensure_private_dir(&dir).unwrap();
+        let path = dir.join("site-cache.json");
+        let entries = (0..MAX_SITE_CACHE_HOSTS)
+            .map(|index| {
+                (
+                    format!("site-{index:03}.example"),
+                    SiteCacheEntry {
+                        strategy: "reqwest".into(),
+                        avg_time_ms: 1,
+                        successes: 1,
+                        updated_at_epoch_secs: if index == 1 { 2 } else { 3 },
+                    },
+                )
+            })
+            .collect();
+        save_atomic(&path, &entries).unwrap();
+
+        let cache = SiteCache::load(path.clone());
+        cache.record_at("new.example", "reqwest", 1, 4);
+        cache.record_at("newer.example", "reqwest", 1, 5);
+        let guard = cache.entries.lock().unwrap();
+        let persisted = read_cache_map(&path).ok().unwrap();
+        for entries in [&*guard, &persisted] {
+            assert_eq!(entries.len(), MAX_SITE_CACHE_HOSTS);
+            assert!(!entries.contains_key("site-001.example"));
+            assert!(!entries.contains_key("site-000.example"));
+            assert!(entries.contains_key("site-002.example"));
+            assert!(entries.contains_key("new.example"));
+            assert!(entries.contains_key("newer.example"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

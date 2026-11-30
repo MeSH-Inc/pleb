@@ -1319,10 +1319,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     print_json(&res)?;
                 } else {
                     if !quiet {
-                        eprintln!(
-                            "Status: {} | Bytes: {} | Staged: {}",
-                            res.status_code, res.byte_count, res.staged_path
-                        );
+                        eprintln!("{}", staged_asset_cue(&res, ctx.is_authenticated()));
                     }
                     println!("{}", res.staged_path);
                 }
@@ -1438,48 +1435,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     }
                 } else {
                     if !quiet {
-                        if !ctx.is_authenticated() {
-                            if let Some(title) = &res.title {
-                                eprintln!("Title: {}", title);
-                            }
-                            if let Some(cue) = opts.extract.sections_cue(
-                                res.pre_slice_sections.as_ref(),
-                                &res.content,
-                                Surface::CliFetch,
-                            ) {
-                                eprintln!("{cue}");
-                            }
-                        }
-                        if opts.resources == ResourcePolicy::None && opts.stage_resources.is_empty()
-                        {
-                            if let Some(cue) =
-                                fetch::format_resource_cue(&res.resources, Surface::CliFetch)
-                            {
-                                eprintln!("{cue}");
-                            }
-                        }
-                        if opts.tools == ToolPolicy::None {
-                            if let Some(cue) =
-                                pleb::extract::format_webmcp_cue(&res.tools, Surface::CliFetch)
-                            {
-                                eprintln!("{cue}");
-                            }
-                        }
-                        let allow_expand_hint =
-                            matches!(opts.extract.mode, ExtractMode::Clean | ExtractMode::Article)
-                                && matches!(
-                                    opts.extract.format,
-                                    OutputFormat::Markdown | OutputFormat::Text
-                                );
-                        if let Some(cue) = pleb::extract::format_ui_gates_cue(
-                            &res.ui_gates,
-                            allow_expand_hint,
-                            Surface::CliFetch,
-                        ) {
+                        for cue in fetch_stderr_cues(&res, &opts, ctx.is_authenticated()) {
                             eprintln!("{cue}");
-                        }
-                        if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
-                            eprintln!("{staged}");
                         }
                         if let Some(warning) = &res.warning {
                             eprintln!("Warning: {}", warning);
@@ -3055,9 +3012,178 @@ fn emit_cli_error(err: &CliError, json: bool) {
     }
 }
 
+fn staged_asset_cue(res: &fetch::StagedAssetOutput, authenticated: bool) -> String {
+    let staged = if authenticated {
+        "1 file"
+    } else {
+        &res.staged_path
+    };
+    format!(
+        "Status: {} | Bytes: {} | Staged: {staged}",
+        res.status_code, res.byte_count
+    )
+}
+
+fn fetch_stderr_cues(
+    res: &fetch::FetchOutput,
+    options: &FetchOptions,
+    authenticated: bool,
+) -> Vec<String> {
+    let mut cues = Vec::new();
+    let surface = Surface::CliFetch;
+    if !authenticated {
+        cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
+        cues.extend(options.extract.sections_cue(
+            res.pre_slice_sections.as_ref(),
+            &res.content,
+            surface,
+        ));
+    }
+    if options.resources == ResourcePolicy::None && options.stage_resources.is_empty() {
+        cues.extend(fetch::format_resource_cue_with_details(
+            &res.resources,
+            surface,
+            !authenticated,
+        ));
+    }
+    if options.tools == ToolPolicy::None {
+        cues.extend(pleb::extract::format_webmcp_cue_with_details(
+            &res.tools,
+            surface,
+            !authenticated,
+        ));
+    }
+    let allow_expand_hint = matches!(
+        options.extract.mode,
+        ExtractMode::Clean | ExtractMode::Article
+    ) && matches!(
+        options.extract.format,
+        OutputFormat::Markdown | OutputFormat::Text
+    );
+    cues.extend(pleb::extract::format_ui_gates_cue_with_details(
+        &res.ui_gates,
+        allow_expand_hint,
+        surface,
+        !authenticated,
+    ));
+    cues.extend(fetch::format_staged_resources_line_with_details(
+        &res.resources,
+        !authenticated,
+    ));
+    cues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authenticated_fetch_stderr_cues_contain_only_counts_and_actions() {
+        use pleb::extract::{
+            ResourceDescriptor, ResourceKind, ResourceSalience, UiGateDescriptor, UiGateKind,
+            UiGatePresence, WebMcpToolDescriptor,
+        };
+
+        let staged_path = "/private/output/secret.png";
+        let content = format!(
+            "# PrivateTitle\n\n## PrivateHeading\n\n{}",
+            "a".repeat(pleb::extract::focus::SECTIONS_CUE_MIN_BYTES)
+        );
+        let output = fetch::FetchOutput {
+            url: "https://example.com".into(),
+            final_url: "https://example.com".into(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("text/html".into()),
+            title: Some("PrivateTitle".into()),
+            content_bytes: content.len(),
+            content,
+            strategy: "reqwest".into(),
+            content_outcome: fetch::ContentOutcome::Complete,
+            acquired_sha256: "0".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            slice_origin: Default::default(),
+            pre_slice_sections: None,
+            timing_ms: 0,
+            warning: None,
+            resources: vec![ResourceDescriptor {
+                identifier: "r_deadbeef".into(),
+                kind: ResourceKind::Diagram,
+                url: "https://example.com/private/secret.png?token=secret".into(),
+                mime_hint: None,
+                section_heading: None,
+                label: None,
+                dimensions: None,
+                salience: ResourceSalience::High,
+                staged_path: Some(staged_path.into()),
+                byte_count: None,
+                content_type: None,
+            }],
+            sections: Vec::new(),
+            tools: vec![WebMcpToolDescriptor {
+                name: "private_tool".into(),
+                description: String::new(),
+                title: None,
+                source: pleb::extract::WebMcpToolSource::Declarative,
+                input_schema: None,
+                annotations: None,
+                action_url: None,
+                method: None,
+            }],
+            ui_gates: vec![UiGateDescriptor {
+                identifier: "g_deadbeef".into(),
+                kind: UiGateKind::Tablist,
+                presence: UiGatePresence::InDom,
+                section_heading: None,
+                in_dom_labels: vec!["PrivateTab".into()],
+                unmounted_labels: Vec::new(),
+                gated_count: 1,
+                capped: false,
+                active_label: None,
+                untrusted_content: true,
+            }],
+        };
+        let options = FetchOptions::default();
+        let authenticated = fetch_stderr_cues(&output, &options, true);
+        assert_eq!(
+            authenticated,
+            [
+                "Resources: 1 diagram — pass --resources manifest or --stage-resources <ids>",
+                "Tools: 1 WebMCP tool — pass --tools manifest or --json",
+                "UI-Gated: 1 tab in DOM (pass --expand tabs)",
+                "Staged: 1 resource",
+            ]
+        );
+        let public = fetch_stderr_cues(&output, &options, false).join("\n");
+        for detail in [
+            "Title: PrivateTitle",
+            "Sections (",
+            "PrivateHeading",
+            "r_deadbeef",
+            "private_tool",
+            "PrivateTab",
+            staged_path,
+        ] {
+            assert!(public.contains(detail), "{public}");
+        }
+        let staged = fetch::StagedAssetOutput {
+            url: output.url,
+            final_url: output.final_url,
+            status_code: 200,
+            content_type: None,
+            byte_count: 10,
+            staged_path: staged_path.into(),
+            timing_ms: 0,
+        };
+        assert_eq!(
+            staged_asset_cue(&staged, true),
+            "Status: 200 | Bytes: 10 | Staged: 1 file"
+        );
+        assert!(staged_asset_cue(&staged, false).ends_with(staged_path));
+    }
 
     #[test]
     fn validate_secret_input_allows_multiline_only_for_web_bot_auth_jwk() {

@@ -1968,11 +1968,13 @@ fn format_mcp_crawl_output(
     let total = result.pages.len();
     let total_leaves = result.document_leaves.len();
     let total_failures = result.failed_pages.len();
-    let seed_origin = result
-        .pages
-        .first()
-        .and_then(|page| url::Url::parse(&page.url).ok())
-        .map(|url| url.origin().ascii_serialization());
+    let seed_origin = result.seed_final_origin.clone().or_else(|| {
+        result
+            .pages
+            .first()
+            .and_then(|page| url::Url::parse(&page.url).ok())
+            .map(|url| url.origin().ascii_serialization())
+    });
     let host = crawl::url_host_or_raw(seed);
     let assemble = |cap, pages: usize, leaves, failures, headers| {
         let cuts: Vec<_> = result.pages[..pages]
@@ -2707,6 +2709,7 @@ mod wire_tests {
             })
             .collect();
         let crawl = crawl::CrawlResult {
+            seed_final_origin: Some("https://canonical.example.com".to_owned()),
             pages,
             extract_mode: ExtractMode::Clean,
             failed_pages: Vec::new(),
@@ -2722,6 +2725,10 @@ mod wire_tests {
         };
         let crawl = emitted_result(&id, format_mcp_crawl_output(budget, &crawl, seed)).await;
         let text = crawl["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            crawl["structuredContent"]["seed_final_origin"],
+            "https://canonical.example.com"
+        );
         let pages = crawl["structuredContent"]["pages"].as_array().unwrap();
         assert_eq!(pages.len(), 35);
         for (chapter, page) in text.split("\n\n---\n").skip(1).zip(pages) {

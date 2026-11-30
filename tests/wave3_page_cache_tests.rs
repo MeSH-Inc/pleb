@@ -1590,3 +1590,89 @@ async fn wave3_crawl_cache_inverse_security_guards() {
 
     server.abort();
 }
+
+#[test]
+fn refresh_304_declines_only_for_a_live_cacheable_revision() {
+    use pleb::policy::page_cache::Refresh304Outcome;
+    use pleb::policy::{PageCache, PageCacheLookup, PageCacheStoreInput};
+    use pleb::transport::HttpCacheEvidence;
+
+    let state = HermeticStateDir::new();
+    let cache = PageCache::new(state.path().to_path_buf());
+    let key = "a".repeat(64);
+    let generation = cache.current_generation();
+    let mut input = PageCacheStoreInput {
+        request_url: "https://example.com/document".into(),
+        final_url: "https://example.com/document".into(),
+        extract_base_url: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/markdown".into()),
+        strategy: "reqwest".into(),
+        content_outcome: ContentOutcome::Complete,
+        body: b"old body".to_vec(),
+    };
+    let original = HttpCacheEvidence {
+        etag: Some("\"original\"".into()),
+        cache_control: vec!["no-cache".into()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    let cacheable_304 = HttpCacheEvidence {
+        cache_control: vec!["max-age=3600".into()],
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
+    let disqualifying_304 = HttpCacheEvidence {
+        cache_control: vec!["no-store".into()],
+        ..cacheable_304.clone()
+    };
+    assert!(cache
+        .store(generation, None, &key, &input, &original, 1)
+        .unwrap());
+    let PageCacheLookup::Stale(old) = cache.lookup(&key, 2) else {
+        panic!("expected the original revision");
+    };
+    assert!(matches!(
+        cache
+            .refresh_on_304_with_admission(generation, &key, &old, &cacheable_304, 2, false)
+            .unwrap(),
+        Refresh304Outcome::AdmissionDeclined
+    ));
+    assert!(
+        matches!(cache.lookup(&key, 2), PageCacheLookup::Stale(entry) if entry.revision == old.revision)
+    );
+
+    input.body = b"new body".to_vec();
+    assert!(cache
+        .store(generation, Some(old.revision), &key, &input, &original, 2)
+        .unwrap());
+    let PageCacheLookup::Stale(new) = cache.lookup(&key, 3) else {
+        panic!("expected the replacement revision");
+    };
+    for evidence in [&cacheable_304, &disqualifying_304] {
+        assert!(matches!(
+            cache
+                .refresh_on_304_with_admission(generation, &key, &old, evidence, 3, false)
+                .unwrap(),
+            Refresh304Outcome::Unusable
+        ));
+        assert!(
+            matches!(cache.lookup(&key, 3), PageCacheLookup::Stale(entry) if entry.revision == new.revision)
+        );
+    }
+
+    assert!(matches!(
+        cache
+            .refresh_on_304_with_admission(generation, &key, &new, &disqualifying_304, 3, false)
+            .unwrap(),
+        Refresh304Outcome::Unusable
+    ));
+    assert!(matches!(cache.lookup(&key, 3), PageCacheLookup::Miss));
+    assert!(matches!(
+        cache
+            .refresh_on_304_with_admission(generation, &key, &new, &cacheable_304, 3, false)
+            .unwrap(),
+        Refresh304Outcome::Unusable
+    ));
+}

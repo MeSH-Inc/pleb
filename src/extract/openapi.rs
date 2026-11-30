@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -130,7 +131,7 @@ impl<'a> Specification<'a> {
             }
         }
         let warning = unresolved.first().map(|(path, reason)| {
-            let mut path = clipped(path, 120);
+            let mut path = clipped(&Clipping::default(), path, 120);
             strip_concealed_unicode(&mut path);
             format!(
                 "skipped {} unresolved Path Item reference(s), including {path:?} ({reason})",
@@ -147,6 +148,8 @@ impl<'a> Specification<'a> {
         let schemas = schemas.as_object().filter(|schemas| !schemas.is_empty());
         let mut output = Projection {
             writer,
+            pending_blank: false,
+            clipping: Clipping::default(),
             markdown: options.format == OutputFormat::Markdown,
             sanitize: options.mode != ExtractMode::Full,
             outline: matches!(selection, Selection::Outline).then(Outline::default),
@@ -183,12 +186,12 @@ impl<'a> Specification<'a> {
             if mask == 0 {
                 continue;
             }
-            if output.is_full() {
-                output.writer.mark_truncated();
+            let omissions_before = output.writer.omission_count();
+            let start = output.writer.len();
+            if output.omit_if_full() {
                 focus::account_section(&mut matches, mask, 0..0, true);
                 continue;
             }
-            let start = output.writer.len();
             match unit {
                 Unit::Title(title) => {
                     output.heading(1, title);
@@ -198,13 +201,16 @@ impl<'a> Specification<'a> {
                     output.heading(2, "Operations");
                     output.table(["Method", "Path", "Operation ID", "Summary", "Tags"]);
                     for operation in operations.iter().take(MAX_INDEX_OPERATIONS) {
+                        if output.omit_if_full() {
+                            break;
+                        }
                         let detail = operation.detail;
                         output.row([
                             &operation.method.to_ascii_uppercase(),
                             operation.path,
                             text(&detail["operationId"]),
-                            &clipped(text(&detail["summary"]), 100),
-                            &strings(&detail["tags"]).join(", "),
+                            &clipped(&output.clipping, text(&detail["summary"]), 100),
+                            &strings(&output.clipping, &detail["tags"]).join(", "),
                         ]);
                     }
                     if operations.len() > MAX_INDEX_OPERATIONS {
@@ -216,7 +222,7 @@ impl<'a> Specification<'a> {
                     output.heading(2, "Unresolved Paths");
                     output.table(["Path", "Reason"]);
                     for (path, reason) in &unresolved {
-                        if output.is_full() {
+                        if output.omit_if_full() {
                             break;
                         }
                         output.row([path, reason]);
@@ -226,18 +232,27 @@ impl<'a> Specification<'a> {
                 Unit::Schemas(schemas) => {
                     output.heading(2, "Schemas");
                     for (name, schema) in schemas {
-                        if output.is_full() {
+                        if output.omit_if_full() {
                             break;
                         }
-                        output.bullet(&clipped(name, 100), &self.named_shape(schema));
+                        output.bullet(
+                            &clipped(&output.clipping, name, 100),
+                            &self.named_shape(&output.clipping, schema),
+                        );
                     }
                 }
             }
+            if output.outline.is_none() {
+                output
+                    .writer
+                    .record_structural_omissions(output.clipping.omissions.take());
+            }
+            let unit_truncated = output.writer.omission_count() > omissions_before;
             focus::account_section(
                 &mut matches,
                 mask,
                 output.writer.section_range_since(start),
-                output.is_full(),
+                unit_truncated,
             );
         }
         let applied = match selection {
@@ -268,7 +283,7 @@ impl<'a> Specification<'a> {
         let schemes = if self.swagger {
             let host = text(&self.root["host"]);
             let base_path = self.root["basePath"].as_str().unwrap_or("/");
-            let protocols = strings(&self.root["schemes"]);
+            let protocols = strings(&output.clipping, &self.root["schemes"]);
             let base = if host.is_empty() {
                 base_path.to_owned()
             } else if protocols.is_empty() {
@@ -286,7 +301,7 @@ impl<'a> Specification<'a> {
             let servers = preview(
                 items(&self.root["servers"])
                     .filter_map(|server| server["url"].as_str())
-                    .map(|url| clipped(url, 180)),
+                    .map(|url| clipped(&output.clipping, url, 180)),
                 8,
             );
             output.bullet("Servers", &servers.join(", "));
@@ -295,10 +310,11 @@ impl<'a> Specification<'a> {
         let auth = preview(
             entries(schemes).map(|(name, scheme)| {
                 let kind = self.resolve(scheme, &[]).map_or_else(
-                    |reason| reference_label(text(&scheme["$ref"]), reason),
+                    |reason| reference_label(&output.clipping, text(&scheme["$ref"]), reason),
                     |scheme| {
                         let flows = preview(
-                            entries(&scheme["flows"]).map(|(flow, _)| clipped(flow, 60)),
+                            entries(&scheme["flows"])
+                                .map(|(flow, _)| clipped(&output.clipping, flow, 60)),
                             8,
                         )
                         .join(", ");
@@ -310,12 +326,12 @@ impl<'a> Specification<'a> {
                         ]
                         .into_iter()
                         .filter(|value| !value.is_empty())
-                        .map(|value| clipped(value, 80))
+                        .map(|value| clipped(&output.clipping, value, 80))
                         .collect::<Vec<_>>()
                         .join(", ")
                     },
                 );
-                format!("{} ({kind})", clipped(name, 80))
+                format!("{} ({kind})", clipped(&output.clipping, name, 80))
             }),
             8,
         );
@@ -327,7 +343,10 @@ impl<'a> Specification<'a> {
         let detail = operation.detail;
         output.heading(2, &operation.heading());
         output.bullet("Operation ID", text(&detail["operationId"]));
-        output.bullet("Tags", &strings(&detail["tags"]).join(", "));
+        output.bullet(
+            "Tags",
+            &strings(&output.clipping, &detail["tags"]).join(", "),
+        );
         if detail["deprecated"].as_bool() == Some(true) {
             output.bullet("Deprecated", "yes");
         }
@@ -343,8 +362,8 @@ impl<'a> Specification<'a> {
                     .map(|requirement| {
                         let schemes = preview(
                             entries(requirement).map(|(scheme, scopes)| {
-                                let scopes = strings(scopes);
-                                let scheme = clipped(scheme, 80);
+                                let scopes = strings(&output.clipping, scopes);
+                                let scheme = clipped(&output.clipping, scheme, 80);
                                 if scopes.is_empty() {
                                     scheme
                                 } else {
@@ -400,27 +419,36 @@ impl<'a> Specification<'a> {
             output.label("Parameters");
             output.table(["Name", "In", "Required", "Type / Schema", "Description"]);
             for (&(name, location), parameter) in ordinary {
-                if output.writer.is_full() {
+                if output.omit_if_full() {
                     break;
                 }
                 output.row([
                     name,
                     location,
                     required(parameter["required"].as_bool() == Some(true) || location == "path"),
-                    &self.parameter_shape(parameter.get("schema").unwrap_or(parameter)),
-                    &clipped(text(&parameter["description"]), 140),
+                    &self.parameter_shape(
+                        &output.clipping,
+                        parameter.get("schema").unwrap_or(parameter),
+                    ),
+                    &clipped(&output.clipping, text(&parameter["description"]), 140),
                 ]);
             }
             for (reference, reason) in unresolved {
-                if output.writer.is_full() {
+                if output.omit_if_full() {
                     break;
                 }
-                output.row([&reference_label(reference, reason), "", "", "", ""]);
+                output.row([
+                    &reference_label(&output.clipping, reference, reason),
+                    "",
+                    "",
+                    "",
+                    "",
+                ]);
             }
         }
 
         if self.swagger {
-            let media = media_types(self.root, detail, "consumes");
+            let media = media_types(&output.clipping, self.root, detail, "consumes");
             let bodies = parameters
                 .iter()
                 .filter(|((_, location), _)| *location == "body");
@@ -431,13 +459,13 @@ impl<'a> Specification<'a> {
                 output.label("Request Body");
                 output.table(["Required", "Content-Type", "Schema"]);
                 for (_, parameter) in bodies {
-                    if output.writer.is_full() {
+                    if output.omit_if_full() {
                         break;
                     }
                     output.row([
                         required(parameter["required"].as_bool() == Some(true)),
                         &media,
-                        &self.named_shape(&parameter["schema"]),
+                        &self.named_shape(&output.clipping, &parameter["schema"]),
                     ]);
                 }
                 if forms.clone().next().is_some() {
@@ -447,9 +475,10 @@ impl<'a> Specification<'a> {
                     let fields = preview(
                         forms.map(|(&(name, _), parameter)| {
                             field(
+                                &output.clipping,
                                 name,
                                 parameter["required"].as_bool() == Some(true),
-                                &self.shape(parameter, 1, &[]),
+                                &self.shape(&output.clipping, parameter, 1, &[]),
                             )
                         }),
                         MAX_SCHEMA_FIELDS,
@@ -467,17 +496,21 @@ impl<'a> Specification<'a> {
             match self.resolve(body, &[]) {
                 Ok(body) => {
                     for (media, content) in entries(&body["content"]) {
-                        if output.writer.is_full() {
+                        if output.omit_if_full() {
                             break;
                         }
                         output.row([
                             required(body["required"].as_bool() == Some(true)),
                             media,
-                            &self.named_shape(&content["schema"]),
+                            &self.named_shape(&output.clipping, &content["schema"]),
                         ]);
                     }
                 }
-                Err(reason) => output.row(["", "", &reference_label(text(&body["$ref"]), reason)]),
+                Err(reason) => output.row([
+                    "",
+                    "",
+                    &reference_label(&output.clipping, text(&body["$ref"]), reason),
+                ]),
             }
         }
 
@@ -487,9 +520,9 @@ impl<'a> Specification<'a> {
         {
             output.label("Responses");
             output.table(["Status", "Description", "Content-Type", "Schema"]);
-            let swagger_media = media_types(self.root, detail, "produces");
+            let swagger_media = media_types(&output.clipping, self.root, detail, "produces");
             for (status, response) in responses {
-                if output.writer.is_full() {
+                if output.omit_if_full() {
                     break;
                 }
                 let response = match self.resolve(response, &[]) {
@@ -497,30 +530,35 @@ impl<'a> Specification<'a> {
                     Err(reason) => {
                         output.row([
                             status,
-                            &reference_label(text(&response["$ref"]), reason),
+                            &reference_label(&output.clipping, text(&response["$ref"]), reason),
                             "",
                             "",
                         ]);
                         continue;
                     }
                 };
-                let description = clipped(text(&response["description"]), 180);
+                let description = clipped(&output.clipping, text(&response["description"]), 180);
                 let schema = &response["schema"];
                 if self.swagger {
                     let media = if schema.is_null() { "" } else { &swagger_media };
-                    output.row([status, &description, media, &self.shape(schema, 0, &[])]);
+                    output.row([
+                        status,
+                        &description,
+                        media,
+                        &self.shape(&output.clipping, schema, 0, &[]),
+                    ]);
                 } else if entries(&response["content"]).next().is_none() {
                     output.row([status, &description, "", ""]);
                 } else {
                     for (media, content) in entries(&response["content"]) {
-                        if output.writer.is_full() {
+                        if output.omit_if_full() {
                             break;
                         }
                         output.row([
                             status,
                             &description,
                             media,
-                            &self.shape(&content["schema"], 0, &[]),
+                            &self.shape(&output.clipping, &content["schema"], 0, &[]),
                         ]);
                     }
                 }
@@ -559,39 +597,45 @@ impl<'a> Specification<'a> {
         Ok(value)
     }
 
-    fn parameter_shape(&self, schema: &'a Value) -> String {
+    fn parameter_shape(&self, clipping: &Clipping, schema: &'a Value) -> String {
         if schema["$ref"].is_string() {
             if let Ok(target) = self.resolve(schema, &[]) {
                 if target.get("enum").is_some() || target.get("default").is_some() {
-                    return self.shape(target, 0, &[]);
+                    return self.shape(clipping, target, 0, &[]);
                 }
             }
         }
-        self.shape(schema, 0, &[])
+        self.shape(clipping, schema, 0, &[])
     }
 
-    fn named_shape(&self, schema: &'a Value) -> String {
+    fn named_shape(&self, clipping: &Clipping, schema: &'a Value) -> String {
         if let Some(reference) = schema["$ref"].as_str() {
             return match self.resolve(schema, &[]) {
                 Ok(target) if target["properties"].is_object() => {
                     format!(
                         "{} {}",
-                        reference_name(reference),
-                        self.shape(target, 0, &[])
+                        reference_name(clipping, reference),
+                        self.shape(clipping, target, 0, &[])
                     )
                 }
-                Ok(_) => reference_name(reference),
-                Err(reason) => reference_label(reference, reason),
+                Ok(_) => reference_name(clipping, reference),
+                Err(reason) => reference_label(clipping, reference, reason),
             };
         }
-        self.shape(schema, 0, &[])
+        self.shape(clipping, schema, 0, &[])
     }
 
-    fn shape(&self, schema: &'a Value, depth: usize, ancestors: &[&'a Value]) -> String {
+    fn shape(
+        &self,
+        clipping: &Clipping,
+        schema: &'a Value,
+        depth: usize,
+        ancestors: &[&'a Value],
+    ) -> String {
         if let Some(reference) = schema["$ref"].as_str() {
             return match self.resolve(schema, ancestors) {
-                Ok(_) => reference_name(reference),
-                Err(reason) => reference_label(reference, reason),
+                Ok(_) => reference_name(clipping, reference),
+                Err(reason) => reference_label(clipping, reference, reason),
             };
         }
         if schema.is_null() {
@@ -601,12 +645,12 @@ impl<'a> Specification<'a> {
             return if allowed { "any" } else { "never" }.to_owned();
         }
         let kind = text(&schema["type"]);
-        let format = clipped(text(&schema["format"]), 60);
+        let format = clipped(clipping, text(&schema["format"]), 60);
         if depth >= MAX_SCHEMA_DEPTH {
             return if kind.is_empty() {
                 "…".to_owned()
             } else {
-                clipped(kind, 60)
+                clipped(clipping, kind, 60)
             };
         }
 
@@ -619,7 +663,7 @@ impl<'a> Specification<'a> {
             ""
         };
         if kind == "array" || has_type("array") || schema["items"].is_object() {
-            let element = self.shape(&schema["items"], depth + 1, &lineage);
+            let element = self.shape(clipping, &schema["items"], depth + 1, &lineage);
             let element = if element.is_empty() { "any" } else { &element };
             return format!("{element}[]{nullable}");
         }
@@ -628,20 +672,31 @@ impl<'a> Specification<'a> {
                 properties.iter().map(|(name, property)| {
                     let required =
                         items(&schema["required"]).any(|value| value.as_str() == Some(name));
-                    field(name, required, &self.shape(property, depth + 1, &lineage))
+                    field(
+                        clipping,
+                        name,
+                        required,
+                        &self.shape(clipping, property, depth + 1, &lineage),
+                    )
                 }),
                 MAX_SCHEMA_FIELDS,
             );
             return format!("{{{}}}{nullable}", fields.join(", "));
         }
         if schema["additionalProperties"].is_object() {
-            let val = self.shape(&schema["additionalProperties"], depth + 1, &lineage);
+            let val = self.shape(
+                clipping,
+                &schema["additionalProperties"],
+                depth + 1,
+                &lineage,
+            );
             let val = if val.is_empty() { "any" } else { &val };
             return format!("map<string, {val}>{nullable}");
         }
         for (keyword, separator) in [("allOf", " & "), ("oneOf", " | "), ("anyOf", " | ")] {
             let alternatives = preview(
-                items(&schema[keyword]).map(|schema| self.shape(schema, depth + 1, &lineage)),
+                items(&schema[keyword])
+                    .map(|schema| self.shape(clipping, schema, depth + 1, &lineage)),
                 MAX_SCHEMA_FIELDS,
             );
             if !alternatives.is_empty() {
@@ -649,15 +704,18 @@ impl<'a> Specification<'a> {
             }
         }
 
-        let types = strings(&schema["type"]).join(" | ");
+        let types = strings(clipping, &schema["type"]).join(" | ");
         let kind = if !kind.is_empty() {
-            clipped(kind, 60)
+            clipped(clipping, kind, 60)
         } else if !types.is_empty() {
             types
         } else {
             "any".to_owned()
         };
-        let values = preview(items(&schema["enum"]).map(literal), MAX_SCHEMA_FIELDS);
+        let values = preview(
+            items(&schema["enum"]).map(|value| literal(clipping, value)),
+            MAX_SCHEMA_FIELDS,
+        );
         if depth > 0 && !values.is_empty() {
             return format!("enum({})", values.join("|"));
         }
@@ -672,7 +730,7 @@ impl<'a> Specification<'a> {
             constraints.push(format!("enum: {}", values.join(", ")));
         }
         if let Some(default) = schema.get("default") {
-            constraints.push(format!("default: {}", literal(default)));
+            constraints.push(format!("default: {}", literal(clipping, default)));
         }
         if constraints.is_empty() {
             kind
@@ -779,21 +837,37 @@ impl Outline {
 
 struct Projection<'a> {
     writer: &'a mut BoundedWriter,
+    pending_blank: bool,
+    clipping: Clipping,
     markdown: bool,
     sanitize: bool,
     outline: Option<Outline>,
 }
 
 impl Projection<'_> {
-    fn is_full(&self) -> bool {
-        self.outline.is_none() && self.writer.is_full()
+    fn omit_if_full(&mut self) -> bool {
+        let full = self.outline.is_none() && self.writer.is_full();
+        if full {
+            self.writer.mark_truncated();
+        }
+        full
     }
 
     fn line(&mut self, line: &str) {
         if let Some(outline) = &mut self.outline {
             outline.line(line);
+        } else if line.trim().is_empty() {
+            self.pending_blank = true;
         } else {
-            self.writer.push_complete_line(line);
+            let separator = if self.writer.len() == 0 {
+                ""
+            } else if self.pending_blank {
+                "\n\n"
+            } else {
+                "\n"
+            };
+            self.writer.push_complete(separator, line);
+            self.pending_blank = false;
         }
     }
 
@@ -887,8 +961,14 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
-fn clipped(value: &str, characters: usize) -> String {
+#[derive(Default)]
+struct Clipping {
+    omissions: Cell<usize>,
+}
+
+fn clipped(clipping: &Clipping, value: &str, characters: usize) -> String {
     if let Some((end, _)) = value.char_indices().nth(characters) {
+        clipping.omissions.set(clipping.omissions.get() + 1);
         format!("{}…", &value[..end])
     } else {
         value.to_owned()
@@ -903,26 +983,26 @@ fn preview(values: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
     values
 }
 
-fn strings(value: &Value) -> Vec<String> {
+fn strings(clipping: &Clipping, value: &Value) -> Vec<String> {
     preview(
         items(value)
             .filter_map(Value::as_str)
-            .map(|value| clipped(value, 100)),
+            .map(|value| clipped(clipping, value, 100)),
         8,
     )
 }
 
-fn literal(value: &Value) -> String {
+fn literal(clipping: &Clipping, value: &Value) -> String {
     match value {
-        Value::String(value) => clipped(value, 64),
+        Value::String(value) => clipped(clipping, value, 64),
         Value::Array(_) => "[…]".to_owned(),
         Value::Object(_) => "{…}".to_owned(),
         _ => value.to_string(),
     }
 }
 
-fn media_types(root: &Value, operation: &Value, field: &str) -> String {
-    strings(operation.get(field).unwrap_or(&root[field])).join(", ")
+fn media_types(clipping: &Clipping, root: &Value, operation: &Value, field: &str) -> String {
+    strings(clipping, operation.get(field).unwrap_or(&root[field])).join(", ")
 }
 
 fn required(required: bool) -> &'static str {
@@ -933,9 +1013,9 @@ fn required(required: bool) -> &'static str {
     }
 }
 
-fn field(name: &str, required: bool, shape: &str) -> String {
+fn field(clipping: &Clipping, name: &str, required: bool, shape: &str) -> String {
     let marker = if required { '*' } else { '?' };
-    format!("{}{marker}: {shape}", clipped(name, 80))
+    format!("{}{marker}: {shape}", clipped(clipping, name, 80))
 }
 
 fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a Value> {
@@ -951,12 +1031,16 @@ fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a
     Some(current)
 }
 
-fn reference_name(reference: &str) -> String {
+fn reference_name(clipping: &Clipping, reference: &str) -> String {
     let name = reference.rsplit('/').next().unwrap_or(reference);
     let decoded = urlencoding::decode(name).unwrap_or_else(|_| name.into());
-    clipped(&decoded.replace("~1", "/").replace("~0", "~"), 100)
+    clipped(
+        clipping,
+        &decoded.replace("~1", "/").replace("~0", "~"),
+        100,
+    )
 }
 
-fn reference_label(reference: &str, reason: &str) -> String {
-    format!("{} ({reason})", reference_name(reference))
+fn reference_label(clipping: &Clipping, reference: &str, reason: &str) -> String {
+    format!("{} ({reason})", reference_name(clipping, reference))
 }

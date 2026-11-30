@@ -296,7 +296,7 @@ pub(super) fn select_sections(
                         root_level = Some(*level);
                     }
                     if root_level.is_some() {
-                        membership[position] |= 1 << index;
+                        membership[position] |= 1u16.checked_shl(index as u32).unwrap_or(0);
                     }
                 }
             }
@@ -346,7 +346,7 @@ pub(super) fn account_section(
     truncated: bool,
 ) {
     for (index, section) in matches.iter_mut().enumerate() {
-        if membership & (1 << index) != 0 {
+        if membership & (1u16.checked_shl(index as u32).unwrap_or(0)) != 0 {
             section.content_bytes += delivered.len();
             if !delivered.is_empty() {
                 section.delivered_ranges.push(delivered.clone());

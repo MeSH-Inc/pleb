@@ -528,6 +528,7 @@ async fn crawl_updates_origin_after_seed_redirect() {
     .await
     .unwrap();
 
+    assert_eq!(res.seed_final_origin.as_deref(), Some(target_base.as_str()));
     let urls: Vec<&str> = res.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
         urls,
@@ -4885,4 +4886,112 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
         "matching bytes proceed to the deliberately unavailable worker",
     );
     assert_eq!(assets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
+    use pleb::fetch::sha256_hex;
+    use pleb::policy::page_cache::page_cache_stats;
+
+    const OLD: &str = "# Original document\n\nOriginal body.";
+    const NEW: &str = "# Updated document\n\nReplacement body.";
+    const PDF: &str = "%PDF-1.7\n";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let conditional_count = Arc::new(AtomicUsize::new(0));
+    let server_conditional_count = conditional_count.clone();
+    let server = tokio::spawn(async move {
+        let mut revoked = false;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut bytes = [0; 4096];
+            let size = socket.read(&mut bytes).await.unwrap();
+            let request = String::from_utf8_lossy(&bytes[..size]);
+            let path = request.split_whitespace().nth(1).unwrap();
+            let conditional = request
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
+            if conditional {
+                server_conditional_count.fetch_add(1, Ordering::SeqCst);
+            }
+            let (status, cache_headers, body) = match (path, conditional) {
+                ("/revoked", true) => {
+                    revoked = true;
+                    ("304 Not Modified", "Cache-Control: no-store\r\n", "")
+                }
+                ("/revoked", false) if revoked => ("200 OK", "Cache-Control: no-store\r\n", NEW),
+                ("/replacement", true) => ("200 OK", "Cache-Control: no-store\r\n", NEW),
+                ("/pdf-replacement", true) => ("200 OK", "Cache-Control: no-store\r\n", PDF),
+                ("/cacheable", true) => ("200 OK", "Cache-Control: max-age=3600\r\n", NEW),
+                (_, false) => (
+                    "200 OK",
+                    "Cache-Control: no-cache\r\nETag: \"old\"\r\n",
+                    OLD,
+                ),
+                _ => panic!("unexpected request for {path}"),
+            };
+            let content_type = if path == "/pdf-replacement" && conditional {
+                "application/pdf"
+            } else {
+                "text/markdown"
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{cache_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+    let state = temp_state_dir();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let old = FetchOptions {
+        render: RenderMode::Cronet,
+        respect_robots: false,
+        expected_sha256: Some(sha256_hex(OLD.as_bytes())),
+        ..Default::default()
+    };
+    let new = FetchOptions {
+        expected_sha256: Some(sha256_hex(NEW.as_bytes())),
+        ..old.clone()
+    };
+
+    let revoked = format!("{base}/revoked");
+    fetch_document(&ctx, &revoked, &old).await.unwrap();
+    assert_eq!(page_cache_stats(state.path()).entries, 1);
+    let output = fetch_document(&ctx, &revoked, &new).await.unwrap();
+    assert!(!output.cached);
+    assert_eq!(
+        output.acquired_sha256,
+        new.expected_sha256.as_deref().unwrap()
+    );
+    assert_eq!(page_cache_stats(state.path()).entries, 0);
+
+    for (path, replacement, remaining_entries) in [
+        ("replacement", NEW, 0),
+        ("pdf-replacement", PDF, 0),
+        ("cacheable", NEW, 1),
+    ] {
+        let url = format!("{base}/{path}");
+        fetch_document(&ctx, &url, &old).await.unwrap();
+        assert_eq!(page_cache_stats(state.path()).entries, 1);
+        assert!(matches!(
+            fetch_document(&ctx, &url, &old).await,
+            Err(FetchError::DigestMismatch { actual, .. }) if actual == sha256_hex(replacement.as_bytes())
+        ));
+        assert_eq!(page_cache_stats(state.path()).entries, remaining_entries);
+    }
+    let cacheable = format!("{base}/cacheable");
+    assert!(!fetch_document(&ctx, &cacheable, &new).await.unwrap().cached);
+    assert_eq!(conditional_count.load(Ordering::SeqCst), 5);
+    server.abort();
 }
