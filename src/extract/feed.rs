@@ -9,6 +9,7 @@ use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{apply_utf8_limit, ExtractMode, ExtractOptions, ExtractedDocument, OutputFormat};
 
 const MAX_FEED_ITEMS: usize = 50;
+const MAX_CONTENT_ONLY_ITEM_BYTES: usize = 500;
 const MAX_XML_DEPTH: usize = 64;
 
 pub fn is_feed_document(mime: Option<&str>, body: &str) -> bool {
@@ -91,12 +92,68 @@ struct FeedItem {
     title: String,
     link: Option<String>,
     published: Option<String>,
-    summary: Option<FeedBody>,
+    body: Option<FeedBody>,
+    from_summary: bool,
 }
 
 enum FeedBody {
     Html(String),
     Plain(String),
+}
+
+fn excerpt(mut body: String, feed: &ParsedFeed, item: &FeedItem, markdown: bool) -> String {
+    if feed.items.len() < 2 || item.from_summary || body.len() <= MAX_CONTENT_ONLY_ITEM_BYTES {
+        return body;
+    }
+    let limit = MAX_CONTENT_ONLY_ITEM_BYTES - '…'.len_utf8();
+    let prefix = &body[..super::floor_char_boundary(&body, limit)];
+    let mut cut = prefix
+        .rfind("\n\n")
+        .or_else(|| {
+            prefix
+                .rmatch_indices(['.', '!', '?'])
+                .find(|&(i, _)| body[i + 1..].starts_with(char::is_whitespace))
+                .map(|(i, _)| i + 1)
+        })
+        .or_else(|| prefix.rfind(char::is_whitespace).filter(|&i| i > 0))
+        .unwrap_or(prefix.len());
+    let mut fence_close = None;
+    if markdown {
+        if let Some((ch, len, start, _)) = super::markdown::open_fence_at(prefix, cut) {
+            if start > 0 {
+                cut = start;
+            } else {
+                let close = ch.to_string().repeat(len);
+                cut = super::floor_char_boundary(prefix, cut.saturating_sub(close.len() + 1));
+                fence_close = Some(close);
+            }
+        } else if let Some(start) = prefix[..cut].rfind('[') {
+            let tail = &prefix[start..cut];
+            let closed = tail
+                .split_once("](")
+                .map_or_else(|| tail.contains(']'), |(_, u)| u.contains(')'));
+            if !closed && start > 0 {
+                cut = start.saturating_sub(usize::from(prefix[..start].ends_with('!')));
+            }
+        }
+    }
+    let mut kept = body[..cut].trim_end();
+    if markdown && fence_close.is_none() {
+        while let Some((head, tail)) = kept.rsplit_once('\n') {
+            if tail.trim_start().starts_with('#') && !head.trim().is_empty() {
+                kept = head.trim_end();
+            } else {
+                break;
+            }
+        }
+    }
+    body.truncate(kept.len());
+    if let Some(close) = fence_close {
+        body.push('\n');
+        body.push_str(&close);
+    }
+    body.push('…');
+    body
 }
 
 fn render_feed_markdown(
@@ -143,14 +200,14 @@ fn render_feed_markdown(
             section.push_str(&format!("\n*{published}*"));
         }
 
-        if let Some(body) = &item.summary {
+        if let Some(body) = &item.body {
             let rendered_body = match body {
                 FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options)?,
                 FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options)?,
             };
             if !rendered_body.is_empty() {
                 section.push_str("\n\n");
-                section.push_str(&rendered_body);
+                section.push_str(&excerpt(rendered_body, feed, item, true));
             }
         }
         parts.push(section);
@@ -184,13 +241,13 @@ fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions)
         if let Some(published) = &item.published {
             lines.push(published.clone());
         }
-        if let Some(body) = &item.summary {
+        if let Some(body) = &item.body {
             let text = match body {
                 FeedBody::Html(html) => clean_fragment_text(html, true),
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
             };
             if !text.is_empty() {
-                lines.push(text);
+                lines.push(excerpt(text, feed, item, false));
             }
         }
         parts.push(lines.join("\n"));
@@ -253,20 +310,19 @@ fn looks_like_html_fragment(s: &str) -> bool {
     rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') && rest.contains('>')
 }
 
+fn json_trimmed_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    obj.get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = val.as_object()?;
-    let title = obj
-        .get("title")
-        .and_then(serde_json::Value::as_str)
-        .map(collapse_inline)
-        .filter(|s| !s.is_empty());
-    let description = obj
-        .get("description")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let title = json_trimmed_str(obj, "title").map(|s| collapse_inline(&s));
+    let description = json_trimmed_str(obj, "description");
 
     let mut items = Vec::new();
     if let Some(arr) = obj.get("items").and_then(serde_json::Value::as_array) {
@@ -274,62 +330,25 @@ fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
             let Some(item_obj) = entry.as_object() else {
                 continue;
             };
-            let item_title = item_obj
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .map(collapse_inline)
-                .filter(|s| !s.is_empty())
+            let item_title = json_trimmed_str(item_obj, "title")
+                .map(|s| collapse_inline(&s))
                 .unwrap_or_else(|| "Untitled".to_string());
-            let link = item_obj
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    item_obj
-                        .get("external_url")
-                        .and_then(serde_json::Value::as_str)
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let published = item_obj
-                .get("date_published")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| {
-                    item_obj
-                        .get("date_modified")
-                        .and_then(serde_json::Value::as_str)
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let summary = item_obj
-                .get("summary")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| FeedBody::Plain(s.to_string()))
-                .or_else(|| {
-                    item_obj
-                        .get("content_html")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| FeedBody::Html(s.to_string()))
-                })
-                .or_else(|| {
-                    item_obj
-                        .get("content_text")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| FeedBody::Plain(s.to_string()))
-                });
+            let link = json_trimmed_str(item_obj, "url")
+                .or_else(|| json_trimmed_str(item_obj, "external_url"));
+            let published = json_trimmed_str(item_obj, "date_published")
+                .or_else(|| json_trimmed_str(item_obj, "date_modified"));
+            let summary = json_trimmed_str(item_obj, "summary").map(FeedBody::Plain);
+            let from_summary = summary.is_some();
+            let body = summary
+                .or_else(|| json_trimmed_str(item_obj, "content_html").map(FeedBody::Html))
+                .or_else(|| json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain));
 
             items.push(FeedItem {
                 title: item_title,
                 link,
                 published,
-                summary,
+                body,
+                from_summary,
             });
         }
     }
@@ -411,16 +430,16 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let summary = entry
-                .child("summary")
-                .and_then(extract_atom_body)
-                .or_else(|| entry.child("content").and_then(extract_atom_body));
+            let summary = entry.child("summary").and_then(extract_atom_body);
+            let from_summary = summary.is_some();
+            let body = summary.or_else(|| entry.child("content").and_then(extract_atom_body));
 
             items.push(FeedItem {
                 title: item_title,
                 link,
                 published,
-                summary,
+                body,
+                from_summary,
             });
         }
 
@@ -476,20 +495,21 @@ fn parse_rss_channel(channel: &XmlElement, item_container: &XmlElement) -> Parse
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let summary = item
+        let content = item
             .child_text("content:encoded")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                item.child_text("description")
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .map(|s| FeedBody::Html(s.trim().to_string()));
+            .filter(|s| !s.trim().is_empty());
+        let body = content
+            .or_else(|| item.child_text("description"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| FeedBody::Html(s.to_owned()));
 
         items.push(FeedItem {
             title: item_title,
             link,
             published,
-            summary,
+            body,
+            from_summary: content.is_none(),
         });
     }
 
