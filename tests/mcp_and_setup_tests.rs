@@ -700,6 +700,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     // 1. --dry-run does not invoke mock CLIs or write skill files.
     let dry_out = Command::new(pleb_bin)
         .env("HOME", &fake_home)
+        .env_remove("CODEX_HOME")
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
@@ -729,6 +730,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     // 2. Full `pleb setup --json` registers both harnesses and installs bundled skills.
     let reg_out = Command::new(pleb_bin)
         .env("HOME", &fake_home)
+        .env_remove("CODEX_HOME")
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_CLAUDE_BIN", &mock_claude)
@@ -861,6 +863,37 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     assert_eq!(missing_err["kind"], "setup_error");
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_installs_codex_skill_under_codex_home() {
+    for target in ["codex", "all"] {
+        let work = hermetic_dir("setup-codex");
+        let home = work.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let codex_home = work.join("codex");
+        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("HOME", &home)
+            .env("CODEX_HOME", &codex_home)
+            .env("PLEB_HOME", &work)
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_CLAUDE_BIN", "/usr/bin/true")
+            .env("PLEB_CODEX_BIN", "/usr/bin/true")
+            .args(["setup", "--target", target, "--hooks", "none"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "setup --target {target}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(codex_home.join("skills/pleb/SKILL.md").is_file());
+        assert!(!home.join(".codex/skills").exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
 }
 
 #[cfg(unix)]

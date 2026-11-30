@@ -4,7 +4,7 @@
 
 Through `v0.5.0`, `pleb` has shipped source-only releases on `crates.io` and in the `MeSH-Inc/homebrew-tap` Homebrew formula. Because prebuilt Chromium 154 Cronet archives (`libcronet.a` on macOS `arm64`, `libcronet.so` on Linux `x86_64`/`aarch64`) are too large for `crates.io` and cannot be downloaded inside Homebrew's offline build sandbox, both channels compile `pleb` from source with the pure-Rust `reqwest`/`rustls` fallback. Acquiring Chromium 154 Cronet TLS/HTTP2/QUIC fingerprinting currently requires cloning the repository, installing a Rust toolchain, running `./scripts/download-cronet-*.sh`, and running `cargo install --path . --features cronet --locked`.
 
-**Milestone 12 delivers reproducible, checksum-verified prebuilt Cronet release archives and routes direct downloads and Homebrew installs through those identical bytes**:
+**Milestone 12 delivers checksum-verified prebuilt Cronet release archives and routes direct downloads and Homebrew installs through those identical bytes**:
 
 - A fresh agent host without a Rust toolchain or repository checkout installs a single versioned archive (`pleb-v<VERSION>-<TARGET>.tar.gz`), verifies `cronet_enabled == true`, fetches pages over Cronet, extracts PDFs through the env-scrubbed worker subprocess, installs the version-locked `SKILL.md`, and initializes `pleb mcp`.
 - Homebrew (`packaging/homebrew/pleb.rb` and `MeSH-Inc/homebrew-tap`) consumes the exact same GitHub Release archives and SHA-256 digests on supported targets, falling back to source build only where no prebuilt Cronet archive exists.
@@ -33,7 +33,7 @@ Every prebuilt archive is published to the tagged GitHub Release (`v<VERSION>`) 
 | `x86_64-unknown-linux-gnu` | Linux `x86_64` | Dynamic `libcronet.so` colocated in `bin/` (`$ORIGIN`) | `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz` |
 | `aarch64-unknown-linux-gnu` | Linux `aarch64` | Dynamic `libcronet.so` colocated in `bin/` (`$ORIGIN`) | `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` |
 
-Each archive is accompanied by `<archive>.sha256` containing `<hex>  <basename>` (standard `shasum -a 256` / `sha256sum` format).
+Each archive is accompanied by `<archive>.sha256` containing `<hex>  <basename>` (standard `shasum -a 256` / `sha256sum` format). Deterministic tar output and pinned-digest container rebuilds are deferred.
 
 ### 2.2 Archive Layout
 
@@ -77,13 +77,13 @@ pleb-v<VERSION>-<TARGET>/
 - **Objective**: Commit `docs/12-prebuilt-distribution.md` and `THIRD_PARTY_NOTICES.md`; gate Linux checkout `rpath` behind `PLEB_RELEASE_RPATH=1` in `build.rs`; add `scripts/package-release.sh` and `scripts/test-release.sh`; build and smoke-test the macOS `arm64` static Cronet release archive outside the checkout.
 - **Touched Files**: `docs/12-prebuilt-distribution.md`, `THIRD_PARTY_NOTICES.md`, `build.rs`, `scripts/package-release.sh`, `scripts/test-release.sh`, `README.md`, `README-FULL.md`.
 - **Acceptance**:
-  - `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` builds a reproducible `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` + `.sha256` from the pinned `lib/darwin_arm64/libcronet.a` (`SHA-256` verified by `scripts/download-cronet-macos.sh`).
+  - `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` builds `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` and writes its `.sha256` sidecar using the pinned `lib/darwin_arm64/libcronet.a` (`SHA-256` verified by `scripts/download-cronet-macos.sh`).
   - `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` passes all checks in an isolated `/tmp/pleb-reltest-*` prefix (`0o700`, `PLEB_HOME` isolated, `PLEB_NO_HOME_CEF=1`, `PLEB_NO_KEYCHAIN=1`, cleared `LD_LIBRARY_PATH`):
-    - Archive SHA-256 matches `.sha256` sidecar.
+    - The mandatory `.sha256` sidecar names the exact archive basename and its SHA-256 matches the archive bytes.
     - Binary links only system frameworks/`/usr/lib/*` with zero checkout paths.
     - `pleb --version` matches archive version.
     - `pleb status --json` reports `cronet_enabled == true`.
-    - `pleb skill print` emits valid `SKILL.md` frontmatter and `pleb skill install --dir <isolated>` installs + writes `.pleb-skill.sha256`.
+    - `pleb skill print` emits valid `SKILL.md` frontmatter. Its output, archived `share/pleb/skills/pleb/SKILL.md`, and the copy written by `pleb skill install --dir <isolated>` are byte-identical. The install also writes `.pleb-skill.sha256`.
     - Local HTTP HTML fetch extracts expected Markdown over Cronet.
     - Local HTTP PDF fetch extracts expected page text through the env-scrubbed PDF worker subprocess.
     - `pleb mcp` responds cleanly to JSON-RPC `initialize` and `tools/list`.
@@ -93,8 +93,8 @@ pleb-v<VERSION>-<TARGET>/
 
 - **Objective**: Run `scripts/package-release.sh --container` (building inside `docker.io/library/rust:1-bullseye` with `PLEB_RELEASE_RPATH=1` and `CARGO_TARGET_DIR=/tmp/pleb-cargo-target` so published Linux archives bind `GLIBC <= 2.31` rather than a rolling-distro host glibc) and `scripts/test-release.sh --max-glibc 2.31` on Linux `x86_64` (and `aarch64` when a native runner is available) using `scripts/download-cronet-linux.sh`.
 - **Invariants**:
-  - `readelf -d bin/pleb` shows `$ORIGIN` as the sole `RUNPATH`/`RPATH` and zero checkout directory paths.
-  - `readelf -V bin/pleb` binds `GLIBC <= 2.31` (`GLIBC_2.30` verified in `v0.5.1`, matching Ubuntu 20.04+/Debian 11+/RHEL 9+/Fedora/Arch; `libcronet.so` requires `GLIBC_2.17`).
+  - `readelf -d bin/pleb` shows exactly one `RPATH` or `RUNPATH` entry with the exact value `$ORIGIN`.
+  - `readelf -V` succeeds and finds GLIBC symbol versions in both `bin/pleb` and `bin/libcronet.so`. The maximum in each binary is at most `GLIBC_2.31` when the smoke runs with `--max-glibc 2.31`.
   - Extracting into an isolated directory with `LD_LIBRARY_PATH` unset succeeds for `pleb status --json` (`cronet_enabled == true`), local HTTP HTML fetch, env-scrubbed PDF worker extraction, and `pleb mcp`.
   - A Linux target is attached to a GitHub Release only after its native `scripts/test-release.sh --max-glibc 2.31` run passes.
 
@@ -119,4 +119,4 @@ Every Milestone 12 commit and release candidate must satisfy:
 - `corpus_evaluation`: `ratchet == 1.000` and original-cohort `baseline_signal_density >= 0.522`
 - `untyped_error_matches == 0` across `src/transport/` and `src/daemon/`
 - `README.md` / `README-FULL.md` CLI and environment contract parity (`tests/cli_tests.rs`)
-- `scripts/test-release.sh <archive>` passing on every target before publication
+- `scripts/test-release.sh <archive>` passing on every target before publication, with `--max-glibc 2.31` on Linux

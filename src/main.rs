@@ -2527,11 +2527,19 @@ fn resolve_home_dir() -> Result<PathBuf, CliError> {
     })
 }
 
+fn resolve_codex_skill_target() -> Result<PathBuf, CliError> {
+    let base = match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => resolve_home_dir()?.join(".codex"),
+    };
+    Ok(base.join("skills/pleb"))
+}
+
 fn resolve_setup_skill_targets(target: setup::SetupTarget) -> Result<Vec<PathBuf>, CliError> {
     match target {
         setup::SetupTarget::All => resolve_skill_install_targets(None),
         setup::SetupTarget::Claude => Ok(vec![resolve_home_dir()?.join(".claude/skills/pleb")]),
-        setup::SetupTarget::Codex => Ok(vec![resolve_home_dir()?.join(".codex/skills/pleb")]),
+        setup::SetupTarget::Codex => Ok(vec![resolve_codex_skill_target()?]),
     }
 }
 
@@ -2600,7 +2608,7 @@ fn resolve_skill_install_targets(dir: Option<PathBuf>) -> Result<Vec<PathBuf>, C
         home.join(".agents/skills/pleb"),
         home.join(".gemini/config/skills/pleb"),
         home.join(".claude/skills/pleb"),
-        home.join(".codex/skills/pleb"),
+        resolve_codex_skill_target()?,
         home.join(".config/opencode/skills/pleb"),
     ])
 }

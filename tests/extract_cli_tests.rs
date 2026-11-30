@@ -571,4 +571,10 @@ fn extract_without_url_keeps_relative_links_and_omits_url_metadata() {
     assert_eq!(json.status.code(), Some(0));
     let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert!(payload.get("url").is_none(), "payload={payload}");
+
+    let url = "https://example.com/guide";
+    let json = run_with_stdin(&["--json", "extract", "--url", url, "-"], html, home);
+    assert_eq!(json.status.code(), Some(0));
+    let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(payload["url"], url);
 }

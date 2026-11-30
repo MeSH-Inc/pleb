@@ -226,7 +226,7 @@ struct PageCacheKey {
 
 Define **three explicit, mutually exclusive request forms** (preserving 100% backwards compatibility with existing single-URL and URL-less passive attach callers):
 
-1. **Single navigation**: `url` present, `urls` absent, `no_navigate` false/absent. Existing single-URL contract unchanged (including loopback test contract in `tests/mcp_and_setup_tests.rs`).
+1. **Single navigation**: `url` present, `urls` absent, `no_navigate` false/absent. The delivered single-URL contract was extended in commit `513b6c7` with a 262,144-byte default and ceiling for MCP content and `Next-Offset` continuation. With `focus` and no explicit `max_bytes`, the default remains 16,000 bytes.
 2. **Passive attach**: `no_navigate: true`, `urls` absent, optional `url` (origin assertion). Existing Milestone 7 contract unchanged.
 3. **Public batch fetch**: `urls: string[]` (`1..=10` items), `url` absent, `no_navigate` false/absent.
    - **Preflight & authority bounds**: Validate every URL before launching any request; reject userinfo and local/private destinations (`is_local_or_private_host`) across the entire batch; enforce SSRF/private-IP guards at connection and redirect time.

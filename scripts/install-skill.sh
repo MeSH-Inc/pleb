@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SOURCE_DIR="${REPO_ROOT}/skills/pleb"
+CODEX_BASE="${CODEX_HOME:-${HOME}/.codex}"
 
 if [[ ! -f "${SOURCE_DIR}/SKILL.md" ]]; then
     echo "error: canonical skill not found at ${SOURCE_DIR}/SKILL.md" >&2
@@ -14,7 +15,7 @@ TARGETS=(
     "${HOME}/.agents/skills/pleb"
     "${HOME}/.gemini/config/skills/pleb"
     "${HOME}/.claude/skills/pleb"
-    "${HOME}/.codex/skills/pleb"
+    "${CODEX_BASE}/skills/pleb"
     "${HOME}/.config/opencode/skills/pleb"
 )
 
@@ -36,7 +37,8 @@ LEGACY_SYMLINKS=(
     "${HOME}/.agents/skills/mesh-wick"
     "${HOME}/.gemini/config/skills/mesh-wick"
     "${HOME}/.claude/skills/mesh-wick"
-    "${HOME}/.codex/skills/mesh-wick"
+    "${HOME}/.claude/skills/wick"
+    "${CODEX_BASE}/skills/mesh-wick"
     "${HOME}/.config/opencode/skills/mesh-wick"
 )
 
@@ -46,9 +48,3 @@ for legacy in "${LEGACY_SYMLINKS[@]}"; do
         echo "removed legacy ${legacy}"
     fi
 done
-
-LEGACY_CLAUDE_SKILL="${HOME}/.claude/skills/wick"
-if [[ -e "${LEGACY_CLAUDE_SKILL}" || -L "${LEGACY_CLAUDE_SKILL}" ]]; then
-    rm -rf "${LEGACY_CLAUDE_SKILL}"
-    echo "removed legacy ${LEGACY_CLAUDE_SKILL}"
-fi

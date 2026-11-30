@@ -7,6 +7,8 @@
 ```bash
 # Homebrew — prebuilt Chromium 154 Cronet binary on macOS arm64 & Linux x86_64 (no Rust required)
 brew install MeSH-Inc/tap/pleb
+# Optional CEF renderer on Apple Silicon with Homebrew
+bash "$(brew --prefix pleb)/share/pleb/scripts/install-cef-mac.sh"
 
 # Or build from a repository checkout with Chromium 154 Cronet
 ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
@@ -15,7 +17,7 @@ cargo install --path . --features cronet --locked
 # Or install from crates.io (pure-Rust reqwest/rustls with session cookies; no Chrome TLS)
 cargo install pleb
 
-# Optional: local offscreen CEF v6-meta renderer for automatic 403/SPA escalation
+# Optional CEF v6-meta renderer from a source checkout for automatic 403/SPA escalation
 bash scripts/install-cef-mac.sh --force   # or bash scripts/install-cef-linux.sh --force
 
 # Register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook (PreToolUse redirect by default)

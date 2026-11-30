@@ -1767,13 +1767,11 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_keychain_and_skill_install()
-{
+async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keychain() {
     use tokio::io::AsyncWriteExt;
 
     let base = spawn_cli_test_server().await;
     let state_dir = temp_dir();
-    let skill_root = temp_dir();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Unknown CLI flags without --json exit 1 (never colliding with exit 2); --help/--version exit 0.
@@ -1956,177 +1954,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_keychain_
     assert_eq!(kc_out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&kc_out.stderr).contains("PLEB_NO_KEYCHAIN=1"));
 
-    // 5. `pleb skill install --dir` writes canonical SKILL.md, stays idempotent, guards edits, and supports --force.
-    let target_dir = skill_root.path().join("pleb");
-    let canonical = Command::new(pleb_bin)
-        .args(["skill", "print"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(canonical.status.code(), Some(0));
-    let canonical_str = String::from_utf8_lossy(&canonical.stdout).to_string();
-
-    let first = Command::new(pleb_bin)
-        .args([
-            "--json",
-            "skill",
-            "install",
-            "--dir",
-            target_dir.to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(
-        first.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(first_json["installed"][0]["status"], "installed");
-    let installed_file = target_dir.join("SKILL.md");
-    assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
-
-    let second = Command::new(pleb_bin)
-        .args([
-            "--json",
-            "skill",
-            "install",
-            "--dir",
-            target_dir.to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(second.status.code(), Some(0));
-    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
-    assert_eq!(second_json["installed"][0]["status"], "up_to_date");
-
-    fs::write(&installed_file, "local customization\n").unwrap();
-    let conflict = Command::new(pleb_bin)
-        .args(["skill", "install", "--dir", target_dir.to_str().unwrap()])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(conflict.status.code(), Some(1));
-    assert_eq!(
-        fs::read_to_string(&installed_file).unwrap(),
-        "local customization\n"
-    );
-
-    let forced = Command::new(pleb_bin)
-        .args([
-            "--json",
-            "skill",
-            "install",
-            "--dir",
-            target_dir.to_str().unwrap(),
-            "--force",
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(forced.status.code(), Some(0));
-    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
-    assert_eq!(forced_json["installed"][0]["status"], "installed");
-    assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
-
-    // Exercise the actual prior release, whose installer wrote no checksum sidecar.
-    let mut prior_skill = Vec::new();
-    std::io::Read::read_to_end(
-        &mut flate2::read::GzDecoder::new(&include_bytes!("fixtures/pleb-skill-v0.4.1.md.gz")[..]),
-        &mut prior_skill,
-    )
-    .unwrap();
-    let prior_hash = pleb::fetch::sha256_hex(&prior_skill);
-    assert_eq!(
-        prior_hash,
-        "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827"
-    );
-    let home_root = TempDir::new();
-    let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
-    let codex_skill_dir = home_root.path().join(".codex/skills/pleb");
-    fs::create_dir_all(&claude_skill_dir).unwrap();
-    fs::create_dir_all(&codex_skill_dir).unwrap();
-    fs::write(claude_skill_dir.join("SKILL.md"), &prior_skill).unwrap();
-    assert!(!claude_skill_dir.join(".pleb-skill.sha256").exists());
-    fs::write(codex_skill_dir.join("SKILL.md"), "user edited skill\n").unwrap();
-    fs::write(
-        codex_skill_dir.join(".pleb-skill.sha256"),
-        format!("{prior_hash}\n"),
-    )
-    .unwrap();
-
-    let status_before = Command::new(pleb_bin)
-        .env("HOME", home_root.path())
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(state_dir.path())
-        .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(status_before.status.code(), Some(0));
-    let status_before_json: serde_json::Value =
-        serde_json::from_slice(&status_before.stdout).unwrap();
-    let skills_before = status_before_json["skills"].as_array().unwrap();
-    assert!(skills_before.iter().any(|s| {
-        s["path"]
-            .as_str()
-            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
-            && s["status"] == "stale"
-    }));
-    assert!(skills_before.iter().any(|s| {
-        s["path"]
-            .as_str()
-            .is_some_and(|p| p.contains(".codex/skills/pleb/SKILL.md"))
-            && s["status"] == "modified"
-    }));
-
-    let auto_updated = Command::new(pleb_bin)
-        .args([
-            "--json",
-            "skill",
-            "install",
-            "--dir",
-            claude_skill_dir.to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(auto_updated.status.code(), Some(0));
-    let auto_updated_json: serde_json::Value =
-        serde_json::from_slice(&auto_updated.stdout).unwrap();
-    assert_eq!(auto_updated_json["installed"][0]["status"], "updated");
-    assert_eq!(
-        fs::read_to_string(claude_skill_dir.join("SKILL.md")).unwrap(),
-        canonical_str
-    );
-
-    let status_after = Command::new(pleb_bin)
-        .env("HOME", home_root.path())
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--state-dir"])
-        .arg(state_dir.path())
-        .args(["--json", "status"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(status_after.status.code(), Some(0));
-    let status_after_json: serde_json::Value =
-        serde_json::from_slice(&status_after.stdout).unwrap();
-    let skills_after = status_after_json["skills"].as_array().unwrap();
-    assert!(skills_after.iter().any(|s| {
-        s["path"]
-            .as_str()
-            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
-            && s["status"] == "up_to_date"
-    }));
-
-    // 6. `--focus` rejects incompatible formats/flags loudly and works cleanly on markdown fetches.
+    // 5. `--focus` rejects incompatible formats/flags loudly and works cleanly on markdown fetches.
     for bad_args in [
         vec![
             "--json",
@@ -2192,6 +2020,300 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_keychain_
     let focused_json: serde_json::Value = serde_json::from_slice(&focused_ok.stdout).unwrap();
     assert_eq!(focused_json["content_outcome"], "complete");
     assert!(focused_json["content_bytes"].as_u64().unwrap() <= 1024);
+}
+
+#[tokio::test]
+async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() {
+    let state_dir = temp_dir();
+    let skill_root = temp_dir();
+    let home_root = temp_dir();
+    let skill_command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("HOME", home_root.path())
+            .env_remove("CODEX_HOME")
+            .env("PLEB_HOME", state_dir.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1");
+        command
+    };
+
+    // `pleb skill install --dir` writes canonical SKILL.md, stays idempotent, guards edits, and supports --force.
+    let target_dir = skill_root.path().join("pleb");
+    let canonical = skill_command()
+        .args(["skill", "print"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(canonical.status.code(), Some(0));
+    let canonical_str = String::from_utf8_lossy(&canonical.stdout).to_string();
+
+    let first = skill_command()
+        .args([
+            "--json",
+            "skill",
+            "install",
+            "--dir",
+            target_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["installed"][0]["status"], "installed");
+    let installed_file = target_dir.join("SKILL.md");
+    assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
+
+    let second = skill_command()
+        .args([
+            "--json",
+            "skill",
+            "install",
+            "--dir",
+            target_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(second.status.code(), Some(0));
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second_json["installed"][0]["status"], "up_to_date");
+
+    fs::write(&installed_file, "local customization\n").unwrap();
+    let conflict = skill_command()
+        .args(["skill", "install", "--dir", target_dir.to_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(&installed_file).unwrap(),
+        "local customization\n"
+    );
+
+    let forced = skill_command()
+        .args([
+            "--json",
+            "skill",
+            "install",
+            "--dir",
+            target_dir.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(forced.status.code(), Some(0));
+    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert_eq!(forced_json["installed"][0]["status"], "installed");
+    assert_eq!(fs::read_to_string(&installed_file).unwrap(), canonical_str);
+
+    // Exercise the actual prior release, whose installer wrote no checksum sidecar.
+    let mut prior_skill = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(&include_bytes!("fixtures/pleb-skill-v0.4.1.md.gz")[..]),
+        &mut prior_skill,
+    )
+    .unwrap();
+    let prior_hash = pleb::fetch::sha256_hex(&prior_skill);
+    assert_eq!(
+        prior_hash,
+        "d7a6b99d7159e6870ced58d5cd7ed690eab1ee8539786f15396d6bcccc59b827"
+    );
+    let claude_skill_dir = home_root.path().join(".claude/skills/pleb");
+    let codex_skill_dir = home_root.path().join(".codex/skills/pleb");
+    fs::create_dir_all(&claude_skill_dir).unwrap();
+    fs::create_dir_all(&codex_skill_dir).unwrap();
+    fs::write(claude_skill_dir.join("SKILL.md"), &prior_skill).unwrap();
+    assert!(!claude_skill_dir.join(".pleb-skill.sha256").exists());
+    fs::write(codex_skill_dir.join("SKILL.md"), "user edited skill\n").unwrap();
+    fs::write(
+        codex_skill_dir.join(".pleb-skill.sha256"),
+        format!("{prior_hash}\n"),
+    )
+    .unwrap();
+
+    let status_before = skill_command()
+        .args(["--json", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_before.status.code(), Some(0));
+    let status_before_json: serde_json::Value =
+        serde_json::from_slice(&status_before.stdout).unwrap();
+    let skills_before = status_before_json["skills"].as_array().unwrap();
+    assert!(skills_before.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
+            && s["status"] == "stale"
+    }));
+    assert!(skills_before.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".codex/skills/pleb/SKILL.md"))
+            && s["status"] == "modified"
+    }));
+
+    let auto_updated = skill_command()
+        .args([
+            "--json",
+            "skill",
+            "install",
+            "--dir",
+            claude_skill_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(auto_updated.status.code(), Some(0));
+    let auto_updated_json: serde_json::Value =
+        serde_json::from_slice(&auto_updated.stdout).unwrap();
+    assert_eq!(auto_updated_json["installed"][0]["status"], "updated");
+    assert_eq!(
+        fs::read_to_string(claude_skill_dir.join("SKILL.md")).unwrap(),
+        canonical_str
+    );
+
+    let status_after = skill_command()
+        .args(["--json", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_after.status.code(), Some(0));
+    let status_after_json: serde_json::Value =
+        serde_json::from_slice(&status_after.stdout).unwrap();
+    let skills_after = status_after_json["skills"].as_array().unwrap();
+    assert!(skills_after.iter().any(|s| {
+        s["path"]
+            .as_str()
+            .is_some_and(|p| p.contains(".claude/skills/pleb/SKILL.md"))
+            && s["status"] == "up_to_date"
+    }));
+}
+
+#[tokio::test]
+async fn cli_skill_install_and_status_resolve_codex_home() {
+    for use_codex_home in [true, false] {
+        let state_dir = temp_dir();
+        let home = temp_dir();
+        let codex_home = temp_dir();
+        let skill_command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+            command
+                .env("HOME", home.path())
+                .env("PLEB_HOME", state_dir.path())
+                .env("PLEB_NO_HOME_CEF", "1")
+                .env("PLEB_NO_KEYCHAIN", "1");
+            if use_codex_home {
+                command.env("CODEX_HOME", codex_home.path());
+            } else {
+                command.env("CODEX_HOME", "");
+            }
+            command
+        };
+
+        let install = skill_command()
+            .args(["skill", "install"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            install.status.success(),
+            "{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        let codex_base = if use_codex_home {
+            assert!(!home.path().join(".codex/skills").exists());
+            codex_home.path().to_path_buf()
+        } else {
+            home.path().join(".codex")
+        };
+        let skill_path = codex_base.join("skills/pleb/SKILL.md");
+        assert!(skill_path.is_file(), "{}", skill_path.display());
+
+        let status = skill_command()
+            .args(["status", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert!(
+            status["skills"].as_array().unwrap().iter().any(|skill| {
+                skill["path"].as_str() == skill_path.to_str() && skill["status"] == "up_to_date"
+            }),
+            "{status}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn install_skill_script_preserves_legacy_claude_directory_and_links_five_targets() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = repository.join("skills/pleb").canonicalize().unwrap();
+    for use_codex_home in [true, false] {
+        let state_dir = temp_dir();
+        let home = temp_dir();
+        let codex_home = temp_dir();
+        let legacy_claude_skill = home.path().join(".claude/skills/wick");
+        fs::create_dir_all(&legacy_claude_skill).unwrap();
+        let preserved_file = legacy_claude_skill.join("keep.txt");
+        fs::write(&preserved_file, b"user-owned skill data\n").unwrap();
+
+        let mut command = Command::new("bash");
+        command
+            .arg(repository.join("scripts/install-skill.sh"))
+            .env("HOME", home.path())
+            .env("PLEB_HOME", state_dir.path())
+            .env("PLEB_NO_HOME_CEF", "1");
+        let codex_base = if use_codex_home {
+            command.env("CODEX_HOME", codex_home.path());
+            codex_home.path().to_path_buf()
+        } else {
+            command.env_remove("CODEX_HOME");
+            home.path().join(".codex")
+        };
+        let legacy_codex_skill = codex_base.join("skills/mesh-wick");
+        fs::create_dir_all(legacy_codex_skill.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&source, &legacy_codex_skill).unwrap();
+
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&preserved_file).unwrap(),
+            b"user-owned skill data\n"
+        );
+        assert!(fs::symlink_metadata(&legacy_codex_skill).is_err());
+        for target in [
+            home.path().join(".agents/skills/pleb"),
+            home.path().join(".gemini/config/skills/pleb"),
+            home.path().join(".claude/skills/pleb"),
+            codex_base.join("skills/pleb"),
+            home.path().join(".config/opencode/skills/pleb"),
+        ] {
+            assert!(fs::symlink_metadata(&target).unwrap().is_symlink());
+            assert_eq!(target.canonicalize().unwrap(), source);
+        }
+        if use_codex_home {
+            assert!(!home.path().join(".codex/skills").exists());
+        }
+    }
 }
 
 #[tokio::test]

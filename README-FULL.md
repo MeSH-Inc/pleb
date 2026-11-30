@@ -153,7 +153,7 @@ Both installers accept `--prefix <dir>` to install into an isolated directory ra
 
 ### Agent Skill Installation
 
-The repository ships a version-locked agent reference at [skills/pleb/SKILL.md](skills/pleb/SKILL.md), embedded directly into the `pleb` binary (`pleb skill print`). Install it into local agent harness directories (`~/.agents`, `~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`) from any installed binary, or symlink it from a source checkout:
+The repository ships a version-locked agent reference at [skills/pleb/SKILL.md](skills/pleb/SKILL.md), embedded directly into the `pleb` binary (`pleb skill print`). Install it into local agent harness directories (`~/.agents`, `~/.gemini`, `~/.claude`, `$CODEX_HOME/skills`, `~/.config/opencode`) from any installed binary, or symlink it from a source checkout. Codex uses `~/.codex/skills` when `CODEX_HOME` is unset or empty.
 
 ```bash
 pleb skill install [--dir <PATH>] [--force]   # works anywhere (binary-only or source)
@@ -197,7 +197,7 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 `Cargo.toml` sets pure-Rust `reqwest` (`rustls`) as the default feature set so `cargo install pleb` and offline package-manager sandboxes (such as Homebrew) build cleanly without external prebuilt binary downloads:
 
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
-- **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz`.
+- **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive on macOS with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` or on Linux with `bash scripts/package-release.sh --container --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on macOS or `bash scripts/test-release.sh --max-glibc 2.31 /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on Linux.
 - **Homebrew tap formula**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the verified prebuilt Chromium 154 Cronet archives directly on macOS `arm64` and Linux `x86_64` (keeping `libcronet.so` beside `pleb` in `libexec` on Linux) alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), and `THIRD_PARTY_NOTICES.md`, falling back to a pure-Rust source build only on platforms without a prebuilt archive or `--HEAD`.
 - **Verification**: Check crate packaging contents before publishing with `cargo package --list`.
 
@@ -259,7 +259,7 @@ CLI / Library Call
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `12`) |
+| `docs/` | Milestone architecture specifications (`01` through `13`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---
@@ -612,7 +612,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-domain <HOST>` | bare DNS hostname | Mandatory non-public-suffix pin (offline Mozilla PSL, plus exact `localhost` with explicit port for local tests) paired with `--storage-state`. |
 | `--output-dir <DIR>` | private (`0o700`) directory | Required destination directory whenever authenticated `--stage`, `--stage-resources`, or `--resources diagrams\|all` writes staged files (authenticated runs never write into `~/.pleb/artifacts/`). |
 
-In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large Markdown pages (`>= 12 KiB` with `2+` headings, when unauthenticated) and `UI-Gated: ... | untrusted labels: ...` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
+In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large Markdown pages (`>= 12,000 bytes` with `2+` headings, when unauthenticated) and `UI-Gated: ... | untrusted labels: ...` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
 
 #### Deterministic Escalation Matrix
 
@@ -698,6 +698,8 @@ pleb skill print            # Emit bundled skills/pleb/SKILL.md (--json supporte
 pleb skill install          # Write bundled SKILL.md into local agent skill directories (or --dir <PATH>)
 ```
 
+For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `16000` bytes. Use `offset` with the returned `Next-Offset` to continue.
+
 ---
 
 ## Configuration and State Layout
@@ -709,6 +711,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | Variable | Effect |
 | :--- | :--- |
 | `PLEB_HOME` | Default path for `--state-dir` (fallback: `~/.pleb`). |
+| `CODEX_HOME` | Base directory for the Codex skill at `$CODEX_HOME/skills/pleb`. Defaults to `~/.codex` when unset or empty. |
 | `PLEB_PROXY` | Default value for `--proxy` (SOCKS5/HTTP proxy URL). |
 | `PLEB_NO_DAEMON` | Default for `--no-daemon` (bypass `daemon.sock`). |
 | `PLEB_DAEMON_IDLE_SECONDS` | Default for `--daemon-idle-timeout` (seconds, default `300`). |
@@ -803,7 +806,8 @@ Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimite
 
 | Field | Type | Notes |
 | :--- | :--- | :--- |
-| `url`, `content_type` | `string` | Validated origin URL metadata (`--url`) and resolved input MIME |
+| `url?` | `string` | Validated origin URL metadata, emitted when `--url` is supplied |
+| `content_type` | `string` | Resolved input MIME type |
 | `title` | `string \| null` | Extracted document title if present |
 | `content` | `string` | Extracted content (**omitted** with `--metadata-only`) |
 | `content_bytes` | `number` | Byte length of `content` |
@@ -908,6 +912,9 @@ The milestone specifications in `docs/` record point-in-time design history (ear
 - [docs/08-declarative-reveal-scroll-and-dataset-indexing.md](docs/08-declarative-reveal-scroll-and-dataset-indexing.md) — Milestone 8 design specification (declarative `--reveal`, bounded `--scroll`, passive XHR `Dataset` indexing, CEF `v6-meta`).
 - [docs/09-domain-pinned-storage-state-handoff.md](docs/09-domain-pinned-storage-state-handoff.md) — Milestone 9 design specification (domain-pinned `storageState.json` handoff, `AuthenticatedRuntime`, disposable CDP `BrowserContext` isolation).
 - [docs/10-document-completeness-cache-and-mcp-ergonomics.md](docs/10-document-completeness-cache-and-mcp-ergonomics.md) — Milestone 10 design specification (supervised native PDF + structured data extraction, strictly anonymous RFC 9111 HTTP pagination cache, MCP batch `pleb_fetch` + confined offline `pleb_extract`, and Linux CEF parity).
+- [docs/11-bounded-multipage-exploration.md](docs/11-bounded-multipage-exploration.md) — Milestone 11 design specification (bounded URL discovery and multi-page evidence extraction).
+- [docs/12-prebuilt-distribution.md](docs/12-prebuilt-distribution.md) — Milestone 12 design specification (prebuilt Cronet archives and Homebrew distribution).
+- [docs/13-openapi-operation-reader.md](docs/13-openapi-operation-reader.md) — Milestone 13 design specification (offline, bounded OpenAPI operation reading).
 
 ---
 

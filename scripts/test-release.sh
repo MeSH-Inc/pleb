@@ -18,7 +18,7 @@ ARCHIVE_PATH=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --max-glibc)
-            if [[ $# -lt 2 || -z "$2" ]]; then
+            if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+\.[0-9]+$ ]]; then
                 echo "Error: --max-glibc requires a MAJOR.MINOR version (for example 2.31)." >&2
                 exit 1
             fi
@@ -27,6 +27,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --max-glibc=*)
             MAX_GLIBC="${1#--max-glibc=}"
+            if [[ ! "$MAX_GLIBC" =~ ^[0-9]+\.[0-9]+$ ]]; then
+                echo "Error: --max-glibc requires a MAJOR.MINOR version (for example 2.31)." >&2
+                exit 1
+            fi
             shift
             ;;
         -h|--help)
@@ -68,21 +72,27 @@ EXPECTED_VERSION="${BASH_REMATCH[1]}"
 ARCHIVE_TARGET="${BASH_REMATCH[3]}"
 ROOT_NAME="pleb-v${EXPECTED_VERSION}-${ARCHIVE_TARGET}"
 
-# Verify checksum sidecar when present.
+# Verify the archive basename and digest against the sidecar.
 SHA_FILE="${ARCHIVE_ABS}.sha256"
-if [[ -f "$SHA_FILE" ]]; then
-    echo "[1/6] Verifying archive SHA-256 against $(basename "$SHA_FILE")..."
-    (
-        cd "$(dirname "$ARCHIVE_ABS")"
-        if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c "$(basename "$SHA_FILE")"
-        else
-            shasum -a 256 -c "$(basename "$SHA_FILE")"
-        fi
-    )
-else
-    echo "[1/6] Skipping sidecar SHA-256 verification (no $(basename "$SHA_FILE") present)."
+if [[ ! -f "$SHA_FILE" ]]; then
+    echo "Error: required SHA-256 sidecar not found: $SHA_FILE" >&2
+    exit 1
 fi
+echo "[1/6] Verifying archive SHA-256 against $(basename "$SHA_FILE")..."
+CHECKSUM_LINE="$(cat "$SHA_FILE")"
+CHECKSUM_PATTERN='^[[:xdigit:]]{64} [ *](.+)$'
+if [[ ! "$CHECKSUM_LINE" =~ $CHECKSUM_PATTERN || "${BASH_REMATCH[1]}" != "$ARCHIVE_NAME" ]]; then
+    echo "Error: SHA-256 sidecar must contain a checksum for exactly $ARCHIVE_NAME." >&2
+    exit 1
+fi
+(
+    cd "$(dirname "$ARCHIVE_ABS")"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s\n' "$CHECKSUM_LINE" | sha256sum -c -
+    else
+        printf '%s\n' "$CHECKSUM_LINE" | shasum -a 256 -c -
+    fi
+)
 
 # Audit tarball layout before extraction.
 echo "[2/6] Auditing archive contents..."
@@ -167,35 +177,50 @@ if [[ "$HOST_OS" == "Darwin" ]]; then
         exit 1
     fi
 elif [[ "$HOST_OS" == "Linux" ]]; then
-    if command -v readelf >/dev/null 2>&1; then
-        DYN_PATHS="$(readelf -d "$PLEB_BIN" | grep -E 'RPATH|RUNPATH' || true)"
-        if ! printf '%s\n' "$DYN_PATHS" | grep -Fq '$ORIGIN'; then
-            echo "Error: Linux binary is missing \$ORIGIN in RPATH/RUNPATH: $DYN_PATHS" >&2
-            exit 1
-        fi
-        if printf '%s\n' "$DYN_PATHS" | grep -qE '(/home/|/Users/|/Volumes/|/root/|lib/linux_)'; then
-            echo "Error: checkout path leaked into Linux RPATH/RUNPATH: $DYN_PATHS" >&2
-            exit 1
-        fi
-        MAX_SYM="$(readelf -V "$PLEB_BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
-        if [[ -n "$MAX_SYM" ]]; then
-            echo "  Detected max GLIBC symbol: ${MAX_SYM}"
-            if [[ -n "$MAX_GLIBC" ]]; then
-                python3 - "$MAX_SYM" "$MAX_GLIBC" <<'PY'
-import sys
-sym = sys.argv[1].removeprefix("GLIBC_")
-cap = sys.argv[2].removeprefix("GLIBC_")
-sym_t = tuple(int(x) for x in sym.split("."))
-cap_t = tuple(int(x) for x in cap.split("."))
-if sym_t > cap_t:
-    sys.exit(f"Error: binary requires GLIBC_{sym}, exceeding --max-glibc {cap}")
-PY
-            fi
-        fi
-    elif [[ -n "$MAX_GLIBC" ]]; then
-        echo "Error: --max-glibc requires readelf on PATH." >&2
+    if ! DYNAMIC_SECTION="$(LC_ALL=C readelf -d "$PLEB_BIN")"; then
+        echo "Error: readelf -d failed for $PLEB_BIN." >&2
         exit 1
     fi
+    if ! RPATH="$(awk '
+        /\((RPATH|RUNPATH)\)/ {
+            count++
+            if (match($0, /\[[^]]*\]/))
+                value = substr($0, RSTART + 1, RLENGTH - 2)
+        }
+        END {
+            if (count != 1)
+                exit 1
+            print value
+        }
+    ' <<< "$DYNAMIC_SECTION")" || [[ "$RPATH" != "\$ORIGIN" ]]; then
+        echo "Error: Linux bin/pleb must have exactly one RPATH/RUNPATH with value \$ORIGIN." >&2
+        exit 1
+    fi
+    for binary in "$PLEB_BIN" "${PREFIX}/bin/libcronet.so"; do
+        if ! VERSIONS="$(LC_ALL=C readelf -V "$binary")"; then
+            echo "Error: readelf -V failed for $binary." >&2
+            exit 1
+        fi
+        python3 - "$binary" "$MAX_GLIBC" 3<<< "$VERSIONS" <<'PY'
+import os
+import re
+import sys
+
+binary, ceiling = sys.argv[1:]
+with os.fdopen(3) as versions:
+    required = re.findall(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b", versions.read())
+if not required:
+    sys.exit(f"Error: no GLIBC symbol versions detected in {binary}.")
+
+def version(text):
+    return tuple(map(int, text.split(".")))
+
+maximum = max(required, key=version)
+print(f"  {os.path.basename(binary)}: max GLIBC symbol GLIBC_{maximum}")
+if ceiling and version(maximum) > version(ceiling):
+    sys.exit(f"Error: {binary} requires GLIBC_{maximum}, exceeding --max-glibc {ceiling}.")
+PY
+    done
     LDD_OUT="$(ldd "$PLEB_BIN")"
     if printf '%s\n' "$LDD_OUT" | grep -q 'not found'; then
         echo "Error: unresolved shared library in ldd output:" >&2
@@ -225,8 +250,9 @@ assert data.get("version") == expected_ver, f"unexpected version: {data.get('ver
 assert data.get("cronet_enabled") is True, f"expected cronet_enabled == True, got {data.get('cronet_enabled')}"
 PY
 
-SKILL_TEXT="$("$PLEB_BIN" skill print)"
-if ! printf '%s\n' "$SKILL_TEXT" | grep -q '^name: pleb$'; then
+SKILL_PRINT="${WORK_DIR}/skill-print.md"
+"$PLEB_BIN" skill print > "$SKILL_PRINT"
+if ! grep -q '^name: pleb$' "$SKILL_PRINT"; then
     echo "Error: pleb skill print did not contain 'name: pleb'" >&2
     exit 1
 fi
@@ -237,6 +263,12 @@ if [[ ! -f "${SKILL_OUT}/SKILL.md" || ! -f "${SKILL_OUT}/.pleb-skill.sha256" ]];
     echo "Error: pleb skill install did not write SKILL.md and .pleb-skill.sha256" >&2
     exit 1
 fi
+for skill in "${PREFIX}/share/pleb/skills/pleb/SKILL.md" "${SKILL_OUT}/SKILL.md"; do
+    if ! cmp -s "$SKILL_PRINT" "$skill"; then
+        echo "Error: $skill differs from pleb skill print." >&2
+        exit 1
+    fi
+done
 
 # Verify packaged CEF script sees its sibling ../cef/protocol.h.
 if [[ ! -f "${PREFIX}/share/pleb/scripts/../cef/protocol.h" ]]; then
