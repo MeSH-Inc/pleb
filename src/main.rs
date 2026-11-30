@@ -1278,7 +1278,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
 
-            let target_urls = if is_stdin {
+            let stream_stdin = is_stdin && jsonl && !is_authenticated;
+            let target_urls = if is_stdin && !stream_stdin {
                 if is_authenticated {
                     read_bounded_auth_batch_stdin()?
                 } else {
@@ -1402,16 +1403,21 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
                 if jsonl {
                     let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
-                    let encoded = serde_json::to_string(&item)
-                        .map_err(|e| CliError::runtime("serialization_error", e))?;
                     if let Some(ref path) = output {
+                        let encoded = serde_json::to_string(&item)
+                            .map_err(|e| CliError::runtime("serialization_error", e))?;
                         write_cli_output_file(
                             path,
                             format!("{encoded}\n").as_bytes(),
                             ctx.is_authenticated(),
                         )?;
                     } else {
-                        println!("{encoded}");
+                        return match batch_jsonl_stdout()
+                            .and_then(|mut stdout| write_batch_jsonl(&mut stdout, &item))
+                        {
+                            Ok(()) => Ok(ExitCode::SUCCESS),
+                            Err(error) => batch_jsonl_io_error(error),
+                        };
                     }
                 } else if json {
                     let encoded = if metadata_only {
@@ -1512,17 +1518,31 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 metadata_only,
             };
             let batch_is_authenticated = ctx.is_authenticated();
-            let mut results =
-                fetch::fetch_batch(Arc::new(ctx), target_urls, batch_opts, |_, item| {
-                    if jsonl {
-                        if let Ok(line) = serde_json::to_string(item) {
-                            let mut stdout = std::io::stdout().lock();
-                            let _ = writeln!(stdout, "{line}");
-                            let _ = stdout.flush();
-                        }
+            let ctx = Arc::new(ctx);
+            if jsonl {
+                let mut stdout = match batch_jsonl_stdout() {
+                    Ok(stdout) => stdout,
+                    Err(error) => return batch_jsonl_io_error(error),
+                };
+                let completed = |_, item: &BatchItemResult| write_batch_jsonl(&mut stdout, item);
+                let result = if stream_stdin {
+                    let requests = fetch::batch_stdin_requests(batch_opts.fetch, metadata_only)
+                        .map_err(|error| CliError::runtime("io_error", error))?;
+                    fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await
+                } else {
+                    let requests =
+                        futures_util::stream::iter(batch_opts.requests(target_urls).map(Ok));
+                    fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await
+                };
+                return match result {
+                    Ok(summary) if summary.total == 0 => {
+                        Err(CliError::invalid_input("no URLs provided on stdin"))
                     }
-                })
-                .await;
+                    Ok(summary) => Ok(ExitCode::from(summary.exit_code())),
+                    Err(error) => batch_jsonl_io_error(error),
+                };
+            }
+            let mut results = fetch::fetch_batch(ctx, target_urls, batch_opts, |_, _| {}).await;
 
             results.sort_by_key(|(idx, _)| *idx);
             let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
@@ -1532,7 +1552,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let encoded = serde_json::to_string(&ordered)
                     .map_err(|e| CliError::runtime("serialization_error", e))?;
                 println!("{encoded}");
-            } else if !jsonl {
+            } else {
                 let total = ordered.len();
                 let mut printed_any = false;
                 for (i, item) in ordered.iter().enumerate() {
@@ -2974,6 +2994,32 @@ fn preflight_authenticated_context(
 
     RuntimeContext::new_authenticated(config, jar, output_dir)
         .map_err(|e| CliError::runtime("context_error", e))
+}
+
+fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        // The standard stdout wrapper silently discards EBADF.
+        let descriptor = std::io::stdout().as_fd().try_clone_to_owned()?;
+        Ok(std::io::BufWriter::new(std::fs::File::from(descriptor)))
+    }
+    #[cfg(not(unix))]
+    Ok(std::io::stdout())
+}
+
+fn write_batch_jsonl(mut stdout: impl Write, item: &BatchItemResult) -> std::io::Result<()> {
+    serde_json::to_writer(&mut stdout, item)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+fn batch_jsonl_io_error(error: std::io::Error) -> Result<ExitCode, CliError> {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(CliError::runtime("io_error", error))
+    }
 }
 
 fn write_cli_output_file(path: &Path, bytes: &[u8], private_atomic: bool) -> Result<(), CliError> {

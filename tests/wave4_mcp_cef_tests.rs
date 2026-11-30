@@ -371,6 +371,132 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
 }
 
 #[tokio::test]
+async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let dir = HermeticStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            allow_local_mcp_batch_for_tests: true,
+            no_web_bot_auth: true,
+            cef_renderer_executable: Some(dir.path().join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    let url = format!("http://{address}/guide.md");
+    let mut invalid = vec![json!({"url": url}); 9];
+    invalid.push(json!({"url": url, "unexpected": true}));
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(10),
+        send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": {"requests": invalid}}}),
+        ),
+    )
+    .await
+    .expect("preflight must finish without contacting the origin");
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(rejected["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("requests[9]"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let body = format!(
+        "# Guide\n\n## A\n\nA selected.\n\n## B\n\nB selected. {}\n\n## C\n\n{}\n\n## {}\n",
+        "B body words. ".repeat(20),
+        "Unselected body words. ".repeat(100),
+        "Long outline heading ".repeat(8)
+    );
+    let digest = pleb::fetch::sha256_hex(body.as_bytes()).to_uppercase();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut request = BufReader::new(&mut socket);
+                loop {
+                    let mut line = String::new();
+                    if request.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let response = send_rpc(
+        &mut writer, &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "pleb_fetch", "arguments": {
+                "no_cache": true, "max_chars_per_url": 100,
+                "requests": [
+                    {"url": format!("{url}?outline"), "outline": true},
+                    {"url": format!("{url}?sections"), "sections": ["A", "B"], "expected_sha256": digest},
+                    {"url": format!("{url}?metadata"), "metadata_only": true},
+                    {"url": format!("{url}?mismatch"), "expected_sha256": "0".repeat(64)},
+                    {"url": format!("{url}?body")},
+                    {"url": format!("{url}?unmatched"), "section": "Missing"},
+                    {"url": format!("{url}?focus"), "focus": "Unselected"}
+                ]
+            }}}),
+    ).await;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let result = response["result"]["content"][0]["text"].as_str().unwrap();
+    let items: Vec<_> = result.split("---\n").skip(1).collect();
+    assert_eq!(items.len(), 7, "{result}");
+    assert!(
+        items[0].contains("- ## A") && !items[0].contains("A selected."),
+        "{result}"
+    );
+    assert!(
+        items[1].contains("A selected.") && items[1].contains("B selected."),
+        "{result}"
+    );
+    assert!(!items[1].contains("Unselected body words"), "{result}");
+    for index in [0, 1] {
+        assert!(
+            items[index].contains("[... truncated to 100 chars]"),
+            "{result}"
+        );
+    }
+    assert!(
+        items[2].contains("Status: 200") && !items[2].contains("A selected."),
+        "{result}"
+    );
+    assert!(
+        items[3].contains("kind=digest_mismatch, exit_code=1"),
+        "{result}"
+    );
+    assert!(
+        items[4].contains("A selected.") && items[4].contains("Next-Offset:"),
+        "{result}"
+    );
+    for index in [0, 1, 2, 3, 5, 6] {
+        assert!(!items[index].contains("Next-Offset:"), "{result}");
+    }
+
+    drop(writer);
+    handle.await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn mcp_pleb_extract_inline_confined_artifacts_and_security_rejections() {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let dir = HermeticStateDir::new();

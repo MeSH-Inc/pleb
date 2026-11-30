@@ -499,6 +499,264 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .await;
 }
 
+fn wave14_batch_stdin_command(state: &TempDir) -> Command {
+    use std::process::Stdio;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+    command
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args(["--no-daemon", "--state-dir"])
+        .arg(state)
+        .args([
+            "fetch",
+            "--render",
+            "cronet",
+            "--jsonl",
+            "--concurrency",
+            "16",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn wave14_cli_jsonl_stream_flushes_before_eof_and_stops_on_broken_pipe() {
+    use serde_json::Value;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let base = spawn_cli_test_server().await;
+    let state = temp_dir();
+    let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdin
+        .write_all(format!("# comment\r\n  \r\n{base}/ok\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+        .await
+        .expect("first URL must flush while stdin remains open")
+        .unwrap();
+    let item: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(item["ok"], true);
+    stdin
+        .write_all(format!("{base}/missing").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    line.clear();
+    stdout.read_line(&mut line).await.unwrap();
+    let item: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(item["exit_code"], 3);
+    assert_eq!(child.wait().await.unwrap().code(), Some(4));
+
+    let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    drop(child.stdout.take());
+    stdin
+        .write_all(format!("{base}/ok\n").as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("broken stdout must exit with stdin still open")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    drop(stdin);
+
+    for (paths, status) in [
+        (["/ok", "/ok?n=2"], 0),
+        (["/missing", "/missing?n=2"], 3),
+        (["/missing", "/blocked"], 1),
+    ] {
+        let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{base}{}\n{base}{}", paths[0], paths[1]).as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().await.unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let records: Vec<Value> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+    }
+
+    let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdin
+        .write_all(format!("{base}/ok\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
+    stdin.write_all(&vec![b'x'; 16 * 1024 + 1]).await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap()["kind"],
+        "io_error"
+    );
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn wave14_cli_jsonl_stdin_validates_empty_and_bounded_input_offline() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let state = temp_dir();
+    for break_pipe in [false, true] {
+        let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        if break_pipe {
+            drop(stdout);
+            stdin.write_all(b"invalid-url\n").await.unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+                .await
+                .expect("broken stdout must exit with stdin still open")
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        } else {
+            stdin
+                .write_all(b"# comment\r\n\r\ninvalid-url\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+                .await
+                .expect("first item must flush while stdin remains open")
+                .unwrap();
+            let item: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(item["kind"], "invalid_url");
+            stdin.write_all(b"second-invalid-url").await.unwrap();
+            drop(stdin);
+            line.clear();
+            stdout.read_line(&mut line).await.unwrap();
+            let item: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(item["url"], "second-invalid-url");
+            assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        }
+    }
+    for (input, kind) in [
+        (b"# comment\r\n   ".to_vec(), "invalid_input"),
+        (vec![b'x'; 16 * 1024 + 1], "io_error"),
+        (vec![0xff, b'\n'], "io_error"),
+    ] {
+        let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&input).await.unwrap();
+        if kind == "invalid_input" {
+            drop(stdin);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .expect("oversize and malformed lines must fail without stdin EOF")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["kind"], kind);
+    }
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+
+        let path = state.path().join("descriptor");
+        let write_only = fs::File::create(&path).unwrap();
+        let output = wave14_batch_stdin_command(&state)
+            .stdin(Stdio::from(write_only))
+            .output()
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(error["kind"], "io_error");
+
+        let read_only = fs::File::open(path).unwrap();
+        let mut child = wave14_batch_stdin_command(&state)
+            .stdout(Stdio::from(read_only))
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"invalid-url\n").await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+            .await
+            .expect("a stdout write error must exit without stdin EOF")
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(error["kind"], "io_error");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let state = temp_dir();
+    let storage = state.path().join("storage.json");
+    fs::write(&storage, br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#).unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut child = wave14_batch_stdin_command(&state)
+        .args(["--cookie-domain", "localhost", "--storage-state"])
+        .arg(storage)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let port = listener.local_addr().unwrap().port();
+    stdin
+        .write_all(
+            format!("http://localhost:{port}/authorized\nhttps://outside.invalid/outside-pin\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("preflight must finish without contacting the origin")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["kind"], "invalid_input");
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("outside --cookie-domain"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn adversarial_status_json_defaults_and_readme_contract_parity() {
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");

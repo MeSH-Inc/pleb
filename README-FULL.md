@@ -240,7 +240,7 @@ CLI / Library Call
 | :--- | :--- |
 | `src/main.rs` | `clap` CLI definition, subcommand dispatch, TTY/stdin secret reading, JSON/text output and error envelopes |
 | `src/lib.rs` | Public Rust library surface (`pleb`) exposing all subsystems |
-| `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch` (single, passive `no_navigate`, and public batch `urls`), `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract` (offline inline or confined artifact FD), and `pleb_status` |
+| `src/mcp.rs` | Stdio JSON-RPC 2.0 MCP server (`pleb mcp`) exposing `pleb_fetch` (single, passive `no_navigate`, and public batches `urls` or `requests`), `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract` (offline inline or confined artifact FD), and `pleb_status` |
 | `src/setup.rs` | Claude Code and Codex MCP + skill registration helper (`pleb setup`) |
 | `src/context.rs` | `RuntimeConfig`, `RuntimeContext`, private directory/lock helpers (`0o700`/`0o600`), atomic writes, and `session clear` |
 | `src/fetch/` | Single-URL acquisition (`acquire.rs`), raw/direct-stage/extraction dispatch (`mod.rs`), concurrent batch orchestration (`batch.rs`), and resource enrichment (`resources.rs`) |
@@ -601,7 +601,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--no-images` / `--no-links` | flags | Omit images or unwrap links in Markdown output. |
 | `--max-bytes <N>` | integer | UTF-8 byte cap with fence-safe Markdown truncation (emits `Next-Offset:` / `next_offset` when more content remains). |
 | `--focus <QUERY>` | string | Query-focused BM25 section projection over Markdown/text with a bounded collapsed-section map (uses `--max-bytes` or default `16,000` bytes; rejects `--stage`, `--format html`, `--format raw`, and `--format axtree`). |
-| `--section <SELECTOR>` | string | Extract exact Markdown section(s) matching a heading selector (exact, prefix, or substring match; includes subsections; requires `--format markdown`; rejects `--focus`, `--outline`, and `--stage`). |
+| `--section <SELECTOR>` | repeatable string | Select Markdown headings by exact, prefix, or substring match, including subsections. Multiple selectors return a deduplicated union in document order and require `--offset 0`. Incompatible with `--focus`, `--outline`, and `--stage`. |
+| `--resource-kind <KIND>` | repeatable enum | Filter indexed resources by `diagram`, `image`, `transcript`, `document`, `dataset`, or `schema`. Resource IDs stay stable. |
+| `--expect-sha256 <SHA256>` | 64 hex digits | Verify the acquired representation before extraction or enrichment. A mismatch returns `digest_mismatch` and exit `1`. Incompatible with batch mode, `--stage`, and `--format raw`. |
 | `--outline` | flag | Return a compact indented Markdown heading outline with subtree byte sizes instead of full body (requires `--format markdown`; rejects `--focus`, `--section`, `--offset`, and `--stage`). |
 | `--offset <BYTES>` | `usize` *(default `0`)* | Start byte offset within extracted content for fence-safe continuation (typically from a prior `Next-Offset` / `next_offset`; rejects `--focus`, `--outline`, `--stage`, and `--format raw`). |
 | `--concurrency <N>` | `1..=16` *(default `4`)* | Batch mode concurrency (hard cap of `2` concurrent fetches per host). |
@@ -612,7 +614,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--cookie-domain <HOST>` | bare DNS hostname | Mandatory non-public-suffix pin (offline Mozilla PSL, plus exact `localhost` with explicit port for local tests) paired with `--storage-state`. |
 | `--output-dir <DIR>` | private (`0o700`) directory | Required destination directory whenever authenticated `--stage`, `--stage-resources`, or `--resources diagrams\|all` writes staged files (authenticated runs never write into `~/.pleb/artifacts/`). |
 
-In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large Markdown pages (`>= 12,000 bytes` with `2+` headings, when unauthenticated) and `UI-Gated: ... | untrusted labels: ...` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
+In batch mode (`2+` URLs or `-` on `stdin`), default Markdown output emits numbered `## [i/N]` sections, `--json` emits an input-ordered JSON array, and `--jsonl` streams completion-ordered JSON lines. Anonymous stdin JSONL flushes each completed item while the input pipe is still open, accepts URL lines up to 16 KiB, and exits successfully when the output pipe closes. Authenticated JSONL validates the complete target list and credential usability before issuing any fetches, then emits one result at a time in input order.
+
+On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large Markdown pages (`>= 12,000 bytes` with `2+` headings, when unauthenticated) and `UI-Gated: ... | untrusted labels: ...` whenever unrendered tabs, disclosures, pagination buttons, modals, or `<canvas>` elements are detected in the baseline landmark.
 
 #### Deterministic Escalation Matrix
 
@@ -634,7 +638,7 @@ pleb extract ./snapshot.html --url https://docs.example.com/api --json
 pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
+Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -688,7 +692,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 ```bash
 pleb setup                  # Register `pleb mcp`, Claude Code WebFetch hook (--hooks redirect|fallback|none, default redirect), and skill (--target, --scope, --skip-skill, --remove, --dry-run)
 pleb hook claude-webfetch  # Claude Code WebFetch hook adapter (--mode redirect|fallback)
-pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls + max_chars_per_url + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_status; recoverable >4 MiB frames)
+pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls or requests + max_chars_per_url + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_status; recoverable >4 MiB frames)
 pleb status                 # Binary, Cronet, CEF, daemon, page cache, state dir, search providers (--json supported)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
@@ -699,6 +703,10 @@ pleb skill install          # Write bundled SKILL.md into local agent skill dire
 ```
 
 For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `16000` bytes. Use `offset` with the returned `Next-Offset` to continue.
+
+MCP `pleb_fetch` and `pleb_extract` accept either `section` or `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
+
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `section`, `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, reveal, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
 ---
 
@@ -750,7 +758,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Invalid or conflicting CLI flags/input, unavailable/mismatched CEF or CDP renderer, response-size overflow, network/transport failure, or heterogeneous all-failed batch |
+| `1` | Invalid or conflicting CLI flags/input, unavailable/mismatched CEF or CDP renderer, response-size overflow, digest mismatch, network/transport failure, or heterogeneous all-failed batch |
 | `2` | Blocked by origin (`403`/`429`/`503`, login/cookie wall), active anti-bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404` HTML pages) |
 | `4` | Partial batch failure (some URLs succeeded and some failed) |
@@ -788,6 +796,7 @@ All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output
 | `strategy` | `string` | Acquisition strategy (`cronet`, `reqwest`, `cef`, `cdp`, `cdp_attach`, `raw_source`, `markdown_mirror`, `markdown_negotiated`) |
 | `content_outcome` | `string` | Machine-readable completeness classification (`complete`, `incomplete_shell`, or `image_only_document`) |
 | `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of the acquired raw source bytes prior to decoding/extraction/truncation |
+| `sections` | `SectionMatch[]` | Per-selector `selector`, `matched`, `content_bytes`, `truncated`, and optional `warning` when multiple sections were requested. Also available in metadata-only, batch, and offline extraction output. |
 | `escalated` | `boolean` | `true` when transport fell back to HTTP/1.1 or escalated from primary HTTP to CEF or CDP |
 | `truncated` | `boolean` | `true` when `--max-bytes` truncated output |
 | `next_offset` | `number` | Next continuation byte offset for `--offset` when `--max-bytes` stops before the end of the extracted document (**omitted** when complete or absent) |

@@ -301,6 +301,9 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
                             || scheme.eq_ignore_ascii_case("https"))
                             && !target.trim_start().is_empty()
                     }),
+                "^[0-9a-fA-F]{64}$" => {
+                    string.len() == 64 && string.bytes().all(|b| b.is_ascii_hexdigit())
+                }
                 "^[0-9a-f]{64}$" => {
                     string.len() == 64
                         && string
@@ -334,7 +337,11 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"url": URL, "format": "axtree", "render": "cdp"}),
             json!({"urls": [URL, FINAL_URL], "resources": "manifest", "max_chars_per_url": 12000}),
             json!({"url": URL, "max_bytes": 500_000, "outline": false, "focus": "query", "offset": 0}),
-            json!({"url": URL, "format": "html", "section": " "}),
+            json!({"url": URL, "sections": ["Intro", "Install"], "resource_kinds": ["image"], "expected_sha256": "A".repeat(64)}),
+            json!({"resources": "manifest", "requests": [
+                {"url": URL, "outline": true},
+                {"url": FINAL_URL, "sections": ["Intro", "Install"], "metadata_only": true, "resource_kinds": ["diagram"], "expected_sha256": "a".repeat(64)}
+            ]}),
         ],
         &[
             json!({}),
@@ -351,6 +358,34 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"urls": [URL], "resources": "all"}),
             json!({"urls": [URL], "stage_resources": ["r_01234567"]}),
             json!({"urls": [URL], "format": "axtree"}),
+            json!({"urls": [URL], "expected_sha256": "a".repeat(64)}),
+            json!({"requests": []}),
+            json!({"requests": vec![json!({"url": URL}); 11]}),
+            json!({"requests": [{"url": URL, "offset": 0}]}),
+            json!({"requests": [{"url": URL, "storage_state": "secret.json"}]}),
+            json!({"requests": [{"section": "Intro"}]}),
+            json!({"requests": [{"url": URL, "focus": "query"}], "format": "html"}),
+            json!({"requests": [{"url": URL, "outline": true}], "format": "text"}),
+            json!({"requests": [{"url": URL}], "offset": 0}),
+            json!({"requests": [{"url": URL}], "no_navigate": false}),
+            json!({"requests": [{"url": URL}], "sections": ["Intro"]}),
+            json!({"requests": [{"url": URL}], "render": "cef"}),
+            json!({"requests": [{"url": URL}], "render": "cdp"}),
+            json!({"requests": [{"url": URL}], "wait_for_selector": "main"}),
+            json!({"requests": [{"url": URL, "expected_sha256": "g".repeat(64)}]}),
+            json!({"requests": [{"url": URL, "resource_kinds": ["video"]}]}),
+            json!({"url": URL, "format": "html", "section": " "}),
+            json!({"url": URL, "sections": "Intro"}),
+            json!({"url": URL, "sections": []}),
+            json!({"url": URL, "sections": vec!["Intro"; 17]}),
+            json!({"url": URL, "sections": ["Intro"], "section": "Install"}),
+            json!({"url": URL, "sections": ["Intro", "Install"], "offset": 1}),
+            json!({"url": URL, "sections": ["Intro", "Install"], "outline": true}),
+            json!({"url": URL, "sections": ["Intro", "Install"], "focus": "query"}),
+            json!({"url": URL, "resource_kinds": "diagram"}),
+            json!({"url": URL, "resource_kinds": ["video"]}),
+            json!({"url": URL, "resource_kinds": vec!["diagram"; 7]}),
+            json!({"url": URL, "expected_sha256": "f".repeat(63)}),
             json!({"url": URL, "format": "axtree", "render": "cef"}),
             json!({"url": "file:///tmp/manual.html"}),
             json!({"url": URL, "stage_resources": "r_01234567"}),
@@ -366,6 +401,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &operations["extract"]["mcp_input"],
         &[
             json!({"content": "<p>Text</p>", "outline": true}),
+            json!({"content": "Text", "sections": ["A", "B"], "resource_kinds": ["diagram"]}),
             json!({"artifact_path": "manual.pdf", "url": URL, "offset": 10, "section": "Intro"}),
         ],
         &[
@@ -376,6 +412,9 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"content": "Text", "resources": "diagrams"}),
             json!({"content": "Text", "section": "Intro", "focus": "query"}),
             json!({"content": "Text", "outline": true, "offset": 1}),
+            json!({"content": "Text", "sections": ["A", " "]}),
+            json!({"content": "Text", "resource_kinds": [null]}),
+            json!({"content": "Text", "expected_sha256": "a".repeat(64)}),
         ],
     );
     check_entry(
@@ -445,7 +484,22 @@ fn fetch_output() -> FetchOutput {
         timing_ms: 1,
         warning: None,
         resources: vec![],
-        sections: vec![],
+        sections: vec![
+            pleb::extract::SectionMatch {
+                selector: "Manual".into(),
+                matched: true,
+                content_bytes: 9,
+                truncated: true,
+                warning: None,
+            },
+            pleb::extract::SectionMatch {
+                selector: "Missing".into(),
+                matched: false,
+                content_bytes: 0,
+                truncated: false,
+                warning: Some("heading is absent".into()),
+            },
+        ],
         tools: vec![],
         ui_gates: vec![],
     }
@@ -520,6 +574,18 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         }),
         false,
     ));
+    let digest_failure = serialized(BatchItemResult::from_result(
+        URL,
+        Err(FetchError::DigestMismatch {
+            expected: "0".repeat(64),
+            actual: "1".repeat(64),
+        }),
+        false,
+    ));
+    assert_eq!(digest_failure["kind"], "digest_mismatch");
+    let digest_error = without(&without(&digest_failure, "url"), "ok");
+    let mut invalid_digest_error = digest_error.clone();
+    invalid_digest_error["exit_code"] = json!("1");
     let stage = serialized(StagedAssetOutput {
         url: URL.into(),
         final_url: FINAL_URL.into(),
@@ -531,17 +597,23 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     });
     let mut empty_discovery = full.clone();
     empty_discovery["resources"] = json!([]);
+    let mut invalid_match = full.clone();
+    invalid_match["sections"][0]["matched"] = json!("true");
+    let mut invalid_metadata_match = metadata.clone();
+    invalid_metadata_match["sections"][0]["content_bytes"] = json!(-1);
+    let mut invalid_batch_match = success.clone();
+    invalid_batch_match["sections"][0] = without(&invalid_batch_match["sections"][0], "truncated");
     check_entry(
         "fetch",
         &fetch["cli_json"],
         std::slice::from_ref(&full),
-        &[metadata.clone(), empty_discovery],
+        &[metadata.clone(), empty_discovery, invalid_match],
     );
     check_entry(
         "fetch metadata",
         &fetch["cli_metadata_json"],
         &[metadata],
-        &[full],
+        &[full, invalid_metadata_match],
     );
     check_entry(
         "batch",
@@ -552,8 +624,13 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     check_entry(
         "JSONL",
         &fetch["cli_jsonl_item"],
-        &[success.clone(), metadata_success, failure.clone()],
-        &[without(&success, "ok")],
+        &[
+            success.clone(),
+            metadata_success,
+            failure.clone(),
+            digest_failure.clone(),
+        ],
+        &[without(&success, "ok"), invalid_batch_match],
     );
     check_entry(
         "stage",
@@ -575,12 +652,20 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         self::success(result)
     };
     let offline = extract(&[]);
-    let offline_metadata = extract(&["--url", URL, "--metadata-only"]);
+    let offline_metadata = extract(&[
+        "--url",
+        URL,
+        "--metadata-only",
+        "--section",
+        "A",
+        "--section",
+        "B",
+    ]);
     assert!(offline.get("url").is_none() && offline.get("content").is_some());
     assert_eq!(offline_metadata["url"], URL);
     assert!(offline_metadata.get("content").is_none());
     let mut invalid_extract = offline_metadata.clone();
-    invalid_extract["content_type"] = Value::Null;
+    invalid_extract["sections"][0]["warning"] = json!(false);
     check_entry(
         "extract",
         &operations["extract"]["outputs"]["cli_json"],
@@ -717,8 +802,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     check_entry(
         "CLI error",
         &errors["cli_error_envelope"],
-        std::slice::from_ref(&cli_error),
-        &[without(&cli_error, "kind")],
+        &[cli_error.clone(), digest_error],
+        &[without(&cli_error, "kind"), invalid_digest_error],
     );
     check_entry(
         "MCP error",
@@ -731,7 +816,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     check_entry(
         "batch failure",
         &errors["batch_item_failure"],
-        &[failure],
+        &[failure, digest_failure],
         &[invalid_failure],
     );
     for (operation, count) in [
@@ -767,17 +852,22 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             tool["inputSchema"]["properties"], input["properties"],
             "{name}"
         );
-        for field in [
-            "storage_state",
-            "cookie_domain",
-            "output_dir",
-            "stage",
-            "sections",
-            "resource_kinds",
-            "expected_sha256",
-            "requests",
-        ] {
+        for field in ["storage_state", "cookie_domain", "output_dir", "stage"] {
             assert!(input["properties"].get(field).is_none(), "{name}: {field}");
+        }
+        for field in ["sections", "resource_kinds"] {
+            assert_eq!(
+                input["properties"].get(field).is_some(),
+                matches!(name, "fetch" | "extract"),
+                "{name}: {field}"
+            );
+        }
+        for field in ["expected_sha256", "requests"] {
+            assert_eq!(
+                input["properties"].get(field).is_some(),
+                name == "fetch",
+                "{name}: {field}"
+            );
         }
         if let Some(formats) = input["properties"]["format"]["enum"].as_array() {
             assert!(!formats.contains(&json!("raw")), "{name}");

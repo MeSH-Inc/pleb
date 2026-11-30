@@ -3,7 +3,11 @@
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
 
-use crate::mcp::{MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS, MAX_MCP_INLINE_EXTRACT_BYTES};
+use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
+use crate::mcp::{
+    BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
+    MAX_MCP_INLINE_EXTRACT_BYTES, REQUESTS_EXCLUDED_OPTIONS,
+};
 use crate::transport::reveal::MAX_SCROLL_STEPS;
 
 pub const CONTRACT_VERSION: u32 = 1;
@@ -186,11 +190,11 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["oneOf"] = json!([
                 {
                     "required": ["url"],
-                    "not": {"anyOf": [required("urls"), when("no_navigate", json!({"const": true}))]}
+                    "not": {"anyOf": [required("urls"), required("requests"), when("no_navigate", json!({"const": true}))]}
                 },
                 {
                     "required": ["no_navigate", "render"],
-                    "not": required("urls"),
+                    "not": {"anyOf": [required("urls"), required("requests")]},
                     "properties": {
                         "no_navigate": {"const": true},
                         "render": {"const": "cdp"},
@@ -202,22 +206,21 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                         "stage_resources": {"maxItems": 0}
                     }
                 },
-                {
-                    "required": ["urls"],
-                    "not": {"anyOf": [required("url"), required("wait_for_selector")]},
-                    "properties": {
-                        "no_navigate": {"const": false},
-                        "render": {"enum": ["auto", "cronet"]},
-                        "format": {"enum": ["markdown", "html", "text"]},
-                        "reveal": {"const": "none"},
-                        "scroll": {"const": 0},
-                        "resources": {"enum": ["none", "manifest"]},
-                        "stage_resources": {"maxItems": 0}
-                    }
-                }
+                public_batch_input("urls", ["url", "requests", "expected_sha256"].into_iter()),
+                public_batch_input("requests", REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS).copied())
             ]);
             let mut rules = projection_constraints();
             rules.extend([
+                json!({
+                    "if": when("format", json!({"enum": ["html", "text"]})),
+                    "then": {"properties": {"requests": {"items": {"not": {"anyOf": [
+                        required("section"), required("sections"), when("outline", json!({"const": true}))
+                    ]}}}}}
+                }),
+                json!({
+                    "if": when("format", json!({"const": "html"})),
+                    "then": {"properties": {"requests": {"items": {"not": when("focus", json!({"pattern": r"\S"}))}}}}
+                }),
                 json!({
                     "if": when("render", json!({"const": "cronet"})),
                     "then": {"properties": {"scroll": {"const": 0}, "reveal": {"const": "none"}}}
@@ -241,6 +244,25 @@ fn canonical_input(operation: SchemaOperation) -> Value {
     input
 }
 
+fn public_batch_input<'a>(name: &str, exclusions: impl Iterator<Item = &'a str>) -> Value {
+    let forbidden: Vec<_> = BATCH_FORBIDDEN_OPTIONS
+        .iter()
+        .copied()
+        .chain(exclusions)
+        .map(required)
+        .collect();
+    json!({
+        "required": [name],
+        "not": {"anyOf": forbidden},
+        "properties": {
+            "no_navigate": {"const": false},
+            "render": {"enum": ["auto", "cronet"]},
+            "format": {"enum": ["markdown", "html", "text"]},
+            "resources": {"enum": ["none", "manifest"]}
+        }
+    })
+}
+
 fn required(name: &str) -> Value {
     json!({"required": [name]})
 }
@@ -259,10 +281,15 @@ fn http_url(description: &str) -> Value {
 
 fn projection_constraints() -> Vec<Value> {
     let focus = when("focus", json!({"pattern": r"\S"}));
-    let section = when("section", json!({"pattern": r"\S"}));
+    let section = json!({"anyOf": [required("section"), required("sections")]});
     let outline = when("outline", json!({"const": true}));
     let offset = when("offset", json!({"minimum": 1}));
     vec![
+        json!({"not": {"required": ["section", "sections"]}}),
+        json!({
+            "if": when("sections", json!({"minItems": 2})),
+            "then": {"not": offset}
+        }),
         json!({
             "if": focus,
             "then": {
@@ -281,11 +308,31 @@ fn projection_constraints() -> Vec<Value> {
     ]
 }
 
-fn fetch_input() -> Value {
+fn resource_kind_schema() -> Value {
+    json!({"enum": ResourceKind::value_variants().iter().map(|kind| kind.as_str()).collect::<Vec<_>>()})
+}
+
+fn resource_kinds_schema() -> Value {
     json!({
+        "type": "array", "minItems": 1, "maxItems": ResourceKind::value_variants().len(),
+        "items": resource_kind_schema(),
+        "description": "Filter linked resources by kind before manifest, cues, or downloads"
+    })
+}
+
+fn sections_schema() -> Value {
+    json!({
+        "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
+        "items": nonblank_string(),
+        "description": "Markdown heading selectors, alternative to section. Multiple selectors return their deduplicated union and forbid a nonzero offset."
+    })
+}
+
+fn fetch_input() -> Value {
+    let mut input = json!({
         "type": "object",
         "properties": {
-            "url": http_url("Single http or https URL to fetch (mutually exclusive with 'urls')"),
+            "url": http_url("Single http or https URL to fetch (mutually exclusive with 'urls' and 'requests')"),
             "urls": {
                 "type": "array",
                 "items": http_url("Public http or https URL without userinfo. The runtime enforces public network address policy."),
@@ -350,7 +397,13 @@ fn fetch_input() -> Value {
                 "description": "Stable resource IDs from a prior Resources cue or resources='manifest' (e.g., \"r_a1b2c3d4\") or exact resource URLs to download locally (a comma-separated string is also accepted) (returns local file paths in a Staged header; transcripts are also inlined). Re-fetches the page on each call."
             },
             "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-            "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus or outline)" },
+            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Optional Markdown heading selector (exact, prefix, or substring match) returning intact section(s) including subsections (cannot combine with sections, focus, or outline)" },
+            "sections": sections_schema(),
+            "resource_kinds": resource_kinds_schema(),
+            "expected_sha256": {
+                "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$",
+                "description": "Expected SHA-256 of the acquired representation (single URL or one requests item)"
+            },
             "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
             "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus or outline)" },
             "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (ceiling 262144; default 262144, or 16000 when focus is set; pass Next-Offset as offset to continue)" },
@@ -368,7 +421,27 @@ fn fetch_input() -> Value {
             "respect_robots": { "type": "boolean", "description": "Enforce robots.txt rules (default false for single-URL fetch)" }
         },
         "required": []
-    })
+    });
+    let mut item_properties = Map::new();
+    item_properties.insert(
+        "url".into(),
+        http_url("Public http or https URL without userinfo. The runtime enforces public network address policy."),
+    );
+    for &key in BATCH_ITEM_OPTIONS {
+        item_properties.insert(key.into(), input["properties"][key].clone());
+    }
+    input["properties"]["requests"] = json!({
+        "type": "array", "minItems": 1, "maxItems": MAX_MCP_BATCH_URLS,
+        "description": "Public network batch with per-URL projection, digest, metadata and resource filters. Shared acquisition and format fields are set at the top level.",
+        "items": {
+            "type": "object",
+            "required": ["url"],
+            "additionalProperties": false,
+            "properties": item_properties,
+            "allOf": projection_constraints(),
+        }
+    });
+    input
 }
 
 fn search_input() -> Value {
@@ -458,7 +531,9 @@ fn extract_input() -> Value {
                 "description": "WebMCP tool manifest policy (default none)"
             },
             "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-            "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus or outline)" },
+            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Optional Markdown heading selector (exact, prefix, or substring match) returning intact section(s) including subsections (cannot combine with sections, focus, or outline)" },
+            "sections": sections_schema(),
+            "resource_kinds": resource_kinds_schema(),
             "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
             "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus or outline)" },
             "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (ceiling 262144; default 262144, or 16000 when focus is set)" },
@@ -524,13 +599,17 @@ fn output_definitions() -> Value {
     let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
     let cached = json!({"const": true});
     let error_required = json!({
-        "error": string, "kind": string,
+        "error": string, "kind": {"type": "string", "examples": ["digest_mismatch"]},
         "exit_code": {"type": "integer", "minimum": 1, "maximum": u8::MAX}
     });
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
     let discovery = json!({
         "resources": nonempty_array(reference("ResourceDescriptor")),
+        "sections": {
+            "type": "array", "minItems": 2, "maxItems": MAX_SECTION_SELECTORS,
+            "items": reference("SectionMatch")
+        },
         "tools": nonempty_array(reference("WebMcpToolDescriptor")),
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
@@ -609,9 +688,13 @@ fn output_definitions() -> Value {
             "truncated": boolean, "timing_ms": count,
         }), extract_optional),
         "ContentOutcome": {"enum": ["complete", "incomplete_shell", "image_only_document"]},
+        "SectionMatch": object(json!({
+            "selector": nonblank_string(), "matched": boolean,
+            "content_bytes": count, "truncated": boolean,
+        }), json!({"warning": string})),
         "ResourceDescriptor": object(json!({
             "identifier": string, "url": string,
-            "kind": {"enum": ["diagram", "image", "transcript", "document", "dataset", "schema"]},
+            "kind": resource_kind_schema(),
             "salience": {"enum": ["high", "medium"]},
         }), json!({
             "mime_hint": string, "section_heading": string, "label": string, "staged_path": string,

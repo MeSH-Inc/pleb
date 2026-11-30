@@ -508,6 +508,164 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
 }
 
 #[tokio::test]
+async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
+    let dir = hermetic_dir("mcp-wave14");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            cef_renderer_executable: Some(dir.join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_in) = tokio::io::duplex(4096);
+    let server = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_in);
+    let url = "https://example.com/manual";
+    let mut invalid = vec![
+        (
+            json!({"requests": [{"url": url, "no_cache": true}]}),
+            "requests[0]",
+        ),
+        (
+            json!({"requests": [{"url": url, "expected_sha256": "bad"}]}),
+            "requests[0]",
+        ),
+        (
+            json!({"requests": [{"url": url, "resource_kinds": ["video"]}]}),
+            "requests[0]",
+        ),
+        (
+            json!({"requests": [{"url": url, "sections": ["A", "B"]}], "format": "html"}),
+            "requests[0]",
+        ),
+        (
+            json!({"requests": [{"url": "http://127.0.0.1/"}]}),
+            "requests[0]",
+        ),
+        (
+            json!({"urls": [url], "expected_sha256": "f".repeat(64)}),
+            "expected_sha256",
+        ),
+        (json!({"urls": [url], "render": "cef"}), "render"),
+        (
+            json!({"urls": [url], "wait_for_selector": "main"}),
+            "wait_for_selector",
+        ),
+        (json!({"url": url, "section": " "}), "section"),
+        (json!({"url": url, "sections": "A,B"}), "sections"),
+        (json!({"url": url, "sections": ["A", " "]}), "section"),
+        (
+            json!({"url": url, "section": "A", "sections": ["B"]}),
+            "sections",
+        ),
+        (
+            json!({"url": url, "sections": ["A", "B"], "offset": 1}),
+            "offset",
+        ),
+        (
+            json!({"url": url, "sections": ["A", "B"], "focus": "query"}),
+            "focus",
+        ),
+        (
+            json!({"url": url, "sections": ["A", "B"], "outline": true}),
+            "outline",
+        ),
+        (
+            json!({"url": url, "resource_kinds": "diagram"}),
+            "resource_kinds",
+        ),
+        (json!({"url": url, "expected_sha256": "bad"}), "SHA-256"),
+    ];
+    let mut trailing_invalid = vec![json!({"url": url}); 9];
+    trailing_invalid.push(json!({"url": 10}));
+    invalid.push((json!({"requests": trailing_invalid}), "requests[9]"));
+    for (key, value) in [
+        ("url", json!(url)),
+        ("urls", json!([url])),
+        ("no_navigate", json!(false)),
+        ("offset", json!(0)),
+        ("section", json!("A")),
+        ("sections", json!(["A"])),
+        ("outline", json!(false)),
+        ("focus", json!("A")),
+        ("max_bytes", json!(100)),
+        ("metadata_only", json!(false)),
+        ("expected_sha256", json!("f".repeat(64))),
+        ("resource_kinds", json!(["diagram"])),
+        ("render", json!("cef")),
+        ("render", json!("cdp")),
+        ("wait_for_selector", json!("main")),
+        ("reveal", json!("tabs")),
+        ("scroll", json!(1)),
+        ("stage_resources", json!(["r_12345678"])),
+        ("proxy", json!("http://127.0.0.1:8080")),
+    ] {
+        let mut arguments = json!({"requests": [{"url": url}]});
+        arguments[key] = value;
+        invalid.push((arguments, key));
+    }
+    for (index, (arguments, diagnostic)) in invalid.into_iter().enumerate() {
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": arguments}}),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32602, "{arguments}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{response}"
+        );
+    }
+
+    let response = send_rpc(
+        &mut writer, &mut reader,
+        &json!({"jsonrpc": "2.0", "id": "extract", "method": "tools/call",
+            "params": {"name": "pleb_extract", "arguments": {
+                "url": url, "content_type": "text/html", "sections": ["A", "B"],
+                "resource_kinds": ["diagram"],
+                "content": r#"<html><body><main><h1>Manual</h1>
+                    <h2>A</h2><p>First selected text.</p>
+                    <figure><img src="/arch-diagram.png" alt="System diagram"><figcaption>System diagram</figcaption></figure>
+                    <h2>B</h2><p>Second selected text.</p>
+                    <h2>C</h2><p>Excluded body text.</p><a href="/data.csv">Download data</a>
+                    </main></body></html>"#
+            }}}),
+    ).await;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    for expected in [
+        "First selected text.",
+        "Second selected text.",
+        "Resources: 1 diagram",
+        "arch-diagram.png",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    for excluded in [
+        "Sections:",
+        "Next-Offset:",
+        "Excluded body text.",
+        "/data.csv",
+        "1 dataset",
+    ] {
+        assert!(!text.contains(excluded), "{text}");
+    }
+
+    drop(writer);
+    server.await.unwrap().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
     let dir = hermetic_dir("mcp-extract-cues");
     let ctx = Arc::new(

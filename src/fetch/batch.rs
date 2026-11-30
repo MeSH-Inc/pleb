@@ -1,10 +1,11 @@
+use futures_util::{stream, Stream, StreamExt};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::io::{self, BufRead, Read};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinSet};
 
-use super::resources::host_semaphore;
 use super::{
     fetch_document, parse_http_url, resolve_target_url, sanitize_diagnostic_origin, ContentOutcome,
     FetchError, FetchOptions, FetchOutput,
@@ -127,119 +128,275 @@ pub fn parse_batch_stdin(input: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn batch_exit_code(results: &[BatchItemResult]) -> u8 {
-    if results.is_empty() {
-        return 1;
-    }
-    let mut successes = 0usize;
-    let mut failure_codes: HashSet<u8> = HashSet::new();
-    for item in results {
+const MAX_BATCH_URL_LINE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct BatchRequest {
+    pub url: String,
+    pub fetch: FetchOptions,
+    pub metadata_only: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct BatchSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failure_codes: HashSet<u8>,
+}
+
+impl BatchSummary {
+    fn record(&mut self, item: &BatchItemResult) {
+        self.total += 1;
         match item {
-            BatchItemResult::Success(_) => successes += 1,
-            BatchItemResult::Failure(f) => {
-                failure_codes.insert(f.exit_code);
+            BatchItemResult::Success(_) => self.succeeded += 1,
+            BatchItemResult::Failure(failure) => {
+                self.failure_codes.insert(failure.exit_code);
             }
         }
     }
-    if failure_codes.is_empty() {
-        0
-    } else if successes > 0 {
-        4
-    } else if failure_codes.len() == 1 {
-        *failure_codes.iter().next().unwrap_or(&1)
-    } else {
-        1
+
+    pub fn exit_code(&self) -> u8 {
+        match self.succeeded {
+            _ if self.total == 0 => 1,
+            count if count == self.total => 0,
+            0 if self.failure_codes.len() == 1 => {
+                self.failure_codes.iter().copied().next().unwrap_or(1)
+            }
+            0 => 1,
+            _ => 4,
+        }
     }
+}
+
+pub fn batch_exit_code(results: &[BatchItemResult]) -> u8 {
+    let mut summary = BatchSummary::default();
+    for item in results {
+        summary.record(item);
+    }
+    summary.exit_code()
+}
+
+impl BatchFetchOptions {
+    pub fn requests(self, urls: Vec<String>) -> impl Iterator<Item = BatchRequest> {
+        urls.into_iter().map(move |url| BatchRequest {
+            url,
+            fetch: self.fetch.clone(),
+            metadata_only: self.metadata_only,
+        })
+    }
+}
+
+/// Bridge blocking process stdin to an async stream with one queued URL.
+/// A dedicated reader avoids making Tokio runtime shutdown wait for stdin EOF
+/// after the output pipe closes.
+pub fn batch_stdin_requests(
+    fetch: FetchOptions,
+    metadata_only: bool,
+) -> io::Result<impl Stream<Item = io::Result<BatchRequest>>> {
+    #[cfg(unix)]
+    let mut stdin = {
+        use std::os::fd::AsFd;
+        // The standard stdin wrapper treats EBADF as EOF.
+        let descriptor = io::stdin().as_fd().try_clone_to_owned()?;
+        io::BufReader::new(std::fs::File::from(descriptor))
+    };
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("batch-stdin".to_string())
+        .spawn(move || {
+            #[cfg(not(unix))]
+            let mut stdin = io::stdin().lock();
+            let mut line = Vec::new();
+            while !sender.is_closed() {
+                match read_batch_url_line(&mut stdin, &mut line) {
+                    Ok(Some(url)) if url.is_empty() || url.starts_with('#') => {}
+                    Ok(Some(url)) => {
+                        let request = BatchRequest {
+                            url: url.to_owned(),
+                            fetch: fetch.clone(),
+                            metadata_only,
+                        };
+                        if sender.blocking_send(Ok(request)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = sender.blocking_send(Err(error));
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(stream::poll_fn(move |context| receiver.poll_recv(context)))
+}
+
+fn read_batch_url_line<'a>(
+    reader: &mut impl BufRead,
+    line: &'a mut Vec<u8>,
+) -> io::Result<Option<&'a str>> {
+    line.clear();
+    let count = (&mut *reader)
+        .take((MAX_BATCH_URL_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', line)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    // A CR at the limit may be the first byte of the line ending.
+    if count > MAX_BATCH_URL_LINE_BYTES && line.ends_with(b"\r") {
+        reader.take(1).read_until(b'\n', line)?;
+    }
+    let bytes = line.strip_suffix(b"\n").unwrap_or(line);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.len() > MAX_BATCH_URL_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stdin URL line exceeded {MAX_BATCH_URL_LINE_BYTES} bytes"),
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map(|url| Some(url.trim()))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub async fn fetch_batch<F>(
     ctx: Arc<RuntimeContext>,
     urls: Vec<String>,
     options: BatchFetchOptions,
+    on_complete: F,
+) -> Vec<(usize, BatchItemResult)>
+where
+    F: FnMut(usize, &BatchItemResult),
+{
+    let concurrency = options.concurrency;
+    fetch_batch_requests(ctx, options.requests(urls), concurrency, on_complete).await
+}
+
+pub async fn fetch_batch_requests<F>(
+    ctx: Arc<RuntimeContext>,
+    requests: impl IntoIterator<Item = BatchRequest>,
+    concurrency: usize,
     mut on_complete: F,
 ) -> Vec<(usize, BatchItemResult)>
 where
     F: FnMut(usize, &BatchItemResult),
 {
-    if ctx.is_authenticated() {
-        // Spec §4.1: serialize authenticated multi-URL batch requests through
-        // the shared mutable jar so Set-Cookie rotation is deterministic.
-        let mut collected = Vec::with_capacity(urls.len());
-        for (idx, raw_url) in urls.into_iter().enumerate() {
-            let res = fetch_document(&ctx, &raw_url, &options.fetch).await;
-            let diag_url = sanitize_diagnostic_origin(&raw_url);
-            let item = match res {
-                Ok(out) => BatchItemResult::from_result(&raw_url, Ok(out), options.metadata_only),
-                Err(err) => {
-                    BatchItemResult::from_result(&diag_url, Err(err), options.metadata_only)
-                }
-            };
-            on_complete(idx, &item);
-            collected.push((idx, item));
-        }
-        return collected;
-    }
-
-    let concurrency = options.concurrency.clamp(1, 16);
-    let global_sem = Arc::new(Semaphore::new(concurrency));
-    let host_sems: Arc<Mutex<HashMap<String, Arc<Semaphore>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let fetch_opts = Arc::new(options.fetch);
-    let metadata_only = options.metadata_only;
-
-    let url_snapshots = urls.clone();
-    let mut set = JoinSet::new();
-    for (idx, raw_url) in urls.into_iter().enumerate() {
-        let ctx_c = Arc::clone(&ctx);
-        let global_c = Arc::clone(&global_sem);
-        let host_sems_c = Arc::clone(&host_sems);
-        let opts_c = Arc::clone(&fetch_opts);
-
-        set.spawn(async move {
-            let host_key = batch_host_key(&ctx_c, &raw_url, opts_c.apply_rewrites);
-            let host_sem = host_semaphore(&host_sems_c, host_key);
-
-            let _host_permit = host_sem
-                .acquire_owned()
-                .await
-                .expect("host semaphore closed");
-            let _global_permit = global_c
-                .acquire_owned()
-                .await
-                .expect("global semaphore closed");
-
-            let res = fetch_document(&ctx_c, &raw_url, &opts_c).await;
-            let item = BatchItemResult::from_result(&raw_url, res, metadata_only);
-            (idx, item)
-        });
-    }
-
-    let mut collected = Vec::with_capacity(url_snapshots.len());
-    let mut seen = vec![false; url_snapshots.len()];
-    while let Some(joined) = set.join_next().await {
-        if let Ok((idx, item)) = joined {
-            if let Some(slot) = seen.get_mut(idx) {
-                *slot = true;
-            }
-            on_complete(idx, &item);
-            collected.push((idx, item));
-        }
-    }
-    for (idx, raw_url) in url_snapshots.into_iter().enumerate() {
-        if !seen[idx] {
-            let item = BatchItemResult::Failure(BatchItemFailure {
-                url: raw_url,
-                ok: false,
-                error: "batch worker task failed unexpectedly".to_string(),
-                kind: "runtime_error".to_string(),
-                block_reason: None,
-                exit_code: 1,
-            });
-            on_complete(idx, &item);
-            collected.push((idx, item));
-        }
-    }
+    let mut collected = Vec::new();
+    run_batch(
+        ctx,
+        stream::iter(requests.into_iter().map(Ok)),
+        concurrency,
+        |index, item| {
+            on_complete(index, &item);
+            collected.push((index, item));
+            Ok(())
+        },
+    )
+    .await
+    .expect("infallible request source and completion sink");
     collected
+}
+
+pub async fn fetch_batch_stream<F>(
+    ctx: Arc<RuntimeContext>,
+    requests: impl Stream<Item = io::Result<BatchRequest>>,
+    concurrency: usize,
+    mut on_complete: F,
+) -> io::Result<BatchSummary>
+where
+    F: FnMut(usize, &BatchItemResult) -> io::Result<()>,
+{
+    run_batch(ctx, requests, concurrency, |index, item| {
+        on_complete(index, &item)
+    })
+    .await
+}
+
+async fn run_batch(
+    ctx: Arc<RuntimeContext>,
+    requests: impl Stream<Item = io::Result<BatchRequest>>,
+    concurrency: usize,
+    mut on_complete: impl FnMut(usize, BatchItemResult) -> io::Result<()>,
+) -> io::Result<BatchSummary> {
+    let mut requests = Box::pin(requests);
+    // Set-Cookie rotation through the shared authenticated jar requires serial execution.
+    let concurrency = if ctx.is_authenticated() {
+        1
+    } else {
+        concurrency.clamp(1, 16)
+    };
+    let mut summary = BatchSummary::default();
+    let mut next_index = 0;
+    let mut workers = JoinSet::new();
+    let mut pending: HashMap<Id, (usize, Arc<String>, String)> = HashMap::new();
+    let mut host_sems: HashMap<String, (Arc<Semaphore>, usize)> = HashMap::new();
+    let mut input_closed = false;
+
+    let result = loop {
+        if input_closed && workers.is_empty() {
+            break Ok(summary);
+        }
+        tokio::select! {
+            biased;
+            joined = workers.join_next_with_id(), if !workers.is_empty() => {
+                let (id, item) = match joined.expect("worker set is nonempty") {
+                    Ok((id, item)) => (id, Some(item)),
+                    Err(error) => (error.id(), None),
+                };
+                let (index, url, host) = pending.remove(&id).expect("worker has an input");
+                let host_entry = host_sems.get_mut(&host).expect("worker has a host");
+                host_entry.1 -= 1;
+                if host_entry.1 == 0 {
+                    host_sems.remove(&host);
+                }
+                let item = item.unwrap_or_else(|| BatchItemResult::Failure(BatchItemFailure {
+                    url: (*url).clone(),
+                    ok: false,
+                    error: "batch worker task failed unexpectedly".to_string(),
+                    kind: "runtime_error".to_string(),
+                    block_reason: None,
+                    exit_code: 1,
+                }));
+                summary.record(&item);
+                if let Err(error) = on_complete(index, item) {
+                    break Err(error);
+                }
+            }
+            request = requests.next(), if !input_closed && workers.len() < concurrency => {
+                let request = match request {
+                    Some(Ok(request)) => request,
+                    Some(Err(error)) => break Err(error),
+                    None => {
+                        input_closed = true;
+                        continue;
+                    }
+                };
+                let ctx = Arc::clone(&ctx);
+                let host = batch_host_key(&ctx, &request.url, request.fetch.apply_rewrites);
+                let host_entry = host_sems
+                    .entry(host.clone())
+                    .or_insert_with(|| (Arc::new(Semaphore::new(2)), 0));
+                host_entry.1 += 1;
+                let semaphore = Arc::clone(&host_entry.0);
+                let diagnostic_url = Arc::new(if ctx.is_authenticated() {
+                    sanitize_diagnostic_origin(&request.url)
+                } else {
+                    request.url.clone()
+                });
+                let failure_url = Arc::clone(&diagnostic_url);
+                let worker = workers.spawn(async move {
+                    let _permit = semaphore.acquire_owned().await.expect("host semaphore is open");
+                    let result = fetch_document(&ctx, &request.url, &request.fetch).await;
+                    BatchItemResult::from_result(&diagnostic_url, result, request.metadata_only)
+                });
+                pending.insert(worker.id(), (next_index, failure_url, host));
+                next_index += 1;
+            }
+        }
+    };
+    drop(requests);
+    workers.shutdown().await;
+    result
 }
 
 fn batch_host_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> String {

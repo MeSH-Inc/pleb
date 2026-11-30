@@ -8,10 +8,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use crate::context::RuntimeContext;
 use crate::crawl::{self, CrawlOptions, MapOptions};
-use crate::extract::{ExtractMode, ExtractOptions, OutputFormat, Surface};
-use crate::fetch::{
-    self, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError, FetchOptions,
+use crate::extract::{
+    ExtractMode, ExtractOptions, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
+use crate::fetch::{self, BatchItemResult, BatchRequest, ContentOutcome, FetchError, FetchOptions};
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::schema::{
     mcp_input_schema, SchemaOperation, CRAWL_DEPTH_LIMIT, CRAWL_PAGE_LIMIT, MAP_URL_LIMIT,
@@ -380,11 +380,45 @@ async fn call_tool(
     }
 }
 
+pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
+    "section",
+    "sections",
+    "outline",
+    "focus",
+    "max_bytes",
+    "metadata_only",
+    "expected_sha256",
+    "resource_kinds",
+];
+
+pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] = &[
+    "wait_for_selector",
+    "reveal",
+    "scroll",
+    "stage_resources",
+    "proxy",
+];
+
+pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navigate", "offset"];
+
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     req_id: &Value,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
+    let batch_requests = args
+        .get("requests")
+        .map(|value| bounded_array(value, "requests", MAX_MCP_BATCH_URLS))
+        .transpose()?;
+    if batch_requests.is_some() {
+        for key in REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS) {
+            if args.contains_key(*key) {
+                return Err(RpcError::invalid_params(format!(
+                    "'requests' cannot be combined with top-level '{key}'"
+                )));
+            }
+        }
+    }
     let no_navigate = opt_bool(args, "no_navigate")?.unwrap_or(false);
     let has_url = !matches!(args.get("url"), None | Some(Value::Null));
     let batch_urls = match args.get("urls") {
@@ -427,7 +461,8 @@ async fn call_fetch(
         }
     };
 
-    let url = if batch_urls.is_some() {
+    let is_batch = batch_urls.is_some() || batch_requests.is_some();
+    let url = if is_batch {
         None
     } else {
         match args.get("url") {
@@ -436,7 +471,7 @@ async fn call_fetch(
                     None
                 } else {
                     return Err(RpcError::invalid_params(
-                        "missing required parameter 'url' (or 'urls')",
+                        "missing required parameter 'url', 'urls', or 'requests'",
                     ));
                 }
             }
@@ -473,17 +508,11 @@ async fn call_fetch(
     let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
     let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
     let stage_resources = opt_string_list(args, "stage_resources")?;
-    let focus = opt_nonempty_str(args, "focus")?;
-    let section = opt_nonempty_str(args, "section")?;
-    let outline = opt_bool(args, "outline")?.unwrap_or(false);
-    let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
-    let max_bytes = opt_positive_usize(args, "max_bytes")?;
     let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
     let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
     let no_rewrite = opt_bool(args, "no_rewrite")?.unwrap_or(false);
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
-    let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
     let wait_for_selector = opt_nonempty_str(args, "wait_for_selector")?;
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(false);
 
@@ -508,50 +537,89 @@ async fn call_fetch(
             "'expand' cannot be combined with format 'axtree'",
         ));
     }
-    validate_extract_projection_params(
-        format,
-        focus.is_some(),
-        section.as_slice(),
-        outline,
-        offset,
-    )?;
-
     let has_stage_request = !stage_resources.is_empty();
+    let mut opts = FetchOptions {
+        extract: ExtractOptions {
+            format,
+            mode,
+            expand,
+            include_images: !no_images,
+            include_links: !no_links,
+            ..Default::default()
+        },
+        render,
+        reveal,
+        scroll_steps: scroll,
+        source,
+        resources,
+        tools,
+        stage_resources,
+        wait_for_selector,
+        respect_robots,
+        apply_rewrites: !no_rewrite,
+        no_cache,
+        ..Default::default()
+    };
+    let metadata_only = apply_fetch_projection(&mut opts, args)?;
 
-    if let Some(validated_urls) = batch_urls {
-        let public_only_batch = !ctx.config.allow_local_mcp_batch_for_tests;
-        if public_only_batch
-            && ctx
-                .config
-                .proxy
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-        {
+    if is_batch {
+        if ctx.config.proxy.is_some() {
             return Err(RpcError::invalid_params(
-                "MCP public batch 'urls' is unsupported when an explicit proxy is configured",
+                "MCP public batch is unsupported when an explicit proxy is configured",
             ));
         }
-        if has_stage_request
-            || reveal != RevealPolicy::None
-            || scroll > 0
-            || render == RenderMode::Cdp
+        for key in BATCH_FORBIDDEN_OPTIONS {
+            if args.contains_key(*key) {
+                return Err(RpcError::invalid_params(format!(
+                    "MCP public batch forbids '{key}'"
+                )));
+            }
+        }
+        if matches!(render, RenderMode::Cef | RenderMode::Cdp)
             || format == OutputFormat::Axtree
             || !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest)
         {
             return Err(RpcError::invalid_params(
-                "MCP batch 'urls' forbids stage_resources, reveal, scroll, render='cdp', format='axtree', and network resources policies (use resources='none' or 'manifest')",
+                "MCP public batch requires render='auto' or 'cronet', forbids format='axtree', and permits only resources='none' or 'manifest'",
             ));
         }
+        opts.public_only = !ctx.config.allow_local_mcp_batch_for_tests;
+        opts.render = RenderMode::Cronet;
+        let requests = if let Some(items) = batch_requests {
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    parse_batch_request(ctx, value, &opts).map_err(|error| {
+                        RpcError::invalid_params(format!("requests[{index}]: {}", error.message))
+                    })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            if args.contains_key("expected_sha256") {
+                return Err(RpcError::invalid_params(
+                    "'expected_sha256' cannot be combined with 'urls'; use 'requests' for per-item digests",
+                ));
+            }
+            batch_urls
+                .expect("batch URL list was validated")
+                .into_iter()
+                .map(|url| BatchRequest {
+                    url,
+                    fetch: opts.clone(),
+                    metadata_only,
+                })
+                .collect()
+        };
 
-        let item_count = validated_urls.len();
+        let item_count = requests.len();
         // Preflight-check that the caller's JSON-RPC `id` leaves enough room inside the
         // 256 KiB wire cap for the mandatory per-item index/URL/status headers before fetching.
         let min_headers_skeleton: String = (1..=item_count)
             .map(|i| {
                 format!(
                     "---\n## [{i}/{item_count}] {}\nStatus: 200 | Strategy: cronet | Bytes: 0 | Time: 0ms\n\n",
-                    clamp_meta_field(&validated_urls[i - 1], 256)
+                    clamp_meta_field(&requests[i - 1].url, 256)
                 )
             })
             .collect();
@@ -569,53 +637,14 @@ async fn call_fetch(
             .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
             .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
 
-        let opts = FetchOptions {
-            extract: ExtractOptions {
-                format,
-                mode,
-                expand,
-                include_images: !no_images,
-                include_links: !no_links,
-                max_bytes,
-                focus,
-                sections: section.into_iter().collect(),
-                resource_kinds: Vec::new(),
-                outline,
-                offset,
-            },
-            render,
-            reveal: RevealPolicy::None,
-            scroll_steps: 0,
-            source,
-            resources,
-            tools,
-            stage_resources: Vec::new(),
-            wait_for_selector,
-            respect_robots,
-            apply_rewrites: !no_rewrite,
-            no_cache,
-            public_only: !ctx.config.allow_local_mcp_batch_for_tests,
-            ..Default::default()
-        };
-
-        let mut results = fetch::fetch_batch(
-            Arc::clone(ctx),
-            validated_urls,
-            BatchFetchOptions {
-                fetch: opts,
-                concurrency: 4,
-                metadata_only,
-            },
-            |_, _| {},
-        )
-        .await;
+        let mut results =
+            fetch::fetch_batch_requests(Arc::clone(ctx), requests, 4, |_, _| {}).await;
         results.sort_by_key(|(idx, _)| *idx);
         let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
         let rendered = format_mcp_batch_output(
             req_id,
             &ordered,
             per_url_char_cap,
-            metadata_only,
             format == OutputFormat::Markdown,
         );
         return Ok(tool_ok(rendered));
@@ -651,34 +680,8 @@ async fn call_fetch(
         }
     }
 
-    let max_bytes = document_max_bytes(max_bytes, focus.is_some());
-    let opts = FetchOptions {
-        extract: ExtractOptions {
-            format,
-            mode,
-            expand,
-            include_images: !no_images,
-            include_links: !no_links,
-            max_bytes,
-            focus,
-            sections: section.into_iter().collect(),
-            resource_kinds: Vec::new(),
-            outline,
-            offset,
-        },
-        render,
-        reveal,
-        scroll_steps: scroll,
-        source,
-        resources,
-        tools,
-        stage_resources,
-        wait_for_selector,
-        respect_robots,
-        apply_rewrites: !no_rewrite,
-        no_cache,
-        ..Default::default()
-    };
+    opts.extract.max_bytes =
+        document_max_bytes(opts.extract.max_bytes, opts.extract.focus.is_some());
 
     let target = if no_navigate {
         fetch::FetchTarget::AttachCdp {
@@ -745,6 +748,127 @@ async fn call_fetch(
             Ok(tool_ok(text))
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
+    }
+}
+
+fn parse_batch_request(
+    ctx: &RuntimeContext,
+    value: &Value,
+    shared: &FetchOptions,
+) -> std::result::Result<BatchRequest, RpcError> {
+    let args = value
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("expected an object"))?;
+    for (key, value) in args {
+        if key != "url" && !BATCH_ITEM_OPTIONS.contains(&key.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown property '{key}'"
+            )));
+        }
+        if value.is_null() {
+            return Err(RpcError::invalid_params(format!("'{key}' cannot be null")));
+        }
+    }
+    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
+    let mut fetch = shared.clone();
+    let metadata_only = apply_fetch_projection(&mut fetch, args)?;
+    Ok(BatchRequest {
+        url,
+        fetch,
+        metadata_only,
+    })
+}
+
+fn apply_fetch_projection(
+    options: &mut FetchOptions,
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<bool, RpcError> {
+    let extract = &mut options.extract;
+    extract.focus = opt_nonempty_str(args, "focus")?;
+    extract.sections = parse_sections(args)?;
+    extract.resource_kinds = parse_resource_kinds(args)?;
+    extract.outline = opt_bool(args, "outline")?.unwrap_or(false);
+    extract.offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
+    extract.max_bytes = opt_positive_usize(args, "max_bytes")?;
+    validate_extract_projection_params(
+        extract.format,
+        extract.focus.is_some(),
+        &extract.sections,
+        extract.outline,
+        extract.offset,
+    )?;
+    options.expected_sha256 = args
+        .get("expected_sha256")
+        .map(|value| {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("'expected_sha256' must be a string"))?;
+            fetch::normalize_sha256_hex(raw).map_err(RpcError::invalid_params)
+        })
+        .transpose()?;
+    Ok(opt_bool(args, "metadata_only")?.unwrap_or(false))
+}
+
+fn bounded_array<'a>(
+    value: &'a Value,
+    key: &str,
+    max: usize,
+) -> std::result::Result<&'a [Value], RpcError> {
+    value
+        .as_array()
+        .filter(|items| (1..=max).contains(&items.len()))
+        .map(Vec::as_slice)
+        .ok_or_else(|| {
+            RpcError::invalid_params(format!("'{key}' must be an array of 1 to {max} items"))
+        })
+}
+
+fn section_selector(value: &Value) -> std::result::Result<String, RpcError> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| RpcError::invalid_params("section selectors must be nonblank strings"))
+}
+
+fn parse_sections(
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Vec<String>, RpcError> {
+    match (args.get("section"), args.get("sections")) {
+        (Some(_), Some(_)) => Err(RpcError::invalid_params(
+            "'section' and 'sections' are mutually exclusive",
+        )),
+        (Some(value), None) => Ok(vec![section_selector(value)?]),
+        (None, Some(value)) => bounded_array(value, "sections", MAX_SECTION_SELECTORS)?
+            .iter()
+            .map(section_selector)
+            .collect(),
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+fn parse_resource_kinds(
+    args: &serde_json::Map<String, Value>,
+) -> std::result::Result<Vec<ResourceKind>, RpcError> {
+    match args.get("resource_kinds") {
+        None => Ok(Vec::new()),
+        Some(value) => bounded_array(
+            value,
+            "resource_kinds",
+            ResourceKind::value_variants().len(),
+        )?
+        .iter()
+        .map(|item| {
+            let kind = item.as_str().and_then(|name| {
+                ResourceKind::value_variants()
+                    .iter()
+                    .copied()
+                    .find(|kind| kind.as_str() == name)
+            });
+            kind.ok_or_else(|| RpcError::invalid_params("invalid 'resource_kinds' item"))
+        })
+        .collect(),
     }
 }
 
@@ -815,13 +939,12 @@ fn format_mcp_batch_output(
     req_id: &Value,
     items: &[BatchItemResult],
     max_chars_per_url: usize,
-    metadata_only: bool,
     is_markdown: bool,
 ) -> String {
     let total = items.len();
     let mut full_headers: Vec<String> = Vec::with_capacity(total);
     let mut minimal_headers: Vec<String> = Vec::with_capacity(total);
-    let mut raw_bodies: Vec<Option<String>> = Vec::with_capacity(total);
+    let mut raw_bodies: Vec<Option<&str>> = Vec::with_capacity(total);
     let mut orig_next_offsets: Vec<Option<usize>> = Vec::with_capacity(total);
     let mut slice_origins: Vec<crate::extract::SliceOrigin> = Vec::with_capacity(total);
 
@@ -854,11 +977,7 @@ fn format_mcp_batch_output(
                 full_headers.push(hdr);
                 orig_next_offsets.push(s.next_offset);
                 slice_origins.push(s.slice_origin);
-                if metadata_only {
-                    raw_bodies.push(None);
-                } else {
-                    raw_bodies.push(Some(s.content.clone().unwrap_or_default()));
-                }
+                raw_bodies.push(s.content.as_deref());
             }
             BatchItemResult::Failure(f) => {
                 let url_clamped = clamp_meta_field(&f.url, 256);
@@ -893,7 +1012,7 @@ fn format_mcp_batch_output(
             let mut further_shortened = false;
             let mut delivered_source_bytes = 0usize;
 
-            if let Some(ref raw) = raw_bodies[idx] {
+            if let Some(raw) = raw_bodies[idx] {
                 let (char_end, char_trunc) = char_limit_byte_end(raw, max_chars_per_url);
                 let byte_cap = per_body_byte_cap.unwrap_or(raw.len());
                 let raw_limit = char_end.min(byte_cap);
@@ -940,6 +1059,7 @@ fn format_mcp_batch_output(
             }
 
             if further_shortened {
+                // Non-resumable projections have no slice origin bytes.
                 if delivered_source_bytes > 0 {
                     let next_off = slice_origins[idx]
                         .start_offset
@@ -1040,7 +1160,8 @@ async fn call_extract(
     }
     let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
     let focus = opt_nonempty_str(args, "focus")?;
-    let section = opt_nonempty_str(args, "section")?;
+    let sections = parse_sections(args)?;
+    let resource_kinds = parse_resource_kinds(args)?;
     let outline = opt_bool(args, "outline")?.unwrap_or(false);
     let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
     let max_bytes = document_max_bytes(opt_positive_usize(args, "max_bytes")?, focus.is_some());
@@ -1049,13 +1170,7 @@ async fn call_extract(
     let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
     let explicit_ct = opt_nonempty_str(args, "content_type")?;
 
-    validate_extract_projection_params(
-        format,
-        focus.is_some(),
-        section.as_slice(),
-        outline,
-        offset,
-    )?;
+    validate_extract_projection_params(format, focus.is_some(), &sections, outline, offset)?;
 
     let (raw_bytes, initial_content_type): (Vec<u8>, String) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
@@ -1109,8 +1224,8 @@ async fn call_extract(
         include_links: !no_links,
         max_bytes,
         focus,
-        sections: section.into_iter().collect(),
-        resource_kinds: Vec::new(),
+        sections,
+        resource_kinds,
         outline,
         offset,
     };

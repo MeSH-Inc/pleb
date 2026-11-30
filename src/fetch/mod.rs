@@ -3,8 +3,9 @@ mod batch;
 mod resources;
 
 pub use batch::{
-    batch_exit_code, fetch_batch, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
-    BatchItemResult, BatchItemSuccess,
+    batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,
+    parse_batch_stdin, BatchFetchOptions, BatchItemFailure, BatchItemResult, BatchItemSuccess,
+    BatchRequest, BatchSummary,
 };
 pub use resources::{format_resource_cue, format_staged_resources_line};
 
