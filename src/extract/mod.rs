@@ -6,6 +6,7 @@ pub mod feed;
 pub mod focus;
 pub mod markdown;
 pub mod native_markdown;
+mod openapi;
 pub mod pdf;
 pub mod resources;
 pub mod transcript;

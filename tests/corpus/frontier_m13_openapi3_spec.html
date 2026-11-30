@@ -1,0 +1,275 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://api.example.org/openapi.json","status_code":200,"content_type":"application/json","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Pet Registry API","variants":[{"name":"clean_md","format":"markdown","mode":"clean","expected_substrings":["- Spec: OpenAPI 3.0.4","https://api.example.org/v3","registryAuth","clientCredentials","## Operations","## GET /pet/findByStatus","available, pending, sold","default: available","Available \\| pending status filter","| 200 | Matching pets | application/json | Pet[] |","## GET /store/order/{orderId}","## PUT /user/{username}","User {name*: string}","## Schemas","Node (cyclic ref)"],"forbidden_substrings":["####","{3 keys}","## Summary"],"maximum_output_bytes":4100,"expected_structure":{"minimum_headings":9}},{"name":"full_passthrough","format":"text","mode":"full","exact_passthrough":true}]} -->
+{
+  "components": {
+    "parameters": {
+      "Status": {
+        "description": "Available | pending\nstatus filter",
+        "in": "query",
+        "name": "status",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/PetStatus"
+        }
+      }
+    },
+    "requestBodies": {
+      "UserUpdate": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/User"
+            }
+          }
+        },
+        "required": true
+      }
+    },
+    "responses": {
+      "PetList": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/Pet"
+              },
+              "type": "array"
+            }
+          }
+        },
+        "description": "Matching pets"
+      }
+    },
+    "schemas": {
+      "Node": {
+        "properties": {
+          "next": {
+            "$ref": "#/components/schemas/Node"
+          }
+        },
+        "type": "object"
+      },
+      "Order": {
+        "properties": {
+          "pet": {
+            "$ref": "#/components/schemas/Pet"
+          }
+        },
+        "type": "object"
+      },
+      "Pet": {
+        "properties": {
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "available",
+              "pending",
+              "sold"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "PetStatus": {
+        "default": "available",
+        "enum": [
+          "available",
+          "pending",
+          "sold"
+        ],
+        "type": "string"
+      },
+      "User": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "registryAuth": {
+        "flows": {
+          "clientCredentials": {
+            "scopes": {
+              "write:user": "Modify a user"
+            },
+            "tokenUrl": "https://api.example.org/token"
+          }
+        },
+        "type": "oauth2"
+      }
+    }
+  },
+  "info": {
+    "description": "Find pets and manage orders and users.",
+    "title": "Pet Registry API",
+    "version": "1.2"
+  },
+  "openapi": "3.0.4",
+  "paths": {
+    "/account/history": {
+      "get": {
+        "description": "The ownership catalog groups records into administrative segments and publishes the stable mapping for downstream reports. Each record includes a canonical identifier and the effective ordering used by the export jobs. The catalog contract allows consumers to reconcile their local inventory against the archived listing.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Catalog records"
+          }
+        },
+        "summary": "List records by ownership"
+      }
+    },
+    "/catalog/categories": {
+      "get": {
+        "description": "The classification catalog groups records into administrative segments and publishes the stable mapping for downstream reports. Each record includes a canonical identifier and the effective ordering used by the export jobs. The catalog contract allows consumers to reconcile their local inventory against the archived listing.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Catalog records"
+          }
+        },
+        "summary": "List records by classification"
+      }
+    },
+    "/catalog/regions": {
+      "get": {
+        "description": "The region catalog groups records into administrative segments and publishes the stable mapping for downstream reports. Each record includes a canonical identifier and the effective ordering used by the export jobs. The catalog contract allows consumers to reconcile their local inventory against the archived listing.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Catalog records"
+          }
+        },
+        "summary": "List records by region"
+      }
+    },
+    "/pet/findByStatus": {
+      "get": {
+        "description": "Filter pets by inventory status.",
+        "operationId": "findByStatus",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 10,
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PetList"
+          },
+          "400": {
+            "description": "Invalid status"
+          }
+        },
+        "summary": "Find pets by status",
+        "tags": [
+          "pets"
+        ]
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Status"
+        },
+        {
+          "in": "query",
+          "name": "limit",
+          "schema": {
+            "format": "int64",
+            "type": "integer"
+          }
+        }
+      ]
+    },
+    "/store/order/{orderId}": {
+      "get": {
+        "operationId": "getOrder",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                }
+              }
+            },
+            "description": "Order found"
+          }
+        },
+        "summary": "Look up an order"
+      }
+    },
+    "/user/{username}": {
+      "put": {
+        "deprecated": true,
+        "operationId": "updateUser",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/UserUpdate"
+        },
+        "responses": {
+          "204": {
+            "description": "User updated"
+          }
+        },
+        "security": [
+          {
+            "registryAuth": [
+              "write:user"
+            ]
+          }
+        ],
+        "summary": "Update a user"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://api.example.org/v3"
+    }
+  ]
+}

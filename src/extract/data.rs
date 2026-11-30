@@ -99,7 +99,7 @@ pub fn compute_fence_delimiter(content: &str) -> String {
     "`".repeat((longest_backtick_run(content) + 1).max(3))
 }
 
-struct BoundedWriter {
+pub(super) struct BoundedWriter {
     buf: String,
     limit: usize,
     truncated: bool,
@@ -124,7 +124,7 @@ impl BoundedWriter {
         self.truncated || self.structural_truncated
     }
 
-    fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.truncated || self.buf.len() >= self.limit
     }
 
@@ -144,11 +144,19 @@ impl BoundedWriter {
         }
     }
 
+    pub(super) fn push_complete_line(&mut self, line: &str) {
+        if line.len() >= self.limit.saturating_sub(self.buf.len()) {
+            self.truncated = true;
+        } else {
+            self.push_line(line);
+        }
+    }
+
     fn push_line(&mut self, s: &str) -> bool {
         self.push_str(s) && self.push_str("\n")
     }
 
-    fn escape_md_cell(&mut self, raw: &str, max_chars: usize) -> String {
+    pub(super) fn escape_md_cell(&mut self, raw: &str, max_chars: usize) -> String {
         let (cell, trunc) = escape_md_cell(raw, max_chars);
         if trunc {
             self.mark_structural_truncation();
@@ -169,7 +177,7 @@ impl BoundedWriter {
         }
     }
 
-    fn escape_text_cell(&mut self, raw: &str, max_chars: usize) -> String {
+    pub(super) fn escape_text_cell(&mut self, raw: &str, max_chars: usize) -> String {
         let (cell, trunc) = escape_text_cell(raw, max_chars);
         if trunc {
             self.mark_structural_truncation();
@@ -861,6 +869,22 @@ fn project_json(body: &str, options: &ExtractOptions, input_too_large: bool) -> 
             );
         }
     };
+    if let Some(api) = super::openapi::Specification::detect(&val) {
+        let mut writer = BoundedWriter::new(super::openapi::MAX_OPENAPI_OUTPUT_BYTES);
+        api.render(&mut writer, options.format);
+        let truncated = writer.any_truncated() || input_too_large;
+        return ExtractedDocument::plain(
+            api.title().map(str::to_owned),
+            writer.buf.trim().to_owned(),
+            truncated,
+        )
+        .with_warning(data_warning(
+            DataFormat::Json,
+            input_too_large,
+            false,
+            writer.truncated,
+        ));
+    }
     let is_md = options.format == OutputFormat::Markdown;
     let mut w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
 

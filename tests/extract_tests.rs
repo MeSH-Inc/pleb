@@ -3873,3 +3873,405 @@ fn merge_revealed_panels_sanitizes_dedups_merges_resources_and_reconciles_gates(
     assert!(!html_doc.content.contains("SECRET_HIDDEN"));
     assert!(!html_doc.content.contains("alert(1)"));
 }
+
+const OPENAPI_FIXTURE: &str = include_str!("corpus/frontier_m13_openapi3_spec.html");
+
+fn extract_openapi_fixture(options: &ExtractOptions) -> String {
+    let (_, body) = OPENAPI_FIXTURE.split_once('\n').unwrap();
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    extract_document(body, &url, Some("application/json"), options)
+        .unwrap()
+        .content
+}
+
+#[test]
+fn openapi_focus_retains_parameters_and_response_under_their_operation() {
+    let content = extract_openapi_fixture(&ExtractOptions {
+        focus: Some("findByStatus parameters response".into()),
+        max_bytes: Some(2500),
+        ..Default::default()
+    });
+    assert!(content.len() <= 2500);
+    let (_, operation) = content.split_once("## GET /pet/findByStatus\n").unwrap();
+    let operation = operation.split("\n## ").next().unwrap();
+    assert!(operation.contains("string (enum: available, pending, sold; default: available)"));
+    assert!(operation.contains("| 200 | Matching pets | application/json | Pet[] |"));
+    assert_eq!(operation.matches("| limit |").count(), 1);
+    assert!(operation.contains("integer (int32; default: 10)"));
+
+    let full = extract_openapi_fixture(&ExtractOptions::default());
+    assert!(full.starts_with("# Pet Registry API\n"));
+    assert!(full.len() > 2500, "focus must have sections to collapse");
+    for projection in [&content, &full] {
+        for (heading, identifier) in [
+            ("## GET /store/order/{orderId}", "getOrder"),
+            ("## PUT /user/{username}", "updateUser"),
+        ] {
+            if let Some((_, operation)) = projection.split_once(heading) {
+                let operation = operation.split("\n## ").next().unwrap();
+                assert!(operation.contains(identifier));
+                assert!(!operation.contains("####"));
+                assert_eq!(operation.contains("updateUser"), identifier == "updateUser");
+            }
+        }
+    }
+}
+
+#[test]
+fn openapi_section_isolates_exact_operation() {
+    let content = extract_openapi_fixture(&ExtractOptions {
+        section: Some("GET /pet/findByStatus".into()),
+        ..Default::default()
+    });
+    assert!(content.starts_with("## GET /pet/findByStatus\n"));
+    assert_eq!(content.matches("## ").count(), 1);
+    assert!(content.contains("Pet[]"));
+    assert!(!content.contains("/store/order"));
+    assert!(!content.contains("/user/"));
+}
+
+#[test]
+fn swagger_projects_body_form_parameters_and_definitions() {
+    let swagger = r##"{
+        "swagger": "2.0",
+        "info": {"title": "  Warehouse API  ", "version": "1"},
+        "host": "api.example.org",
+        "basePath": "/warehouse",
+        "schemes": ["https"],
+        "consumes": ["application/json"],
+        "produces": ["application/json"],
+        "securityDefinitions": {"warehouseAuth": {"type": "oauth2", "flow": "accessCode"}},
+        "parameters": {
+            "PackageBody": {"name": "package", "in": "body", "required": true, "schema": {"$ref": "#/definitions/Package"}}
+        },
+        "paths": {
+            "/packages": {
+                "post": {"parameters": [{"$ref": "#/parameters/PackageBody"}], "responses": {
+                    "201": {"description": "Stored", "schema": {"$ref": "#/definitions/Package"}}
+                }}
+            },
+            "/upload": {
+                "post": {"consumes": ["multipart/form-data"], "parameters": [
+                    {"name": "file", "in": "formData", "type": "file", "required": true}
+                ], "responses": {"204": {"description": "Uploaded"}}}
+            }
+        },
+        "definitions": {"Package": {"required": ["id"], "properties": {"id": {"type": "integer", "format": "int64"}}}}
+    }"##;
+    let url = Url::parse("https://api.example.org/swagger.json").unwrap();
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let document = extract_document(
+            swagger,
+            &url,
+            Some("application/json"),
+            &ExtractOptions {
+                format,
+                mode: ExtractMode::Article,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(document.title.as_deref(), Some("Warehouse API"));
+        for expected in [
+            "Swagger 2.0",
+            "Base URL: https://api.example.org/warehouse",
+            "warehouseAuth (oauth2, accessCode)",
+            "POST /packages",
+            "Package {id*: int64}",
+            "201",
+            "application/json",
+            "multipart/form-data",
+            "file*: file",
+        ] {
+            assert!(document.content.contains(expected), "missing {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn openapi_bounds_cyclic_and_deep_local_references() {
+    let body = r##"{
+        "openapi": "3.1.0",
+        "paths": {"/tree": {"get": {"parameters": [{"$ref":"#/components/parameters/First"}],
+            "responses": {"200": {"description": "A tree", "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/A"}
+            }}}}
+        }}},
+        "components": {
+            "schemas": {
+                "A": {"$ref": "#/components/schemas/B"},
+                "B": {"$ref": "#/components/schemas/A"},
+                "Node": {"properties": {"next": {"$ref": "#/components/schemas/Node"}}}
+            },
+            "parameters": {
+                "First": {"$ref": "#/components/parameters/Second"},
+                "Second": {"$ref": "#/components/parameters/Third"},
+                "Third": {"$ref": "#/components/parameters/Fourth"},
+                "Fourth": {"$ref": "#/components/parameters/Fifth"},
+                "Fifth": {"name":"beyond-limit", "in":"query", "schema":{"type":"string"}}
+            }
+        }
+    }"##;
+    let url = Url::parse("https://api.example.org/tree.json").unwrap();
+    let doc = extract_document(
+        body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc.content.starts_with("# OpenAPI Specification\n"));
+    assert!(doc.content.contains("A (cyclic ref)"));
+    assert!(doc.content.contains("Node (cyclic ref)"));
+    assert!(!doc.content.contains("beyond-limit"));
+    assert!(doc.content.len() < 1500);
+}
+
+#[test]
+fn openapi_detection_requires_a_matching_version_and_object_paths() {
+    let url = Url::parse("https://api.example.org/data.json").unwrap();
+    for body in [
+        r#"{"openapi":"3.0.0","message":"ordinary data"}"#,
+        r#"{"openapi":"3.0.0","paths":[]}"#,
+        r#"{"openapi":"3rd-party","paths":{}}"#,
+        r#"{"openapi":"4.0.0","paths":{}}"#,
+        r#"{"swagger":"2.1","paths":{}}"#,
+        r#"{"swagger":"2.0","paths":null}"#,
+    ] {
+        let doc = extract_document(
+            body,
+            &url,
+            Some("application/json"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(doc.content.starts_with("## Summary\n"));
+        assert!(doc.content.contains("- Format: JSON"));
+    }
+}
+
+#[test]
+fn single_content_only_feed_entry_preserves_the_full_body() {
+    let long = format!("{}Tail of single entry.", "Detailed prose. ".repeat(50));
+    let body = format!("<feed><title>Digest</title><entry><title>Article</title><content type=\"text\">{long}</content></entry></feed>");
+    let url = Url::parse("https://example.org/feed.xml").unwrap();
+    let doc = extract_document(
+        &body,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc.content.contains(&long));
+}
+
+#[test]
+fn long_publisher_summary_survives_in_a_digest() {
+    let long = format!(
+        "{}Tail of publisher summary.",
+        "Detailed prose. ".repeat(50)
+    );
+    let body = format!("<feed><title>Digest</title><entry><title>Article</title><summary type=\"text\">{long}</summary></entry><entry><title>Second</title><content>Short article.</content></entry></feed>");
+    let url = Url::parse("https://example.org/feed.xml").unwrap();
+    let doc = extract_document(
+        &body,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc.content.contains(&long));
+    assert!(doc.content.contains("Short article."));
+}
+
+#[test]
+fn multi_entry_feed_excerpts_respect_the_utf8_byte_ceiling() {
+    let long = "猫".repeat(200);
+    let body = format!("<feed><title>Digest</title><entry><title>First</title><content type=\"text\">{long}</content></entry><entry><title>Second</title><content>Short article.</content></entry></feed>");
+    let url = Url::parse("https://example.org/feed.xml").unwrap();
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_document(
+            &body,
+            &url,
+            Some("application/atom+xml"),
+            &ExtractOptions {
+                format,
+                mode: ExtractMode::Article,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let excerpt = doc
+            .content
+            .lines()
+            .find(|line| line.starts_with('猫'))
+            .unwrap();
+        let text = excerpt.strip_suffix('…').expect("excerpt marker");
+        assert!(excerpt.len() <= 500);
+        assert_eq!(text, "猫".repeat(165));
+        assert!(doc.content.contains("Short article."));
+    }
+}
+
+#[test]
+fn openapi_bounds_large_projections_without_emitting_partial_rows() {
+    let paths = (0..420)
+        .map(|index| {
+            (
+                format!("/operations/{index:03}"),
+                serde_json::json!({
+                    "put": {"summary": "Update a record", "responses": {"204": {"description": "Updated"}}},
+                    "get": {
+                        "description": "Read the record and its linked objects. ".repeat(7),
+                        "responses": {"default": {"description": "Error"}, "200": {"description": "Found"}}
+                    },
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let body = serde_json::json!({"openapi":"3.0.0", "paths":paths}).to_string();
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    let doc = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    assert!(doc.content.len() <= 128 * 1024);
+    assert!(doc.truncated);
+    assert_eq!(
+        doc.warning.as_deref(),
+        Some("JSON projection truncated to bounded output limits")
+    );
+    let (index, operations) = doc.content.split_once("## GET /operations/000").unwrap();
+    assert!(index.contains("Additional operations appear in the sections below."));
+    assert_eq!(
+        index
+            .lines()
+            .filter(|line| line.starts_with("| GET |"))
+            .count(),
+        12
+    );
+    let (first, _) = operations.split_once("## PUT /operations/000").unwrap();
+    assert!(first.find("| 200 |").unwrap() < first.find("| default |").unwrap());
+    assert!(doc
+        .content
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .all(|line| line.ends_with('|')));
+}
+
+#[test]
+fn openapi_handles_percent_encoded_refs_maps_dedup_summary_and_no_spurious_warning() {
+    let long_info_desc = "Detailed API overview paragraph. ".repeat(14);
+    let body = serde_json::json!({
+        "openapi": "3.1.0-rc0",
+        "info": {"title": "Catalog API", "version": "2.0", "description": long_info_desc},
+        "paths": {
+            "/inventory": {
+                "get": {
+                    "operationId": "getInventory",
+                    "summary": "Return stock counts.",
+                    "description": "Return stock counts.",
+                    "responses": {
+                        "200": {
+                            "description": "Stock map",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "integer", "format": "int32"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/items": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "Versioned item",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Item%2FV2"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "Item/V2": {
+                    "type": "object",
+                    "required": ["sku"],
+                    "properties": {"sku": {"type": "string"}}
+                }
+            }
+        }
+    })
+    .to_string();
+    let url = Url::parse("https://api.example.org/openapi.json").unwrap();
+    let doc = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(doc.warning, None);
+    assert!(doc.content.contains("map<string, int32>"));
+    assert!(doc
+        .content
+        .contains("| 200 | Versioned item | application/json | Item/V2 |"));
+    assert_eq!(doc.content.matches("Return stock counts.").count(), 2); // Operations table + Summary bullet (not duplicated as description)
+
+    let text_doc = extract_document(
+        &body,
+        &url,
+        Some("application/json"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(text_doc.content.contains("[GET /inventory]"));
+    assert!(!text_doc.content.contains("## GET /inventory"));
+}
+
+#[test]
+fn multi_entry_feed_excerpt_handles_leading_code_fence_and_trailing_heading() {
+    let fence_body = format!(
+        "&lt;pre&gt;&lt;code&gt;{}&lt;/code&gt;&lt;/pre&gt;",
+        "let value = 42;\n".repeat(45)
+    );
+    let heading_body = format!(
+        "&lt;p&gt;{}&lt;/p&gt;&lt;h2&gt;Context&lt;/h2&gt;&lt;p&gt;{}&lt;/p&gt;",
+        "Opening release note sentence. ".repeat(10),
+        "Trailing deep dive prose. ".repeat(30)
+    );
+    let atom = format!(
+        "<feed><title>Log</title>\
+         <entry><title>Code Post</title><content type=\"html\">{fence_body}</content></entry>\
+         <entry><title>Heading Post</title><content type=\"html\">{heading_body}</content></entry>\
+         </feed>"
+    );
+    let url = Url::parse("https://example.org/feed.xml").unwrap();
+    let doc = extract_document(
+        &atom,
+        &url,
+        Some("application/atom+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc.content.contains("let value = 42;"));
+    assert_eq!(doc.content.matches("```").count() % 2, 0);
+    assert!(!doc.content.contains("## Context…"));
+    assert!(doc.content.contains("Opening release note sentence."));
+}
