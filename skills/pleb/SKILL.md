@@ -131,6 +131,8 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
 
 ## Exit Codes and JSON Contracts
 
+Run `pleb schema [operation]` offline to get standalone Draft 2020-12 schemas for MCP inputs, CLI JSON and JSONL outputs, and typed errors. Omit the operation for the full catalog.
+
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success (check `warning` if JS shell was unrendered) |

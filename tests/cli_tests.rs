@@ -926,6 +926,10 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         ("llms.txt", &llms_txt),
         ("llms-full.txt", &llms_full_txt),
     ] {
+        assert!(
+            doc_text.contains("pleb schema [operation]"),
+            "{doc_name} is missing the schema command"
+        );
         for retired in retired_docs_and_skill {
             assert!(
                 !doc_text.contains(retired),
@@ -940,6 +944,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
     )
     .unwrap();
     for required in [
+        "pleb schema [operation]",
         "name: pleb",
         "v6-meta",
         "daemon.sock",

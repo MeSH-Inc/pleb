@@ -165,6 +165,8 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 
 ## Exit Codes and JSON Schemas
 
+`pleb schema [operation]` prints standalone Draft 2020-12 JSON Schemas for MCP inputs, CLI outputs, and typed errors without accessing runtime state. Omit the operation or use `all` for the full catalog.
+
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success (check `warning` / `Warning:` if a JS shell could not be rendered) |

@@ -19,6 +19,7 @@ pub mod extract;
 pub mod fetch;
 pub mod mcp;
 pub mod policy;
+pub mod schema;
 pub mod search;
 pub mod setup;
 pub mod transport;

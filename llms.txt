@@ -6,6 +6,8 @@
 
 OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters, request bodies, and response schemas.
 
+`pleb schema [operation]` prints the offline Draft 2020-12 contract catalog.
+
 ## Primary Docs
 
 - [skills/pleb/SKILL.md](skills/pleb/SKILL.md): Canonical version-locked agent skill embedded in `pleb skill print` / `pleb setup`

@@ -6,9 +6,10 @@ use pleb::crawl;
 use pleb::daemon;
 use pleb::extract::{format_page_section, ExpandPolicy, ExtractMode, OutputFormat, Surface};
 use pleb::fetch::{
-    self, BatchFetchOptions, BatchItemResult, FetchError, FetchOptions, FetchOutput,
+    self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput, FetchOptions,
 };
 use pleb::policy::{RenderMode, ResourcePolicy, SourceMode, ToolPolicy};
+use pleb::schema::{contract_catalog, SchemaOperation};
 use pleb::search::{
     self, Freshness, SearchMode, SearchOptions, SearchProvider, SearchProviderStatus,
 };
@@ -138,6 +139,11 @@ fn parse_flag_arg(value: &str) -> Result<bool, String> {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the offline JSON Schema contract catalog
+    Schema {
+        #[arg(value_enum, default_value_t = SchemaOperation::All)]
+        operation: SchemaOperation,
+    },
     /// Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
     Fetch {
         /// Target URL(s) (http/https), or '-' to read URLs from stdin (optional with --no-navigate as origin assertion)
@@ -565,62 +571,6 @@ impl CliError {
 }
 
 #[derive(Serialize)]
-struct FetchMetadataOutput<'a> {
-    url: &'a str,
-    final_url: &'a str,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    representation_url: Option<&'a str>,
-    status_code: u16,
-    content_type: Option<&'a str>,
-    title: Option<&'a str>,
-    strategy: &'a str,
-    content_outcome: fetch::ContentOutcome,
-    acquired_sha256: &'a str,
-    escalated: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    cached: bool,
-    truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    next_offset: Option<usize>,
-    timing_ms: u64,
-    content_bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    warning: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    resources: Vec<pleb::extract::ResourceDescriptor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<pleb::extract::WebMcpToolDescriptor>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    ui_gates: Vec<pleb::extract::UiGateDescriptor>,
-}
-
-impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
-    fn from(res: &'a FetchOutput) -> Self {
-        Self {
-            url: &res.url,
-            final_url: &res.final_url,
-            representation_url: res.representation_url.as_deref(),
-            status_code: res.status_code,
-            content_type: res.content_type.as_deref(),
-            title: res.title.as_deref(),
-            strategy: &res.strategy,
-            content_outcome: res.content_outcome,
-            acquired_sha256: &res.acquired_sha256,
-            escalated: res.escalated,
-            cached: res.cached,
-            truncated: res.truncated,
-            next_offset: res.next_offset,
-            timing_ms: res.timing_ms,
-            content_bytes: res.content_bytes,
-            warning: res.warning.as_deref(),
-            resources: res.resources.clone(),
-            tools: res.tools.clone(),
-            ui_gates: res.ui_gates.clone(),
-        }
-    }
-}
-
-#[derive(Serialize)]
 struct ExtractOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<&'a str>,
@@ -721,6 +671,16 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Command::Schema { operation } = cli.command {
+        return match write_contract_catalog(std::io::stdout().lock(), operation) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                emit_cli_error(&err, cli.json);
+                ExitCode::from(err.exit_code)
+            }
+        };
+    }
+
     let is_auth_cmd = matches!(
         &cli.command,
         Command::Fetch {
@@ -778,6 +738,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     };
 
     match cli.command {
+        Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
         Command::Daemon { action } => match action {
             DaemonAction::Run => {
                 #[cfg(unix)]
@@ -2092,6 +2053,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn write_contract_catalog(
+    mut writer: impl Write,
+    operation: SchemaOperation,
+) -> Result<(), CliError> {
+    serde_json::to_writer_pretty(&mut writer, &contract_catalog(operation))
+        .map_err(|err| CliError::runtime("io_error", err))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|err| CliError::runtime("io_error", err))
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {

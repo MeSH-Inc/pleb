@@ -408,6 +408,62 @@ pub struct FetchOutput {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
+#[derive(Serialize)]
+pub struct FetchMetadataOutput<'a> {
+    url: &'a str,
+    final_url: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    representation_url: Option<&'a str>,
+    status_code: u16,
+    content_type: Option<&'a str>,
+    title: Option<&'a str>,
+    strategy: &'a str,
+    content_outcome: ContentOutcome,
+    acquired_sha256: &'a str,
+    escalated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cached: bool,
+    truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    timing_ms: u64,
+    content_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warning: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resources: Vec<crate::extract::ResourceDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<crate::extract::WebMcpToolDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ui_gates: Vec<crate::extract::UiGateDescriptor>,
+}
+
+impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
+    fn from(res: &'a FetchOutput) -> Self {
+        Self {
+            url: &res.url,
+            final_url: &res.final_url,
+            representation_url: res.representation_url.as_deref(),
+            status_code: res.status_code,
+            content_type: res.content_type.as_deref(),
+            title: res.title.as_deref(),
+            strategy: &res.strategy,
+            content_outcome: res.content_outcome,
+            acquired_sha256: &res.acquired_sha256,
+            escalated: res.escalated,
+            cached: res.cached,
+            truncated: res.truncated,
+            next_offset: res.next_offset,
+            timing_ms: res.timing_ms,
+            content_bytes: res.content_bytes,
+            warning: res.warning.as_deref(),
+            resources: res.resources.clone(),
+            tools: res.tools.clone(),
+            ui_gates: res.ui_gates.clone(),
+        }
+    }
+}
+
 /// Shared acquisition result carrying both the extracted `FetchOutput` and
 /// outgoing navigational links discovered from HTML before optional Markdown
 /// mirror substitution (Milestone 11 §2.3).

@@ -769,6 +769,8 @@ When an error is a block or challenge, `"block_reason"` is included on `stderr` 
 
 ## JSON Output Schemas
 
+`pleb schema [operation]` prints the contract catalog without initializing runtime state. Use `all` (the default), `fetch`, `extract`, `search`, `crawl`, `map`, or `status`. Each MCP input, output, and error entry is a standalone Draft 2020-12 JSON Schema. For MCP tool errors, validate the JSON decoded from `content[0].text` when `isError` is true.
+
 All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output structs (`src/fetch/`, `src/extract/resources.rs`, `src/search/mod.rs`, `src/crawl.rs`, and `src/main.rs`).
 
 ### `FetchOutput` and `FetchMetadataOutput` (`pleb fetch --json`)

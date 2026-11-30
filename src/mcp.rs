@@ -13,6 +13,10 @@ use crate::fetch::{
     self, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError, FetchOptions,
 };
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
+use crate::schema::{
+    mcp_input_schema, SchemaOperation, CRAWL_DEPTH_LIMIT, CRAWL_PAGE_LIMIT, MAP_URL_LIMIT,
+    SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
+};
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider};
 use crate::transport::cef;
 use crate::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
@@ -329,203 +333,32 @@ fn tool_definitions() -> Value {
         {
             "name": "pleb_fetch",
             "description": "Fetch a public URL from this machine using Chrome's TLS/HTTP2 stack (Cronet) with automatic CEF/CDP escalation on 403 blocks and JS shells, returning clean Markdown or text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Single http or https URL to fetch (mutually exclusive with 'urls')" },
-                    "urls": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 10,
-                        "description": "Batch of 1-10 public http/https URLs to fetch concurrently with ordered bounded output (mutually exclusive with 'url' and 'no_navigate')"
-                    },
-                    "max_chars_per_url": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 120000,
-                        "description": "Batch mode only: maximum Unicode characters returned per URL (default 12000; clamped so total chars across items <= 120000)"
-                    },
-                    "format": {
-                        "type": "string",
-                        "enum": ["markdown", "html", "text", "axtree"],
-                        "description": "Output format (default markdown; axtree inspects the CDP accessibility tree)"
-                    },
-                    "extract": {
-                        "type": "string",
-                        "enum": ["clean", "article", "full"],
-                        "description": "Extraction scope: clean strips chrome across page (default); article focuses primary <article>/<main>; full preserves verbatim body"
-                    },
-                    "expand": {
-                        "type": "string",
-                        "enum": ["none", "tabs", "all"],
-                        "description": "In-landmark ARIA disclosure rescue policy: none (default), tabs (paired tabpanels), or all (tabpanels plus aria-expanded=false disclosures)"
-                    },
-                    "reveal": {
-                        "type": "string",
-                        "enum": ["none", "tabs", "disclosures", "all"],
-                        "description": "Pre-capture DOM reveal policy for unmounted tabs and disclosures inside main content: none (default), tabs, disclosures, or all"
-                    },
-                    "scroll": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 20,
-                        "description": "Bounded progressive downward scroll steps before DOM capture (0-20, default 0)"
-                    },
-                    "render": {
-                        "type": "string",
-                        "enum": ["auto", "cef", "cdp", "cronet"],
-                        "description": "Transport mode: auto tries Chrome-TLS network fetch and escalates 403/JS shells to CEF/CDP; cronet stays network-only; cef/cdp force browser rendering"
-                    },
-                    "no_navigate": {
-                        "type": "boolean",
-                        "description": "Attach read-only to an already-loaded loopback /devtools/page/<id> CDP tab without navigating (requires render='cdp'; url becomes optional origin assertion)"
-                    },
-                    "source": {
-                        "type": "string",
-                        "enum": ["auto", "negotiate", "none"],
-                        "description": "Source negotiation: auto rewrites GitHub/GitLab/Gist to raw and follows Markdown mirrors; negotiate adds Accept: text/markdown; none disables rewrites"
-                    },
-                    "resources": {
-                        "type": "string",
-                        "enum": ["none", "manifest", "transcripts", "diagrams", "all"],
-                        "description": "Linked asset handling: none (default) skips asset downloads and appends a zero-fetch Resources cue when diagrams/docs/transcripts exist; manifest appends a Linked Resources table of stable IDs and URLs; transcripts inlines captions; diagrams stages high-salience visuals locally; all stages diagrams/docs/datasets/schemas and inlines transcripts"
-                    },
-                    "stage_resources": {
-                        "type": "string",
-                        "description": "Comma-separated stable resource IDs from a prior Resources cue or resources='manifest' (e.g., \"r_a1b2c3d4\") or exact resource URLs to download locally (returns local file paths in a Staged header; transcripts are also inlined). Re-fetches the page on each call."
-                    },
-                    "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-                    "section": { "type": "string", "description": "Optional Markdown heading selector (exact, prefix, or substring match) to return intact section(s) including subsections (cannot be combined with focus or outline)" },
-                    "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus or outline)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (ceiling 262144; default 262144, or 16000 when focus is set; pass Next-Offset as offset to continue)" },
-                    "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
-                    "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
-                    "no_rewrite": { "type": "boolean", "description": "Disable URL rewriting rules (default false)" },
-                    "no_cache": { "type": "boolean", "description": "Bypass the local unauthenticated HTTP pagination cache (default false)" },
-                    "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" },
-                    "tools": {
-                        "type": "string",
-                        "enum": ["none", "manifest"],
-                        "description": "WebMCP tool indexing: none (default) surfaces a zero-cost Tools cue when tools exist; manifest appends a ## Page Tools (WebMCP) table"
-                    },
-                    "wait_for_selector": { "type": "string", "description": "CSS selector to wait for when CEF/CDP renders" },
-                    "respect_robots": { "type": "boolean", "description": "Enforce robots.txt rules (default false for single-URL fetch)" }
-                },
-                "required": []
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Fetch)
         },
         {
             "name": "pleb_search",
             "description": "Search the web using configured search providers (Brave, Tavily, Serper, Exa, SearXNG) with DuckDuckGo fallback.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Search query" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum results (1-20, default 8)" },
-                    "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Search backend (auto balances configured keys; federated merges via RRF)" },
-                    "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Query intent routing hint in auto mode" },
-                    "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency filter window" },
-                    "site": { "type": "string", "description": "Restrict results to domain" },
-                    "urls_only": { "type": "boolean", "description": "Return compact bare URLs (one per line, default false)" },
-                    "extra_snippets": { "type": "boolean", "description": "Request additional snippet excerpts from supported providers (default false)" }
-                },
-                "required": ["query"]
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Search)
         },
         {
             "name": "pleb_crawl",
             "description": "Crawl same-origin pages from a seed URL under explicit attempt/output budgets and return clean Markdown, document leaves, and typed failures within a 256 KiB wire cap.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Starting http or https URL" },
-                    "depth": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Maximum BFS link depth (0-5, default 2)" },
-                    "max_pages": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum pages to fetch (1-50, default 10)" },
-                    "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Extraction scope (default clean)" },
-                    "path_filter": { "type": "string", "description": "Restrict crawl to URLs whose path starts with prefix" },
-                    "focus": { "type": "string", "description": "Optional query for per-page BM25 section projection" },
-                    "max_attempts": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum total page acquisition attempts including seed, failures, and skips" },
-                    "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Maximum aggregate extracted content bytes across returned pages" },
-                    "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
-                    "include_leaves": { "type": "boolean", "description": "Fetch discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves during crawl (default false: inventory only)" },
-                    "respect_robots": { "type": "boolean", "description": "Enforce robots.txt and Crawl-delay (default true)" }
-                },
-                "required": ["url"]
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Crawl)
         },
         {
             "name": "pleb_map",
             "description": "Discover URLs and document leaves on a website via sitemap.xml and bounded HTML traversal within a 256 KiB wire cap.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "url": { "type": "string", "description": "Starting http or https URL" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Maximum URLs to return (1-5000, default 100)" },
-                    "use_sitemap": { "type": "boolean", "description": "Inspect robots.txt sitemaps and sitemap.xml (default true)" },
-                    "path_filter": { "type": "string", "description": "Restrict discovered URLs to path prefix" },
-                    "max_attempts": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum HTML page attempts during discovery (default 20)" },
-                    "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
-                    "respect_robots": { "type": "boolean", "description": "Enforce robots.txt directives (default true)" }
-                },
-                "required": ["url"]
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Map)
         },
         {
             "name": "pleb_extract",
             "description": "Extract clean Markdown, text, or HTML completely offline from inline content (HTML, Markdown, JSON, NDJSON, CSV) or a staged artifact inside <state_dir>/artifacts (including PDFs). Performs zero network requests.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "content": { "type": "string", "description": "Inline textual payload (HTML, Markdown, JSON, NDJSON, CSV, plain text; max 1.5 MiB; mutually exclusive with artifact_path)" },
-                    "artifact_path": { "type": "string", "description": "Staged artifact basename or path inside <state_dir>/artifacts (supports PDFs and binary-verified staged files; mutually exclusive with content)" },
-                    "url": { "type": "string", "description": "Optional credential-free http/https base URL for resolving relative links (never fetched; relative links remain unexpanded when omitted)" },
-                    "content_type": { "type": "string", "description": "Optional MIME Content-Type hint (inferred from artifact_path/url extension when omitted)" },
-                    "format": {
-                        "type": "string",
-                        "enum": ["markdown", "text", "html"],
-                        "description": "Output format (default markdown)"
-                    },
-                    "extract": {
-                        "type": "string",
-                        "enum": ["clean", "article", "full"],
-                        "description": "Extraction scope (default clean)"
-                    },
-                    "expand": {
-                        "type": "string",
-                        "enum": ["none", "tabs", "all"],
-                        "description": "In-landmark ARIA disclosure rescue policy (default none)"
-                    },
-                    "resources": {
-                        "type": "string",
-                        "enum": ["none", "manifest"],
-                        "description": "Linked resource manifest policy (default none)"
-                    },
-                    "tools": {
-                        "type": "string",
-                        "enum": ["none", "manifest"],
-                        "description": "WebMCP tool manifest policy (default none)"
-                    },
-                    "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-                    "section": { "type": "string", "description": "Optional Markdown heading selector (cannot be combined with focus or outline)" },
-                    "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus or outline)" },
-                    "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (ceiling 262144; default 262144, or 16000 when focus is set)" },
-                    "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
-                    "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
-                    "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" }
-                },
-                "required": []
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Extract)
         },
         {
             "name": "pleb_status",
             "description": "Inspect local pleb transport readiness (Cronet TLS, CEF v6-meta renderer, CDP endpoint, and state dir).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
+            "inputSchema": mcp_input_schema(SchemaOperation::Status)
         }
     ])
 }
@@ -1660,7 +1493,7 @@ async fn call_search(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let query = required_str(args, "query")?;
-    let limit = opt_u32_range(args, "limit", 1, 20)?.unwrap_or(8) as usize;
+    let limit = opt_u32_range(args, "limit", 1, SEARCH_LIMIT)?.unwrap_or(8) as usize;
     let provider =
         parse_opt_enum::<SearchProvider>(args, "provider")?.unwrap_or(SearchProvider::Auto);
     let mode = parse_opt_enum::<SearchMode>(args, "mode")?.unwrap_or(SearchMode::Auto);
@@ -2135,13 +1968,13 @@ async fn call_crawl(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
-    let max_depth = opt_u32_range(args, "depth", 0, 5)?.unwrap_or(2);
-    let max_pages = opt_u32_range(args, "max_pages", 1, 50)?.unwrap_or(10);
+    let max_depth = opt_u32_range(args, "depth", 0, CRAWL_DEPTH_LIMIT)?.unwrap_or(2);
+    let max_pages = opt_u32_range(args, "max_pages", 1, CRAWL_PAGE_LIMIT)?.unwrap_or(10);
     let extract_mode =
         parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
     let focus = opt_nonempty_str(args, "focus")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, 200)?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, TRAVERSAL_ATTEMPT_LIMIT)?;
     let max_output_bytes = opt_positive_usize(args, "max_output_bytes")?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let include_document_leaves = opt_bool(args, "include_leaves")?.unwrap_or(false);
@@ -2185,10 +2018,10 @@ async fn call_map(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
-    let limit = opt_u32_range(args, "limit", 1, 5000)?.unwrap_or(100);
+    let limit = opt_u32_range(args, "limit", 1, MAP_URL_LIMIT)?.unwrap_or(100);
     let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, 200)?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, TRAVERSAL_ATTEMPT_LIMIT)?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
 
