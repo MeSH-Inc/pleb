@@ -214,8 +214,8 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
     }
     let check = |subschema: &Value| accepts(root, subschema, value);
     if let Some(reference) = schema["$ref"].as_str() {
-        let name = reference.strip_prefix("#/$defs/").unwrap();
-        if !check(root["$defs"].get(name).expect("reference must resolve")) {
+        let path = reference.strip_prefix('#').unwrap();
+        if !check(root.pointer(path).expect("reference must resolve")) {
             return false;
         }
     }
@@ -490,6 +490,7 @@ fn fetch_output() -> FetchOutput {
                 matched: true,
                 content_bytes: 9,
                 truncated: true,
+                delivered_ranges: Vec::new(),
                 warning: None,
             },
             pleb::extract::SectionMatch {
@@ -497,6 +498,7 @@ fn fetch_output() -> FetchOutput {
                 matched: false,
                 content_bytes: 0,
                 truncated: false,
+                delivered_ranges: Vec::new(),
                 warning: Some("heading is absent".into()),
             },
         ],
@@ -516,6 +518,7 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
     {
         let mut stdin = child.stdin.take().unwrap();
         for (id, method, params) in [
+            (0, "initialize", json!({"protocolVersion": "2025-06-18"})),
             (1, "tools/list", json!({})),
             (
                 2,
@@ -551,6 +554,7 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
+        .skip(1)
         .collect()
 }
 
@@ -796,6 +800,23 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         &[status],
     );
 
+    let status_metadata = &status_result["structuredContent"];
+    check_entry(
+        "MCP structured status",
+        &operations["status"]["outputs"]["mcp_structured"],
+        std::slice::from_ref(status_metadata),
+        &[without(status_metadata, "cef_renderer")],
+    );
+    let extracted = &responses[3]["result"]["structuredContent"];
+    let mut duplicate_body = extracted.clone();
+    duplicate_body["content"] = json!("# Manual");
+    check_entry(
+        "MCP structured extract",
+        &operations["extract"]["outputs"]["mcp_structured"],
+        std::slice::from_ref(extracted),
+        &[duplicate_body, without(extracted, "timing_ms")],
+    );
+
     let errors = &catalog["errors"];
     assert_eq!(errors.as_object().unwrap().len(), 3);
     let cli_error = invalid_operation();
@@ -820,12 +841,12 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         &[invalid_failure],
     );
     for (operation, count) in [
-        ("fetch", 5),
-        ("extract", 1),
-        ("search", 1),
-        ("crawl", 1),
-        ("map", 1),
-        ("status", 2),
+        ("fetch", 6),
+        ("extract", 2),
+        ("search", 2),
+        ("crawl", 2),
+        ("map", 2),
+        ("status", 3),
     ] {
         assert_eq!(
             operations[operation]["outputs"].as_object().unwrap().len(),
@@ -839,6 +860,10 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
     let state = StateDirectory::new();
     let responses = mcp_responses(&state.0);
+    let catalog_bytes = serde_json::to_string(&responses[0]["result"]["tools"])
+        .unwrap()
+        .len();
+    assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
     for name in OPERATIONS {
@@ -848,10 +873,33 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             .iter()
             .find(|tool| tool["name"] == operation["tool"])
             .unwrap();
-        assert_eq!(
-            tool["inputSchema"]["properties"], input["properties"],
-            "{name}"
-        );
+        assert!(tool.get("outputSchema").is_none(), "{name}");
+        let listed = &tool["inputSchema"];
+        let mut properties = listed["properties"].clone();
+        if name == "fetch" {
+            let items = &mut properties["requests"]["items"];
+            assert_eq!(items["additionalProperties"], false);
+            for schema in items["properties"].as_object_mut().unwrap().values_mut() {
+                let path = schema["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+                *schema = listed.pointer(path).unwrap().clone();
+            }
+            let canonical = &input["properties"]["requests"]["items"];
+            assert_eq!(items["properties"], canonical["properties"]);
+            items["allOf"] = canonical["allOf"].clone();
+            let valid = json!({"requests": [{"url": URL, "max_bytes": 1}]});
+            let invalid = json!({"requests": [{"url": URL, "max_bytes": 0}]});
+            assert!(accepts(listed, listed, &valid));
+            assert!(!accepts(listed, listed, &invalid));
+        }
+        assert_eq!(properties, input["properties"], "{name}");
+        for (parameter, schema) in properties.as_object().unwrap() {
+            assert!(
+                schema["description"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{name}.{parameter} requires a description"
+            );
+        }
         for field in ["storage_state", "cookie_domain", "output_dir", "stage"] {
             assert!(input["properties"].get(field).is_none(), "{name}: {field}");
         }
@@ -872,9 +920,202 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         if let Some(formats) = input["properties"]["format"]["enum"].as_array() {
             assert!(!formats.contains(&json!("raw")), "{name}");
         }
-        assert!(
-            operation["outputs"].get("mcp_structured").is_none(),
+        assert_eq!(
+            operation["outputs"]["mcp_structured"]["$schema"], DRAFT,
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn negotiated_network_tools_match_their_standalone_schemas() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let catalog = schema_catalog();
+    let operations = &catalog["operations"];
+    let state = StateDirectory::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let body = r#"<main><h1>Manual</h1><h2>A</h2><p>First section.</p>
+        <figure><img src="/diagram.png" alt="System diagram"></figure>
+        <h2>B</h2><p>Second section.</p>
+        <form toolname="catalog" tooldescription="Read the catalog"><input name="query"></form>
+        <button aria-expanded="false" aria-controls="notes">Notes</button><div id="notes" hidden><p>Additional notes.</p></div>
+        <a href="/doc.pdf">Download the manual</a></main>"#;
+    let search_body = json!({
+        "results": [{"title": "Manual", "url": format!("{origin}/manual"), "content": "Search snippet"}]
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let search_body = search_body.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let count = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..count]);
+                let (mime, payload) = if request.starts_with("GET /search?") {
+                    ("application/json", search_body.as_str())
+                } else {
+                    ("text/html", body)
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let ctx = std::sync::Arc::new(
+        pleb::context::RuntimeContext::new(pleb::context::RuntimeConfig {
+            state_dir: state.0.clone(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_in) = tokio::io::duplex(4096);
+    let mcp = tokio::spawn(pleb::mcp::serve_io(
+        ctx,
+        BufReader::new(server_in),
+        server_out,
+    ));
+    let mut reader = BufReader::new(client_in);
+    let url = format!("{origin}/manual");
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    writer
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["protocolVersion"],
+        "2025-06-18"
+    );
+    let mut fetch_instances = Vec::new();
+    let mut invalid_fetch = Vec::new();
+    for (name, args, missing) in [
+        (
+            "fetch",
+            json!({"url": url, "render": "cronet"}),
+            "acquired_sha256",
+        ),
+        (
+            "fetch",
+            json!({"render": "cronet", "requests": [
+                {"url": url, "sections": ["A", "B"]},
+                {"url": url, "expected_sha256": "0".repeat(64)}
+            ]}),
+            "items",
+        ),
+        (
+            "crawl",
+            json!({"url": url, "depth": 0, "respect_robots": false}),
+            "pages",
+        ),
+        (
+            "map",
+            json!({"url": url, "use_sitemap": false, "respect_robots": false}),
+            "urls",
+        ),
+    ] {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": format!("pleb_{name}"), "arguments": args}});
+        writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        let invalid = without(structured, missing);
+        let schema = &operations[name]["outputs"]["mcp_structured"];
+        if name == "fetch" {
+            if missing == "items" {
+                let items = structured["items"].as_array().unwrap();
+                for key in ["resources", "tools", "ui_gates", "sections"] {
+                    assert!(
+                        !items[0][key].as_array().unwrap().is_empty(),
+                        "{key}: {response}"
+                    );
+                }
+                assert_eq!(
+                    items[0]["acquired_sha256"],
+                    pleb::fetch::sha256_hex(body.as_bytes())
+                );
+                assert_eq!(items[1]["kind"], "digest_mismatch");
+                assert_eq!(items[1]["ok"], false);
+                let mut invalid_failure = structured.clone();
+                invalid_failure["items"][1]["exit_code"] = json!(0);
+                invalid_fetch.push(invalid_failure);
+            }
+            fetch_instances.push(structured.clone());
+            invalid_fetch.push(invalid);
+        } else {
+            check_entry(name, schema, std::slice::from_ref(structured), &[invalid]);
+        }
+    }
+    check_entry(
+        "MCP structured fetch",
+        &operations["fetch"]["outputs"]["mcp_structured"],
+        &fetch_instances,
+        &invalid_fetch,
+    );
+    drop(writer);
+    mcp.await.unwrap().unwrap();
+
+    let mut command = pleb(&state.0);
+    command
+        .args(["--no-daemon", "mcp"])
+        .env("SEARXNG_URL", &origin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+    for urls_only in [true, false] {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "pleb_search", "arguments": {"query": "manual", "provider": "searxng", "urls_only": urls_only}}});
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut valid = Vec::new();
+    let mut invalid = Vec::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines().skip(1) {
+        let response: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        let mut mixed = structured.clone();
+        if structured.get("urls").is_some() {
+            mixed["results"] = json!([]);
+            assert!(!structured.to_string().contains("Search snippet"));
+        } else {
+            mixed["urls"] = json!([]);
+        }
+        valid.push(structured.clone());
+        invalid.push(mixed);
+    }
+    assert_eq!(valid.len(), 2);
+    check_entry(
+        "MCP structured search",
+        &operations["search"]["outputs"]["mcp_structured"],
+        &valid,
+        &invalid,
+    );
+    server.abort();
 }

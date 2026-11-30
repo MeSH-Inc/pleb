@@ -185,7 +185,7 @@ impl<'a> Specification<'a> {
             }
             if output.is_full() {
                 output.writer.mark_truncated();
-                focus::account_section(&mut matches, mask, 0, true);
+                focus::account_section(&mut matches, mask, 0..0, true);
                 continue;
             }
             let start = output.writer.len();
@@ -236,7 +236,7 @@ impl<'a> Specification<'a> {
             focus::account_section(
                 &mut matches,
                 mask,
-                output.writer.section_bytes_since(start),
+                output.writer.section_range_since(start),
                 output.is_full(),
             );
         }

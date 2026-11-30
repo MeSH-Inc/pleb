@@ -440,6 +440,17 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
         }
     });
 
+    let initialize = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        }),
+    )
+    .await;
+    assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+
     let response = send_rpc(
         &mut writer, &mut reader,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -487,9 +498,20 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
         items[4].contains("A selected.") && items[4].contains("Next-Offset:"),
         "{result}"
     );
+    let structured = response["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
     for index in [0, 1, 2, 3, 5, 6] {
         assert!(!items[index].contains("Next-Offset:"), "{result}");
+        assert!(structured[index].get("next_offset").is_none(), "{response}");
     }
+    let sections = structured[1]["sections"].as_array().unwrap();
+    let (_, selected) = items[1].split_once("\n\n").unwrap();
+    let delivered = selected.split("\n\n[... truncated").next().unwrap();
+    let (first, second) = delivered.split_once("\n\n## B").unwrap();
+    assert_eq!(sections[0]["content_bytes"], first.len());
+    assert_eq!(sections[1]["content_bytes"], second.len() + "## B".len());
+    assert_eq!(sections[1]["truncated"], true);
 
     drop(writer);
     handle.await.unwrap();
@@ -848,17 +870,24 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     // 4. Heavily JSON-escaped batch output stays <= 256 KiB AFTER JSON-RPC serialization and preserves all items.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let escaped_chunk = "\"quote\\slash\"\n".repeat(4_000); // ~56 KiB raw -> ~84 KiB JSON-escaped each!
+    let escaped_chunk = "\"\\🚀🚀🚀\n".repeat(7_000);
     let escaped_html = format!("<html><body><main><pre>{escaped_chunk}</pre></main></body></html>");
+    let inventory = large_discovery_document();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let body = escaped_html.clone();
+            let escaped_html = escaped_html.clone();
+            let inventory = inventory.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf).await;
+                let len = stream.read(&mut buf).await.unwrap_or(0);
+                let body = if buf[..len].starts_with(b"GET /inventory ") {
+                    inventory
+                } else {
+                    escaped_html
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -869,15 +898,25 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         }
     });
 
-    let urls: Vec<String> = (1..=6)
+    let urls: Vec<String> = (1..=10)
         .map(|i| format!("http://127.0.0.1:{}/esc-{i}", addr.port()))
         .collect();
-    let batch_resp = send_rpc(
+    let initialize = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        }),
+    )
+    .await;
+    assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+    let (wire_bytes, batch_resp) = send_rpc_raw(
         &mut writer,
         &mut reader,
         &json!({
             "jsonrpc": "2.0",
-            "id": 204,
+            "id": r#""\id"#.repeat(160),
             "method": "tools/call",
             "params": {
                 "name": "pleb_fetch",
@@ -889,18 +928,71 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         }),
     )
     .await;
-    let wire_bytes = serde_json::to_vec(&batch_resp).unwrap().len();
     assert!(
         wire_bytes <= 256 * 1024,
         "serialized JSON-RPC batch response exceeded 256 KiB: {wire_bytes}"
     );
+    let batch = &batch_resp["result"]["structuredContent"];
+    assert_eq!(batch["truncated"], true);
+    assert_eq!(batch["succeeded"], 10);
     let batch_text = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
-    for i in 1..=6 {
-        assert!(
-            batch_text.contains(&format!("## [{i}/6]")),
-            "serialized wire cap must preserve header for item {i}/6"
-        );
+    let chapters: Vec<_> = batch_text.split("\n\n---\n").skip(1).collect();
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(chapters.len(), items.len());
+    assert_eq!(items.len(), 10);
+    for (index, (item, chapter)) in items.iter().zip(chapters).enumerate() {
+        let (header, body) = chapter.split_once("\n\n").unwrap();
+        assert!(header.contains(&format!("## [{}/10]", index + 1)));
+        assert!(header.contains(&format!("Bytes: {} |", body.len())));
+        assert!(header.contains("Truncated: true"));
+        assert!(body.contains("truncated for batch wire limit"));
+        assert_eq!(item["index"], index);
+        assert_eq!(item["content_bytes"], body.len());
+        assert_eq!(item["truncated"], true);
+        let offset = header
+            .lines()
+            .find_map(|line| line.strip_prefix("Next-Offset: "))
+            .unwrap();
+        assert_eq!(item["next_offset"], offset.parse::<usize>().unwrap());
     }
+
+    let (wire_bytes, inventory_response) = send_rpc_raw(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 210, "method": "tools/call",
+            "params": {"name": "pleb_fetch", "arguments": {"render": "cronet", "requests": [
+                {"url": format!("http://{addr}/inventory"), "outline": true},
+                {"url": format!("http://{addr}/inventory"), "focus": "Inventory"}
+            ]}}
+        }),
+    )
+    .await;
+    assert!(wire_bytes <= MAX_MCP_BATCH_RESPONSE_BYTES);
+    let items = inventory_response["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    let mut trimmed = false;
+    for item in items {
+        assert_eq!(item["ok"], true);
+        assert_eq!(item["content_bytes"], 0);
+        assert_eq!(item["truncated"], true);
+        assert!(item.get("next_offset").is_none());
+        for (field, omitted, total) in [
+            ("resources", "omitted_resources", DISCOVERY_RESOURCE_COUNT),
+            ("tools", "omitted_tools", DISCOVERY_TOOL_COUNT),
+        ] {
+            let count = item[omitted].as_u64().unwrap_or(0) as usize;
+            assert_eq!(item[field].as_array().unwrap().len() + count, total);
+            trimmed |= count > 0;
+        }
+    }
+    assert!(trimmed);
+    let text = inventory_response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("Next-Offset:"));
 
     // 5. BOM-prefixed inline %PDF-1.4 with explicit text/plain must still be rejected (-32602).
     let bom_pdf_resp = send_rpc(
@@ -1351,7 +1443,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
 
 #[tokio::test]
 async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
-    // 1. Spawn a local server with 35 heavy Unicode/escaped/fenced pages + 3,000-URL sitemap + mock SearXNG JSON.
+    // 1. Spawn a local server with 35 heavy Unicode/escaped/fenced pages + 5,000-URL sitemap + mock SearXNG JSON.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let base_srv = base.clone();
@@ -1367,7 +1459,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let mut heavy_sitemap = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
     );
-    for idx in 0..3000 {
+    for idx in 0..5000 {
         heavy_sitemap.push_str(&format!(
             "<url><loc>{base}/docs/section-{idx:04}/long-segment-with-unicode-日本語-and-quotes-path-{idx:04}-padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</loc></url>"
         ));
@@ -1522,8 +1614,13 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         "pleb_extract missing outline"
     );
 
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18"}});
+    let init = send_rpc(&mut writer, &mut reader, &initialize).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+
     // 3. `pleb_crawl` under heavy escaping + Unicode + near-ceiling caller ID stays strictly <= 256 KiB on the wire.
-    let large_id = "id_".repeat(300);
+    let large_id = r#""\id"#.repeat(160);
     let (crawl_wire_len, crawl_resp) = send_rpc_raw(
         &mut writer,
         &mut reader,
@@ -1552,6 +1649,27 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let crawl_text = crawl_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(crawl_text.contains("Stop-Reason:"));
     assert!(crawl_text.contains("## Failed Pages"));
+    let crawl = &crawl_resp["result"]["structuredContent"];
+    assert_eq!(crawl["truncated"], true);
+    let pages = crawl["pages"].as_array().unwrap();
+    assert!(!pages.is_empty());
+    let chapters = crawl_text.split("\n\n---\n").skip(1).collect::<Vec<_>>();
+    assert_eq!(chapters.len(), pages.len());
+    for (chapter, page) in chapters.iter().zip(pages) {
+        let header = chapter.split_once("\n\n").unwrap().0;
+        assert!(header
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(page["url"].as_str().unwrap()));
+        let bytes = header
+            .lines()
+            .find_map(|line| line.split_once(" | Bytes: "))
+            .unwrap()
+            .1;
+        assert_eq!(page["content_bytes"], bytes.parse::<usize>().unwrap());
+        assert!(page.get("content").is_none());
+    }
     let mut fence_open = false;
     for line in crawl_text.lines() {
         if line.starts_with("```") {
@@ -1604,7 +1722,21 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         let text = identities["result"]["content"][0]["text"].as_str().unwrap();
         for part in ["one", "two"] {
             let url = format!("{base}/dataset?key={common_query}&part={part}");
-            assert!(text.contains(&url), "missing full URL in {tool}");
+            let metadata = &identities["result"]["structuredContent"];
+            assert_eq!(text.contains(&url), tool == "pleb_crawl");
+            if tool == "pleb_crawl" {
+                assert!(metadata["pages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|page| page["url"] == url));
+            } else {
+                assert!(metadata["urls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry == &url));
+            }
             let follow = send_rpc(
                 &mut writer,
                 &mut reader,
@@ -1659,7 +1791,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         }
     }
 
-    // 4. `pleb_map` over 3,000 long URLs + large caller ID stays strictly <= 256 KiB on the wire.
+    // 4. `pleb_map` over 5,000 long URLs + large caller ID stays strictly <= 256 KiB on the wire.
     let (map_wire_len, map_resp) = send_rpc_raw(
         &mut writer,
         &mut reader,
@@ -1671,7 +1803,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                 "name": "pleb_map",
                 "arguments": {
                     "url": format!("{base}/heavy-hub"),
-                    "limit": 3000,
+                    "limit": 5000,
                     "use_sitemap": true,
                     "max_attempts": 1,
                     "respect_robots": false
@@ -1688,6 +1820,41 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     let map_text = map_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(map_text.contains("Stop-Reason:"));
     assert!(map_text.contains("omitted for 256 KiB MCP wire limit"));
+    let map = &map_resp["result"]["structuredContent"];
+    let retained = map["urls"].as_array().unwrap();
+    assert_eq!(map["total_urls"], 5000);
+    assert_eq!(map["truncated"], true);
+    assert!(map["wire_omitted_urls"].as_u64().unwrap() > 0);
+    assert_eq!(map["wire_omitted_urls"], 5000 - retained.len());
+    assert_eq!(map["seed_url"], format!("{base}/heavy-hub"));
+    assert!(!retained.is_empty());
+    for url in retained {
+        let url = url.as_str().unwrap();
+        assert!(
+            url.ends_with("padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(!map_text.contains(url));
+    }
+
+    let legacy_init = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 510, "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"},
+        }),
+    )
+    .await;
+    assert_eq!(legacy_init["result"]["protocolVersion"], "2025-03-26");
+    let legacy_map = send_rpc(&mut writer, &mut reader, &json!({
+        "jsonrpc": "2.0", "id": 511, "method": "tools/call",
+        "params": {"name": "pleb_map", "arguments": {"url": format!("{base}/identity-hub"), "use_sitemap": false}},
+    })).await;
+    assert!(legacy_map["result"].get("structuredContent").is_none());
+    assert!(legacy_map["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("{base}/dataset?key={common_query}&part=one")));
 
     // Run search in a separate process to pin the mock endpoint without mutating shared environment.
     let mut search_mcp = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
@@ -1707,6 +1874,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         .unwrap();
     let mut search_writer = search_mcp.stdin.take().unwrap();
     let mut search_reader = BufReader::new(search_mcp.stdout.take().unwrap());
+    let init = send_rpc(&mut search_writer, &mut search_reader, &initialize).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     for urls_only in [true, false] {
         let response = send_rpc(&mut search_writer, &mut search_reader, &json!({
             "jsonrpc": "2.0", "id": 503, "method": "tools/call",
@@ -1716,9 +1885,17 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         })).await;
         assert_eq!(response["result"]["isError"], false);
         let output = response["result"]["content"][0]["text"].as_str().unwrap();
+        let metadata = &response["result"]["structuredContent"];
         if urls_only {
             assert_eq!(output.trim(), format!("{base}/r1\n{base}/r2"));
+            assert_eq!(
+                metadata["urls"],
+                json!([format!("{base}/r1"), format!("{base}/r2")])
+            );
+            assert!(metadata.get("results").is_none());
+            assert!(!metadata.to_string().contains("snippet"));
         } else {
+            assert_eq!(metadata["results"][0]["snippet"], "Primary snippet one.");
             assert!(output.contains("Primary snippet one."));
             assert!(output.contains("Primary snippet two."));
         }
@@ -1729,4 +1906,93 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     server.abort();
     drop(writer);
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
+    use pleb::mcp::{MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES};
+
+    let dir = HermeticStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().into(),
+            use_daemon: false,
+            cef_renderer_executable: Some(dir.path().join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, mcp) = spawn_mcp(ctx);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}
+        }),
+    )
+    .await;
+
+    let document = large_discovery_document();
+    let response = send_rpc(&mut writer, &mut reader, &json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "pleb_extract", "arguments": {
+            "url": "https://example.com/inventory", "content_type": "text/html", "content": document,
+        }},
+    })).await;
+    let result = &response["result"];
+    assert_eq!(result["isError"], false);
+    let metadata = &result["structuredContent"];
+    assert!(serde_json::to_vec(metadata).unwrap().len() <= MAX_MCP_SINGLE_STRUCTURED_BYTES);
+    for (field, omitted, total) in [
+        ("resources", "omitted_resources", DISCOVERY_RESOURCE_COUNT),
+        ("tools", "omitted_tools", DISCOVERY_TOOL_COUNT),
+    ] {
+        let retained = metadata[field].as_array().unwrap().len();
+        assert!(retained < total, "{field}");
+        assert_eq!(metadata[omitted], total - retained, "{field}");
+    }
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let (_, body) = text.split_once("\n\n").unwrap();
+    assert_eq!(metadata["content_bytes"], body.len());
+    assert!(body.len() <= MAX_MCP_DOCUMENT_OUTPUT_BYTES);
+    assert!(body.contains("Distinct body text."));
+    assert!(!metadata.to_string().contains("Distinct body text."));
+    assert!(metadata.get("content").is_none());
+    drop(writer);
+    mcp.await.unwrap();
+}
+
+const DISCOVERY_RESOURCE_COUNT: usize = 640;
+const DISCOVERY_TOOL_COUNT: usize = 32;
+
+fn large_discovery_document() -> String {
+    use std::fmt::Write as _;
+    let mut document = String::from("<main><h1>Inventory</h1><p>Distinct body text.</p>");
+    let resource_segment = "document".repeat(18);
+    for index in 0..DISCOVERY_RESOURCE_COUNT {
+        write!(
+            document,
+            "<a href='/assets/{resource_segment}-{index}.pdf'>Reference {index}</a>"
+        )
+        .unwrap();
+    }
+    let description = "Parameter documentation. ".repeat(18);
+    for index in 0..DISCOVERY_TOOL_COUNT {
+        write!(
+            document,
+            "<form toolname='read_{index}' tooldescription='Read a record'>"
+        )
+        .unwrap();
+        for field in 0..30 {
+            write!(
+                document,
+                "<input name='field_{field}' toolparamdescription='{description}'>"
+            )
+            .unwrap();
+        }
+        document.push_str("</form>");
+    }
+    document.push_str("</main>");
+    document
 }

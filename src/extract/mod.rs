@@ -267,6 +267,22 @@ pub struct SectionMatch {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Ranges of selected source bytes in the rendered union, for downstream wire cuts.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub delivered_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl SectionMatch {
+    pub(crate) fn retain_prefix(&mut self, end: usize) {
+        let delivered = self
+            .delivered_ranges
+            .iter()
+            .map(|range| end.min(range.end).saturating_sub(range.start))
+            .sum();
+        self.truncated |= delivered < self.content_bytes;
+        self.content_bytes = delivered;
+    }
 }
 
 #[derive(Debug, Clone, Default)]

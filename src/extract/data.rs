@@ -132,8 +132,12 @@ impl BoundedWriter {
         self.buf.len()
     }
 
-    pub(super) fn section_bytes_since(&self, start: usize) -> usize {
-        self.buf[start..].trim().len()
+    pub(super) fn section_range_since(&self, start: usize) -> std::ops::Range<usize> {
+        let section = &self.buf[start..];
+        let leading = section.len() - section.trim_start().len();
+        let origin = self.buf.len() - self.buf.trim_start().len();
+        let start = (start + leading).saturating_sub(origin);
+        start..start + section.trim().len()
     }
 
     pub(super) fn is_full(&self) -> bool {

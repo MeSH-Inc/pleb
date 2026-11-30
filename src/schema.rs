@@ -91,7 +91,7 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
 
 fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
     use SchemaOperation::*;
-    let outputs = match operation {
+    let mut outputs = match operation {
         Fetch => schema_entries(
             definitions,
             [
@@ -115,6 +115,19 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
         ),
         All => unreachable!("all is a catalog selector"),
     };
+    let structured = match operation {
+        Fetch => json!({"oneOf": [reference("McpFetch"), reference("McpFetchBatch")]}),
+        Extract => reference("McpExtract"),
+        Search => json!({"oneOf": [reference("McpSearch"), reference("McpSearchUrls")]}),
+        Crawl => reference("McpCrawl"),
+        Map => reference("McpMap"),
+        Status => reference("McpStatusJson"),
+        All => unreachable!("all is a catalog selector"),
+    };
+    outputs.insert(
+        "mcp_structured".into(),
+        standalone_schema(structured, definitions),
+    );
     json!({
         "tool": format!("pleb_{}", operation.name()),
         "mcp_input": standalone_schema(canonical_input(operation), definitions),
@@ -187,6 +200,13 @@ fn canonical_input(operation: SchemaOperation) -> Value {
     input["additionalProperties"] = json!(false);
     match operation {
         SchemaOperation::Fetch => {
+            input["properties"]["requests"]["items"]["properties"]["url"] =
+                input["properties"]["urls"]["items"].clone();
+            for &key in BATCH_ITEM_OPTIONS {
+                let property = input["properties"][key].clone();
+                input["properties"]["requests"]["items"]["properties"][key] = property;
+            }
+            input["properties"]["requests"]["items"]["allOf"] = json!(projection_constraints());
             input["oneOf"] = json!([
                 {
                     "required": ["url"],
@@ -316,7 +336,7 @@ fn resource_kinds_schema() -> Value {
     json!({
         "type": "array", "minItems": 1, "maxItems": ResourceKind::value_variants().len(),
         "items": resource_kind_schema(),
-        "description": "Filter linked resources by kind before manifest, cues, or downloads"
+        "description": "Kind filter"
     })
 }
 
@@ -324,121 +344,117 @@ fn sections_schema() -> Value {
     json!({
         "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
         "items": nonblank_string(),
-        "description": "Markdown heading selectors, alternative to section. Multiple selectors return their deduplicated union and forbid a nonzero offset."
+        "description": "Union (2+ bars offset)"
     })
 }
 
 fn fetch_input() -> Value {
     let mut input = json!({
         "type": "object",
+        "required": [],
         "properties": {
-            "url": http_url("Single http or https URL to fetch (mutually exclusive with 'urls' and 'requests')"),
+            "url": http_url("HTTP(S) URL"),
             "urls": {
                 "type": "array",
-                "items": http_url("Public http or https URL without userinfo. The runtime enforces public network address policy."),
+                "items": http_url("Public HTTP(S), no userinfo"),
                 "minItems": 1,
                 "maxItems": MAX_MCP_BATCH_URLS,
-                "description": "Batch of 1-10 public http/https URLs to fetch concurrently with ordered bounded output (mutually exclusive with 'url' and 'no_navigate')"
+                "description": "Public URL list"
             },
             "max_chars_per_url": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_MCP_BATCH_TOTAL_CHARS,
-                "description": "Batch mode only: maximum Unicode characters returned per URL (default 12000; clamped so total chars across items <= 120000)"
+                "description": "Chars/URL (12000 default, 120000 total)"
             },
             "format": {
                 "type": "string",
                 "enum": ["markdown", "html", "text", "axtree"],
-                "description": "Output format (default markdown; axtree inspects the CDP accessibility tree)"
+                "description": "Markdown default (CDP axtree)"
             },
             "extract": {
                 "type": "string",
                 "enum": ["clean", "article", "full"],
-                "description": "Extraction scope: clean strips chrome across page (default); article focuses primary <article>/<main>; full preserves verbatim body"
+                "description": "Default clean"
             },
             "expand": {
                 "type": "string",
                 "enum": ["none", "tabs", "all"],
-                "description": "In-landmark ARIA disclosure rescue policy: none (default), tabs (paired tabpanels), or all (tabpanels plus aria-expanded=false disclosures)"
+                "description": "ARIA (default none)"
             },
             "reveal": {
                 "type": "string",
                 "enum": ["none", "tabs", "disclosures", "all"],
-                "description": "Pre-capture DOM reveal policy for unmounted tabs and disclosures inside main content: none (default), tabs, disclosures, or all"
+                "description": "Reveal (default none)"
             },
             "scroll": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": MAX_SCROLL_STEPS,
-                "description": "Bounded progressive downward scroll steps before DOM capture (0-20, default 0)"
+                "description": "Steps (default 0)"
             },
             "render": {
                 "type": "string",
                 "enum": ["auto", "cef", "cdp", "cronet"],
-                "description": "Transport mode: auto tries Chrome-TLS network fetch and escalates 403/JS shells to CEF/CDP; cronet stays network-only; cef/cdp force browser rendering"
+                "description": "Default auto"
             },
             "no_navigate": {
                 "type": "boolean",
-                "description": "Attach read-only to an already-loaded loopback /devtools/page/<id> CDP tab without navigating (requires render='cdp'; url becomes optional origin assertion)"
+                "description": "Read-only loopback CDP"
             },
             "source": {
                 "type": "string",
                 "enum": ["auto", "negotiate", "none"],
-                "description": "Source negotiation: auto rewrites GitHub/GitLab/Gist to raw and follows Markdown mirrors; negotiate adds Accept: text/markdown; none disables rewrites"
+                "description": "Default auto"
             },
             "resources": {
                 "type": "string",
                 "enum": ["none", "manifest", "transcripts", "diagrams", "all"],
-                "description": "Linked asset handling: none (default) skips asset downloads and appends a zero-fetch Resources cue when diagrams/docs/transcripts exist; manifest appends a Linked Resources table of stable IDs and URLs; transcripts inlines captions; diagrams stages high-salience visuals locally; all stages diagrams/docs/datasets/schemas and inlines transcripts"
+                "description": "Default none"
             },
             "stage_resources": {
                 "type": "array",
                 "items": nonblank_string(),
-                "description": "Stable resource IDs from a prior Resources cue or resources='manifest' (e.g., \"r_a1b2c3d4\") or exact resource URLs to download locally (a comma-separated string is also accepted) (returns local file paths in a Staged header; transcripts are also inlined). Re-fetches the page on each call."
+                "description": "IDs or URLs"
             },
-            "focus": { "type": "string", "description": "Optional query for BM25 section projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Optional Markdown heading selector (exact, prefix, or substring match) returning intact section(s) including subsections (cannot combine with sections, focus, or outline)" },
+            "focus": { "type": "string", "description": "BM25 query" },
+            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Heading selector" },
             "sections": sections_schema(),
             "resource_kinds": resource_kinds_schema(),
             "expected_sha256": {
                 "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$",
-                "description": "Expected SHA-256 of the acquired representation (single URL or one requests item)"
+                "description": "Source SHA-256"
             },
-            "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
-            "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset within the extracted output for fence-safe continuation (pass Next-Offset from a prior truncated response; cannot be combined with focus or outline)" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content for a single URL (ceiling 262144; default 262144, or 16000 when focus is set; pass Next-Offset as offset to continue)" },
-            "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
-            "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
-            "no_rewrite": { "type": "boolean", "description": "Disable URL rewriting rules (default false)" },
-            "no_cache": { "type": "boolean", "description": "Bypass the local unauthenticated HTTP pagination cache (default false)" },
-            "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" },
+            "outline": { "type": "boolean", "description": "Markdown outline" },
+            "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
+            "max_bytes": { "type": "integer", "minimum": 1, "description": "Bytes (262144 max/default, focus 16000)" },
+            "no_images": { "type": "boolean", "description": "Default false" },
+            "no_links": { "type": "boolean", "description": "Default false" },
+            "no_rewrite": { "type": "boolean", "description": "Default false" },
+            "no_cache": { "type": "boolean", "description": "Default false" },
+            "metadata_only": { "type": "boolean", "description": "Body omitted if true" },
             "tools": {
                 "type": "string",
                 "enum": ["none", "manifest"],
-                "description": "WebMCP tool indexing: none (default) surfaces a zero-cost Tools cue when tools exist; manifest appends a ## Page Tools (WebMCP) table"
+                "description": "WebMCP (none default)"
             },
-            "wait_for_selector": { "type": "string", "description": "CSS selector to wait for when CEF/CDP renders" },
-            "respect_robots": { "type": "boolean", "description": "Enforce robots.txt rules (default false for single-URL fetch)" }
-        },
-        "required": []
+            "wait_for_selector": { "type": "string", "description": "CSS selector" },
+            "respect_robots": { "type": "boolean", "description": "False for single URL" }
+        }
     });
     let mut item_properties = Map::new();
-    item_properties.insert(
-        "url".into(),
-        http_url("Public http or https URL without userinfo. The runtime enforces public network address policy."),
-    );
+    item_properties.insert("url".into(), json!({"$ref": "#/properties/urls/items"}));
     for &key in BATCH_ITEM_OPTIONS {
-        item_properties.insert(key.into(), input["properties"][key].clone());
+        item_properties.insert(key.into(), json!({"$ref": format!("#/properties/{key}")}));
     }
     input["properties"]["requests"] = json!({
         "type": "array", "minItems": 1, "maxItems": MAX_MCP_BATCH_URLS,
-        "description": "Public network batch with per-URL projection, digest, metadata and resource filters. Shared acquisition and format fields are set at the top level.",
+        "description": "Public per-URL batch",
         "items": {
             "type": "object",
             "required": ["url"],
             "additionalProperties": false,
             "properties": item_properties,
-            "allOf": projection_constraints(),
         }
     });
     input
@@ -449,13 +465,13 @@ fn search_input() -> Value {
         "type": "object",
         "properties": {
             "query": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Search query" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT, "description": "Maximum results (1-20, default 8)" },
-            "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Search backend (auto balances configured keys; federated merges via RRF)" },
-            "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Query intent routing hint in auto mode" },
-            "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency filter window" },
-            "site": { "type": "string", "description": "Restrict results to domain" },
-            "urls_only": { "type": "boolean", "description": "Return compact bare URLs (one per line, default false)" },
-            "extra_snippets": { "type": "boolean", "description": "Request additional snippet excerpts from supported providers (default false)" }
+            "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT, "description": "Default 8" },
+            "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Default auto" },
+            "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Default auto" },
+            "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency" },
+            "site": { "type": "string", "description": "Domain filter" },
+            "urls_only": { "type": "boolean", "description": "Default false" },
+            "extra_snippets": { "type": "boolean", "description": "Default false" }
         },
         "required": ["query"]
     })
@@ -465,17 +481,17 @@ fn crawl_input() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "url": http_url("Starting http or https URL"),
-            "depth": { "type": "integer", "minimum": 0, "maximum": CRAWL_DEPTH_LIMIT, "description": "Maximum BFS link depth (0-5, default 2)" },
-            "max_pages": { "type": "integer", "minimum": 1, "maximum": CRAWL_PAGE_LIMIT, "description": "Maximum pages to fetch (1-50, default 10)" },
-            "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Extraction scope (default clean)" },
-            "path_filter": { "type": "string", "description": "Restrict crawl to URLs whose path starts with prefix" },
-            "focus": { "type": "string", "description": "Optional query for per-page BM25 section projection" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Maximum total page acquisition attempts including seed, failures, and skips" },
-            "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Maximum aggregate extracted content bytes across returned pages" },
-            "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
-            "include_leaves": { "type": "boolean", "description": "Fetch discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves during crawl (default false: inventory only)" },
-            "respect_robots": { "type": "boolean", "description": "Enforce robots.txt and Crawl-delay (default true)" }
+            "url": http_url("Public HTTP(S), no userinfo"),
+            "depth": { "type": "integer", "minimum": 0, "maximum": CRAWL_DEPTH_LIMIT, "description": "Default 2" },
+            "max_pages": { "type": "integer", "minimum": 1, "maximum": CRAWL_PAGE_LIMIT, "description": "Default 10" },
+            "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Default clean" },
+            "path_filter": { "type": "string", "description": "Path prefix" },
+            "focus": { "type": "string", "description": "Page query" },
+            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Seed and skips count" },
+            "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Total body bytes" },
+            "no_cache": { "type": "boolean", "description": "Default false" },
+            "include_leaves": { "type": "boolean", "description": "False inventories leaves" },
+            "respect_robots": { "type": "boolean", "description": "Honors delay by default" }
         },
         "required": ["url"]
     })
@@ -485,13 +501,13 @@ fn map_input() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "url": http_url("Starting http or https URL"),
-            "limit": { "type": "integer", "minimum": 1, "maximum": MAP_URL_LIMIT, "description": "Maximum URLs to return (1-5000, default 100)" },
-            "use_sitemap": { "type": "boolean", "description": "Inspect robots.txt sitemaps and sitemap.xml (default true)" },
-            "path_filter": { "type": "string", "description": "Restrict discovered URLs to path prefix" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Maximum HTML page attempts during discovery (default 20)" },
-            "no_cache": { "type": "boolean", "description": "Bypass the local anonymous HTTP page cache (default false)" },
-            "respect_robots": { "type": "boolean", "description": "Enforce robots.txt directives (default true)" }
+            "url": http_url("Public HTTP(S), no userinfo"),
+            "limit": { "type": "integer", "minimum": 1, "maximum": MAP_URL_LIMIT, "description": "Default 100" },
+            "use_sitemap": { "type": "boolean", "description": "Default true" },
+            "path_filter": { "type": "string", "description": "Path prefix" },
+            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Default 20" },
+            "no_cache": { "type": "boolean", "description": "Default false" },
+            "respect_robots": { "type": "boolean", "description": "Default true" }
         },
         "required": ["url"]
     })
@@ -501,47 +517,46 @@ fn extract_input() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "content": { "type": "string", "maxLength": MAX_MCP_INLINE_EXTRACT_BYTES, "description": "Inline textual payload (HTML, Markdown, JSON, NDJSON, CSV, plain text; max 1.5 MiB; mutually exclusive with artifact_path)" },
-            "artifact_path": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Staged artifact basename or path inside <state_dir>/artifacts (supports PDFs and binary-verified staged files; mutually exclusive with content)" },
-            "url": http_url("Optional credential-free http/https base URL for resolving relative links (never fetched; relative links remain unexpanded when omitted)"),
-            "content_type": { "type": "string", "description": "Optional MIME Content-Type hint (inferred from artifact_path/url extension when omitted)" },
+            "content": { "type": "string", "maxLength": MAX_MCP_INLINE_EXTRACT_BYTES, "description": "Text or artifact_path (1.5 MiB)" },
+            "artifact_path": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Within state_dir/artifacts" },
+            "url": http_url("Offline base without userinfo"),
+            "content_type": { "type": "string", "description": "MIME hint" },
             "format": {
                 "type": "string",
                 "enum": ["markdown", "text", "html"],
-                "description": "Output format (default markdown)"
+                "description": "Default markdown"
             },
             "extract": {
                 "type": "string",
                 "enum": ["clean", "article", "full"],
-                "description": "Extraction scope (default clean)"
+                "description": "Default clean"
             },
             "expand": {
                 "type": "string",
                 "enum": ["none", "tabs", "all"],
-                "description": "In-landmark ARIA disclosure rescue policy (default none)"
+                "description": "ARIA (default none)"
             },
             "resources": {
                 "type": "string",
                 "enum": ["none", "manifest"],
-                "description": "Linked resource manifest policy (default none)"
+                "description": "Default none"
             },
             "tools": {
                 "type": "string",
                 "enum": ["none", "manifest"],
-                "description": "WebMCP tool manifest policy (default none)"
+                "description": "WebMCP (none default)"
             },
-            "focus": { "type": "string", "description": "Optional BM25 query projection (markdown/text only; cannot be combined with section, outline, or offset)" },
-            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Optional Markdown heading selector (exact, prefix, or substring match) returning intact section(s) including subsections (cannot combine with sections, focus, or outline)" },
+            "focus": { "type": "string", "description": "BM25 query" },
+            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Heading selector" },
             "sections": sections_schema(),
             "resource_kinds": resource_kinds_schema(),
-            "outline": { "type": "boolean", "description": "Return a compact indented Markdown heading outline with subtree sizes instead of full body (markdown only; cannot be combined with focus, section, or offset)" },
-            "offset": { "type": "integer", "minimum": 0, "description": "Optional byte offset for fence-safe continuation (cannot be combined with focus or outline)" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes of returned content (ceiling 262144; default 262144, or 16000 when focus is set)" },
-            "no_images": { "type": "boolean", "description": "Omit images in Markdown output (default false)" },
-            "no_links": { "type": "boolean", "description": "Unwrap hyperlink URLs in Markdown output (default false)" },
-            "metadata_only": { "type": "boolean", "description": "Return header metadata only and omit document body (default false)" }
-        },
-        "required": []
+            "outline": { "type": "boolean", "description": "Markdown outline" },
+            "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
+            "max_bytes": { "type": "integer", "minimum": 1, "description": "Bytes (262144 max/default, focus 16000)" },
+            "no_images": { "type": "boolean", "description": "Default false" },
+            "no_links": { "type": "boolean", "description": "Default false" },
+            "metadata_only": { "type": "boolean", "description": "Body omitted if true" }
+        }
     })
 }
 
@@ -667,7 +682,100 @@ fn output_definitions() -> Value {
     cli_cdp_required["status_error"] = nullable_string.clone();
     let credential_source = nullable(&reference("CredentialSource"));
 
-    json!({
+    let extract_required = json!({
+        "content_type": string, "title": nullable_string, "content_bytes": count,
+        "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
+        "truncated": boolean, "timing_ms": count,
+    });
+    let mcp_discovery = json!({
+        "resources": array(reference("ResourceDescriptor")),
+        "tools": array(reference("WebMcpToolDescriptor")),
+        "ui_gates": array(reference("UiGateDescriptor")),
+    });
+    let mcp_document_optional = json!({
+        "sections": extract_optional["sections"],
+        "next_offset": positive_count, "warning": string,
+        "omitted_resources": positive_count, "omitted_tools": positive_count,
+        "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
+    });
+    let mut mcp_fetch_required = fetch_required.clone();
+    mcp_fetch_required
+        .as_object_mut()
+        .unwrap()
+        .extend(mcp_discovery.as_object().unwrap().clone());
+    mcp_fetch_required["cached"] = boolean.clone();
+    let mut mcp_fetch_optional = mcp_document_optional.clone();
+    mcp_fetch_optional["representation_url"] = string.clone();
+    let mut mcp_success_required = mcp_fetch_required.clone();
+    mcp_success_required["index"] = count.clone();
+    mcp_success_required["ok"] = json!({"const": true});
+    let mut mcp_failure_required = batch_failure_required.clone();
+    mcp_failure_required["index"] = count.clone();
+    let mut mcp_extract_required = extract_required.clone();
+    mcp_extract_required
+        .as_object_mut()
+        .unwrap()
+        .extend(mcp_discovery.as_object().unwrap().clone());
+    let mut mcp_extract_optional = mcp_document_optional;
+    mcp_extract_optional["url"] = string.clone();
+
+    let search_optional = json!({
+        "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
+        "collapsed_duplicates": positive_count, "fallback_from": nonempty_strings,
+    });
+    let mut mcp_search_optional = search_optional.clone();
+    mcp_search_optional["omitted_results"] = positive_count.clone();
+    let mut mcp_search_urls_optional = search_optional.clone();
+    mcp_search_urls_optional["omitted_urls"] = positive_count.clone();
+
+    let mcp_traversal_required = json!({
+        "seed_url": string, "stop_reason": reference("TraversalStopReason"),
+        "pages_attempted": count, "truncated": boolean,
+        "document_leaves": array(reference("DiscoveredDocumentLeaf")),
+        "failed_pages": array(reference("CrawlFailure")),
+    });
+    let mcp_traversal_optional = json!({
+        "seed_final_origin": string, "traversal_omitted_leaves": positive_count,
+        "wire_omitted_leaves": positive_count, "wire_omitted_failures": positive_count,
+    });
+    let mut mcp_crawl_required = mcp_traversal_required.clone();
+    mcp_crawl_required["pages_fetched"] = count.clone();
+    mcp_crawl_required["pages"] = array(reference("McpCrawlPage"));
+    let mut mcp_crawl_optional = mcp_traversal_optional.clone();
+    mcp_crawl_optional["wire_omitted_pages"] = positive_count.clone();
+    let mut mcp_map_required = mcp_traversal_required;
+    mcp_map_required["total_urls"] = count.clone();
+    mcp_map_required["from_sitemap"] = count.clone();
+    mcp_map_required["sitemaps_fetched"] = count.clone();
+    mcp_map_required["urls"] = strings.clone();
+    let mut mcp_map_optional = mcp_traversal_optional;
+    mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
+
+    let structured = json!({
+        "McpFetch": object(mcp_fetch_required, mcp_fetch_optional.clone()),
+        "McpFetchBatch": object(json!({
+            "mode": {"const": "batch"}, "count": positive_count, "succeeded": count, "failed": count,
+            "truncated": boolean, "items": nonempty_array(reference("McpFetchItem")),
+        }), json!({})),
+        "McpFetchItem": {"oneOf": [reference("McpFetchSuccess"), reference("McpFetchFailure")]},
+        "McpFetchSuccess": object(mcp_success_required, mcp_fetch_optional),
+        "McpFetchFailure": object(mcp_failure_required, error_optional.clone()),
+        "McpExtract": object(mcp_extract_required, mcp_extract_optional),
+        "McpSearch": object(json!({
+            "provider": string, "results": array(reference("SearchResult")),
+        }), mcp_search_optional),
+        "McpSearchUrls": object(json!({"provider": string, "urls": strings}), mcp_search_urls_optional),
+        "McpCrawl": object(mcp_crawl_required, mcp_crawl_optional),
+        "McpCrawlPage": object(json!({
+            "url": string, "status_code": status_code, "depth": count, "content_bytes": count,
+            "acquired_sha256": digest,
+        }), json!({
+            "requested_url": string, "title": string, "alias_urls": nonempty_strings,
+            "omitted_urls": positive_count,
+        })),
+        "McpMap": object(mcp_map_required, mcp_map_optional),
+    });
+    let mut definitions = json!({
         "FetchOutput": object(fetch_body_required, fetch_optional.clone()),
         "FetchMetadataOutput": object(fetch_required, fetch_optional),
         "BatchItemResult": {"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]},
@@ -682,11 +790,7 @@ fn output_definitions() -> Value {
             "url": string, "final_url": string, "status_code": status_code,
             "content_type": nullable_string, "byte_count": count, "staged_path": string, "timing_ms": count,
         }), json!({})),
-        "ExtractOutput": object(json!({
-            "content_type": string, "title": nullable_string, "content_bytes": count,
-            "content_outcome": reference("ContentOutcome"), "acquired_sha256": digest,
-            "truncated": boolean, "timing_ms": count,
-        }), extract_optional),
+        "ExtractOutput": object(extract_required, extract_optional),
         "ContentOutcome": {"enum": ["complete", "incomplete_shell", "image_only_document"]},
         "SectionMatch": object(json!({
             "selector": nonblank_string(), "matched": boolean,
@@ -721,10 +825,7 @@ fn output_definitions() -> Value {
         })),
         "SearchResponse": object(json!({
             "provider": string, "results": array(reference("SearchResult")),
-        }), json!({
-            "providers_used": nonempty_strings, "timing_ms": positive_count, "paced_ms": positive_count,
-            "collapsed_duplicates": positive_count, "fallback_from": nonempty_strings,
-        })),
+        }), search_optional),
         "SearchResult": object(json!({
             "title": string, "url": string, "snippet": string,
         }), json!({"extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings})),
@@ -788,5 +889,10 @@ fn output_definitions() -> Value {
         "SkillStatusEntry": object(json!({
             "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
         }), json!({})),
-    })
+    });
+    let Value::Object(structured) = structured else {
+        unreachable!("structured schema definitions are an object");
+    };
+    definitions.as_object_mut().unwrap().extend(structured);
+    definitions
 }

@@ -259,7 +259,7 @@ CLI / Library Call
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `13`) |
+| `docs/` | Milestone architecture specifications (`01` through `14`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---
@@ -704,6 +704,8 @@ pleb skill install          # Write bundled SKILL.md into local agent skill dire
 
 For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `16000` bytes. Use `offset` with the returned `Next-Offset` to continue.
 
+MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+
 MCP `pleb_fetch` and `pleb_extract` accept either `section` or `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
 Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `section`, `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, reveal, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
@@ -926,6 +928,7 @@ The milestone specifications in `docs/` record point-in-time design history (ear
 - [docs/11-bounded-multipage-exploration.md](docs/11-bounded-multipage-exploration.md) — Milestone 11 design specification (bounded URL discovery and multi-page evidence extraction).
 - [docs/12-prebuilt-distribution.md](docs/12-prebuilt-distribution.md) — Milestone 12 design specification (prebuilt Cronet archives and Homebrew distribution).
 - [docs/13-openapi-operation-reader.md](docs/13-openapi-operation-reader.md) — Milestone 13 design specification (offline, bounded OpenAPI operation reading).
+- [docs/14-machine-contracts-and-multi-projection.md](docs/14-machine-contracts-and-multi-projection.md) — Milestone 14 design specification for machine contracts, multi-section projection, batch requests, and negotiated MCP results.
 
 ---
 

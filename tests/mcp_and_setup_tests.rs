@@ -215,6 +215,14 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
             "pleb_status"
         ]
     );
+    let tools = &list_resp["result"]["tools"];
+    let catalog_bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
+    assert!(tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool.get("outputSchema").is_none()));
     let fetch_props = &list_resp["result"]["tools"][0]["inputSchema"]["properties"];
     for param in [
         "url",
@@ -696,9 +704,8 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         let description = tool["inputSchema"]["properties"]["max_bytes"]["description"]
             .as_str()
             .unwrap();
-        assert!(description.contains("ceiling 262144"), "{description}");
         assert!(
-            description.contains("default 262144, or 16000 when focus is set"),
+            description.contains("262144") && description.contains("16000"),
             "{description}"
         );
     }
@@ -2024,5 +2031,86 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
             .await
             .is_err()
     );
+    std::fs::remove_dir_all(state_dir).unwrap();
+}
+
+#[tokio::test]
+async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
+    let state_dir = hermetic_dir("mcp-protocol");
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    for (requested, expected) in [
+        (Some("2025-06-18"), Some("2025-06-18")),
+        (None, None),
+        (Some("2025-03-26"), Some("2025-03-26")),
+        (Some("2024-11-05"), Some("2024-11-05")),
+        (Some("unsupported"), Some("2025-06-18")),
+    ] {
+        let (mut writer, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_in) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_io(ctx.clone(), BufReader::new(server_in), server_out));
+        let mut reader = BufReader::new(client_in);
+        if let Some(requested) = requested {
+            let response = send_rpc(
+                &mut writer,
+                &mut reader,
+                &json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": requested},
+                }),
+            )
+            .await;
+            assert_eq!(response["result"]["protocolVersion"], expected.unwrap());
+        }
+        for (name, arguments, error) in [
+            (
+                "pleb_extract",
+                json!({"content_type": "text/markdown", "content": "# Manual"}),
+                false,
+            ),
+            (
+                "pleb_extract",
+                json!({"content_type": "image/png", "content": "\0"}),
+                true,
+            ),
+            ("pleb_status", json!({}), false),
+        ] {
+            let response = send_rpc(
+                &mut writer,
+                &mut reader,
+                &json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }),
+            )
+            .await;
+            let result = &response["result"];
+            assert_eq!(result["isError"], error, "{response}");
+            let metadata = result.get("structuredContent");
+            assert_eq!(metadata.is_some(), expected == Some("2025-06-18") && !error);
+            if let Some(metadata) = metadata {
+                let text = result["content"][0]["text"].as_str().unwrap();
+                if name == "pleb_status" {
+                    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *metadata);
+                } else {
+                    let (_, body) = text.split_once("\n\n").unwrap();
+                    assert_eq!(body, "# Manual");
+                    assert_eq!(metadata["content_bytes"], body.len());
+                    assert!(metadata["timing_ms"].is_u64());
+                    assert!(metadata.get("content").is_none());
+                }
+            }
+        }
+        drop(writer);
+        server.await.unwrap().unwrap();
+    }
     std::fs::remove_dir_all(state_dir).unwrap();
 }

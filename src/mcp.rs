@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::context::RuntimeContext;
@@ -29,7 +30,12 @@ const DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL: usize = 12_000;
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL: &str = "2025-03-26";
+pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;
+const DEFAULT_PROTOCOL: &str = "2025-06-18";
+
+fn emits_structured_content(negotiated: Option<&str>) -> bool {
+    negotiated == Some("2025-06-18")
+}
 
 enum McpLine {
     Eof,
@@ -94,6 +100,7 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut negotiated_protocol = None;
     loop {
         let line = match read_mcp_line_recoverable(&mut reader, MAX_MCP_LINE_BYTES).await? {
             McpLine::Eof => break,
@@ -173,7 +180,7 @@ where
         let req_id = id.expect("checked id.is_some()");
         let params = obj.get("params");
 
-        match dispatch_method(&ctx, &req_id, method, params).await {
+        match dispatch_method(&ctx, &req_id, method, params, &mut negotiated_protocol).await {
             Ok(result) => write_json_result(&mut writer, req_id, result).await?,
             Err(rpc_err) => {
                 write_json_error(&mut writer, req_id, rpc_err.code, rpc_err.message).await?;
@@ -279,15 +286,19 @@ async fn dispatch_method(
     req_id: &Value,
     method: &str,
     params: Option<&Value>,
+    negotiated_protocol: &mut Option<&'static str>,
 ) -> std::result::Result<Value, RpcError> {
     match method {
         "initialize" => {
             let requested = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str);
-            let negotiated = requested
-                .filter(|v| SUPPORTED_PROTOCOLS.contains(v))
+            let negotiated = SUPPORTED_PROTOCOLS
+                .iter()
+                .copied()
+                .find(|version| Some(*version) == requested)
                 .unwrap_or(DEFAULT_PROTOCOL);
+            *negotiated_protocol = Some(negotiated);
             Ok(json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
@@ -322,7 +333,16 @@ async fn dispatch_method(
                     ))
                 }
             };
-            call_tool(ctx, req_id, name, &args).await
+            call_tool(
+                ctx,
+                WireBudget {
+                    id: req_id,
+                    structured: emits_structured_content(*negotiated_protocol),
+                },
+                name,
+                &args,
+            )
+            .await
         }
         other => Err(RpcError::method_not_found(other)),
     }
@@ -332,32 +352,32 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "pleb_fetch",
-            "description": "Fetch a public URL from this machine using Chrome's TLS/HTTP2 stack (Cronet) with automatic CEF/CDP escalation on 403 blocks and JS shells, returning clean Markdown or text.",
+            "description": "Fetch public URLs.",
             "inputSchema": mcp_input_schema(SchemaOperation::Fetch)
         },
         {
             "name": "pleb_search",
-            "description": "Search the web using configured search providers (Brave, Tavily, Serper, Exa, SearXNG) with DuckDuckGo fallback.",
+            "description": "Search with DuckDuckGo fallback.",
             "inputSchema": mcp_input_schema(SchemaOperation::Search)
         },
         {
             "name": "pleb_crawl",
-            "description": "Crawl same-origin pages from a seed URL under explicit attempt/output budgets and return clean Markdown, document leaves, and typed failures within a 256 KiB wire cap.",
+            "description": "Crawl same-origin pages.",
             "inputSchema": mcp_input_schema(SchemaOperation::Crawl)
         },
         {
             "name": "pleb_map",
-            "description": "Discover URLs and document leaves on a website via sitemap.xml and bounded HTML traversal within a 256 KiB wire cap.",
+            "description": "Discover sitemap and page URLs.",
             "inputSchema": mcp_input_schema(SchemaOperation::Map)
         },
         {
             "name": "pleb_extract",
-            "description": "Extract clean Markdown, text, or HTML completely offline from inline content (HTML, Markdown, JSON, NDJSON, CSV) or a staged artifact inside <state_dir>/artifacts (including PDFs). Performs zero network requests.",
+            "description": "Extract inline text or staged PDFs offline.",
             "inputSchema": mcp_input_schema(SchemaOperation::Extract)
         },
         {
             "name": "pleb_status",
-            "description": "Inspect local pleb transport readiness (Cronet TLS, CEF v6-meta renderer, CDP endpoint, and state dir).",
+            "description": "Report renderer and cache status.",
             "inputSchema": mcp_input_schema(SchemaOperation::Status)
         }
     ])
@@ -365,17 +385,17 @@ fn tool_definitions() -> Value {
 
 async fn call_tool(
     ctx: &Arc<RuntimeContext>,
-    req_id: &Value,
+    budget: WireBudget<'_>,
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     match name {
-        "pleb_fetch" => call_fetch(ctx, req_id, args).await,
-        "pleb_extract" => call_extract(ctx, args).await,
-        "pleb_search" => call_search(ctx, args).await,
-        "pleb_crawl" => call_crawl(ctx, req_id, args).await,
-        "pleb_map" => call_map(ctx, req_id, args).await,
-        "pleb_status" => Ok(tool_ok(build_mcp_status_text(ctx))),
+        "pleb_fetch" => call_fetch(ctx, budget, args).await,
+        "pleb_extract" => call_extract(ctx, budget.structured, args).await,
+        "pleb_search" => call_search(ctx, budget, args).await,
+        "pleb_crawl" => call_crawl(ctx, budget, args).await,
+        "pleb_map" => call_map(ctx, budget, args).await,
+        "pleb_status" => format_mcp_status(budget, build_mcp_status(ctx)),
         _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     }
 }
@@ -403,7 +423,7 @@ pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navig
 
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
-    req_id: &Value,
+    budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let batch_requests = args
@@ -613,25 +633,18 @@ async fn call_fetch(
         };
 
         let item_count = requests.len();
-        // Preflight-check that the caller's JSON-RPC `id` leaves enough room inside the
-        // 256 KiB wire cap for the mandatory per-item index/URL/status headers before fetching.
-        let min_headers_skeleton: String = (1..=item_count)
-            .map(|i| {
-                format!(
-                    "---\n## [{i}/{item_count}] {}\nStatus: 200 | Strategy: cronet | Bytes: 0 | Time: 0ms\n\n",
-                    clamp_meta_field(&requests[i - 1].url, 256)
-                )
-            })
-            .collect();
-        let min_wire_bytes = serialized_tool_ok_envelope_len(
-            req_id,
-            &format!("Batch Results: {item_count} URL(s)\n\n{min_headers_skeleton}"),
+        // Each requested URL must fit whole in the mandatory text header and,
+        // during negotiation, in the machine item identity.
+        let identities = requests.iter().map(|item| &item.url).collect::<Vec<_>>();
+        let candidate = budget.success(
+            identities
+                .iter()
+                .map(|url| url.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            || json!({"items": identities}),
         );
-        if min_wire_bytes > MAX_MCP_BATCH_RESPONSE_BYTES {
-            return Err(RpcError::invalid_params(
-                "request 'id' leaves insufficient space for mandatory batch headers within the 256 KiB response limit",
-            ));
-        }
+        budget.require_fit(candidate)?;
 
         let per_url_char_cap = max_chars_per_url
             .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
@@ -641,13 +654,12 @@ async fn call_fetch(
             fetch::fetch_batch_requests(Arc::clone(ctx), requests, 4, |_, _| {}).await;
         results.sort_by_key(|(idx, _)| *idx);
         let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
-        let rendered = format_mcp_batch_output(
-            req_id,
+        return format_mcp_batch_output(
+            budget,
             &ordered,
             per_url_char_cap,
             format == OutputFormat::Markdown,
         );
-        return Ok(tool_ok(rendered));
     }
 
     if no_navigate {
@@ -735,7 +747,8 @@ async fn call_fetch(
             if let Some(ref warning) = res.warning {
                 lines.push(format!("Warning: {warning}"));
             }
-            if let Some(next_offset) = res.next_offset {
+            let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
+            if let Some(next_offset) = next_offset {
                 lines.push(format!(
                     "Next-Offset: {next_offset} (pass offset={next_offset} to pleb_fetch for continuation)"
                 ));
@@ -745,7 +758,14 @@ async fn call_fetch(
             } else {
                 format!("{}\n\n{}", lines.join("\n"), res.content)
             };
-            Ok(tool_ok(text))
+            if !budget.structured {
+                return Ok(tool_ok(text));
+            }
+            let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
+                .expect("fetch metadata is serializable");
+            metadata["cached"] = json!(res.cached);
+            set_optional(&mut metadata, "next_offset", next_offset);
+            Ok(tool_success(text, Some(bound_document_metadata(metadata)?)))
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
     }
@@ -935,194 +955,363 @@ fn serialized_tool_ok_envelope_len(req_id: &Value, text: &str) -> usize {
     }))
 }
 
+#[derive(Clone, Copy)]
+struct WireBudget<'a> {
+    id: &'a Value,
+    structured: bool,
+}
+
+impl WireBudget<'_> {
+    fn success(self, text: String, metadata: impl FnOnce() -> Value) -> Value {
+        tool_success(text, self.structured.then(metadata))
+    }
+
+    fn fits(self, result: &Value) -> bool {
+        json_line_len(&json!({"jsonrpc": "2.0", "id": self.id, "result": result}))
+            <= MAX_MCP_BATCH_RESPONSE_BYTES
+    }
+
+    fn fitting(self, result: Value) -> Option<Value> {
+        self.fits(&result).then_some(result)
+    }
+
+    fn require_fit(self, result: Value) -> Result<Value, RpcError> {
+        if self.fits(&result) {
+            Ok(result)
+        } else {
+            Err(RpcError::invalid_params(
+                "mandatory response fields exceed the 256 KiB MCP wire limit",
+            ))
+        }
+    }
+
+    fn fit_prefix(self, maximum: usize, candidate: impl Fn(usize) -> Value) -> Value {
+        candidate(fitting_item_count(maximum, |count| {
+            self.fits(&candidate(count))
+        }))
+    }
+}
+
+const DISCOVERY_FIELDS: [(&str, &str); 3] = [
+    ("resources", "omitted_resources"),
+    ("tools", "omitted_tools"),
+    ("ui_gates", "omitted_ui_gates"),
+];
+
+fn set_optional(object: &mut Value, key: &str, value: Option<impl serde::Serialize>) {
+    if let Some(value) = value {
+        object[key] = json!(value);
+    } else {
+        object.as_object_mut().expect("JSON object").remove(key);
+    }
+}
+
+fn set_omission(object: &mut Value, key: &str, count: usize) {
+    set_optional(object, key, (count > 0).then_some(count));
+}
+
+fn discovery_count(object: &Value) -> usize {
+    DISCOVERY_FIELDS
+        .iter()
+        .map(|(field, _)| object[field].as_array().map_or(0, Vec::len))
+        .sum()
+}
+
+fn retain_discovery(object: &mut Value, remaining: &mut usize) {
+    for (field, omission) in DISCOVERY_FIELDS {
+        if object.get(field).is_none() {
+            object[field] = json!([]);
+        }
+        let entries = object[field].as_array_mut().expect("discovery array");
+        let retained = entries.len().min(*remaining);
+        let omitted = entries.len() - retained;
+        entries.truncate(retained);
+        *remaining -= retained;
+        set_omission(object, omission, omitted);
+    }
+}
+
+fn trim_document_headers(metadata: &mut Value) {
+    let mut omitted = 0;
+    for field in ["representation_url", "warning", "sections"] {
+        omitted += usize::from(metadata.as_object_mut().unwrap().remove(field).is_some());
+    }
+    if metadata.get("final_url").is_none() {
+        omitted += usize::from(metadata.as_object_mut().unwrap().remove("url").is_some());
+    }
+    for field in ["title", "content_type"] {
+        // Extract always requires its MIME string.
+        if !metadata[field].is_null() && (field == "title" || metadata.get("final_url").is_some()) {
+            metadata[field] = Value::Null;
+            omitted += 1;
+        }
+    }
+    set_omission(metadata, "omitted_headers", omitted);
+}
+
+fn bound_document_metadata(mut metadata: Value) -> Result<Value, RpcError> {
+    let mut remaining = usize::MAX;
+    retain_discovery(&mut metadata, &mut remaining);
+    let fits = |object: &Value| json_line_len(object) - 1 <= MAX_MCP_SINGLE_STRUCTURED_BYTES;
+    if fits(&metadata) {
+        return Ok(metadata);
+    }
+    let with_discovery = |mut count| {
+        let mut candidate = metadata.clone();
+        retain_discovery(&mut candidate, &mut count);
+        candidate
+    };
+    let empty = with_discovery(0);
+    if fits(&empty) {
+        return Ok(with_discovery(fitting_item_count(
+            discovery_count(&metadata),
+            |count| fits(&with_discovery(count)),
+        )));
+    }
+    metadata = empty;
+    trim_document_headers(&mut metadata);
+    if fits(&metadata) {
+        Ok(metadata)
+    } else {
+        Err(RpcError::invalid_params(
+            "mandatory document metadata exceeds the 64 KiB MCP limit",
+        ))
+    }
+}
+
+fn visible_offset(
+    next_offset: Option<usize>,
+    origin: crate::extract::SliceOrigin,
+    metadata_only: bool,
+) -> Option<usize> {
+    next_offset.filter(|_| !metadata_only && origin.source_bytes > 0)
+}
+
+struct BodyCut {
+    text: String,
+    source_end: usize,
+    shortened: bool,
+    next_offset: Option<usize>,
+}
+
+fn cut_body(
+    raw: &str,
+    byte_cap: usize,
+    origin: crate::extract::SliceOrigin,
+    next_offset: Option<usize>,
+    markdown: bool,
+    notice: &str,
+) -> BodyCut {
+    let shortened = byte_cap < raw.len();
+    let source_limit = origin.prefix_bytes.saturating_add(origin.source_bytes);
+    let end = if shortened && origin.source_bytes > 0 {
+        byte_cap.min(source_limit)
+    } else {
+        byte_cap.min(raw.len())
+    };
+    let source_end = crate::extract::floor_char_boundary(raw, end);
+    let progress = source_end
+        .saturating_sub(origin.prefix_bytes)
+        .min(origin.source_bytes);
+    let next_offset = if shortened {
+        (progress > 0).then(|| origin.start_offset.saturating_add(progress))
+    } else {
+        visible_offset(next_offset, origin, false)
+    };
+    let mut text = raw[..source_end].to_owned();
+    if markdown {
+        text.push_str(&crate::extract::markdown::fence_closure(&text));
+    }
+    if shortened && source_end > 0 {
+        text.push_str(notice);
+    }
+    BodyCut {
+        text,
+        source_end,
+        shortened,
+        next_offset,
+    }
+}
+
 fn format_mcp_batch_output(
-    req_id: &Value,
+    budget: WireBudget<'_>,
     items: &[BatchItemResult],
     max_chars_per_url: usize,
-    is_markdown: bool,
-) -> String {
+    markdown: bool,
+) -> Result<Value, RpcError> {
     let total = items.len();
-    let mut full_headers: Vec<String> = Vec::with_capacity(total);
-    let mut minimal_headers: Vec<String> = Vec::with_capacity(total);
-    let mut raw_bodies: Vec<Option<&str>> = Vec::with_capacity(total);
-    let mut orig_next_offsets: Vec<Option<usize>> = Vec::with_capacity(total);
-    let mut slice_origins: Vec<crate::extract::SliceOrigin> = Vec::with_capacity(total);
-
-    for (idx, item) in items.iter().enumerate() {
-        let ordinal = idx + 1;
-        match item {
-            BatchItemResult::Success(s) => {
-                let url_clamped = clamp_meta_field(&s.url, 256);
-                let cached_part = if s.cached { " | Cached: true" } else { "" };
-                let status_line = format!(
-                    "Status: {} | Strategy: {}{} | Bytes: {} | Time: {}ms\n",
-                    s.status_code, s.strategy, cached_part, s.content_bytes, s.timing_ms
-                );
-                let min_hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n{status_line}");
-                let mut hdr = format!("---\n## [{ordinal}/{total}] {url_clamped}\n");
-                if let Some(ref title) = s.title {
-                    hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
-                }
-                if s.final_url != s.url {
-                    hdr.push_str(&format!(
-                        "Final-URL: {}\n",
-                        clamp_meta_field(&s.final_url, 256)
-                    ));
-                }
-                hdr.push_str(&status_line);
-                if let Some(ref warning) = s.warning {
-                    hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
-                }
-                minimal_headers.push(min_hdr);
-                full_headers.push(hdr);
-                orig_next_offsets.push(s.next_offset);
-                slice_origins.push(s.slice_origin);
-                raw_bodies.push(s.content.as_deref());
+    let bodies: Vec<_> = items
+        .iter()
+        .map(|item| match item {
+            BatchItemResult::Success(item) => item.content.as_deref().map(|raw| {
+                let (end, truncated) = char_limit_byte_end(raw, max_chars_per_url);
+                (raw, end, truncated)
+            }),
+            BatchItemResult::Failure(_) => None,
+        })
+        .collect();
+    let metadata: Vec<_> = if budget.structured {
+        items.iter().enumerate().map(|(index, item)| match item {
+            BatchItemResult::Success(item) => {
+                let mut metadata = json!({
+                    "index": index, "url": item.url, "ok": true,
+                    "final_url": item.final_url, "status_code": item.status_code,
+                    "content_type": item.content_type, "title": item.title, "strategy": item.strategy,
+                    "content_outcome": item.content_outcome, "acquired_sha256": item.acquired_sha256,
+                    "cached": item.cached, "escalated": item.escalated, "timing_ms": item.timing_ms,
+                    "resources": item.resources, "tools": item.tools, "ui_gates": item.ui_gates,
+                });
+                set_optional(&mut metadata, "representation_url", item.representation_url.as_ref());
+                set_optional(&mut metadata, "warning", item.warning.as_ref());
+                metadata
             }
-            BatchItemResult::Failure(f) => {
-                let url_clamped = clamp_meta_field(&f.url, 256);
-                let min_hdr = format!(
-                    "---\n## [{ordinal}/{total}] {url_clamped}\nError: kind={}, exit_code={}\n",
-                    f.kind, f.exit_code
-                );
-                let hdr = format!(
-                    "---\n## [{ordinal}/{total}] {url_clamped}\nError: {} (kind={}, exit_code={})\n",
-                    clamp_meta_field(&f.error, 240),
-                    f.kind,
-                    f.exit_code
-                );
-                minimal_headers.push(min_hdr);
-                full_headers.push(hdr);
-                orig_next_offsets.push(None);
-                slice_origins.push(Default::default());
-                raw_bodies.push(None);
+            BatchItemResult::Failure(item) => {
+                let mut metadata = json!(item);
+                metadata["index"] = json!(index);
+                metadata
             }
-        }
-    }
-
-    let summary = format!("Batch Results: {total} URL(s)\n\n");
-    let success_body_count = raw_bodies.iter().filter(|b| b.is_some()).count();
-
-    let assemble_with_headers = |headers: &[String], per_body_byte_cap: Option<usize>| -> String {
-        let mut out = String::new();
-        out.push_str(&summary);
-        for idx in 0..total {
-            out.push_str(&headers[idx]);
-            let mut rendered_body: Option<String> = None;
-            let mut further_shortened = false;
-            let mut delivered_source_bytes = 0usize;
-
-            if let Some(raw) = raw_bodies[idx] {
-                let (char_end, char_trunc) = char_limit_byte_end(raw, max_chars_per_url);
-                let byte_cap = per_body_byte_cap.unwrap_or(raw.len());
-                let raw_limit = char_end.min(byte_cap);
-                let exact_end = if raw_limit < raw.len() {
-                    further_shortened = true;
-                    let mut cut = raw_limit;
-                    while cut > 0 && !raw.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    cut
-                } else {
-                    raw.len()
-                };
-                // Subtract synthetic prefix bytes (e.g. reopened fence) and clamp to
-                // `source_bytes` (excluding any synthetic truncation suffix from extraction)
-                // so continuation counts exact original source bytes without skipping.
-                let origin = slice_origins[idx];
-                delivered_source_bytes = exact_end
-                    .saturating_sub(origin.prefix_bytes)
-                    .min(origin.source_bytes);
-                let slice_end = if further_shortened && origin.source_bytes > 0 {
-                    exact_end.min(origin.prefix_bytes.saturating_add(origin.source_bytes))
-                } else {
-                    exact_end
-                };
-                let prefix = &raw[..slice_end];
-                if slice_end > 0 {
-                    if further_shortened {
-                        let closing = if is_markdown {
-                            crate::extract::markdown::fence_closure(prefix)
-                        } else {
-                            String::new()
-                        };
-                        let suffix = if char_trunc && exact_end == char_end {
-                            format!("\n\n[... truncated to {max_chars_per_url} chars]")
-                        } else {
-                            "\n\n[... truncated for batch wire limit]".to_string()
-                        };
-                        rendered_body = Some(format!("{prefix}{closing}{suffix}"));
-                    } else {
-                        rendered_body = Some(prefix.to_string());
-                    }
-                }
-            }
-
-            if further_shortened {
-                // Non-resumable projections have no slice origin bytes.
-                if delivered_source_bytes > 0 {
-                    let next_off = slice_origins[idx]
-                        .start_offset
-                        .saturating_add(delivered_source_bytes);
-                    out.push_str(&format!("Next-Offset: {next_off}\n"));
-                }
-            } else if let Some(next_off) = orig_next_offsets[idx] {
-                out.push_str(&format!("Next-Offset: {next_off}\n"));
-            }
-
-            if let Some(body) = rendered_body {
-                out.push('\n');
-                out.push_str(&body);
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-        out.trim_end().to_string()
+        }).collect()
+    } else {
+        Vec::new()
     };
-
-    let candidate = assemble_with_headers(&full_headers, None);
-    if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-        return candidate;
-    }
-
-    // Choose full headers if mandatory + optional headers fit; otherwise drop optional fields
-    // first so every item's mandatory index/URL/status header is preserved.
-    let active_headers: &[String] =
-        if serialized_tool_ok_envelope_len(req_id, &assemble_with_headers(&full_headers, Some(0)))
-            <= MAX_MCP_BATCH_RESPONSE_BYTES
-        {
-            &full_headers
-        } else {
-            &minimal_headers
-        };
-
-    if let Some(mut hi) = MAX_MCP_BATCH_RESPONSE_BYTES.checked_div(success_body_count) {
-        // Binary-search the largest per-body byte cap whose actual serialized JSON-RPC envelope
-        // (including caller `id` and trailing newline) fits within 256 KiB.
-        let mut lo = 0usize;
-        let mut best = assemble_with_headers(active_headers, Some(0));
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let attempt = assemble_with_headers(active_headers, Some(mid));
-            if serialized_tool_ok_envelope_len(req_id, &attempt) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-                best = attempt;
-                lo = mid.saturating_add(1);
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
+    let discoveries = metadata.iter().map(discovery_count).sum::<usize>();
+    let succeeded = items
+        .iter()
+        .filter(|item| matches!(item, BatchItemResult::Success(_)))
+        .count();
+    let char_notice = format!("\n\n[... truncated to {max_chars_per_url} chars]");
+    let assemble = |cap: usize, mut discoveries: usize, headers: bool| {
+        use std::fmt::Write as _;
+        let mut text = format!("Batch Results: {total} URL(s)");
+        let mut retained = Vec::with_capacity(metadata.len());
+        let mut truncated = false;
+        for (index, (item, body)) in items.iter().zip(&bodies).enumerate() {
+            let ordinal = index + 1;
+            let mut machine = metadata.get(index).cloned();
+            match item {
+                BatchItemResult::Success(item) => {
+                    let cut = body.map(|(raw, end, char_truncated)| {
+                        cut_body(
+                            raw,
+                            end.min(cap),
+                            item.slice_origin,
+                            item.next_offset,
+                            markdown,
+                            if char_truncated && end <= cap {
+                                &char_notice
+                            } else {
+                                "\n\n[... truncated for batch wire limit]"
+                            },
+                        )
+                    });
+                    let bytes = cut.as_ref().map_or(0, |cut| cut.text.len());
+                    let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
+                    let item_truncated =
+                        item.truncated || cut.as_ref().is_some_and(|cut| cut.shortened);
+                    truncated |= item_truncated;
+                    let _ = write!(
+                        text,
+                        "\n\n---\n## [{ordinal}/{total}] {}",
+                        wire_url(&item.url)
+                    );
+                    if headers {
+                        if let Some(title) = &item.title {
+                            let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
+                        }
+                        if item.final_url != item.url {
+                            let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
+                        }
+                        if let Some(warning) = &item.warning {
+                            let _ = write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
+                        }
+                    }
+                    let cached = if item.cached { " | Cached: true" } else { "" };
+                    let _ = write!(text, "\nStatus: {} | Strategy: {}{cached} | Bytes: {bytes} | Time: {}ms | Truncated: {item_truncated}", item.status_code, item.strategy, item.timing_ms);
+                    if let Some(machine) = &mut machine {
+                        machine["content_bytes"] = json!(bytes);
+                        machine["truncated"] = json!(item_truncated);
+                        set_optional(machine, "next_offset", next_offset);
+                        if !item.sections.is_empty() {
+                            let mut sections = item.sections.clone();
+                            if cut.as_ref().is_none_or(|cut| cut.shortened) {
+                                let end = cut.as_ref().map_or(0, |cut| cut.source_end);
+                                for section in &mut sections {
+                                    section.retain_prefix(end);
+                                }
+                            }
+                            machine["sections"] = json!(sections);
+                        }
+                        retain_discovery(machine, &mut discoveries);
+                        if !headers {
+                            trim_document_headers(machine);
+                        }
+                        truncated |= DISCOVERY_FIELDS
+                            .iter()
+                            .any(|(_, key)| machine.get(key).is_some())
+                            || machine.get("omitted_headers").is_some();
+                        let _ = write!(
+                            text,
+                            "\nResources: {} | Tools: {} | UI-Gates: {}",
+                            item.resources.len(),
+                            item.tools.len(),
+                            item.ui_gates.len()
+                        );
+                    }
+                    if let Some(next_offset) = next_offset {
+                        let _ = write!(text, "\nNext-Offset: {next_offset}");
+                    }
+                    if let Some(cut) = cut.filter(|cut| !cut.text.is_empty()) {
+                        let _ = write!(text, "\n\n{}", cut.text);
+                    }
+                }
+                BatchItemResult::Failure(item) => {
+                    let error = clamp_meta_field(&item.error, if headers { 1024 } else { 240 });
+                    let _ = write!(
+                        text,
+                        "\n\n---\n## [{ordinal}/{total}] {}\nError: {} (kind={}, exit_code={})",
+                        wire_url(&item.url),
+                        error,
+                        item.kind,
+                        item.exit_code
+                    );
+                    if !headers {
+                        if let Some(machine) = &mut machine {
+                            truncated |= error != item.error;
+                            machine["error"] = json!(error);
+                        }
+                    }
+                }
+            }
+            if let Some(machine) = machine {
+                retained.push(machine);
             }
         }
-        if serialized_tool_ok_envelope_len(req_id, &best) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            return best;
-        }
+        budget.success(text, || json!({
+            "mode": "batch", "count": total, "succeeded": succeeded, "failed": total - succeeded,
+            "truncated": truncated, "items": retained,
+        }))
+    };
+    let maximum = bodies
+        .iter()
+        .flatten()
+        .map(|(_, end, _)| *end)
+        .max()
+        .unwrap_or(0);
+    if let Some(full) = budget.fitting(assemble(maximum, discoveries, true)) {
+        return Ok(full);
     }
-
-    assemble_with_headers(&minimal_headers, Some(0))
+    if budget.fits(&assemble(0, discoveries, true)) {
+        return Ok(budget.fit_prefix(maximum, |cap| assemble(cap, discoveries, true)));
+    }
+    if budget.fits(&assemble(0, 0, true)) {
+        return Ok(budget.fit_prefix(discoveries, |count| assemble(0, count, true)));
+    }
+    budget.require_fit(assemble(0, 0, false))
 }
 
 async fn call_extract(
     ctx: &Arc<RuntimeContext>,
+    structured: bool,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let inline_content = match args.get("content") {
@@ -1140,8 +1329,9 @@ async fn call_extract(
         ));
     }
 
-    let parsed_url = fetch::offline_base_url(opt_nonempty_str(args, "url")?.as_deref())
-        .map_err(RpcError::invalid_params)?;
+    let start = Instant::now();
+    let url = opt_nonempty_str(args, "url")?;
+    let parsed_url = fetch::offline_base_url(url.as_deref()).map_err(RpcError::invalid_params)?;
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
     if matches!(format, OutputFormat::Raw | OutputFormat::Axtree) {
@@ -1303,7 +1493,8 @@ async fn call_extract(
     if let Some(ref warning) = doc.warning {
         lines.push(format!("Warning: {warning}"));
     }
-    if let Some(next_offset) = doc.next_offset {
+    let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
+    if let Some(next_offset) = next_offset {
         lines.push(format!("Next-Offset: {next_offset}"));
     }
     let text = if metadata_only {
@@ -1311,7 +1502,23 @@ async fn call_extract(
     } else {
         format!("{}\n\n{}", lines.join("\n"), doc.content)
     };
-    Ok(tool_ok(text))
+    if !structured {
+        return Ok(tool_ok(text));
+    }
+    let mut metadata = json!({
+        "content_type": content_type, "title": doc.title,
+        "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
+        "truncated": doc.truncated, "timing_ms": start.elapsed().as_millis() as u64,
+        "content_bytes": doc.content.len(), "resources": doc.resources,
+        "tools": doc.tools, "ui_gates": doc.ui_gates,
+    });
+    set_optional(&mut metadata, "next_offset", next_offset);
+    set_optional(&mut metadata, "url", url);
+    set_optional(&mut metadata, "warning", doc.warning);
+    if !doc.section_matches.is_empty() {
+        metadata["sections"] = json!(doc.section_matches);
+    }
+    Ok(tool_success(text, Some(bound_document_metadata(metadata)?)))
 }
 
 /// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
@@ -1601,6 +1808,7 @@ fn read_confined_artifact_bytes_and_type(
 
 async fn call_search(
     ctx: &RuntimeContext,
+    budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let query = required_str(args, "query")?;
@@ -1622,15 +1830,7 @@ async fn call_search(
         extra_snippets,
     };
     match search::search(ctx, &query, &opts).await {
-        Ok(resp) => {
-            let formatted = if urls_only {
-                search::format_urls_only(&resp)
-            } else {
-                let status = search::format_search_status_line(&resp, limit);
-                format!("{status}\n\n{}", search::format_results(&resp))
-            };
-            Ok(tool_ok(formatted))
-        }
+        Ok(response) => format_mcp_search(budget, response, urls_only, limit),
         Err(err) => Ok(tool_error(json!({
             "error": err.to_string(),
             "kind": "search_error",
@@ -1639,71 +1839,65 @@ async fn call_search(
     }
 }
 
-fn clamp_wire_text_to_envelope(req_id: &Value, text: &str) -> String {
-    if serialized_tool_ok_envelope_len(req_id, text) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-        return text.to_string();
-    }
-    let suffix = "\n\n[... truncated for 256 KiB MCP wire limit]";
-    let mut lo = 0usize;
-    let mut hi = text.len();
-    let mut best = String::new();
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let mut cut = mid;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let prefix = &text[..cut];
-        let candidate = format!(
-            "{prefix}{}{suffix}",
-            crate::extract::markdown::fence_closure(prefix)
-        );
-        if serialized_tool_ok_envelope_len(req_id, &candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            best = candidate;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
+fn format_mcp_search(
+    budget: WireBudget<'_>,
+    mut response: search::SearchResponse,
+    urls_only: bool,
+    limit: usize,
+) -> Result<Value, RpcError> {
+    let results = std::mem::take(&mut response.results);
+    let total = results.len();
+    let mut base = json!(response);
+    base.as_object_mut().unwrap().remove("results");
+    let assemble = |count, summary| {
+        let retained: &[search::SearchResult] = &results[..count];
+        let mut view = response.clone();
+        let text = if urls_only {
+            retained
+                .iter()
+                .map(|result| result.url.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else if summary {
+            format!("Search: {} | Retained: {count}/{total}", response.provider)
         } else {
-            hi = mid - 1;
-        }
+            view.results = retained.to_vec();
+            let status = search::format_search_status_line(&view, limit);
+            format!("{status}\n\n{}", search::format_results(&view))
+        };
+        budget.success(text, || {
+            let mut metadata = base.clone();
+            if urls_only {
+                metadata["urls"] = json!(retained.iter().map(|item| &item.url).collect::<Vec<_>>());
+                set_omission(&mut metadata, "omitted_urls", total - count);
+            } else {
+                metadata["results"] = json!(retained);
+                set_omission(&mut metadata, "omitted_results", total - count);
+            }
+            metadata
+        })
+    };
+    if let Some(full) = budget.fitting(assemble(total, false)) {
+        return Ok(full);
     }
-    if best.is_empty() {
-        let tiny = "[truncated for 256 KiB MCP wire limit]";
-        if serialized_tool_ok_envelope_len(req_id, tiny) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            return tiny.to_string();
-        }
-    }
-    best
+    let summary = budget.structured && !urls_only;
+    budget.require_fit(budget.fit_prefix(total, |count| assemble(count, summary)))
 }
 
-fn slice_markdown_body_for_wire(
-    raw: &str,
-    byte_cap: usize,
-    origin: crate::extract::SliceOrigin,
-) -> (String, Option<usize>) {
-    let shortened = byte_cap < raw.len();
-    let end = if shortened && origin.source_bytes > 0 {
-        byte_cap.min(origin.prefix_bytes.saturating_add(origin.source_bytes))
-    } else {
-        raw.len().min(byte_cap)
-    };
-    let cut = crate::extract::floor_char_boundary(raw, end);
-    let prefix = &raw[..cut];
-    let mut out = format!(
-        "{prefix}{}",
-        crate::extract::markdown::fence_closure(prefix)
-    );
-    if shortened && cut > 0 {
-        out.push_str("\n\n[... truncated for 256 KiB MCP wire limit]");
+fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, RpcError> {
+    let text = serde_json::to_string_pretty(&status).expect("status is serializable");
+    if let Some(pretty) = budget.fitting(budget.success(text, || status.clone())) {
+        return Ok(pretty);
     }
-    let delivered = cut
-        .saturating_sub(origin.prefix_bytes)
-        .min(origin.source_bytes);
-    (
-        out,
-        (shortened && origin.source_bytes > 0)
-            .then(|| origin.start_offset.saturating_add(delivered)),
-    )
+    let summary = format!(
+        "Cronet enabled: {} | CEF: {} | CDP configured: {}",
+        status["cronet_enabled"],
+        status["cef_renderer"]["status"]
+            .as_str()
+            .unwrap_or_default(),
+        status["cdp_renderer"]["configured"],
+    );
+    budget.require_fit(budget.success(summary, || status))
 }
 
 fn append_mcp_traversal_sections(
@@ -1765,197 +1959,247 @@ fn append_mcp_traversal_sections(
     }
 }
 
-fn format_mcp_crawl_output(req_id: &Value, result: &crawl::CrawlResult, host: &str) -> String {
+fn format_mcp_crawl_output(
+    budget: WireBudget<'_>,
+    result: &crawl::CrawlResult,
+    seed: &str,
+) -> Result<Value, RpcError> {
+    use std::fmt::Write as _;
     let total = result.pages.len();
-    let mut summary = format!(
-        "# Crawl Results: {}\nPages: {} | Attempted: {} | Stop-Reason: {} | Output-Bytes: {} | Time: {}ms",
-        clamp_meta_field(host, 200),
-        total,
-        result.pages_attempted,
-        result.stop_reason.as_str(),
-        result.output_bytes,
-        result.timing_ms
-    );
-    if result.omitted_document_leaves > 0 {
-        summary.push_str(&format!(
-            " | Document-Leaves-Omitted: {}",
-            result.omitted_document_leaves
-        ));
-    }
-    if !result.failed_pages.is_empty() {
-        summary.push_str(&format!(" | Failed: {}", result.failed_pages.len()));
-    }
-    if !result.document_leaves.is_empty() {
-        summary.push_str(&format!(
-            " | Document-Leaves: {}",
-            result.document_leaves.len()
-        ));
-    }
-    if result.remaining_frontier > 0 {
-        summary.push_str(&format!(
-            " | Remaining-Frontier: {}",
-            result.remaining_frontier
-        ));
-    }
-    summary.push_str("\n\n");
-
-    let mut full_headers = Vec::with_capacity(total);
-    let mut minimal_headers = Vec::with_capacity(total);
-    for (idx, page) in result.pages.iter().enumerate() {
-        let ordinal = idx + 1;
-        let url = wire_url(&page.url);
-        let cached_part = if page.cached { " | Cached: true" } else { "" };
-        let outcome_part = if page.content_outcome != ContentOutcome::Complete {
-            format!(" | Outcome: {}", page.content_outcome.as_str())
-        } else {
-            String::new()
-        };
-        let status_line = format!(
-            "Status: {} | Strategy: {}{}{} | Depth: {} | Bytes: {}\n",
-            page.status_code,
-            page.strategy,
-            cached_part,
-            outcome_part,
-            page.depth,
-            page.content_bytes
-        );
-        let min_hdr = format!("---\n## [{ordinal}/{total}] {url}\n{status_line}");
-        let mut hdr = format!("---\n## [{ordinal}/{total}] {url}\n");
-        if let Some(ref title) = page.title {
-            hdr.push_str(&format!("Title: {}\n", clamp_meta_field(title, 200)));
-        }
-        if let Some(ref repr) = page.representation_url {
-            hdr.push_str(&format!("Representation-URL: {}\n", wire_url(repr)));
-        }
-        if !page.alias_urls.is_empty() {
-            let aliases: Vec<String> = page.alias_urls.iter().map(|a| wire_url(a)).collect();
-            hdr.push_str(&format!("Aliases: {}\n", aliases.join(", ")));
-        }
-        hdr.push_str(&status_line);
-        if let Some(ref warning) = page.warning {
-            hdr.push_str(&format!("Warning: {}\n", clamp_meta_field(warning, 240)));
-        }
-        minimal_headers.push(min_hdr);
-        full_headers.push(hdr);
-    }
-
-    let assemble = |headers: &[String],
-                    per_body_cap: Option<usize>,
-                    max_pages_shown: usize,
-                    max_leaves: usize,
-                    max_failures: usize|
-     -> String {
-        let mut out = summary.clone();
-        let shown = total.min(max_pages_shown);
-        for (idx, header) in headers.iter().enumerate().take(shown) {
-            out.push_str(header);
-            let page = &result.pages[idx];
-            let (body, next_offset) = slice_markdown_body_for_wire(
-                &page.content,
-                per_body_cap.unwrap_or(0),
-                page.slice_origin,
-            );
-            if let Some(next_off) = next_offset.or(page.next_offset) {
-                let url = wire_url(&page.url);
-                let extract = crate::crawl::extract_mode_arg(result.extract_mode, " extract=");
-                out.push_str(&format!(
-                    "Next-Offset: {next_off} (follow up with pleb_fetch url=\"{url}\" offset={next_off}{extract})\n"
-                ));
-            }
-            if !body.is_empty() {
-                out.push('\n');
-                out.push_str(&body);
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-        if shown < total {
-            out.push_str(&format!(
-                "*... {} more pages omitted for 256 KiB MCP wire limit*\n\n",
-                total - shown
-            ));
-        }
-        append_mcp_traversal_sections(
-            &mut out,
-            &result.document_leaves,
-            &result.failed_pages,
-            max_leaves,
-            max_failures,
-            "",
-            " (follow up with pleb_fetch)",
-        );
-        out.trim_end().to_string()
-    };
-
-    let max_body_len = result
+    let total_leaves = result.document_leaves.len();
+    let total_failures = result.failed_pages.len();
+    let seed_origin = result
         .pages
-        .iter()
-        .map(|p| p.content.len())
-        .max()
-        .unwrap_or(0);
-    let full_candidate = assemble(
-        &full_headers,
-        Some(max_body_len),
-        total,
-        result.document_leaves.len(),
-        result.failed_pages.len(),
-    );
-    if serialized_tool_ok_envelope_len(req_id, &full_candidate) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-        return full_candidate;
-    }
-
-    for headers in [&full_headers, &minimal_headers] {
-        let zero_body = assemble(
-            headers,
-            Some(0),
-            total,
-            result.document_leaves.len(),
-            result.failed_pages.len(),
+        .first()
+        .and_then(|page| url::Url::parse(&page.url).ok())
+        .map(|url| url.origin().ascii_serialization());
+    let host = crawl::url_host_or_raw(seed);
+    let assemble = |cap, pages: usize, leaves, failures, headers| {
+        let cuts: Vec<_> = result.pages[..pages]
+            .iter()
+            .map(|page| {
+                cut_body(
+                    &page.content,
+                    cap,
+                    page.slice_origin,
+                    page.next_offset,
+                    true,
+                    "\n\n[... truncated for 256 KiB MCP wire limit]",
+                )
+            })
+            .collect();
+        let output_bytes: usize = cuts.iter().map(|cut| cut.text.len()).sum();
+        let mut text = format!(
+            "# Crawl Results: {}\nPages: {total} | Attempted: {} | Stop-Reason: {} | Output-Bytes: {} | Time: {}ms",
+            clamp_meta_field(&host, 200), result.pages_attempted, result.stop_reason.as_str(),
+            output_bytes, result.timing_ms,
         );
-        if serialized_tool_ok_envelope_len(req_id, &zero_body) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            let mut lo = 0usize;
-            let mut hi = max_body_len;
-            let mut best = zero_body;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let cand = assemble(
-                    headers,
-                    Some(mid),
-                    total,
-                    result.document_leaves.len(),
-                    result.failed_pages.len(),
-                );
-                if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-                    best = cand;
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    break;
-                } else {
-                    hi = mid - 1;
+        if result.omitted_document_leaves > 0 {
+            let _ = write!(
+                text,
+                " | Document-Leaves-Omitted: {}",
+                result.omitted_document_leaves
+            );
+        }
+        if total_failures > 0 {
+            let _ = write!(text, " | Failed: {total_failures}");
+        }
+        if total_leaves > 0 {
+            let _ = write!(text, " | Document-Leaves: {total_leaves}");
+        }
+        if result.remaining_frontier > 0 {
+            let _ = write!(text, " | Remaining-Frontier: {}", result.remaining_frontier);
+        }
+        let mut retained = Vec::new();
+        let mut truncated = result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
+            || pages < total
+            || leaves < total_leaves
+            || failures < total_failures
+            || result.omitted_document_leaves > 0;
+        for (index, (page, cut)) in result.pages[..pages].iter().zip(cuts).enumerate() {
+            let bytes = cut.text.len();
+            truncated |= cut.shortened || page.truncated;
+            let url = wire_url(&page.url);
+            let ordinal = index + 1;
+            let _ = write!(text, "\n\n---\n## [{ordinal}/{total}] {url}");
+            if headers {
+                if let Some(title) = &page.title {
+                    let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
+                }
+                if let Some(representation) = &page.representation_url {
+                    let _ = write!(text, "\nRepresentation-URL: {}", wire_url(representation));
+                }
+                if !page.alias_urls.is_empty() {
+                    let _ = write!(text, "\nAliases: {}", page.alias_urls.join(", "));
+                }
+                if let Some(warning) = &page.warning {
+                    let _ = write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
                 }
             }
-            return best;
+            let cached = if page.cached { " | Cached: true" } else { "" };
+            let outcome = if page.content_outcome == ContentOutcome::Complete {
+                String::new()
+            } else {
+                format!(" | Outcome: {}", page.content_outcome.as_str())
+            };
+            let _ = write!(
+                text,
+                "\nStatus: {} | Strategy: {}{cached}{outcome} | Depth: {} | Bytes: {bytes}",
+                page.status_code, page.strategy, page.depth
+            );
+            if let Some(next_offset) = cut.next_offset {
+                let extract = crawl::extract_mode_arg(result.extract_mode, " extract=");
+                let _ = write!(text, "\nNext-Offset: {next_offset} (follow up with pleb_fetch url=\"{url}\" offset={next_offset}{extract})");
+            }
+            if !cut.text.is_empty() {
+                let _ = write!(text, "\n\n{}", cut.text);
+            }
+            if budget.structured {
+                let mut entry = json!({
+                    "url": page.url, "status_code": page.status_code, "depth": page.depth,
+                    "content_bytes": bytes, "acquired_sha256": page.acquired_sha256,
+                });
+                if headers {
+                    set_optional(&mut entry, "requested_url", page.requested_url.as_ref());
+                    set_optional(&mut entry, "title", page.title.as_ref());
+                    set_optional(
+                        &mut entry,
+                        "alias_urls",
+                        (!page.alias_urls.is_empty()).then_some(&page.alias_urls),
+                    );
+                } else {
+                    let omitted = usize::from(page.requested_url.is_some())
+                        + usize::from(page.representation_url.is_some())
+                        + page.alias_urls.len();
+                    set_omission(&mut entry, "omitted_urls", omitted);
+                }
+                retained.push(entry);
+            }
+        }
+        if pages < total {
+            let _ = write!(
+                text,
+                "\n\n*... {} more pages omitted for 256 KiB MCP wire limit*",
+                total - pages
+            );
+        }
+        if total_leaves > 0 || total_failures > 0 {
+            append_mcp_traversal_sections(
+                &mut text,
+                &result.document_leaves,
+                &result.failed_pages,
+                leaves,
+                failures,
+                "\n\n",
+                " (follow up with pleb_fetch)",
+            );
+            text.truncate(text.trim_end().len());
+        }
+        budget.success(text, || {
+            let mut metadata = json!({
+                "seed_url": seed, "stop_reason": result.stop_reason, "pages_fetched": total,
+                "pages_attempted": result.pages_attempted, "truncated": truncated, "pages": retained,
+                "document_leaves": &result.document_leaves[..leaves], "failed_pages": &result.failed_pages[..failures],
+            });
+            set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
+            set_omission(&mut metadata, "traversal_omitted_leaves", result.omitted_document_leaves);
+            set_omission(&mut metadata, "wire_omitted_pages", total - pages);
+            set_omission(&mut metadata, "wire_omitted_leaves", total_leaves - leaves);
+            set_omission(&mut metadata, "wire_omitted_failures", total_failures - failures);
+            metadata
+        })
+    };
+    let maximum = result
+        .pages
+        .iter()
+        .map(|page| page.content.len())
+        .max()
+        .unwrap_or(0);
+    if let Some(full) = budget.fitting(assemble(maximum, total, total_leaves, total_failures, true))
+    {
+        return Ok(full);
+    }
+    for headers in [true, false] {
+        if budget.fits(&assemble(0, total, total_leaves, total_failures, headers)) {
+            return Ok(budget.fit_prefix(maximum, |cap| {
+                assemble(cap, total, total_leaves, total_failures, headers)
+            }));
         }
     }
+    let pages = fitting_item_count(total, |count| budget.fits(&assemble(0, count, 0, 0, false)));
+    let leaves = fitting_item_count(total_leaves, |count| {
+        budget.fits(&assemble(0, pages, count, 0, false))
+    });
+    budget.require_fit(budget.fit_prefix(total_failures, |count| {
+        assemble(0, pages, leaves, count, false)
+    }))
+}
 
-    // Even zero-body minimal headers + all leaves/failures exceeded 256 KiB; binary-search item counts.
-    let mut lo = 0usize;
-    let mut hi = total;
-    let mut best_pages = 0usize;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand = assemble(&minimal_headers, None, mid, 0, 0);
-        if serialized_tool_ok_envelope_len(req_id, &cand) <= MAX_MCP_BATCH_RESPONSE_BYTES {
-            best_pages = mid;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
+fn format_structured_map(
+    budget: WireBudget<'_>,
+    result: &crawl::MapResult,
+    seed: &str,
+) -> Result<Value, RpcError> {
+    use std::fmt::Write as _;
+    let total = result.urls.len();
+    let total_leaves = result.document_leaves.len();
+    let total_failures = result.failed_pages.len();
+    let assemble = |urls, leaves, failures| {
+        let mut text = format!(
+            "# Site Map: {seed}\nURLs: {total} | From-Sitemap: {} | Attempted: {} | Sitemaps-Fetched: {} | Stop-Reason: {} | Document-Leaves: {total_leaves} | Failed: {total_failures}",
+            result.from_sitemap, result.pages_attempted, result.sitemaps_fetched, result.stop_reason.as_str(),
+        );
+        let mut metadata = json!({
+            "seed_url": seed, "stop_reason": result.stop_reason, "total_urls": total,
+            "pages_attempted": result.pages_attempted, "sitemaps_fetched": result.sitemaps_fetched,
+            "from_sitemap": result.from_sitemap, "urls": &result.urls[..urls],
+            "document_leaves": &result.document_leaves[..leaves], "failed_pages": &result.failed_pages[..failures],
+            "truncated": result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
+                || urls < total || leaves < total_leaves || failures < total_failures || result.omitted_document_leaves > 0,
+        });
+        set_optional(
+            &mut metadata,
+            "seed_final_origin",
+            result.seed_final_origin.as_ref(),
+        );
+        for (label, field, count) in [
+            ("URLs", "wire_omitted_urls", total - urls),
+            (
+                "document leaves",
+                "wire_omitted_leaves",
+                total_leaves - leaves,
+            ),
+            (
+                "failed pages",
+                "wire_omitted_failures",
+                total_failures - failures,
+            ),
+        ] {
+            if count > 0 {
+                let _ = write!(text, "\n{count} {label} omitted for 256 KiB MCP wire limit");
+                set_omission(&mut metadata, field, count);
+            }
         }
+        if result.omitted_document_leaves > 0 {
+            let _ = write!(
+                text,
+                "\n{} document leaves omitted during traversal",
+                result.omitted_document_leaves
+            );
+            set_omission(
+                &mut metadata,
+                "traversal_omitted_leaves",
+                result.omitted_document_leaves,
+            );
+        }
+        tool_success(text, Some(metadata))
+    };
+    if let Some(full) = budget.fitting(assemble(total, total_leaves, total_failures)) {
+        return Ok(full);
     }
-    let fallback = assemble(&minimal_headers, None, best_pages, 0, 0);
-    clamp_wire_text_to_envelope(req_id, &fallback)
+    let urls = fitting_item_count(total, |count| budget.fits(&assemble(count, 0, 0)));
+    let leaves = fitting_item_count(total_leaves, |count| budget.fits(&assemble(urls, count, 0)));
+    budget.require_fit(budget.fit_prefix(total_failures, |count| assemble(urls, leaves, count)))
 }
 
 fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) -> String {
@@ -2075,7 +2319,7 @@ fn validate_public_seed(
 
 async fn call_crawl(
     ctx: &RuntimeContext,
-    req_id: &Value,
+    budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
@@ -2108,10 +2352,7 @@ async fn call_crawl(
     };
 
     match crawl::crawl(ctx, &url, opts).await {
-        Ok(result) => {
-            let host = crawl::url_host_or_raw(&url);
-            Ok(tool_ok(format_mcp_crawl_output(req_id, &result, &host)))
-        }
+        Ok(result) => format_mcp_crawl_output(budget, &result, &url),
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
             Err(other) => Ok(tool_error(json!({
@@ -2125,7 +2366,7 @@ async fn call_crawl(
 
 async fn call_map(
     ctx: &RuntimeContext,
-    req_id: &Value,
+    budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
@@ -2147,9 +2388,10 @@ async fn call_map(
     };
 
     match crawl::map(ctx, &url, opts).await {
+        Ok(result) if budget.structured => format_structured_map(budget, &result, &url),
         Ok(result) => {
             let host = crawl::url_host_or_raw(&url);
-            Ok(tool_ok(format_mcp_map_output(req_id, &result, &host)))
+            budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
         }
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
@@ -2162,7 +2404,7 @@ async fn call_map(
     }
 }
 
-fn build_mcp_status_text(ctx: &RuntimeContext) -> String {
+fn build_mcp_status(ctx: &RuntimeContext) -> Value {
     let cef_renderer = cef::probe_renderer_with_override(
         &ctx.config.state_dir,
         ctx.config.cef_renderer_executable.as_deref(),
@@ -2172,7 +2414,7 @@ fn build_mcp_status_text(ctx: &RuntimeContext) -> String {
     let cdp_url = ctx
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
-    let payload = json!({
+    json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": cef_renderer,
@@ -2183,15 +2425,22 @@ fn build_mcp_status_text(ctx: &RuntimeContext) -> String {
         },
         "state_dir": ctx.config.state_dir.display().to_string(),
         "page_cache": crate::policy::page_cache::page_cache_stats(&ctx.config.state_dir),
-    });
-    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    })
 }
 
 fn tool_ok(text: String) -> Value {
-    json!({
+    tool_success(text, None)
+}
+
+fn tool_success(text: String, structured: Option<Value>) -> Value {
+    let mut result = json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false,
-    })
+    });
+    if let Some(structured) = structured {
+        result["structuredContent"] = structured;
+    }
+    result
 }
 
 fn tool_error(payload: Value) -> Value {
@@ -2349,5 +2598,159 @@ fn opt_string_list(
         Some(_) => Err(RpcError::invalid_params(format!(
             "'{key}' must be a comma-separated string or array of strings"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::extract::SliceOrigin;
+
+    async fn emitted_result(id: &Value, result: Result<Value, RpcError>) -> Value {
+        let result = result.unwrap_or_else(|error| panic!("{}", error.message));
+        let mut line = Vec::new();
+        write_json_result(&mut line, id.clone(), result)
+            .await
+            .unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert!(line.len() <= MAX_MCP_BATCH_RESPONSE_BYTES);
+        let response: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(response["id"], *id);
+        response["result"].clone()
+    }
+
+    #[tokio::test]
+    async fn negotiated_batch_crawl_and_map_fit_escaped_wire_lines() {
+        let id = json!(r#""\id"#.repeat(160));
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let seed = "https://example.com/start";
+        let body = "\"\\🚀🚀🚀\n".repeat(6000);
+        let origin = SliceOrigin {
+            source_bytes: body.len(),
+            ..Default::default()
+        };
+        let urls: Vec<_> = (0..5000)
+            .map(|index| format!("https://example.com/{index}/{}", "segment".repeat(30)))
+            .collect();
+        let digest = fetch::sha256_hex(body.as_bytes());
+        let items: Vec<_> = urls[..10]
+            .iter()
+            .map(|url| {
+                BatchItemResult::from_result(
+                    url,
+                    Ok(fetch::FetchOutput {
+                        url: url.clone(),
+                        final_url: url.clone(),
+                        status_code: 200,
+                        content_type: Some("text/markdown".into()),
+                        title: None,
+                        strategy: "cronet".into(),
+                        content_bytes: body.len(),
+                        content: body.clone(),
+                        content_outcome: ContentOutcome::Complete,
+                        acquired_sha256: digest.clone(),
+                        escalated: false,
+                        cached: false,
+                        truncated: false,
+                        next_offset: None,
+                        slice_origin: origin,
+                        timing_ms: 1,
+                        warning: None,
+                        representation_url: None,
+                        pre_slice_sections: None,
+                        resources: Vec::new(),
+                        sections: Vec::new(),
+                        tools: Vec::new(),
+                        ui_gates: Vec::new(),
+                    }),
+                    false,
+                )
+            })
+            .collect();
+        let batch = emitted_result(&id, format_mcp_batch_output(budget, &items, 12000, true)).await;
+        let text = batch["content"][0]["text"].as_str().unwrap();
+        let items = batch["structuredContent"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 10);
+        assert_eq!(batch["structuredContent"]["truncated"], true);
+        for (chapter, item) in text.split("\n\n---\n").skip(1).zip(items) {
+            let (header, rendered) = chapter.split_once("\n\n").unwrap();
+            let offset = item["next_offset"].as_u64().unwrap() as usize;
+            assert!(header.contains(&format!("Next-Offset: {offset}")));
+            assert!(rendered.starts_with(&body[..offset]));
+            assert_eq!(item["content_bytes"], rendered.len());
+        }
+
+        let pages = urls[..35]
+            .iter()
+            .map(|url| crawl::CrawlPage {
+                url: url.clone(),
+                requested_url: None,
+                representation_url: None,
+                alias_urls: Vec::new(),
+                content_type: None,
+                title: None,
+                content: body.clone(),
+                content_bytes: body.len(),
+                depth: 1,
+                status_code: 200,
+                strategy: "cronet".into(),
+                content_outcome: ContentOutcome::Complete,
+                cached: false,
+                truncated: false,
+                next_offset: None,
+                slice_origin: origin,
+                acquired_sha256: digest.clone(),
+                warning: None,
+            })
+            .collect();
+        let crawl = crawl::CrawlResult {
+            pages,
+            extract_mode: ExtractMode::Clean,
+            failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
+            urls_discovered: 35,
+            pages_attempted: 35,
+            sitemaps_fetched: 0,
+            output_bytes: body.len() * 35,
+            remaining_frontier: 0,
+            stop_reason: crawl::TraversalStopReason::FrontierExhausted,
+            timing_ms: 1,
+        };
+        let crawl = emitted_result(&id, format_mcp_crawl_output(budget, &crawl, seed)).await;
+        let text = crawl["content"][0]["text"].as_str().unwrap();
+        let pages = crawl["structuredContent"]["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 35);
+        for (chapter, page) in text.split("\n\n---\n").skip(1).zip(pages) {
+            let (_, rendered) = chapter.split_once("\n\n").unwrap();
+            assert_eq!(page["content_bytes"], rendered.len());
+            assert!(page.get("content").is_none());
+        }
+
+        let map = crawl::MapResult {
+            urls,
+            timing_ms: 1,
+            from_sitemap: 5000,
+            pages_attempted: 1,
+            sitemaps_fetched: 1,
+            failed_pages: Vec::new(),
+            document_leaves: Vec::new(),
+            omitted_document_leaves: 0,
+            seed_final_origin: None,
+            stop_reason: crawl::TraversalStopReason::ResultLimitReached,
+        };
+        let response = emitted_result(&id, format_structured_map(budget, &map, seed)).await;
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let machine = &response["structuredContent"];
+        let urls = machine["urls"].as_array().unwrap();
+        assert!(!urls.is_empty() && urls.len() < 5000);
+        assert_eq!(machine["wire_omitted_urls"], 5000 - urls.len());
+        for (retained, url) in urls.iter().zip(&map.urls) {
+            assert_eq!(retained, url);
+            assert!(!text.contains(url));
+        }
     }
 }

@@ -319,6 +319,7 @@ pub(super) fn select_sections(
                 content_bytes: 0,
                 truncated: false,
                 warning,
+                delivered_ranges: Vec::new(),
             }
         })
         .collect();
@@ -341,12 +342,15 @@ fn append_section(content: &mut String, section: &SectionBlock<'_>) -> std::ops:
 pub(super) fn account_section(
     matches: &mut [SectionMatch],
     membership: u16,
-    delivered: usize,
+    delivered: std::ops::Range<usize>,
     truncated: bool,
 ) {
     for (index, section) in matches.iter_mut().enumerate() {
         if membership & (1 << index) != 0 {
-            section.content_bytes += delivered;
+            section.content_bytes += delivered.len();
+            if !delivered.is_empty() {
+                section.delivered_ranges.push(delivered.clone());
+            }
             section.truncated |= truncated;
         }
     }
@@ -379,7 +383,7 @@ pub(super) fn extract_sections(
         account_section(
             &mut matches,
             mask,
-            delivered.min(block.end).saturating_sub(block.start),
+            block.start..delivered.min(block.end).max(block.start),
             delivered < block.end,
         );
     }

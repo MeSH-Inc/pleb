@@ -6,7 +6,7 @@
 
 OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters, request bodies, and response schemas.
 
-`pleb schema [operation]` prints the offline Draft 2020-12 contract catalog.
+`pleb schema [operation]` prints the offline Draft 2020-12 contract catalog, including `mcp_structured` schemas for MCP `2025-06-18`.
 
 ## Primary Docs
 
@@ -25,4 +25,4 @@ OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters
 
 ## Optional
 
-- [docs/](docs/): Historical Milestone 1–13 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
+- [docs/](docs/): Historical Milestone 1–14 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
