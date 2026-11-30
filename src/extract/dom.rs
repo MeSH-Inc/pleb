@@ -409,16 +409,6 @@ impl ParsedHtml {
             .0
     }
 
-    pub fn into_pruned_html_and_resources(
-        self,
-        mode: ExtractMode,
-        base_url: &Url,
-    ) -> (String, Vec<ResourceDescriptor>) {
-        let (html, resources, _) =
-            self.into_pruned_html_with_gates(mode, ExpandPolicy::None, Some(base_url));
-        (html, resources)
-    }
-
     pub(crate) fn into_pruned_html_with_gates(
         self,
         mode: ExtractMode,
@@ -441,16 +431,6 @@ impl ParsedHtml {
             .0
     }
 
-    pub fn into_plain_text_and_resources(
-        self,
-        mode: ExtractMode,
-        base_url: &Url,
-    ) -> (String, Vec<ResourceDescriptor>) {
-        let (text, resources, _) =
-            self.into_plain_text_with_gates(mode, ExpandPolicy::None, Some(base_url));
-        (text, resources)
-    }
-
     pub(crate) fn into_plain_text_with_gates(
         self,
         mode: ExtractMode,
@@ -465,11 +445,6 @@ impl ParsedHtml {
             |r, rescued, math_only, o| collect_plain_text(r, false, false, rescued, math_only, o),
         );
         (normalize_plain_text(&raw), resources, ui_gates)
-    }
-
-    pub fn extract_resources(self, mode: ExtractMode, base_url: &Url) -> Vec<ResourceDescriptor> {
-        self.extract_resources_and_gates(mode, OutputFormat::Html, base_url)
-            .0
     }
 
     pub(crate) fn extract_resources_and_gates(
@@ -487,22 +462,6 @@ impl ParsedHtml {
         );
         (resources, ui_gates)
     }
-}
-
-pub fn extract_title(html: &str) -> Option<String> {
-    ParsedHtml::parse(html).title()
-}
-
-pub fn dom_text_metrics(html: &str) -> DomTextMetrics {
-    ParsedHtml::parse(html).text_metrics()
-}
-
-pub fn prune_html_for_markdown(html: &str, mode: ExtractMode) -> String {
-    ParsedHtml::parse(html).into_pruned_html(mode)
-}
-
-pub fn extract_plain_text(html: &str, mode: ExtractMode) -> String {
-    ParsedHtml::parse(html).into_plain_text(mode)
 }
 
 fn is_spa_root(el: &scraper::node::Element) -> bool {

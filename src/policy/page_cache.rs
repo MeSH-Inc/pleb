@@ -825,15 +825,6 @@ impl PageCache {
         }
         Ok(())
     }
-
-    pub fn evict(&self, key_hex: &str) -> Result<()> {
-        if !is_valid_key_hex(key_hex) || !self.cache_dir().exists() {
-            return Ok(());
-        }
-        let _lock = acquire_private_lock(&self.lock_path())?;
-        let filename = Self::entry_filename(key_hex);
-        unlink_entry_anchored(&self.cache_dir(), &filename)
-    }
 }
 
 /// Merge HTTP `304 Not Modified` cache headers over the stored `200` headers per RFC 9111 §3.2.

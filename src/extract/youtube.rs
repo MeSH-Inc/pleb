@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use url::Url;
 
 use super::resources::{ResourceDescriptor, ResourceKind, ResourceSalience};
-use super::{apply_format_limit, ExtractOptions, ExtractedDocument, OutputFormat};
+use super::{ExtractOptions, ExtractedDocument, OutputFormat};
 
 const MARKERS: &[&str] = &[
     "var ytInitialPlayerResponse =",
@@ -127,11 +127,9 @@ pub fn extract_youtube_watch(
     }
 
     let resources = extract_caption_resources(parsed.captions, page_url);
-    let (content, truncated) = apply_format_limit(out.trim(), options.format, options.max_bytes);
     Some(ExtractedDocument {
         title: Some(title),
-        content,
-        truncated,
+        content: out.trim().to_string(),
         resources,
         ..ExtractedDocument::default()
     })

@@ -85,10 +85,6 @@ impl RobotsCache {
     }
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
-    pub async fn crawl_delay(&self, client: &TransportClient, url: &str) -> Option<Duration> {
-        self.crawl_delay_with_policy(client, url, false).await
-    }
-
     pub(crate) async fn crawl_delay_with_policy(
         &self,
         client: &TransportClient,

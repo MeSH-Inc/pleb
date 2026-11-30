@@ -97,7 +97,6 @@ extern "C" {
     pub fn Cronet_Buffer_Destroy(buffer: Cronet_BufferPtr);
     pub fn Cronet_Buffer_InitWithAlloc(buffer: Cronet_BufferPtr, size: u64);
     pub fn Cronet_Buffer_GetData(buffer: Cronet_BufferPtr) -> *mut c_void;
-    pub fn Cronet_Buffer_GetSize(buffer: Cronet_BufferPtr) -> u64;
 
     pub fn Cronet_HttpHeader_Create() -> Cronet_HttpHeaderPtr;
     pub fn Cronet_HttpHeader_Destroy(header: Cronet_HttpHeaderPtr);

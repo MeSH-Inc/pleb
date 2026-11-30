@@ -680,22 +680,13 @@ impl TransportClient {
     }
 
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
-        self.get_with_limits(
+        self.get_with_options(
             url,
             self.default_timeout,
             DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+            false,
         )
         .await
-    }
-
-    pub async fn get_with_limits(
-        &self,
-        url: &str,
-        timeout: Duration,
-        max_body_bytes: usize,
-    ) -> Result<HttpResponse> {
-        self.get_with_options(url, timeout, max_body_bytes, false)
-            .await
     }
 
     pub async fn get_with_request_options(

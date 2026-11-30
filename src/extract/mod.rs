@@ -423,6 +423,13 @@ fn extract_document_parsed_inner(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
+    debug_assert!(
+        options.max_bytes.is_none()
+            && options.focus.is_none()
+            && options.section.is_none()
+            && options.offset == 0,
+        "extract_document_core applies byte limits and projections after extraction"
+    );
     if options.format == OutputFormat::Raw {
         bail!("OutputFormat::Raw must use raw byte passthrough, not extract_document");
     }
@@ -459,8 +466,7 @@ fn extract_document_parsed_inner(
     }
 
     if is_passthrough_non_html(content_type) {
-        let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument::plain(None, content, truncated));
+        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
@@ -504,11 +510,9 @@ fn extract_document_parsed_inner(
         }
         OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
     };
-    let (content, truncated) = apply_format_limit(&raw_content, options.format, options.max_bytes);
     Ok(ExtractedDocument {
         title,
-        content,
-        truncated,
+        content: raw_content,
         resources,
         tools,
         ui_gates,
@@ -779,13 +783,6 @@ fn is_declared_or_bom_utf16(content_type: Option<&str>, body: &[u8]) -> bool {
     )
 }
 
-pub(crate) fn apply_utf8_limit(text: &str, max_bytes: Option<usize>) -> (String, bool) {
-    match max_bytes {
-        Some(max) => truncate_utf8(text, max),
-        None => (text.to_string(), false),
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectionResult {
     pub content: String,
@@ -963,18 +960,6 @@ pub(crate) fn apply_projection_or_slice(
                 warning: None,
             }
         }
-    }
-}
-
-pub(crate) fn apply_format_limit(
-    content: &str,
-    format: OutputFormat,
-    max_bytes: Option<usize>,
-) -> (String, bool) {
-    match max_bytes {
-        Some(max) if format == OutputFormat::Markdown => markdown::truncate_markdown(content, max),
-        Some(max) => truncate_utf8(content, max),
-        None => (content.to_string(), false),
     }
 }
 

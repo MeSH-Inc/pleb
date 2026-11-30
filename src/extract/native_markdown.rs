@@ -2,27 +2,17 @@ use anyhow::Result;
 use std::collections::HashSet;
 use url::Url;
 
-use super::markdown::{
-    compact_markdown, format_destination, truncate_markdown, FenceLine, FenceTracker,
-};
+use super::markdown::{compact_markdown, format_destination, FenceLine, FenceTracker};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{
-    apply_utf8_limit, floor_char_boundary, starts_with_title_heading, ExtractMode, ExtractOptions,
-    ExtractedDocument, OutputFormat,
+    floor_char_boundary, starts_with_title_heading, ExtractMode, ExtractOptions, ExtractedDocument,
+    OutputFormat,
 };
 
 const MAX_FRONTMATTER_BYTES: usize = 4096;
 
 pub fn is_markdown_mime(mime: Option<&str>) -> bool {
     matches!(mime, Some("text/markdown" | "text/x-markdown"))
-}
-
-pub fn extract_native_markdown(
-    body: &str,
-    page_url: &Url,
-    options: &ExtractOptions,
-) -> Result<ExtractedDocument> {
-    extract_native_markdown_with_bases(body, page_url, page_url, options)
 }
 
 pub(crate) fn extract_native_markdown_with_bases(
@@ -32,8 +22,7 @@ pub(crate) fn extract_native_markdown_with_bases(
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
     if options.format == OutputFormat::Html {
-        let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument::plain(None, content, truncated));
+        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
 
     let frontmatter = parse_leading_frontmatter(body);
@@ -91,11 +80,7 @@ pub(crate) fn extract_native_markdown_with_bases(
                 }
             };
 
-            let (content, truncated) = match options.max_bytes {
-                Some(max) => truncate_markdown(&combined, max),
-                None => (combined, false),
-            };
-            Ok(ExtractedDocument::plain(title, content, truncated))
+            Ok(ExtractedDocument::plain(title, combined, false))
         }
         OutputFormat::Text => {
             let plain_body = markdown_to_plain_text(&rewritten_body);
@@ -109,8 +94,7 @@ pub(crate) fn extract_native_markdown_with_bases(
             } else {
                 plain_body
             };
-            let (content, truncated) = apply_utf8_limit(&combined, options.max_bytes);
-            Ok(ExtractedDocument::plain(title, content, truncated))
+            Ok(ExtractedDocument::plain(title, combined, false))
         }
         OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
     }

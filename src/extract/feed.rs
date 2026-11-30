@@ -2,11 +2,9 @@ use anyhow::Result;
 use url::Url;
 
 use super::dom::ParsedHtml;
-use super::markdown::{
-    compact_markdown, format_destination, html_to_compact_markdown, truncate_markdown,
-};
+use super::markdown::{compact_markdown, format_destination, html_to_compact_markdown};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
-use super::{apply_utf8_limit, ExtractMode, ExtractOptions, ExtractedDocument, OutputFormat};
+use super::{ExtractMode, ExtractOptions, ExtractedDocument, OutputFormat};
 
 const MAX_FEED_ITEMS: usize = 50;
 const MAX_CONTENT_ONLY_ITEM_BYTES: usize = 500;
@@ -47,8 +45,7 @@ pub fn extract_feed(
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
     if options.mode == ExtractMode::Full || options.format == OutputFormat::Html {
-        let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument::plain(None, content, truncated));
+        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
 
     let parsed = if matches!(mime, Some("application/feed+json" | "application/json")) {
@@ -58,25 +55,22 @@ pub fn extract_feed(
     };
 
     let Some(feed) = parsed else {
-        let (content, truncated) = apply_utf8_limit(body, options.max_bytes);
-        return Ok(ExtractedDocument::plain(None, content, truncated));
+        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     };
 
     let title = feed.title.clone();
     match options.format {
         OutputFormat::Markdown => {
             let rendered = render_feed_markdown(&feed, page_url, options)?;
-            let compacted = compact_markdown(&rendered);
-            let (content, truncated) = match options.max_bytes {
-                Some(max) => truncate_markdown(&compacted, max),
-                None => (compacted, false),
-            };
-            Ok(ExtractedDocument::plain(title, content, truncated))
+            Ok(ExtractedDocument::plain(
+                title,
+                compact_markdown(&rendered),
+                false,
+            ))
         }
         OutputFormat::Text => {
             let rendered = render_feed_text(&feed, page_url, options);
-            let (content, truncated) = apply_utf8_limit(&rendered, options.max_bytes);
-            Ok(ExtractedDocument::plain(title, content, truncated))
+            Ok(ExtractedDocument::plain(title, rendered, false))
         }
         OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
     }
