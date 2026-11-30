@@ -206,9 +206,9 @@ enum Command {
         /// Input file path, or '-' to read from stdin
         #[arg(value_name = "INPUT")]
         input: Option<PathBuf>,
-        /// Origin URL used for link resolution, base href fallback, and metadata
+        /// Credential-free http/https origin URL for link resolution, base href fallback, and metadata (never fetched; relative links stay unexpanded when omitted)
         #[arg(long)]
-        url: String,
+        url: Option<String>,
         /// MIME Content-Type of the input payload (inferred from file/URL extension when omitted; defaults to text/html)
         #[arg(long)]
         content_type: Option<String>,
@@ -584,7 +584,8 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
 
 #[derive(Serialize)]
 struct ExtractOutput<'a> {
-    url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
     content_type: &'a str,
     title: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1585,7 +1586,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let section = normalize_optional_query(section);
             validate_projection_flags(format, &focus, &section, offset, false)?;
 
-            let parsed_url = fetch::parse_http_url(&url).map_err(CliError::from_fetch)?;
+            let parsed_url = fetch::offline_base_url(url.as_deref())
+                .map_err(|e| CliError::runtime("invalid_url", e))?;
             let read_limit = max_input_bytes.checked_add(1).expect("checked above");
             let raw_bytes = match input.as_deref() {
                 None => read_bounded_stdin(read_limit)?,
@@ -1660,7 +1662,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             if json {
                 let payload = ExtractOutput {
-                    url: parsed_url.as_str(),
+                    url: url.is_some().then_some(parsed_url.as_str()),
                     content_type: &content_type,
                     title: doc.title.as_deref(),
                     content: (!metadata_only).then_some(doc.content.as_str()),

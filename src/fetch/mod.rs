@@ -246,6 +246,20 @@ fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolves the optional base URL of offline extraction: a credential-free http/https URL,
+/// or the no-base sentinel that leaves relative links unexpanded when none is given.
+pub fn offline_base_url(raw: Option<&str>) -> std::result::Result<url::Url, String> {
+    let Some(raw) = raw else {
+        return Ok(url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
+            .expect("static offline sentinel URL is valid"));
+    };
+    let parsed = parse_http_url(raw).map_err(|e| format!("invalid 'url': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("'url' must not contain userinfo credentials".to_string());
+    }
+    Ok(parsed)
+}
+
 /// Infer an offline extraction MIME type from a lowercase file extension or URL path.
 pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
     if let Some(mime) = ext.and_then(mime_for_known_extension) {

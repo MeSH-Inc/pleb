@@ -1163,21 +1163,8 @@ async fn call_extract(
         ));
     }
 
-    let url_str = opt_nonempty_str(args, "url")?;
-    let parsed_url = match url_str {
-        Some(raw) => {
-            let parsed = fetch::parse_http_url(&raw)
-                .map_err(|e| RpcError::invalid_params(format!("invalid 'url': {e}")))?;
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                return Err(RpcError::invalid_params(
-                    "'url' must not contain userinfo credentials",
-                ));
-            }
-            parsed
-        }
-        None => url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
-            .expect("static offline sentinel URL is valid"),
-    };
+    let parsed_url = fetch::offline_base_url(opt_nonempty_str(args, "url")?.as_deref())
+        .map_err(RpcError::invalid_params)?;
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
     if matches!(format, OutputFormat::Raw | OutputFormat::Axtree) {

@@ -441,6 +441,15 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
             vec!["--json", "extract", "--url", "ftp://docs.example.com/file"],
             "invalid_url",
         ),
+        (
+            vec![
+                "--json",
+                "extract",
+                "--url",
+                "https://user:pw@docs.example.com/",
+            ],
+            "invalid_url",
+        ),
     ] {
         let out = run_with_stdin(&args, TABBED_HTML.as_bytes(), unwritable_home);
         assert_eq!(
@@ -541,4 +550,25 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
         .as_str()
         .unwrap()
         .contains("Decoded UTF-16 prose."));
+}
+
+#[test]
+fn extract_without_url_keeps_relative_links_and_omits_url_metadata() {
+    let home = ShortTempDir::new();
+    let home = home.path().to_str().unwrap();
+    let html = b"<html><body><main><h1>Guide</h1><p>See the <a href=\"/ref\">reference</a> page.</p></main></body></html>";
+
+    let plain = run_with_stdin(&["extract", "-"], html, home);
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("[reference](/ref)"));
+
+    let json = run_with_stdin(&["--json", "extract", "-"], html, home);
+    assert_eq!(json.status.code(), Some(0));
+    let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(payload.get("url").is_none(), "payload={payload}");
 }
