@@ -354,7 +354,8 @@ fn evidence_action_constraints(properties: &Map<String, Value>) -> Value {
                 if contract.allows_disabled_flag(key) {
                     constraints.insert(key.into(), json!({"const": false}));
                 } else {
-                    forbidden.push(required(key));
+                    // `pleb_evidence` rejects a forbidden key whatever its value, null included.
+                    forbidden.push(json!({"required": [key]}));
                 }
             }
         }

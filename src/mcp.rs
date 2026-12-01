@@ -472,7 +472,7 @@ async fn call_tool(
         ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
         ToolCall::Status => format_mcp_status(budget, build_mcp_status(ctx)),
-        ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, arguments)
+        ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
             .await
             .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
     }
@@ -489,7 +489,7 @@ pub enum ToolCall {
     Crawl(CrawlPlan),
     Map(MapPlan),
     Status,
-    Evidence(EvidenceToolArguments),
+    Evidence(Box<EvidenceToolArguments>),
 }
 
 /// Why a `tools/call` was rejected before any work started; answered with `-32602`.
@@ -537,7 +537,7 @@ pub fn plan_tool_call(
             let evidence: EvidenceToolArguments =
                 parse_group(arguments).map_err(invalid_evidence_arguments)?;
             evidence.validate(arguments)?;
-            return Ok(ToolCall::Evidence(evidence));
+            return Ok(ToolCall::Evidence(Box::new(evidence)));
         }
         _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
     };
