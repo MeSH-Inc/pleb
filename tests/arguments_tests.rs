@@ -203,3 +203,319 @@ fn acquisition_schema_agrees_with_validation() {
         disagreements("pleb_fetch", SchemaOperation::Fetch, &cases),
     );
 }
+
+/// MCP spelling of `message` translated to command-line spelling for `surface`:
+/// `'max_bytes'` becomes `--max-bytes` and `render="cronet"` becomes `--render cronet`.
+fn command_line_spelling(message: &str, surface: pleb::arguments::Surface) -> String {
+    message
+        .split(' ')
+        .map(|word| {
+            let core = word.trim_end_matches([',', ';']);
+            let rest = &word[core.len()..];
+            let identifier = |text: &str| {
+                !text.is_empty()
+                    && text
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            };
+            if let Some(name) = core
+                .strip_prefix('\'')
+                .and_then(|core| core.strip_suffix('\''))
+                .filter(|name| identifier(name))
+            {
+                return format!("{}{rest}", surface.parameter(name));
+            }
+            if let Some((name, value)) = core
+                .split_once("=\"")
+                .and_then(|(name, value)| Some((name, value.strip_suffix('"')?)))
+                .filter(|(name, _)| identifier(name))
+            {
+                return format!("{}{rest}", surface.setting(name, value));
+            }
+            word.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rule sites in the shared validators, counted from source so a new rule needs a case below.
+fn rule_sites() -> usize {
+    let source = |name: &str| {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/arguments")
+                .join(name),
+        )
+        .unwrap()
+    };
+    let document = source("document.rs");
+    // `excluded` is a closure that builds one rule per call.
+    document.matches("ArgumentError::rule(").count() - 1
+        + document.matches("return excluded(").count()
+        + source("fetch.rs").matches("ArgumentError::rule(").count()
+        + source("extract.rs").matches("ArgumentError::rule(").count()
+}
+
+/// Gate 4: every rule the shared validators can raise renders identically on the command
+/// line and over MCP except for parameter spelling.
+#[test]
+fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
+    use clap::Parser;
+    use pleb::arguments::Surface;
+    use pleb::cli::{Cli, Command};
+    use pleb::mcp::ToolCallError;
+
+    let loopback = context();
+    let proxy = ValidationContext {
+        proxy: true,
+        ..loopback
+    };
+    let browser = ValidationContext {
+        cdp_endpoint: Some(CdpEndpoint::Browser),
+        proxy: false,
+    };
+    let unconfigured = ValidationContext::default();
+    let seven_kinds = vec!["diagram"; 7];
+    let seventeen_sections: Vec<String> = (0..17).map(|index| format!("S{index}")).collect();
+    let many_sections: Vec<&str> = seventeen_sections
+        .iter()
+        .flat_map(|section| ["--section", section.as_str()])
+        .collect();
+    let many_kinds: Vec<&str> = seven_kinds
+        .iter()
+        .flat_map(|kind| ["--resource-kind", kind])
+        .collect();
+    let passive = ["--render", "cdp", "--no-navigate"];
+    let cases: Vec<(Vec<&str>, Value, ValidationContext, &str)> = vec![
+        (
+            many_kinds,
+            json!({"resource_kinds": seven_kinds}),
+            loopback,
+            "--resource-kind accepts at most 6 kinds",
+        ),
+        (
+            many_sections,
+            json!({"sections": seventeen_sections}),
+            loopback,
+            "--section accepts at most 16 selectors",
+        ),
+        (
+            vec!["--section", "A", "--section", "B", "--offset", "1"],
+            json!({"sections": ["A", "B"], "offset": 1}),
+            loopback,
+            "--offset cannot be combined with more than one of --section",
+        ),
+        (
+            vec!["--focus", "q", "--format", "html"],
+            json!({"focus": "q", "format": "html"}),
+            loopback,
+            "--focus requires --format markdown or --format text",
+        ),
+        (
+            vec!["--outline", "--format", "text"],
+            json!({"outline": true, "format": "text"}),
+            loopback,
+            "--outline requires --format markdown",
+        ),
+        (
+            vec!["--section", "A", "--format", "text"],
+            json!({"sections": ["A"], "format": "text"}),
+            loopback,
+            "--section requires --format markdown",
+        ),
+        (
+            vec!["--outline", "--focus", "q"],
+            json!({"outline": true, "focus": "q"}),
+            loopback,
+            "--outline cannot be combined with --focus",
+        ),
+        (
+            vec!["--outline", "--section", "A"],
+            json!({"outline": true, "sections": ["A"]}),
+            loopback,
+            "--outline cannot be combined with --section",
+        ),
+        (
+            vec!["--outline", "--offset", "1"],
+            json!({"outline": true, "offset": 1}),
+            loopback,
+            "--outline cannot be combined with --offset",
+        ),
+        (
+            vec!["--section", "A", "--focus", "q"],
+            json!({"sections": ["A"], "focus": "q"}),
+            loopback,
+            "--section cannot be combined with --focus",
+        ),
+        (
+            vec!["--offset", "1", "--focus", "q"],
+            json!({"offset": 1, "focus": "q"}),
+            loopback,
+            "--offset cannot be combined with --focus",
+        ),
+        (
+            [&passive[..], &["--scroll", "1"]].concat(),
+            json!({"render": "cdp", "no_navigate": true, "scroll": 1}),
+            loopback,
+            "--no-navigate is passive and cannot be combined with --scroll",
+        ),
+        (
+            vec!["--render", "cronet", "--scroll", "1"],
+            json!({"render": "cronet", "scroll": 1}),
+            loopback,
+            "--scroll requires a browser renderer and cannot be combined with --render cronet",
+        ),
+        (
+            vec!["--format", "axtree", "--render", "cef"],
+            json!({"format": "axtree", "render": "cef"}),
+            loopback,
+            "--format axtree requires --render auto or --render cdp",
+        ),
+        (
+            vec!["--format", "axtree"],
+            json!({"format": "axtree"}),
+            proxy,
+            "--format axtree cannot be combined with --proxy",
+        ),
+        (
+            vec!["--format", "axtree"],
+            json!({"format": "axtree"}),
+            unconfigured,
+            "--format axtree requires --cdp-url or PLEB_CDP_URL",
+        ),
+        (
+            vec!["--no-navigate"],
+            json!({"no_navigate": true}),
+            loopback,
+            "--no-navigate requires --render cdp",
+        ),
+        (
+            passive.to_vec(),
+            json!({"render": "cdp", "no_navigate": true}),
+            proxy,
+            "--no-navigate cannot be combined with --proxy",
+        ),
+        (
+            passive.to_vec(),
+            json!({"render": "cdp", "no_navigate": true}),
+            browser,
+            "--no-navigate requires --cdp-url or PLEB_CDP_URL set to a ws://<loopback>/devtools/page/<id> endpoint",
+        ),
+        (
+            [&passive[..], &["--source", "negotiate"]].concat(),
+            json!({"render": "cdp", "no_navigate": true, "source": "negotiate"}),
+            loopback,
+            "--no-navigate is passive and cannot be combined with --source negotiate",
+        ),
+        (
+            [&passive[..], &["--robots", "respect"]].concat(),
+            json!({"render": "cdp", "no_navigate": true, "robots": "respect"}),
+            loopback,
+            "--no-navigate is passive and cannot be combined with --robots respect",
+        ),
+        (
+            [&passive[..], &["--stage-resources", "r_01234567"]].concat(),
+            json!({"render": "cdp", "no_navigate": true, "stage_resources": ["r_01234567"]}),
+            loopback,
+            "--no-navigate is passive and cannot be combined with --stage-resources",
+        ),
+        (
+            [&passive[..], &["--resources", "all"]].concat(),
+            json!({"render": "cdp", "no_navigate": true, "resources": "all"}),
+            loopback,
+            "--no-navigate is passive and cannot be combined with --resources all",
+        ),
+    ];
+
+    let mut distinct = std::collections::BTreeSet::new();
+    let mut check = |surfaces: (Surface, Surface),
+                     command_line: pleb::arguments::ArgumentError,
+                     tool: &str,
+                     arguments: &Value,
+                     context: &ValidationContext,
+                     expected: &str| {
+        let Err(ToolCallError::Arguments { surface, error }) =
+            plan_tool_call(tool, arguments.as_object().unwrap(), context)
+        else {
+            panic!("{tool} accepted {arguments}");
+        };
+        assert_eq!(surface, surfaces.1);
+        assert_eq!(error, command_line, "{expected}");
+        let command_line = command_line.render(surfaces.0);
+        let mcp = error.render(surfaces.1);
+        assert_eq!(command_line, expected);
+        assert_ne!(mcp, command_line);
+        assert_eq!(
+            command_line_spelling(&mcp, surfaces.0),
+            command_line,
+            "{mcp}"
+        );
+        distinct.insert(expected.to_owned());
+    };
+
+    for (flags, mut arguments, context, expected) in cases {
+        let navigates = !flags.contains(&"--no-navigate");
+        let line = ["pleb", "fetch"]
+            .into_iter()
+            .chain(flags)
+            .chain(navigates.then_some(URL));
+        let Command::Fetch {
+            arguments: parsed, ..
+        } = Cli::try_parse_from(line).unwrap().command
+        else {
+            unreachable!("fetch parses into Command::Fetch")
+        };
+        if navigates {
+            arguments["url"] = json!(URL);
+        }
+        let error = parsed.validate(&context).unwrap_err();
+        check(
+            (Surface::CliFetch, Surface::McpFetch),
+            error,
+            "pleb_fetch",
+            &arguments,
+            &context,
+            expected,
+        );
+    }
+
+    let extract_cases = [
+        (
+            vec!["--url", "https://user:secret@example.com/"],
+            json!({"content": "# A", "url": "https://user:secret@example.com/"}),
+            "--url must not contain userinfo credentials",
+        ),
+        (
+            vec!["--outline", "--offset", "1"],
+            json!({"content": "# A", "outline": true, "offset": 1}),
+            "--outline cannot be combined with --offset",
+        ),
+    ];
+    for (flags, arguments, expected) in extract_cases {
+        let line = ["pleb", "extract"].into_iter().chain(flags);
+        let Command::Extract {
+            arguments: parsed, ..
+        } = Cli::try_parse_from(line).unwrap().command
+        else {
+            unreachable!("extract parses into Command::Extract")
+        };
+        let error = parsed.validate().unwrap_err();
+        check(
+            (Surface::CliExtract, Surface::McpExtract),
+            error,
+            "pleb_extract",
+            &arguments,
+            &loopback,
+            expected,
+        );
+    }
+
+    // One message per rule site, and four for the passive-attach conflicts; the extract
+    // projection case repeats a fetch message on the extract surfaces.
+    assert_eq!(
+        rule_sites(),
+        21,
+        "a shared rule was added or removed; cover it here"
+    );
+    assert_eq!(distinct.len(), rule_sites() + 3);
+}

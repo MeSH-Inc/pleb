@@ -526,68 +526,6 @@ fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
 }
 
 #[test]
-fn shared_rules_differ_across_surfaces_only_in_parameter_spelling() {
-    let state = TempStateDir::new();
-    let cases = [
-        (
-            vec!["fetch", "--no-navigate", "--scroll", "1"],
-            "pleb_fetch",
-            json!({"no_navigate": true, "scroll": 1}),
-            "--no-navigate is passive and cannot be combined with --scroll",
-            [("--no-navigate", "'no_navigate'"), ("--scroll", "'scroll'")],
-        ),
-        (
-            vec![
-                "extract",
-                "--section",
-                "A",
-                "--section",
-                "B",
-                "--offset",
-                "1",
-            ],
-            "pleb_extract",
-            json!({"content": "# A", "sections": ["A", "B"], "offset": 1}),
-            "--offset cannot be combined with more than one of --section",
-            [("--offset", "'offset'"), ("--section", "'sections'")],
-        ),
-    ];
-    let responses = mcp_exchange(
-        state.path(),
-        cases
-            .iter()
-            .enumerate()
-            .map(|(id, (_, tool, arguments, _, _))| {
-                (
-                    id,
-                    "tools/call",
-                    json!({"name": tool, "arguments": arguments}),
-                )
-            }),
-    );
-    for ((command_line, _, _, expected, spellings), response) in cases.iter().zip(&responses) {
-        let output = pleb(state.path())
-            .arg("--json")
-            .env("PLEB_NO_DAEMON", "1")
-            .args(command_line)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-        assert_eq!(error["kind"], "invalid_input");
-        assert_eq!(error["error"], *expected);
-        let mcp_spelling = spellings
-            .iter()
-            .fold(expected.to_string(), |message, (flag, parameter)| {
-                message.replace(flag, parameter)
-            });
-        assert_eq!(response["error"]["code"], -32602, "{response}");
-        assert_eq!(response["error"]["message"], mcp_spelling);
-    }
-}
-
-#[test]
 fn out_of_range_counts_are_rejected_on_both_surfaces() {
     let state = TempStateDir::new();
     let cases = [
