@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod common;
+
+use common::TempStateDir;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::daemon::{
     daemon_http_get, daemon_http_get_with_executable, daemon_ping, daemon_stop, lock_path,
@@ -14,35 +17,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Notify;
-
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempStateDir(PathBuf);
-
-impl TempStateDir {
-    fn new() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn to_path_buf(&self) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn wait_for_ping(dir: &Path) -> pleb::daemon::DaemonStatus {
     for _ in 0..80 {
@@ -127,7 +101,7 @@ async fn spawn_daemon_test_server() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
 async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
     let (base, _active_slow, slow_started) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
 
@@ -137,7 +111,7 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
     assert_eq!(init_status.build_id, BUILD_ID);
 
     // Launch a slow HttpGet in the background and wait for it to reach the server.
-    let dir_slow = dir.to_path_buf();
+    let dir_slow = dir.path().to_path_buf();
     let slow_url = format!("{base}/slow");
     let slow_task = tokio::spawn(async move {
         daemon_http_get(
@@ -210,7 +184,7 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
 
     // --no-daemon refuses to run against a state_dir owned by a live daemon.
     let no_daemon_err = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir.to_path_buf(),
+        state_dir: dir.path().to_path_buf(),
         use_daemon: false,
         ..Default::default()
     })
@@ -240,7 +214,7 @@ async fn daemon_proxy_partitioning_stop_restart_idle_and_legacy_cleanup() {
     std::fs::write(&legacy_sock, b"").unwrap();
     std::fs::write(&legacy_lock, b"").unwrap();
 
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let _ = wait_for_ping(dir.path()).await;
@@ -286,7 +260,7 @@ async fn daemon_proxy_partitioning_stop_restart_idle_and_legacy_cleanup() {
     assert!(daemon_stop(dir.path()).await.unwrap());
     let _ = handle.await;
 
-    let dir_idle = dir.to_path_buf();
+    let dir_idle = dir.path().to_path_buf();
     let handle2 =
         tokio::spawn(async move { run_daemon(dir_idle, Duration::from_millis(250), false).await });
     let _ = wait_for_ping(dir.path()).await;
@@ -391,13 +365,13 @@ fn resolve_daemon_executable_rejects_cargo_test_runner_and_accepts_override() {
 #[tokio::test]
 async fn run_daemon_exits_immediately_when_live_daemon_responds_to_ping() {
     let dir = TempStateDir::new();
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let _ = wait_for_ping(dir.path()).await;
 
     let started = Instant::now();
-    run_daemon(dir.to_path_buf(), Duration::from_secs(30), false)
+    run_daemon(dir.path().to_path_buf(), Duration::from_secs(30), false)
         .await
         .expect("second concurrent run_daemon should exit cleanly");
     assert!(
@@ -677,7 +651,7 @@ async fn transport_captures_multiple_link_headers_and_accept_markdown_direct_and
 
     // Daemon-backed TransportClient over daemon.sock
     let daemon_dir = TempStateDir::new();
-    let daemon_dir_clone = daemon_dir.to_path_buf();
+    let daemon_dir_clone = daemon_dir.path().to_path_buf();
     let handle =
         tokio::spawn(
             async move { run_daemon(daemon_dir_clone, Duration::from_secs(30), false).await },
@@ -685,7 +659,7 @@ async fn transport_captures_multiple_link_headers_and_accept_markdown_direct_and
     let _ = wait_for_ping(daemon_dir.path()).await;
 
     let daemon_client = TransportClient::new_daemon(
-        daemon_dir.to_path_buf(),
+        daemon_dir.path().to_path_buf(),
         None,
         Duration::from_secs(5),
         Duration::from_secs(30),
@@ -844,7 +818,7 @@ async fn adversarial_accept_markdown_no_sticky_leak_and_absent_link_is_none() {
 
     // Daemon client: same non-sticky invariant across pooled daemon.sock slot
     let daemon_dir = TempStateDir::new();
-    let daemon_dir_clone = daemon_dir.to_path_buf();
+    let daemon_dir_clone = daemon_dir.path().to_path_buf();
     let handle =
         tokio::spawn(
             async move { run_daemon(daemon_dir_clone, Duration::from_secs(30), false).await },
@@ -852,7 +826,7 @@ async fn adversarial_accept_markdown_no_sticky_leak_and_absent_link_is_none() {
     let _ = wait_for_ping(daemon_dir.path()).await;
 
     let daemon_client = TransportClient::new_daemon(
-        daemon_dir.to_path_buf(),
+        daemon_dir.path().to_path_buf(),
         None,
         Duration::from_secs(5),
         Duration::from_secs(30),
@@ -1018,7 +992,7 @@ async fn transport_subresource_headers_and_referer_direct_and_daemon() {
 
     // Daemon-backed TransportClient over daemon.sock (PROTOCOL_VERSION == 5)
     let daemon_dir = TempStateDir::new();
-    let daemon_dir_clone = daemon_dir.to_path_buf();
+    let daemon_dir_clone = daemon_dir.path().to_path_buf();
     let handle =
         tokio::spawn(
             async move { run_daemon(daemon_dir_clone, Duration::from_secs(30), false).await },
@@ -1026,7 +1000,7 @@ async fn transport_subresource_headers_and_referer_direct_and_daemon() {
     let _ = wait_for_ping(daemon_dir.path()).await;
 
     let daemon_client = TransportClient::new_daemon(
-        daemon_dir.to_path_buf(),
+        daemon_dir.path().to_path_buf(),
         None,
         Duration::from_secs(5),
         Duration::from_secs(30),
@@ -1166,7 +1140,7 @@ async fn daemon_rejects_version_mismatch_before_executing_upstream_http_request(
     });
 
     let dir = TempStateDir::new();
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let _ = wait_for_ping(dir.path()).await;
@@ -1251,13 +1225,13 @@ for raw in sys.stdin:
     std::fs::write(&renderer_bin, script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let _ = wait_for_ping(dir.path()).await;
 
     // Launch slow CEF render and wait until the renderer child has received it.
-    let slow_dir = dir.to_path_buf();
+    let slow_dir = dir.path().to_path_buf();
     let slow_task = tokio::spawn(async move {
         daemon_cef_render(
             &slow_dir,
@@ -1373,14 +1347,14 @@ async fn daemon_v4_round_trips_web_bot_auth_and_disable_redirects() {
     });
 
     let dir = TempStateDir::new();
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let status = wait_for_ping(dir.path()).await;
     assert_eq!(status.protocol_version, 6);
 
     let client = TransportClient::new_daemon(
-        dir.to_path_buf(),
+        dir.path().to_path_buf(),
         None,
         Duration::from_secs(5),
         Duration::from_secs(30),
@@ -1478,7 +1452,7 @@ for raw in sys.stdin:
     std::fs::write(&renderer_bin, script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let dir_clone = dir.to_path_buf();
+    let dir_clone = dir.path().to_path_buf();
     let handle =
         tokio::spawn(async move { run_daemon(dir_clone, Duration::from_secs(30), false).await });
     let status = wait_for_ping(dir.path()).await;

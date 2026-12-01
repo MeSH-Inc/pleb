@@ -1,3 +1,6 @@
+mod common;
+
+use common::TempStateDir;
 use pleb::arguments::SearchLimit;
 use pleb::auth::{
     remove_credential, resolve_credential, set_credential, CredentialProvider, CredentialSource,
@@ -8,9 +11,8 @@ use pleb::search::{
     civil_from_days, days_from_civil, parse_retry_after, provider_health_summary,
     search_with_endpoints, ProviderEndpoints, SearchMode, SearchOptions, SearchProvider,
 };
-use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,7 +21,6 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
 static ENV_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
-static ADV_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct EnvGuard {
     _lock: AsyncMutexGuard<'static, ()>,
@@ -94,33 +95,6 @@ impl Drop for SearchEnvGuard {
     }
 }
 
-struct TempStateDir {
-    path: PathBuf,
-}
-
-impl TempStateDir {
-    fn new() -> Self {
-        let pid = std::process::id();
-        let seq = ADV_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/pleb-t-adv-{pid}-{seq}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp state dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700 temp state dir");
-        }
-        Self { path }
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn adversarial_auth_rejects_insecure_modes_and_symlinks_across_all_ops() {
@@ -128,27 +102,27 @@ fn adversarial_auth_rejects_insecure_modes_and_symlinks_across_all_ops() {
 
     let _env = EnvGuard::new(&[("BRAVE_API_KEY", None), ("TAVILY_API_KEY", None)]);
     let dir = TempStateDir::new();
-    let creds_path = dir.path.join("credentials.json");
+    let creds_path = dir.path().join("credentials.json");
 
     // Any group/other bit (0o644, 0o640, 0o604) must fail loudly on read, set, and remove.
     for mode in [0o644u32, 0o640, 0o604] {
         std::fs::write(&creds_path, r#"{"brave":"secret-mode-test"}"#).unwrap();
         std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(mode)).unwrap();
 
-        let err = resolve_credential(&dir.path, CredentialProvider::Brave).unwrap_err();
+        let err = resolve_credential(dir.path(), CredentialProvider::Brave).unwrap_err();
         assert!(
             !err.to_string().contains("secret-mode-test"),
             "error must not echo secret: {err}"
         );
         assert!(set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Tavily,
             "tavily-new",
             CredentialStorage::File
         )
         .is_err());
         assert!(remove_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Brave,
             CredentialStorage::File
         )
@@ -156,15 +130,15 @@ fn adversarial_auth_rejects_insecure_modes_and_symlinks_across_all_ops() {
     }
 
     // Symlink credentials.json must fail via O_NOFOLLOW even if target is 0o600.
-    let target = dir.path.join("real.json");
+    let target = dir.path().join("real.json");
     std::fs::write(&target, r#"{"brave":"symlink-secret"}"#).unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::remove_file(&creds_path).unwrap();
     symlink(&target, &creds_path).unwrap();
 
-    assert!(resolve_credential(&dir.path, CredentialProvider::Brave).is_err());
+    assert!(resolve_credential(dir.path(), CredentialProvider::Brave).is_err());
     assert!(remove_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         CredentialStorage::File
     )
@@ -172,11 +146,11 @@ fn adversarial_auth_rejects_insecure_modes_and_symlinks_across_all_ops() {
 
     // Symlink credentials.lock must also be rejected via O_NOFOLLOW.
     std::fs::remove_file(&creds_path).unwrap();
-    let lock_path = dir.path.join("credentials.lock");
+    let lock_path = dir.path().join("credentials.lock");
     let _ = std::fs::remove_file(&lock_path);
     symlink(&target, &lock_path).unwrap();
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         "after-symlink-lock",
         CredentialStorage::File
@@ -205,10 +179,10 @@ fn adversarial_auth_whitespace_env_falls_through_and_concurrent_writes_preserve_
 
     std::thread::scope(|s| {
         for (provider, value) in providers {
-            let path = dir.path.clone();
+            let path = dir.path();
             s.spawn(move || {
                 let source =
-                    set_credential(&path, provider, value, CredentialStorage::File).unwrap();
+                    set_credential(path, provider, value, CredentialStorage::File).unwrap();
                 assert_eq!(source, CredentialSource::File);
             });
         }
@@ -216,7 +190,7 @@ fn adversarial_auth_whitespace_env_falls_through_and_concurrent_writes_preserve_
 
     // Whitespace-only BRAVE_API_KEY must fall through to File tier.
     for (provider, expected) in providers {
-        let resolved = resolve_credential(&dir.path, provider)
+        let resolved = resolve_credential(dir.path(), provider)
             .unwrap()
             .expect("provider must be preserved across concurrent writes");
         assert_eq!(resolved.source, CredentialSource::File);
@@ -230,21 +204,21 @@ fn adversarial_session_clear_preserves_credentials_and_lock_files() {
     let dir = TempStateDir::new();
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Tavily,
         "tavily-survives-clear",
         CredentialStorage::File,
     )
     .unwrap();
 
-    let creds_path = dir.path.join("credentials.json");
-    let lock_path = dir.path.join("credentials.lock");
-    let rules_path = dir.path.join("site-rules.json");
-    let search_state_path = dir.path.join("search-state.json");
+    let creds_path = dir.path().join("credentials.json");
+    let lock_path = dir.path().join("credentials.lock");
+    let rules_path = dir.path().join("site-rules.json");
+    let search_state_path = dir.path().join("search-state.json");
     std::fs::write(&rules_path, "{}").unwrap();
     std::fs::write(&search_state_path, r#"{"tavily":{"month_requests":7}}"#).unwrap();
 
-    clear_state_dir(&dir.path).unwrap();
+    clear_state_dir(dir.path()).unwrap();
 
     assert!(creds_path.exists(), "credentials.json must survive clear");
     assert!(lock_path.exists(), "credentials.lock must survive clear");
@@ -254,7 +228,7 @@ fn adversarial_session_clear_preserves_credentials_and_lock_files() {
         "search-state.json must be removed by clear"
     );
 
-    let resolved = resolve_credential(&dir.path, CredentialProvider::Tavily)
+    let resolved = resolve_credential(dir.path(), CredentialProvider::Tavily)
         .unwrap()
         .expect("credential must still resolve after clear");
     assert_eq!(resolved.value.as_str(), "tavily-survives-clear");
@@ -274,7 +248,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_NO_HOME_CEF", "1")
         .args(["--state-dir"])
-        .arg(&state_dir.path)
+        .arg(state_dir.path())
         .args(["auth", "set", "brave", brave_secret])
         .output()
         .await
@@ -296,7 +270,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
             .env_remove("SERPER_API_KEY")
             .env_remove("EXA_API_KEY")
             .args(["--state-dir"])
-            .arg(&state_dir.path)
+            .arg(state_dir.path())
             .args(&args)
             .output()
             .await
@@ -329,7 +303,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
         .env("PLEB_NO_KEYCHAIN", "1")
         .env("PLEB_NO_HOME_CEF", "1")
         .args(["--state-dir"])
-        .arg(&state_dir.path)
+        .arg(state_dir.path())
         .args([
             "--verbose",
             "--json",
@@ -454,7 +428,7 @@ async fn adversarial_concurrent_brave_burst_spills_over_atomically_to_tavily() {
     };
 
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir.path.clone(),
+        state_dir: dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
         use_daemon: false,
         ..RuntimeConfig::default()
@@ -529,7 +503,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         ..ProviderEndpoints::default()
     };
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: dir.path.clone(),
+        state_dir: dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
         use_daemon: false,
         ..RuntimeConfig::default()
@@ -560,7 +534,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
     assert_eq!(resp.results[1].url, "https://tie-a.example/page");
     assert_eq!(resp.results[2].url, "https://tie-z.example/page");
 
-    let health = provider_health_summary(&dir.path).unwrap();
+    let health = provider_health_summary(dir.path()).unwrap();
     let serper_health = health.get("serper").expect("serper health entry recorded");
     assert_eq!(serper_health.last_error_status, Some(503));
     assert!(serper_health.cooldown_until_epoch_secs > 0);

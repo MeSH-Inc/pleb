@@ -1,7 +1,10 @@
+mod common;
+
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
+use common::TempStateDir;
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage, SecretString};
 use pleb::daemon::protocol::{read_bounded_line, write_frame, DaemonRequest, DaemonResponseHeader};
 use pleb::daemon::{run_daemon, socket_path, PROTOCOL_VERSION};
@@ -17,43 +20,15 @@ use pleb::transport::{
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use url::Url;
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct TempStateDir {
-    path: PathBuf,
-}
-
-impl TempStateDir {
-    fn new() -> Self {
-        let pid = std::process::id();
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/pleb-t-wba-{pid}-{seq}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp state dir");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod 0700 temp state dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 struct EnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,

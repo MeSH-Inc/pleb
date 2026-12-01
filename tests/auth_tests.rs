@@ -1,3 +1,6 @@
+mod common;
+
+use common::TempStateDir;
 use pleb::auth::{
     all_credential_statuses, init_web_bot_auth, remove_credential, resolve_agent_identity_status,
     resolve_cdp_access_status, resolve_credential, set_credential, CredentialProvider,
@@ -5,11 +8,9 @@ use pleb::auth::{
 };
 use pleb::context::{clear_state_dir, ensure_private_dir};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
@@ -45,33 +46,6 @@ impl Drop for EnvGuard {
     }
 }
 
-struct TempStateDir {
-    path: PathBuf,
-}
-
-impl TempStateDir {
-    fn new() -> Self {
-        let pid = std::process::id();
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/pleb-t-{pid}-{seq}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp state dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700 temp state dir");
-        }
-        Self { path }
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 #[test]
 fn env_takes_precedence_over_file_and_remove_is_idempotent() {
     let dir = TempStateDir::new();
@@ -84,12 +58,12 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
             ("SEARXNG_URL", None),
         ]);
 
-        assert!(resolve_credential(&dir.path, CredentialProvider::Brave)
+        assert!(resolve_credential(dir.path(), CredentialProvider::Brave)
             .unwrap()
             .is_none());
 
         let stored = set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Brave,
             "  brave-file-secret \n",
             CredentialStorage::Auto,
@@ -97,13 +71,13 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
         .unwrap();
         assert_eq!(stored, CredentialSource::File);
 
-        let resolved = resolve_credential(&dir.path, CredentialProvider::Brave)
+        let resolved = resolve_credential(dir.path(), CredentialProvider::Brave)
             .unwrap()
             .expect("file credential should resolve");
         assert_eq!(resolved.source, CredentialSource::File);
         assert_eq!(resolved.value.as_str(), "brave-file-secret");
 
-        let statuses = all_credential_statuses(&dir.path).unwrap();
+        let statuses = all_credential_statuses(dir.path()).unwrap();
         let brave_status = statuses
             .iter()
             .find(|s| s.provider == CredentialProvider::Brave)
@@ -114,7 +88,7 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
 
     {
         let _env = EnvGuard::new(&[("BRAVE_API_KEY", Some("brave-env-override"))]);
-        let resolved = resolve_credential(&dir.path, CredentialProvider::Brave)
+        let resolved = resolve_credential(dir.path(), CredentialProvider::Brave)
             .unwrap()
             .expect("env credential should resolve");
         assert_eq!(resolved.source, CredentialSource::Environment);
@@ -124,7 +98,7 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
     {
         let _env = EnvGuard::new(&[("BRAVE_API_KEY", None)]);
         let removed_first = remove_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Brave,
             CredentialStorage::Auto,
         )
@@ -132,14 +106,14 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
         assert_eq!(removed_first, vec![CredentialSource::File]);
 
         let removed_second = remove_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Brave,
             CredentialStorage::Auto,
         )
         .unwrap();
         assert!(removed_second.is_empty());
 
-        assert!(resolve_credential(&dir.path, CredentialProvider::Brave)
+        assert!(resolve_credential(dir.path(), CredentialProvider::Brave)
             .unwrap()
             .is_none());
     }
@@ -154,17 +128,17 @@ fn rejects_loose_permissions_and_symlinks() {
     let dir = TempStateDir::new();
 
     // 0o644 credentials.json must be rejected.
-    let creds_path = dir.path.join("credentials.json");
+    let creds_path = dir.path().join("credentials.json");
     std::fs::write(&creds_path, r#"{"brave":"secret-123"}"#).unwrap();
     std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-    let err = resolve_credential(&dir.path, CredentialProvider::Brave).unwrap_err();
+    let err = resolve_credential(dir.path(), CredentialProvider::Brave).unwrap_err();
     assert!(
         err.to_string().contains("insecure permissions"),
         "unexpected error: {err}"
     );
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Tavily,
         "tavily-secret",
         CredentialStorage::File
@@ -172,15 +146,15 @@ fn rejects_loose_permissions_and_symlinks() {
     .is_err());
 
     // Symlink credentials.json must be rejected via O_NOFOLLOW.
-    let target = dir.path.join("real-creds.json");
+    let target = dir.path().join("real-creds.json");
     std::fs::write(&target, r#"{"brave":"secret-123"}"#).unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::remove_file(&creds_path).unwrap();
     symlink(&target, &creds_path).unwrap();
 
-    assert!(resolve_credential(&dir.path, CredentialProvider::Brave).is_err());
+    assert!(resolve_credential(dir.path(), CredentialProvider::Brave).is_err());
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         "new-secret",
         CredentialStorage::File
@@ -188,9 +162,9 @@ fn rejects_loose_permissions_and_symlinks() {
     .is_err());
 
     // Symlink state_dir must be rejected by ensure_private_dir.
-    let symlink_state_dir = PathBuf::from(format!("{}-link", dir.path.display()));
+    let symlink_state_dir = PathBuf::from(format!("{}-link", dir.path().display()));
     let _ = std::fs::remove_file(&symlink_state_dir);
-    symlink(&dir.path, &symlink_state_dir).unwrap();
+    symlink(dir.path(), &symlink_state_dir).unwrap();
     let dir_err = ensure_private_dir(&symlink_state_dir).unwrap_err();
     let _ = std::fs::remove_file(&symlink_state_dir);
     assert!(
@@ -203,7 +177,7 @@ fn rejects_loose_permissions_and_symlinks() {
 fn rejects_corrupt_json_without_overwriting() {
     let _env = EnvGuard::new(&[("BRAVE_API_KEY", None)]);
     let dir = TempStateDir::new();
-    let creds_path = dir.path.join("credentials.json");
+    let creds_path = dir.path().join("credentials.json");
     let corrupt_contents = "{not valid json";
     std::fs::write(&creds_path, corrupt_contents).unwrap();
     #[cfg(unix)]
@@ -212,16 +186,16 @@ fn rejects_corrupt_json_without_overwriting() {
         std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    assert!(resolve_credential(&dir.path, CredentialProvider::Brave).is_err());
+    assert!(resolve_credential(dir.path(), CredentialProvider::Brave).is_err());
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         "valid-secret",
         CredentialStorage::File
     )
     .is_err());
     assert!(remove_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         CredentialStorage::File
     )
@@ -248,7 +222,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
         "non-ascii-é",
     ] {
         let err = set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Brave,
             bad_secret,
             CredentialStorage::File,
@@ -264,7 +238,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
 
     let too_long = "a".repeat(MAX_SECRET_BYTES + 1);
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         &too_long,
         CredentialStorage::File
@@ -273,7 +247,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
 
     let max_ok = "a".repeat(MAX_SECRET_BYTES);
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         &max_ok,
         CredentialStorage::File
@@ -290,7 +264,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
         "not-a-url",
     ] {
         let err = set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::Searxng,
             bad_url,
             CredentialStorage::File,
@@ -305,7 +279,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
     }
 
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Searxng,
         "http://127.0.0.1:8888",
         CredentialStorage::File
@@ -315,7 +289,7 @@ fn validates_secrets_and_searxng_urls_without_echoing_values() {
     // Env SEARXNG_URL is also validated at resolve_credential.
     drop(_env);
     let _env_bad_searx = EnvGuard::new(&[("SEARXNG_URL", Some("http://user:pass@127.0.0.1:8888"))]);
-    let err = resolve_credential(&dir.path, CredentialProvider::Searxng).unwrap_err();
+    let err = resolve_credential(dir.path(), CredentialProvider::Searxng).unwrap_err();
     assert!(!err.to_string().contains("pass"));
 }
 
@@ -342,7 +316,7 @@ fn no_keychain_env_rejects_explicit_keychain_storage() {
     let dir = TempStateDir::new();
 
     let set_err = set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Exa,
         "exa-secret",
         CredentialStorage::Keychain,
@@ -355,7 +329,7 @@ fn no_keychain_env_rejects_explicit_keychain_storage() {
     );
 
     let rm_err = remove_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Exa,
         CredentialStorage::Keychain,
     )
@@ -373,19 +347,19 @@ fn clear_state_dir_preserves_credentials_and_clears_search_state() {
     let dir = TempStateDir::new();
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::Brave,
         "keep-this-secret",
         CredentialStorage::File,
     )
     .unwrap();
 
-    let creds_path = dir.path.join("credentials.json");
-    let vault_path = dir.path.join("credentials.enc");
-    let creds_lock_path = dir.path.join("credentials.lock");
-    let site_rules_path = dir.path.join("site-rules.json");
-    let search_state_path = dir.path.join("search-state.json");
-    let site_cache_path = dir.path.join("site-cache.json");
+    let creds_path = dir.path().join("credentials.json");
+    let vault_path = dir.path().join("credentials.enc");
+    let creds_lock_path = dir.path().join("credentials.lock");
+    let site_rules_path = dir.path().join("site-rules.json");
+    let search_state_path = dir.path().join("search-state.json");
+    let site_cache_path = dir.path().join("site-cache.json");
 
     let creds_before = std::fs::read_to_string(&creds_path).unwrap();
     assert!(creds_lock_path.exists());
@@ -399,14 +373,14 @@ fn clear_state_dir_preserves_credentials_and_clears_search_state() {
     std::fs::write(&site_rules_path, r#"{"rules":[]}"#).unwrap();
     std::fs::write(&search_state_path, r#"{"brave":{"month_requests":5}}"#).unwrap();
     std::fs::write(&site_cache_path, r#"{}"#).unwrap();
-    std::fs::create_dir_all(dir.path.join("data")).unwrap();
-    std::fs::write(dir.path.join("data/cookies"), b"abc").unwrap();
-    std::fs::create_dir_all(dir.path.join("cef-cache")).unwrap();
-    std::fs::write(dir.path.join("cef-cache/item"), b"def").unwrap();
-    std::fs::create_dir_all(dir.path.join("artifacts")).unwrap();
-    std::fs::write(dir.path.join("artifacts/file.bin"), b"ghi").unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/cookies"), b"abc").unwrap();
+    std::fs::create_dir_all(dir.path().join("cef-cache")).unwrap();
+    std::fs::write(dir.path().join("cef-cache/item"), b"def").unwrap();
+    std::fs::create_dir_all(dir.path().join("artifacts")).unwrap();
+    std::fs::write(dir.path().join("artifacts/file.bin"), b"ghi").unwrap();
 
-    clear_state_dir(&dir.path).unwrap();
+    clear_state_dir(dir.path()).unwrap();
 
     // Preserved files
     assert!(creds_path.exists(), "credentials.json must be preserved");
@@ -439,12 +413,12 @@ fn clear_state_dir_preserves_credentials_and_clears_search_state() {
         "search-state.json must be cleared"
     );
     assert!(!site_cache_path.exists(), "site-cache.json must be cleared");
-    assert!(!dir.path.join("cef-cache").exists());
-    assert!(!dir.path.join("artifacts").exists());
-    assert!(dir.path.join("data").is_dir());
-    assert!(!dir.path.join("data/cookies").exists());
+    assert!(!dir.path().join("cef-cache").exists());
+    assert!(!dir.path().join("artifacts").exists());
+    assert!(dir.path().join("data").is_dir());
+    assert!(!dir.path().join("data/cookies").exists());
 
-    let resolved = resolve_credential(&dir.path, CredentialProvider::Brave)
+    let resolved = resolve_credential(dir.path(), CredentialProvider::Brave)
         .unwrap()
         .expect("credential should still resolve after clear_state_dir");
     assert_eq!(resolved.value.as_str(), "keep-this-secret");
@@ -466,7 +440,7 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
         "\n  {{\n\t\"kty\": \"OKP\",\n\t\"kid\": \"ignored-kid\",\n\t\"x\": \"{x_b64}\",\n\t\"crv\": \"Ed25519\",\n\t\"d\": \"{d_b64}\"\n  }}\r\n"
     );
     let stored = set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::WebBotAuthJwk,
         &pretty_jwk,
         CredentialStorage::File,
@@ -476,13 +450,13 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
 
     let expected_canonical =
         format!(r#"{{"crv":"Ed25519","d":"{d_b64}","kty":"OKP","x":"{x_b64}"}}"#);
-    let resolved = resolve_credential(&dir.path, CredentialProvider::WebBotAuthJwk)
+    let resolved = resolve_credential(dir.path(), CredentialProvider::WebBotAuthJwk)
         .unwrap()
         .expect("jwk should resolve");
     assert_eq!(resolved.value.as_str(), expected_canonical);
 
     // Verify credentials.json persisted canonical single-line JSON (without pretty newlines/kid).
-    let raw_file = std::fs::read_to_string(dir.path.join("credentials.json")).unwrap();
+    let raw_file = std::fs::read_to_string(dir.path().join("credentials.json")).unwrap();
     let parsed_map: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&raw_file).unwrap();
     assert_eq!(
@@ -506,7 +480,7 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
     ];
     for bad in bad_jwks {
         let err = set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::WebBotAuthJwk,
             bad,
             CredentialStorage::File,
@@ -526,7 +500,7 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
     }
 
     // Status reporting: partial (only JWK), then complete, then disabled flag, then corrupt env.
-    let partial = resolve_agent_identity_status(&dir.path, false);
+    let partial = resolve_agent_identity_status(dir.path(), false);
     assert!(partial.web_bot_auth_enabled);
     assert!(partial.jwk_configured);
     assert_eq!(partial.jwk_source, Some(CredentialSource::File));
@@ -535,20 +509,20 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
     assert!(partial.status_error.is_some());
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::WebBotAuthAgent,
         "https://agent.example.com",
         CredentialStorage::File,
     )
     .unwrap();
-    let ready = resolve_agent_identity_status(&dir.path, false);
+    let ready = resolve_agent_identity_status(dir.path(), false);
     assert!(ready.web_bot_auth_enabled);
     assert!(ready.jwk_configured);
     assert!(ready.agent_configured);
     assert_eq!(ready.keyid.as_deref(), Some(thumbprint));
     assert_eq!(ready.status_error, None);
 
-    let disabled = resolve_agent_identity_status(&dir.path, true);
+    let disabled = resolve_agent_identity_status(dir.path(), true);
     assert!(!disabled.web_bot_auth_enabled);
     assert_eq!(disabled.keyid.as_deref(), Some(thumbprint));
 
@@ -558,7 +532,7 @@ fn web_bot_auth_jwk_canonicalizes_pretty_json_and_never_leaks_secrets_on_error()
         "PLEB_WEB_BOT_AUTH_JWK",
         Some(r#"{"kty":"OKP","crv":"Ed25519","d":"secret-leak-guard","x":"bad"}"#),
     )]);
-    let corrupt_status = resolve_agent_identity_status(&dir.path, false);
+    let corrupt_status = resolve_agent_identity_status(dir.path(), false);
     let err_msg = corrupt_status
         .status_error
         .expect("corrupt env JWK must populate status_error");
@@ -593,7 +567,7 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
         &format!("https://agent.example.com/{}", "a".repeat(500)),
     ] {
         let err = set_credential(
-            &dir.path,
+            dir.path(),
             CredentialProvider::WebBotAuthAgent,
             bad_agent,
             CredentialStorage::File,
@@ -603,7 +577,7 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     }
 
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::WebBotAuthAgent,
         "https://agent.example.com/.well-known/http-message-signatures-directory",
         CredentialStorage::File,
@@ -636,7 +610,7 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     ] {
         assert!(
             set_credential(
-                &dir.path,
+                dir.path(),
                 CredentialProvider::CdpAccessHost,
                 bad_host,
                 CredentialStorage::File,
@@ -647,14 +621,14 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     }
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessHost,
         "Worker.Example.COM:8443",
         CredentialStorage::File,
     )
     .unwrap();
     assert_eq!(
-        resolve_credential(&dir.path, CredentialProvider::CdpAccessHost)
+        resolve_credential(dir.path(), CredentialProvider::CdpAccessHost)
             .unwrap()
             .unwrap()
             .value
@@ -663,14 +637,14 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     );
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessHost,
         "2001:4860:4860::8888",
         CredentialStorage::File,
     )
     .unwrap();
     assert_eq!(
-        resolve_credential(&dir.path, CredentialProvider::CdpAccessHost)
+        resolve_credential(dir.path(), CredentialProvider::CdpAccessHost)
             .unwrap()
             .unwrap()
             .value
@@ -679,7 +653,7 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     );
 
     // Partial CDP Access tuple surfaces status_error without marking configured.
-    let partial = resolve_cdp_access_status(&dir.path);
+    let partial = resolve_cdp_access_status(dir.path());
     assert!(!partial.configured);
     assert!(partial.host_configured);
     assert_eq!(partial.host_source, Some(CredentialSource::File));
@@ -691,14 +665,14 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
 
     // Internal whitespace rejected on client id & client secret.
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessClientId,
         "bad id",
         CredentialStorage::File,
     )
     .is_err());
     assert!(set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessClientSecret,
         "bad\tsecret",
         CredentialStorage::File,
@@ -706,20 +680,20 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
     .is_err());
 
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessClientId,
         "cid-123.access",
         CredentialStorage::File,
     )
     .unwrap();
     set_credential(
-        &dir.path,
+        dir.path(),
         CredentialProvider::CdpAccessClientSecret,
         "csec-456",
         CredentialStorage::File,
     )
     .unwrap();
-    let complete = resolve_cdp_access_status(&dir.path);
+    let complete = resolve_cdp_access_status(dir.path());
     assert!(complete.configured);
     assert!(complete.client_id_configured);
     assert!(complete.client_secret_configured);
@@ -748,7 +722,7 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
     ]);
 
     let first = init_web_bot_auth(
-        &dir.path,
+        dir.path(),
         "https://agent.example.com/",
         CredentialStorage::File,
         false,
@@ -771,7 +745,7 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
         "public init result must never include private d parameter: {serialized}"
     );
 
-    let signer = pleb::transport::web_bot_auth::WebBotAuthSigner::from_state_dir(&dir.path)
+    let signer = pleb::transport::web_bot_auth::WebBotAuthSigner::from_state_dir(dir.path())
         .unwrap()
         .expect("signer should load initialized credentials");
     assert_eq!(signer.key_id(), first.keyid);
@@ -779,7 +753,7 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
 
     // Re-running without --force must fail instead of overwriting keys silently.
     assert!(init_web_bot_auth(
-        &dir.path,
+        dir.path(),
         "https://agent.example.com",
         CredentialStorage::File,
         false,
@@ -788,7 +762,7 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
 
     // Re-running with --force rotates to a new keypair.
     let rotated = init_web_bot_auth(
-        &dir.path,
+        dir.path(),
         "https://agent2.example.com",
         CredentialStorage::File,
         true,
@@ -796,9 +770,10 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
     .unwrap();
     assert_ne!(rotated.keyid, first.keyid);
     assert_eq!(rotated.agent_url, "https://agent2.example.com");
-    let rotated_signer = pleb::transport::web_bot_auth::WebBotAuthSigner::from_state_dir(&dir.path)
-        .unwrap()
-        .expect("signer should load rotated credentials");
+    let rotated_signer =
+        pleb::transport::web_bot_auth::WebBotAuthSigner::from_state_dir(dir.path())
+            .unwrap()
+            .expect("signer should load rotated credentials");
     assert_eq!(rotated_signer.key_id(), rotated.keyid);
     assert_eq!(
         rotated_signer.signature_agent(),
