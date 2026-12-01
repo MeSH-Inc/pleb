@@ -531,7 +531,7 @@ fn mcp_exchange(
     requests: impl IntoIterator<Item = (usize, &'static str, Value)>,
 ) -> Vec<Value> {
     let mut child = pleb(state)
-        .args(["--no-daemon", "mcp"])
+        .args(["mcp", "--no-daemon"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -679,7 +679,8 @@ fn shared_rules_differ_across_surfaces_only_in_parameter_spelling() {
     );
     for ((command_line, _, _, expected, spellings), response) in cases.iter().zip(&responses) {
         let output = pleb(state.path())
-            .args(["--json", "--no-daemon"])
+            .arg("--json")
+            .env("PLEB_NO_DAEMON", "1")
             .args(command_line)
             .stdin(Stdio::null())
             .output()
@@ -1422,7 +1423,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
 
     let mut command = pleb(state.path());
     command
-        .args(["--no-daemon", "mcp"])
+        .args(["mcp", "--no-daemon"])
         .env("SEARXNG_URL", &origin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

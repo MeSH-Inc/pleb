@@ -4,6 +4,7 @@
 //! `Cli::command()`; `src/main.rs` only dispatches.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
@@ -11,8 +12,9 @@ use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
 use crate::arguments::search::SearchArguments;
 use crate::arguments::traversal::{CrawlArguments, MapArguments};
-use crate::arguments::BatchConcurrency;
+use crate::arguments::{BatchConcurrency, Bounded, ByteCount};
 use crate::auth::{CredentialProvider, CredentialStorage};
+use crate::context::RuntimeConfig;
 use crate::schema::SchemaOperation;
 use crate::setup;
 
@@ -23,64 +25,6 @@ use crate::setup;
     about = "Local browser-grade web fetch (CLI + MCP) that resolves agent 403 blocks and empty shells"
 )]
 pub struct Cli {
-    /// SOCKS5/HTTP proxy URL (e.g., socks5://localhost:1080)
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        env = "PLEB_PROXY"
-    )]
-    pub proxy: Option<String>,
-
-    /// Network request timeout in seconds
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        default_value = "30"
-    )]
-    pub timeout: u64,
-
-    /// Maximum HTTP response body bytes to read (defaults: 16 MiB document, 128 MiB raw)
-    #[arg(long, global = true, help_heading = "Global Options")]
-    pub max_response_bytes: Option<usize>,
-
-    /// CEF render timeout in seconds
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        default_value = "60"
-    )]
-    pub cef_timeout: u64,
-
-    /// Disable RFC 9421 Web Bot Auth request signing
-    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
-    pub no_web_bot_auth: bool,
-
-    /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        env = "PLEB_CDP_URL"
-    )]
-    pub cdp_url: Option<String>,
-
-    /// CDP render timeout in seconds
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        env = "PLEB_CDP_TIMEOUT",
-        default_value = "60"
-    )]
-    pub cdp_timeout: u64,
-
-    /// Prefer CDP over local CEF during --render auto escalation
-    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_PREFER_CDP", value_parser = parse_flag_argument)]
-    pub prefer_cdp: bool,
-
     /// Directory for local cache and session state
     #[arg(
         long,
@@ -89,20 +33,6 @@ pub struct Cli {
         env = "PLEB_HOME"
     )]
     pub state_dir: Option<PathBuf>,
-
-    /// Disable persistent background daemon sharing for this command
-    #[arg(long, global = true, help_heading = "Global Options", env = "PLEB_NO_DAEMON", value_parser = parse_flag_argument)]
-    pub no_daemon: bool,
-
-    /// Idle timeout in seconds for the auto-spawned background daemon
-    #[arg(
-        long,
-        global = true,
-        help_heading = "Global Options",
-        env = "PLEB_DAEMON_IDLE_SECONDS",
-        default_value = "300"
-    )]
-    pub daemon_idle_timeout: u64,
 
     /// Enable verbose diagnostic logging to stderr
     #[arg(short, long, global = true, help_heading = "Global Options")]
@@ -118,6 +48,101 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Whole seconds of at least one, defaulting to `DEFAULT`.
+pub type Seconds<const DEFAULT: u64> = Bounded<1, { u64::MAX }, DEFAULT>;
+
+/// Transport options of the commands that build a network runtime: `fetch`, `search`,
+/// `crawl`, `map`, `mcp`, `daemon run` and `status`.
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+#[command(next_help_heading = "Network Options")]
+pub struct NetworkArguments {
+    /// SOCKS5/HTTP proxy URL (e.g., socks5://localhost:1080)
+    #[arg(long, env = "PLEB_PROXY")]
+    pub proxy: Option<String>,
+
+    /// Network request timeout in seconds
+    #[arg(long, default_value_t)]
+    pub timeout: Seconds<30>,
+
+    /// Maximum HTTP response body bytes to read (defaults: 16 MiB document, 128 MiB raw)
+    #[arg(long)]
+    pub max_response_bytes: Option<ByteCount>,
+
+    /// CEF render timeout in seconds
+    #[arg(long, default_value_t)]
+    pub cef_timeout: Seconds<60>,
+
+    /// Disable RFC 9421 Web Bot Auth request signing
+    #[arg(long, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
+    pub no_web_bot_auth: bool,
+
+    /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
+    #[arg(long, env = "PLEB_CDP_URL")]
+    pub cdp_url: Option<String>,
+
+    /// CDP render timeout in seconds
+    #[arg(long, env = "PLEB_CDP_TIMEOUT", default_value_t)]
+    pub cdp_timeout: Seconds<60>,
+
+    /// Prefer CDP over local CEF during --render auto escalation
+    #[arg(long, env = "PLEB_PREFER_CDP", value_parser = parse_flag_argument)]
+    pub prefer_cdp: bool,
+
+    /// Disable persistent background daemon sharing for this command
+    #[arg(long, env = "PLEB_NO_DAEMON", value_parser = parse_flag_argument)]
+    pub no_daemon: bool,
+
+    /// Idle timeout in seconds for the auto-spawned background daemon
+    #[arg(long, env = "PLEB_DAEMON_IDLE_SECONDS", default_value_t)]
+    pub daemon_idle_timeout: Seconds<300>,
+}
+
+impl NetworkArguments {
+    /// The runtime configuration these options select for `state_dir`.
+    pub fn runtime_config(&self, state_dir: PathBuf, verbose: bool) -> RuntimeConfig {
+        let nonblank = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        RuntimeConfig {
+            state_dir,
+            verbose,
+            proxy: nonblank(&self.proxy),
+            timeout: Duration::from_secs(self.timeout.get()),
+            max_response_bytes: self.max_response_bytes.map(ByteCount::as_usize),
+            cef_timeout: Duration::from_secs(self.cef_timeout.get()),
+            daemon_idle_timeout: Duration::from_secs(self.daemon_idle_timeout.get()),
+            use_daemon: !self.no_daemon,
+            no_web_bot_auth: self.no_web_bot_auth,
+            cdp_url: nonblank(&self.cdp_url),
+            cdp_timeout: Duration::from_secs(self.cdp_timeout.get()),
+            prefer_cdp: self.prefer_cdp,
+            ..RuntimeConfig::default()
+        }
+    }
+}
+
+impl Command {
+    /// The network options of this command, if it builds a network runtime.
+    pub fn network(&self) -> Option<&NetworkArguments> {
+        match self {
+            Self::Fetch { network, .. }
+            | Self::Search { network, .. }
+            | Self::Crawl { network, .. }
+            | Self::Map { network, .. }
+            | Self::Mcp { network }
+            | Self::Status { network }
+            | Self::Daemon {
+                action: DaemonAction::Run { network },
+            } => Some(network),
+            _ => None,
+        }
+    }
 }
 
 /// Parses boolean flag values (including `PLEB_*` environment values) with the shared vocabulary.
@@ -139,6 +164,8 @@ pub enum Command {
         urls: Vec<String>,
         #[command(flatten)]
         arguments: FetchArguments,
+        #[command(flatten)]
+        network: NetworkArguments,
         /// Optional parent page URL used to compute Referer and Sec-Fetch-* headers
         #[arg(long)]
         referer: Option<String>,
@@ -191,6 +218,8 @@ pub enum Command {
     Search {
         #[command(flatten)]
         arguments: SearchArguments,
+        #[command(flatten)]
+        network: NetworkArguments,
     },
     /// Manage stored search, agent identity, and CDP Access credentials
     Auth {
@@ -201,6 +230,8 @@ pub enum Command {
     Crawl {
         #[command(flatten)]
         arguments: CrawlArguments,
+        #[command(flatten)]
+        network: NetworkArguments,
         /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
         #[arg(long, value_name = "PATH|-")]
         storage_state: Option<PathBuf>,
@@ -212,6 +243,8 @@ pub enum Command {
     Map {
         #[command(flatten)]
         arguments: MapArguments,
+        #[command(flatten)]
+        network: NetworkArguments,
     },
     /// Manage persistent unified transport daemon (Cronet/reqwest + CEF)
     Daemon {
@@ -224,14 +257,20 @@ pub enum Command {
         action: SessionAction,
     },
     /// Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
-    Status,
+    Status {
+        #[command(flatten)]
+        network: NetworkArguments,
+    },
     /// Print or install the canonical version-locked pleb agent skill
     Skill {
         #[command(subcommand)]
         action: SkillAction,
     },
     /// Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, and pleb_status
-    Mcp,
+    Mcp {
+        #[command(flatten)]
+        network: NetworkArguments,
+    },
     /// Register `pleb mcp` and bundled skill with Claude Code and Codex
     Setup {
         /// Target agent harness to configure
@@ -336,7 +375,10 @@ pub enum SkillAction {
 #[derive(Subcommand)]
 pub enum DaemonAction {
     /// Run the unified transport daemon (auto-started on demand)
-    Run,
+    Run {
+        #[command(flatten)]
+        network: NetworkArguments,
+    },
     /// Show unified transport daemon status
     Status,
     /// Stop the running unified transport daemon

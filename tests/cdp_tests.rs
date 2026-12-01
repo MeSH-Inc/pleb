@@ -2079,9 +2079,9 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
         .args(["--state-dir"])
         .arg(dir.path())
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2108,8 +2108,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
         .args(["--state-dir"])
         .arg(dir.path())
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2133,9 +2133,9 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
         .args(["--state-dir"])
         .arg(dir.path())
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2154,12 +2154,12 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     assert_eq!(parsed_meta["ui_gates"][0]["kind"], "tablist");
 
     for bad_args in [
-        vec!["--no-daemon", "fetch", "--no-navigate"],
+        vec!["fetch", "--no-daemon", "--no-navigate"],
         vec![
+            "fetch",
             "--no-daemon",
             "--proxy",
             "http://127.0.0.1:8888",
-            "fetch",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2167,8 +2167,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "--no-navigate",
         ],
         vec![
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2178,8 +2178,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "transcripts",
         ],
         vec![
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",
@@ -2189,8 +2189,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             "https://portal.example.com/b",
         ],
         vec![
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cdp",
             "--cdp-url",

@@ -359,7 +359,6 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
                 "extract",
                 "--max-response-bytes",
                 "1024",
-                "extract",
                 "--url",
                 "https://docs.example.com",
             ],

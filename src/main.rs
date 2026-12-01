@@ -28,7 +28,6 @@ use std::process::ExitCode;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 const BUNDLED_SKILL_MD: &str = include_str!("../skills/pleb/SKILL.md");
 
@@ -251,26 +250,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     let json = cli.json;
     let quiet = cli.quiet;
 
-    let config = RuntimeConfig {
-        state_dir: state_dir.clone(),
-        proxy: cli.proxy.filter(|s| !s.trim().is_empty()),
-        timeout: Duration::from_secs(cli.timeout.max(1)),
-        max_response_bytes: cli.max_response_bytes,
-        cef_timeout: Duration::from_secs(cli.cef_timeout.max(1)),
-        daemon_idle_timeout: Duration::from_secs(cli.daemon_idle_timeout.max(1)),
-        use_daemon: !cli.no_daemon,
-        verbose: cli.verbose,
-        no_web_bot_auth: cli.no_web_bot_auth,
-        cdp_url: cli.cdp_url.filter(|s| !s.trim().is_empty()),
-        cdp_timeout: Duration::from_secs(cli.cdp_timeout.max(1)),
-        prefer_cdp: cli.prefer_cdp,
-        ..Default::default()
+    let config = match cli.command.network() {
+        Some(network) => network.runtime_config(state_dir, cli.verbose),
+        None => RuntimeConfig {
+            state_dir,
+            verbose: cli.verbose,
+            ..RuntimeConfig::default()
+        },
     };
 
     match cli.command {
         Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
         Command::Daemon { action } => match action {
-            DaemonAction::Run => {
+            DaemonAction::Run { .. } => {
                 #[cfg(unix)]
                 {
                     daemon::run_daemon(
@@ -353,7 +345,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
-        Command::Status => {
+        Command::Status { .. } => {
             let probe = cef::probe_renderer_in(&config.state_dir);
             let renderer_json = probe.to_status();
             let daemon_json = daemon_status_json(&config.state_dir).await;
@@ -485,7 +477,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Ok(ExitCode::SUCCESS)
             }
         },
-        Command::Mcp => {
+        Command::Mcp { .. } => {
             let ctx = Arc::new(
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
             );
@@ -555,6 +547,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             storage_state,
             cookie_domain,
             output_dir,
+            ..
         } => {
             let validation = ValidationContext::new(&config);
             let FetchPlan {
@@ -936,11 +929,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             output,
             max_input_bytes,
         } => {
-            if config.max_response_bytes.is_some() {
-                return Err(CliError::invalid_input(
-                    "use --max-input-bytes with 'pleb extract' instead of --max-response-bytes",
-                ));
-            }
             let plan = arguments
                 .validate()
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
@@ -1093,7 +1081,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             Ok(ExitCode::SUCCESS)
         }
-        Command::Search { arguments } => {
+        Command::Search { arguments, .. } => {
             let SearchPlan {
                 query,
                 options: opts,
@@ -1270,6 +1258,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             arguments,
             storage_state,
             cookie_domain,
+            ..
         } => {
             if storage_state.is_some() != cookie_domain.is_some() {
                 return Err(CliError::invalid_input(
@@ -1319,7 +1308,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Map { arguments } => {
+        Command::Map { arguments, .. } => {
             let MapPlan { url, options } = arguments.plan();
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;

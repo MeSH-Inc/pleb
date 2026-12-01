@@ -410,10 +410,10 @@ fn spawn_detached_daemon(
     crate::auth::scrub_sensitive_env(&mut cmd);
     cmd.arg("--state-dir")
         .arg(state_dir)
-        .arg("--daemon-idle-timeout")
-        .arg(&idle_secs)
         .arg("daemon")
         .arg("run")
+        .arg("--daemon-idle-timeout")
+        .arg(&idle_secs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file))

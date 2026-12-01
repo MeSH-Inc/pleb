@@ -1181,11 +1181,13 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     let cli_crawl = tokio::process::Command::new(pleb_bin)
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--no-daemon", "--no-web-bot-auth", "--state-dir"])
+        .args(["--state-dir"])
         .arg(cli_state.path())
         .args([
             "--json",
             "crawl",
+            "--no-daemon",
+            "--no-web-bot-auth",
             &format!("{base}/index"),
             "--depth",
             "1",
@@ -1253,11 +1255,13 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     let cli_map = tokio::process::Command::new(pleb_bin)
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--no-daemon", "--no-web-bot-auth", "--state-dir"])
+        .args(["--state-dir"])
         .arg(cli_state.path())
         .args([
             "--json",
             "map",
+            "--no-daemon",
+            "--no-web-bot-auth",
             &format!("{base}/index"),
             "--no-sitemap",
             "--max-attempts",
@@ -1817,8 +1821,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         .args([
             "--state-dir",
             dir.path().to_str().unwrap(),
-            "--no-daemon",
             "mcp",
+            "--no-daemon",
         ])
         .env("SEARXNG_URL", &base)
         .env("PLEB_NO_HOME_CEF", "1")

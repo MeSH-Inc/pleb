@@ -195,9 +195,9 @@ async fn hermetic_403_block_diagnostics_and_challenge_headers() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             &format!("{base}/cf-waf"),

@@ -87,7 +87,9 @@ Notes:
 
 ## Command Reference
 
-### Global Flags
+### Network Flags
+
+`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run` and `status` accept these after the subcommand name (`pleb fetch --no-daemon <url>`); other subcommands reject them. Environment variables apply wherever the flag does.
 
 - `--proxy <URL>` (`PLEB_PROXY`): SOCKS5 or HTTP proxy URL (partitions daemon cache/profile).
 - `--timeout <SECS>`: Network request timeout (default `30`).
@@ -97,9 +99,14 @@ Notes:
 - `--cdp-url <URL>` (`PLEB_CDP_URL`): WebSocket CDP / Kitesurf endpoint (`ws://` loopback or `wss://`).
 - `--cdp-timeout <SECS>` (`PLEB_CDP_TIMEOUT`): CDP render timeout (default `60`).
 - `--prefer-cdp` (`PLEB_PREFER_CDP`): Prefer CDP ahead of local CEF in `--render auto`.
-- `--state-dir <DIR>` (`PLEB_HOME`): Private (`0o700`) state directory (default `~/.pleb`).
 - `--no-daemon` (`PLEB_NO_DAEMON`): Bypass `daemon.sock` and run in-process.
 - `--daemon-idle-timeout <SECS>` (`PLEB_DAEMON_IDLE_SECONDS`): Daemon idle exit seconds (default `300`).
+
+### Global Flags
+
+These apply to every subcommand, before or after its name.
+
+- `--state-dir <DIR>` (`PLEB_HOME`): Private (`0o700`) state directory (default `~/.pleb`).
 - `-v, --verbose` / `-q, --quiet` / `--json`: Debug tracing (`pleb=debug`), quiet stderr, or JSON output + JSON error envelope.
 
 ### Subcommands
@@ -123,7 +130,7 @@ Notes:
   - Authenticated handoff options (CLI-only, omitted from MCP): `--storage-state <PATH|->` (`0o600` Playwright `storageState.json` or `-` `stdin`), mandatory `--cookie-domain <HOST>` (offline Mozilla PSL validated bare DNS host, or exact `localhost` with explicit port), and `--output-dir <DIR>` (`0o700` directory required for authenticated `--stage`, `--stage-resources`, or `--resources diagrams|all`). Runs in an isolated `AuthenticatedRuntime` with zero `~/.pleb`, `daemon.sock`, `site-cache.json`, CEF, or Web Bot Auth access; serializes batch/crawl requests for deterministic `Set-Cookie` rotation; and isolates `--render cdp` inside a disposable `Target.createBrowserContext` / `Target.disposeBrowserContext` on `/devtools/browser` endpoints.
   - Batch options: `--concurrency <1..=16>` (default `4`, host cap `2`), `--jsonl` (flushes anonymous stdin results before input EOF; authenticated batches preflight all URLs, then stream serially), `--metadata-only`, `-o <PATH>` (single URL only); non-JSON `stderr` emits `UI-Gated: ... | untrusted labels: ...` when gated controls exist (`cloudflare_challenge`/`bot_challenge` -> human pane; `login_wall`/`cookie_wall` -> Playwright; `in DOM` -> `--render cronet --reveal tabs`; `unmounted`/`visual canvas`/`modal` -> Playwright; returning -> `pleb extract` or `--no-navigate`)
 - `pleb extract [INPUT|-] [--url <URL>] [OPTIONS]` *(offline stdin/file HTML/PDF/JSON/NDJSON/CSV/Markdown/feed/transcript extractor; zero `~/.pleb` or `daemon.sock` initialization)*:
-  - `--content-type <MIME>`, `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--reveal <none|tabs|disclosures|all>` (static rescue only), `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` *(default `16 MiB`; rejects global `--max-response-bytes`)*, `--metadata-only` *(requires `--json`)*, `-o <PATH>` *(atomic write on success)*; enforces binary exit `5` while allowing valid UTF-16 BOM HTML and valid PDFs.
+  - `--content-type <MIME>`, `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--reveal <none|tabs|disclosures|all>` (static rescue only), `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, `--section <SELECTOR>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` *(default `16 MiB`; network flags such as `--max-response-bytes` are unknown here)*, `--metadata-only` *(requires `--json`)*, `-o <PATH>` *(atomic write on success)*; enforces binary exit `5` while allowing valid UTF-16 BOM HTML and valid PDFs.
 - `pleb search [OPTIONS] <QUERY>`:
   - `-n, --limit <1..=20>` (default `8`)
   - `--provider <auto|brave|tavily|serper|exa|searxng|duckduckgo|federated>` (`federated` merges with deterministic RRF `k = 60`)

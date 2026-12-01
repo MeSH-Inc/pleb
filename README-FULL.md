@@ -543,7 +543,9 @@ pleb map https://example.com --limit 100 --max-attempts 20
 
 ## Command Reference
 
-### Global Flags
+### Network Flags
+
+`fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run` and `status` accept these flags after the subcommand name, as in `pleb fetch --no-daemon <url>`; other subcommands reject them. Environment variables apply wherever the flag does.
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -555,9 +557,16 @@ pleb map https://example.com --limit 100 --max-attempts 20
 | `--cdp-url <URL>` | `PLEB_CDP_URL` | none | WebSocket CDP / Kitesurf endpoint (`ws://` loopback or `wss://`) |
 | `--cdp-timeout <SECS>` | `PLEB_CDP_TIMEOUT` | `60` | CDP render timeout in seconds |
 | `--prefer-cdp` | `PLEB_PREFER_CDP` | `false` | Prefer CDP ahead of local CEF in `--render auto` |
-| `--state-dir <DIR>` | `PLEB_HOME` | `~/.pleb` | Private (`0o700`) local cache and state directory |
 | `--no-daemon` | `PLEB_NO_DAEMON` | `false` | Bypass `daemon.sock` and run transport in-process |
 | `--daemon-idle-timeout <SECS>` | `PLEB_DAEMON_IDLE_SECONDS` | `300` | Idle exit timeout for the background transport daemon |
+
+### Global Flags
+
+These flags apply to every subcommand, before or after its name.
+
+| Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--state-dir <DIR>` | `PLEB_HOME` | `~/.pleb` | Private (`0o700`) local cache and state directory |
 | `-v`, `--verbose` | — | `false` | Enable debug tracing (`pleb=debug`) to `stderr` |
 | `-q`, `--quiet` | — | `false` | Suppress non-error status lines on `stderr` |
 | `--json` | — | `false` | Emit structured JSON on `stdout` and JSON error envelopes on `stderr` |
@@ -637,7 +646,7 @@ pleb extract ./snapshot.html --url https://docs.example.com/api --json
 pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--reveal <none|tabs|disclosures|all>` (static rescue only), `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
+Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--reveal <none|tabs|disclosures|all>` (static rescue only), `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; network flags such as `--max-response-bytes` are unknown here), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -695,7 +704,7 @@ pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [sin
 pleb status                 # Binary, Cronet, CEF, daemon, page cache, state dir, search providers (--json supported)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
-pleb daemon run             # Run daemon in foreground (auto-started on demand; honors --daemon-idle-timeout)
+pleb daemon run             # Run daemon in foreground (auto-started on demand; accepts --daemon-idle-timeout)
 pleb session clear          # Stop daemon and clear caches/artifacts while preserving credentials and rules
 pleb skill print            # Emit bundled skills/pleb/SKILL.md (--json supported)
 pleb skill install          # Write bundled SKILL.md into local agent skill directories (or --dir <PATH>)

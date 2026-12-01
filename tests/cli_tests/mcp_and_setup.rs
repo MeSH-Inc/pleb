@@ -425,7 +425,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
         .env("PLEB_NO_KEYCHAIN", "1")
         .args(["--state-dir"])
         .arg(&state_dir)
-        .args(["--no-daemon", "mcp"])
+        .args(["mcp", "--no-daemon"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

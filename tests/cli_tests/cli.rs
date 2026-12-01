@@ -125,9 +125,9 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             .args(["--state-dir"])
             .arg(&state_dir)
             .args([
-                "--no-daemon",
                 "--json",
                 "fetch",
+                "--no-daemon",
                 flag,
                 spelling,
                 &format!("{base}/ok"),
@@ -143,8 +143,8 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--format",
             "markdown",
             "--scope",
@@ -487,10 +487,11 @@ fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
     command
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .args(["--no-daemon", "--state-dir"])
+        .args(["--state-dir"])
         .arg(state)
         .args([
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--jsonl",
@@ -1298,8 +1299,8 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--stage",
             "--referer",
             &format!("{base}/ok"),
@@ -1336,9 +1337,9 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--stage",
             &format!("{base}/file.pdf"),
         ])
@@ -1358,9 +1359,9 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--stage",
             &format!("{base}/fake.png"),
         ])
@@ -1475,17 +1476,17 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         );
     }
 
+    let position = |text: &str| {
+        search_help_txt
+            .find(text)
+            .unwrap_or_else(|| panic!("`pleb search --help` lacks {text}:\n{search_help_txt}"))
+    };
     assert!(
-        search_help_txt.contains("Global Options:"),
-        "`pleb search --help` should group shared flags under Global Options:\n{search_help_txt}"
-    );
-    let options_pos = search_help_txt.find("Options:").unwrap();
-    let global_pos = search_help_txt.find("Global Options:").unwrap();
-    let provider_pos = search_help_txt.find("--provider").unwrap();
-    let cef_pos = search_help_txt.find("--cef-timeout").unwrap();
-    assert!(
-        options_pos < provider_pos && provider_pos < global_pos && global_pos < cef_pos,
-        "subcommand search flags should appear before Global Options:\n{search_help_txt}"
+        position("Options:") < position("--provider")
+            && position("--provider") < position("Network Options:")
+            && position("Network Options:") < position("--cef-timeout")
+            && position("Global Options:") < position("--state-dir"),
+        "search flags precede Network Options, and --state-dir stays global:\n{search_help_txt}"
     );
 
     let auth_help = Command::new(pleb_bin)
@@ -1726,10 +1727,10 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
         .args(["--state-dir"])
         .arg(state_dir.path())
         .args([
+            "status",
             "--cdp-url",
             "ws://127.0.0.1:9222/devtools/browser?token=super-secret-query",
             "--prefer-cdp",
-            "status",
             "--json",
         ])
         .output()
@@ -1987,9 +1988,9 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
         .args(["--state-dir"])
         .arg(state_dir.path())
         .args([
+            "fetch",
             "--cdp-url",
             &ws_url,
-            "fetch",
             "https://example.com/cli-cdp",
             "--render",
             "cdp",
@@ -2040,7 +2041,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .env_remove("PLEB_CDP_URL")
         .args(["--state-dir"])
         .arg(&state_dir)
-        .args(["--no-daemon", "fetch", &format!("{base}/js-shell")])
+        .args(["fetch", "--no-daemon", &format!("{base}/js-shell")])
         .output()
         .await
         .unwrap();
@@ -2058,9 +2059,9 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             &format!("{base}/js-shell"),
         ])
         .output()
@@ -2084,9 +2085,9 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--metadata-only",
             &format!("{base}/js-shell"),
         ])
@@ -2119,8 +2120,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--jsonl",
             &format!("{base}/js-shell"),
             &format!("{base}/ok"),
@@ -2161,9 +2162,9 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "crawl",
+            "--no-daemon",
             "--robots",
             "ignore",
             &format!("{base}/missing"),
@@ -2248,9 +2249,9 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--focus",
             "guide",
             "--max-bytes",
@@ -2620,8 +2621,8 @@ async fn cli_stage_resources_with_max_bytes_prints_staged_paths_on_stderr() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--stage-resources",
@@ -2755,7 +2756,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             .env("PLEB_NO_KEYCHAIN", "1")
             .args(["--state-dir"])
             .arg(&state_dir)
-            .args(["--no-daemon"])
+            .env("PLEB_NO_DAEMON", "1")
             .args(&bad_args)
             .output()
             .await
@@ -2775,9 +2776,9 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--section",
@@ -2802,8 +2803,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--max-bytes",
@@ -2828,9 +2829,9 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--max-bytes",
@@ -2857,9 +2858,9 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             .args(["--state-dir"])
             .arg(&state_dir)
             .args([
-                "--no-daemon",
                 "--json",
                 "fetch",
+                "--no-daemon",
                 "--render",
                 "cronet",
                 "--max-bytes",
@@ -2898,8 +2899,8 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
 
     for bad_args in [
         vec![
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--scroll",
             "21",
             "https://example.com",
@@ -3001,7 +3002,7 @@ async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
     let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .arg("--state-dir")
         .arg(dir.path())
-        .args(["--no-daemon", "map", "--robots", "ignore", &url])
+        .args(["map", "--no-daemon", "--robots", "ignore", &url])
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .output()
@@ -3088,8 +3089,8 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             &format!("{base}/spec"),
@@ -3113,8 +3114,8 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
-            "--no-daemon",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--outline",
@@ -3169,7 +3170,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
             .env("PLEB_NO_KEYCHAIN", "1")
             .args(["--state-dir"])
             .arg(&state_dir)
-            .args(["--no-daemon"])
+            .env("PLEB_NO_DAEMON", "1")
             .args(&bad)
             .output()
             .await
@@ -3256,9 +3257,9 @@ async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
         .arg("--state-dir")
         .arg(state.path())
         .args([
-            "--no-daemon",
             "--json",
             "fetch",
+            "--no-daemon",
             "--render",
             "cronet",
             "--expect-sha256",
@@ -3274,4 +3275,50 @@ async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["kind"], "digest_mismatch", "{error}");
     assert_eq!(fs::read_to_string(output_path).unwrap(), "keep this");
+}
+
+#[tokio::test]
+async fn network_options_follow_network_subcommands_and_keep_environment_variables() {
+    let state_dir = TempStateDir::new();
+    let pleb = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PLEB_CDP_URL")
+            .env_remove("PLEB_PROXY")
+            .arg("--state-dir")
+            .arg(state_dir.path())
+            .args(arguments);
+        command
+    };
+    for arguments in [
+        &["--json", "extract", "--proxy", "socks5://127.0.0.1:1"][..],
+        &["--json", "--no-daemon", "fetch", "https://example.com/"][..],
+    ] {
+        let output = pleb(arguments).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["kind"], "invalid_input", "{arguments:?}");
+    }
+    let output = pleb(&[
+        "--json",
+        "fetch",
+        "--no-daemon",
+        "--format",
+        "axtree",
+        "--render",
+        "cdp",
+        "https://example.com/",
+    ])
+    .env("PLEB_PROXY", "socks5://127.0.0.1:1")
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        error["error"],
+        "--format axtree cannot be combined with --proxy"
+    );
 }
