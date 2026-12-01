@@ -282,12 +282,12 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["properties"]["requests"]["items"]["allOf"] = json!(projection_constraints());
             input["oneOf"] = json!([
                 {
-                    "required": ["url"],
-                    "not": {"anyOf": [required("urls"), required("requests"), when("no_navigate", json!({"const": true}))]}
+                    "allOf": [given("url")],
+                    "not": {"anyOf": [given("urls"), given("requests"), when("no_navigate", json!({"const": true}))]}
                 },
                 {
                     "required": ["no_navigate", "render"],
-                    "not": {"anyOf": [required("urls"), required("requests")]},
+                    "not": {"anyOf": [given("urls"), given("requests")]},
                     "properties": {
                         "no_navigate": {"const": true},
                         "render": {"const": "cdp"},
@@ -312,7 +312,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                 json!({
                     "if": when("format", json!({"enum": ["html", "text"]})),
                     "then": {"properties": {"requests": {"items": {"not": {"anyOf": [
-                        required("sections"), when("outline", json!({"const": true}))
+                        given("sections"), when("outline", json!({"const": true}))
                     ]}}}}}
                 }),
                 json!({
@@ -331,7 +331,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["allOf"] = json!(rules);
         }
         SchemaOperation::Extract => {
-            input["oneOf"] = json!([required("content"), required("artifact_path")]);
+            input["oneOf"] = json!([given("content"), given("artifact_path")]);
             input["allOf"] = json!(projection_constraints());
         }
         SchemaOperation::Evidence => {
@@ -392,7 +392,7 @@ fn public_batch_input(name: &str, exclusions: impl IntoIterator<Item = String>) 
     let forbidden: Vec<_> = public_batch_exclusions()
         .into_iter()
         .chain(exclusions)
-        .map(|name| required(&name))
+        .map(|name| given(&name))
         .collect();
     json!({
         "required": [name],
@@ -406,12 +406,20 @@ fn public_batch_input(name: &str, exclusions: impl IntoIterator<Item = String>) 
     })
 }
 
-fn required(name: &str) -> Value {
-    json!({"required": [name]})
+/// Parameter `name` is given: present, and neither `null` nor an empty array, which the MCP
+/// parser treats as absent.
+fn given(name: &str) -> Value {
+    json!({"required": [name], "properties": {name: {"not": absent()}}})
 }
 
+/// Parameter `name` is given and its value satisfies `test`.
 fn when(name: &str, test: Value) -> Value {
-    json!({"required": [name], "properties": {name: test}})
+    json!({"required": [name], "properties": {name: {"allOf": [{"not": absent()}, test]}}})
+}
+
+/// Values the MCP parser treats as an absent parameter.
+fn absent() -> Value {
+    json!({"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 0}]})
 }
 
 fn resource_kind_schema() -> Value {
@@ -424,7 +432,7 @@ fn nonblank_string() -> Value {
 
 fn projection_constraints() -> Vec<Value> {
     let focus = when("focus", json!({"pattern": r"\S"}));
-    let section = required("sections");
+    let section = given("sections");
     let outline = when("outline", json!({"const": true}));
     let offset = when("offset", json!({"minimum": 1}));
     vec![
