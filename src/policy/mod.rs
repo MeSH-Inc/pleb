@@ -22,7 +22,20 @@ pub use source::{
     resolve_raw_source_candidate, RawSourceCandidate, RawSourceKind,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Linked resource indexing and enrichment policy.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ResourcePolicy {
     #[default]
     None,
@@ -32,31 +45,92 @@ pub enum ResourcePolicy {
     All,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// WebMCP tool indexing policy.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolPolicy {
     #[default]
     None,
     Manifest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Transport used to acquire a page.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum RenderMode {
     #[default]
     Auto,
-    #[value(aliases = ["browser", "render", "js"])]
     Cef,
-    #[value(aliases = ["kitesurf", "remote"])]
     Cdp,
-    #[value(aliases = ["network", "fast", "no-js", "nojs"])]
     Cronet,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Representation selection: `literal` fetches the requested URL as given, without host
+/// rewrites, forge raw-source rewrites, or structured source negotiation.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SourceMode {
     #[default]
     Auto,
     Negotiate,
-    None,
+    Literal,
+}
+
+/// Whether acquisition honors `robots.txt`; the default differs per operation.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RobotsPolicy {
+    Respect,
+    Ignore,
+}
+
+impl RobotsPolicy {
+    pub fn is_respected(self) -> bool {
+        self == Self::Respect
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

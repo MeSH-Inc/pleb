@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::data::{escape_md_cell, BoundedWriter};
 use super::{
-    focus, strip_concealed_unicode, AppliedSelection, ExtractMode, ExtractOptions, OutputFormat,
+    focus, strip_concealed_unicode, AppliedSelection, ExtractOptions, ExtractionScope, OutputFormat,
 };
 
 pub(super) const MAX_OPENAPI_OUTPUT_BYTES: usize = 128 * 1024;
@@ -30,7 +30,7 @@ impl<'a> Selection<'a> {
         if options.format != OutputFormat::Markdown || options.focus.is_some() {
             return Self::None;
         }
-        if options.outline && options.mode != ExtractMode::Full {
+        if options.outline && options.scope != ExtractionScope::Full {
             Self::Outline
         } else {
             match options.sections.as_slice() {
@@ -151,7 +151,7 @@ impl<'a> Specification<'a> {
             pending_blank: false,
             clipping: Clipping::default(),
             markdown: options.format == OutputFormat::Markdown,
-            sanitize: options.mode != ExtractMode::Full,
+            sanitize: options.scope != ExtractionScope::Full,
             outline: matches!(selection, Selection::Outline).then(Outline::default),
         };
 

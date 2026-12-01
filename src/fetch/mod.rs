@@ -202,7 +202,6 @@ pub struct FetchOptions {
     pub referer: Option<String>,
     pub wait_for_selector: Option<String>,
     pub respect_robots: bool,
-    pub apply_rewrites: bool,
     pub reveal: crate::transport::RevealPolicy,
     pub scroll_steps: usize,
     pub no_cache: bool,
@@ -222,13 +221,19 @@ impl Default for FetchOptions {
             referer: None,
             wait_for_selector: None,
             respect_robots: false,
-            apply_rewrites: true,
             reveal: crate::transport::RevealPolicy::None,
             scroll_steps: 0,
             no_cache: false,
             public_only: false,
             expected_sha256: None,
         }
+    }
+}
+
+impl FetchOptions {
+    /// Whether host rewrite rules and forge raw-source rewrites may replace the requested URL.
+    pub fn applies_rewrites(&self) -> bool {
+        self.source != SourceMode::Literal
     }
 }
 
@@ -403,11 +408,6 @@ pub(crate) fn validate_fetch_options(
         .map_err(|message| FetchError::InvalidInput(message.to_owned()))?;
     if let Some(expected) = options.expected_sha256.as_deref() {
         normalize_sha256_hex(expected).map_err(FetchError::InvalidInput)?;
-        if options.extract.format == OutputFormat::Raw {
-            return Err(FetchError::InvalidInput(
-                "expected SHA-256 cannot be combined with format raw".to_owned(),
-            ));
-        }
     }
     Ok(())
 }
@@ -598,11 +598,6 @@ pub async fn fetch_document_with_links(
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     validate_fetch_options(options)?;
     let start = Instant::now();
-    if options.extract.format == OutputFormat::Raw {
-        return Err(FetchError::Transport(anyhow::anyhow!(
-            "use fetch_raw for OutputFormat::Raw"
-        )));
-    }
     let is_axtree = options.extract.format == OutputFormat::Axtree;
     validate_axtree_prereqs(ctx, options, is_axtree)?;
 
@@ -929,11 +924,6 @@ pub async fn fetch_target(
 ) -> std::result::Result<FetchOutput, FetchError> {
     validate_fetch_options(options)?;
     let start = Instant::now();
-    if options.extract.format == OutputFormat::Raw {
-        return Err(FetchError::Transport(anyhow::anyhow!(
-            "use fetch_raw for OutputFormat::Raw"
-        )));
-    }
 
     let is_axtree = options.extract.format == OutputFormat::Axtree;
     validate_axtree_prereqs(ctx, options, is_axtree)?;
@@ -1113,27 +1103,27 @@ async fn fetch_navigated_with_links(
     let (effective, _) = resolve_and_check_robots(
         ctx,
         url,
-        options.apply_rewrites && !ctx.is_authenticated(),
+        options.applies_rewrites() && !ctx.is_authenticated(),
         options.respect_robots,
         options.public_only,
     )
     .await?;
     let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
 
-    let effective_source_mode = if options.source == SourceMode::None
+    let effective_source_mode = if options.source == SourceMode::Literal
         || has_browser_actions
         || matches!(
             options.extract.format,
-            OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree
+            OutputFormat::Html | OutputFormat::Axtree
         )
         || matches!(effective_render, RenderMode::Cef | RenderMode::Cdp)
     {
-        SourceMode::None
+        SourceMode::Literal
     } else {
         options.source
     };
 
-    if options.apply_rewrites && effective_source_mode != SourceMode::None {
+    if options.applies_rewrites() && effective_source_mode != SourceMode::Literal {
         if let Some(candidate) = resolve_raw_source_candidate(&effective) {
             let mut discovered_links_with_titles = Vec::new();
             if let Some(output) = try_fetch_raw_source(
@@ -1167,7 +1157,7 @@ async fn fetch_navigated_with_links(
         options.reveal,
         options.scroll_steps,
         options.no_cache,
-        options.apply_rewrites && !ctx.is_authenticated(),
+        options.applies_rewrites() && !ctx.is_authenticated(),
         options.public_only,
         authorized_origin.as_ref(),
         collect_links,

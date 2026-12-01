@@ -19,7 +19,6 @@ pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
 
 pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
-    "section",
     "sections",
     "outline",
     "focus",
@@ -263,7 +262,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                         "reveal": {"const": "none"},
                         "scroll": {"const": 0},
                         "source": {"enum": ["auto", "none"]},
-                        "respect_robots": {"const": false},
+                        "robots": {"const": "ignore"},
                         "resources": {"enum": ["none", "manifest"]},
                         "stage_resources": {"maxItems": 0}
                     }
@@ -276,7 +275,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                 json!({
                     "if": when("format", json!({"enum": ["html", "text"]})),
                     "then": {"properties": {"requests": {"items": {"not": {"anyOf": [
-                        required("section"), required("sections"), when("outline", json!({"const": true}))
+                        required("sections"), when("outline", json!({"const": true}))
                     ]}}}}}
                 }),
                 json!({
@@ -343,11 +342,10 @@ fn http_url(description: &str) -> Value {
 
 fn projection_constraints() -> Vec<Value> {
     let focus = when("focus", json!({"pattern": r"\S"}));
-    let section = json!({"anyOf": [required("section"), required("sections")]});
+    let section = required("sections");
     let outline = when("outline", json!({"const": true}));
     let offset = when("offset", json!({"minimum": 1}));
     vec![
-        json!({"not": {"required": ["section", "sections"]}}),
         json!({
             "if": when("sections", json!({"minItems": 2})),
             "then": {"not": offset}
@@ -414,7 +412,7 @@ fn fetch_input() -> Value {
                 "enum": ["markdown", "html", "text", "axtree"],
                 "description": "Markdown default (CDP axtree)"
             },
-            "extract": {
+            "scope": {
                 "type": "string",
                 "enum": ["clean", "article", "full"],
                 "description": "Default clean"
@@ -460,7 +458,6 @@ fn fetch_input() -> Value {
                 "description": "IDs or URLs"
             },
             "focus": { "type": "string", "description": "BM25 query" },
-            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Heading selector" },
             "sections": sections_schema(),
             "resource_kinds": resource_kinds_schema(),
             "expected_sha256": {
@@ -472,7 +469,6 @@ fn fetch_input() -> Value {
             "max_bytes": { "type": "integer", "minimum": 1, "description": "262144 bytes, focus 16000" },
             "no_images": { "type": "boolean", "description": "Default false" },
             "no_links": { "type": "boolean", "description": "Default false" },
-            "no_rewrite": { "type": "boolean", "description": "Default false" },
             "no_cache": { "type": "boolean", "description": "Default false" },
             "metadata_only": { "type": "boolean", "description": "Omit body" },
             "tools": {
@@ -481,7 +477,7 @@ fn fetch_input() -> Value {
                 "description": "WebMCP (none default)"
             },
             "wait_for_selector": { "type": "string", "description": "CSS selector" },
-            "respect_robots": { "type": "boolean", "description": "False for single URL" }
+            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default ignore" }
         }
     });
     let properties = &input["properties"];
@@ -537,14 +533,14 @@ fn crawl_input() -> Value {
             "url": http_url("Public HTTP(S), no userinfo"),
             "depth": { "type": "integer", "minimum": 0, "maximum": MAX_CRAWL_DEPTH, "description": "Default 2" },
             "max_pages": { "type": "integer", "minimum": 1, "maximum": MAX_CRAWL_PAGES, "description": "Default 10" },
-            "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Default clean" },
+            "scope": { "type": "string", "enum": ["clean", "article", "full"], "description": "Default clean" },
             "path_filter": { "type": "string", "description": "Path prefix" },
             "focus": { "type": "string", "description": "Page query" },
             "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Seed and skips count" },
             "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Total body bytes" },
             "no_cache": { "type": "boolean", "description": "Default false" },
             "include_leaves": { "type": "boolean", "description": "False inventories leaves" },
-            "respect_robots": { "type": "boolean", "description": "Honors delay by default" }
+            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default respect (honors delay)" }
         },
         "required": ["url"]
     })
@@ -556,11 +552,11 @@ fn map_input() -> Value {
         "properties": {
             "url": http_url("Public HTTP(S), no userinfo"),
             "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MAP_URLS, "description": "Default 100" },
-            "use_sitemap": { "type": "boolean", "description": "Default true" },
+            "no_sitemap": { "type": "boolean", "description": "Skip sitemap.xml" },
             "path_filter": { "type": "string", "description": "Path prefix" },
             "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Default 20" },
             "no_cache": { "type": "boolean", "description": "Default false" },
-            "respect_robots": { "type": "boolean", "description": "Default true" }
+            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default respect" }
         },
         "required": ["url"]
     })
@@ -579,7 +575,7 @@ fn extract_input() -> Value {
                 "enum": ["markdown", "text", "html"],
                 "description": "Default markdown"
             },
-            "extract": {
+            "scope": {
                 "type": "string",
                 "enum": ["clean", "article", "full"],
                 "description": "Default clean"
@@ -600,7 +596,6 @@ fn extract_input() -> Value {
                 "description": "WebMCP (none default)"
             },
             "focus": { "type": "string", "description": "BM25 query" },
-            "section": { "type": "string", "minLength": 1, "pattern": r"\S", "description": "Heading selector" },
             "sections": sections_schema(),
             "resource_kinds": resource_kinds_schema(),
             "outline": { "type": "boolean", "description": "Markdown outline" },

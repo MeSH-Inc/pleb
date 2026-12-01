@@ -260,7 +260,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
     for projection in [
         json!({"outline": true}),
         json!({"focus": "payload"}),
-        json!({"section": "Missing section"}),
+        json!({"sections": ["Missing section"]}),
     ] {
         let mut arguments = json!({
             "urls": [format!("{base}/fast-2")],
@@ -423,7 +423,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
                     {"url": format!("{url}?metadata"), "metadata_only": true, "sections": ["A", "B"]},
                     {"url": format!("{url}?mismatch"), "expected_sha256": "0".repeat(64)},
                     {"url": format!("{url}?body")},
-                    {"url": format!("{url}?unmatched"), "section": "Missing"},
+                    {"url": format!("{url}?unmatched"), "sections": ["Missing"]},
                     {"url": format!("{url}?focus"), "focus": "Unselected"}
                 ]
             }}}),
@@ -1202,7 +1202,8 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
             "--focus",
             "burst recovery",
             "--include-leaves",
-            "--no-robots",
+            "--robots",
+            "ignore",
         ])
         .output()
         .await
@@ -1266,7 +1267,8 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
             "--max-attempts",
             "10",
             "--no-cache",
-            "--no-robots",
+            "--robots",
+            "ignore",
         ])
         .output()
         .await
@@ -1314,7 +1316,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                     "max_output_bytes": 16000,
                     "focus": "burst recovery",
                     "include_leaves": true,
-                    "respect_robots": false
+                    "robots": "ignore"
                 }
             }
         }),
@@ -1345,7 +1347,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                     "depth": 1,
                     "max_pages": 5,
                     "focus": "quantum entanglement teleportation protocol",
-                    "respect_robots": false
+                    "robots": "ignore"
                 }
             }
         }),
@@ -1368,10 +1370,10 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
                 "name": "pleb_map",
                 "arguments": {
                     "url": format!("{base}/index"),
-                    "use_sitemap": false,
+                    "no_sitemap": true,
                     "max_attempts": 10,
                     "no_cache": true,
-                    "respect_robots": false
+                    "robots": "ignore"
                 }
             }
         }),
@@ -1584,8 +1586,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                     "url": format!("{base}/heavy-hub"),
                     "depth": 1,
                     "max_pages": 38,
-                    "extract": "full",
-                    "respect_robots": false
+                    "scope": "full",
+                    "robots": "ignore"
                 }
             }
         }),
@@ -1646,7 +1648,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         .lines()
         .find_map(|line| line.strip_prefix("Next-Offset: "))
         .unwrap();
-    assert!(hint.contains("extract=full"));
+    assert!(hint.contains("scope=full"));
     let offset: usize = hint.split_whitespace().next().unwrap().parse().unwrap();
     assert!(
         (1..10_000).contains(&offset),
@@ -1656,7 +1658,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     assert!(!native_page.contains(expected));
     let follow = send_rpc(&mut writer, &mut reader, &json!({
         "jsonrpc": "2.0", "id": 505, "method": "tools/call",
-        "params": {"name": "pleb_fetch", "arguments": {"url": format!("{base}/native"), "offset": offset, "extract": "full"}}
+        "params": {"name": "pleb_fetch", "arguments": {"url": format!("{base}/native"), "offset": offset, "scope": "full"}}
     })).await;
     let follow_text = follow["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -1667,7 +1669,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     for tool in ["pleb_crawl", "pleb_map"] {
         let mut arguments = json!({"url": format!("{base}/identity-hub")});
         if tool == "pleb_map" {
-            arguments["use_sitemap"] = json!(false);
+            arguments["no_sitemap"] = json!(true);
         }
         let identities = send_rpc(
             &mut writer,
@@ -1701,7 +1703,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                 &mut reader,
                 &json!({
                     "jsonrpc": "2.0", "id": 507, "method": "tools/call",
-                    "params": {"name": "pleb_fetch", "arguments": {"url": url, "source": "none"}}
+                    "params": {"name": "pleb_fetch", "arguments": {"url": url, "source": "literal"}}
                 }),
             )
             .await;
@@ -1718,7 +1720,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         (508, json!({"url": format!("{base}/blocked/{long_value}")})),
         (
             509,
-            json!({"url": format!("{base}/heavy-hub"), "extract": long_value}),
+            json!({"url": format!("{base}/heavy-hub"), "scope": long_value}),
         ),
     ] {
         let (wire_bytes, response) = send_rpc_with_wire_size(
@@ -1763,9 +1765,8 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                 "arguments": {
                     "url": format!("{base}/heavy-hub"),
                     "limit": 5000,
-                    "use_sitemap": true,
-                    "max_attempts": 1,
-                    "respect_robots": false
+                                        "max_attempts": 1,
+                    "robots": "ignore"
                 }
             }
         }),
@@ -1807,7 +1808,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     assert_eq!(legacy_init["result"]["protocolVersion"], "2025-03-26");
     let legacy_map = send_rpc(&mut writer, &mut reader, &json!({
         "jsonrpc": "2.0", "id": 511, "method": "tools/call",
-        "params": {"name": "pleb_map", "arguments": {"url": format!("{base}/identity-hub"), "use_sitemap": false}},
+        "params": {"name": "pleb_map", "arguments": {"url": format!("{base}/identity-hub"), "no_sitemap": true}},
     })).await;
     assert!(legacy_map["result"].get("structuredContent").is_none());
     assert!(legacy_map["result"]["content"][0]["text"]

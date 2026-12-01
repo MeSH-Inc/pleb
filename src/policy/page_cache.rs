@@ -76,7 +76,7 @@ impl PageCacheKey {
         let source_str = match source_mode {
             SourceMode::Auto => "auto",
             SourceMode::Negotiate => "negotiate",
-            SourceMode::None => "none",
+            SourceMode::Literal => "none",
         };
         Self {
             schema_version: RECORD_SCHEMA_VERSION,

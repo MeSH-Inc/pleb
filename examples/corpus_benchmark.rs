@@ -1,6 +1,6 @@
 use pleb::extract::{
-    decode_text_bytes, extract_document_parsed, is_html_content_type, ExtractMode, ExtractOptions,
-    OutputFormat,
+    decode_text_bytes, extract_document_parsed, is_html_content_type, ExtractOptions,
+    ExtractionScope, OutputFormat,
 };
 use pleb::policy::{classify_response_with_context, ResponseClassification};
 use serde::{Deserialize, Serialize};
@@ -249,7 +249,7 @@ fn run_benchmark(config: &Config) -> Result<BenchmarkReport, String> {
 
     let opts = ExtractOptions {
         format: OutputFormat::Markdown,
-        mode: ExtractMode::Clean,
+        scope: ExtractionScope::Clean,
         include_images: true,
         include_links: true,
         max_bytes: None,
@@ -409,7 +409,7 @@ fn print_markdown(report: &BenchmarkReport) {
         report.total_fixtures, report.extractable_fixtures, report.classification_gate.count
     );
     println!(
-        "- **Iterations:** {} warm extraction passes per fixture (`ExtractMode::Clean`, `OutputFormat::Markdown`)",
+        "- **Iterations:** {} warm extraction passes per fixture (`ExtractionScope::Clean`, `OutputFormat::Markdown`)",
         report.iterations
     );
     println!(

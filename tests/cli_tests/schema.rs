@@ -4,7 +4,7 @@ use pleb::crawl::{
     CrawlFailure, CrawlPage, CrawlResult, DiscoveredDocumentLeaf, DocumentLeafKind, MapResult,
     TraversalStopReason,
 };
-use pleb::extract::ExtractMode;
+use pleb::extract::ExtractionScope;
 use pleb::fetch::{
     BatchItemResult, ContentOutcome, FetchError, FetchMetadataOutput, FetchOutput,
     StagedAssetOutput,
@@ -314,7 +314,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &operations["fetch"]["mcp_input"],
         &[
             json!({"url": URL, "stage_resources": ["r_01234567"]}),
-            json!({"url": "http://localhost/", "section": "Install", "offset": 10}),
+            json!({"url": "http://localhost/", "sections": ["Install"], "offset": 10}),
             json!({"render": "cdp", "no_navigate": true}),
             json!({"render": "cdp", "no_navigate": true, "url": URL}),
             json!({"url": URL, "format": "axtree", "render": "cdp"}),
@@ -346,7 +346,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"requests": vec![json!({"url": URL}); 11]}),
             json!({"requests": [{"url": URL, "offset": 0}]}),
             json!({"requests": [{"url": URL, "storage_state": "secret.json"}]}),
-            json!({"requests": [{"section": "Intro"}]}),
+            json!({"requests": [{"sections": ["Intro"]}]}),
             json!({"requests": [{"url": URL, "focus": "query"}], "format": "html"}),
             json!({"requests": [{"url": URL, "outline": true}], "format": "text"}),
             json!({"requests": [{"url": URL}], "offset": 0}),
@@ -357,11 +357,11 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"requests": [{"url": URL}], "wait_for_selector": "main"}),
             json!({"requests": [{"url": URL, "expected_sha256": "g".repeat(64)}]}),
             json!({"requests": [{"url": URL, "resource_kinds": ["video"]}]}),
-            json!({"url": URL, "format": "html", "section": " "}),
+            json!({"url": URL, "format": "html", "sections": [" "]}),
             json!({"url": URL, "sections": "Intro"}),
             json!({"url": URL, "sections": []}),
             json!({"url": URL, "sections": vec!["Intro"; 17]}),
-            json!({"url": URL, "sections": ["Intro"], "section": "Install"}),
+            json!({"url": URL, "section": "Install"}),
             json!({"url": URL, "sections": ["Intro", "Install"], "offset": 1}),
             json!({"url": URL, "sections": ["Intro", "Install"], "outline": true}),
             json!({"url": URL, "sections": ["Intro", "Install"], "focus": "query"}),
@@ -373,9 +373,9 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"url": "file:///tmp/manual.html"}),
             json!({"url": URL, "stage_resources": "r_01234567"}),
             json!({"url": URL, "scroll": 21}),
-            json!({"url": URL, "format": "text", "section": "Install"}),
+            json!({"url": URL, "format": "text", "sections": ["Install"]}),
             json!({"url": URL, "focus": "query", "offset": 1}),
-            json!({"url": URL, "outline": true, "section": "Install"}),
+            json!({"url": URL, "outline": true, "sections": ["Install"]}),
             json!({"url": URL, "outline": true, "focus": "query"}),
         ],
     );
@@ -385,7 +385,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &[
             json!({"content": "<p>Text</p>", "outline": true}),
             json!({"content": "Text", "sections": ["A", "B"], "resource_kinds": ["diagram"]}),
-            json!({"artifact_path": "manual.pdf", "url": URL, "offset": 10, "section": "Intro"}),
+            json!({"artifact_path": "manual.pdf", "url": URL, "offset": 10, "sections": ["Intro"]}),
         ],
         &[
             json!({}),
@@ -393,7 +393,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"artifact_path": " "}),
             json!({"content": "Text", "format": "axtree"}),
             json!({"content": "Text", "resources": "diagrams"}),
-            json!({"content": "Text", "section": "Intro", "focus": "query"}),
+            json!({"content": "Text", "sections": ["Intro"], "focus": "query"}),
             json!({"content": "Text", "outline": true, "offset": 1}),
             json!({"content": "Text", "sections": ["A", " "]}),
             json!({"content": "Text", "resource_kinds": [null]}),
@@ -421,7 +421,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
     check_entry(
         "map input",
         &operations["map"]["mcp_input"],
-        &[json!({"url": URL, "limit": 5000, "use_sitemap": false})],
+        &[json!({"url": URL, "limit": 5000, "no_sitemap": true})],
         &[
             json!({"url": URL, "limit": 5001}),
             json!({"url": URL, "max_attempts": 201}),
@@ -843,7 +843,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             acquired_sha256: output.acquired_sha256,
             warning: None,
         }],
-        extract_mode: ExtractMode::Clean,
+        scope: ExtractionScope::Clean,
         failed_pages: vec![failed_page.clone()],
         document_leaves: vec![leaf.clone()],
         omitted_document_leaves: 1,
@@ -1015,7 +1015,6 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             for request in [
                 json!({"url": URL, "max_bytes": 1, "sections": ["Manual"],
                     "metadata_only": true, "expected_sha256": "0".repeat(64), "resource_kinds": ["diagram"]}),
-                json!({"url": URL, "section": "Manual"}),
                 json!({"url": URL, "focus": "search"}),
                 json!({"url": URL, "outline": true}),
             ] {
@@ -1027,7 +1026,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 ("url", json!("file:///tmp/manual")),
                 ("max_bytes", json!(0)),
                 ("sections", json!([" "])),
-                ("section", json!(" ")),
+                ("section", json!("Manual")),
                 ("metadata_only", json!("true")),
                 ("expected_sha256", json!("not a digest")),
                 ("resource_kinds", json!(["unknown"])),
@@ -1154,12 +1153,12 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
         ),
         (
             "crawl",
-            json!({"url": url, "depth": 0, "respect_robots": false}),
+            json!({"url": url, "depth": 0, "robots": "ignore"}),
             "pages",
         ),
         (
             "map",
-            json!({"url": url, "use_sitemap": false, "respect_robots": false}),
+            json!({"url": url, "no_sitemap": true, "robots": "ignore"}),
             "urls",
         ),
     ] {

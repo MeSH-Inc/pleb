@@ -315,7 +315,7 @@ pub(super) async fn try_fetch_raw_source(
         crate::policy::PageCacheKey::build(
             &candidate.raw_url,
             options.source,
-            options.apply_rewrites,
+            options.applies_rewrites(),
             accept_hdr,
             effective_accept_enc,
             crate::transport::chrome_user_agent(),
@@ -1752,7 +1752,7 @@ pub(super) async fn acquire_page(
                 );
             }
 
-            if source_mode != SourceMode::None && status == 200 && is_html {
+            if source_mode != SourceMode::Literal && status == 200 && is_html {
                 if let Some((
                     mirror_body,
                     mirror_content_type,

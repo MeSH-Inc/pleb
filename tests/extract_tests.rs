@@ -5,7 +5,7 @@ use pleb::extract::url::{clean_url, resolve_and_clean_url, ResolvedUrl};
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document, extract_document_bytes,
     finalize_extracted_document, format_resource_manifest_markdown, resource_identifier,
-    truncate_markdown, truncate_utf8, wrap_raw_code_document, ExtractMode, ExtractOptions,
+    truncate_markdown, truncate_utf8, wrap_raw_code_document, ExtractOptions, ExtractionScope,
     OutputFormat, ParsedHtml, ResourceKind, ResourceSalience,
 };
 use url::Url;
@@ -83,7 +83,7 @@ fn clean_vs_article_vs_full_modes() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             ..Default::default()
         },
     )
@@ -102,7 +102,7 @@ fn clean_vs_article_vs_full_modes() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Article,
+            scope: ExtractionScope::Article,
             ..Default::default()
         },
     )
@@ -116,7 +116,7 @@ fn clean_vs_article_vs_full_modes() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -148,7 +148,7 @@ fn plain_text_mode_omits_scripts_and_decodes_entities() {
         Some("text/html"),
         &ExtractOptions {
             format: OutputFormat::Text,
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             ..Default::default()
         },
     )
@@ -186,7 +186,7 @@ fn no_images_no_links_data_uri_and_utf8_max_bytes() {
         Some("text/html"),
         &ExtractOptions {
             format: OutputFormat::Markdown,
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             include_images: false,
             include_links: false,
             ..Default::default()
@@ -758,7 +758,7 @@ fn native_markdown_frontmatter_horizontal_rules_links_and_truncation() {
         &url,
         Some("text/x-markdown; charset=utf-8"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -934,7 +934,7 @@ fn feed_extraction_handles_rss_atom_json_feed_and_full_passthrough() {
         &url,
         Some("application/rss+xml"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -1057,7 +1057,7 @@ fn feed_prefers_concise_summary_with_content_fallback_in_atom_and_json_feed() {
         &url,
         Some("application/atom+xml"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -1519,7 +1519,7 @@ intro-1\n\
         &url,
         Some("text/vtt"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -1951,7 +1951,7 @@ fn webmcp_declarative_forms_extract_schemas_prune_chrome_and_preserve_normal_for
         &page_url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -2703,13 +2703,13 @@ fn concealed_channel_stripping_preserves_benign_styles_webmcp_and_full_mode() {
     assert_eq!(clean.tools[0].name, "visible_tool");
     assert_eq!(clean.tools[0].description, "Visible action");
 
-    // ExtractMode::Full preserves verbatim text (including native markdown unicode) without mutating source.
+    // ExtractionScope::Full preserves verbatim text (including native markdown unicode) without mutating source.
     let full = extract_document(
         "Raw \u{E0041} text",
         &url,
         Some("text/markdown"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -3255,7 +3255,7 @@ fn clean_extract_prunes_hidden_lightbox_decorative_imgs_and_sr_custom_elements_w
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -3289,7 +3289,7 @@ fn block_anchor_dedups_repeated_permalink_while_preserving_first_and_inline_link
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -3687,7 +3687,7 @@ int y = 2;
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -3811,7 +3811,7 @@ fn canary_fixes_preserve_inverse_false_positives_across_clean_and_full_modes() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -3842,7 +3842,7 @@ fn canary_fixes_preserve_inverse_false_positives_across_clean_and_full_modes() {
         &url,
         Some("text/html"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..Default::default()
         },
     )
@@ -4065,7 +4065,7 @@ fn swagger_projects_body_form_parameters_and_definitions() {
             Some("application/json"),
             &ExtractOptions {
                 format,
-                mode: ExtractMode::Article,
+                scope: ExtractionScope::Article,
                 ..Default::default()
             },
         )
@@ -4195,7 +4195,7 @@ fn multi_entry_feed_excerpts_respect_the_utf8_byte_ceiling() {
             Some("application/atom+xml"),
             &ExtractOptions {
                 format,
-                mode: ExtractMode::Article,
+                scope: ExtractionScope::Article,
                 ..Default::default()
             },
         )
@@ -4553,26 +4553,29 @@ fn assembled_resource_manifest_follows_concealed_unicode_policy() {
     let url = Url::parse("https://example.org/docs").unwrap();
     let body = "<title>Gu\u{2066}ide</title><main><h1>Downloads</h1><p>Download the
                 <a href='/manual.pdf'>Re\u{2066}ference</a> for the complete instructions.</p></main>";
-    for mode in [ExtractMode::Clean, ExtractMode::Full] {
+    for scope in [ExtractionScope::Clean, ExtractionScope::Full] {
         let options = ExtractOptions {
-            mode,
+            scope,
             ..Default::default()
         };
         let mut doc = extract_document(body, &url, Some("text/html"), &options).unwrap();
         finalize_extracted_document(&mut doc, &options, true, false).unwrap();
         let (_, manifest) = doc.content.split_once("## Linked Resources").unwrap();
-        let expected_label = if mode == ExtractMode::Clean {
+        let expected_label = if scope == ExtractionScope::Clean {
             "Reference"
         } else {
             "Re\u{2066}ference"
         };
-        let expected_title = if mode == ExtractMode::Clean {
+        let expected_title = if scope == ExtractionScope::Clean {
             "Guide"
         } else {
             "Gu\u{2066}ide"
         };
         assert!(manifest.contains(expected_label), "{manifest}");
-        assert_eq!(manifest.contains('\u{2066}'), mode == ExtractMode::Full);
+        assert_eq!(
+            manifest.contains('\u{2066}'),
+            scope == ExtractionScope::Full
+        );
         assert_eq!(doc.title.as_deref(), Some(expected_title));
     }
 }
@@ -4606,20 +4609,23 @@ async fn pdf_text_follows_concealed_unicode_policy_without_projection() {
         1 beginbfchar\n<58> <2066>\nendbfchar\nendcmap\n\
         CMapName currentdict /CMap defineresource pop\nend\nend\n";
     let pdf = common::build_text_pdf(&["ReXference"], Some(mapping));
-    for (mode, format, expected) in [
-        (ExtractMode::Clean, OutputFormat::Markdown, "Reference"),
+    for (scope, format, expected) in [
+        (ExtractionScope::Clean, OutputFormat::Markdown, "Reference"),
         (
-            ExtractMode::Full,
+            ExtractionScope::Full,
             OutputFormat::Markdown,
             "Re\u{2066}ference",
         ),
-        (ExtractMode::Clean, OutputFormat::Html, "Re\u{2066}ference"),
-        (ExtractMode::Clean, OutputFormat::Raw, "Re\u{2066}ference"),
+        (
+            ExtractionScope::Clean,
+            OutputFormat::Html,
+            "Re\u{2066}ference",
+        ),
     ] {
         let result = extract_pdf_supervised(
             &pdf,
             &ExtractOptions {
-                mode,
+                scope,
                 format,
                 ..Default::default()
             },
@@ -4629,7 +4635,7 @@ async fn pdf_text_follows_concealed_unicode_policy_without_projection() {
         .unwrap();
         assert!(
             result.document.content.contains(expected),
-            "{mode:?}/{format:?}: {:?}",
+            "{scope:?}/{format:?}: {:?}",
             result.document.content
         );
     }
@@ -4700,7 +4706,7 @@ async fn openapi_operation_selection_and_outline_reach_beyond_overview_cap() {
         &url,
         Some("application/json"),
         &ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             ..multi.clone()
         },
     )

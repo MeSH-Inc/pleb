@@ -188,18 +188,17 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     for param in [
         "url",
         "format",
-        "extract",
+        "scope",
         "render",
         "source",
         "resources",
         "stage_resources",
         "focus",
-        "section",
+        "sections",
         "offset",
         "max_bytes",
         "no_images",
         "no_links",
-        "no_rewrite",
         "metadata_only",
         "tools",
     ] {
@@ -517,13 +516,12 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
             json!({"urls": [url], "wait_for_selector": "main"}),
             "wait_for_selector",
         ),
-        (json!({"url": url, "section": " "}), "section"),
+        (
+            json!({"url": url, "section": "A"}),
+            "unknown argument 'section'",
+        ),
         (json!({"url": url, "sections": "A,B"}), "sections"),
         (json!({"url": url, "sections": ["A", " "]}), "section"),
-        (
-            json!({"url": url, "section": "A", "sections": ["B"]}),
-            "sections",
-        ),
         (
             json!({"url": url, "sections": ["A", "B"], "offset": 1}),
             "offset",
@@ -1368,9 +1366,9 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
 
     // 1. Parameter conflict checks return JSON-RPC -32602.
     for (idx, bad_args) in [
-        json!({ "url": format!("{base}/"), "section": "Examples", "focus": "q" }),
+        json!({ "url": format!("{base}/"), "sections": ["Examples"], "focus": "q" }),
         json!({ "url": format!("{base}/"), "offset": 10, "focus": "q" }),
-        json!({ "url": format!("{base}/"), "section": "Examples", "format": "html" }),
+        json!({ "url": format!("{base}/"), "sections": ["Examples"], "format": "html" }),
     ]
     .into_iter()
     .enumerate()
@@ -1389,7 +1387,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
         assert_eq!(err["error"]["code"], -32602, "expected -32602: {err:?}");
     }
 
-    // 2. section + no_images + no_links + no_rewrite + default Tools cue.
+    // 2. sections + no_images + no_links + source literal + default Tools cue.
     let sec_resp = send_rpc(
         &mut writer,
         &mut reader,
@@ -1402,10 +1400,10 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
                 "arguments": {
                     "url": format!("{base}/"),
                     "render": "cronet",
-                    "section": "Examples",
+                    "sections": ["Examples"],
                     "no_images": true,
                     "no_links": true,
-                    "no_rewrite": true
+                    "source": "literal"
                 }
             }
         }),

@@ -5,7 +5,7 @@
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, CrawlOptions};
-use pleb::extract::{ExtractMode, OutputFormat};
+use pleb::extract::{ExtractionScope, OutputFormat};
 use pleb::fetch::{fetch_document, fetch_raw, fetch_staged_asset, FetchOptions};
 use pleb::transport::{RequestHeaderOptions, TransportClient};
 use std::path::PathBuf;
@@ -272,7 +272,7 @@ async fn authenticated_runtime_touches_zero_state_dir_and_rotates_cookies_safely
             max_depth: 1,
             max_pages: 4,
             format: OutputFormat::Markdown,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             respect_robots: true,
             path_filter: None,
             ..Default::default()

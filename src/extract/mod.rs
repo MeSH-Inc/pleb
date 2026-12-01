@@ -73,21 +73,43 @@ impl Surface {
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Delivered document format.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum OutputFormat {
     #[default]
-    #[value(alias = "md")]
     Markdown,
     Html,
-    #[value(alias = "txt")]
     Text,
-    #[value(alias = "ax")]
     Axtree,
-    Raw,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum ExtractMode {
+/// Extraction scope: how much of the page counts as document content.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractionScope {
     #[default]
     Clean,
     Article,
@@ -109,7 +131,7 @@ pub enum ExpandPolicy {
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub format: OutputFormat,
-    pub mode: ExtractMode,
+    pub scope: ExtractionScope,
     pub expand: ExpandPolicy,
     pub include_images: bool,
     pub include_links: bool,
@@ -125,7 +147,7 @@ impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
             format: OutputFormat::Markdown,
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             expand: ExpandPolicy::None,
             include_images: true,
             include_links: true,
@@ -211,12 +233,12 @@ pub fn validate_projection_options(
     }
     if has_focus && (stage || !matches!(format, OutputFormat::Markdown | OutputFormat::Text)) {
         return Err(
-            "focus is only supported with format markdown or text (cannot be combined with stage, html, raw, or axtree)",
+            "focus is only supported with format markdown or text (cannot be combined with stage, html, or axtree)",
         );
     }
     if outline && (stage || format != OutputFormat::Markdown) {
         return Err(
-            "outline is only supported with format markdown (cannot be combined with stage, text, html, raw, or axtree)",
+            "outline is only supported with format markdown (cannot be combined with stage, text, html, or axtree)",
         );
     }
     if outline && has_focus {
@@ -236,11 +258,11 @@ pub fn validate_projection_options(
     }
     if has_section && (stage || format != OutputFormat::Markdown) {
         return Err(
-            "section is only supported with format markdown (cannot be combined with stage, text, html, raw, or axtree)",
+            "section is only supported with format markdown (cannot be combined with stage, text, html, or axtree)",
         );
     }
-    if offset > 0 && (stage || format == OutputFormat::Raw) {
-        return Err("offset cannot be combined with stage or format raw");
+    if offset > 0 && stage {
+        return Err("offset cannot be combined with stage");
     }
     Ok(())
 }
@@ -474,10 +496,9 @@ pub(crate) fn is_concealed_unicode(c: char) -> bool {
 
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
 /// overrides/isolates) from every textual output, whatever the source content type;
-/// `Full` mode, HTML output, and raw output preserve these characters.
+/// `Full` scope and HTML output preserve these characters.
 fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
-    options.mode != ExtractMode::Full
-        && !matches!(options.format, OutputFormat::Html | OutputFormat::Raw)
+    options.scope != ExtractionScope::Full && options.format != OutputFormat::Html
 }
 
 fn strip_concealed_unicode(s: &mut String) {
@@ -579,9 +600,6 @@ pub(crate) fn extract_document_core(
     options
         .validate_projection(false)
         .map_err(anyhow::Error::msg)?;
-    if options.format == OutputFormat::Raw {
-        bail!("OutputFormat::Raw must use raw byte passthrough, not extract_document");
-    }
     if options.format == OutputFormat::Axtree {
         bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
     }
@@ -641,15 +659,15 @@ fn extract_document_parsed_inner(
     let (raw_content, resources, ui_gates) = match options.format {
         OutputFormat::Html => {
             let (resources, ui_gates) =
-                doc.extract_resources_and_gates(options.mode, OutputFormat::Html, &effective_base);
+                doc.extract_resources_and_gates(options.scope, OutputFormat::Html, &effective_base);
             (body.to_string(), resources, ui_gates)
         }
         OutputFormat::Text => {
-            doc.into_plain_text_with_gates(options.mode, options.expand, Some(&effective_base))
+            doc.into_plain_text_with_gates(options.scope, options.expand, Some(&effective_base))
         }
         OutputFormat::Markdown => {
             let (pruned, resources, ui_gates) = doc.into_pruned_html_with_gates(
-                options.mode,
+                options.scope,
                 options.expand,
                 Some(&effective_base),
             );
@@ -672,7 +690,7 @@ fn extract_document_parsed_inner(
             };
             (raw_content, resources, ui_gates)
         }
-        OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
+        OutputFormat::Axtree => unreachable!(),
     };
     Ok(ExtractedDocument {
         title,
@@ -699,11 +717,11 @@ pub fn merge_revealed_panels(
     }
     let format = match extract_opts.format {
         OutputFormat::Html | OutputFormat::Text | OutputFormat::Markdown => extract_opts.format,
-        OutputFormat::Raw | OutputFormat::Axtree => return,
+        OutputFormat::Axtree => return,
     };
     let panel_opts = ExtractOptions {
         format,
-        mode: ExtractMode::Clean,
+        scope: ExtractionScope::Clean,
         expand: ExpandPolicy::None,
         include_images: extract_opts.include_images,
         include_links: extract_opts.include_links,
@@ -780,7 +798,7 @@ pub fn merge_revealed_panels(
             }
             OutputFormat::Html => {
                 let (pruned, _, _) = dom::ParsedHtml::parse(&wrapped).into_pruned_html_with_gates(
-                    ExtractMode::Clean,
+                    ExtractionScope::Clean,
                     ExpandPolicy::None,
                     Some(base_url),
                 );
@@ -792,7 +810,7 @@ pub fn merge_revealed_panels(
                     "\n<section data-pleb-revealed=\"true\"><h{level}>{escaped_h}</h{level}>\n{pruned}\n</section>"
                 ));
             }
-            OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
+            OutputFormat::Axtree => unreachable!(),
         }
     }
 

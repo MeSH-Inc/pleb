@@ -10,7 +10,7 @@ use super::dom::{
     is_inert_tag, is_landmark_element, is_protected_container, parse_html_dimension,
     select_root_id, ElementVisibility, NodeMetrics, RescuedPanelKind, RescuedPanelMeta,
 };
-use super::{floor_char_boundary, ExpandPolicy, ExtractMode, OutputFormat};
+use super::{floor_char_boundary, ExpandPolicy, ExtractionScope, OutputFormat};
 
 pub const MAX_UI_GATES: usize = 16;
 pub const MAX_UI_GATE_LABELS: usize = 16;
@@ -460,11 +460,11 @@ struct WalkContext {
 
 pub(crate) fn plan_disclosures_and_gates(
     doc: &Html,
-    mode: ExtractMode,
+    mode: ExtractionScope,
     expand: ExpandPolicy,
     format: OutputFormat,
 ) -> DisclosurePlan {
-    if !matches!(mode, ExtractMode::Clean | ExtractMode::Article) {
+    if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         return DisclosurePlan {
             baseline_root_id: None,
             rescued_panels: HashMap::new(),
@@ -474,7 +474,7 @@ pub(crate) fn plan_disclosures_and_gates(
 
     let effective_expand = match format {
         OutputFormat::Markdown | OutputFormat::Text => expand,
-        OutputFormat::Html | OutputFormat::Axtree | OutputFormat::Raw => ExpandPolicy::None,
+        OutputFormat::Html | OutputFormat::Axtree => ExpandPolicy::None,
     };
 
     let mut state = AnalyzerState {
@@ -1627,7 +1627,7 @@ fn is_pagination_label(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract::{extract_document_parsed, ExtractMode, ExtractOptions};
+    use crate::extract::{extract_document_parsed, ExtractOptions, ExtractionScope};
     use url::Url;
 
     #[test]
@@ -1647,7 +1647,7 @@ mod tests {
         let url = Url::parse("https://example.com/tabs").unwrap();
         let opts = ExtractOptions {
             format: OutputFormat::Markdown,
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             expand: ExpandPolicy::None,
             ..Default::default()
         };

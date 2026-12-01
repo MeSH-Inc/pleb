@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::extract::pdf::{extract_pdf_supervised_with_timeout, PdfWorkerError};
-use pleb::extract::{ExtractMode, ExtractOptions, OutputFormat};
+use pleb::extract::{ExtractOptions, ExtractionScope, OutputFormat};
 use pleb::fetch::{
     fetch_document, fetch_raw, sanitize_authenticated_error, sha256_hex, ContentOutcome,
     FetchError, FetchOptions, UnsupportedContentReason,
@@ -463,11 +463,11 @@ async fn structured_data_online_offline_and_raw_passthrough() {
     assert!(stdout.contains("- Format: CSV"));
     assert!(stdout.contains("| worker | 18 |"));
 
-    // ExtractMode::Full on JSON produces fenced pretty JSON.
+    // ExtractionScope::Full on JSON produces fenced pretty JSON.
     let full_opts = FetchOptions {
         render: RenderMode::Cronet,
         extract: ExtractOptions {
-            mode: ExtractMode::Full,
+            scope: ExtractionScope::Full,
             format: OutputFormat::Markdown,
             ..Default::default()
         },

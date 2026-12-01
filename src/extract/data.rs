@@ -1,8 +1,8 @@
 use serde_json::Value;
 
 use super::{
-    floor_char_boundary, longest_backtick_run, ExtractMode, ExtractOptions, ExtractedDocument,
-    ExtractedDocumentDraft, OutputFormat,
+    floor_char_boundary, longest_backtick_run, ExtractOptions, ExtractedDocument,
+    ExtractedDocumentDraft, ExtractionScope, OutputFormat,
 };
 
 pub const MAX_DATA_EXTRACT_BYTES: usize = 4 * 1024 * 1024;
@@ -468,7 +468,7 @@ fn render_malformed_fallback(
                 fenced
             )
         }
-        OutputFormat::Raw | OutputFormat::Axtree => excerpt.to_string(),
+        OutputFormat::Axtree => excerpt.to_string(),
     };
 
     ExtractedDocument::plain(None, content, truncated)
@@ -537,7 +537,7 @@ fn render_full_mode(
         OutputFormat::Markdown => {
             render_fenced_block(source, format.fence_lang(), MAX_DATA_OUTPUT_BYTES)
         }
-        OutputFormat::Raw | OutputFormat::Axtree => (source.to_string(), false),
+        OutputFormat::Axtree => (source.to_string(), false),
     };
 
     truncated |= pretty_truncated || input_too_large;
@@ -904,7 +904,7 @@ fn project_json(
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => {
-            if options.mode == ExtractMode::Full {
+            if options.scope == ExtractionScope::Full {
                 return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
             }
             return render_malformed_fallback(
@@ -945,7 +945,7 @@ fn project_json(
             selection,
         };
     }
-    if options.mode == ExtractMode::Full {
+    if options.scope == ExtractionScope::Full {
         return render_full_mode(body, DataFormat::Json, options, input_too_large).into();
     }
     let is_md = options.format == OutputFormat::Markdown;
@@ -1294,7 +1294,8 @@ pub(super) fn extract_structured_data_draft(
     let selected_json = format == DataFormat::Json
         && options.format == OutputFormat::Markdown
         && !options.sections.is_empty();
-    if options.format == OutputFormat::Html || (options.mode == ExtractMode::Full && !selected_json)
+    if options.format == OutputFormat::Html
+        || (options.scope == ExtractionScope::Full && !selected_json)
     {
         return render_full_mode(slice, format, options, input_too_large).into();
     }
@@ -1332,7 +1333,7 @@ mod tests {
             backtick_json,
             DataFormat::Json,
             &ExtractOptions {
-                mode: ExtractMode::Full,
+                scope: ExtractionScope::Full,
                 ..Default::default()
             },
         );

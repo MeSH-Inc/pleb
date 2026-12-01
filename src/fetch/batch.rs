@@ -372,7 +372,7 @@ async fn run_batch(
                     }
                 };
                 let ctx = Arc::clone(&ctx);
-                let host = batch_host_key(&ctx, &request.url, request.fetch.apply_rewrites);
+                let host = batch_host_key(&ctx, &request.url, request.fetch.applies_rewrites());
                 let host_entry = host_sems
                     .entry(host.clone())
                     .or_insert_with(|| (Arc::new(Semaphore::new(2)), 0));

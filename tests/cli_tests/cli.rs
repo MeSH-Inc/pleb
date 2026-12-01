@@ -112,7 +112,33 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
     let session_json: serde_json::Value = serde_json::from_slice(&session_out.stdout).unwrap();
     assert_eq!(session_json["cleared"], true);
 
-    // 3. ValueEnum aliases/case-insensitivity and --json --metadata-only.
+    // 3. Canonical value spellings only, and --json --metadata-only.
+    for (flag, spelling) in [
+        ("--format", "MD"),
+        ("--format", "md"),
+        ("--scope", "Clean"),
+        ("--render", "no-js"),
+        ("--render", "browser"),
+        ("--source", "none"),
+    ] {
+        let rejected = Command::new(pleb_bin)
+            .args(["--state-dir"])
+            .arg(&state_dir)
+            .args([
+                "--no-daemon",
+                "--json",
+                "fetch",
+                flag,
+                spelling,
+                &format!("{base}/ok"),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(1), "{flag} {spelling}");
+        let error: serde_json::Value = serde_json::from_slice(&rejected.stderr).unwrap();
+        assert_eq!(error["kind"], "invalid_input", "{flag} {spelling}");
+    }
     let fetch_ok = Command::new(pleb_bin)
         .args(["--state-dir"])
         .arg(&state_dir)
@@ -120,13 +146,13 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             "--no-daemon",
             "fetch",
             "--format",
-            "MD",
-            "--extract",
-            "Clean",
+            "markdown",
+            "--scope",
+            "clean",
             "--render",
-            "no-js",
+            "cronet",
             "--source",
-            "None",
+            "literal",
             "--json",
             "--metadata-only",
             &format!("{base}/ok"),
@@ -145,15 +171,14 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
     assert!(meta_json.get("content").is_none());
     assert!(meta_json["content_bytes"].as_u64().unwrap() > 0);
 
-    // 4. --format raw --output writes exact bytes without touching stdout.
+    // 4. --raw --output writes exact bytes without touching stdout.
     let raw_path = out_dir.path().join("doc.pdf");
     let raw_out = Command::new(pleb_bin)
         .args(["--state-dir"])
         .arg(&state_dir)
         .args([
             "fetch",
-            "--format",
-            "raw",
+            "--raw",
             "--output",
             raw_path.to_str().unwrap(),
             &format!("{base}/file.pdf"),
@@ -231,13 +256,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
     let fail_raw_json = Command::new(pleb_bin)
         .args(["--state-dir"])
         .arg(&state_dir)
-        .args([
-            "--json",
-            "fetch",
-            "--format",
-            "raw",
-            &format!("{base}/file.pdf"),
-        ])
+        .args(["--json", "fetch", "--raw", &format!("{base}/file.pdf")])
         .output()
         .await
         .unwrap();
@@ -428,8 +447,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
     for args in [
         vec![
             "fetch",
-            "--format",
-            "raw",
+            "--raw",
             &format!("{base}/ok"),
             &format!("{base}/ok"),
         ],
@@ -1758,8 +1776,7 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
             "https://example.com",
             "--tools",
             "manifest",
-            "--format",
-            "raw",
+            "--raw",
             "--output",
             "/tmp/pleb-unused",
         ],
@@ -2146,7 +2163,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             "--no-daemon",
             "--json",
             "crawl",
-            "--no-robots",
+            "--robots",
+            "ignore",
             &format!("{base}/missing"),
         ])
         .output()
@@ -2203,8 +2221,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             "fetch",
             "--focus",
             "q",
-            "--format",
-            "raw",
+            "--raw",
             "-o",
             "/tmp/unused.bin",
             &format!("{base}/ok"),
@@ -2726,8 +2743,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             "fetch",
             "--offset",
             "10",
-            "--format",
-            "raw",
+            "--raw",
             "-o",
             "/tmp/unused.bin",
             &format!("{base}/"),
@@ -2938,8 +2954,7 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
         vec![
             "--no-daemon",
             "fetch",
-            "--format",
-            "raw",
+            "--raw",
             "--scroll",
             "1",
             "https://example.com",
@@ -2992,7 +3007,7 @@ async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
     let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .arg("--state-dir")
         .arg(dir.path())
-        .args(["--no-daemon", "map", "--no-robots", &url])
+        .args(["--no-daemon", "map", "--robots", "ignore", &url])
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
         .output()
@@ -3212,7 +3227,7 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
     for arguments in [
         vec!["--expect-sha256", "invalid", url],
         vec!["--expect-sha256", &digest, "--stage", url],
-        vec!["--expect-sha256", &digest, "--format", "raw", url],
+        vec!["--expect-sha256", &digest, "--raw", url],
         vec!["--expect-sha256", &digest, url, url],
         vec!["--expect-sha256", &digest, "-"],
         vec!["--section", "", url],

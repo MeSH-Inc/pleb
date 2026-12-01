@@ -4,7 +4,7 @@ use url::Url;
 use super::dom::ParsedHtml;
 use super::markdown::{compact_markdown, format_destination, html_to_compact_markdown};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
-use super::{ExtractMode, ExtractOptions, ExtractedDocument, OutputFormat};
+use super::{ExtractOptions, ExtractedDocument, ExtractionScope, OutputFormat};
 
 const MAX_FEED_ITEMS: usize = 50;
 const MAX_CONTENT_ONLY_ITEM_BYTES: usize = 500;
@@ -44,7 +44,7 @@ pub fn extract_feed(
     mime: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
-    if options.mode == ExtractMode::Full || options.format == OutputFormat::Html {
+    if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
 
@@ -72,7 +72,7 @@ pub fn extract_feed(
             let rendered = render_feed_text(&feed, page_url, options);
             Ok(ExtractedDocument::plain(title, rendered, false))
         }
-        OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
+        OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     }
 }
 
@@ -270,7 +270,7 @@ fn clean_fragment_markdown(
     }
     if may_be_html && looks_like_html_fragment(trimmed) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
-        let pruned = ParsedHtml::parse(&wrapped).into_pruned_html(ExtractMode::Clean);
+        let pruned = ParsedHtml::parse(&wrapped).into_pruned_html(ExtractionScope::Clean);
         let md = html_to_compact_markdown(
             &pruned,
             page_url,
@@ -291,7 +291,7 @@ fn clean_fragment_text(fragment: &str, may_be_html: bool) -> String {
     if may_be_html && looks_like_html_fragment(trimmed) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
         ParsedHtml::parse(&wrapped)
-            .into_plain_text(ExtractMode::Clean)
+            .into_plain_text(ExtractionScope::Clean)
             .trim()
             .to_string()
     } else {

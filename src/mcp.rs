@@ -14,13 +14,13 @@ use crate::crawl::{
     MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS,
 };
 use crate::extract::{
-    ExtractMode, ExtractOptions, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
+    ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
 use crate::fetch::{
     self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
     FetchOptions, PublicFetchRequest, PublicRequestError,
 };
-use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
+use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
     BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
@@ -550,12 +550,7 @@ async fn call_fetch(
     };
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
-    if !is_batch && format == OutputFormat::Raw {
-        return Err(RpcError::invalid_params(
-            "format 'raw' is not supported over MCP; use markdown, html, text, or axtree",
-        ));
-    }
-    let mode = parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
+    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
     let expand =
         parse_opt_enum::<crate::extract::ExpandPolicy>(args, "expand")?.unwrap_or_default();
     let reveal = parse_opt_enum::<RevealPolicy>(args, "reveal")?.unwrap_or_default();
@@ -568,16 +563,17 @@ async fn call_fetch(
     let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
     let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
     let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
-    let no_rewrite = opt_bool(args, "no_rewrite")?.unwrap_or(false);
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let wait_for_selector = opt_nonempty_str(args, "wait_for_selector")?;
-    let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(false);
+    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
+        .unwrap_or(RobotsPolicy::Ignore)
+        .is_respected();
 
     let has_stage_request = !stage_resources.is_empty();
     let mut opts = FetchOptions {
         extract: ExtractOptions {
             format,
-            mode,
+            scope,
             expand,
             include_images: !no_images,
             include_links: !no_links,
@@ -592,7 +588,6 @@ async fn call_fetch(
         stage_resources,
         wait_for_selector,
         respect_robots,
-        apply_rewrites: !no_rewrite,
         no_cache,
         ..Default::default()
     };
@@ -709,7 +704,7 @@ async fn call_fetch(
             || has_stage_request
         {
             return Err(RpcError::invalid_params(
-                "'no_navigate' forbids source='negotiate', respect_robots=true, stage_resources, and network resources policies",
+                "'no_navigate' forbids source=\"negotiate\", robots=\"respect\", stage_resources, and network resources policies",
             ));
         }
     }
@@ -873,16 +868,12 @@ fn section_selector(value: &Value) -> std::result::Result<String, RpcError> {
 fn parse_sections(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Vec<String>, RpcError> {
-    match (args.get("section"), args.get("sections")) {
-        (Some(_), Some(_)) => Err(RpcError::invalid_params(
-            "'section' and 'sections' are mutually exclusive",
-        )),
-        (Some(value), None) => Ok(vec![section_selector(value)?]),
-        (None, Some(value)) => bounded_array(value, "sections", MAX_SECTION_SELECTORS)?
+    match args.get("sections") {
+        Some(value) => bounded_array(value, "sections", MAX_SECTION_SELECTORS)?
             .iter()
             .map(section_selector)
             .collect(),
-        (None, None) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -918,8 +909,10 @@ fn append_discovery_cues(
     ui_gates: &[crate::extract::UiGateDescriptor],
     surface: Surface,
 ) {
-    let allow_expand = matches!(options.mode, ExtractMode::Clean | ExtractMode::Article)
-        && matches!(options.format, OutputFormat::Markdown | OutputFormat::Text);
+    let allow_expand = matches!(
+        options.scope,
+        ExtractionScope::Clean | ExtractionScope::Article
+    ) && matches!(options.format, OutputFormat::Markdown | OutputFormat::Text);
     lines.extend(
         [
             fetch::format_resource_cue(resources, surface),
@@ -1457,12 +1450,12 @@ async fn call_extract(
     let parsed_url = fetch::offline_base_url(url.as_deref()).map_err(RpcError::invalid_params)?;
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
-    if matches!(format, OutputFormat::Raw | OutputFormat::Axtree) {
+    if format == OutputFormat::Axtree {
         return Err(RpcError::invalid_params(
             "pleb_extract supports only format 'markdown', 'text', or 'html'",
         ));
     }
-    let mode = parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
+    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
     let expand =
         parse_opt_enum::<crate::extract::ExpandPolicy>(args, "expand")?.unwrap_or_default();
     let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
@@ -1532,7 +1525,7 @@ async fn call_extract(
     };
     let extract_opts = ExtractOptions {
         format,
-        mode,
+        scope,
         expand,
         include_images: !no_images,
         include_links: !no_links,
@@ -2182,7 +2175,7 @@ fn format_mcp_crawl_output(
                 page.status_code, page.strategy, page.depth
             );
             if let Some(next_offset) = cut.next_offset {
-                let extract = crawl::extract_mode_arg(result.extract_mode, " extract=");
+                let extract = crawl::scope_setting(result.scope, " scope=");
                 let _ = write!(text, "\nNext-Offset: {next_offset} (follow up with pleb_fetch url=\"{url}\" offset={next_offset}{extract})");
             }
             if !cut.text.is_empty() {
@@ -2437,21 +2430,22 @@ async fn call_crawl(
     let raw_url = required_str(args, "url")?;
     let max_depth = opt_u32_range(args, "depth", 0, MAX_CRAWL_DEPTH)?.unwrap_or(2);
     let max_pages = opt_u32_range(args, "max_pages", 1, MAX_CRAWL_PAGES)?.unwrap_or(10);
-    let extract_mode =
-        parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
+    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
     let focus = opt_nonempty_str(args, "focus")?;
     let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
     let max_output_bytes = opt_positive_usize(args, "max_output_bytes")?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let include_document_leaves = opt_bool(args, "include_leaves")?.unwrap_or(false);
-    let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
+    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
+        .unwrap_or(RobotsPolicy::Respect)
+        .is_respected();
 
     let opts = CrawlOptions {
         max_depth,
         max_pages,
         format: OutputFormat::Markdown,
-        extract_mode,
+        scope,
         respect_robots,
         path_filter,
         max_attempts,
@@ -2484,11 +2478,13 @@ async fn call_map(
 ) -> std::result::Result<Value, RpcError> {
     let raw_url = required_str(args, "url")?;
     let limit = opt_u32_range(args, "limit", 1, MAX_MAP_URLS)?.unwrap_or(100);
-    let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
+    let use_sitemap = !opt_bool(args, "no_sitemap")?.unwrap_or(false);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
     let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
-    let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
+    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
+        .unwrap_or(RobotsPolicy::Respect)
+        .is_respected();
 
     let opts = MapOptions {
         limit,
@@ -2687,7 +2683,7 @@ fn parse_opt_enum<T: ValueEnum>(
     let Some(raw) = opt_nonempty_str(args, key)? else {
         return Ok(None);
     };
-    T::from_str(&raw, true)
+    T::from_str(&raw, false)
         .map(Some)
         .map_err(|msg| RpcError::invalid_params(format!("invalid '{key}': {msg}")))
 }
@@ -2998,7 +2994,7 @@ mod wire_tests {
         let crawl = crawl::CrawlResult {
             seed_final_origin: Some("https://canonical.example.com".to_owned()),
             pages,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
             omitted_document_leaves: 0,

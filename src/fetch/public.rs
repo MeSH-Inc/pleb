@@ -30,7 +30,7 @@ pub enum PublicRequestError {
     PrivateHost { parameter: String },
     #[error(transparent)]
     InvalidOptions(#[from] FetchError),
-    #[error("public requests forbid format='raw' and format='axtree'")]
+    #[error("public requests forbid format='axtree'")]
     OutputFormat,
     #[error("public requests require render='auto' or 'cronet'")]
     RenderMode,
@@ -67,7 +67,7 @@ pub(crate) fn validate_public_runtime(
 }
 
 pub(crate) fn validate_public_format(format: OutputFormat) -> Result<(), PublicRequestError> {
-    if matches!(format, OutputFormat::Raw | OutputFormat::Axtree) {
+    if format == OutputFormat::Axtree {
         return Err(PublicRequestError::OutputFormat);
     }
     Ok(())
@@ -378,18 +378,16 @@ mod tests {
                 PublicRequestError::RenderMode,
             );
         }
-        for format in [OutputFormat::Raw, OutputFormat::Axtree] {
-            reject(
-                FetchOptions {
-                    extract: ExtractOptions {
-                        format,
-                        ..Default::default()
-                    },
+        reject(
+            FetchOptions {
+                extract: ExtractOptions {
+                    format: OutputFormat::Axtree,
                     ..Default::default()
                 },
-                PublicRequestError::OutputFormat,
-            );
-        }
+                ..Default::default()
+            },
+            PublicRequestError::OutputFormat,
+        );
         for options in [
             FetchOptions {
                 reveal: RevealPolicy::Tabs,
@@ -503,19 +501,17 @@ mod tests {
         }
         assert!(crawl(PUBLIC_URL).unwrap().options().public_only);
         assert!(map(PUBLIC_URL).unwrap().options().public_only);
-        for format in [OutputFormat::Raw, OutputFormat::Axtree] {
-            assert!(matches!(
-                PublicCrawlRequest::new(
-                    &ctx,
-                    PUBLIC_URL,
-                    CrawlOptions {
-                        format,
-                        ..Default::default()
-                    }
-                ),
-                Err(PublicRequestError::OutputFormat)
-            ));
-        }
+        assert!(matches!(
+            PublicCrawlRequest::new(
+                &ctx,
+                PUBLIC_URL,
+                CrawlOptions {
+                    format: OutputFormat::Axtree,
+                    ..Default::default()
+                }
+            ),
+            Err(PublicRequestError::OutputFormat)
+        ));
     }
 
     #[tokio::test]

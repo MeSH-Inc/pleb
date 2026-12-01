@@ -327,32 +327,34 @@ One commit on `main` that passes `cargo check --all-targets --features cronet` a
 
 - adds `schemars = "1.2"` and `serde_path_to_error = "0.1"`;
 - extracts `src/cli.rs`;
-- adds `src/arguments/` with the value types, `ArgumentError`, `parse_group`, `ValidationContext`, the compaction transform, every leaf group and composite with final field names, and `validate()` signatures;
+- adds `src/arguments/` with the value types, `ArgumentError`, `parse_group` and the compaction transform; the `Bounded` aliases are the single declaration of each range, and the domain limit constants are derived from them;
 - makes the enum renames and derives, and deletes the aliases and `ignore_case`;
-- replaces `ExtractOptions.expand` with `reveal: RevealPolicy`, with static rescue for `tabs` and `all` as today;
-- adds `SourceMode::Literal` and deletes `apply_rewrites`;
-- deletes `OutputFormat::Raw` (CLI `--raw` routes to `fetch_raw`);
-- adds `RobotsPolicy`;
+- adds `SourceMode::Literal` and deletes `--no-rewrite` and `apply_rewrites`;
+- deletes `OutputFormat::Raw`; CLI `--raw` routes to `fetch_raw` and rejects `--format`, `--scope` and the projection flags;
+- adds `RobotsPolicy` and moves both surfaces to `robots`, `no_sitemap`, `scope` and `sections`;
+- moves `README-FULL.md`, `llms-full.txt` and `skills/pleb/SKILL.md` to the renamed flags;
 - adapts call sites mechanically across `src/` and `tests/`.
+
+Leaf groups, composites, `ValidationContext` and the `validate()` bodies land with their first consumers in Waves 2 and 3, so no declaration exists without a caller.
 
 ### Wave 2 — Fetch and Extract on Typed Arguments
 
 - **Parsing.** CLI `fetch`/`extract` and MCP `pleb_fetch`/`pleb_extract` parse into composites. `FetchArguments::validate` and `ExtractArguments::validate` own all shared rules, and the imperative duplicates in `main.rs` and `mcp.rs` are deleted.
-- **Batch.** `BatchItemArguments` replaces `parse_batch_request` and `apply_fetch_projection`. The batch-option lists are derived from groups. `max_chars_per_url` is deleted and per-item `max_bytes` budgets apply.
-- **Reveal.** Implements the reveal mechanism (Section 4.6): static `disclosures` rescue, public-batch static `reveal`, passive-attach static `reveal`, and cronet static `reveal`. Updates the UI-gate cue wording.
+- **Batch.** `BatchItemArguments` replaces `parse_batch_request` and `apply_fetch_projection`. The batch-option lists are derived from groups. `max_chars_per_url` is deleted and per-item `max_bytes` budgets apply. MCP `stage_resources` accepts arrays only.
+- **Reveal.** Replaces `ExtractOptions.expand` with `reveal: RevealPolicy`, deletes `--expand` and `ExpandPolicy`, and implements the reveal mechanism (Section 4.6): static `disclosures` rescue, public-batch static `reveal`, passive-attach static `reveal`, and cronet static `reveal`. Updates the UI-gate cue wording.
 - **Schemas.** `tools/list` and `pleb schema` inputs for `pleb_fetch` and `pleb_extract` become generated. `canonical_input` conditionals are rewritten for fetch and extract.
 
 ### Wave 3 — Search, Crawl, Map, and Network Scoping
 
-- **Parsing.** `search`, `crawl` and `map` parse on both surfaces into `SearchArguments`, `CrawlArguments` and `MapArguments`. `Bounded` rejection replaces every CLI clamp, and `robots`/`no_sitemap` replace the old flags.
+- **Parsing.** `search`, `crawl` and `map` parse on both surfaces into `SearchArguments`, `CrawlArguments` and `MapArguments`. `Bounded` rejection replaces every CLI clamp and literal default.
 - **Scoping.** `NetworkArguments` is scoped (Section 4.7).
-- **Deletions.** The last MCP helpers, the input property builders in `schema.rs`, and the limit constants go. `tools/list` becomes fully generated and passes the size gate.
+- **Deletions.** The last MCP helpers, the input property builders in `schema.rs`, and the derived limit constants go. `tools/list` becomes fully generated and passes the size gate.
 
 ### Wave 4 — Reference Documentation and Barrier
 
 - **Documentation.**
   - The reference generator, markers and the two documentation tests.
-  - `README-FULL.md`, `llms-full.txt`, `README.md`, `llms.txt` and `skills/pleb/SKILL.md` move to the final vocabulary.
+  - `README-FULL.md`, `llms-full.txt`, `README.md`, `llms.txt` and `skills/pleb/SKILL.md` move to the generated reference blocks.
   - `docs/15-local-evidence-snapshots-and-citations.md` moves to the final names (`scope`, `reveal`), and its limit- and list-relocation item is marked as covered by Milestone 16.
 - **Barrier.** `pipeline-reducer` runs the whole-repo Subtraction Pass behind the barrier. `coordinator` pushes `main` and runs `cargo install --path . --features cronet --locked`.
 

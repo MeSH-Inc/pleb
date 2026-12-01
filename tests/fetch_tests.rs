@@ -6,7 +6,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, map, CrawlOptions, DocumentLeafKind, MapOptions, TraversalStopReason};
-use pleb::extract::{ExtractMode, ExtractOptions, OutputFormat};
+use pleb::extract::{ExtractOptions, ExtractionScope, OutputFormat};
 use pleb::fetch::{
     batch_exit_code, fetch_batch, fetch_document, fetch_raw, parse_batch_stdin, BatchFetchOptions,
     BatchItemResult, FetchError, FetchOptions,
@@ -491,7 +491,7 @@ async fn crawl_updates_origin_after_seed_redirect() {
             max_depth: 1,
             max_pages: 5,
             format: OutputFormat::Markdown,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             respect_robots: false,
             path_filter: None,
             ..Default::default()
@@ -585,7 +585,7 @@ async fn crawl_enforces_max_pages_and_deterministic_order_under_concurrency() {
             max_depth: 1,
             max_pages: 4,
             format: OutputFormat::Markdown,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             respect_robots: false,
             path_filter: None,
             ..Default::default()
@@ -659,7 +659,7 @@ async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
         max_depth: 1,
         max_pages: 5,
         format: OutputFormat::Markdown,
-        extract_mode: ExtractMode::Clean,
+        scope: ExtractionScope::Clean,
         respect_robots: false,
         path_filter: None,
         ..Default::default()
@@ -1483,10 +1483,10 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
     assert_ne!(soft404.strategy, "markdown_mirror");
     assert!(soft404.content.contains("Real HTML content"));
 
-    // 3. SourceMode::None bypasses structured source resolution.
+    // 3. SourceMode::Literal bypasses structured source resolution.
     let none_opts = FetchOptions {
         render: RenderMode::Cronet,
-        source: SourceMode::None,
+        source: SourceMode::Literal,
         ..Default::default()
     };
     let none_res = fetch_document(&ctx, &format!("{base}/docs/guide"), &none_opts)
@@ -1664,10 +1664,10 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         .content
         .contains("Served directly via Accept header."));
 
-    // 5. SourceMode::None and OutputFormat::Html bypass HTTP Link and HTML <link> mirrors.
+    // 5. SourceMode::Literal and OutputFormat::Html bypass HTTP Link and HTML <link> mirrors.
     let none_opts = FetchOptions {
         render: RenderMode::Cronet,
-        source: SourceMode::None,
+        source: SourceMode::Literal,
         ..Default::default()
     };
     let none_link = fetch_document(&ctx, &format!("{base}/link-header"), &none_opts)
@@ -3235,7 +3235,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
             max_depth: 1,
             max_pages: 5,
             format: OutputFormat::Markdown,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             respect_robots: false,
             path_filter: None,
             ..Default::default()
@@ -4616,7 +4616,7 @@ async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() 
     let url = format!("{base}/document");
     let options = FetchOptions {
         render: RenderMode::Cronet,
-        source: SourceMode::None,
+        source: SourceMode::Literal,
         ..Default::default()
     };
     let all = fetch_document(&ctx, &url, &options).await.unwrap();
@@ -4709,7 +4709,7 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
                 &format!("{base}{route}"),
                 &FetchOptions {
                     render: RenderMode::Cronet,
-                    source: SourceMode::None,
+                    source: SourceMode::Literal,
                     extract: ExtractOptions {
                         sections: vec![selector.into(), "Missing".into()],
                         max_bytes,
@@ -4741,7 +4741,7 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
         &format!("{base}/document?private=secret"),
         &FetchOptions {
             render: RenderMode::Cronet,
-            source: SourceMode::None,
+            source: SourceMode::Literal,
             expected_sha256: Some("0".repeat(64)),
             ..Default::default()
         },

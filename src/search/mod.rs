@@ -29,12 +29,25 @@ const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 const SERPER_SEARCH_ENDPOINT: &str = "https://google.serper.dev/search";
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
-pub const MAX_SEARCH_LIMIT: usize = 20;
+pub const MAX_SEARCH_LIMIT: usize = crate::arguments::SearchLimit::MAX as usize;
 const MAX_EXTRA_SNIPPETS: usize = 5;
 const MAX_ALTERNATE_URLS: usize = 3;
 const RRF_K: f64 = 60.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Search provider routing.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchProvider {
     #[default]
     Auto,
@@ -43,7 +56,8 @@ pub enum SearchProvider {
     Serper,
     Exa,
     Searxng,
-    #[value(name = "duckduckgo", alias = "ddg")]
+    #[value(name = "duckduckgo")]
+    #[serde(rename = "duckduckgo")]
     DuckDuckGo,
     Federated,
 }
@@ -91,7 +105,20 @@ impl ConcreteProvider {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Search routing intent.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     #[default]
     Auto,
@@ -99,7 +126,19 @@ pub enum SearchMode {
     Semantic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// Search result recency filter.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Freshness {
     Day,
     Week,

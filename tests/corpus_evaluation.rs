@@ -8,7 +8,7 @@ use pleb::extract::webmcp::{
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
     format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExpandPolicy,
-    ExtractMode, ExtractOptions, OutputFormat, ParsedHtml, ResourceKind,
+    ExtractOptions, ExtractionScope, OutputFormat, ParsedHtml, ResourceKind,
 };
 use pleb::fetch::ContentOutcome;
 use pleb::policy::{classify_response_with_context, is_safe_redirect_url, ResponseClassification};
@@ -469,10 +469,10 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             "html" => OutputFormat::Html,
             _ => OutputFormat::Markdown,
         };
-        let mode = match v.mode.as_str() {
-            "article" => ExtractMode::Article,
-            "full" => ExtractMode::Full,
-            _ => ExtractMode::Clean,
+        let scope = match v.mode.as_str() {
+            "article" => ExtractionScope::Article,
+            "full" => ExtractionScope::Full,
+            _ => ExtractionScope::Clean,
         };
         let expand = match v.expand.as_deref().unwrap_or("none") {
             "none" => ExpandPolicy::None,
@@ -482,7 +482,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         };
         let opts = ExtractOptions {
             format,
-            mode,
+            scope,
             expand,
             include_images: v.include_images,
             include_links: v.include_links,
@@ -613,8 +613,9 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         }
 
         if !v.forbidden_all_outputs_substrings.is_empty() {
-            let allow_expand_hint = matches!(mode, ExtractMode::Clean | ExtractMode::Article)
-                && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
+            let allow_expand_hint =
+                matches!(scope, ExtractionScope::Clean | ExtractionScope::Article)
+                    && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
             let combined_outputs = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 doc.content,

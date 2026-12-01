@@ -13,6 +13,7 @@
 pub mod arguments;
 pub mod artifacts;
 pub mod auth;
+pub mod cli;
 pub mod context;
 pub mod crawl;
 pub mod daemon;

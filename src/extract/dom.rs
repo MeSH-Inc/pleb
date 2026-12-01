@@ -7,7 +7,7 @@ use url::Url;
 use super::resources::{index_resources_in_subtree, ResourceDescriptor};
 use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, UiGateDescriptor};
 use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
-use super::{ExpandPolicy, ExtractMode, OutputFormat};
+use super::{ExpandPolicy, ExtractionScope, OutputFormat};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DomTextMetrics {
@@ -340,7 +340,7 @@ impl ParsedHtml {
 
     fn prune_and_render_with_gates(
         mut self,
-        mode: ExtractMode,
+        mode: ExtractionScope,
         expand: ExpandPolicy,
         format: OutputFormat,
         resources_base: Option<&Url>,
@@ -392,14 +392,14 @@ impl ParsedHtml {
         (out, resources, ui_gates)
     }
 
-    pub fn into_pruned_html(self, mode: ExtractMode) -> String {
+    pub fn into_pruned_html(self, mode: ExtractionScope) -> String {
         self.into_pruned_html_with_gates(mode, ExpandPolicy::None, None)
             .0
     }
 
     pub(crate) fn into_pruned_html_with_gates(
         self,
-        mode: ExtractMode,
+        mode: ExtractionScope,
         expand: ExpandPolicy,
         base_url: Option<&Url>,
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
@@ -414,14 +414,14 @@ impl ParsedHtml {
         )
     }
 
-    pub fn into_plain_text(self, mode: ExtractMode) -> String {
+    pub fn into_plain_text(self, mode: ExtractionScope) -> String {
         self.into_plain_text_with_gates(mode, ExpandPolicy::None, None)
             .0
     }
 
     pub(crate) fn into_plain_text_with_gates(
         self,
-        mode: ExtractMode,
+        mode: ExtractionScope,
         expand: ExpandPolicy,
         base_url: Option<&Url>,
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
@@ -437,7 +437,7 @@ impl ParsedHtml {
 
     pub(crate) fn extract_resources_and_gates(
         self,
-        mode: ExtractMode,
+        mode: ExtractionScope,
         format: OutputFormat,
         base_url: &Url,
     ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
@@ -625,7 +625,7 @@ fn walk_node_metrics(
 
 fn prune_dom(
     doc: &mut Html,
-    mode: ExtractMode,
+    mode: ExtractionScope,
     rescued_ids: &HashSet<NodeId>,
     math_only_nodes: &mut HashSet<NodeId>,
 ) -> HashMap<NodeId, NodeMetrics> {
@@ -634,7 +634,7 @@ fn prune_dom(
     collect_selector_ids(doc, &ALWAYS_STRIP_SEL, &mut to_detach);
     collect_selector_ids(doc, &PRE_NOISE_SEL, &mut to_detach);
 
-    if matches!(mode, ExtractMode::Clean | ExtractMode::Article) {
+    if matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         collect_selector_ids(doc, &BOILERPLATE_TAG_SEL, &mut to_detach);
         collect_selector_ids(doc, &WEBMCP_FORM_SEL, &mut to_detach);
 
@@ -818,7 +818,7 @@ fn prune_dom(
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
     let (mut metrics, _) = collect_doc_metrics(doc, None);
 
-    if matches!(mode, ExtractMode::Clean | ExtractMode::Article) {
+    if matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         let mut density_detach = Vec::new();
         if let Some(root) = doc.tree.get(doc.root_element().id()) {
             collect_link_density_prune_ids(root, false, false, &metrics, &mut density_detach);
@@ -1281,12 +1281,12 @@ fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
 
 pub(crate) fn select_root_id(
     doc: &Html,
-    mode: ExtractMode,
+    mode: ExtractionScope,
     metrics: &HashMap<NodeId, NodeMetrics>,
 ) -> NodeId {
     let body_id = body_or_root_id(doc);
 
-    if mode != ExtractMode::Article {
+    if mode != ExtractionScope::Article {
         return body_id;
     }
 

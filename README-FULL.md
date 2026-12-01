@@ -46,7 +46,7 @@ Key capabilities beyond upstream `wickproject/wick`:
 
 ## Benchmarks
 
-Reproducible offline benchmark across all `49` benchmarked fixtures from [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs) (`43` extractable documents in `ExtractMode::Clean` -> `OutputFormat::Markdown`, `50` warm release passes per fixture on Apple Silicon, plus `6` non-extractable gate fixtures):
+Reproducible offline benchmark across all `49` benchmarked fixtures from [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs) (`43` extractable documents in `ExtractionScope::Clean` -> `OutputFormat::Markdown`, `50` warm release passes per fixture on Apple Silicon, plus `6` non-extractable gate fixtures):
 
 ```bash
 cargo run --release --example corpus_benchmark
@@ -211,7 +211,7 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 CLI / Library Call
   │
   ├─► Policy & Routing (src/policy/)
-  │     • Apply bundled + local site-rules.json (unless --no-rewrite)
+  │     • Apply bundled + local site-rules.json (unless --source literal)
   │     • Optional robots.txt check (opt-in on fetch, default on crawl/map)
   │     • Structured source candidate check (GitHub/GitLab/Gist raw_source)
   │     • Select initial transport (Cronet vs. CEF via rules + site-cache.json)
@@ -301,7 +301,7 @@ In `--render auto` mode (default):
    - Other `4xx`/`5xx` statuses -> `HttpError` (exit code `3`).
 3. Successful escalations are recorded in `site-cache.json` so subsequent requests to the same host avoid repeating failed probes.
 
-Use `--render cef` (aliases: `browser`, `render`, `js`) to force local Chromium rendering, `--render cdp` (aliases: `kitesurf`, `remote`) to force remote/local WebSocket CDP rendering, or `--render cronet` (aliases: `network`, `fast`, `no-js`, `nojs`) to force network-only transport. Pass `--prefer-cdp` (`PLEB_PREFER_CDP`) to escalate to CDP ahead of local CEF in `--render auto`.
+Use `--render cef` to force local Chromium rendering, `--render cdp` to force remote/local WebSocket CDP rendering, or `--render cronet` to force network-only transport. Pass `--prefer-cdp` (`PLEB_PREFER_CDP`) to escalate to CDP ahead of local CEF in `--render auto`.
 
 ### Pluggable CDP / Kitesurf Renderer (`--render cdp`, `--format axtree`)
 
@@ -309,7 +309,7 @@ When `--cdp-url` (`PLEB_CDP_URL`) is configured (and `--proxy` is unset so WebSo
 
 - **Endpoint security**: Plaintext `ws://` is restricted to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) and verified via post-TCP-connect `peer_addr().ip().is_loopback()` before WebSocket upgrade. Remote `wss://` endpoints reject local/private target URLs, sanitize non-`101` HTTP errors to status code only, redact query parameters (`?token=...`) in logs/`status`, and attach host-scoped `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers only when the `wss://` host matches `cdp-access-host`.
 - **Kitesurf fast mode & isolation**: Automatically appends `?layout=off` on `/devtools/browser` (or sends `Kitesurf.setLayoutMode({ mode: "off" })` on `/devtools/page/<id>`) unless `--format axtree` needs CSS visibility layout. Intercepts sub-navigations via `Fetch.enable` (`Fetch.requestPaused`) and navigation events against SSRF and CDP self-SSRF, captures `WebMCP.enable` imperative tools, polls `Kitesurf.getPageState` (`125ms` ticks, max `1s`, or `250ms` fallback), and closes owned targets cleanly (`Target.closeTarget`, `500ms` grace) without invoking `Browser.close`.
-- **`--format axtree` (alias `ax`)**: Requests `Accessibility.getFullAXTree`, skips ignored/generic wrapper nodes while promoting children, escapes control bytes, and truncates safely via `--max-bytes`. Requires CDP (rejects `--stage`, `--render cronet`, `--render cef`, `--proxy`, and unset `--cdp-url`).
+- **`--format axtree`**: Requests `Accessibility.getFullAXTree`, skips ignored/generic wrapper nodes while promoting children, escapes control bytes, and truncates safely via `--max-bytes`. Requires CDP (rejects `--stage`, `--render cronet`, `--render cef`, `--proxy`, and unset `--cdp-url`).
 
 ### Web Bot Auth (RFC 9421 Ed25519)
 
@@ -331,7 +331,7 @@ Pass `--no-daemon` (or set `PLEB_NO_DAEMON=1`) to run transport in-process. If a
 
 ## Extraction and Source Negotiation
 
-Raw HTML spends most of its bytes on navigation menus, hidden popovers, cookie banners, tracking query parameters, code-gutter tables, and duplicate visual spans that waste context tokens. In its default mode (`--extract clean --source auto --resources none`), `pleb fetch` runs a deterministic, single-parse `O(N)` pipeline before emitting Markdown or plain text.
+Raw HTML spends most of its bytes on navigation menus, hidden popovers, cookie banners, tracking query parameters, code-gutter tables, and duplicate visual spans that waste context tokens. In its default mode (`--scope clean --source auto --resources none`), `pleb fetch` runs a deterministic, single-parse `O(N)` pipeline before emitting Markdown or plain text.
 
 ### Structured Source Negotiation (`--source`)
 
@@ -339,7 +339,7 @@ Raw HTML spends most of its bytes on navigation menus, hidden popovers, cookie b
 | :--- | :--- |
 | `--source auto` *(default)* | Preserves Chrome's primary `Accept` header while rewriting GitHub `/blob/`, GitLab `/-/blob/`, and Gist URLs to lossless raw sources (`strategy: "raw_source"`, with automatic HTML fallback on `404` or binary responses) and following advertised RFC 8288 `Link` or HTML `<link rel="alternate" type="text/markdown">` mirrors (`strategy: "markdown_mirror"`). |
 | `--source negotiate` | Sends `Accept: text/markdown` on the primary HTTP GET (`strategy: "markdown_negotiated"`) and probes `<path>.md` on documentation paths when HTML lacks an alternate link. |
-| `--source none` | Disables raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. Automatically applied for `--format html`, `--format raw`, `--format axtree`, `--render cef`, and `--render cdp`. |
+| `--source literal` | Fetches exactly the requested URL: disables host rewrites from `site-rules.json`, forge raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. `--format html`, `--format axtree`, `--raw`, `--render cef`, and `--render cdp` also skip raw-source rewrites and negotiation but keep host rewrites. |
 
 ### Five-Stage Cleanup Pipeline
 
@@ -437,9 +437,9 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 
 - **Native Markdown (`text/markdown`)**: Strips leading YAML frontmatter in `clean`/`article` modes (promoting `title` to `# Heading`), resolves relative links and reference definitions outside fenced code blocks, strips inline HTML/MDX tags when emitting `--format text`, compacts whitespace, and applies fence-safe `--max-bytes` truncation.
 - **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, while encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
-- **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--format raw`.
+- **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--raw`.
 - **OpenAPI 3.x and Swagger 2.0 JSON** project into a compact operation index, individual method and path sections, and schema summaries in Markdown and text. Use `--focus` to find operations by name or `--section "GET /pets"` to read one operation.
-- **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Automatically converted into compact Markdown digests in `clean`/`article` modes (pass `--extract full` or `--format raw` for verbatim XML/JSON).
+- **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Automatically converted into compact Markdown digests in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
 - **YouTube watch pages**: Extracts title, channel, duration, description, and prioritized caption tracks directly from `ytInitialPlayerResponse` over Cronet without launching CEF.
 - **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Strips timing cues, metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
 - **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/encrypted PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
@@ -448,9 +448,9 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 
 | Control | Behavior |
 | :--- | :--- |
-| `--extract clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). In every non-HTML output format, `clean` and `article` also remove invisible Unicode tag characters (`U+E0000`–`U+E007F`) and bidirectional overrides/isolates from every content type, including Markdown, plain text, feeds, transcripts, and raw source files. |
-| `--extract article` | Applies all `clean` pruning, then scopes output to the primary `<article>` (single or `>= 65%` dominant), `<main>` / `[role="main"]`, or highest non-link-text container. |
-| `--extract full` | Keeps the full document body (including YAML frontmatter and verbatim feed/transcript payloads and invisible Unicode), stripping only executable `<script>`/`<style>`/`<noscript>`/`<template>` and `<pre>` UI noise. |
+| `--scope clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). In every non-HTML output format, `clean` and `article` also remove invisible Unicode tag characters (`U+E0000`–`U+E007F`) and bidirectional overrides/isolates from every content type, including Markdown, plain text, feeds, transcripts, and raw source files. |
+| `--scope article` | Applies all `clean` pruning, then scopes output to the primary `<article>` (single or `>= 65%` dominant), `<main>` / `[role="main"]`, or highest non-link-text container. |
+| `--scope full` | Keeps the full document body (including YAML frontmatter and verbatim feed/transcript payloads and invisible Unicode), stripping only executable `<script>`/`<style>`/`<noscript>`/`<template>` and `<pre>` UI noise. |
 | `--max-bytes <N>` | Hard UTF-8 byte cap with line-boundary and balanced code-fence closing before `[... truncated]`. |
 | `--no-images` / `--no-links` | Drops image tags or unwraps anchors to plain text when context budget is tight. |
 
@@ -473,7 +473,7 @@ During its single `O(N)` DOM pass, `pleb fetch` indexes linked non-prose resourc
 ### Selective and Direct Staging
 
 - For `--stage-resources <IDS>`, copy resource IDs from the current page’s manifest or cue and pass them as a comma-separated list (for example `r_01ab23cd,r_45ef6789`). Exact resource URLs are also accepted.
-- `--stage`: Directly downloads and stages a single binary/document URL into `<state_dir>/artifacts/`, printing its local path (or JSON metadata with `--json`). Conflicts with `--output`, `--metadata-only`, `--jsonl`, `--format raw`, and batch mode.
+- `--stage`: Directly downloads and stages a single binary/document URL into `<state_dir>/artifacts/`, printing its local path (or JSON metadata with `--json`). Conflicts with `--output`, `--metadata-only`, `--jsonl`, `--raw`, and batch mode.
 - `--referer <URL>`: Supplies a parent page URL to compute `strict-origin-when-cross-origin` `Referer` and `Sec-Fetch-Site` (`same-origin`, `same-site`, `cross-site`) headers on direct asset fetches.
 
 ### Artifact Store Contract
@@ -486,7 +486,7 @@ Staged files are written atomically to `<state_dir>/artifacts/<hash>-<name>.<ext
 
 ### Search Providers and Routing
 
-`pleb search` supports six concrete providers (`brave`, `tavily`, `serper`, `exa`, `searxng`, and zero-key `duckduckgo` / `ddg`) plus two orchestration modes (`auto` and `federated`):
+`pleb search` supports six concrete providers (`brave`, `tavily`, `serper`, `exa`, `searxng`, and zero-key `duckduckgo`) plus two orchestration modes (`auto` and `federated`):
 
 - **`--provider auto` *(default)***: Routes queries to the highest-priority configured and healthy provider according to `--mode`, `--extra-snippets`, and query shape, falling back to `duckduckgo` if no API provider is configured or all configured providers fail:
   - `--mode semantic`: `exa -> tavily -> brave -> serper -> searxng -> duckduckgo`
@@ -502,7 +502,7 @@ Provider health, monthly UTC request counts, error cooldowns, and Brave burst pa
 Pages declaring HTML `<form toolname="..." tooldescription="...">` controls or registering imperative tools via `navigator.modelContext.registerTool(...)` (captured over CDP `WebMCP.enable`) are indexed read-only into `tools` (`WebMcpToolDescriptor[]`, capped at `32` tools per page with `untrusted_content: true` enforced):
 
 - `--tools none` *(default)*: Populates `tools` in `--json`/`--jsonl`/`--metadata-only` and prints a concise one-line `stderr` cue (`Tools: ...`) on non-JSON fetches.
-- `--tools manifest`: Appends a `## Page Tools (WebMCP)` Markdown section and tool input JSON Schemas (conflicts with `--stage` and `--format raw`).
+- `--tools manifest`: Appends a `## Page Tools (WebMCP)` Markdown section and tool input JSON Schemas (conflicts with `--stage` and `--raw`).
 
 ### Credential Storage (`pleb auth`)
 
@@ -529,7 +529,7 @@ pleb auth remove tavily
 
 ## Crawl and Map
 
-Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--no-robots` to override) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
+Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--robots ignore` to override) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 
 - **`pleb crawl`**: Performs breadth-first crawling over same-origin links using bounded concurrency (`4` workers anonymous, serial when authenticated), polite per-origin spacing (`100ms` default, or `robots.txt` `Crawl-delay` when present), post-redirect origin tracking, canonical alias deduplication (`alias_urls`), and deterministic output ordering. Caps `--depth` at `5` (default `2`), `--max-pages` at `50` (default `10`), `--max-attempts` at `200`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes. Supports `--focus <QUERY>` (per-page BM25 section projection), `--max-output-bytes <BYTES>` (aggregate output cap), `--no-cache`, and `--include-leaves` (opt-in fetching of discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves; default records them in `document_leaves` without downloading). Seed URL errors propagate loudly (non-zero exit), while broken child links are recorded in `failed_pages`.
 - **`pleb map`**: Adopts the seed's canonical post-redirect origin when anonymous (or stays strictly pinned when authenticated), discovers site URLs and document leaves from `robots.txt` `Sitemap:` directives, recursive `<sitemapindex>` trees (up to depth `3`, `64` sitemaps, `32 MiB` decompressed `.xml.gz` cap; counted separately in `sitemaps_fetched`), and bounded HTML page attempts (`--max-attempts`, default `20`, max `200`) unless `--no-sitemap` is set. Supports `--no-cache` and caps `--limit` at `5000` (default `100`).
@@ -568,11 +568,11 @@ Fetch one or more `http`/`https` URLs, or pass `-` to read newline-separated URL
 
 ```bash
 pleb fetch https://example.com
-pleb fetch --extract article --expand tabs --no-images https://example.com/post
+pleb fetch --scope article --expand tabs --no-images https://example.com/post
 pleb fetch --render cef --wait-for-selector "article" https://x.com/user
 pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
 pleb fetch --format text https://news.ycombinator.com
-pleb fetch --format raw --output doc.pdf https://example.com/doc.pdf
+pleb fetch --raw --output doc.pdf https://example.com/doc.pdf
 pleb fetch --stage --referer https://example.com/guide https://example.com/arch.png
 pleb fetch --json --metadata-only https://example.com
 pleb fetch --jsonl --concurrency 4 https://example.com https://example.org
@@ -581,31 +581,31 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 
 | Flag | Values / Default | Notes |
 | :--- | :--- | :--- |
-| `--format <FMT>` | `markdown` *(default)*, `html`, `text`, `axtree`, `raw` | Aliases: `md`, `txt`, `ax`. `axtree` requires CDP (`--cdp-url`); `raw` rejects `--json`, `--jsonl`, `--metadata-only`, `--stage`, `--no-navigate`, batch mode, and writing to a TTY without `-o`. |
-| `--extract <MODE>` | `clean` *(default)*, `article`, `full` | Extraction scope for HTML, Markdown, feeds, and transcripts. |
+| `--format <FMT>` | `markdown` *(default)*, `html`, `text`, `axtree` | `axtree` requires CDP (`--cdp-url`). |
+| `--raw` | flag | Write the response bytes without extraction (network transport, no rewrites). Rejects `--format`, `--scope`, `--json`, `--jsonl`, `--metadata-only`, `--stage`, `--focus`, `--section`, `--outline`, `--offset`, `--no-navigate`, batch mode, and writing to a TTY without `-o`. |
+| `--scope <SCOPE>` | `clean` *(default)*, `article`, `full` | Extraction scope for HTML, Markdown, feeds, and transcripts. |
 | `--expand <POLICY>` | `none` *(default)*, `tabs`, `all` | In-landmark ARIA disclosure rescue (`tabs` recovers hidden `[role="tabpanel"]` panels; `all` adds uniquely paired `[aria-expanded="false"][aria-controls]` disclosures; up to 32 panels). |
-| `--reveal <POLICY>` | `none` *(default)*, `tabs`, `disclosures`, `all` | Declarative pre-capture DOM reveal inside `<main>`/`[role="main"]` for unmounted tabs/disclosures over CEF `v6-meta` or navigated CDP (implies matching `--expand`; skips nav/forms/auth/destructive labels; aborts cleanly on navigation; rejects `--no-navigate`, `--render cronet`, `--stage`, and `--format raw`). |
-| `--scroll <N>` | `0..=20` *(default `0`)* | Progressive downward viewport scroll steps over CEF `v6-meta` or navigated CDP with quiet-window waits and stagnation early exit (rejects `--no-navigate`, `--render cronet`, `--stage`, and `--format raw`). |
-| `--render <MODE>` | `auto` *(default)*, `cef`, `cdp`, `cronet` | Aliases: `browser`/`render`/`js` (`cef`), `kitesurf`/`remote` (`cdp`), `network`/`fast`/`no-js`/`nojs` (`cronet`). |
+| `--reveal <POLICY>` | `none` *(default)*, `tabs`, `disclosures`, `all` | Declarative pre-capture DOM reveal inside `<main>`/`[role="main"]` for unmounted tabs/disclosures over CEF `v6-meta` or navigated CDP (implies matching `--expand`; skips nav/forms/auth/destructive labels; aborts cleanly on navigation; rejects `--no-navigate`, `--render cronet`, `--stage`, and `--raw`). |
+| `--scroll <N>` | `0..=20` *(default `0`)* | Progressive downward viewport scroll steps over CEF `v6-meta` or navigated CDP with quiet-window waits and stagnation early exit (rejects `--no-navigate`, `--render cronet`, `--stage`, and `--raw`). |
+| `--render <MODE>` | `auto` *(default)*, `cef`, `cdp`, `cronet` | `cef`: local Chromium; `cdp`: remote or local WebSocket CDP; `cronet`: network-only. |
 | `--no-navigate` | flag | Document-bound passive snapshot of an already-loaded loopback `ws://127.0.0.1\|localhost\|[::1]/.../devtools/page/<id>` tab (`--render cdp` required; optional positional `[URL]` asserts expected origin; emits `strategy: "cdp_attach"` and `status_code: 0`; never mutates layout, writes `site-cache.json`, or runs `Fetch.enable`/`Page.navigate`). |
 | `--no-cache` | flag | Bypass the strictly anonymous RFC 9111 HTTP pagination cache (`<state_dir>/page-cache/`, `64 MiB` LRU, conditional `304` revalidation). Cache is automatically disabled for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, and `private`/`no-store` responses. |
-| `--source <MODE>` | `auto` *(default)*, `negotiate`, `none` | Structured source and Markdown mirror policy. |
+| `--source <MODE>` | `auto` *(default)*, `negotiate`, `literal` | Structured source and Markdown mirror policy. |
 | `--resources <POLICY>` | `none` *(default)*, `manifest`, `transcripts`, `diagrams`, `all` | Linked resource enrichment policy. |
 | `--tools <POLICY>` | `none` *(default)*, `manifest` | WebMCP tool indexing policy (`manifest` appends `## Page Tools (WebMCP)`). |
 | `--stage-resources <IDS>` | comma-separated IDs (e.g., `r_a1b2c3d4,r_5e6f7a8b`) or URLs | Selectively stage or inline indexed resources from the page. |
 | `--referer <URL>` | URL | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
 | `--stage` | flag | Stage a single binary/document URL into `<state_dir>/artifacts/` and print its path (or JSON). |
 | `--wait-for-selector <CSS>` | CSS selector | Selector to wait for during CEF or CDP rendering. |
-| `--respect-robots` | flag | Enforce `robots.txt` on `fetch` (skipped by default). |
-| `--no-rewrite` | flag | Disable host rewrites from `site-rules.json` and forge raw-source rewrites. |
+| `--robots <POLICY>` | `ignore` *(default)*, `respect` | Whether `fetch` honors `robots.txt`. |
 | `--no-images` / `--no-links` | flags | Omit images or unwrap links in Markdown output. |
 | `--max-bytes <N>` | integer | UTF-8 byte cap with fence-safe Markdown truncation (emits `Next-Offset:` / `next_offset` when more content remains). |
-| `--focus <QUERY>` | string | Query-focused BM25 section projection over Markdown/text with a bounded collapsed-section map (uses `--max-bytes` or default `16,000` bytes; rejects `--stage`, `--format html`, `--format raw`, and `--format axtree`). |
+| `--focus <QUERY>` | string | Query-focused BM25 section projection over Markdown/text with a bounded collapsed-section map (uses `--max-bytes` or default `16,000` bytes; rejects `--stage`, `--raw`, `--format html`, and `--format axtree`). |
 | `--section <SELECTOR>` | repeatable string | Select Markdown headings by exact, prefix, or substring match, including subsections. Multiple selectors return a deduplicated union in document order and require `--offset 0`. Incompatible with `--focus`, `--outline`, and `--stage`. |
 | `--resource-kind <KIND>` | repeatable enum | Filter indexed resources by `diagram`, `image`, `transcript`, `document`, `dataset`, or `schema`. Resource IDs stay stable. |
-| `--expect-sha256 <SHA256>` | 64 hex digits | Verify the acquired representation before extraction or enrichment. A mismatch returns `digest_mismatch` and exit `1`. Incompatible with batch mode, `--stage`, and `--format raw`. |
+| `--expect-sha256 <SHA256>` | 64 hex digits | Verify the acquired representation before extraction or enrichment. A mismatch returns `digest_mismatch` and exit `1`. Incompatible with batch mode, `--stage`, and `--raw`. |
 | `--outline` | flag | Return a compact indented Markdown heading outline with subtree byte sizes instead of full body (requires `--format markdown`; rejects `--focus`, `--section`, `--offset`, and `--stage`). |
-| `--offset <BYTES>` | `usize` *(default `0`)* | Start byte offset within extracted content for fence-safe continuation (typically from a prior `Next-Offset` / `next_offset`; rejects `--focus`, `--outline`, `--stage`, and `--format raw`). |
+| `--offset <BYTES>` | `usize` *(default `0`)* | Start byte offset within extracted content for fence-safe continuation (typically from a prior `Next-Offset` / `next_offset`; rejects `--focus`, `--outline`, `--stage`, and `--raw`). |
 | `--concurrency <N>` | `1..=16` *(default `4`)* | Batch mode concurrency (hard cap of `2` concurrent fetches per host). |
 | `--jsonl` | flag | Stream one JSON result object per completed URL (conflicts with `--json`). |
 | `--metadata-only` | flag | Omit `content` while retaining metadata, `warning`, `resources`, `tools`, and `ui_gates` (requires `--json` or `--jsonl`; conflicts with `-o`). |
@@ -638,7 +638,7 @@ pleb extract ./snapshot.html --url https://docs.example.com/api --json
 pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--extract <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
+Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -655,7 +655,7 @@ pleb search --extra-snippets "cronet http2"
 | Flag | Values / Default | Notes |
 | :--- | :--- | :--- |
 | `-n`, `--limit <N>` | `1..=20` *(default `8`)* | Maximum results to return. |
-| `--provider <NAME>` | `auto` *(default)*, `brave`, `tavily`, `serper`, `exa`, `searxng`, `duckduckgo`, `federated` | Alias: `ddg` for `duckduckgo`. |
+| `--provider <NAME>` | `auto` *(default)*, `brave`, `tavily`, `serper`, `exa`, `searxng`, `duckduckgo`, `federated` | `auto` balances configured providers; `federated` merges providers with reciprocal rank fusion. |
 | `--mode <MODE>` | `auto` *(default)*, `exact`, `semantic` | Steers provider routing order in `--provider auto`. |
 | `--freshness <WINDOW>` | `day`, `week`, `month`, `year` | Filters results by recency where supported. |
 | `--site <DOMAIN>` | domain string | Strips scheme/slashes and prepends `site:<domain>`. |
@@ -680,12 +680,12 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `pleb crawl <URL>` | — | Crawl same-origin pages into Markdown or JSON (`--json`). |
 | `-d`, `--depth <N>` | `2` *(max `5`)* | Maximum link depth from seed URL (`crawl`). |
 | `-n`, `--max-pages <N>` | `10` *(max `50`)* | Maximum pages to fetch (`crawl`). |
-| `--extract <MODE>` | `clean` | Extraction scope (`clean`, `article`, `full`) (`crawl`). |
+| `--scope <SCOPE>` | `clean` | Extraction scope (`clean`, `article`, `full`) (`crawl`). |
 | `pleb map <URL>` | — | List discovered URLs via sitemap and link discovery (`--json` supported). |
 | `-n`, `--limit <N>` | `100` *(max `5000`)* | Maximum URLs to discover (`map`). |
 | `--no-sitemap` | `false` | Skip `sitemap.xml` / `robots.txt` sitemap discovery (`map`). |
 | `--path-filter <PREFIX>` | none | Restrict to URLs whose path starts with `<PREFIX>` (`crawl`, `map`). |
-| `--no-robots` | `false` | Ignore `robots.txt` restrictions (`crawl`, `map`). |
+| `--robots <POLICY>` | `respect` | Whether `crawl` and `map` honor `robots.txt` (`respect`, `ignore`). |
 
 ### Daemon, Session, Status, MCP, Setup, and Skill Commands
 
@@ -706,9 +706,9 @@ For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceili
 
 MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
-MCP `pleb_fetch` and `pleb_extract` accept either `section` or `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
+MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `section`, `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, reveal, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, reveal, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
 ---
 
@@ -764,7 +764,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `2` | Blocked by origin (`403`/`429`/`503`, login/cookie wall), active anti-bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404` HTML pages) |
 | `4` | Partial batch failure (some URLs succeeded and some failed) |
-| `5` | Unsupported binary content type in non-raw mode (re-run with `--stage` or `--format raw --output <path>`) |
+| `5` | Unsupported binary content type in non-raw mode (re-run with `--stage` or `--raw --output <path>`) |
 | `130` | Interactive TTY credential prompt interrupted (`SIGINT`/`SIGTERM`) |
 
 When `--json` or `--jsonl` is passed, CLI errors are emitted on `stderr` as a single JSON object:

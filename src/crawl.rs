@@ -9,9 +9,12 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use url::Url;
 
+use crate::arguments::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount, TraversalAttempts};
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
-use crate::extract::{self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat};
+use crate::extract::{
+    self, url::normalize_crawl_url, ExtractOptions, ExtractionScope, OutputFormat,
+};
 use crate::fetch::{
     self, public_egress, sanitize_diagnostic_origin, validate_public_format,
     validate_public_runtime, ContentOutcome, FetchError, FetchOptions, PublicRequestError,
@@ -24,13 +27,13 @@ const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
 const MAX_SITEMAP_DEPTH: usize = 3;
 const MAX_SITEMAPS: usize = 64;
 const MAX_SITEMAP_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_CRAWL_DEPTH: u32 = 5;
-pub const MAX_CRAWL_PAGES: u32 = 50;
-pub const MAX_MAP_URLS: u32 = 5000;
-pub const MAX_TRAVERSAL_ATTEMPTS: u32 = 200;
+pub const MAX_CRAWL_DEPTH: u32 = CrawlDepth::MAX as u32;
+pub const MAX_CRAWL_PAGES: u32 = CrawlPageCount::MAX as u32;
+pub const MAX_MAP_URLS: u32 = MapUrlCount::MAX as u32;
+pub const MAX_TRAVERSAL_ATTEMPTS: u32 = TraversalAttempts::MAX as u32;
 pub const DEFAULT_CRAWL_PER_PAGE_MAX_BYTES: usize = 10_000;
 pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 1_000;
-pub const DEFAULT_MAP_MAX_ATTEMPTS: u32 = 20;
+pub const DEFAULT_MAP_MAX_ATTEMPTS: u32 = MapAttempts::DEFAULT as u32;
 
 /// Explicit termination reason for `crawl` and `map` exploration runs (Milestone 11 §2.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +107,7 @@ pub struct CrawlOptions {
     pub max_depth: u32,
     pub max_pages: u32,
     pub format: OutputFormat,
-    pub extract_mode: ExtractMode,
+    pub scope: ExtractionScope,
     pub respect_robots: bool,
     pub path_filter: Option<String>,
     pub max_attempts: Option<u32>,
@@ -124,7 +127,7 @@ impl Default for CrawlOptions {
             max_depth: 1,
             max_pages: 10,
             format: OutputFormat::Markdown,
-            extract_mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             respect_robots: true,
             path_filter: None,
             max_attempts: None,
@@ -220,7 +223,7 @@ pub struct CrawlResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_final_origin: Option<String>,
     #[serde(skip)]
-    pub extract_mode: ExtractMode,
+    pub scope: ExtractionScope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_pages: Vec<CrawlFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -408,7 +411,7 @@ fn merge_alias_into_page(canonical: &mut CrawlPage, duplicate_requested_url: &st
 }
 
 fn empty_crawl_result(
-    extract_mode: ExtractMode,
+    scope: ExtractionScope,
     pages_attempted: usize,
     stop_reason: TraversalStopReason,
     start: Instant,
@@ -416,7 +419,7 @@ fn empty_crawl_result(
     CrawlResult {
         pages: Vec::new(),
         seed_final_origin: None,
-        extract_mode,
+        scope,
         failed_pages: Vec::new(),
         document_leaves: Vec::new(),
         omitted_document_leaves: 0,
@@ -460,12 +463,7 @@ pub async fn crawl(
         None
     };
     if let Some(stop_reason) = stop_reason {
-        return Ok(empty_crawl_result(
-            options.extract_mode,
-            0,
-            stop_reason,
-            start,
-        ));
+        return Ok(empty_crawl_result(options.scope, 0, stop_reason, start));
     }
 
     let mut visited: HashSet<String> = HashSet::new();
@@ -492,7 +490,7 @@ pub async fn crawl(
     .map_err(anyhow::Error::new)?
     else {
         return Ok(empty_crawl_result(
-            options.extract_mode,
+            options.scope,
             attempts_used,
             TraversalStopReason::FrontierExhausted,
             start,
@@ -744,7 +742,7 @@ pub async fn crawl(
     Ok(CrawlResult {
         pages,
         seed_final_origin: Some(origin),
-        extract_mode: options.extract_mode,
+        scope: options.scope,
         failed_pages,
         document_leaves: leaves.leaves,
         omitted_document_leaves: leaves.omitted,
@@ -796,17 +794,16 @@ async fn fetch_and_extract_page(
             RenderMode::Auto
         },
         source: if ctx.is_authenticated() {
-            SourceMode::None
+            SourceMode::Literal
         } else {
             options.source
         },
         respect_robots: options.respect_robots,
         no_cache: options.no_cache,
         public_only: options.public_only,
-        apply_rewrites: !ctx.is_authenticated(),
         extract: ExtractOptions {
             format: options.format,
-            mode: options.extract_mode,
+            scope: options.scope,
             max_bytes: Some(per_page_max_bytes),
             focus: options.focus.clone(),
             ..Default::default()
@@ -938,11 +935,11 @@ async fn poll_next_ready<T>(
     .await
 }
 
-pub(crate) fn extract_mode_arg(mode: ExtractMode, prefix: &str) -> String {
+pub(crate) fn scope_setting(mode: ExtractionScope, prefix: &str) -> String {
     match mode {
-        ExtractMode::Clean => String::new(),
-        ExtractMode::Article => format!("{prefix}article"),
-        ExtractMode::Full => format!("{prefix}full"),
+        ExtractionScope::Clean => String::new(),
+        ExtractionScope::Article => format!("{prefix}article"),
+        ExtractionScope::Full => format!("{prefix}full"),
     }
 }
 
@@ -1036,7 +1033,7 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
             body.push_str(&format!("> Warning: {warning}\n\n"));
         }
         if let Some(next_offset) = page.next_offset {
-            let extract = extract_mode_arg(result.extract_mode, " --extract ");
+            let extract = scope_setting(result.scope, " --scope ");
             body.push_str(&format!(
                 "> Next-Offset: {next_offset} (follow up with `pleb fetch --offset {next_offset}{extract} {}`)\n\n",
                 page.url
@@ -1199,17 +1196,16 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             RenderMode::Auto
         },
         source: if ctx.is_authenticated() {
-            SourceMode::None
+            SourceMode::Literal
         } else {
             SourceMode::Auto
         },
         respect_robots: options.respect_robots,
         no_cache: options.no_cache,
         public_only: options.public_only,
-        apply_rewrites: !ctx.is_authenticated(),
         extract: ExtractOptions {
             format: OutputFormat::Markdown,
-            mode: ExtractMode::Clean,
+            scope: ExtractionScope::Clean,
             max_bytes: Some(256),
             ..Default::default()
         },

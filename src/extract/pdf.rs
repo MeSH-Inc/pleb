@@ -209,9 +209,7 @@ async fn extract_pdf_worker(
 
     let worker_format = match options.format {
         OutputFormat::Markdown => PdfWorkerFormat::Markdown,
-        OutputFormat::Text | OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => {
-            PdfWorkerFormat::Text
-        }
+        OutputFormat::Text | OutputFormat::Html | OutputFormat::Axtree => PdfWorkerFormat::Text,
     };
     let req_header = PdfWorkerRequestHeader {
         format: worker_format,

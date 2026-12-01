@@ -267,6 +267,12 @@ fn compact_schema(schema: &mut Value) {
 pub struct Bounded<const MIN: u64, const MAX: u64, const DEFAULT: u64 = MIN>(u64);
 
 impl<const MIN: u64, const MAX: u64, const DEFAULT: u64> Bounded<MIN, MAX, DEFAULT> {
+    /// Least accepted value.
+    pub const MIN: u64 = MIN;
+    /// Greatest accepted value.
+    pub const MAX: u64 = MAX;
+    /// Value taken when the parameter is absent.
+    pub const DEFAULT: u64 = DEFAULT;
     const DEFAULT_IN_RANGE: () = assert!(MIN <= DEFAULT && DEFAULT <= MAX && MIN <= MAX);
 
     pub fn new(value: u64) -> Result<Self, String> {

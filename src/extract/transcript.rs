@@ -1,7 +1,8 @@
 use anyhow::Result;
 
 use super::{
-    dom::collapse_inline_whitespace, ExtractMode, ExtractOptions, ExtractedDocument, OutputFormat,
+    dom::collapse_inline_whitespace, ExtractOptions, ExtractedDocument, ExtractionScope,
+    OutputFormat,
 };
 
 pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
@@ -21,7 +22,7 @@ pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
 }
 
 pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<ExtractedDocument> {
-    if options.mode == ExtractMode::Full || options.format == OutputFormat::Html {
+    if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
     let cleaned = clean_transcript_text(body, options.format == OutputFormat::Markdown);

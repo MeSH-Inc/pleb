@@ -10,7 +10,7 @@ use super::{
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{
-    self, ExtractMode, ExtractOptions, OutputFormat, ResourceDescriptor, ResourceKind,
+    self, ExtractOptions, ExtractionScope, OutputFormat, ResourceDescriptor, ResourceKind,
     ResourceSalience, Surface,
 };
 use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
@@ -450,7 +450,7 @@ pub(super) async fn enrich_document_resources(
         } else {
             OutputFormat::Markdown
         },
-        mode: ExtractMode::Clean,
+        scope: ExtractionScope::Clean,
         include_images: false,
         include_links: false,
         ..Default::default()

@@ -5,8 +5,8 @@ use url::Url;
 use super::markdown::{compact_markdown, format_destination, FenceLine, FenceTracker};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{
-    floor_char_boundary, starts_with_title_heading, ExtractMode, ExtractOptions, ExtractedDocument,
-    OutputFormat,
+    floor_char_boundary, starts_with_title_heading, ExtractOptions, ExtractedDocument,
+    ExtractionScope, OutputFormat,
 };
 
 const MAX_FRONTMATTER_BYTES: usize = 4096;
@@ -26,7 +26,7 @@ pub(crate) fn extract_native_markdown_with_bases(
     }
 
     let frontmatter = parse_leading_frontmatter(body);
-    let preserve_frontmatter = options.mode == ExtractMode::Full && frontmatter.is_some();
+    let preserve_frontmatter = options.scope == ExtractionScope::Full && frontmatter.is_some();
 
     let (frontmatter_prefix, markdown_body) = match &frontmatter {
         Some(fm) if preserve_frontmatter => (&body[..fm.end_offset], &body[fm.end_offset..]),
@@ -44,7 +44,7 @@ pub(crate) fn extract_native_markdown_with_bases(
         image_base_url,
         options.include_images,
         options.include_links,
-        options.mode != ExtractMode::Full,
+        options.scope != ExtractionScope::Full,
     );
 
     match options.format {
@@ -96,7 +96,7 @@ pub(crate) fn extract_native_markdown_with_bases(
             };
             Ok(ExtractedDocument::plain(title, combined, false))
         }
-        OutputFormat::Html | OutputFormat::Raw | OutputFormat::Axtree => unreachable!(),
+        OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     }
 }
 
