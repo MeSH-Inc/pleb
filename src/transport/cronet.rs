@@ -8,7 +8,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::cronet_ffi as ffi;
-use super::{TransportError, TransportErrorKind};
+use super::{
+    ChallengeTransportError, PublicCaptureDisallowedError, TransportError, TransportErrorKind,
+};
+use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
 
 const READ_BUFFER_SIZE: u64 = 32 * 1024;
 const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -278,6 +281,20 @@ impl Engine {
                 format!("Cronet request timed out after {:?}", timeout),
             ))
         };
+        let request_refusal = if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            Some(PublicCaptureRefusal::TransportUsedCookies)
+        } else if headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("signature") || name.eq_ignore_ascii_case("authorization")
+        }) || url::Url::parse(url)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        {
+            Some(PublicCaptureRefusal::AuthenticatedRequest)
+        } else {
+            None
+        };
         for attempt in 0..=1 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -291,8 +308,7 @@ impl Engine {
                 active_request: Arc::clone(&active_request),
             };
 
-            let public_capture_veto =
-                require_public_capture_headers.then(|| Arc::new(AtomicBool::new(false)));
+            let first_refusal = Arc::new(Mutex::new(request_refusal));
             self.start_request(
                 url,
                 headers,
@@ -301,19 +317,23 @@ impl Engine {
                     pdf: pdf_max_body_bytes,
                 },
                 disable_redirects,
-                public_capture_veto.clone(),
+                require_public_capture_headers,
+                Arc::clone(&first_refusal),
                 tx,
                 active_request,
             )?;
 
             let outcome = tokio::time::timeout(remaining, rx).await;
             drop(guard);
-            match outcome {
-                Ok(Ok(Ok(resp))) => return Ok(resp),
-                _ if public_capture_veto.is_some_and(|veto| veto.load(Ordering::SeqCst)) => {
-                    return Err(super::public_capture_disallowed().into());
+            let refusal = *lock_unpoisoned(&first_refusal);
+            let refusal = refusal.filter(|_| require_public_capture_headers);
+            match (outcome, refusal) {
+                (Ok(Ok(Ok(resp))), _) => return Ok(resp),
+                (Ok(Ok(Err(error))), _) if error.is::<ChallengeTransportError>() => {
+                    return Err(error)
                 }
-                Ok(Ok(Err(err))) => {
+                (_, Some(refusal)) => return Err(PublicCaptureDisallowedError { refusal }.into()),
+                (Ok(Ok(Err(err))), None) => {
                     let remaining_after =
                         deadline.saturating_duration_since(tokio::time::Instant::now());
                     let retryable = err
@@ -332,13 +352,13 @@ impl Engine {
                     }
                     return Err(err);
                 }
-                Ok(Err(_)) => {
+                (Ok(Err(_)), None) => {
                     return Err(anyhow::Error::new(TransportError::new(
                         TransportErrorKind::Canceled,
                         "Cronet request canceled",
                     )));
                 }
-                Err(_) => return Err(timeout_err()),
+                (Err(_), None) => return Err(timeout_err()),
             }
         }
         unreachable!("attempt loop always returns within two attempts")
@@ -351,7 +371,8 @@ impl Engine {
         headers: &[(&str, String)],
         limits: super::BodySizeLimits,
         disable_redirects: bool,
-        public_capture_veto: Option<Arc<AtomicBool>>,
+        require_public_capture_headers: bool,
+        first_refusal: Arc<Mutex<Option<PublicCaptureRefusal>>>,
         tx: oneshot::Sender<Result<CronetResponse>>,
         active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
     ) -> Result<()> {
@@ -374,11 +395,11 @@ impl Engine {
             limits,
             effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(limits.base),
             disable_redirects,
-            public_capture_veto,
+            require_public_capture_headers,
+            first_refusal,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             had_set_cookie_any_hop: AtomicBool::new(false),
-            disqualified_any_hop: AtomicBool::new(false),
             blocked_redirect: Mutex::new(None),
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
@@ -583,11 +604,11 @@ struct RequestState {
     limits: super::BodySizeLimits,
     effective_max_body_bytes: std::sync::atomic::AtomicUsize,
     disable_redirects: bool,
-    public_capture_veto: Option<Arc<AtomicBool>>,
+    require_public_capture_headers: bool,
+    first_refusal: Arc<Mutex<Option<PublicCaptureRefusal>>>,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
     had_set_cookie_any_hop: AtomicBool,
-    disqualified_any_hop: AtomicBool,
     blocked_redirect: Mutex<Option<String>>,
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
@@ -664,7 +685,6 @@ unsafe fn parse_cronet_response_headers(
                     parsed.diagnostics.capture_header(name, &value);
                     if name.eq_ignore_ascii_case("set-cookie") {
                         parsed.cache_evidence.had_set_cookie_any_hop = true;
-                        parsed.cache_evidence.disqualified_any_hop = true;
                     }
                 }
                 (Err(_), _) => {
@@ -730,14 +750,12 @@ unsafe extern "C" fn executor_execute(
     ffi::Cronet_Runnable_Destroy(command);
 }
 
-fn record_public_capture_veto(state: &RequestState, evidence: &super::HttpCacheEvidence) -> bool {
-    state.public_capture_veto.as_ref().is_some_and(|veto| {
-        let disallowed = crate::policy::page_cache::is_hop_evidence_disqualifying(evidence);
-        if disallowed {
-            veto.store(true, Ordering::SeqCst);
-        }
-        disallowed
-    })
+fn record_hop_refusal(state: &RequestState, evidence: &super::HttpCacheEvidence) -> bool {
+    let mut first_refusal = lock_unpoisoned(&state.first_refusal);
+    if first_refusal.is_none() {
+        *first_refusal = classify_hop_evidence_refusal(evidence);
+    }
+    state.require_public_capture_headers && first_refusal.is_some()
 }
 
 unsafe extern "C" fn on_redirect_received(
@@ -748,15 +766,12 @@ unsafe extern "C" fn on_redirect_received(
 ) {
     with_state(callback, |state| {
         let hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
-        if record_public_capture_veto(state, &hop_headers.cache_evidence) {
+        if record_hop_refusal(state, &hop_headers.cache_evidence) {
             cancel_state_request(state);
             return;
         }
         if hop_headers.cache_evidence.had_set_cookie_any_hop {
             state.had_set_cookie_any_hop.store(true, Ordering::SeqCst);
-        }
-        if crate::policy::page_cache::is_hop_evidence_disqualifying(&hop_headers.cache_evidence) {
-            state.disqualified_any_hop.store(true, Ordering::SeqCst);
         }
         let raw_loc = cstr_to_string(new_location).unwrap_or_default();
 
@@ -774,8 +789,8 @@ unsafe extern "C" fn on_redirect_received(
             if state.had_set_cookie_any_hop.load(Ordering::SeqCst) {
                 headers.cache_evidence.had_set_cookie_any_hop = true;
             }
-            if state.disqualified_any_hop.load(Ordering::SeqCst) {
-                headers.cache_evidence.disqualified_any_hop = true;
+            if let Some(refusal) = *lock_unpoisoned(&state.first_refusal) {
+                headers.cache_evidence.record_refusal(refusal);
             }
             *lock_unpoisoned(&state.intercepted_redirect) = Some(InterceptedRedirect {
                 status_code,
@@ -826,7 +841,7 @@ unsafe extern "C" fn on_response_started(
         }
         let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
-        if state.public_capture_veto.is_some() {
+        if state.require_public_capture_headers {
             let status = code as u16;
             if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
                 status,
@@ -834,7 +849,7 @@ unsafe extern "C" fn on_response_started(
             ) {
                 complete(
                     state,
-                    Err(super::ChallengeTransportError {
+                    Err(ChallengeTransportError {
                         url: final_url_now,
                         status,
                         reason,
@@ -845,9 +860,7 @@ unsafe extern "C" fn on_response_started(
                 return;
             }
         }
-        if record_public_capture_veto(state, &parsed_headers.cache_evidence)
-            && !matches!(code, 403 | 503)
-        {
+        if record_hop_refusal(state, &parsed_headers.cache_evidence) && !matches!(code, 403 | 503) {
             cancel_state_request(state);
             return;
         }
@@ -979,8 +992,8 @@ unsafe extern "C" fn on_succeeded(
     if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
         headers.cache_evidence.had_set_cookie_any_hop = true;
     }
-    if boxed.disqualified_any_hop.load(Ordering::SeqCst) {
-        headers.cache_evidence.disqualified_any_hop = true;
+    if let Some(refusal) = *lock_unpoisoned(&boxed.first_refusal) {
+        headers.cache_evidence.record_refusal(refusal);
     }
     complete(&boxed, Ok(headers.into_response(code, final_url, body)));
 }

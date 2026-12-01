@@ -965,7 +965,7 @@ async fn localhost_capture_never_retries_disallowed_headers_after_a_short_body()
         assert_eq!(error.kind(), "invalid_input", "{error}");
         assert_eq!(
             error.to_string(),
-            "response hop lacks complete anonymous public cache evidence",
+            "public capture refused (set_cookie): response set a cookie",
         );
         assert_eq!(
             origin
@@ -1142,6 +1142,267 @@ async fn localhost_capture_reports_the_challenged_redirect_hop() {
     assert!(!state.path().join("evidence").exists());
 }
 
+#[tokio::test]
+async fn localhost_capture_refuses_the_first_redirect_hop_without_following_it() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/redirect",
+        Response {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: "Location: /clean?token=redirect_secret\r\nCache-Control: no-store\r\n",
+            body: Vec::new(),
+        },
+    );
+    origin.serve("/clean?token=redirect_secret", Response::html(HTML, ""));
+    let error = capture_public_snapshot(
+        &context,
+        &"audit".parse().unwrap(),
+        &origin.url("/redirect"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), "invalid_input");
+    assert_eq!(
+        error.to_string(),
+        "public capture refused (no_store): response forbids storage (no-store)"
+    );
+    {
+        let requests = origin.requests.lock().unwrap();
+        let content_requests: Vec<_> = requests
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .filter(|path| *path != "/robots.txt")
+            .collect();
+        assert_eq!(content_requests, ["/redirect"]);
+    }
+
+    // Standard stateless GETs may follow the redirect, but its refusal still
+    // disqualifies the fresh final response from anonymous cache admission.
+    use pleb::policy::page_cache::PublicCaptureRefusal;
+    use pleb::transport::{RequestHeaderOptions, TransportClient};
+    let client = TransportClient::new_anonymous_cookieless(None, context.config.timeout).unwrap();
+    let response = client
+        .get_with_request_options(
+            &origin.url("/redirect"),
+            context.config.timeout,
+            4096,
+            &RequestHeaderOptions {
+                stateless_anonymous: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.final_url,
+        origin.url("/clean?token=redirect_secret")
+    );
+    assert!(response.cache_evidence.cache_control.is_empty());
+    assert_eq!(
+        response.cache_evidence.first_refusal,
+        Some(PublicCaptureRefusal::NoStore)
+    );
+    assert!(response.cache_evidence.disqualified_any_hop);
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[tokio::test]
+async fn localhost_capture_preserves_a_markdown_mirror_refusal() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/guide",
+        Response::html(
+            HTML,
+            "Link: </guide.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n",
+        ),
+    );
+    origin.serve(
+        "/guide.md",
+        Response {
+            status: "200 OK",
+            content_type: "text/markdown",
+            headers: "Cache-Control: private\r\n",
+            body: b"# Guide\n\nPrivate Markdown mirror.".to_vec(),
+        },
+    );
+    let error = capture_public_snapshot(
+        &context,
+        &"audit".parse().unwrap(),
+        &origin.url("/guide"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), "invalid_input");
+    assert_eq!(
+        error.to_string(),
+        "public capture refused (private): response is marked private"
+    );
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[tokio::test]
+async fn localhost_transport_refuses_credentials_and_cookie_transport() {
+    use pleb::transport::{
+        transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,
+        WebBotAuthHeaders,
+    };
+
+    let state = TempStateDir::new();
+    let timeout = real_runtime(state.path()).timeout;
+    let origin = Origin::start().await;
+    origin.serve(
+        "/credentials",
+        Response::html(HTML, "Cache-Control: no-store\r\n"),
+    );
+    let url = origin.url("/credentials");
+    let mut userinfo_url = url::Url::parse(&url).unwrap();
+    userinfo_url.set_username("secret_user").unwrap();
+    userinfo_url.set_password(Some("secret_password")).unwrap();
+    let client = TransportClient::new_http1(None, timeout).unwrap();
+    let capture = RequestHeaderOptions {
+        stateless_anonymous: true,
+        require_public_capture_headers: true,
+        ..Default::default()
+    };
+    for (url, options, message) in [
+        (
+            userinfo_url.as_str(),
+            capture.clone(),
+            "public capture refused (authenticated_request): request carried credentials or signature",
+        ),
+        (
+            url.as_str(),
+            RequestHeaderOptions {
+                web_bot_auth: Some(WebBotAuthHeaders {
+                    signature: "secret_signature".into(),
+                    signature_input: "secret_input".into(),
+                    signature_agent: "secret_agent".into(),
+                }),
+                ..capture.clone()
+            },
+            "public capture refused (authenticated_request): request carried credentials or signature",
+        ),
+        (
+            url.as_str(),
+            RequestHeaderOptions {
+                disable_redirects: true,
+                stateless_anonymous: false,
+                ..capture
+            },
+            "public capture refused (transport_used_cookies): transport used cookies",
+        ),
+    ] {
+        let error = client.get_with_request_options(url, timeout, 4096, &options).await.unwrap_err();
+        assert_eq!(
+            transport_error_kind(&error),
+            Some(TransportErrorKind::PublicCaptureDisallowed)
+        );
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[tokio::test]
+async fn localhost_capture_prefers_a_body_confirmed_challenge_to_a_refusal() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    for status in ["403 Forbidden", "503 Service Unavailable"] {
+        let path = format!("/body-challenge-{}", &status[..3]);
+        origin.serve(
+            &path,
+            Response {
+                status,
+                content_type: "text/html",
+                headers:
+                    "Cache-Control: no-store\r\nSet-Cookie: secret_session=secret_cookie_value\r\n",
+                body: b"<html><title>Just a moment...</title></html>".to_vec(),
+            },
+        );
+        let error = capture_public_snapshot(
+            &context,
+            &"audit".parse().unwrap(),
+            &origin.url(&path),
+            None,
+            None,
+            McpAccess::None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), "challenge", "{error}");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(
+            origin
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(requested, _)| requested == &path)
+                .count(),
+            1
+        );
+    }
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[cfg(feature = "cronet")]
+#[tokio::test]
+async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
+    use pleb::transport::{transport_error_kind, RequestHeaderOptions, TransportErrorKind};
+
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    assert_eq!(context.client.transport_name(), "cronet");
+    let origin = Origin::start().await;
+    for (path, reply, message) in [
+        (
+            "/redirect",
+            "HTTP/1.1 302 Found\r\nLocation: /clean?token=redirect_secret\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "public capture refused (no_store): response forbids storage (no-store)",
+        ),
+        (
+            "/response",
+            "HTTP/1.1 200 OK\r\nSet-Cookie: secret_session=secret_cookie_value\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "public capture refused (set_cookie): response set a cookie",
+        ),
+        (
+            "/short-503",
+            "HTTP/1.1 503 Service Unavailable\r\nCache-Control: private\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+            "public capture refused (private): response is marked private",
+        ),
+    ] {
+        origin.first_replies.lock().unwrap().insert(path.into(), reply.as_bytes().to_vec());
+        let error = context.client.get_with_request_options(
+            &origin.url(path),
+            context.config.timeout,
+            4096,
+            &RequestHeaderOptions {
+                require_public_capture_headers: true,
+                ..Default::default()
+            },
+        ).await.unwrap_err();
+        assert_eq!(
+            transport_error_kind(&error),
+            Some(TransportErrorKind::PublicCaptureDisallowed)
+        );
+        assert_eq!(error.to_string(), message);
+    }
+    let requests = origin.requests.lock().unwrap();
+    let paths: Vec<_> = requests.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["/redirect", "/response", "/short-503"]);
+}
+
 #[test]
 fn offline_evidence_read_reports_invalid_citation_in_json() {
     let state = TempStateDir::new();
@@ -1284,11 +1545,31 @@ async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
     let context = RuntimeContext::new(real_runtime(state)).unwrap();
     warm_cache(&context, &url).await;
     let collection = "audit".parse().unwrap();
-    for headers in [
-        "Cache-Control: private\r\n",
-        "Set-Cookie: sid=1\r\n",
-        "Cache-Control: no-store\r\n",
-        "Vary: Cookie\r\n",
+    for (headers, message) in [
+        (
+            "Cache-Control: private\r\n",
+            "public capture refused (private): response is marked private",
+        ),
+        (
+            "Set-Cookie: secret_session=secret_cookie_value\r\n",
+            "public capture refused (set_cookie): response set a cookie",
+        ),
+        (
+            "Cache-Control: no-store\r\n",
+            "public capture refused (no_store): response forbids storage (no-store)",
+        ),
+        (
+            "Vary: X-Secret-Header\r\n",
+            "public capture refused (unsupported_vary): response varies on unsupported request headers",
+        ),
+        (
+            "Cache-Control: max-age=secret_value\r\n",
+            "public capture refused (invalid_cache_control): response had malformed or conflicting Cache-Control directives",
+        ),
+        (
+            "Age: secret_value\r\n",
+            "public capture refused (incomplete_headers): response lacked complete anonymous public cache headers",
+        ),
     ] {
         origin.serve("/guide", Response::html(HTML, headers));
         let count = origin.requests.lock().unwrap().len();
@@ -1297,6 +1578,8 @@ async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
                 .await
                 .unwrap_err();
         assert_eq!(result.kind(), "invalid_input", "{result}");
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.to_string(), message);
         assert!(!state.join("evidence").exists());
         let requests = origin.requests.lock().unwrap();
         assert!(requests[count..].iter().any(|(path, _)| path == "/guide"));

@@ -11,6 +11,7 @@ pub use reveal::{
     BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
 };
 
+use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -97,6 +98,8 @@ pub struct HttpCacheEvidence {
     pub had_set_cookie_any_hop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disqualified_any_hop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_refusal: Option<PublicCaptureRefusal>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transport_used_cookies: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -104,6 +107,11 @@ pub struct HttpCacheEvidence {
 }
 
 impl HttpCacheEvidence {
+    pub fn record_refusal(&mut self, refusal: PublicCaptureRefusal) {
+        self.first_refusal.get_or_insert(refusal);
+        self.disqualified_any_hop = true;
+    }
+
     pub fn capture_header(&mut self, name: &str, value: &str) {
         if name.eq_ignore_ascii_case("set-cookie") {
             self.had_set_cookie_any_hop = true;
@@ -406,14 +414,10 @@ pub(crate) struct ChallengeTransportError {
     pub(crate) reason: crate::policy::classify::DefinitiveChallenge,
 }
 
-pub(crate) const PUBLIC_CAPTURE_DISALLOWED: &str =
-    "response hop lacks complete anonymous public cache evidence";
-
-pub(crate) fn public_capture_disallowed() -> TransportError {
-    TransportError::new(
-        TransportErrorKind::PublicCaptureDisallowed,
-        PUBLIC_CAPTURE_DISALLOWED,
-    )
+#[derive(Debug, thiserror::Error)]
+#[error("{refusal}")]
+pub(crate) struct PublicCaptureDisallowedError {
+    pub(crate) refusal: PublicCaptureRefusal,
 }
 
 pub fn is_retryable_network_error(err: &anyhow::Error) -> bool {
@@ -427,6 +431,9 @@ pub fn transport_error_kind(err: &anyhow::Error) -> Option<TransportErrorKind> {
     }
     if err.is::<ChallengeTransportError>() {
         return Some(TransportErrorKind::ChallengeBlocked);
+    }
+    if err.is::<PublicCaptureDisallowedError>() {
+        return Some(TransportErrorKind::PublicCaptureDisallowed);
     }
     if err.is::<ResponseTooLargeError>() {
         return Some(TransportErrorKind::ResponseTooLarge);
@@ -817,7 +824,7 @@ impl TransportClient {
                 || opts.web_bot_auth.is_some()
                 || opts.if_none_match.is_some()
                 || opts.if_modified_since.is_some();
-            let mut resp = execute_public_only_get(
+            return execute_public_only_get(
                 url,
                 headers,
                 timeout,
@@ -825,11 +832,7 @@ impl TransportClient {
                 opts,
                 disable_redirects,
             )
-            .await?;
-            if opts.web_bot_auth.is_some() {
-                resp.cache_evidence.disqualified_any_hop = true;
-            }
-            return Ok(resp);
+            .await;
         }
         let has_conditional_validators =
             opts.if_none_match.is_some() || opts.if_modified_since.is_some();
@@ -1238,6 +1241,10 @@ async fn execute_reqwest_get(
     limits: BodySizeLimits,
     policy: ResponseHeaderPolicy,
 ) -> Result<HttpResponse> {
+    let authenticated_request = headers.contains_key(reqwest::header::AUTHORIZATION)
+        || headers.contains_key("signature")
+        || url::Url::parse(url)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
     let mut resp = client
         .get(url)
         .headers(headers)
@@ -1282,6 +1289,9 @@ async fn execute_reqwest_get(
         cache_evidence_complete: policy.single_hop || final_url == url,
         ..Default::default()
     };
+    if authenticated_request {
+        cache_evidence.record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
+    }
     for (name, value) in resp.headers() {
         if let Ok(val_str) = value.to_str() {
             diagnostics.capture_header(name.as_str(), val_str);
@@ -1304,10 +1314,13 @@ async fn execute_reqwest_get(
             .into());
         }
     }
-    let disallowed = policy.require_public_capture_headers
-        && crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
-    if disallowed && !matches!(status, 403 | 503) {
-        return Err(public_capture_disallowed().into());
+    let refusal = if policy.require_public_capture_headers {
+        classify_hop_evidence_refusal(&cache_evidence)
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal.filter(|_| !matches!(status, 403 | 503)) {
+        return Err(PublicCaptureDisallowedError { refusal }.into());
     }
     let effective_limit =
         effective_response_body_limit(limits, content_type.as_deref(), &final_url);
@@ -1324,12 +1337,9 @@ async fn execute_reqwest_get(
         Ok(body)
     }
     .await
-    .map_err(|error| {
-        if disallowed {
-            public_capture_disallowed().into()
-        } else {
-            error
-        }
+    .map_err(|error| match refusal {
+        Some(refusal) => PublicCaptureDisallowedError { refusal }.into(),
+        None => error,
     })?;
     Ok(HttpResponse {
         status,
@@ -1357,7 +1367,7 @@ async fn execute_reqwest_stateless_get(
     let origin_url = url::Url::parse(url).ok();
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
-    let mut disqualified_any_hop = false;
+    let mut first_refusal = None;
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1366,11 +1376,6 @@ async fn execute_reqwest_stateless_get(
                 TransportErrorKind::Timeout,
                 format!("request timed out after {:?}", timeout),
             )));
-        }
-        if let Ok(parsed_cur) = url::Url::parse(&current_url) {
-            if !parsed_cur.username().is_empty() || parsed_cur.password().is_some() {
-                disqualified_any_hop = true;
-            }
         }
         let mut resp = execute_reqwest_get(
             no_redirect_client,
@@ -1389,10 +1394,11 @@ async fn execute_reqwest_stateless_get(
         )
         .await?;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        disqualified_any_hop |=
-            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
+        first_refusal =
+            first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
-        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
+        resp.cache_evidence.first_refusal = first_refusal;
+        resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
@@ -1450,7 +1456,7 @@ async fn execute_public_only_get(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
-    let mut disqualified_any_hop = false;
+    let mut first_refusal = None;
 
     for hop in 0..=10 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1566,10 +1572,11 @@ async fn execute_public_only_get(
         )
         .await?;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        disqualified_any_hop |=
-            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
+        first_refusal =
+            first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
-        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
+        resp.cache_evidence.first_refusal = first_refusal;
+        resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {

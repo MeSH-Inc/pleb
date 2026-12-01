@@ -192,153 +192,174 @@ pub struct PageCacheStoreInput<'a> {
     pub body: &'a [u8],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicCaptureRefusal {
+    TransportUsedCookies,
+    AuthenticatedRequest,
+    IncompleteHeaders,
+    SetCookie,
+    UnsupportedVary,
+    NoStore,
+    Private,
+    InvalidCacheControl,
+}
+
+impl PublicCaptureRefusal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TransportUsedCookies => "transport_used_cookies",
+            Self::AuthenticatedRequest => "authenticated_request",
+            Self::IncompleteHeaders => "incomplete_headers",
+            Self::SetCookie => "set_cookie",
+            Self::UnsupportedVary => "unsupported_vary",
+            Self::NoStore => "no_store",
+            Self::Private => "private",
+            Self::InvalidCacheControl => "invalid_cache_control",
+        }
+    }
+}
+
+impl std::fmt::Display for PublicCaptureRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = match self {
+            Self::TransportUsedCookies => "transport used cookies",
+            Self::AuthenticatedRequest => "request carried credentials or signature",
+            Self::IncompleteHeaders => "response lacked complete anonymous public cache headers",
+            Self::SetCookie => "response set a cookie",
+            Self::UnsupportedVary => "response varies on unsupported request headers",
+            Self::NoStore => "response forbids storage (no-store)",
+            Self::Private => "response is marked private",
+            Self::InvalidCacheControl => {
+                "response had malformed or conflicting Cache-Control directives"
+            }
+        };
+        write!(f, "public capture refused ({}): {detail}", self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheDirectiveEval {
     cacheable: bool,
     must_revalidate_immediately: bool,
     max_age_secs: Option<u64>,
+    refusal: Option<PublicCaptureRefusal>,
 }
 
-/// Strict RFC 9111 Cache-Control parser across repeated headers.
-/// Fails closed (returns `cacheable = false`) on `no-store`, `private`,
-/// malformed syntax, or unparseable `max-age` values.
-fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
-    let mut must_revalidate_immediately = false;
-    let mut min_max_age: Option<u64> = None;
+#[derive(Default)]
+struct CacheControlDirectives {
+    saw_no_store: bool,
+    saw_private: bool,
+    saw_invalid: bool,
+    must_revalidate_immediately: bool,
+    max_age_secs: Option<u64>,
+}
 
-    for raw in headers {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let name_start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b'='
-                && bytes[i] != b','
-            {
-                i += 1;
-            }
-            let name = &raw[name_start..i];
+impl CacheControlDirectives {
+    fn scan_element(&mut self, mut element: &str) {
+        // Preserve the existing handling of whitespace between bare directives.
+        while !element.is_empty() {
+            let name_end = element
+                .find(|ch: char| ch == '=' || ch.is_ascii_whitespace())
+                .unwrap_or(element.len());
+            let (name, remainder) = element.split_at(name_end);
             if name.is_empty() || !name.bytes().all(is_tchar) {
-                return CacheDirectiveEval {
-                    cacheable: false,
-                    must_revalidate_immediately: false,
-                    max_age_secs: None,
-                };
+                self.saw_invalid = true;
+                return;
             }
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let mut value: Option<String> = None;
-            if i < bytes.len() && bytes[i] == b'=' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i >= bytes.len() || bytes[i] == b',' {
-                    return CacheDirectiveEval {
-                        cacheable: false,
-                        must_revalidate_immediately: false,
-                        max_age_secs: None,
-                    };
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    let mut unquoted = String::new();
-                    let mut closed = false;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 1;
-                            if i >= bytes.len() {
-                                break;
-                            }
-                            unquoted.push(bytes[i] as char);
-                            i += 1;
-                        } else if bytes[i] == b'"' {
-                            i += 1;
-                            closed = true;
-                            break;
-                        } else {
-                            unquoted.push(bytes[i] as char);
-                            i += 1;
-                        }
-                    }
-                    if !closed {
-                        return CacheDirectiveEval {
-                            cacheable: false,
-                            must_revalidate_immediately: false,
-                            max_age_secs: None,
-                        };
-                    }
-                    value = Some(unquoted);
-                } else {
-                    let val_start = i;
-                    while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    value = Some(raw[val_start..i].to_string());
-                }
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] != b',' {
-                    return CacheDirectiveEval {
-                        cacheable: false,
-                        must_revalidate_immediately: false,
-                        max_age_secs: None,
-                    };
+            self.saw_no_store |= name.eq_ignore_ascii_case("no-store");
+            self.saw_private |= name.eq_ignore_ascii_case("private");
+
+            element = remainder.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+            let mut value = None;
+            if let Some(assigned) = element.strip_prefix('=') {
+                element = "";
+                value = cache_directive_value(
+                    assigned.trim_matches(|ch: char| ch.is_ascii_whitespace()),
+                );
+                if value.is_none() {
+                    self.saw_invalid = true;
+                    return;
                 }
             }
 
-            if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("private") {
-                return CacheDirectiveEval {
-                    cacheable: false,
-                    must_revalidate_immediately: false,
-                    max_age_secs: None,
-                };
-            } else if name.eq_ignore_ascii_case("no-cache") {
-                must_revalidate_immediately = true;
+            if name.eq_ignore_ascii_case("no-cache") {
+                self.must_revalidate_immediately = true;
             } else if name.eq_ignore_ascii_case("max-age") {
-                let Some(val) = value.as_deref() else {
-                    return CacheDirectiveEval {
-                        cacheable: false,
-                        must_revalidate_immediately: false,
-                        max_age_secs: None,
-                    };
+                let Some(value) = value.filter(|value| {
+                    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+                }) else {
+                    self.saw_invalid = true;
+                    continue;
                 };
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return CacheDirectiveEval {
-                        cacheable: false,
-                        must_revalidate_immediately: false,
-                        max_age_secs: None,
-                    };
-                }
-                let secs = val.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS);
-                if let Some(prev) = min_max_age {
-                    if prev != secs {
-                        return CacheDirectiveEval {
-                            cacheable: false,
-                            must_revalidate_immediately: false,
-                            max_age_secs: None,
-                        };
-                    }
-                } else {
-                    min_max_age = Some(secs);
-                }
+                let seconds = value.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS);
+                self.saw_invalid |= *self.max_age_secs.get_or_insert(seconds) != seconds;
             }
         }
     }
+}
 
+fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(quoted) = value.strip_prefix('"') {
+        let mut unquoted = String::new();
+        let mut characters = quoted.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '"' if characters.as_str().is_empty() => return Some(unquoted.into()),
+                '"' => return None,
+                '\\' => unquoted.push(characters.next()?),
+                character => unquoted.push(character),
+            }
+        }
+        None
+    } else if value.is_empty()
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == b'"')
+    {
+        None
+    } else {
+        Some(value.into())
+    }
+}
+
+fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
+    let mut directives = CacheControlDirectives::default();
+    for raw in headers {
+        let mut quoted = false;
+        let mut escaped = false;
+        for element in raw.split(|character| {
+            if escaped {
+                escaped = false;
+            } else {
+                match character {
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    ',' if !quoted => return true,
+                    _ => {}
+                }
+            }
+            false
+        }) {
+            directives.scan_element(element.trim_matches(|ch: char| ch.is_ascii_whitespace()));
+        }
+        directives.saw_invalid |= quoted;
+    }
+
+    let refusal = if directives.saw_no_store {
+        Some(PublicCaptureRefusal::NoStore)
+    } else if directives.saw_private {
+        Some(PublicCaptureRefusal::Private)
+    } else if directives.saw_invalid {
+        Some(PublicCaptureRefusal::InvalidCacheControl)
+    } else {
+        None
+    };
     CacheDirectiveEval {
-        cacheable: true,
-        must_revalidate_immediately,
-        max_age_secs: min_max_age,
+        cacheable: refusal.is_none(),
+        must_revalidate_immediately: refusal.is_none() && directives.must_revalidate_immediately,
+        max_age_secs: directives.max_age_secs.filter(|_| refusal.is_none()),
+        refusal,
     }
 }
 
@@ -431,21 +452,32 @@ pub(crate) fn parse_http_date_unix(raw: &str) -> Option<u64> {
         .checked_add(hour * 3_600 + min * 60 + sec.min(59))
 }
 
-/// Returns `true` if a single HTTP hop's cache evidence disqualifies the entire
-/// acquisition (redirect chain, meta-refresh chain, or Markdown mirror) from
-/// being admitted into the anonymous page cache.
+pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+    if evidence.transport_used_cookies {
+        Some(PublicCaptureRefusal::TransportUsedCookies)
+    } else if !evidence.cache_evidence_complete {
+        Some(PublicCaptureRefusal::IncompleteHeaders)
+    } else if evidence.had_set_cookie_any_hop {
+        Some(PublicCaptureRefusal::SetCookie)
+    } else if !is_vary_supported(&evidence.vary) {
+        Some(PublicCaptureRefusal::UnsupportedVary)
+    } else {
+        evaluate_cache_control(&evidence.cache_control).refusal
+    }
+}
+
+pub fn classify_hop_evidence_refusal(evidence: &HttpCacheEvidence) -> Option<PublicCaptureRefusal> {
+    evidence
+        .first_refusal
+        .or_else(|| classify_single_hop_refusal(evidence))
+        .or(evidence
+            .disqualified_any_hop
+            .then_some(PublicCaptureRefusal::IncompleteHeaders))
+}
+
+/// Returns whether any contributing hop disqualifies anonymous cache admission.
 pub fn is_hop_evidence_disqualifying(evidence: &HttpCacheEvidence) -> bool {
-    if evidence.transport_used_cookies
-        || !evidence.cache_evidence_complete
-        || evidence.had_set_cookie_any_hop
-        || evidence.disqualified_any_hop
-    {
-        return true;
-    }
-    if !is_vary_supported(&evidence.vary) {
-        return true;
-    }
-    !evaluate_cache_control(&evidence.cache_control).cacheable
+    classify_hop_evidence_refusal(evidence).is_some()
 }
 
 /// Evaluate Phase B post-acquisition cache admission and compute `expires_at_unix`.
@@ -989,6 +1021,7 @@ fn merge_304_evidence(
         age_secs: merged_age_secs,
         had_set_cookie_any_hop: false,
         disqualified_any_hop: false,
+        first_refusal: None,
         transport_used_cookies: false,
         cache_evidence_complete: true,
     }
@@ -1410,6 +1443,135 @@ mod tests {
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn cache_control_refusal_precedence_scans_every_directive_and_field() {
+        use PublicCaptureRefusal::{InvalidCacheControl, NoStore, Private};
+
+        for (fields, refusal) in [
+            (vec!["private, no-store"], NoStore),
+            (vec!["no-store, PRIVATE"], NoStore),
+            (vec!["private", "no-store"], NoStore),
+            (vec!["no-store", "private"], NoStore),
+            (vec!["max-age=invalid, no-store"], NoStore),
+            (vec!["no-store, max-age=invalid"], NoStore),
+            (vec!["max-age=1, max-age=2, private"], Private),
+            (vec!["private, max-age=1, max-age=2"], Private),
+            (vec!["max-age=bad, max-age=60"], InvalidCacheControl),
+            (vec!["max-age=60, max-age=bad"], InvalidCacheControl),
+            (
+                vec!["max-age=1", "max-age=2", "max-age=1"],
+                InvalidCacheControl,
+            ),
+            (vec!["max-age=, public"], InvalidCacheControl),
+            (vec!["max-age"], InvalidCacheControl),
+            (vec![r#"ext="open, no-store, private"#], InvalidCacheControl),
+            (vec![r#"ext="open, no-store"#, "private"], Private),
+            (vec![r#"ext="open, private"#, "no-store"], NoStore),
+        ] {
+            let headers = fields
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                evaluate_cache_control(&headers),
+                CacheDirectiveEval {
+                    cacheable: false,
+                    must_revalidate_immediately: false,
+                    max_age_secs: None,
+                    refusal: Some(refusal),
+                },
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_control_ignores_quoted_extensions_and_preserves_freshness() {
+        for (fields, max_age_secs, must_revalidate_immediately) in [
+            (vec![r#", ext="private,no-store", , "#], None, false),
+            (
+                vec![r#"ext="escaped \"quote, no-store", No-Cache, max-age="6\0""#],
+                Some(60),
+                true,
+            ),
+            (vec!["max-age=60", "max-age=60, no-cache"], Some(60), true),
+            (
+                vec!["max-age=18446744073709551616"],
+                Some(PAGE_CACHE_MAX_TTL_SECS),
+                false,
+            ),
+        ] {
+            let headers = fields
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                evaluate_cache_control(&headers),
+                CacheDirectiveEval {
+                    cacheable: true,
+                    must_revalidate_immediately,
+                    max_age_secs,
+                    refusal: None,
+                },
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_order_and_daemon_v6_compatibility() {
+        use PublicCaptureRefusal::{
+            AuthenticatedRequest, IncompleteHeaders, NoStore, SetCookie, TransportUsedCookies,
+            UnsupportedVary,
+        };
+
+        let wire = r#"{"cache_evidence_complete":true,"disqualified_any_hop":true}"#;
+        let mut evidence: HttpCacheEvidence = serde_json::from_str(wire).unwrap();
+        assert_eq!(evidence.first_refusal, None);
+        assert_eq!(
+            classify_hop_evidence_refusal(&evidence),
+            Some(IncompleteHeaders)
+        );
+        assert!(serde_json::to_value(&evidence)
+            .unwrap()
+            .get("first_refusal")
+            .is_none());
+
+        evidence.cache_control.push("no-store".into());
+        assert_eq!(classify_hop_evidence_refusal(&evidence), Some(NoStore));
+        evidence.vary.push("Cookie".into());
+        assert_eq!(
+            classify_hop_evidence_refusal(&evidence),
+            Some(UnsupportedVary)
+        );
+        evidence.had_set_cookie_any_hop = true;
+        assert_eq!(classify_hop_evidence_refusal(&evidence), Some(SetCookie));
+        evidence.cache_evidence_complete = false;
+        assert_eq!(
+            classify_hop_evidence_refusal(&evidence),
+            Some(IncompleteHeaders)
+        );
+        evidence.transport_used_cookies = true;
+        assert_eq!(
+            classify_hop_evidence_refusal(&evidence),
+            Some(TransportUsedCookies)
+        );
+
+        evidence.record_refusal(AuthenticatedRequest);
+        evidence.record_refusal(TransportUsedCookies);
+        assert_eq!(
+            classify_hop_evidence_refusal(&evidence),
+            Some(AuthenticatedRequest)
+        );
+        let serialized = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(serialized["first_refusal"], "authenticated_request");
+        assert_eq!(serialized["disqualified_any_hop"], true);
+        assert_eq!(
+            serde_json::from_value::<HttpCacheEvidence>(serialized).unwrap(),
+            evidence
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
 use anyhow::Result;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -13,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use super::{
-    HttpResponse, RequestHeaderOptions, TransportClient, TransportError, TransportErrorKind,
-    WebBotAuthHeaders,
+    HttpCacheEvidence, HttpResponse, RequestHeaderOptions, TransportClient, TransportError,
+    TransportErrorKind, WebBotAuthHeaders,
 };
 use crate::auth::{CredentialProvider, SecretString};
 
@@ -309,8 +310,7 @@ pub async fn execute_signed_get(
     })?;
     let mut current_url = origin_url.clone();
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut had_set_cookie_any_hop = false;
-    let mut disqualified_any_hop = false;
+    let mut chain_evidence = HttpCacheEvidence::default();
 
     for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -323,8 +323,7 @@ pub async fn execute_signed_get(
 
         let wba = signer.sign_url(&current_url)?;
         if wba.is_some() {
-            // Any signed hop sends credentials and disqualifies anonymous cache admission.
-            disqualified_any_hop = true;
+            chain_evidence.record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
         }
         let hop_opts = RequestHeaderOptions {
             accept_markdown: opts.accept_markdown,
@@ -341,11 +340,13 @@ pub async fn execute_signed_get(
         let mut resp = client
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
-        had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
-        disqualified_any_hop |=
-            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
-        resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
-        resp.cache_evidence.disqualified_any_hop = disqualified_any_hop;
+        if let Some(refusal) = classify_hop_evidence_refusal(&resp.cache_evidence) {
+            chain_evidence.record_refusal(refusal);
+        }
+        chain_evidence.had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
+        resp.cache_evidence.had_set_cookie_any_hop = chain_evidence.had_set_cookie_any_hop;
+        resp.cache_evidence.first_refusal = chain_evidence.first_refusal;
+        resp.cache_evidence.disqualified_any_hop = chain_evidence.disqualified_any_hop;
 
         if opts.disable_redirects {
             return Ok(resp);

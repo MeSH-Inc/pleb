@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    acquire::{acquire_page, acquire_raw_source, check_capture_robots},
+    acquire::{acquire_page, acquire_raw_source, check_capture_robots, AcquisitionMode},
     validate_public_runtime, ContentOutcome, FetchError, PublicFetchRequest,
 };
 use crate::context::RuntimeContext;
 use crate::evidence::CanonicalExtractOptions;
 use crate::extract::{self, ExtractOptions, ExtractedDocument, RevealPolicy};
+use crate::policy::page_cache::classify_hop_evidence_refusal;
 use crate::policy::{RenderMode, ResourcePolicy};
-use crate::transport::HttpCacheEvidence;
+use crate::transport::{HttpCacheEvidence, PublicCaptureDisallowedError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -81,24 +82,26 @@ pub struct ProjectedRepresentation {
     pub units_hint: ProjectionUnitsHint,
 }
 
-pub(super) fn require_public_hop(evidence: &HttpCacheEvidence) -> Result<(), FetchError> {
-    if crate::policy::page_cache::is_hop_evidence_disqualifying(evidence) {
+pub(super) fn require_public_capture_evidence(
+    evidence: &HttpCacheEvidence,
+) -> Result<(), FetchError> {
+    if let Some(refusal) = classify_hop_evidence_refusal(evidence) {
         return Err(FetchError::InvalidInput(
-            crate::transport::PUBLIC_CAPTURE_DISALLOWED.into(),
+            PublicCaptureDisallowedError { refusal }.to_string(),
         ));
     }
     Ok(())
 }
 
-pub(super) fn combine_evidence(target: &mut HttpCacheEvidence, previous: &HttpCacheEvidence) {
-    // Cache-Control and validators describe the final response. Evaluate each
-    // prior response separately so different valid freshness directives do not
-    // become malformed directives for a single response.
-    target.cache_evidence_complete &= previous.cache_evidence_complete;
-    target.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
-    target.disqualified_any_hop |=
-        crate::policy::page_cache::is_hop_evidence_disqualifying(previous);
-    target.transport_used_cookies |= previous.transport_used_cookies;
+pub(super) fn combine_evidence(current: &mut HttpCacheEvidence, previous: &HttpCacheEvidence) {
+    // Evaluate each response before merging flags. Freshness headers stay with
+    // the final response, and an earlier refusal takes precedence.
+    current.first_refusal =
+        classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(current));
+    current.disqualified_any_hop = current.first_refusal.is_some();
+    current.cache_evidence_complete &= previous.cache_evidence_complete;
+    current.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
+    current.transport_used_cookies |= previous.transport_used_cookies;
 }
 
 pub async fn acquire_public_representation_for_evidence(
@@ -126,6 +129,9 @@ pub async fn acquire_public_representation_for_evidence(
             crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
         &local_client
     };
+    let mode = AcquisitionMode::PublicEvidenceCapture {
+        robots_client: client,
+    };
     let requested = super::parse_http_url(request.url())?;
     let effective = super::resolve_target_url(ctx, &requested, options.applies_rewrites());
     let raw_source = options
@@ -141,12 +147,13 @@ pub async fn acquire_public_representation_for_evidence(
     let representation = if let Some(raw) = raw_source {
         acquire_raw_source(
             ctx,
+            client,
             request.url(),
             &effective,
             &raw,
             options,
             None,
-            Some(client),
+            mode,
         )
         .await?
     } else {
@@ -157,6 +164,7 @@ pub async fn acquire_public_representation_for_evidence(
         None => {
             acquire_page(
                 ctx,
+                client,
                 &effective,
                 RenderMode::Cronet,
                 options.source,
@@ -171,7 +179,7 @@ pub async fn acquire_public_representation_for_evidence(
                 None,
                 false,
                 options.expected_sha256.as_deref(),
-                Some(client),
+                mode,
             )
             .await?
             .into_handoff(request.url(), options.expected_sha256.as_deref())?
@@ -185,7 +193,7 @@ pub async fn acquire_public_representation_for_evidence(
             status: representation.status_code,
         });
     }
-    require_public_hop(&representation.cache_evidence)?;
+    require_public_capture_evidence(&representation.cache_evidence)?;
     Ok(representation)
 }
 
@@ -465,7 +473,7 @@ mod tests {
             vary: vec!["Accept-Encoding, accept".into()],
             ..Default::default()
         };
-        assert!(require_public_hop(&public).is_ok());
+        assert!(require_public_capture_evidence(&public).is_ok());
         for evidence in [
             HttpCacheEvidence {
                 cache_evidence_complete: false,
@@ -508,10 +516,10 @@ mod tests {
                 ..public.clone()
             },
         ] {
-            assert!(require_public_hop(&evidence).is_err());
+            assert!(require_public_capture_evidence(&evidence).is_err());
             let mut mirror = public.clone();
             combine_evidence(&mut mirror, &evidence);
-            assert!(require_public_hop(&mirror).is_err());
+            assert!(require_public_capture_evidence(&mirror).is_err());
         }
         let mut mirror = public;
         combine_evidence(
@@ -523,8 +531,41 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(require_public_hop(&mirror).is_ok());
+        assert!(require_public_capture_evidence(&mirror).is_ok());
         assert_eq!(mirror.cache_control, ["max-age=0, no-cache"]);
+    }
+
+    #[test]
+    fn combining_evidence_keeps_the_first_refusal_and_final_freshness() {
+        use crate::policy::page_cache::PublicCaptureRefusal;
+
+        let initial = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["no-store".into()],
+            etag: Some("initial".into()),
+            ..Default::default()
+        };
+        let mut redirect = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            had_set_cookie_any_hop: true,
+            ..Default::default()
+        };
+        combine_evidence(&mut redirect, &initial);
+        let mut final_response = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["max-age=60".into()],
+            etag: Some("final".into()),
+            ..Default::default()
+        };
+        combine_evidence(&mut final_response, &redirect);
+        assert_eq!(
+            classify_hop_evidence_refusal(&final_response),
+            Some(PublicCaptureRefusal::NoStore)
+        );
+        assert!(final_response.disqualified_any_hop);
+        assert!(final_response.had_set_cookie_any_hop);
+        assert_eq!(final_response.cache_control, ["max-age=60"]);
+        assert_eq!(final_response.etag.as_deref(), Some("final"));
     }
 
     #[tokio::test]
@@ -607,6 +648,7 @@ mod tests {
         .unwrap();
         let result = acquire_raw_source(
             &context,
+            &client,
             logical.as_str(),
             &logical,
             &candidate,
@@ -617,7 +659,9 @@ mod tests {
                 ..Default::default()
             },
             None,
-            Some(&client),
+            AcquisitionMode::PublicEvidenceCapture {
+                robots_client: &client,
+            },
         )
         .await
         .unwrap()

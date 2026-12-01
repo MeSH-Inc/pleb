@@ -1214,6 +1214,7 @@ async fn fetch_navigated_with_links(
 
     let page = acquire_page(
         ctx,
+        &ctx.client,
         &effective,
         effective_render,
         effective_source_mode,
@@ -1228,7 +1229,7 @@ async fn fetch_navigated_with_links(
         authorized_origin.as_ref(),
         collect_links,
         options.expected_sha256.as_deref(),
-        None,
+        acquire::AcquisitionMode::Standard,
     )
     .await?;
 

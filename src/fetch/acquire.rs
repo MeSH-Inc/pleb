@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::representation::{combine_evidence, raw_forge_draft, require_public_hop};
+use super::representation::{combine_evidence, raw_forge_draft, require_public_capture_evidence};
 use super::{
     acquired_digest, execute_ctx_http_get, parse_http_url, resolve_target_url,
     sanitize_diagnostic_origin, sha256_hex, verify_acquired_digest, AcquiredPage,
@@ -11,7 +11,9 @@ use super::{
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
-use crate::policy::page_cache::{now_unix_secs, CachedPageEntry, Refresh304Outcome};
+use crate::policy::page_cache::{
+    now_unix_secs, CachedPageEntry, PublicCaptureRefusal, Refresh304Outcome,
+};
 use crate::policy::{
     classify_response_with_headers, detect_interstitial_challenge, is_markdown_content_type,
     is_mirror_acceptable_content_type, parse_markdown_link_header, parse_retry_after_secs,
@@ -21,9 +23,22 @@ use crate::policy::{
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
 use crate::transport::{
-    is_retryable_network_error, transport_error_kind, DiagnosticHeaders, RequestHeaderOptions,
-    ResponseTooLargeError, TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+    is_retryable_network_error, transport_error_kind, DiagnosticHeaders, HttpCacheEvidence,
+    PublicCaptureDisallowedError, RequestHeaderOptions, ResponseTooLargeError, TransportClient,
+    TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum AcquisitionMode<'a> {
+    Standard,
+    PublicEvidenceCapture { robots_client: &'a TransportClient },
+}
+
+impl AcquisitionMode<'_> {
+    fn is_public_capture(self) -> bool {
+        matches!(self, Self::PublicEvidenceCapture { .. })
+    }
+}
 
 fn ensure_public_only_url(url: &url::Url) -> std::result::Result<(), FetchError> {
     if !url.username().is_empty() || url.password().is_some() {
@@ -73,9 +88,9 @@ async fn execute_acquisition_get(
     max_bytes: usize,
     options: &RequestHeaderOptions,
     authorized_origin: Option<&CanonicalOrigin>,
-    capture_client: Option<&crate::transport::TransportClient>,
+    mode: AcquisitionMode<'_>,
 ) -> anyhow::Result<crate::transport::HttpResponse> {
-    let Some(robots_client) = capture_client else {
+    let AcquisitionMode::PublicEvidenceCapture { robots_client } = mode else {
         return execute_ctx_http_get(
             ctx,
             client,
@@ -112,10 +127,10 @@ async fn execute_acquisition_get(
         if let Some(evidence) = previous.take() {
             combine_evidence(&mut response.cache_evidence, &evidence);
         }
-        if require_public_hop(&response.cache_evidence).is_err() {
+        if let Err(refusal) = require_public_capture_evidence(&response.cache_evidence) {
             // Preserve active challenge verdicts from origins that also disable caching.
             reject_probe_challenge(&response)?;
-            return Err(crate::transport::public_capture_disallowed().into());
+            return Err(refusal.into());
         }
         let location = response
             .location_header
@@ -454,12 +469,13 @@ pub(super) async fn try_fetch_raw_source(
 ) -> Result<Option<FetchOutput>, FetchError> {
     let Some(representation) = acquire_raw_source(
         ctx,
+        &ctx.client,
         requested_url,
         effective_url,
         candidate,
         options,
         authorized_origin,
-        None,
+        AcquisitionMode::Standard,
     )
     .await?
     else {
@@ -482,15 +498,15 @@ pub(super) async fn try_fetch_raw_source(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_raw_source(
     ctx: &RuntimeContext,
+    client: &TransportClient,
     original_url: &str,
     effective_url: &url::Url,
     candidate: &RawSourceCandidate,
     options: &FetchOptions,
     authorized_origin: Option<&CanonicalOrigin>,
-    capture_client: Option<&crate::transport::TransportClient>,
+    mode: AcquisitionMode<'_>,
 ) -> Result<Option<AcquiredRepresentation>, FetchError> {
-    let evidence_capture = capture_client.is_some();
-    let client = capture_client.unwrap_or(&ctx.client);
+    let evidence_capture = mode.is_public_capture();
     // Spec §4.1: skip off-origin raw-source rewrites before any network I/O.
     if let Some(auth_origin) = authorized_origin {
         if CanonicalOrigin::from_url(&candidate.raw_url).ok().as_ref() != Some(auth_origin) {
@@ -621,7 +637,7 @@ pub(super) async fn acquire_raw_source(
         max_bytes,
         &req_opts,
         authorized_origin,
-        capture_client,
+        mode,
     )
     .await
     {
@@ -689,9 +705,6 @@ pub(super) async fn acquire_raw_source(
             skip_cache_admit = true;
         }
         // Keep the revision for CAS eviction if the replacement disqualifies caching.
-        let hop_disqualified =
-            crate::policy::page_cache::is_hop_evidence_disqualifying(&resp.cache_evidence);
-        let hop_set_cookie = resp.cache_evidence.had_set_cookie_any_hop;
         let uncond_opts = RequestHeaderOptions {
             stateless_anonymous: cache_eligible,
             public_only: options.public_only,
@@ -705,13 +718,12 @@ pub(super) async fn acquire_raw_source(
             max_bytes,
             &uncond_opts,
             authorized_origin,
-            capture_client,
+            mode,
         )
         .await
         {
             Ok(mut r) => {
-                r.cache_evidence.had_set_cookie_any_hop |= hop_set_cookie;
-                r.cache_evidence.disqualified_any_hop |= hop_disqualified;
+                combine_evidence(&mut r.cache_evidence, &resp.cache_evidence);
                 r
             }
             Err(_) => return Ok(None),
@@ -940,6 +952,7 @@ struct MarkdownMirror {
 #[allow(clippy::too_many_arguments)]
 async fn fetch_validated_mirror(
     ctx: &RuntimeContext,
+    client: &TransportClient,
     mirror_url: url::Url,
     authorized_origin: Option<&CanonicalOrigin>,
     respect_robots: bool,
@@ -947,9 +960,9 @@ async fn fetch_validated_mirror(
     allow_plain_text: bool,
     stateless_anonymous: bool,
     public_only: bool,
-    capture_client: Option<&crate::transport::TransportClient>,
+    mode: AcquisitionMode<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
-    let evidence_capture = capture_client.is_some();
+    let evidence_capture = mode.is_public_capture();
     if evidence_capture {
         validate_capture_url(&mirror_url, public_only)?;
     } else if public_only && ensure_public_only_url(&mirror_url).is_err() {
@@ -963,8 +976,6 @@ async fn fetch_validated_mirror(
     }
 
     let mut current_mirror = mirror_url.clone();
-    let mut mirror_set_cookie_any_hop = false;
-    let mut mirror_disqualified_any_hop = false;
     let mut previous_mirror_evidence = None;
     let mut resp = None;
     for hop in 0..=10usize {
@@ -994,13 +1005,13 @@ async fn fetch_validated_mirror(
         };
         let mut hop_resp = match execute_acquisition_get(
             ctx,
-            capture_client.unwrap_or(&ctx.client),
+            client,
             current_mirror.as_str(),
             ctx.config.timeout,
             max_bytes,
             &req_opts,
             authorized_origin,
-            capture_client,
+            mode,
         )
         .await
         {
@@ -1028,9 +1039,6 @@ async fn fetch_validated_mirror(
         if let Some(previous) = previous_mirror_evidence.take() {
             combine_evidence(&mut hop_resp.cache_evidence, &previous);
         }
-        mirror_set_cookie_any_hop |= hop_resp.cache_evidence.had_set_cookie_any_hop;
-        mirror_disqualified_any_hop |=
-            crate::policy::page_cache::is_hop_evidence_disqualifying(&hop_resp.cache_evidence);
         if matches!(hop_resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = hop_resp.location_header.as_deref() else {
                 return Ok(None);
@@ -1048,16 +1056,11 @@ async fn fetch_validated_mirror(
             if !crate::policy::is_safe_redirect_url(&mirror_url, &next_url) {
                 return Ok(None);
             }
-            if evidence_capture {
-                previous_mirror_evidence = Some(hop_resp.cache_evidence);
-            }
+            previous_mirror_evidence = Some(hop_resp.cache_evidence);
             current_mirror = next_url;
             continue;
         }
-        let mut final_resp = hop_resp;
-        final_resp.cache_evidence.had_set_cookie_any_hop |= mirror_set_cookie_any_hop;
-        final_resp.cache_evidence.disqualified_any_hop |= mirror_disqualified_any_hop;
-        resp = Some(final_resp);
+        resp = Some(hop_resp);
         break;
     }
     let Some(resp) = resp else {
@@ -1088,6 +1091,7 @@ async fn fetch_validated_mirror(
 #[allow(clippy::too_many_arguments)]
 async fn try_fetch_markdown_mirror(
     ctx: &RuntimeContext,
+    client: &TransportClient,
     requested: &url::Url,
     final_url: &str,
     link_header: Option<&str>,
@@ -1099,7 +1103,7 @@ async fn try_fetch_markdown_mirror(
     authorized_origin: Option<&CanonicalOrigin>,
     stateless_anonymous: bool,
     public_only: bool,
-    capture_client: Option<&crate::transport::TransportClient>,
+    mode: AcquisitionMode<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
     let final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
 
@@ -1116,6 +1120,7 @@ async fn try_fetch_markdown_mirror(
         }
         return fetch_validated_mirror(
             ctx,
+            client,
             mirror_url,
             authorized_origin,
             respect_robots,
@@ -1123,7 +1128,7 @@ async fn try_fetch_markdown_mirror(
             true,
             stateless_anonymous,
             public_only,
-            capture_client,
+            mode,
         )
         .await;
     }
@@ -1142,6 +1147,7 @@ async fn try_fetch_markdown_mirror(
             probe.set_fragment(None);
             return fetch_validated_mirror(
                 ctx,
+                client,
                 probe,
                 authorized_origin,
                 respect_robots,
@@ -1149,7 +1155,7 @@ async fn try_fetch_markdown_mirror(
                 false,
                 stateless_anonymous,
                 public_only,
-                capture_client,
+                mode,
             )
             .await;
         }
@@ -1161,6 +1167,7 @@ async fn try_fetch_markdown_mirror(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_page(
     ctx: &RuntimeContext,
+    client: &TransportClient,
     parsed: &url::Url,
     render_mode: RenderMode,
     source_mode: SourceMode,
@@ -1175,10 +1182,9 @@ pub(super) async fn acquire_page(
     authorized_origin: Option<&CanonicalOrigin>,
     collect_links: bool,
     expected_sha256: Option<&str>,
-    capture_client: Option<&crate::transport::TransportClient>,
+    mode: AcquisitionMode<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    let evidence_capture = capture_client.is_some();
-    let client = capture_client.unwrap_or(&ctx.client);
+    let evidence_capture = mode.is_public_capture();
     let start = Instant::now();
     if public_only {
         ensure_public_only_url(parsed)?;
@@ -1398,9 +1404,10 @@ pub(super) async fn acquire_page(
     let mut retried_unconditional = false;
     let mut skip_cache_admit = false;
     let mut used_http1_fallback = false;
-    let mut any_hop_set_cookie = false;
-    let mut any_hop_disqualified = false;
-    let mut previous_network_evidence = None;
+    let mut previous_network_evidence = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        ..Default::default()
+    };
     let mut network_strategy = if public_only {
         "reqwest"
     } else {
@@ -1441,7 +1448,8 @@ pub(super) async fn acquire_page(
                     ensure_public_only_url(&cur_parsed)?;
                 }
                 if !cur_parsed.username().is_empty() || cur_parsed.password().is_some() {
-                    any_hop_disqualified = true;
+                    previous_network_evidence
+                        .record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
                 }
                 if !evidence_capture
                     && ctx
@@ -1449,7 +1457,8 @@ pub(super) async fn acquire_page(
                         .map_err(FetchError::Transport)?
                         .is_some()
                 {
-                    any_hop_disqualified = true;
+                    previous_network_evidence
+                        .record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
                 }
             }
             let send_validators = hop == 0
@@ -1483,7 +1492,7 @@ pub(super) async fn acquire_page(
                     max_bytes,
                     &req_opts,
                     authorized_origin,
-                    capture_client,
+                    mode,
                 )
                 .await
             } else {
@@ -1495,7 +1504,7 @@ pub(super) async fn acquire_page(
                     max_bytes,
                     &req_opts,
                     authorized_origin,
-                    capture_client,
+                    mode,
                 )
                 .await
             };
@@ -1534,7 +1543,7 @@ pub(super) async fn acquire_page(
                                 max_bytes,
                                 &req_opts,
                                 authorized_origin,
-                                capture_client,
+                                mode,
                             )
                             .await
                             .map(|resp| (h1_client.transport_name(), resp)),
@@ -1614,17 +1623,8 @@ pub(super) async fn acquire_page(
             let location_header = resp.location_header.clone();
             let diagnostics = resp.diagnostics.clone();
             let mut cache_evidence = resp.cache_evidence.clone();
-            if let Some(previous) = previous_network_evidence.take() {
-                combine_evidence(&mut cache_evidence, &previous);
-            }
-            if evidence_capture {
-                previous_network_evidence = Some(cache_evidence.clone());
-            }
-            any_hop_set_cookie |= cache_evidence.had_set_cookie_any_hop;
-            any_hop_disqualified |=
-                crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
-            cache_evidence.had_set_cookie_any_hop = any_hop_set_cookie;
-            cache_evidence.disqualified_any_hop = any_hop_disqualified;
+            combine_evidence(&mut cache_evidence, &previous_network_evidence);
+            previous_network_evidence = cache_evidence.clone();
 
             if send_validators && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = location_header.as_deref() {
@@ -2085,6 +2085,7 @@ pub(super) async fn acquire_page(
             if source_mode != SourceMode::Literal && status == 200 && is_html {
                 if let Some(mut mirror) = try_fetch_markdown_mirror(
                     ctx,
+                    client,
                     parsed,
                     &final_url,
                     link_header.as_deref(),
@@ -2096,7 +2097,7 @@ pub(super) async fn acquire_page(
                     authorized_origin,
                     cache_eligible,
                     public_only,
-                    capture_client,
+                    mode,
                 )
                 .await?
                 {
@@ -2113,18 +2114,7 @@ pub(super) async fn acquire_page(
                             nav_bytes <= 32 * 1024
                         })
                         .collect();
-                    // Propagate ALL hop disqualifications (Set-Cookie, private, no-store,
-                    // unsupported Vary, incomplete evidence) from the initial HTML hop into mirror cache admission.
-                    if evidence_capture {
-                        combine_evidence(&mut mirror.cache_evidence, &cache_evidence);
-                    } else {
-                        mirror.cache_evidence.had_set_cookie_any_hop |=
-                            cache_evidence.had_set_cookie_any_hop;
-                        mirror.cache_evidence.disqualified_any_hop |=
-                            crate::policy::page_cache::is_hop_evidence_disqualifying(
-                                &cache_evidence,
-                            );
-                    }
+                    combine_evidence(&mut mirror.cache_evidence, &cache_evidence);
                     return record_network_page(
                         mirror.body,
                         mirror.fresh_digest,
@@ -2975,8 +2965,8 @@ pub(super) fn map_transport_error(
             reason: challenge.reason.to_string(),
         };
     }
-    if transport_error_kind(&err) == Some(TransportErrorKind::PublicCaptureDisallowed) {
-        return FetchError::InvalidInput(crate::transport::PUBLIC_CAPTURE_DISALLOWED.into());
+    if let Some(refusal) = err.downcast_ref::<PublicCaptureDisallowedError>() {
+        return FetchError::InvalidInput(refusal.to_string());
     }
     map_backend_error(url, err, max_response_bytes, FetchError::CefUnavailable)
 }
