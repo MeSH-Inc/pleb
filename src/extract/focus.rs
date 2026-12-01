@@ -149,13 +149,10 @@ impl PreSliceSections {
 
     fn format(&self, surface: Surface) -> String {
         let focus_arg = surface.setting("focus", "<query>");
-        let (section_arg, outline_arg) = match surface {
-            Surface::McpFetch | Surface::McpExtract => {
-                (r#"sections=["<heading>"]"#.to_string(), "outline=true")
-            }
-            Surface::CliFetch | Surface::CliExtract => {
-                (surface.setting("sections", "<heading>"), "--outline")
-            }
+        let (section_arg, outline_arg) = if surface.is_command_line() {
+            (surface.setting("sections", "<heading>"), "--outline")
+        } else {
+            (r#"sections=["<heading>"]"#.to_string(), "outline=true")
         };
         format!(
             "Sections ({}, {} headings): {} — pass {section_arg}, {focus_arg}, or {outline_arg}",

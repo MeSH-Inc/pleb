@@ -9,12 +9,11 @@ use clap::{Parser, Subcommand};
 
 use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
+use crate::arguments::search::SearchArguments;
+use crate::arguments::traversal::{CrawlArguments, MapArguments};
 use crate::arguments::BatchConcurrency;
 use crate::auth::{CredentialProvider, CredentialStorage};
-use crate::extract::ExtractionScope;
-use crate::policy::RobotsPolicy;
 use crate::schema::SchemaOperation;
-use crate::search::{Freshness, SearchMode, SearchProvider};
 use crate::setup;
 
 #[derive(Parser)]
@@ -190,29 +189,8 @@ pub enum Command {
     },
     /// Search the web and print results
     Search {
-        /// Search query
-        query: String,
-        /// Maximum number of results (1-20)
-        #[arg(short = 'n', long = "limit", default_value = "8")]
-        limit: usize,
-        /// Search provider
-        #[arg(long, value_enum, default_value_t = SearchProvider::Auto)]
-        provider: SearchProvider,
-        /// Search routing intent mode
-        #[arg(long, value_enum, default_value_t = SearchMode::Auto)]
-        mode: SearchMode,
-        /// Print only one bare URL per line (nothing on empty results)
-        #[arg(long, conflicts_with = "json")]
-        urls_only: bool,
-        /// Filter search results by recency
-        #[arg(long, value_enum)]
-        freshness: Option<Freshness>,
-        /// Restrict search results to a domain (prepends site:<domain>)
-        #[arg(long)]
-        site: Option<String>,
-        /// Request additional snippet excerpts from supported search providers
-        #[arg(long)]
-        extra_snippets: bool,
+        #[command(flatten)]
+        arguments: SearchArguments,
     },
     /// Manage stored search, agent identity, and CDP Access credentials
     Auth {
@@ -221,38 +199,8 @@ pub enum Command {
     },
     /// Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
     Crawl {
-        /// Starting URL
-        url: String,
-        /// Maximum link depth (max 5)
-        #[arg(short, long, default_value = "2")]
-        depth: u32,
-        /// Maximum pages to fetch (max 50)
-        #[arg(short = 'n', long, default_value = "10")]
-        max_pages: u32,
-        /// Content extraction scope
-        #[arg(long, value_enum, default_value_t = ExtractionScope::Clean)]
-        scope: ExtractionScope,
-        /// Only follow URLs whose path starts with this prefix
-        #[arg(long)]
-        path_filter: Option<String>,
-        /// Optional query for per-page BM25 section projection
-        #[arg(long)]
-        focus: Option<String>,
-        /// Maximum total page acquisition attempts (including seed, failures, and skips)
-        #[arg(long)]
-        max_attempts: Option<u32>,
-        /// Maximum aggregate extracted content bytes across returned pages
-        #[arg(long)]
-        max_output_bytes: Option<usize>,
-        /// Bypass the local anonymous HTTP page cache
-        #[arg(long)]
-        no_cache: bool,
-        /// Also fetch discovered PDF, JSON, NDJSON, CSV, TSV, and feed document leaves during crawl
-        #[arg(long)]
-        include_leaves: bool,
-        /// Whether to honor robots.txt during crawl
-        #[arg(long, value_enum, default_value_t = RobotsPolicy::Respect)]
-        robots: RobotsPolicy,
+        #[command(flatten)]
+        arguments: CrawlArguments,
         /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
         #[arg(long, value_name = "PATH|-")]
         storage_state: Option<PathBuf>,
@@ -262,26 +210,8 @@ pub enum Command {
     },
     /// Discover URLs on a website via sitemap.xml and bounded HTML traversal
     Map {
-        /// Starting URL
-        url: String,
-        /// Maximum URLs to discover (max 5000)
-        #[arg(short = 'n', long, default_value = "100")]
-        limit: u32,
-        /// Skip sitemap.xml discovery
-        #[arg(long)]
-        no_sitemap: bool,
-        /// Only include URLs whose path starts with this prefix
-        #[arg(long)]
-        path_filter: Option<String>,
-        /// Maximum HTML page attempts during discovery (default 20)
-        #[arg(long)]
-        max_attempts: Option<u32>,
-        /// Bypass the local anonymous HTTP page cache
-        #[arg(long)]
-        no_cache: bool,
-        /// Whether to honor robots.txt during discovery
-        #[arg(long, value_enum, default_value_t = RobotsPolicy::Respect)]
-        robots: RobotsPolicy,
+        #[command(flatten)]
+        arguments: MapArguments,
     },
     /// Manage persistent unified transport daemon (Cronet/reqwest + CEF)
     Daemon {

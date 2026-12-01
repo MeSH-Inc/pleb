@@ -59,7 +59,11 @@ pub fn format_resource_cue_with_details(
     let manifest = surface.setting("resources", "manifest");
     let hint = match surface {
         Surface::CliExtract | Surface::McpExtract => format!("pass {manifest}"),
-        Surface::CliFetch | Surface::McpFetch => {
+        Surface::CliFetch
+        | Surface::McpFetch
+        | Surface::McpSearch
+        | Surface::McpCrawl
+        | Surface::McpMap => {
             format!(
                 "pass {manifest} or {}",
                 surface.setting("stage_resources", "<ids>")

@@ -1,5 +1,7 @@
 use clap::{CommandFactory, Parser};
 use pleb::arguments::fetch::FetchPlan;
+use pleb::arguments::search::SearchPlan;
+use pleb::arguments::traversal::{CrawlPlan, MapPlan};
 use pleb::arguments::{ArgumentError, Surface, ValidationContext};
 use pleb::auth::{self, CredentialProvider, CredentialSource, SecretString};
 use pleb::cli::{AuthAction, Cli, Command, DaemonAction, HookAction, SessionAction, SkillAction};
@@ -14,7 +16,7 @@ use pleb::fetch::{
 };
 use pleb::policy::{RenderMode, ResourcePolicy, ToolPolicy};
 use pleb::schema::{contract_catalog, SchemaOperation};
-use pleb::search::{self, SearchOptions, SearchProviderStatus};
+use pleb::search::{self, SearchProviderStatus};
 use pleb::setup;
 use pleb::transport::cdp;
 use pleb::transport::cef::{self, RendererProbe};
@@ -1091,30 +1093,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             Ok(ExitCode::SUCCESS)
         }
-        Command::Search {
-            query,
-            limit,
-            provider,
-            mode,
-            urls_only,
-            freshness,
-            site,
-            extra_snippets,
-        } => {
+        Command::Search { arguments } => {
+            let SearchPlan {
+                query,
+                options: opts,
+                urls_only,
+            } = arguments.plan();
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
-            let opts = SearchOptions {
-                limit,
-                provider,
-                mode,
-                freshness,
-                site,
-                extra_snippets,
-            };
             let response = search::search(&ctx, &query, &opts)
                 .await
                 .map_err(|e| CliError::runtime("search_error", e))?;
-            let effective_limit = limit.clamp(1, search::MAX_SEARCH_LIMIT);
+            let effective_limit = opts.limit;
             if urls_only {
                 if !quiet {
                     eprintln!(
@@ -1277,17 +1267,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
         },
         Command::Crawl {
-            url,
-            depth,
-            max_pages,
-            scope,
-            path_filter,
-            focus,
-            max_attempts,
-            max_output_bytes,
-            no_cache,
-            include_leaves,
-            robots,
+            arguments,
             storage_state,
             cookie_domain,
         } => {
@@ -1296,7 +1276,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--storage-state and --cookie-domain must be provided together",
                 ));
             }
-            let focus = normalize_optional_query(focus);
+            let CrawlPlan { url, options } = arguments.plan();
             let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
                 preflight_authenticated_context(
                     config,
@@ -1308,20 +1288,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 )?
             } else {
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
-            };
-            let options = crawl::CrawlOptions {
-                max_depth: depth.min(crawl::MAX_CRAWL_DEPTH),
-                max_pages: max_pages.min(crawl::MAX_CRAWL_PAGES),
-                format: OutputFormat::Markdown,
-                scope,
-                respect_robots: robots.is_respected(),
-                path_filter,
-                max_attempts: max_attempts.map(|n| n.min(crawl::MAX_TRAVERSAL_ATTEMPTS)),
-                max_output_bytes,
-                focus,
-                no_cache,
-                include_document_leaves: include_leaves,
-                ..Default::default()
             };
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
@@ -1353,26 +1319,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Map {
-            url,
-            limit,
-            no_sitemap,
-            path_filter,
-            max_attempts,
-            no_cache,
-            robots,
-        } => {
+        Command::Map { arguments } => {
+            let MapPlan { url, options } = arguments.plan();
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
-            let options = crawl::MapOptions {
-                limit: limit.min(crawl::MAX_MAP_URLS),
-                use_sitemap: !no_sitemap,
-                respect_robots: robots.is_respected(),
-                path_filter,
-                max_attempts: max_attempts.map(|n| n.min(crawl::MAX_TRAVERSAL_ATTEMPTS)),
-                no_cache,
-                ..Default::default()
-            };
             let result = crawl::map(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
                     Ok(fetch_err) => CliError::from_fetch(fetch_err),
@@ -1926,10 +1876,6 @@ fn resolve_skill_install_targets(dir: Option<PathBuf>) -> Result<Vec<PathBuf>, C
         resolve_codex_skill_target()?,
         home.join(".config/opencode/skills/pleb"),
     ])
-}
-
-fn normalize_optional_query(val: Option<String>) -> Option<String> {
-    val.map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
 }
 
 fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError> {

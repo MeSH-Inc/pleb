@@ -1928,7 +1928,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
         &context,
         &format!("http://{address}/docs"),
         pleb::crawl::MapOptions {
-            max_attempts: Some(0),
+            max_attempts: 0,
             respect_robots: false,
             public_only: true,
             ..Default::default()

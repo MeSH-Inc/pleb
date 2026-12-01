@@ -699,6 +699,79 @@ fn shared_rules_differ_across_surfaces_only_in_parameter_spelling() {
 }
 
 #[test]
+fn out_of_range_counts_are_rejected_on_both_surfaces() {
+    let state = TempStateDir::new();
+    let cases = [
+        (
+            vec!["search", "--limit", "50", "manual"],
+            "pleb_search",
+            json!({"query": "manual", "limit": 50}),
+        ),
+        (
+            vec!["crawl", "--depth", "9", URL],
+            "pleb_crawl",
+            json!({"url": URL, "depth": 9}),
+        ),
+        (
+            vec!["crawl", "--max-pages", "80", URL],
+            "pleb_crawl",
+            json!({"url": URL, "max_pages": 80}),
+        ),
+        (
+            vec!["map", "--limit", "6000", URL],
+            "pleb_map",
+            json!({"url": URL, "limit": 6000}),
+        ),
+        (
+            vec!["fetch", "--scroll", "21", URL],
+            "pleb_fetch",
+            json!({"url": URL, "scroll": 21}),
+        ),
+        (vec!["fetch", "--concurrency", "32", URL], "", json!({})),
+    ];
+    let responses = mcp_exchange(
+        state.path(),
+        cases
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, tool, _))| !tool.is_empty())
+            .map(|(id, (_, tool, arguments))| {
+                (
+                    id,
+                    "tools/call",
+                    json!({"name": tool, "arguments": arguments}),
+                )
+            }),
+    );
+    for (command_line, _, _) in &cases {
+        let output = pleb(state.path())
+            .arg("--json")
+            .args(command_line)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command_line:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["kind"], "invalid_input", "{command_line:?}");
+        assert!(
+            error["error"].as_str().unwrap().contains("must be between"),
+            "{error}"
+        );
+    }
+    assert_eq!(responses.len(), 5);
+    for response in responses {
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("must be between"),
+            "{response}"
+        );
+    }
+}
+
+#[test]
 fn negotiated_extract_uses_bounded_title_in_text_and_metadata() {
     let state = TempStateDir::new();
     let title = "T".repeat(70 * 1024);

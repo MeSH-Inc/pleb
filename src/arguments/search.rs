@@ -1,0 +1,74 @@
+//! Arguments of CLI `pleb search` and MCP `pleb_search`.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::{NonblankString, SearchLimit};
+use crate::search::{Freshness, SearchMode, SearchOptions, SearchProvider};
+
+/// Options shared by CLI `pleb search` and MCP `pleb_search`.
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SearchArguments {
+    /// Search query.
+    #[arg(value_name = "QUERY")]
+    pub query: NonblankString,
+    /// Result count.
+    #[arg(short = 'n', long, default_value_t)]
+    #[serde(default)]
+    pub limit: SearchLimit,
+    /// Search provider.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub provider: SearchProvider,
+    /// Routing intent.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub mode: SearchMode,
+    /// Recency filter.
+    #[arg(long, value_enum)]
+    #[serde(default)]
+    pub freshness: Option<Freshness>,
+    /// Domain filter.
+    ///
+    /// Prepends `site:<domain>` to the query.
+    #[arg(long)]
+    #[serde(default)]
+    pub site: Option<NonblankString>,
+    /// One bare URL per line.
+    #[arg(long, conflicts_with = "json")]
+    #[serde(default)]
+    pub urls_only: bool,
+    /// Extra snippet excerpts.
+    ///
+    /// Requested from providers that support them.
+    #[arg(long)]
+    #[serde(default)]
+    pub extra_snippets: bool,
+}
+
+/// Search request with every argument resolved.
+#[derive(Clone, Debug)]
+pub struct SearchPlan {
+    pub query: String,
+    pub options: SearchOptions,
+    /// Print one bare URL per result instead of the result list.
+    pub urls_only: bool,
+}
+
+impl SearchArguments {
+    /// Builds the domain request; every constraint is carried by the value types.
+    pub fn plan(self) -> SearchPlan {
+        SearchPlan {
+            query: self.query.into_string(),
+            options: SearchOptions {
+                limit: self.limit.as_usize(),
+                provider: self.provider,
+                mode: self.mode,
+                freshness: self.freshness,
+                site: self.site.map(NonblankString::into_string),
+                extra_snippets: self.extra_snippets,
+            },
+            urls_only: self.urls_only,
+        }
+    }
+}

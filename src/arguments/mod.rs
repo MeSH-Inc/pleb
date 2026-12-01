@@ -8,6 +8,8 @@
 pub mod document;
 pub mod extract;
 pub mod fetch;
+pub mod search;
+pub mod traversal;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -56,6 +58,12 @@ pub enum Surface {
     McpFetch,
     /// `pleb_extract` MCP tool arguments.
     McpExtract,
+    /// `pleb_search` MCP tool arguments.
+    McpSearch,
+    /// `pleb_crawl` MCP tool arguments.
+    McpCrawl,
+    /// `pleb_map` MCP tool arguments.
+    McpMap,
 }
 
 impl Surface {
@@ -66,10 +74,14 @@ impl Surface {
             Self::CliExtract => "extract",
             Self::McpFetch => "pleb_fetch",
             Self::McpExtract => "pleb_extract",
+            Self::McpSearch => "pleb_search",
+            Self::McpCrawl => "pleb_crawl",
+            Self::McpMap => "pleb_map",
         }
     }
 
-    const fn is_command_line(self) -> bool {
+    /// Whether the reader passes command-line flags rather than MCP tool arguments.
+    pub const fn is_command_line(self) -> bool {
         matches!(self, Self::CliFetch | Self::CliExtract)
     }
 
@@ -98,7 +110,7 @@ impl Surface {
                 "re-fetch with pleb fetch {}",
                 Self::CliFetch.setting(name, value)
             ),
-            Self::McpExtract => format!(
+            Self::McpExtract | Self::McpSearch | Self::McpCrawl | Self::McpMap => format!(
                 "re-fetch with pleb_fetch {}",
                 Self::McpFetch.setting(name, value)
             ),
@@ -211,6 +223,9 @@ impl ArgumentError {
 
     pub fn render(&self, surface: Surface) -> String {
         match self {
+            Self::Invalid { path, message } if path.is_empty() => {
+                format!("invalid arguments for {}: {message}", surface.operation())
+            }
             Self::Invalid { path, message } if surface.is_command_line() => {
                 format!("invalid {}: {message}", surface.parameter(path))
             }
@@ -809,6 +824,16 @@ mod tests {
         assert!(parse(json!({"limit": 1.5})).is_err());
         assert!(parse(json!({"limit": -1})).is_err());
         assert_eq!("0".parse::<ByteCount>().unwrap_err(), "must be at least 1");
+        let byte_count = |value: Value| serde_json::from_value::<ByteCount>(value);
+        assert_eq!(byte_count(json!(u64::MAX)).unwrap().get(), u64::MAX);
+        for value in [
+            json!(2.0_f64.powi(64)),
+            json!(f64::NAN),
+            json!("2"),
+            json!(true),
+        ] {
+            assert!(byte_count(value.clone()).is_err(), "{value}");
+        }
     }
 
     #[test]

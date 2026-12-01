@@ -1,5 +1,4 @@
 use anyhow::Result;
-use clap::ValueEnum;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::io::Read;
@@ -15,26 +14,25 @@ use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::{
     public_batch_exclusions, BatchItemArguments, FetchArguments, FetchPlan,
 };
+use crate::arguments::search::{SearchArguments, SearchPlan};
+use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
     catalog_input_schema, parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString,
     Surface, ValidationContext,
 };
 use crate::context::RuntimeContext;
-use crate::crawl::{
-    self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest, MAX_CRAWL_DEPTH,
-    MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS,
-};
-use crate::extract::{ExtractionScope, OutputFormat};
+use crate::crawl::{self, PublicCrawlRequest, PublicMapRequest};
+use crate::extract::OutputFormat;
 use crate::fetch::{
     self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
     PublicFetchRequest, PublicRequestError,
 };
-use crate::policy::{ResourcePolicy, RobotsPolicy};
+use crate::policy::ResourcePolicy;
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
     MAX_MCP_BATCH_URLS, MAX_MCP_INLINE_EXTRACT_BYTES,
 };
-use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider, MAX_SEARCH_LIMIT};
+use crate::search;
 use crate::transport::cef;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -1725,24 +1723,14 @@ async fn call_search(
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let query = required_str(args, "query")?;
-    let limit = opt_u32_range(args, "limit", 1, MAX_SEARCH_LIMIT as u32)?.unwrap_or(8) as usize;
-    let provider =
-        parse_opt_enum::<SearchProvider>(args, "provider")?.unwrap_or(SearchProvider::Auto);
-    let mode = parse_opt_enum::<SearchMode>(args, "mode")?.unwrap_or(SearchMode::Auto);
-    let freshness = parse_opt_enum::<Freshness>(args, "freshness")?;
-    let site = opt_nonempty_str(args, "site")?;
-    let urls_only = opt_bool(args, "urls_only")?.unwrap_or(false);
-    let extra_snippets = opt_bool(args, "extra_snippets")?.unwrap_or(false);
-
-    let opts = SearchOptions {
-        limit,
-        provider,
-        mode,
-        freshness,
-        site,
-        extra_snippets,
-    };
+    let SearchPlan {
+        query,
+        options: opts,
+        urls_only,
+    } = parse_group::<SearchArguments>(args)
+        .map_err(invalid_arguments(Surface::McpSearch))?
+        .plan();
+    let limit = opts.limit;
     match search::search(ctx, &query, &opts).await {
         Ok(response) => format_mcp_search(budget, response, urls_only, limit),
         Err(err) => Ok(tool_error(json!({
@@ -2217,36 +2205,10 @@ async fn call_crawl(
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let raw_url = required_str(args, "url")?;
-    let max_depth = opt_u32_range(args, "depth", 0, MAX_CRAWL_DEPTH)?.unwrap_or(2);
-    let max_pages = opt_u32_range(args, "max_pages", 1, MAX_CRAWL_PAGES)?.unwrap_or(10);
-    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
-    let path_filter = opt_nonempty_str(args, "path_filter")?;
-    let focus = opt_nonempty_str(args, "focus")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
-    let max_output_bytes = opt_positive_usize(args, "max_output_bytes")?;
-    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
-    let include_document_leaves = opt_bool(args, "include_leaves")?.unwrap_or(false);
-    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
-        .unwrap_or(RobotsPolicy::Respect)
-        .is_respected();
-
-    let opts = CrawlOptions {
-        max_depth,
-        max_pages,
-        format: OutputFormat::Markdown,
-        scope,
-        respect_robots,
-        path_filter,
-        max_attempts,
-        max_output_bytes,
-        focus,
-        no_cache,
-        include_document_leaves,
-        ..Default::default()
-    };
-
-    let request = PublicCrawlRequest::new(ctx, &raw_url, opts)?;
+    let CrawlPlan { url, options } = parse_group::<CrawlArguments>(args)
+        .map_err(invalid_arguments(Surface::McpCrawl))?
+        .plan();
+    let request = PublicCrawlRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
@@ -2266,27 +2228,10 @@ async fn call_map(
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let raw_url = required_str(args, "url")?;
-    let limit = opt_u32_range(args, "limit", 1, MAX_MAP_URLS)?.unwrap_or(100);
-    let use_sitemap = !opt_bool(args, "no_sitemap")?.unwrap_or(false);
-    let path_filter = opt_nonempty_str(args, "path_filter")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
-    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
-    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
-        .unwrap_or(RobotsPolicy::Respect)
-        .is_respected();
-
-    let opts = MapOptions {
-        limit,
-        use_sitemap,
-        respect_robots,
-        path_filter,
-        max_attempts,
-        no_cache,
-        ..Default::default()
-    };
-
-    let request = PublicMapRequest::new(ctx, &raw_url, opts)?;
+    let MapPlan { url, options } = parse_group::<MapArguments>(args)
+        .map_err(invalid_arguments(Surface::McpMap))?
+        .plan();
+    let request = PublicMapRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::map_public(ctx, request).await {
         Ok(result) if budget.structured => format_structured_map(budget, &result, &url),
@@ -2364,109 +2309,10 @@ fn tool_error_from_fetch(err: &FetchError) -> Value {
     tool_error(payload)
 }
 
-fn required_str(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<String, RpcError> {
-    let val = args
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| RpcError::invalid_params(format!("missing or empty string '{key}'")))?;
-    Ok(val.to_string())
-}
-
-fn opt_nonempty_str(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<String>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.trim().to_string()).filter(|v| !v.is_empty())),
-        Some(_) => Err(RpcError::invalid_params(format!(
-            "'{key}' must be a string"
-        ))),
-    }
-}
-
-fn opt_bool(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<bool>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(RpcError::invalid_params(format!(
-            "'{key}' must be a boolean"
-        ))),
-    }
-}
-
-fn json_as_u64(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        let float = value.as_f64()?;
-        // u64::MAX rounds up to 2^64 as f64, which is outside the integer range.
-        (float.is_finite() && float >= 0.0 && float.fract() == 0.0 && float < u64::MAX as f64)
-            .then_some(float as u64)
-    })
-}
-
-fn opt_positive_usize(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<usize>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = json_as_u64(v).ok_or_else(|| {
-                RpcError::invalid_params(format!("'{key}' must be an integer >= 1"))
-            })?;
-            if n == 0 {
-                return Err(RpcError::invalid_params(format!("'{key}' must be >= 1")));
-            }
-            Ok(Some(n.min(usize::MAX as u64) as usize))
-        }
-    }
-}
-
-fn opt_u32_range(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-    min: u32,
-    max: u32,
-) -> std::result::Result<Option<u32>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = json_as_u64(v)
-                .ok_or_else(|| RpcError::invalid_params(format!("'{key}' must be an integer")))?;
-            if n < u64::from(min) || n > u64::from(max) {
-                return Err(RpcError::invalid_params(format!(
-                    "'{key}' must be between {min} and {max}"
-                )));
-            }
-            Ok(Some(n as u32))
-        }
-    }
-}
-
-fn parse_opt_enum<T: ValueEnum>(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<T>, RpcError> {
-    let Some(raw) = opt_nonempty_str(args, key)? else {
-        return Ok(None);
-    };
-    T::from_str(&raw, false)
-        .map(Some)
-        .map_err(|msg| RpcError::invalid_params(format!("invalid '{key}': {msg}")))
-}
-
 #[cfg(test)]
 mod wire_tests {
     use super::*;
-    use crate::extract::SliceOrigin;
+    use crate::extract::{ExtractionScope, SliceOrigin};
 
     fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
         BatchItemResult::from_result(
@@ -2641,26 +2487,6 @@ mod wire_tests {
         assert!(text.contains(&format!(" | Bytes: {} | ", body.len())));
         assert!(!text.contains("Next-Offset:"));
         assert!(!text.contains("Selected."));
-    }
-
-    #[test]
-    fn integer_arguments_accept_exact_json_numbers() {
-        let args = json!({"limit": 2.0});
-        assert_eq!(
-            opt_u32_range(args.as_object().unwrap(), "limit", 1, 10).unwrap(),
-            Some(2)
-        );
-        assert_eq!(json_as_u64(&json!(u64::MAX)), Some(u64::MAX));
-        for value in [
-            json!(1.5),
-            json!(-1.0),
-            json!("2"),
-            json!(true),
-            json!(f64::NAN),
-            json!(2.0_f64.powi(64)),
-        ] {
-            assert_eq!(json_as_u64(&value), None, "{value}");
-        }
     }
 
     async fn emitted_result(id: &Value, result: Result<Value, RpcError>) -> Value {

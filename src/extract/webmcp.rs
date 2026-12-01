@@ -739,13 +739,10 @@ pub fn format_webmcp_cue_with_details(
     if tools.is_empty() {
         return None;
     }
-    let hint = match surface {
-        crate::arguments::Surface::McpFetch | crate::arguments::Surface::McpExtract => {
-            format!("pass {}", surface.setting("tools", "manifest"))
-        }
-        crate::arguments::Surface::CliFetch | crate::arguments::Surface::CliExtract => {
-            format!("pass {} or --json", surface.setting("tools", "manifest"))
-        }
+    let hint = if surface.is_command_line() {
+        format!("pass {} or --json", surface.setting("tools", "manifest"))
+    } else {
+        format!("pass {}", surface.setting("tools", "manifest"))
     };
     let noun = if tools.len() == 1 { "tool" } else { "tools" };
     if !include_details {

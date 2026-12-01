@@ -4164,7 +4164,7 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
             limit: 100,
             use_sitemap: false,
             respect_robots: false,
-            max_attempts: Some(4),
+            max_attempts: 4,
             ..Default::default()
         },
     )

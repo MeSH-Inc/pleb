@@ -33,7 +33,6 @@ pub const MAX_MAP_URLS: u32 = MapUrlCount::MAX as u32;
 pub const MAX_TRAVERSAL_ATTEMPTS: u32 = TraversalAttempts::MAX as u32;
 pub const DEFAULT_CRAWL_PER_PAGE_MAX_BYTES: usize = 10_000;
 pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 1_000;
-pub const DEFAULT_MAP_MAX_ATTEMPTS: u32 = MapAttempts::DEFAULT as u32;
 
 /// Explicit termination reason for `crawl` and `map` exploration runs (Milestone 11 §2.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,7 +1083,7 @@ pub struct MapOptions {
     pub use_sitemap: bool,
     pub respect_robots: bool,
     pub path_filter: Option<String>,
-    pub max_attempts: Option<u32>,
+    pub max_attempts: u32,
     pub no_cache: bool,
     pub public_only: bool,
 }
@@ -1092,11 +1091,11 @@ pub struct MapOptions {
 impl Default for MapOptions {
     fn default() -> Self {
         Self {
-            limit: 100,
+            limit: MapUrlCount::DEFAULT as u32,
             use_sitemap: true,
             respect_robots: true,
             path_filter: None,
-            max_attempts: None,
+            max_attempts: MapAttempts::DEFAULT as u32,
             no_cache: false,
             public_only: false,
         }
@@ -1158,7 +1157,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     let parsed = Url::parse(start_url)?;
     let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
     let limit = options.limit as usize;
-    let max_attempts = options.max_attempts.unwrap_or(DEFAULT_MAP_MAX_ATTEMPTS) as usize;
+    let max_attempts = options.max_attempts as usize;
 
     if limit == 0 {
         return Ok(MapResult {
