@@ -218,9 +218,9 @@ pub enum Command {
         #[command(flatten)]
         arguments: CrawlArguments,
         #[command(flatten)]
-        network: NetworkArguments,
-        #[command(flatten)]
         storage: StorageStateArguments,
+        #[command(flatten)]
+        network: NetworkArguments,
     },
     /// Discover URLs on a website via sitemap.xml and bounded HTML traversal
     Map {
