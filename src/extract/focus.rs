@@ -895,46 +895,48 @@ pub(crate) fn for_each_term(text: &str, mut emit: impl FnMut(usize, String)) {
         if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
             start.get_or_insert(index);
         } else if let Some(begin) = start.take() {
-            emit_identifier_tokens(&text[begin..index], |term| emit(begin, term));
+            emit_identifier_tokens(&text[begin..index], begin, &mut emit);
         }
     }
     if let Some(begin) = start {
-        emit_identifier_tokens(&text[begin..], |term| emit(begin, term));
+        emit_identifier_tokens(&text[begin..], begin, &mut emit);
     }
 }
 
-fn emit_identifier_tokens(raw: &str, mut emit: impl FnMut(String)) {
-    let trimmed = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+fn emit_identifier_tokens(raw: &str, offset: usize, emit: &mut impl FnMut(usize, String)) {
+    let leading = raw.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    let trimmed = leading.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     if trimmed.is_empty() {
         return;
     }
+    let offset = offset + raw.len() - leading.len();
     let lower = trimmed.to_ascii_lowercase();
-    emit(lower.clone());
+    emit(offset, lower.clone());
     // Split snake_case, kebab-case, paths, and camelCase identifiers into sub-tokens.
-    for seg in trimmed
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-    {
-        let seg_lower = seg.to_ascii_lowercase();
-        if seg_lower.len() >= 2 && seg_lower != lower {
-            emit(seg_lower.clone());
+    let mut segment_offset = offset;
+    for segment in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let segment_start = segment_offset;
+        segment_offset += segment.len() + 1;
+        let segment_lower = segment.to_ascii_lowercase();
+        if segment_lower.len() >= 2 && segment_lower != lower {
+            emit(segment_start, segment_lower.clone());
         }
-        let bytes = seg.as_bytes();
-        let mut start = 0usize;
-        let mut push_part = |part: &str| {
-            let p = part.to_ascii_lowercase();
-            if p.len() >= 2 && p != seg_lower && p != lower {
-                emit(p);
+        let bytes = segment.as_bytes();
+        let mut start = 0;
+        let mut push_part = |start: usize, end: usize| {
+            let part = segment[start..end].to_ascii_lowercase();
+            if part.len() >= 2 && part != segment_lower && part != lower {
+                emit(segment_start + start, part);
             }
         };
-        for idx in 1..bytes.len() {
-            if bytes[idx].is_ascii_uppercase() && bytes[idx - 1].is_ascii_lowercase() {
-                push_part(&seg[start..idx]);
-                start = idx;
+        for index in 1..bytes.len() {
+            if bytes[index].is_ascii_uppercase() && bytes[index - 1].is_ascii_lowercase() {
+                push_part(start, index);
+                start = index;
             }
         }
         if start > 0 {
-            push_part(&seg[start..]);
+            push_part(start, bytes.len());
         }
     }
 }

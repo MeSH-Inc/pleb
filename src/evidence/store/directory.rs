@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -17,7 +17,7 @@ pub(super) struct Lock {
 
 impl Directory {
     pub(super) fn open_state(path: &Path) -> Result<Self, EvidenceError> {
-        let file = anchored_file::open_directory(path)
+        let file = anchored_file::open_state_directory(path)
             .map_err(|error| opening_error(&path.display().to_string(), error))?;
         Self::verify(file, &path.display().to_string())
     }
@@ -166,10 +166,8 @@ impl Directory {
         minimum: u64,
         maximum: u64,
     ) -> Result<Option<Vec<u8>>, EvidenceError> {
-        let file = match self.open_at(name, libc::O_RDONLY | FILE_FLAGS, 0) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(opening_error(name, error)),
+        let Some(file) = self.open_file_optional(name)? else {
+            return Ok(None);
         };
         let size = verify_file(&file, name, maximum)?;
         if size < minimum {
@@ -190,6 +188,47 @@ impl Directory {
     pub(super) fn read_exact(&self, name: &str, size: u64) -> Result<Vec<u8>, EvidenceError> {
         self.read_optional_with_minimum(name, size, size)?
             .ok_or_else(|| integrity(name))
+    }
+
+    pub(super) fn verify_sha256_exact(
+        &self,
+        name: &str,
+        size: u64,
+        expected_sha256: &str,
+    ) -> Result<(), EvidenceError> {
+        let file = self
+            .open_file_optional(name)?
+            .ok_or_else(|| integrity(name))?;
+        if verify_file(&file, name, size)? != size {
+            return Err(integrity(name));
+        }
+        let read_limit = size.saturating_add(1);
+        let mut reader = (&file).take(read_limit);
+        let mut buffer = [0; 64 * 1024];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => digest.update(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if read_limit - reader.limit() != size
+            || verify_file(&file, name, size)? != size
+            || crate::fetch::sha256_digest_hex(digest.finish()) != expected_sha256
+        {
+            return Err(integrity(name));
+        }
+        Ok(())
+    }
+
+    fn open_file_optional(&self, name: &str) -> Result<Option<File>, EvidenceError> {
+        match self.open_at(name, libc::O_RDONLY | FILE_FLAGS, 0) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(opening_error(name, error)),
+        }
     }
 
     pub(super) fn create_file(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {

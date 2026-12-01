@@ -184,16 +184,19 @@ fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(
     Ok(())
 }
 
-fn admit_capture_probe(response: &crate::transport::HttpResponse) -> Result<bool, FetchError> {
-    reject_probe_challenge(response)?;
-    Ok(
-        !extract::has_positive_html_prefix(&response.body, response.content_type.as_deref())
-            && extract::detect_evidence_binary_content(
-                response.content_type.as_deref(),
-                &response.body,
-            )
-            .is_none(),
-    )
+fn probe_is_binary_or_html(
+    response: &crate::transport::HttpResponse,
+    evidence_capture: bool,
+) -> Result<bool, FetchError> {
+    let content_type = response.content_type.as_deref();
+    let body = &response.body;
+    if evidence_capture {
+        reject_probe_challenge(response)?;
+        if extract::has_positive_html_prefix(body, content_type) {
+            return Ok(true);
+        }
+    }
+    Ok(extract::detect_binary_content_full(content_type, body).is_some())
 }
 
 fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
@@ -711,9 +714,6 @@ pub(super) async fn acquire_raw_source(
                 r.cache_evidence.disqualified_any_hop |= hop_disqualified;
                 r
             }
-            Err(err) if evidence_capture && is_terminal_capture_error(&err) => {
-                return Err(map_acquisition_error(raw_str, err, max_bytes));
-            }
             Err(_) => return Ok(None),
         };
     }
@@ -736,13 +736,8 @@ pub(super) async fn acquire_raw_source(
     }
 
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    if evidence_capture && !admit_capture_probe(&resp)? {
-        return Ok(None);
-    }
-    let usable = resp.status < 400
-        && !resp.is_html()
-        && extract::detect_binary_content(resp.content_type.as_deref(), &resp.body).is_none()
-        && extract::detect_binary_content(None, &resp.body).is_none();
+    let binary_or_html = probe_is_binary_or_html(&resp, evidence_capture)?;
+    let usable = resp.status < 400 && !resp.is_html() && !binary_or_html;
     let now = now_unix_secs();
     let can_store = cache_eligible
         && usable
@@ -1069,16 +1064,13 @@ async fn fetch_validated_mirror(
         return Ok(None);
     };
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    if evidence_capture && !admit_capture_probe(&resp)? {
-        return Ok(None);
-    }
+    let binary_or_html = probe_is_binary_or_html(&resp, evidence_capture)?;
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
     } else {
         is_markdown_content_type(resp.content_type.as_deref())
     };
-    if resp.status != 200 || !mime_ok || extract::detect_binary_content(None, &resp.body).is_some()
-    {
+    if resp.status != 200 || !mime_ok || binary_or_html {
         return Ok(None);
     }
     if resp.text().trim().is_empty() {
@@ -2978,7 +2970,7 @@ pub(super) fn map_transport_error(
 ) -> FetchError {
     if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
         return FetchError::Challenge {
-            url: url.to_owned(),
+            url: challenge.url.clone(),
             status: challenge.status,
             reason: challenge.reason.to_string(),
         };
@@ -3008,6 +3000,33 @@ fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[test]
+    fn raw_and_mirror_probes_admit_declared_bomless_utf16_markdown() {
+        let markdown = "# Features\n\n- Fast\n- Local\n";
+        for (charset, encode) in [
+            ("utf-16le", u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ("utf-16be", u16::to_be_bytes),
+        ] {
+            let mut response = crate::transport::HttpResponse {
+                status: 200,
+                final_url: "https://example.com/README.md".into(),
+                content_type: Some(format!("text/markdown; charset={charset}")),
+                link_header: None,
+                location_header: None,
+                set_cookies: Vec::new(),
+                diagnostics: Default::default(),
+                cache_evidence: Default::default(),
+                body: markdown.encode_utf16().flat_map(encode).collect(),
+            };
+            assert_eq!(response.text(), markdown);
+            for evidence_capture in [false, true] {
+                assert!(!probe_is_binary_or_html(&response, evidence_capture).unwrap());
+            }
+            response.content_type = Some("text/markdown".into());
+            assert!(probe_is_binary_or_html(&response, true).unwrap());
+        }
+    }
 
     #[test]
     fn capture_reconstructs_unsigned_cookieless_headers_without_validators() {

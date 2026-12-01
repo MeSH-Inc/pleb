@@ -181,6 +181,20 @@ fn read_only_operations_leave_missing_state_untouched() {
 }
 
 #[test]
+fn delete_missing_collection_does_not_create_state() {
+    let parent = TempStateDir::new();
+    let missing = parent.path().join("missing/state");
+    for target in ["ev_0123456789abcdef", "--all"] {
+        error(
+            evidence(&missing, &["delete", "nonexistent", target]),
+            1,
+            "not_found",
+        );
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn offline_import_admission_and_exposure() {
     let state = TempStateDir::new();
     let state = state.path();
@@ -1073,6 +1087,61 @@ async fn localhost_capture_keeps_a_header_confirmed_challenge_after_a_short_body
     }
 }
 
+#[tokio::test]
+async fn localhost_capture_reports_the_challenged_redirect_hop() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/start",
+        Response {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: "Location: /challenge\r\nCache-Control: public, max-age=60\r\n",
+            body: Vec::new(),
+        },
+    );
+    origin.serve(
+        "/challenge",
+        Response::html(HTML, "Cache-Control: public, max-age=60\r\n"),
+    );
+    origin.first_replies.lock().unwrap().insert(
+        "/challenge".into(),
+        b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nCF-Mitigated: challenge\r\nCache-Control: public, max-age=60\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort".to_vec(),
+    );
+    let error = capture_public_snapshot(
+        &context,
+        &"audit".parse().unwrap(),
+        &origin.url("/start"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), "challenge");
+    assert_eq!(error.exit_code(), 2);
+    assert!(matches!(
+        error,
+        pleb::evidence::EvidenceError::Fetch(pleb::fetch::FetchError::Challenge {
+            url: challenged_url,
+            status: 403,
+            ..
+        }) if challenged_url == origin.url("/challenge")
+    ));
+    let requests = origin.requests.lock().unwrap();
+    for path in ["/start", "/challenge"] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(requested, _)| requested == path)
+                .count(),
+            1
+        );
+    }
+    assert!(!state.path().join("evidence").exists());
+}
+
 #[test]
 fn offline_evidence_read_reports_invalid_citation_in_json() {
     let state = TempStateDir::new();
@@ -1098,6 +1167,32 @@ fn offline_evidence_diff_reports_invalid_citation_for_either_operand() {
             "invalid_citation",
         );
     }
+}
+
+#[test]
+fn offline_import_indexes_markdown_after_a_leading_html_banner() {
+    let state = TempStateDir::new();
+    let (_, markdown) = include_str!("corpus/ratchet_markdown_html_banner.html")
+        .split_once('\n')
+        .unwrap();
+    let path = write_input(state.path(), "README.md", markdown.as_bytes());
+    let imported = success(import_file(
+        state.path(),
+        "audit",
+        &path,
+        &["--content-type", "text/markdown"],
+    ));
+    assert_eq!(imported["content_type"], "text/markdown");
+    let search = success(evidence(state.path(), &["search", "audit", "Features"]));
+    assert_eq!(search["total_matches"], 1);
+    let hit = &search["matches"][0];
+    assert_eq!(hit["heading"], "Features");
+    assert!(string(hit, "citation").ends_with("#sec:1"));
+    let section = success(evidence(state.path(), &["read", string(hit, "citation")]));
+    assert_eq!(
+        string(&section, "content").trim_end(),
+        markdown[markdown.find("## Features").unwrap()..].trim_end()
+    );
 }
 
 #[test]

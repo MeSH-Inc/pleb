@@ -993,6 +993,22 @@ pub fn detect_binary_content_with_magic_sniff(
     body: &[u8],
     sniff_magic_always: bool,
 ) -> Option<Option<String>> {
+    detect_binary_content_bounded(content_type, body, sniff_magic_always, 8192)
+}
+
+pub(crate) fn detect_binary_content_full(
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Option<Option<String>> {
+    detect_binary_content_bounded(content_type, body, true, body.len())
+}
+
+fn detect_binary_content_bounded(
+    content_type: Option<&str>,
+    body: &[u8],
+    sniff_magic_always: bool,
+    nul_scan_limit: usize,
+) -> Option<Option<String>> {
     let mime = extract_mime(content_type);
 
     if let Some(ref m) = mime {
@@ -1021,27 +1037,19 @@ pub fn detect_binary_content_with_magic_sniff(
         }
     }
 
-    let sniff_allowed =
-        sniff_magic_always || mime.is_none() || mime.as_deref() == Some("application/octet-stream");
-    if !sniff_allowed {
+    if !sniff_magic_always && mime.is_some() {
         return None;
     }
 
     if has_binary_magic_header(body) {
-        return Some(if mime.as_deref() == Some("application/octet-stream") {
-            mime
-        } else if sniff_magic_always && mime.is_some() {
-            None
-        } else {
-            mime
-        });
+        return Some(None);
     }
 
     if is_declared_or_bom_utf16(content_type, body) {
         return None;
     }
 
-    let inspect = &body[..body.len().min(8192)];
+    let inspect = &body[..body.len().min(nul_scan_limit)];
     if inspect.contains(&0) {
         return Some(mime);
     }
@@ -1053,17 +1061,12 @@ pub(crate) fn detect_evidence_binary_content(
     content_type: Option<&str>,
     bytes: &[u8],
 ) -> Option<Option<String>> {
-    let content_type = if has_positive_html_prefix(bytes, content_type) {
+    if has_positive_html_prefix(bytes, content_type) {
         // Use the effective HTML type while retaining any declared charset.
-        Some(html_content_type(content_type))
+        detect_binary_content_full(Some(&html_content_type(content_type)), bytes)
     } else {
-        content_type.map(str::to_owned)
-    };
-    let content_type = content_type.as_deref();
-    detect_binary_content_with_magic_sniff(content_type, bytes, true).or_else(|| {
-        (!is_declared_or_bom_utf16(content_type, bytes) && bytes.contains(&0))
-            .then(|| extract_mime(content_type))
-    })
+        detect_binary_content_full(content_type, bytes)
+    }
 }
 
 pub(crate) fn html_content_type(content_type: Option<&str>) -> String {
@@ -1412,7 +1415,7 @@ pub fn is_html_content_type(content_type: Option<&str>) -> bool {
 
 pub(crate) const HTML_PREFIX_BYTES: usize = 8 * 1024;
 
-/// Recognize a document or container tag after optional whitespace and HTML comments.
+/// Recognize an HTML document marker after optional whitespace and HTML comments.
 pub fn has_positive_html_prefix(bytes: &[u8], content_type: Option<&str>) -> bool {
     let prefix = decode_text_bytes(&bytes[..bytes.len().min(HTML_PREFIX_BYTES)], content_type);
     let mut rest = prefix.trim_start();
@@ -1436,11 +1439,9 @@ pub fn has_positive_html_prefix(bytes: &[u8], content_type: Option<&str>) -> boo
             .next()
             .is_some_and(|name| name.eq_ignore_ascii_case("html"));
     }
-    [
-        "html", "head", "body", "main", "article", "script", "div", "meta", "section",
-    ]
-    .iter()
-    .any(|html| name.eq_ignore_ascii_case(html))
+    ["html", "head", "body", "meta", "script"]
+        .iter()
+        .any(|html| name.eq_ignore_ascii_case(html))
 }
 
 pub fn url_path_ends_with_pdf(path: &str) -> bool {

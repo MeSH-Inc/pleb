@@ -824,6 +824,7 @@ unsafe extern "C" fn on_response_started(
         if let Some(final_url) = response_info_url(info) {
             *lock_unpoisoned(&state.final_url) = final_url;
         }
+        let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
         if state.public_capture_veto.is_some() {
             let status = code as u16;
@@ -833,7 +834,12 @@ unsafe extern "C" fn on_response_started(
             ) {
                 complete(
                     state,
-                    Err(super::ChallengeTransportError { status, reason }.into()),
+                    Err(super::ChallengeTransportError {
+                        url: final_url_now,
+                        status,
+                        reason,
+                    }
+                    .into()),
                 );
                 cancel_state_request(state);
                 return;
@@ -845,7 +851,6 @@ unsafe extern "C" fn on_response_started(
             cancel_state_request(state);
             return;
         }
-        let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let eff_limit = super::effective_response_body_limit(
             state.limits,
             parsed_headers.content_type.as_deref(),

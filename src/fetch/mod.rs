@@ -404,7 +404,10 @@ fn verify_acquired_digest(actual: String, expected: Option<&str>) -> Result<Stri
 
 /// Compute lowercase SHA-256 hex digest over exact acquired source bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    sha256_digest_hex(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+
+pub(crate) fn sha256_digest_hex(digest: ring::digest::Digest) -> String {
     let mut out = String::with_capacity(digest.as_ref().len() * 2);
     for byte in digest.as_ref() {
         use std::fmt::Write as _;
@@ -1733,7 +1736,9 @@ mod tests {
         headers.capture_header("cf-mitigated", "Challenge");
         let reason = classify_definitive_challenge_headers(403, &headers).unwrap();
         assert!(classify_definitive_challenge_headers(200, &headers).is_none());
+        let challenged_url = "https://example.org/challenge";
         let error = anyhow::Error::new(ChallengeTransportError {
+            url: challenged_url.into(),
             status: 403,
             reason,
         });
@@ -1746,6 +1751,7 @@ mod tests {
         assert_eq!(error.kind(), "challenge");
         assert_eq!(error.exit_code(), 2);
         assert_eq!(error.block_reason(), Some(BlockReason::CloudflareChallenge));
+        assert!(matches!(error, FetchError::Challenge { url, .. } if url == challenged_url));
     }
 
     #[test]

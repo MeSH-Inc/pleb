@@ -730,13 +730,12 @@ pub fn delete_evidence(
     collection: &CollectionName,
     target: DeleteTarget,
 ) -> Result<DeleteOutput, EvidenceError> {
+    let store = EvidenceStore::open_existing(state_dir)?
+        .ok_or_else(|| EvidenceError::NotFound(collection.to_string()))?;
     match target {
-        DeleteTarget::Snapshot(id) => {
-            let store = EvidenceStore::new(state_dir)?;
-            delete_snapshot(&store, collection, id, McpAccess::None)
-        }
+        DeleteTarget::Snapshot(id) => delete_snapshot(&store, collection, id, McpAccess::None),
         DeleteTarget::All => {
-            EvidenceStore::new(state_dir)?.delete_collection(collection)?;
+            store.delete_collection(collection)?;
             Ok(DeleteOutput {
                 collection: collection.clone(),
                 deleted_all: true,

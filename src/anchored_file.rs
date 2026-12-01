@@ -1,9 +1,9 @@
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 pub(crate) const DIRECTORY_FLAGS: libc::c_int =
@@ -18,38 +18,12 @@ pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+pub(crate) fn open_state_directory(path: &Path) -> io::Result<File> {
+    open_state_directory_with_parent(path, false).map(|(_, directory)| directory)
+}
+
 pub(crate) fn ensure_private_directory_fd(path: &Path) -> io::Result<File> {
-    // Normalize away trailing separators so they cannot bypass O_NOFOLLOW.
-    let leaf_path: std::path::PathBuf = path.components().collect();
-    if leaf_path.as_os_str().is_empty() {
-        return Err(io::Error::from_raw_os_error(libc::ENOENT));
-    }
-    let (parent_path, leaf) = match leaf_path.parent() {
-        Some(parent) => (
-            if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            },
-            leaf_path
-                .components()
-                .next_back()
-                .expect("nonempty path")
-                .as_os_str(),
-        ),
-        None => (leaf_path.as_path(), OsStr::new(".")),
-    };
-    fs::create_dir_all(parent_path)?;
-    let parent = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(parent_path)?;
-    match DirBuilder::new().mode(0o700).create(&leaf_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let directory = open_at(&parent, &CString::new(leaf.as_bytes())?, DIRECTORY_FLAGS, 0)?;
+    let (parent, directory) = open_state_directory_with_parent(path, true)?;
     let metadata = directory.metadata()?;
     if !metadata.is_dir() {
         return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -62,9 +36,71 @@ pub(crate) fn ensure_private_directory_fd(path: &Path) -> io::Result<File> {
         if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        directory.sync_all()?;
     }
     parent.sync_all()?;
     Ok(directory)
+}
+
+fn open_state_directory_with_parent(path: &Path, create: bool) -> io::Result<(File, File)> {
+    // Normalize trailing separators and dots before applying O_NOFOLLOW to the leaf.
+    let normalized: std::path::PathBuf = path.components().collect();
+    let mut components = normalized.components().peekable();
+    if components.peek().is_none() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let mut parent = open_directory(if normalized.is_absolute() {
+        components.next();
+        Path::new("/")
+    } else {
+        Path::new(".")
+    })?;
+    while let Some(component) = components.next() {
+        let name = CString::new(component.as_os_str().as_bytes())?;
+        if components.peek().is_none() {
+            let (directory, _) =
+                open_state_component(&parent, &name, DIRECTORY_FLAGS, create, 0o700)?;
+            return Ok((parent, directory));
+        }
+        // Keep ancestor aliases such as macOS /tmp and /var traversable.
+        let (directory, created) = open_state_component(
+            &parent,
+            &name,
+            DIRECTORY_FLAGS & !libc::O_NOFOLLOW,
+            create && matches!(component, Component::Normal(_)),
+            0o755,
+        )?;
+        if created {
+            parent.sync_all()?;
+        }
+        parent = directory;
+    }
+    let directory = open_at(&parent, c".", DIRECTORY_FLAGS, 0)?;
+    Ok((parent, directory))
+}
+
+// A concurrent creator can win between openat and mkdirat. The caller
+// still syncs the parent after opening the directory in that case.
+fn open_state_component(
+    parent: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    create: bool,
+    mode: libc::mode_t,
+) -> io::Result<(File, bool)> {
+    match open_at(parent, name, flags, 0) {
+        Ok(directory) => return Ok((directory, false)),
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // SAFETY: parent owns the directory FD and name is a live C string.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    open_at(parent, name, flags | libc::O_NOFOLLOW, 0).map(|directory| (directory, true))
 }
 
 pub(crate) fn open_at(

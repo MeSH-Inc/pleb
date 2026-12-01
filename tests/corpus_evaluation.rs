@@ -27,6 +27,7 @@ struct FixtureSpec {
     #[serde(default = "default_status")]
     status_code: u16,
     content_type: Option<String>,
+    expected_offline_content_type: Option<String>,
     #[serde(default)]
     expected_exit_code: i32,
     expected_error_kind: Option<String>,
@@ -492,14 +493,39 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             sections: v.section.clone().into_iter().collect(),
             ..Default::default()
         };
-        let doc = extract_document_parsed(
-            &body_str,
-            None,
-            &page_url,
-            spec.content_type.as_deref(),
-            &opts,
-        )
-        .expect("extract_document_parsed");
+        let doc = if let Some(expected) = &spec.expected_offline_content_type {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(pleb::fetch::extract_offline_bytes(
+                    body_bytes,
+                    &page_url,
+                    spec.content_type
+                        .clone()
+                        .expect("offline fixture content type"),
+                    &opts,
+                    false,
+                    false,
+                    None,
+                ))
+                .unwrap_or_else(|_| panic!("offline extraction failed for {}", path.display()));
+            if &result.content_type != expected {
+                out.failures.push(format!(
+                    "{}: offline content type {:?} != {expected:?}",
+                    v.name, result.content_type
+                ));
+            }
+            result.document
+        } else {
+            extract_document_parsed(
+                &body_str,
+                None,
+                &page_url,
+                spec.content_type.as_deref(),
+                &opts,
+            )
+            .expect("extract_document_parsed")
+        };
         let want_title = v.expected_title.as_deref().or(if v.exact_passthrough {
             None
         } else {

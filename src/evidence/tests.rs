@@ -1,5 +1,6 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -406,11 +407,9 @@ fn byte_budget_preflight_creates_no_snapshot_files() {
 fn tampering_is_detected_and_blob_verification_is_optional() {
     let state = StateDirectory::new();
     let (store, name, path) = initialize(&state, 5);
+    let raw = vec![b'a'; 2 * 64 * 1024 + 1];
     let record = store
-        .commit_snapshot(
-            &name,
-            local_snapshot(b"original", &document("# Heading\n\ntext")),
-        )
+        .commit_snapshot(&name, local_snapshot(&raw, &document("# Heading\n\ntext")))
         .unwrap();
     let handle = handle(&name, &record);
     let expected = IntegrityReport {
@@ -436,7 +435,7 @@ fn tampering_is_detected_and_blob_verification_is_optional() {
     for entry in [&metadata, &projection, &blob] {
         let original = fs::read(entry).unwrap();
         let mut altered = original.clone();
-        altered[0] ^= 1;
+        *altered.last_mut().unwrap() ^= 1;
         fs::write(entry, altered).unwrap();
         assert_eq!(
             store.read_citation(&handle, true).unwrap_err().kind(),
@@ -480,24 +479,131 @@ fn tampering_is_detected_and_blob_verification_is_optional() {
 }
 
 #[test]
-fn writable_state_bootstrap_handles_missing_ancestors_and_rejects_leaf_symlinks() {
+fn writable_state_bootstrap_creates_multiple_missing_ancestors() {
     let state = StateDirectory::new();
-    let root = state.path().join("new/state");
-    crate::context::ensure_private_dir(&root).unwrap();
+    let root = state.path().join("a/b/c/state");
+    drop(EvidenceStore::new(&root).unwrap());
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
+    assert!(EvidenceStore::open_existing(&root).unwrap().is_some());
 
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-    let alias = state.path().join("alias");
-    symlink(&root, &alias).unwrap();
-    let alias = PathBuf::from(format!("{}/.", alias.display()));
-    assert!(crate::context::ensure_private_dir(&alias).is_err());
     assert!(matches!(
-        EvidenceStore::new(&alias),
+        EvidenceStore::open_existing(&root),
         Err(EvidenceError::IntegrityMismatch(_))
     ));
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o755);
-    drop(EvidenceStore::new(&root).unwrap());
+    crate::context::ensure_private_dir(&root).unwrap();
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
+}
+
+#[test]
+fn state_open_rejects_leaf_symlinks_with_directory_suffixes() {
+    let state = StateDirectory::new();
+    let root = state.path().join("state");
+    drop(EvidenceStore::new(&root).unwrap());
+    let alias = state.path().join("alias");
+    symlink(&root, &alias).unwrap();
+    for suffix in ["", "/.", "/"] {
+        let alias = PathBuf::from(format!("{}{suffix}", alias.display()));
+        assert!(crate::context::ensure_private_dir(&alias).is_err());
+        assert!(matches!(
+            EvidenceStore::new(&alias),
+            Err(EvidenceError::IntegrityMismatch(_))
+        ));
+        assert!(matches!(
+            EvidenceStore::open_existing(&alias),
+            Err(EvidenceError::IntegrityMismatch(_))
+        ));
+    }
+}
+
+#[test]
+fn staged_diff_releases_all_collection_locks() {
+    use super::diff::{stage_diff, DiffReference, DiffTarget};
+
+    let state = StateDirectory::new();
+    let (store, first, _) = initialize(&state, 2);
+    let second = CollectionName::parse("other").unwrap();
+    store
+        .init_collection(&second, DEFAULT_MAX_TOTAL_BYTES, 1, McpAccess::None)
+        .unwrap();
+    let url = "https://example.com/guide";
+    let projection = document("# Guide\n\nVersioned text");
+    let snapshot = || CommitSnapshot {
+        requested_url: Some(url),
+        ..local_snapshot(b"Versioned text", &projection)
+    };
+    store.commit_snapshot(&first, snapshot()).unwrap();
+    let left = store.commit_snapshot(&first, snapshot()).unwrap();
+    let right = store.commit_snapshot(&second, snapshot()).unwrap();
+    for target in [
+        DiffTarget::Pair {
+            left: DiffReference::Snapshot {
+                collection: second,
+                snapshot_id: right.snapshot_id,
+            },
+            right: DiffReference::Snapshot {
+                collection: first.clone(),
+                snapshot_id: left.snapshot_id,
+            },
+        },
+        DiffTarget::LatestForUrl {
+            collection: first,
+            url: url.into(),
+        },
+    ] {
+        let staged = stage_diff(state.path(), target, true, McpAccess::None).unwrap();
+        for name in ["audit", "other"] {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(state.path().join(format!("evidence/.locks/{name}.lock")))
+                .unwrap();
+            // SAFETY: the open file owns the descriptor for the duration of flock.
+            let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        }
+        drop(staged);
+    }
+}
+
+#[test]
+fn search_snippets_include_tail_identifier_subtokens() {
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 4);
+    for (delimiter, tail) in [
+        ("/", "tailmarker"),
+        ("_", "tailmarker"),
+        ("-", "tailmarker"),
+        ("", "Tailmarker"),
+    ] {
+        let content = format!(
+            "café /{}{}{}\n\n{}",
+            "x".repeat(420),
+            delimiter,
+            tail,
+            "z".repeat(320)
+        );
+        assert!(content.find(tail).unwrap() > 400);
+        store
+            .commit_snapshot(
+                &name,
+                local_snapshot(content.as_bytes(), &document(&content)),
+            )
+            .unwrap();
+    }
+    let results =
+        super::search::search_evidence_collection(state.path(), &name, "tailmarker", 4, None)
+            .unwrap();
+    assert_eq!(results.total_matches, 4);
+    for hit in results.matches {
+        assert_eq!(hit.snippet.len(), 320);
+        assert!(
+            hit.snippet.to_ascii_lowercase().contains("tailmarker"),
+            "{}",
+            hit.snippet
+        );
+    }
 }
 
 #[test]
@@ -532,7 +638,6 @@ fn external_lock_and_sequence_survive_delete_and_recreate() {
     let lock_path = state.path().join("evidence/.locks/audit.lock");
     let old_lock = fs::metadata(&lock_path).unwrap();
     {
-        use std::os::fd::AsRawFd;
         let _reader = store.lock_collection(&name).unwrap();
         let lock = OpenOptions::new()
             .read(true)

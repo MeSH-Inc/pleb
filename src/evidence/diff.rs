@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::ops::{existing_store, PassageUnitSummary};
 use super::{
     index_projection, CitationHandle, CitationLocator, CollectionName, EvidenceError,
-    LockedCollection, PassageUnit, SnapshotId, SnapshotRead,
+    LockedCollection, PassageUnit, SnapshotId, SnapshotRecord,
 };
 use crate::extract::floor_char_boundary;
 use crate::fetch::{self, ContentOutcome};
@@ -195,70 +195,15 @@ pub(crate) async fn diff_evidence_with_access(
     max_bytes: Option<usize>,
     required_access: super::McpAccess,
 ) -> Result<DiffOutput, EvidenceError> {
-    let (left_handle, right_handle, literal, left, right) = match target {
-        DiffTarget::Pair { left, right } => {
-            let literal = matches!(left, DiffReference::Citation(_));
-            if literal != matches!(right, DiffReference::Citation(_)) {
-                return Err(EvidenceError::InvalidInput(
-                    "diff operands must both be citations or both be snapshot references".into(),
-                ));
-            }
-            let left = left.into_handle();
-            let right = right.into_handle();
-            let store = existing_store(state_dir, &left.collection, required_access)?;
-            let (first, second) = store.lock_two_collections_with_access(
-                &left.collection,
-                &right.collection,
-                required_access,
-            )?;
-            let second = second.as_ref().unwrap_or(&first);
-            let (left_collection, right_collection) = if left.collection <= right.collection {
-                (&first, second)
-            } else {
-                (second, &first)
-            };
-            let left_read = load_snapshot(
-                left_collection,
-                &left.snapshot_id,
-                reextract,
-                pdf_worker_executable,
-            )
-            .await?;
-            let right_read = load_snapshot(
-                right_collection,
-                &right.snapshot_id,
-                reextract,
-                pdf_worker_executable,
-            )
-            .await?;
-            (left, right, literal, left_read, right_read)
-        }
-        DiffTarget::LatestForUrl { collection, url } => {
-            let canonical_url = fetch::parse_http_url(&url)
-                .map_err(|error| EvidenceError::InvalidInput(error.to_string()))?;
-            let store = existing_store(state_dir, &collection, required_access)?;
-            let locked = store.lock_collection_with_access(&collection, required_access)?;
-            let [left_id, right_id] = latest_for_url(&locked, canonical_url.as_str())?;
-            let left_read =
-                load_snapshot(&locked, &left_id, reextract, pdf_worker_executable).await?;
-            let right_read =
-                load_snapshot(&locked, &right_id, reextract, pdf_worker_executable).await?;
-            let handle = |snapshot_id| {
-                DiffReference::Snapshot {
-                    collection: collection.clone(),
-                    snapshot_id,
-                }
-                .into_handle()
-            };
-            (
-                handle(left_id),
-                handle(right_id),
-                false,
-                left_read,
-                right_read,
-            )
-        }
-    };
+    let StagedDiff {
+        left_handle,
+        right_handle,
+        literal,
+        left,
+        right,
+    } = stage_diff(state_dir, target, reextract, required_access)?;
+    let left = left.project(pdf_worker_executable).await?;
+    let right = right.project(pdf_worker_executable).await?;
 
     let mut budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
     let projected_text_changed = left.projection != right.projection;
@@ -300,6 +245,83 @@ pub(crate) async fn diff_evidence_with_access(
     })
 }
 
+pub(super) struct StagedDiff {
+    left_handle: CitationHandle,
+    right_handle: CitationHandle,
+    literal: bool,
+    left: StagedSnapshot,
+    right: StagedSnapshot,
+}
+
+pub(super) fn stage_diff(
+    state_dir: &Path,
+    target: DiffTarget,
+    reextract: bool,
+    required_access: super::McpAccess,
+) -> Result<StagedDiff, EvidenceError> {
+    let (left_handle, right_handle, literal, left, right) = match target {
+        DiffTarget::Pair { left, right } => {
+            let literal = matches!(left, DiffReference::Citation(_));
+            if literal != matches!(right, DiffReference::Citation(_)) {
+                return Err(EvidenceError::InvalidInput(
+                    "diff operands must both be citations or both be snapshot references".into(),
+                ));
+            }
+            let left = left.into_handle();
+            let right = right.into_handle();
+            let store = existing_store(state_dir, &left.collection, required_access)?;
+            let (first, second) = store.lock_two_collections_with_access(
+                &left.collection,
+                &right.collection,
+                required_access,
+            )?;
+            let later = second.as_ref().unwrap_or(&first);
+            let (left_collection, right_collection) = if left.collection <= right.collection {
+                (&first, later)
+            } else {
+                (later, &first)
+            };
+            let left_read = stage_snapshot(left_collection, &left.snapshot_id, reextract)?;
+            let right_read = stage_snapshot(right_collection, &right.snapshot_id, reextract)?;
+            drop(second);
+            drop(first);
+            (left, right, literal, left_read, right_read)
+        }
+        DiffTarget::LatestForUrl { collection, url } => {
+            let canonical_url = fetch::parse_http_url(&url)
+                .map_err(|error| EvidenceError::InvalidInput(error.to_string()))?;
+            let store = existing_store(state_dir, &collection, required_access)?;
+            let locked = store.lock_collection_with_access(&collection, required_access)?;
+            let [left_id, right_id] = latest_for_url(&locked, canonical_url.as_str())?;
+            let left_read = stage_snapshot(&locked, &left_id, reextract)?;
+            let right_read = stage_snapshot(&locked, &right_id, reextract)?;
+            drop(locked);
+            let handle = |snapshot_id| {
+                DiffReference::Snapshot {
+                    collection: collection.clone(),
+                    snapshot_id,
+                }
+                .into_handle()
+            };
+            (
+                handle(left_id),
+                handle(right_id),
+                false,
+                left_read,
+                right_read,
+            )
+        }
+    };
+
+    Ok(StagedDiff {
+        left_handle,
+        right_handle,
+        literal,
+        left,
+        right,
+    })
+}
+
 fn latest_for_url(locked: &LockedCollection, url: &str) -> Result<[SnapshotId; 2], EvidenceError> {
     let mut entries: Vec<_> = locked.manifest().snapshots.iter().collect();
     entries.sort_unstable_by_key(|(id, entry)| (entry.captured_at_unix, *id));
@@ -321,16 +343,51 @@ fn latest_for_url(locked: &LockedCollection, url: &str) -> Result<[SnapshotId; 2
     )))
 }
 
-async fn load_snapshot(
+struct DiffSnapshot {
+    record: SnapshotRecord,
+    projection: String,
+}
+
+enum StagedSnapshot {
+    Stored(DiffSnapshot),
+    Reextract {
+        record: SnapshotRecord,
+        blob: Vec<u8>,
+    },
+}
+
+fn stage_snapshot(
     collection: &LockedCollection,
     id: &SnapshotId,
     reextract: bool,
-    pdf_worker_executable: Option<&Path>,
-) -> Result<SnapshotRead, EvidenceError> {
-    let mut read = collection.read_snapshot_and_projection(id, false)?;
+) -> Result<StagedSnapshot, EvidenceError> {
     if reextract {
-        let record = &mut read.record;
-        let blob = collection.read_snapshot_blob(record)?;
+        let entry = collection
+            .manifest()
+            .snapshots
+            .get(id.as_str())
+            .ok_or_else(|| EvidenceError::NotFound(id.to_string()))?;
+        let record = collection.read_record(id, entry)?;
+        let blob = collection.read_snapshot_blob(&record)?;
+        Ok(StagedSnapshot::Reextract { record, blob })
+    } else {
+        let read = collection.read_snapshot_and_projection(id, false)?;
+        Ok(StagedSnapshot::Stored(DiffSnapshot {
+            record: read.record,
+            projection: read.projection,
+        }))
+    }
+}
+
+impl StagedSnapshot {
+    async fn project(
+        self,
+        pdf_worker_executable: Option<&Path>,
+    ) -> Result<DiffSnapshot, EvidenceError> {
+        let (mut record, blob) = match self {
+            Self::Stored(snapshot) => return Ok(snapshot),
+            Self::Reextract { record, blob } => (record, blob),
+        };
         let projected = fetch::project_representation_offline(
             pdf_worker_executable,
             &blob,
@@ -344,14 +401,14 @@ async fn load_snapshot(
                 projected.content_outcome.as_str().into(),
             ));
         }
-        read.projection = projected.document.content;
-        record.units = index_projection(&read.projection, &projected.units_hint)?;
+        let projection = projected.document.content;
+        record.units = index_projection(&projection, &projected.units_hint)?;
+        Ok(DiffSnapshot { record, projection })
     }
-    Ok(read)
 }
 
 fn resolve_slice<'a>(
-    read: &'a SnapshotRead,
+    read: &'a DiffSnapshot,
     handle: &CitationHandle,
 ) -> Result<&'a str, EvidenceError> {
     let (range, _) = handle.resolve_range(&read.projection, &read.record.units)?;
@@ -369,7 +426,7 @@ fn alignment_group(unit: &PassageUnit) -> &str {
 
 type UnitPair<'a> = (Vec<&'a PassageUnit>, Vec<&'a PassageUnit>);
 
-fn align_snapshots(left: &SnapshotRead, right: &SnapshotRead, budget: &mut usize) -> DiffDetails {
+fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize) -> DiffDetails {
     let mut groups = BTreeMap::<&str, UnitPair<'_>>::new();
     for unit in &left.record.units {
         groups

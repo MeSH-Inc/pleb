@@ -5238,3 +5238,37 @@ fn extract_arguments_reject_selection_conflicts_before_extraction() {
         "'sections' accepts at most 16 selectors"
     );
 }
+
+#[tokio::test]
+async fn offline_markdown_keeps_structure_after_a_leading_html_banner() {
+    let url = Url::parse("https://example.com/README.md").unwrap();
+    let (_, markdown) = include_str!("corpus/ratchet_markdown_html_banner.html")
+        .split_once('\n')
+        .unwrap();
+    for (opening, closing) in [
+        ("div align=\"center\"", "div"),
+        ("main", "main"),
+        ("article", "article"),
+        ("section", "section"),
+    ] {
+        let markdown = markdown
+            .replace("<div align=\"center\">", &format!("<{opening}>"))
+            .replace("</div>", &format!("</{closing}>"));
+        let result = pleb::fetch::extract_offline_bytes(
+            markdown.as_bytes(),
+            &url,
+            "text/markdown".into(),
+            &ExtractOptions::default(),
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("extract Markdown with a {closing} banner"));
+        assert_eq!(result.content_type, "text/markdown");
+        assert!(result
+            .document
+            .content
+            .contains("## Features\n\n- Fast\n- Local\n\n```sh\necho hello\n```"));
+    }
+}

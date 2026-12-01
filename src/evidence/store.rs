@@ -328,9 +328,13 @@ impl EvidenceStore {
 
     // The caller holds the exclusive registry lock.
     fn set_exposure(&self, name: &CollectionName, access: McpAccess) -> Result<(), EvidenceError> {
-        let mut index = self
-            .read_exposure_index()?
-            .ok_or_else(|| integrity(MCP_EXPOSURE_INDEX))?;
+        let Some(mut index) = self.read_exposure_index()? else {
+            return if access == McpAccess::None {
+                Ok(())
+            } else {
+                Err(integrity(MCP_EXPOSURE_INDEX))
+            };
+        };
         let previous = if access == McpAccess::None {
             index.remove(name)
         } else {
@@ -834,9 +838,7 @@ impl EvidenceStore {
     }
 
     pub fn delete_collection(&self, name: &CollectionName) -> Result<(), EvidenceError> {
-        // Initialize the exposure index before mutating an older store.
         let _registry = self.locks.lock(REGISTRY_LOCK, true)?;
-        self.ensure_exposure_index()?;
         let collection = match self.open_collection(name, true) {
             Ok(collection) => collection,
             Err(EvidenceError::NotFound(_))
@@ -895,7 +897,9 @@ impl EvidenceStore {
             return Ok(());
         };
         // A retired directory is outside the registry. Crash recovery may encounter
-        // any prefix of creation or deletion here.
+        // any prefix of creation or deletion here. Make the retirement durable
+        // before modifying contents that a crash could otherwise make live again.
+        self.directory.sync()?;
         directory.unlink_if_present(MANIFEST)?;
         directory.sync()?;
         for subdirectory in ["snapshots", "blobs"] {
@@ -1091,7 +1095,8 @@ impl LockedCollection {
     }
 
     fn verify_blob(&self, digest: &str, size: u64) -> Result<(), EvidenceError> {
-        self.read_exact_blob(digest, size).map(drop)
+        self.blobs
+            .verify_sha256_exact(&blob_filename(digest), size, digest)
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {
@@ -1147,6 +1152,9 @@ fn collect_orphans(
     manifest: &CollectionManifest,
     live_blobs: &BTreeMap<String, u64>,
 ) -> Result<(), EvidenceError> {
+    // A previous writer may have exited between renaming the manifest and
+    // syncing this directory. Persist the observed manifest before unlinking.
+    directory.sync()?;
     snapshots.remove_matching(|name| {
         name.starts_with(".tmp-")
             || [".json", ".md"].into_iter().any(|suffix| {

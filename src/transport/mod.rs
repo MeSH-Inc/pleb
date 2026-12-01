@@ -401,6 +401,7 @@ impl TransportError {
 #[derive(Debug, thiserror::Error)]
 #[error("HTTP {status} challenge: {reason}")]
 pub(crate) struct ChallengeTransportError {
+    pub(crate) url: String,
     pub(crate) status: u16,
     pub(crate) reason: crate::policy::classify::DefinitiveChallenge,
 }
@@ -1295,7 +1296,12 @@ async fn execute_reqwest_get(
         if let Some(reason) =
             crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
         {
-            return Err(ChallengeTransportError { status, reason }.into());
+            return Err(ChallengeTransportError {
+                url: final_url,
+                status,
+                reason,
+            }
+            .into());
         }
     }
     let disallowed = policy.require_public_capture_headers
