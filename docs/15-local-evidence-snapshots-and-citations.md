@@ -14,7 +14,7 @@ Milestone 15 introduces **Local Evidence Collections**: caller-owned, explicitly
 
 ### Explicit Non-Goals
 
-- **No silent auto-pinning:** Ordinary `pleb fetch`, `pleb extract`, `pleb crawl`, and `pleb map` calls never write to `<state_dir>/evidence/`. Storage is created only when a caller explicitly invokes `pleb evidence ...` or `pleb_evidence`.
+- **No silent auto-pinning:** Ordinary `pleb fetch`, `pleb extract`, `pleb crawl`, and `pleb map` calls never write to `<state_dir>/evidence/`. Only explicit evidence operations write snapshots.
 - **No authenticated, signed, or private-egress capture:** `--storage-state` / `--cookie-domain`, Web Bot Auth signing, `Authorization` / `Cookie` / `Set-Cookie` hops, `Cache-Control: no-store` / `private` responses, unsupported `Vary`, explicit `--proxy`, loopback/private hosts, and passive browser attach are excluded from network capture. Local documents from private workflows enter only via explicit CLI `pleb evidence import`.
 - **No silent LRU eviction:** A full collection rejects new writes loudly (`budget_exceeded`, exit code `1`) rather than silently deleting previously cited evidence. Space is reclaimed only via explicit `pleb evidence delete`.
 - **No query language or embedded planner:** Multi-hop discovery planning (`pleb query`) remains deferred until durable citations are proven end to end.
@@ -71,17 +71,17 @@ pub(crate) struct AcquiredRepresentation {
 1. **Public egress authority:** Constructs a validated `PublicFetchRequest` (`src/fetch/public.rs`) with `respect_robots: true` (honoring `robots.txt` on initial URL, redirects, raw-source, and mirror hops; documenting `RobotsCache`'s existing allow-when-robots-unreachable behavior). Rejects `ctx.is_authenticated()`, explicit `--proxy`, userinfo credentials, local/private hosts (unless `ctx.config.allow_local_mcp_batch_for_tests` is active in tests), forced CEF/CDP renderers, browser actions, `axtree`, and subresource staging/amplification.
 2. **Independent fresh anonymous transport (decoupled from `cache_eligible`):**
    - Capture sets an explicit capture transport flag that **bypasses `PageCache` lookup, conditional validators, and `PageCache` insertion**, while independently setting `stateless_anonymous: true` and **suppressing Web Bot Auth signing prior to transmission** across every raw-source, retry, redirect, and mirror request.
-   - Rationale: Today `no_cache` sets `cache_eligible = false`, which disables `stateless_anonymous`, and Web Bot Auth signs before marking a hop disqualified. Decoupling capture transport guarantees zero credentials, zero cookies, and zero agent-identity signatures leave the host.
+   - The capture header path constructs a fresh request header set before transport and omits signers, cookies, and conditional validators.
 3. **Strict per-hop privacy & cacheability checks (without ephemeral cache limits):**
    - Requires final `status_code == 200` and complete `HttpCacheEvidence` across all contributing hops (including both HTML and mirror hops on `markdown_mirror`).
-   - Rejects any hop with outgoing credentials, cookie usage, `had_set_cookie_any_hop`, `Cache-Control: no-store`, `Cache-Control: private`, `Authorization`-dependent `Vary`, or `Vary` containing any header outside the live allowlist (`Accept`, `Accept-Encoding`).
+   - Rejects any hop with outgoing credentials, cookie usage, `had_set_cookie_any_hop`, `Cache-Control: no-store`, `Cache-Control: private`, `Authorization`-dependent `Vary`, or `Vary` containing any header outside the live allowlist (`Accept`, `Accept-Encoding`). A header privacy veto terminates capture, including during raw-source and Markdown mirror acquisition.
    - Does **not** apply ephemeral `PageCache` TTL (`max-age=0` / missing freshness) or the `16 MiB` cache-entry ceiling to durable snapshots; durable limits are governed by transport body ceilings (`16 MiB` document / `20 MiB` PDF) and the collection budget.
 4. **Complete document gate:** Rejects `ContentOutcome::IncompleteShell` and `ContentOutcome::ImageOnlyDocument` loudly (`incomplete_document`, exit code `1`). Partial/capped PDF extractions that still produce `ContentOutcome::Complete` persist their exact extraction warning on the `SnapshotRecord`.
 5. **Optional digest precondition:** Accepts `--expect-sha256 <64-hex>` / `expected_sha256` and rejects mismatches with `FetchError::DigestMismatch` (exit code `1`) before writing to the collection.
 
 ### 3.2 Explicit Local Imports (`origin_kind: "local_import"`)
 
-CLI-only `pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--allow-mcp-exposure]` pins caller-supplied local bytes:
+CLI-only `pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--max-collection-bytes <N>] [--allow-mcp-exposure]` pins caller-supplied local bytes:
 
 - **Bounded single-FD reader:** Opens regular files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (rejecting symlinks, FIFOs, sockets, devices, directories, and empty inputs) or reads `stdin` (`-`). Inspects a bounded prefix (`8 KiB`) for verified PDF detection (magic `%PDF-` + MIME/path agreement + HTML exclusion, matching `src/extract/mod.rs`), then reads up to `cap + 1` bytes from the **same open FD** (`DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES = 16 MiB` for text/HTML/data; `DEFAULT_PDF_MAX_RESPONSE_BYTES = 20 MiB` for verified PDFs) so files growing after `fstat` fail loud with `response_too_large`.
 - **Base URL & decoding:** Validates optional `--url` via `offline_base_url` (credential-free `http`/`https`, stored as `None` when omitted; zero network resolution). Computes `acquired_sha256` on original raw bytes before BOM/charset decoding (`src/extract/charset.rs`), documenting that non-UTF-8 text inputs decode via the shared charset decoder.
@@ -97,7 +97,8 @@ All evidence state lives under `<state_dir>/evidence/` (`0o700` directories, `0o
 ```text
 <state_dir>/evidence/
   .locks/
-    _registry.lock                # global lock for collection creation/deletion/listing
+    _registry.lock                # global lock for collection registry and MCP exposure
+    _mcp_exposed.json             # index of explicitly MCP-exposed collections
     <collection>.lock             # external per-collection flock (survives delete --all!)
   <collection>/
     manifest.json                 # authoritative versioned committed membership + budgets + mcp_access
@@ -113,6 +114,7 @@ All evidence state lives under `<state_dir>/evidence/` (`0o700` directories, `0o
 1. **Locks outside replaceable directories:** Every collection lock lives at `<state_dir>/evidence/.locks/<collection>.lock` (never inside `<collection>/`), eliminating Unix inode races between `delete --all` and concurrent `capture`/`read`.
    - Readers (`read`, `search`, `list`, `diff`) take `LOCK_SH` on the target collection lock(s); cross-collection `diff` acquires locks in strict lexicographical order `(min(a, b), max(a, b))` to prevent deadlock.
    - Mutators (`init`, `capture`, `import`, `delete`) take `LOCK_EX` on `<collection>.lock` (and `_registry.lock` when creating or removing a collection directory).
+   - `<state_dir>/evidence/.locks/_mcp_exposed.json` maintains the explicit MCP exposure index under `_registry.lock`. MCP `list`, `read`, `search`, `diff`, `delete`, and `capture` authorize against the index before taking collection locks. Named requests for private (`mcp_access: "none"`) and absent collections return the same `evidence_access_denied`, preventing callers from inferring whether a private name exists. Global MCP `list` takes collection locks only for indexed names. MCP capture requires explicit CLI initialization with `pleb evidence init <collection> --mcp-access read-write`.
 2. **Anchored FD operations:** Anchor every directory component (`evidence/`, `.locks/`, `<collection>/`, `blobs/`, `snapshots/`) from a verified `<state_dir>` directory FD using `openat` + `O_NOFOLLOW`, verifying owner UID, `0o700`/`0o600` mode, file type, `nlink == 1`, and size on opened FDs (never trusting path strings after validation).
 3. **Single authoritative commit point (`manifest.json`):**
    - `manifest.json` (schema version `1`) stores: `schema_version`, `collection`, `mcp_access` (`"none"` | `"read_only"` | `"read_write"`), `max_total_bytes`, `max_snapshots`, `total_bytes`, `snapshots: BTreeMap<SnapshotId, ManifestSnapshotEntry>` (mapping each committed `snapshot_id` to its `acquired_sha256`, `record_sha256`, `projected_sha256`, `bytes_on_disk`, `captured_at_unix`, `final_url`).
@@ -120,10 +122,11 @@ All evidence state lives under `<state_dir>/evidence/` (`0o700` directories, `0o
      1. Write & `fsync` `blobs/<sha256>.blob` (if absent; if present, verify existing blob SHA-256 first) → `fsync` `blobs/` dir.
      2. Write & `fsync` `snapshots/<id>.md` and `snapshots/<id>.json` using `O_CREAT | O_EXCL` temp-then-link/rename collision-safe creation (never overwriting an existing ID) → `fsync` `snapshots/` dir.
      3. Atomically write, `fsync`, and rename `manifest.json` → `fsync` `<collection>/` dir.
-   - **Delete commit order (exact reverse):**
-     1. Atomically replace & `fsync` `manifest.json` removing `<snapshot_id>` (or remove collection from registry on `delete --all`) → `fsync` `<collection>/` dir.
+   - **Single-snapshot delete commit order:**
+     1. Atomically replace and sync `manifest.json` without `<snapshot_id>`, then sync the collection directory.
      2. Unlink `<snapshot_id>.json` and `<snapshot_id>.md` → `fsync` `snapshots/` dir.
      3. Unlink `blobs/<sha256>.blob` ONLY when zero remaining committed entries in `manifest.json` reference `<sha256>` → `fsync` `blobs/` dir.
+   - **Whole-collection deletion:** Retire the collection directory and remove its exposure entry under the registry lock before reclaiming the retired directory.
    - **Crash recovery under `LOCK_EX`:** Before mutating, verify that every snapshot and blob *referenced* by `manifest.json` exists and is readable (failing closed with `integrity_mismatch` before any GC if a referenced file is missing or corrupt!). Then unlink any orphaned `.tmp-*` or unreferenced snapshot/blob files left by a prior crash and reconcile `total_bytes`.
 
 ### 4.2 Identifiers, Budgets, and Duplicate Behavior
@@ -161,7 +164,7 @@ The local `manifest.json` and `SnapshotRecord` form the trusted local metadata r
 
 Every snapshot runs one fixed, deterministic extraction configuration and persists it verbatim on `SnapshotRecord.extract_options`:
 
-- `scope: ExtractionScope::Clean`, `format: OutputFormat::Markdown`, `reveal: RevealPolicy::None`, `include_images: true`, `include_links: true`, `focus: None`, `sections: []`, `resource_kinds: []`, `outline: false`, `offset: 0`, `max_bytes: None`; no resource or tool manifest is appended.
+- The persisted fields are `scope: ExtractionScope::Clean`, `reveal: RevealPolicy::None`, `format: DocumentFormat::Markdown`, `include_images: true`, `include_links: true`, `append_resources_manifest: false`, and `append_tools_manifest: false`. The projector uses the default extraction options for focus, section and resource filters, outline, offset, and output cap.
 - `extractor_version = "<CARGO_PKG_VERSION>+e<EXTRACTOR_EPOCH>"` (`EXTRACTOR_EPOCH = 1`).
 
 ### 5.2 Gap-Free, Non-Overlapping Byte Partition (`PassageUnit`)
@@ -228,27 +231,27 @@ All CLI operations live under `pleb evidence <subcommand>` and emit plain Markdo
 | :--- | :--- | :---: | :---: |
 | `pleb evidence init <collection> [--max-bytes <N>] [--max-snapshots <M>] [--mcp-access none\|read-only\|read-write]` | Create collection with explicit budgets and MCP access grant | No | Yes |
 | `pleb evidence capture <collection> <url> [--expect-sha256 <hex>] [--max-collection-bytes <N>]` | Fresh unsigned anonymous public capture via `PublicFetchRequest` | Yes (public HTTP) | Yes |
-| `pleb evidence import <collection> <path\|-> [--url <base>] [--content-type <mime>] [--allow-mcp-exposure]` | Offline bounded single-FD import of caller-supplied local file/stdin | No | Yes |
+| `pleb evidence import <collection> <path\|-> [--url <base>] [--content-type <mime>] [--max-collection-bytes <N>] [--allow-mcp-exposure]` | Offline bounded single-FD import of caller-supplied local file/stdin | No | Yes |
 | `pleb evidence read <citation> [--max-bytes <N>] [--offset <N>] [--verify-blob]` | Offline replay of cited passage/slice with provenance and granular integrity | No | No |
-| `pleb evidence search <collection> "<query>" [-n <limit>] [--max-bytes <N>]` | Offline lexical BM25 search across indexed units returning `cite:...` handles | No | No |
+| `pleb evidence search <collection> "<query>" [--limit <N>] [--max-bytes <N>]` | Offline lexical BM25 search across indexed units returning `cite:...` handles | No | No |
 | `pleb evidence diff <left_ref> <right_ref> [--reextract] [--max-bytes <N>]` | Pairwise diff of two qualified handles (`cite:...`) or snapshots (`<collection>/<id>`) | No | No |
 | `pleb evidence diff --collection <C> --url <U> [--reextract] [--max-bytes <N>]` | Compare latest two snapshots for canonicalized URL `<U>` in collection `<C>` | No | No |
 | `pleb evidence list [collection]` | List collections (with budgets & `mcp_access`) or snapshots in `<collection>` | No | No |
-| `pleb evidence delete <collection> [<snapshot_id>\|--all]` | Delete one snapshot (with unreferenced blob GC) or remove entire collection | No | Yes |
+| `pleb evidence delete <collection> <snapshot_id\|--all>` | Delete one snapshot (with unreferenced blob GC) or remove entire collection | No | Yes |
 
 ### 6.1 Offline Search Semantics (`pleb evidence search`)
 
 - Tokenizes query with `src/extract/focus.rs::tokenize_terms`; blank or zero-token queries fail loud with `invalid_input` (exit code `1`).
 - **Strict lexical overlap requirement:** A unit is eligible to rank ONLY when it contains at least one normalized query token (removing `focus.rs`'s unconditional lead boost on zero-hit units!). Returns explicit `match_outcome: "matched"` with non-empty `matches`, or `match_outcome: "no_match"` with `matches: []`.
 - **Bounded memory & deterministic ties:** Streams snapshots in sorted `SnapshotId` order, computes corpus DF/IDF in a lightweight pass (or bounded per-unit token pass without retaining all projection strings in RAM simultaneously), and breaks ties deterministically by `(score desc, snapshot_id asc, unit_index asc)`.
-- Default `-n 8` (max `50`); each hit returns `citation`, `snapshot_id`, `url`, `representation_url`, `acquired_sha256`, `heading_path`, `score`, `snippet`, and `unit_bytes`.
+- Default `--limit 8` (short form `-n`, max `50`); each hit returns `citation`, `snapshot_id`, `url`, `representation_url`, `acquired_sha256`, `heading_path`, `score`, `snippet`, and `unit_bytes`.
 
 ### 6.2 Two-Layer Comparison Semantics (`pleb evidence diff`)
 
-1. **Literal handle diff (`diff 'cite:c/ev_a#sec:2@0..120' 'cite:c/ev_b#sec:3@0..120'`):**
+1. **Literal handle diff (`diff 'cite:c/ev_0123456789abcdef#sec:2@0..120' 'cite:c/ev_fedcba9876543210#sec:3@0..120'`):**
    - Resolves both exact slices verbatim and compares `left_slice_sha256` vs `right_slice_sha256`.
    - Reports `comparison_mode: "stored"` (or `"reextracted"` with `--reextract`), `left_citation`, `right_citation`, `source_bytes_changed`, `projected_text_changed`, `passage_changed`, `extractor_version_changed`, and bounded line diff.
-2. **Whole-snapshot alignment (`diff c/ev_a c/ev_b` or `diff --collection c --url <U>`):**
+2. **Whole-snapshot alignment (`diff c/ev_0123456789abcdef c/ev_fedcba9876543210` or `diff --collection c --url <U>`):**
    - Aligns units across snapshots by `alignment_key` (physical PDF page, OpenAPI method+path, or `(normalized_heading_path, occurrence)`), listing `changed_units`, `added_units`, `removed_units`, `ambiguous_units` (when duplicate headings cannot be uniquely paired), and `unchanged_unit_count`.
    - `--collection C --url U` normalizes `U` via `parse_http_url`, orders matching snapshots by `(captured_at_unix, snapshot_id)`, compares the latest two, and fails with `not_found` (exit code `1`) if fewer than two captures exist.
 3. **`--reextract` mode:** Re-runs the current extractor (including supervised PDF worker when `recipe == Pdf`) over both verified raw blobs in memory without mutating stored files, explicitly marking `comparison_mode: "reextracted"` so callers separate upstream edits from local extractor upgrades.
@@ -266,18 +269,14 @@ Adds `SchemaOperation::Evidence` to `src/schema.rs`, exporting self-contained Dr
 
 ### 7.2 MCP Collection Authority and 7-Tool Catalog Budget (`< 9,216` Bytes)
 
-1. **Collection-level MCP access control (`mcp_access`):**
-   - `"none"` (default for CLI `init`/`capture`/`import`): invisible to MCP `list`, rejected with `evidence_access_denied` on MCP `read`/`search`/`diff`/`capture`/`delete`.
-   - `"read_only"`: visible to MCP `list`/`read`/`search`/`diff`; MCP `capture`/`delete` rejected.
-   - `"read_write"` (default when created by MCP `pleb_evidence action="capture"`): permits MCP `capture`, `read`, `search`, `diff`, `list`, and single-snapshot `delete`.
-   - **Whole-collection wipe (`delete --all`) and local `import` are CLI-only** and forbidden in MCP.
-   - Cross-collection MCP `diff` checks `mcp_access != "none"` on **both** operand collections.
-2. **Explicit 7-tool `tools/list` ceiling (`< 9,216` bytes):**
-   - Measured baseline: the 6 existing tools serialize to `8,186` bytes (`< 8,192`); copy-only trimming while preserving nonblank descriptions, property parity, and pinned wording reaches `8,117` bytes (`74` usable bytes).
-   - **Decision:** Raise the 7-tool `tools/list` ceiling from `8,192` to **`9,216` bytes** (`9 KiB`) in Wave 3 when registering the single multiplexed `pleb_evidence` tool (`action: "capture" | "read" | "search" | "diff" | "list" | "delete"`), keeping its serialized descriptor `<= 950` bytes with zero `#/properties/` references. Update `tests/cli_tests/schema.rs`, `tests/cli_tests/mcp_and_setup.rs`, and `scripts/test-release.sh` in lockstep.
+1. **Collection-level MCP access control (`mcp_access`).**
+   - `"none"` is the CLI default and keeps collections private. `"read_only"` permits MCP `list`, `read`, `search`, and `diff`. `"read_write"` additionally permits `capture` and single-snapshot `delete`.
+   - MCP `list`, `read`, `search`, `diff`, `delete`, and `capture` authorize against `.locks/_mcp_exposed.json` under `_registry.lock`. Named operations return uniform `evidence_access_denied` for both private and absent collections. Global MCP `list` never locks private collections. Cross-collection `diff` checks both operands.
+   - MCP `pleb_evidence` with `action: "capture"` requires an existing `"read_write"` collection created explicitly with `pleb evidence init <collection> --mcp-access read-write`. MCP has no collection-creation operation. Initialization, local `import`, and `delete --all` are CLI-only.
+2. **7-tool `tools/list` budget.** The measured catalog is 8,812 bytes against a strict ceiling of 9,216 bytes. The `pleb_evidence` descriptor is 642 bytes against a maximum of 950 bytes, with concrete JSON Schema types on all 15 properties and zero `#/properties/` references.
 3. **Wire fitting & errors:**
    - Every `pleb_evidence` response fits strictly inside `262,144` bytes (including JSON escaping, actual request ID, and newline); `capture` and `read` structured metadata caps at `65,536` bytes.
-   - Exact cited text appears once in `content[0].text` (single-copy design consistent with Milestone 14); `read` supports UTF-8-safe continuation (`next_offset`); `search`/`list`/`diff` report `omitted_*` counts when wire-trimmed; `capture`/`delete` preflight a bounded receipt before mutating disk; legacy non-`2025-06-18` sessions receive deterministic text-only output.
+   - Exact cited text appears once in `content[0].text` (single-copy design consistent with Milestone 14); `read` supports UTF-8-safe continuation (`next_offset`); `search`/`list`/`diff` report `omitted_*` counts when wire-trimmed, including `omitted_line_diff_bytes` for literal diffs; `capture`/`delete` preflight a bounded receipt before mutating disk; legacy non-`2025-06-18` sessions receive deterministic text-only output.
    - Invalid MCP arguments/action combinations return JSON-RPC `-32602`; valid operations that fail return `isError: true` with the closed canonical error envelope.
 
 ---

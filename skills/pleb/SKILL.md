@@ -1,6 +1,6 @@
 ---
 name: pleb
-description: Local browser-grade web fetcher (CLI + stdio MCP server) that bypasses agent-harness 403 blocks, datacenter-IP walls, and empty JS shells by fetching from the user's machine over Chrome TLS (Cronet) and offscreen Chromium (CEF v6-meta), with web search, site crawl/map, and resource staging. Use immediately whenever built-in web fetch returns HTTP 403/429/503, login/cookie blocks, or an empty JavaScript shell, or when you need MCP tools (`pleb_fetch`, `pleb_search`), `pleb setup` harness registration, or clean Markdown from resistant sites.
+description: Local web fetcher and stdio MCP server with Cronet, CEF, search, crawl, map, resource staging, and durable evidence snapshots. Use for HTTP 403/429/503, login or cookie blocks, empty JavaScript shells, clean Markdown, harness setup, and offline citations (`pleb evidence` / `pleb_evidence`).
 metadata:
   author: Memory Sync Hub LLC
   repository: https://github.com/MeSH-Inc/pleb
@@ -13,7 +13,7 @@ Local, MIT-licensed, zero-telemetry web acquisition CLI and stdio MCP server by 
 
 ## Harness Setup, MCP Server, and Readiness Check
 
-Register `pleb mcp` (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_status`) and the bundled `SKILL.md` into Claude Code and Codex, or run the stdio MCP server directly:
+Register `pleb mcp` (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, `pleb_status`) and the bundled `SKILL.md` into Claude Code and Codex, or run the stdio MCP server directly:
 
 ```bash
 pleb setup [--target all|claude|codex] [--scope user|local|project] [--hooks redirect|fallback|none] [--skip-skill] [--remove] [--dry-run]
@@ -130,6 +130,26 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
 
 ---
 
+## Decision Tree 4 — Durable Local Evidence Snapshots and Citations (`pleb evidence` / `pleb_evidence`)
+
+1. **Pin evidence explicitly.** Initialize a local collection, capture a fresh unsigned anonymous public URL, or import a local file offline. Ordinary fetch and extract calls leave evidence untouched. For imports into MCP-exposed collections, pass `--allow-mcp-exposure` only when those bytes are intended for MCP readers.
+2. **Replay or compare offline.** Use single-quoted handles in the form `'cite:<collection>/<snapshot_id>#<locator>[@start..end]'`. Read with `--verify-blob` to verify original source bytes. Search returns citations on lexical matches and an explicit `no_match` when there is no overlap. Use `--reextract` on diff to compare with the current extractor.
+3. **Grant MCP access explicitly.** `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. Use `pleb evidence init shared-audit --mcp-access read-write` before MCP capture or single-snapshot delete. `read-only` permits list, read, search, and diff. Absent and unexposed collection names return `evidence_access_denied`. Import and `delete --all` are CLI-only.
+4. **Manage local state.** List before deleting and retain the citations you need to replay. `pleb session clear` preserves `<state_dir>/evidence/`.
+
+```bash
+pleb evidence init audit
+pleb evidence capture audit 'https://example.com/'
+pleb evidence import audit './notes.md'
+pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob
+pleb evidence search audit 'example domain'
+pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
+pleb evidence list audit
+pleb evidence delete audit ev_0123456789abcdef
+```
+
+Replace the sample snapshot IDs with IDs from capture, import, or list. Use `pleb schema evidence` for the offline contracts.
+
 ## Exit Codes and JSON Contracts
 
 Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `1`. This flag conflicts with batch mode, `--stage`, and `--raw`.
@@ -141,6 +161,8 @@ MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonbla
 Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
 Run `pleb schema [operation]` offline to get standalone Draft 2020-12 schemas for MCP inputs, CLI JSON and JSONL outputs, and typed errors. Omit the operation for the full catalog.
+
+Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
 
 | Code | Meaning |
 | :--- | :--- |
@@ -165,7 +187,7 @@ Key `--json` / `--jsonl` outputs:
 
 ## Daemon, State, CEF `v6-meta`, and Skill Maintenance
 
-- **State directory (`PLEB_HOME` / `--state-dir`, default `~/.pleb`, `0o700`):** holds `data/`, `cef-cache/`, `artifacts/`, `page-cache/`, `page-cache.lock`, `page-cache.gen`, `daemon.sock`, `daemon.log`, `site-cache.json`, `search-state.json`, `credentials.enc` (`0o600`), `credentials.json` (`0o600`), and optional local `site-rules.json`.
-- **Daemon controls:** auto-starts `daemon.sock` (idle exit `--daemon-idle-timeout` / `PLEB_DAEMON_IDLE_SECONDS`, default `300`; bypass via `--no-daemon` / `PLEB_NO_DAEMON`). Manage with `pleb daemon status`, `pleb daemon stop`, and `pleb session clear` (stops daemon and clears `data/`, `cef-cache/`, `artifacts/`, `page-cache/`, `site-cache.json`, and `search-state.json` while preserving `credentials.enc`, `credentials.json`, Keychain `vault-key`, `site-rules.json`, and `cef/`).
+- **State directory (`PLEB_HOME` / `--state-dir`, default `~/.pleb`, `0o700`):** holds `data/`, `cef-cache/`, `artifacts/`, `evidence/`, `page-cache/`, `page-cache.lock`, `page-cache.gen`, `daemon.sock`, `daemon.log`, `site-cache.json`, `search-state.json`, `credentials.enc` (`0o600`), `credentials.json` (`0o600`), and optional local `site-rules.json`.
+- **Daemon controls:** auto-starts `daemon.sock` (idle exit `--daemon-idle-timeout` / `PLEB_DAEMON_IDLE_SECONDS`, default `300`; bypass via `--no-daemon` / `PLEB_NO_DAEMON`). Manage with `pleb daemon status`, `pleb daemon stop`, and `pleb session clear` (stops daemon and clears `data/`, `cef-cache/`, `artifacts/`, `page-cache/`, `site-cache.json`, and `search-state.json` while preserving `credentials.enc`, `credentials.json`, Keychain `vault-key`, `site-rules.json`, `cef/`, and `evidence/`).
 - **CEF `v6-meta` installer & overrides:** rebuild from the repository root via `bash scripts/install-cef-mac.sh --force` (macOS arm64) or `bash scripts/install-cef-linux.sh --force` (Linux `x86_64` / `aarch64`, runs natively under Ozone headless without Xvfb when `DISPLAY` is unset or empty; both support `--prefix <dir>`). Override binaries in tests/scripts with `PLEB_CEF_RENDERER`, `PLEB_DAEMON_EXECUTABLE`, `PLEB_NO_HOME_CEF=1`, and `PLEB_CLAUDE_SETTINGS`.
 - **Version-locked skill maintenance from any machine with `pleb` installed:** run `pleb skill print` to emit this skill, `pleb skill install [--dir <path>] [--force]` to write it into local agent skill directories, or `pleb setup` to register `pleb mcp` and install skills in one step. Both commands use `$CODEX_HOME/skills/pleb` for Codex when `CODEX_HOME` is non-empty and fall back to `~/.codex/skills/pleb` when it is unset or empty.

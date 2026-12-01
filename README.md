@@ -26,6 +26,8 @@ pleb setup
 
 See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites, `--hooks` options (`redirect`, `fallback`, `none`), and verification. `pleb` cuts releases frequently; because it is strictly zero-telemetry and never phones home for version checks, upgrade explicitly via Homebrew (`brew upgrade pleb`), `cargo install pleb --locked`, or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).
 
+`pleb mcp` exposes seven tools. The `tools/list` catalog is under 9,216 bytes and includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`.
+
 ## Quick Start
 
 ```bash
@@ -58,6 +60,23 @@ OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, r
 Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
 
 See [Command Reference](README-FULL.md#command-reference) for global flags, `pleb mcp`, `pleb hook claude-webfetch`, `pleb auth`, and batch formats.
+
+## Local Evidence Snapshots and Citations
+
+`pleb evidence` stores explicitly captured or imported snapshots in local collections under `<state_dir>/evidence/` (`0o700` directories, `0o600` files). Ordinary fetch, extract, crawl, and map calls leave evidence untouched. Collections survive `pleb session clear`.
+
+```bash
+pleb evidence init audit
+pleb evidence capture audit 'https://example.com/'
+pleb evidence import audit './notes.md'
+pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob
+pleb evidence search audit 'example domain'
+pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
+pleb evidence list audit
+pleb evidence delete audit ev_0123456789abcdef
+```
+
+Replace the sample snapshot IDs with IDs from capture, import, or list. Run `pleb schema evidence` for CLI and MCP contracts. Opt in to `pleb_evidence` access when initializing a collection. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture requires an existing `read-write` collection. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
 
 ## Benchmarks and Boundaries
 

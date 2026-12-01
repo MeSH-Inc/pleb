@@ -2,11 +2,15 @@
 
 > Local, MIT-licensed, zero-telemetry web acquisition CLI and stdio MCP server (`pleb`) by Memory Sync Hub LLC, built to unblock `403`s and empty JS shells in Claude Code and Codex.
 
-`pleb` wires into Claude Code and Codex via `pleb setup` (`pleb mcp` exposing `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, and `pleb_status`, bundled skill, and `WebFetch` hooks via `--hooks redirect|fallback|none`), fetches over Chromium 154 Cronet (or cookie-jar `reqwest`) with `CEF v6-meta` / WebSocket CDP escalation (`--render cdp`, passive loopback `--no-navigate`), native supervised PDF extraction and structured JSON/NDJSON/CSV/TSV projection, RFC 9111 strictly anonymous HTTP pagination caching (`--no-cache`, `page-cache/`), declarative pre-capture `--reveal` / `--scroll` + passive `"Network XHR"` JSON dataset indexing, domain-pinned ephemeral `storageState.json` handoff (`--storage-state`, `--cookie-domain`, `--output-dir`), offline extraction (`pleb extract` / `pleb_extract`), in-landmark tab and disclosure reveal (`--reveal`), `UI-Gated:` affordance indexing, and optional RFC 9421 signing (`pleb auth init-web-bot-auth`), and fails fast (exit `2`) on active bot challenges without CAPTCHA bypass.
+`pleb` wires into Claude Code and Codex via `pleb setup` (`pleb mcp` exposing `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status` in a seven-tool catalog under 9,216 bytes, bundled skill, and `WebFetch` hooks via `--hooks redirect|fallback|none`), fetches over Chromium 154 Cronet (or cookie-jar `reqwest`) with `CEF v6-meta` / WebSocket CDP escalation (`--render cdp`, passive loopback `--no-navigate`), native supervised PDF extraction and structured JSON/NDJSON/CSV/TSV projection, RFC 9111 strictly anonymous HTTP pagination caching (`--no-cache`, `page-cache/`), declarative pre-capture `--reveal` / `--scroll` + passive `"Network XHR"` JSON dataset indexing, domain-pinned ephemeral `storageState.json` handoff (`--storage-state`, `--cookie-domain`, `--output-dir`), offline extraction (`pleb extract` / `pleb_extract`), in-landmark tab and disclosure reveal (`--reveal`), `UI-Gated:` affordance indexing, and optional RFC 9421 signing (`pleb auth init-web-bot-auth`), and fails fast (exit `2`) on active bot challenges without CAPTCHA bypass.
 
 OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters, request bodies, and response schemas.
 
 `pleb schema [operation]` prints the offline Draft 2020-12 contract catalog, including `mcp_structured` schemas for MCP `2025-06-18`.
+
+## Local Evidence Snapshots and Citations
+
+Use `pleb evidence` to capture a fresh unsigned anonymous public URL or import a local file explicitly, then read exact quoted handles such as `'cite:audit/ev_0123456789abcdef#doc'`, search, or diff offline. Collections under `<state_dir>/evidence/` survive `pleb session clear`. Opt in to `pleb_evidence` access with `pleb evidence init audit --mcp-access read-only`. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture and delete require `read-write`. Use `pleb schema evidence` for the contracts. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
 
 ## Primary Docs
 
@@ -25,4 +29,4 @@ OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters
 
 ## Optional
 
-- [docs/](docs/): Historical Milestone 1–14 design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)
+- [docs/](docs/): Milestone design records (`README-FULL.md`, `llms-full.txt`, `skills/pleb/SKILL.md`, and `src/` are authoritative)

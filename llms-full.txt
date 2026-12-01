@@ -268,11 +268,79 @@ These apply to every subcommand, before or after its name.
 
 - `pleb auth set <brave|tavily|serper|exa|searxng|web-bot-auth-jwk|web-bot-auth-agent|cdp-access-client-id|cdp-access-client-secret|cdp-access-host> [--stdin] [--storage <auto|keychain|file>]`, `pleb auth init-web-bot-auth --agent <https-url> [--storage <auto|keychain|file>] [--force]`, `pleb auth remove <provider>`, `pleb auth status [--json]`:
   - `init-web-bot-auth` generates a fresh Ed25519 keypair into secure storage, saves the validated `https://` agent URL, and prints only the public `/.well-known/http-message-signatures-directory` JSON. Interactive `set` reads `/dev/tty` with echo off. Expected formats: `web-bot-auth-jwk` expects an Ed25519 private OKP JWK JSON object (`kty`, `crv`, `d`, `x`; multi-line JSON allowed via `--stdin`); `web-bot-auth-agent` expects an `https://` URL (no whitespace/query/fragment); `cdp-access-host` expects bare `host[:port]` (no scheme/path); `searxng` expects an `http://` or `https://` base URL.
-- `pleb mcp` *(newline-delimited JSON-RPC 2.0 stdio MCP server exposing `pleb_fetch` — single `url`, passive `no_navigate`, or public batch `urls` (shared options) or `requests` (per-URL projection overrides), each with `1..=10` items (per-item `max_bytes` budget: `12000` bytes by default, at most `120000` divided by the item count; `256 KiB` total envelope cap) plus `no_cache` — `pleb_search` (`urls_only`, `extra_snippets`), `pleb_crawl` (`focus`, `max_attempts`, `max_output_bytes`, `no_cache`, `include_leaves`, `256 KiB` serialized wire cap), `pleb_map` (`max_attempts`, `no_cache`, `256 KiB` serialized wire cap), `pleb_extract` — offline inline `content` (`<= 1.5 MiB`) or confined `<state_dir>/artifacts/` `artifact_path` via pinned-FD `O_NOFOLLOW` + `0o600` + `st_nlink == 1` — and `pleb_status`; oversized `> 4 MiB` lines return `-32600` without dropping the session)*
+- `pleb mcp` *(newline-delimited JSON-RPC 2.0 stdio MCP server exposing `pleb_fetch` — single `url`, passive `no_navigate`, or public batch `urls` (shared options) or `requests` (per-URL projection overrides), each with `1..=10` items (per-item `max_bytes` budget: `12000` bytes by default, at most `120000` divided by the item count; `256 KiB` total envelope cap) plus `no_cache` — `pleb_search` (`urls_only`, `extra_snippets`), `pleb_crawl` (`focus`, `max_attempts`, `max_output_bytes`, `no_cache`, `include_leaves`, `256 KiB` serialized wire cap), `pleb_map` (`max_attempts`, `no_cache`, `256 KiB` serialized wire cap), `pleb_extract` — offline inline `content` (`<= 1.5 MiB`) or confined `<state_dir>/artifacts/` `artifact_path` via pinned-FD `O_NOFOLLOW` + `0o600` + `st_nlink == 1` — `pleb_evidence` (local snapshots and citations), and `pleb_status`; oversized `> 4 MiB` lines return `-32600` without dropping the session)*
+  - The seven-tool `tools/list` catalog is under 9,216 bytes.
   - For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes with `Next-Offset` continuation. With `focus` and no explicit `max_bytes`, the default is `16000` bytes. Markdown fetches of at least 12,000 bytes with at least two headings emit a `Sections:` cue when unauthenticated.
 - `pleb setup [--target all|claude|codex] [--scope user|local|project] [--hooks redirect|fallback|none] [--skip-skill] [--force] [--remove] [--dry-run]` *(registers `pleb mcp`, Claude Code `WebFetch` hook — `redirect` by default, or `fallback`/`none` — and auto-refreshes unmodified managed `SKILL.md` copies into Claude Code and Codex)*
 - `pleb hook claude-webfetch --mode <redirect|fallback>` *(Claude Code `PreToolUse` `WebFetch` block on exit `2`, or `PostToolUseFailure` fallback hint on exit `0`)*
 - `pleb status [--json]`, `pleb daemon <status|stop|run>`, `pleb session clear`, `pleb skill print [--json]`, `pleb skill install [--dir <PATH>] [--force]`
+
+## Local Evidence Snapshots and Citations
+
+`pleb evidence` stores immutable source bytes, clean Markdown, and provenance in explicit local collections under `<state_dir>/evidence/`. Directories use `0o700` and files use `0o600`. Collections survive `pleb session clear`. Fetch, extract, crawl, and map do not pin evidence automatically. Collection limits reject new writes when full, preserving existing citations.
+
+### Evidence CLI
+
+Each subcommand accepts `--json`. Square brackets mark optional arguments. Replace the sample snapshot IDs and file path with your own.
+
+```text
+pleb evidence init <collection> [--max-bytes <N>] [--max-snapshots <N>] [--mcp-access <none|read-only|read-write>]
+pleb evidence capture <collection> <url> [--expect-sha256 <64-hex>] [--max-collection-bytes <N>]
+pleb evidence import <collection> <path|-> [--url <base>] [--content-type <mime>] [--max-collection-bytes <N>] [--allow-mcp-exposure]
+pleb evidence read <citation> [--offset <N>] [--max-bytes <N>] [--verify-blob]
+pleb evidence search <collection> <query> [--limit <N>] [--max-bytes <N>]
+pleb evidence diff <left> <right> [--reextract] [--max-bytes <N>]
+pleb evidence diff --collection <collection> --url <url> [--reextract] [--max-bytes <N>]
+pleb evidence list [collection]
+pleb evidence delete <collection> <snapshot_id>
+pleb evidence delete <collection> --all
+```
+
+`-n` is short for `--limit` on search. List without a collection shows collections and their budgets, while list with a collection shows its snapshots. Delete removes one snapshot and reclaims its source blob when it is no longer referenced. Use `--all` to remove an entire collection.
+
+```bash
+pleb evidence init audit --mcp-access none
+pleb evidence capture audit 'https://example.com/'
+pleb evidence import audit './notes.md' --content-type text/markdown
+pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob --json
+pleb evidence search audit 'example domain' -n 5 --json
+pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc' --json
+pleb evidence list audit
+pleb evidence delete audit ev_0123456789abcdef
+```
+
+### Capture and Import Custody
+
+- **Capture** makes a fresh unsigned, anonymous public HTTP(S) acquisition. It bypasses the page cache, sends no cookies or credentials, and checks robots rules and public egress on acquisition hops. Headers such as `Set-Cookie`, `Cache-Control: private` or `no-store`, and `Vary` on fields other than `Accept` and `Accept-Encoding` veto capture. A header privacy veto is terminal, including on raw-source and mirror paths. Use `--expect-sha256` to require a digest of the acquired bytes.
+- **Import** works offline from a regular file or stdin (`-`). It validates and reads through one open file descriptor with bounded input (16 MiB for documents, 20 MiB for verified PDFs). An optional `--url` supplies a base for resolving links without making a request. Import into any MCP-exposed collection requires `--allow-mcp-exposure`.
+- Reads, searches, diffs, lists, and deletes operate on local state. Explicit CLI capture or import can create a private collection. MCP capture requires an existing collection with a write grant.
+
+### Citation Replay, Search, and Diff
+
+A handle has the form `'cite:<collection>/<snapshot_id>#<locator>[@start..end]'`. Single-quote handles in shell commands. Locators address the final UTF-8 Markdown bytes. Use `#doc` for the whole document, `#toc` for a PDF contents prefix, `#tail` for a separately indexed tail, `#sec:<n>` for a zero-based section, or `#page:<n>` for a one-based PDF page. A bare handle also addresses the whole document. Optional `@start..end` is a half-open byte range relative to the located passage. Both ends must fall on UTF-8 character boundaries. Read pagination via `--offset` and `--max-bytes` stays within that slice and reports `next_offset` when more text is available.
+
+The read `IntegrityReport` reports `record_verified`, `projection_verified`, and `unit_verified` separately. `blob_verified` is `null` unless `--verify-blob` also hashes the original bytes against `acquired_sha256`. Missing or corrupted committed data fails with `integrity_mismatch`.
+
+Offline BM25 search ranks only passages with normalized query-token overlap. It returns citations and snippets with `match_outcome: "matched"` or an empty result with `match_outcome: "no_match"`.
+
+Diff compares exact cited slices or aligns whole-snapshot passages using two `<collection>/<snapshot_id>` references. The URL form compares the latest two snapshots for that URL in the collection. Results distinguish changed source bytes, projected text, and cited passage where applicable. The default `stored` mode compares saved projections. `--reextract` verifies both source blobs and runs the current extractor in memory, reporting `reextracted` without changing the stored snapshots.
+
+### Evidence MCP Access and Schemas
+
+Opt in at collection initialization. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`, stored as `none`, `read_only`, or `read_write` in `mcp_access`. Both exposed modes permit `list`, `read`, `search`, and `diff` through `pleb_evidence`. Capture and single-snapshot deletion require `read_write` on an explicitly initialized collection. Initialization, `import`, and `delete --all` are CLI-only. A named request for an absent or unexposed collection returns `evidence_access_denied`. Global list visits only exposed collections. Cross-collection diff checks access to both collections.
+
+Initialize a collection before calling MCP capture.
+
+```bash
+pleb evidence init shared-audit --mcp-access read-write
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"capture","collection":"shared-audit","url":"https://example.com/"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"read","citation":"cite:shared-audit/ev_0123456789abcdef#doc","verify_blob":true}}}
+```
+
+Use the citation from the capture receipt in the read call. Run `pleb schema evidence` offline for MCP inputs, CLI outputs, negotiated `structuredContent`, and typed errors. With MCP `2025-06-18`, the cited body is in `content[0].text` and metadata is in `structuredContent`. Wire-trimmed literal diffs report `omitted_line_diff_bytes`.
 
 ## Environment Variables
 
@@ -342,7 +410,9 @@ When an error is a block or challenge, `"block_reason"` is included (`cloudflare
 
 Known `kind` values: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_disallowed`, `blocked`, `challenge`, `http_error`, `unsupported_content_type`, `cef_unavailable`, `cdp_unavailable`, `timeout`, `response_too_large`, `transport`, `redirect_blocked`, `search_error`, `auth_error`, `crawl_error`, `map_error`, `daemon_error`, `session_error`, `status_error`, `skill_error`, `mcp_error`, `setup_error`, `hook_error`, `runtime_error`, `serialization_error`, `context_error`, `io_error`.
 
-Key JSON schemas (`--json` / `--jsonl`). Run `pleb schema [operation]` for the full CLI and MCP contracts for fetch, extract, search, crawl, map, and status. For example, `pleb schema fetch` includes the single-fetch and batch contracts. Validate an MCP tool error against the catalog after decoding `content[0].text` when `isError` is true.
+Evidence-specific `kind` values are `budget_exceeded`, `integrity_mismatch`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
+
+Key JSON schemas (`--json` / `--jsonl`). Run `pleb schema [operation]` for the full CLI and MCP contracts for fetch, extract, search, crawl, map, evidence, and status. For example, `pleb schema fetch` includes the single-fetch and batch contracts. Validate an MCP tool error against the catalog after decoding `content[0].text` when `isError` is true.
 
 - `FetchOutput` and `ExtractOutput` report `content_outcome` and `acquired_sha256`, the SHA-256 of raw bytes before extraction. `representation_url` appears only when it differs from `final_url`, as with a Markdown mirror. Passive `cdp_attach` uses status code `0`.
 - `--metadata-only` omits `content` and retains `content_bytes`. Use `next_offset` with `--offset` for continuation. Lengths and offsets are in bytes, and `timing_ms` is in milliseconds.
