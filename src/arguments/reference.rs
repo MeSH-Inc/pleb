@@ -12,7 +12,7 @@ use super::extract::ExtractArguments;
 use super::fetch::FetchArguments;
 use super::search::SearchArguments;
 use super::traversal::{CrawlArguments, MapArguments};
-use super::{catalog_input_schema, HTTP_URL_PATTERN};
+use super::{catalog_input_schema, HTTP_URL_PATTERN, SHA256_PATTERN};
 use crate::cli::{
     Cli, ExtractCommandLine, FetchCommandLine, GlobalArguments, NetworkArguments,
     StorageStateArguments,
@@ -313,7 +313,7 @@ fn value_type(schema: &Value) -> String {
         },
         Some("string") => match schema.get("pattern").and_then(Value::as_str) {
             Some(HTTP_URL_PATTERN) => "HTTP(S) URL".to_owned(),
-            Some("^[0-9a-fA-F]{64}$") => "64 hex digits".to_owned(),
+            Some(SHA256_PATTERN) => "64 hex digits".to_owned(),
             _ => "string".to_owned(),
         },
         Some("array") => {

@@ -28,6 +28,8 @@ pub use reference::{reference_table, ReferenceTable};
 
 /// Pattern accepted for HTTP(S) URL parameters before full URL parsing.
 pub const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
+/// Pattern of a SHA-256 digest parameter.
+pub const SHA256_PATTERN: &str = "^[0-9a-fA-F]{64}$";
 
 /// Search result count.
 pub type SearchLimit = Bounded<1, 20, 8>;
@@ -793,7 +795,7 @@ impl JsonSchema for Sha256Digest {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"
+            "type": "string", "minLength": 64, "maxLength": 64, "pattern": SHA256_PATTERN
         })
     }
 }
