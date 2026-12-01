@@ -68,7 +68,7 @@ pub(crate) struct AcquiredRepresentation {
 
 `pleb evidence capture` MUST perform a fresh, unsigned, anonymous public acquisition — never trusting a warm `PageCache` hit (`CachedPageEntry` lacks original per-hop privacy and request-identity evidence):
 
-1. **Public egress authority:** Constructs a validated `PublicFetchRequest` (`src/fetch/public.rs`) with `respect_robots: true` (honoring `robots.txt` on initial URL, redirects, raw-source, and mirror hops; documenting `RobotsCache`'s existing allow-when-robots-unreachable behavior). Rejects `ctx.is_authenticated()`, explicit `--proxy`, userinfo credentials, local/private hosts (unless `ctx.config.allow_local_mcp_batch_for_tests` is active in tests), forced CEF/CDP renderers, browser actions, `axtree`/`raw`, and subresource staging/amplification.
+1. **Public egress authority:** Constructs a validated `PublicFetchRequest` (`src/fetch/public.rs`) with `respect_robots: true` (honoring `robots.txt` on initial URL, redirects, raw-source, and mirror hops; documenting `RobotsCache`'s existing allow-when-robots-unreachable behavior). Rejects `ctx.is_authenticated()`, explicit `--proxy`, userinfo credentials, local/private hosts (unless `ctx.config.allow_local_mcp_batch_for_tests` is active in tests), forced CEF/CDP renderers, browser actions, `axtree`, and subresource staging/amplification.
 2. **Independent fresh anonymous transport (decoupled from `cache_eligible`):**
    - Capture sets an explicit capture transport flag that **bypasses `PageCache` lookup, conditional validators, and `PageCache` insertion**, while independently setting `stateless_anonymous: true` and **suppressing Web Bot Auth signing prior to transmission** across every raw-source, retry, redirect, and mirror request.
    - Rationale: Today `no_cache` sets `cache_eligible = false`, which disables `stateless_anonymous`, and Web Bot Auth signs before marking a hop disqualified. Decoupling capture transport guarantees zero credentials, zero cookies, and zero agent-identity signatures leave the host.
@@ -161,7 +161,7 @@ The local `manifest.json` and `SnapshotRecord` form the trusted local metadata r
 
 Every snapshot runs one fixed, deterministic extraction configuration and persists it verbatim on `SnapshotRecord.extract_options`:
 
-- `mode: ExtractMode::Clean`, `format: OutputFormat::Markdown`, `expand: ExpandPolicy::None`, `include_images: true`, `include_links: true`, `focus: None`, `sections: []`, `resource_kinds: []`, `outline: false`, `offset: 0`, `max_bytes: None`, `append_resources_manifest: false`, `append_tools_manifest: false`.
+- `scope: ExtractionScope::Clean`, `format: OutputFormat::Markdown`, `reveal: RevealPolicy::None`, `include_images: true`, `include_links: true`, `focus: None`, `sections: []`, `resource_kinds: []`, `outline: false`, `offset: 0`, `max_bytes: None`; no resource or tool manifest is appended.
 - `extractor_version = "<CARGO_PKG_VERSION>+e<EXTRACTOR_EPOCH>"` (`EXTRACTOR_EPOCH = 1`).
 
 ### 5.2 Gap-Free, Non-Overlapping Byte Partition (`PassageUnit`)
@@ -293,7 +293,7 @@ Follow `AGENTS.md` Tier 3 Wave protocol on linear `main`.
 - Add `tests/common/mod.rs` (create-at-`0o700` temp-dir allocator + shared JSON-line RPC framing) and consolidate compatible CLI/MCP/schema integration targets (`cli_tests`, `extract_cli_tests`, `mcp_and_setup_tests`, `schema_tests`) into one target (`20 → 17` targets, removing 3 static `libcronet.a` links while preserving `--test cli_tests`, `corpus_evaluation`, `unblock_canary_tests`, and `cef_protocol_tests`).
 - Unify page-cache commit/evict onto one zero-clone owner borrowing `&[u8]`, unify `FetchOutput` assembly, and retire unused `FetchedNavigationDocument.discovered_links` and uncalled `extract::focus::extract_section`.
 - Generate `reveal_script.h` from canonical `cef/reveal_script.js` in `scripts/install-cef-mac.sh` and `scripts/install-cef-linux.sh` (removing `730` tracked duplicate lines), preserving byte-parity testing in `tests/cef_protocol_tests.rs`.
-- Move search/traversal limits onto their domain modules and batch-option lists onto `src/schema.rs` to eliminate circular `schema.rs` ↔ `mcp.rs` imports.
+- ~~Move search/traversal limits onto their domain modules and batch-option lists onto `src/schema.rs` to eliminate circular `schema.rs` ↔ `mcp.rs` imports.~~ Covered by Milestone 16: each limit is a `Bounded` alias in `src/arguments/`, and the batch-option lists are derived from the argument groups' generated schemas.
 
 ### Wave 1 — Unified Representation Handoff & Core Evidence Store
 - Introduce `ProjectionRecipe` + `AcquiredRepresentation` across `src/fetch/acquire.rs` and `src/fetch/mod.rs` (including fresh unsigned anonymous capture transport decoupled from `cache_eligible`).
