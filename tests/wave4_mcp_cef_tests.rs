@@ -13,8 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::mcp::{serve_io, MAX_MCP_BATCH_RESPONSE_BYTES};
-use pleb::schema::MAX_MCP_INLINE_EXTRACT_BYTES;
+use pleb::mcp::{serve_io, MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES};
 
 fn spawn_mcp(
     ctx: Arc<RuntimeContext>,

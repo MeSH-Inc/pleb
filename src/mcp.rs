@@ -35,7 +35,6 @@ use crate::fetch::{
 use crate::policy::{RenderMode, ResourcePolicy};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
-    MAX_MCP_BATCH_URLS, MAX_MCP_INLINE_EXTRACT_BYTES,
 };
 use crate::search;
 use crate::transport::cef;
@@ -46,6 +45,10 @@ pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_MCP_BATCH_ITEM_BYTES: usize = 12_000;
 /// Content bytes a public batch delivers across all items.
 const MAX_MCP_BATCH_CONTENT_BYTES: usize = 120_000;
+/// Items a public batch (`urls` or `requests`) accepts.
+pub const MAX_MCP_BATCH_URLS: usize = 10;
+/// Bytes of inline `pleb_extract` `content`.
+pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;

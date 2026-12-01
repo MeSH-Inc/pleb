@@ -21,9 +21,6 @@ pub const CONTRACT_VERSION: u32 = 1;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 const DEFINITION_PREFIX: &str = "#/$defs/";
 
-pub const MAX_MCP_BATCH_URLS: usize = 10;
-pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SchemaOperation {
     All,
