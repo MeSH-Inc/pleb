@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::arguments::evidence::{CollectionByteLimit, EvidenceSearchLimit};
-use crate::arguments::extract::ExtractArguments;
+use crate::arguments::extract::{ExtractArguments, ExtractPlan};
 use crate::arguments::fetch::{
     public_batch_exclusions, BatchItemArguments, FetchArguments, FetchPlan,
 };
@@ -19,7 +19,7 @@ use crate::arguments::search::{SearchArguments, SearchPlan};
 use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
     catalog_input_schema, parse_group, reject_unknown, remove_absent, ArgumentError, ByteCount,
-    ByteOffset, HttpUrl, NonblankString, Sha256Digest, Surface, ValidationContext,
+    ByteOffset, HttpUrl, NonblankString, Parameter, Sha256Digest, Surface, ValidationContext,
 };
 use crate::context::RuntimeContext;
 use crate::crawl::{self, PublicCrawlRequest, PublicMapRequest};
@@ -30,9 +30,9 @@ use crate::evidence::{CitationHandle, CollectionName, EvidenceError, McpAccess, 
 use crate::extract::OutputFormat;
 use crate::fetch::{
     self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
-    PublicFetchRequest, PublicRequestError,
+    FetchOptions, PublicFetchRequest, PublicRequestError,
 };
-use crate::policy::ResourcePolicy;
+use crate::policy::{RenderMode, ResourcePolicy};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
     MAX_MCP_BATCH_URLS, MAX_MCP_INLINE_EXTRACT_BYTES,
@@ -461,44 +461,120 @@ async fn call_tool(
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    use SchemaOperation::*;
-    let operation = match name {
-        "pleb_fetch" => Fetch,
-        "pleb_extract" => Extract,
-        "pleb_search" => Search,
-        "pleb_crawl" => Crawl,
-        "pleb_map" => Map,
-        "pleb_evidence" => Evidence,
-        "pleb_status" => Status,
-        _ => return Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
-    };
-    if operation == Evidence {
-        reject_unknown::<EvidenceToolArguments>(args).map_err(invalid_evidence_arguments)?;
-        let arguments: EvidenceToolArguments =
-            parse_group(args).map_err(invalid_evidence_arguments)?;
-        arguments.validate(args)?;
-        return Ok(call_evidence(ctx, budget, arguments)
+    let call = plan_tool_call(name, args, &ValidationContext::new(&ctx.config))
+        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+    match call {
+        ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
+        ToolCall::Extract { input, plan } => {
+            call_extract(ctx, budget.structured, input, plan).await
+        }
+        ToolCall::Search(plan) => call_search(ctx, budget, plan).await,
+        ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
+        ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
+        ToolCall::Status => format_mcp_status(budget, build_mcp_status(ctx)),
+        ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, arguments)
             .await
-            .unwrap_or_else(|error| evidence_tool_error(budget, &error)));
+            .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
     }
-    let mut args = args.clone();
-    remove_absent(&mut args);
-    let args = &args;
-    let allowed = mcp_input_property_keys(operation);
-    if let Some(key) = args.keys().find(|key| !allowed.contains(*key)) {
-        return Err(RpcError::invalid_params(format!(
-            "unknown argument '{key}' for {name}"
-        )));
+}
+
+/// A `tools/call` whose arguments passed parsing and every argument rule.
+pub enum ToolCall {
+    Fetch(FetchToolPlan),
+    Extract {
+        input: ExtractInputArguments,
+        plan: ExtractPlan,
+    },
+    Search(SearchPlan),
+    Crawl(CrawlPlan),
+    Map(MapPlan),
+    Status,
+    Evidence(EvidenceToolArguments),
+}
+
+/// Why a `tools/call` was rejected before any work started; answered with `-32602`.
+#[derive(Debug)]
+pub enum ToolCallError {
+    UnknownTool(String),
+    Arguments {
+        surface: Surface,
+        error: ArgumentError,
+    },
+    /// `pleb_evidence` arguments rejected by its action contract, with the rendered message.
+    Evidence(String),
+}
+
+impl std::fmt::Display for ToolCallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownTool(name) => write!(formatter, "unknown tool: {name}"),
+            Self::Arguments { surface, error } => formatter.write_str(&error.render(*surface)),
+            Self::Evidence(message) => formatter.write_str(message),
+        }
     }
-    match operation {
-        Fetch => call_fetch(ctx, budget, args).await,
-        Extract => call_extract(ctx, budget.structured, args).await,
-        Search => call_search(ctx, budget, args).await,
-        Crawl => call_crawl(ctx, budget, args).await,
-        Map => call_map(ctx, budget, args).await,
-        Status => format_mcp_status(budget, build_mcp_status(ctx)),
-        All | Evidence => unreachable!("operation handled before dispatch"),
-    }
+}
+
+impl std::error::Error for ToolCallError {}
+
+/// Parses and validates the arguments of tool `name` without touching the runtime: unknown
+/// keys, value types, target and batch shape, and the operation's shared rules.
+pub fn plan_tool_call(
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    use SchemaOperation::*;
+    let (operation, surface) = match name {
+        "pleb_fetch" => (Fetch, Surface::McpFetch),
+        "pleb_extract" => (Extract, Surface::McpExtract),
+        "pleb_search" => (Search, Surface::McpSearch),
+        "pleb_crawl" => (Crawl, Surface::McpCrawl),
+        "pleb_map" => (Map, Surface::McpMap),
+        "pleb_status" => (Status, Surface::McpStatus),
+        "pleb_evidence" => {
+            reject_unknown::<EvidenceToolArguments>(arguments)
+                .map_err(invalid_evidence_arguments)?;
+            let evidence: EvidenceToolArguments =
+                parse_group(arguments).map_err(invalid_evidence_arguments)?;
+            evidence.validate(arguments)?;
+            return Ok(ToolCall::Evidence(evidence));
+        }
+        _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
+    };
+    let mut arguments = arguments.clone();
+    remove_absent(&mut arguments);
+    let arguments = &arguments;
+    let plan = || {
+        if let Some(key) = arguments
+            .keys()
+            .find(|key| !mcp_input_property_keys(operation).contains(*key))
+        {
+            return Err(ArgumentError::Unknown { name: key.clone() });
+        }
+        Ok(match operation {
+            Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
+            Extract => {
+                let input: ExtractInputArguments = parse_group(arguments)?;
+                let plan = ExtractArguments::from_map(arguments)?.validate()?;
+                if input.content.is_some() == input.artifact_path.is_some() {
+                    return Err(ArgumentError::rule(
+                        "provide exactly one of {0} or {1}",
+                        [
+                            Parameter::named("content"),
+                            Parameter::named("artifact_path"),
+                        ],
+                    ));
+                }
+                ToolCall::Extract { input, plan }
+            }
+            Search => ToolCall::Search(parse_group::<SearchArguments>(arguments)?.plan()),
+            Crawl => ToolCall::Crawl(parse_group::<CrawlArguments>(arguments)?.plan()),
+            Map => ToolCall::Map(parse_group::<MapArguments>(arguments)?.plan()),
+            Status => ToolCall::Status,
+            All | Evidence => unreachable!("evidence is planned before the shared rules"),
+        })
+    };
+    plan().map_err(|error| ToolCallError::Arguments { surface, error })
 }
 
 /// Fetch URLs (single local/public, batch public).
@@ -680,7 +756,7 @@ impl EvidenceActionContract {
 }
 
 impl EvidenceToolArguments {
-    fn validate(&self, arguments: &serde_json::Map<String, Value>) -> Result<(), RpcError> {
+    fn validate(&self, arguments: &serde_json::Map<String, Value>) -> Result<(), ToolCallError> {
         let valid = EvidenceActionContract::CASES.iter().any(|contract| {
             contract.action == self.action
                 && contract
@@ -692,16 +768,16 @@ impl EvidenceToolArguments {
                 })
         });
         if !valid {
-            return Err(RpcError::invalid_params(
-                "missing or forbidden arguments for evidence action",
+            return Err(ToolCallError::Evidence(
+                "missing or forbidden arguments for evidence action".to_owned(),
             ));
         }
         if let (Some(left), Some(right)) = (&self.left, &self.right) {
             if matches!(left, DiffReference::Citation(_))
                 != matches!(right, DiffReference::Citation(_))
             {
-                return Err(RpcError::invalid_params(
-                    "diff requires two citations or two snapshot references",
+                return Err(ToolCallError::Evidence(
+                    "diff requires two citations or two snapshot references".to_owned(),
                 ));
             }
         }
@@ -723,10 +799,6 @@ pub struct FetchTargetArguments {
     pub requests: Vec<Value>,
 }
 
-fn invalid_arguments(surface: Surface) -> impl Fn(ArgumentError) -> RpcError {
-    move |error| RpcError::invalid_params(error.render(surface))
-}
-
 /// Content byte budget of one of `item_count` public batch items.
 fn batch_item_max_bytes(requested: Option<usize>, item_count: usize) -> usize {
     requested
@@ -734,141 +806,229 @@ fn batch_item_max_bytes(requested: Option<usize>, item_count: usize) -> usize {
         .min(MAX_MCP_BATCH_CONTENT_BYTES / item_count)
 }
 
-async fn call_fetch(
-    ctx: &Arc<RuntimeContext>,
-    budget: WireBudget<'_>,
-    args: &serde_json::Map<String, Value>,
-) -> std::result::Result<Value, RpcError> {
-    let invalid = invalid_arguments(Surface::McpFetch);
-    let target: FetchTargetArguments = parse_group(args).map_err(&invalid)?;
-    let arguments = FetchArguments::from_map(args).map_err(&invalid)?;
-    let context = ValidationContext::new(&ctx.config);
+const _: () = assert!(MAX_MCP_BATCH_URLS == 10, "update the batch-size message");
 
-    let batch_parameter = match (target.urls.is_empty(), target.requests.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some("urls"),
-        (true, false) => Some("requests"),
-        (false, false) => {
-            return Err(RpcError::invalid_params(
-                "'urls' and 'requests' are mutually exclusive",
-            ))
-        }
-    };
-    if let Some(batch_parameter) = batch_parameter {
+/// Validated `pleb_fetch` arguments; URL authority is checked when the requests are built.
+#[derive(Clone, Debug)]
+pub enum FetchToolPlan {
+    /// One navigated document, or the configured CDP tab read in place.
+    Document {
+        url: Option<HttpUrl>,
+        plan: Box<FetchPlan>,
+    },
+    /// A public batch from `urls` or `requests`, each item with its content budget applied.
+    Batch {
+        items: Vec<BatchItemPlan>,
+        format: OutputFormat,
+    },
+}
+
+/// One item of a public batch.
+#[derive(Clone, Debug)]
+pub struct BatchItemPlan {
+    pub url: HttpUrl,
+    /// The parameter that named the URL, as `urls[2]` or `requests[2].url`.
+    pub parameter: String,
+    pub plan: FetchPlan,
+}
+
+impl FetchToolArguments {
+    /// Applies the target and public-batch rules of `pleb_fetch` and the shared fetch rules.
+    pub fn validate(
+        arguments: &serde_json::Map<String, Value>,
+        context: &ValidationContext,
+    ) -> std::result::Result<FetchToolPlan, ArgumentError> {
+        let target: FetchTargetArguments = parse_group(arguments)?;
+        let shared = FetchArguments::from_map(arguments)?;
+        let named = Parameter::named;
+        let batch_parameter = match (target.urls.is_empty(), target.requests.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some("urls"),
+            (true, false) => Some("requests"),
+            (false, false) => {
+                return Err(ArgumentError::rule(
+                    "{0} and {1} are mutually exclusive",
+                    [named("urls"), named("requests")],
+                ))
+            }
+        };
+        let Some(batch_parameter) = batch_parameter else {
+            if target.url.is_none() && !shared.document.no_navigate {
+                return Err(ArgumentError::rule(
+                    "missing required parameter {0}, {1}, or {2}",
+                    [named("url"), named("urls"), named("requests")],
+                ));
+            }
+            return Ok(FetchToolPlan::Document {
+                url: target.url,
+                plan: Box::new(shared.validate(context)?),
+            });
+        };
         if target.url.is_some() {
-            return Err(RpcError::invalid_params(format!(
-                "'url' and '{batch_parameter}' are mutually exclusive"
-            )));
+            return Err(ArgumentError::rule(
+                "{0} and {1} are mutually exclusive",
+                [named("url"), named(batch_parameter)],
+            ));
         }
-        if arguments.document.no_navigate {
-            return Err(RpcError::invalid_params(format!(
-                "'{batch_parameter}' cannot be combined with 'no_navigate'"
-            )));
+        if shared.document.no_navigate {
+            return Err(ArgumentError::rule(
+                "{0} cannot be combined with {1}",
+                [named(batch_parameter), named("no_navigate")],
+            ));
         }
-        if target.urls.len().max(target.requests.len()) > MAX_MCP_BATCH_URLS {
-            return Err(RpcError::invalid_params(format!(
-                "'{batch_parameter}' accepts at most {MAX_MCP_BATCH_URLS} items"
-            )));
+        let item_count = target.urls.len().max(target.requests.len());
+        if item_count > MAX_MCP_BATCH_URLS {
+            return Err(ArgumentError::rule(
+                "{0} accepts at most 10 items",
+                [named(batch_parameter)],
+            ));
         }
         if let Some(key) = public_batch_exclusions()
             .into_iter()
-            .find(|key| args.contains_key(key))
+            .find(|key| arguments.contains_key(key))
         {
-            return Err(RpcError::invalid_params(format!(
-                "MCP public batch forbids '{key}'"
-            )));
+            return Err(ArgumentError::rule(
+                "public batches forbid {0}",
+                [Parameter::named(key)],
+            ));
         }
-        let format = arguments.document.format;
-        let item_count = target.urls.len().max(target.requests.len());
         let budgeted = |mut plan: FetchPlan| {
+            check_public_options(&plan.options)?;
             plan.options.extract.max_bytes = Some(batch_item_max_bytes(
                 plan.options.extract.max_bytes,
                 item_count,
             ));
-            plan
+            Ok(plan)
         };
-        let requests = if target.requests.is_empty() {
-            if args.contains_key("expected_sha256") {
-                return Err(RpcError::invalid_params(
-                    "'expected_sha256' cannot be combined with 'urls'; use 'requests' for per-item digests",
+        let format = shared.document.format;
+        let items = if target.requests.is_empty() {
+            if arguments.contains_key("expected_sha256") {
+                return Err(ArgumentError::rule(
+                    "{0} cannot be combined with {1}; use {2} for per-item digests",
+                    [named("expected_sha256"), named("urls"), named("requests")],
                 ));
             }
-            let plan = budgeted(arguments.validate(&context).map_err(&invalid)?);
+            let plan = budgeted(shared.validate(context)?)?;
             target
                 .urls
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(index, url)| {
-                    PublicFetchRequest::with_url_parameter(
-                        ctx,
-                        url.as_str(),
-                        &format!("urls[{index}]"),
-                        plan.options.clone(),
-                        plan.metadata_only,
-                    )
+                .map(|(index, url)| BatchItemPlan {
+                    url,
+                    parameter: format!("urls[{index}]"),
+                    plan: plan.clone(),
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()?
+                .collect()
         } else {
             // A shared offset would slice items whose own selection forbids it.
             if let Some(key) = BatchItemArguments::override_names()
                 .into_iter()
                 .chain(["offset".to_owned()])
-                .find(|key| args.contains_key(key))
+                .find(|key| arguments.contains_key(key))
             {
-                return Err(RpcError::invalid_params(format!(
-                    "'requests' cannot be combined with top-level '{key}'"
-                )));
+                return Err(ArgumentError::rule(
+                    "{0} cannot be combined with top-level {1}",
+                    [named("requests"), Parameter::named(key)],
+                ));
             }
             target
                 .requests
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    let item = BatchItemArguments::from_value(index, item).map_err(&invalid)?;
-                    let plan = budgeted(
-                        item.fetch_arguments(&arguments)
-                            .validate(&context)
-                            .map_err(|error| {
-                                invalid(error.within(&format!("requests[{index}]")))
-                            })?,
-                    );
-                    Ok(PublicFetchRequest::with_url_parameter(
-                        ctx,
-                        item.target.url.as_str(),
-                        &format!("requests[{index}].url"),
-                        plan.options,
-                        plan.metadata_only,
-                    )?)
+                    let item = BatchItemArguments::from_value(index, item)?;
+                    let plan = item
+                        .fetch_arguments(&shared)
+                        .validate(context)
+                        .and_then(budgeted)
+                        .map_err(|error| error.within(&format!("requests[{index}]")))?;
+                    Ok(BatchItemPlan {
+                        url: item.target.url,
+                        parameter: format!("requests[{index}].url"),
+                        plan,
+                    })
                 })
-                .collect::<std::result::Result<Vec<_>, RpcError>>()?
+                .collect::<std::result::Result<_, ArgumentError>>()?
         };
-
-        preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
-
-        let ceilings: Vec<_> = requests.iter().map(PublicFetchRequest::max_bytes).collect();
-        let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
-        results.sort_by_key(|(idx, _)| *idx);
-        let ordered = results
-            .into_iter()
-            .map(|(index, item)| (item, ceilings[index]))
-            .collect();
-        return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
+        Ok(FetchToolPlan::Batch { items, format })
     }
+}
 
-    if target.url.is_none() && !arguments.document.no_navigate {
-        return Err(RpcError::invalid_params(
-            "missing required parameter 'url', 'urls', or 'requests'",
+/// Options a public batch item permits beyond the shared fetch rules: network-only
+/// acquisition of a text format with at most a resource manifest.
+fn check_public_options(options: &FetchOptions) -> std::result::Result<(), ArgumentError> {
+    if options.extract.format == OutputFormat::Axtree {
+        return Err(ArgumentError::rule(
+            "public batches forbid {0}",
+            [Parameter::set_to("format", "axtree")],
         ));
     }
+    if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
+        return Err(ArgumentError::rule(
+            "public batches require {0} or {1}",
+            [
+                Parameter::set_to("render", "auto"),
+                Parameter::set_to("render", "cronet"),
+            ],
+        ));
+    }
+    if !matches!(
+        options.resources,
+        ResourcePolicy::None | ResourcePolicy::Manifest
+    ) {
+        return Err(ArgumentError::rule(
+            "public batches permit only {0} or {1}",
+            [
+                Parameter::set_to("resources", "none"),
+                Parameter::set_to("resources", "manifest"),
+            ],
+        ));
+    }
+    Ok(())
+}
+
+async fn call_fetch(
+    ctx: &Arc<RuntimeContext>,
+    budget: WireBudget<'_>,
+    plan: FetchToolPlan,
+) -> std::result::Result<Value, RpcError> {
+    let (url, plan) = match plan {
+        FetchToolPlan::Document { url, plan } => (url, *plan),
+        FetchToolPlan::Batch { items, format } => {
+            let requests = items
+                .into_iter()
+                .map(|item| {
+                    PublicFetchRequest::with_url_parameter(
+                        ctx,
+                        item.url.as_str(),
+                        &item.parameter,
+                        item.plan.options,
+                        item.plan.metadata_only,
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
+
+            let ceilings: Vec<_> = requests.iter().map(PublicFetchRequest::max_bytes).collect();
+            let mut results =
+                fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
+            results.sort_by_key(|(idx, _)| *idx);
+            let ordered = results
+                .into_iter()
+                .map(|(index, item)| (item, ceilings[index]))
+                .collect();
+            return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
+        }
+    };
     let FetchPlan {
         options: mut opts,
         metadata_only,
         passive_attach,
-    } = arguments.validate(&context).map_err(&invalid)?;
+    } = plan;
     let resources = opts.resources;
     let tools = opts.tools;
     let has_stage_request = !opts.stage_resources.is_empty();
-    let url = target.url.map(|url| url.to_string());
+    let url = url.map(|url| url.to_string());
 
     opts.extract.max_bytes =
         document_max_bytes(opts.extract.max_bytes, opts.extract.focus.is_some());
@@ -1476,19 +1636,9 @@ pub struct ExtractInputArguments {
 async fn call_extract(
     ctx: &Arc<RuntimeContext>,
     structured: bool,
-    args: &serde_json::Map<String, Value>,
+    input: ExtractInputArguments,
+    plan: ExtractPlan,
 ) -> std::result::Result<Value, RpcError> {
-    let invalid = invalid_arguments(Surface::McpExtract);
-    let input: ExtractInputArguments = parse_group(args).map_err(&invalid)?;
-    let plan = ExtractArguments::from_map(args)
-        .and_then(ExtractArguments::validate)
-        .map_err(&invalid)?;
-    if input.content.is_some() == input.artifact_path.is_some() {
-        return Err(RpcError::invalid_params(
-            "provide exactly one of 'content' or 'artifact_path'",
-        ));
-    }
-
     let start = Instant::now();
     let parsed_url = plan.base_url();
     let explicit_ct = plan.content_type.clone();
@@ -1930,15 +2080,13 @@ fn read_confined_artifact_bytes_and_type(
 async fn call_search(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
-    args: &serde_json::Map<String, Value>,
+    plan: SearchPlan,
 ) -> std::result::Result<Value, RpcError> {
     let SearchPlan {
         query,
         options: opts,
         urls_only,
-    } = parse_group::<SearchArguments>(args)
-        .map_err(invalid_arguments(Surface::McpSearch))?
-        .plan();
+    } = plan;
     let limit = opts.limit;
     match search::search(ctx, &query, &opts).await {
         Ok(response) => format_mcp_search(budget, response, urls_only, limit),
@@ -2412,11 +2560,8 @@ fn fitting_item_count(maximum: usize, mut fits: impl FnMut(usize) -> bool) -> us
 async fn call_crawl(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
-    args: &serde_json::Map<String, Value>,
+    CrawlPlan { url, options }: CrawlPlan,
 ) -> std::result::Result<Value, RpcError> {
-    let CrawlPlan { url, options } = parse_group::<CrawlArguments>(args)
-        .map_err(invalid_arguments(Surface::McpCrawl))?
-        .plan();
     let request = PublicCrawlRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::crawl_public(ctx, request).await {
@@ -2435,11 +2580,8 @@ async fn call_crawl(
 async fn call_map(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
-    args: &serde_json::Map<String, Value>,
+    MapPlan { url, options }: MapPlan,
 ) -> std::result::Result<Value, RpcError> {
-    let MapPlan { url, options } = parse_group::<MapArguments>(args)
-        .map_err(invalid_arguments(Surface::McpMap))?
-        .plan();
     let request = PublicMapRequest::new(ctx, &url, options)?;
     let url = request.url().to_owned();
     match crawl::map_public(ctx, request).await {
@@ -2459,7 +2601,7 @@ async fn call_map(
     }
 }
 
-fn invalid_evidence_arguments(error: ArgumentError) -> RpcError {
+fn invalid_evidence_arguments(error: ArgumentError) -> ToolCallError {
     let message = match error {
         ArgumentError::Invalid { path, message } if path.is_empty() => {
             format!("invalid arguments for pleb_evidence: {message}")
@@ -2470,7 +2612,7 @@ fn invalid_evidence_arguments(error: ArgumentError) -> RpcError {
             unreachable!("typed evidence argument parsing emits only invalid or unknown arguments")
         }
     };
-    RpcError::invalid_params(clamp_meta_field(&message, 8192))
+    ToolCallError::Evidence(clamp_meta_field(&message, 8192))
 }
 
 async fn call_evidence(

@@ -68,6 +68,8 @@ pub enum Surface {
     McpCrawl,
     /// `pleb_map` MCP tool arguments.
     McpMap,
+    /// `pleb_status` MCP tool arguments.
+    McpStatus,
 }
 
 impl Surface {
@@ -81,6 +83,7 @@ impl Surface {
             Self::McpSearch => "pleb_search",
             Self::McpCrawl => "pleb_crawl",
             Self::McpMap => "pleb_map",
+            Self::McpStatus => "pleb_status",
         }
     }
 
@@ -114,7 +117,11 @@ impl Surface {
                 "re-fetch with pleb fetch {}",
                 Self::CliFetch.setting(name, value)
             ),
-            Self::McpExtract | Self::McpSearch | Self::McpCrawl | Self::McpMap => format!(
+            Self::McpExtract
+            | Self::McpSearch
+            | Self::McpCrawl
+            | Self::McpMap
+            | Self::McpStatus => format!(
                 "re-fetch with pleb_fetch {}",
                 Self::McpFetch.setting(name, value)
             ),
@@ -149,18 +156,21 @@ fn command_line_flag(command: &str, name: &str) -> String {
 /// A parameter mentioned by an [`ArgumentError`], optionally with the value that triggered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parameter {
-    name: &'static str,
+    name: Cow<'static, str>,
     value: Option<Cow<'static, str>>,
 }
 
 impl Parameter {
-    pub const fn named(name: &'static str) -> Self {
-        Self { name, value: None }
+    pub fn named(name: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            name: name.into(),
+            value: None,
+        }
     }
 
-    pub fn set_to(name: &'static str, value: impl Into<Cow<'static, str>>) -> Self {
+    pub fn set_to(name: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            name,
+            name: name.into(),
             value: Some(value.into()),
         }
     }
@@ -175,8 +185,8 @@ impl Parameter {
 
     fn render(&self, surface: Surface) -> String {
         match &self.value {
-            Some(value) => surface.setting(self.name, value),
-            None => surface.parameter(self.name),
+            Some(value) => surface.setting(&self.name, value),
+            None => surface.parameter(&self.name),
         }
     }
 }

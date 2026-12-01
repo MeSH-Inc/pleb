@@ -63,7 +63,8 @@ pub fn format_resource_cue_with_details(
         | Surface::McpFetch
         | Surface::McpSearch
         | Surface::McpCrawl
-        | Surface::McpMap => {
+        | Surface::McpMap
+        | Surface::McpStatus => {
             format!(
                 "pass {manifest} or {}",
                 surface.setting("stage_resources", "<ids>")
