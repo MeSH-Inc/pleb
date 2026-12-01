@@ -1,19 +1,12 @@
 use crate::common::TempStateDir;
+use crate::pleb;
 
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
-
-fn pleb_extract_cmd(pleb_home: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
-    cmd.env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_HOME", pleb_home);
-    cmd
-}
+use std::process::Stdio;
 
 fn run_with_stdin(args: &[&str], stdin_bytes: &[u8], pleb_home: &str) -> std::process::Output {
-    let mut child = pleb_extract_cmd(pleb_home)
+    let mut child = pleb(pleb_home)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -78,7 +71,7 @@ fn extract_stdin_file_reveal_section_offset_and_zero_home_touch() {
     assert!(!dir.path().join("daemon.sock").exists());
 
     // 2. File input with `--reveal tabs --section "Tab: Rust"` recovers Rust panel, then `--offset` continues cleanly.
-    let sec_full = pleb_extract_cmd(unwritable_home)
+    let sec_full = pleb(unwritable_home)
         .args([
             "--json",
             "extract",
@@ -110,7 +103,7 @@ fn extract_stdin_file_reveal_section_offset_and_zero_home_touch() {
     );
     assert!(full_json.get("ui_gates").is_none());
 
-    let sec_head = pleb_extract_cmd(unwritable_home)
+    let sec_head = pleb(unwritable_home)
         .args([
             "--json",
             "extract",
@@ -132,7 +125,7 @@ fn extract_stdin_file_reveal_section_offset_and_zero_home_touch() {
     assert_eq!(head_json["truncated"], true);
     let next_offset = head_json["next_offset"].as_u64().unwrap().to_string();
 
-    let sec_tail = pleb_extract_cmd(unwritable_home)
+    let sec_tail = pleb(unwritable_home)
         .args([
             "--json",
             "extract",

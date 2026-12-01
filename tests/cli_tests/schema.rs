@@ -1,6 +1,7 @@
 use crate::common::{
     initialize_params, initialize_request, schema_accepts, send_rpc, TempStateDir,
 };
+use crate::pleb;
 
 use pleb::crawl::{
     CrawlFailure, CrawlPage, CrawlResult, DiscoveredDocumentLeaf, DocumentLeafKind, MapResult,
@@ -17,7 +18,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 const OPERATIONS: [&str; 7] = [
     "fetch", "extract", "search", "crawl", "map", "status", "evidence",
@@ -26,17 +27,6 @@ const UNWRITABLE: &str = "/dev/null/unwritable";
 const URL: &str = "https://example.com/manual";
 const FINAL_URL: &str = "https://example.com/manual/";
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
-
-fn pleb(home: impl AsRef<Path>) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
-    command
-        .env("PLEB_HOME", home.as_ref())
-        .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .env_remove("PLEB_PROXY");
-    command
-}
 
 fn success(output: Output) -> Value {
     assert!(
