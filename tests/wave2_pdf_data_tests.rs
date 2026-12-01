@@ -424,7 +424,7 @@ async fn structured_data_online_offline_and_raw_passthrough() {
     assert!(json_out.content.contains("| id | name |"));
     assert!(json_out.content.contains("| 1 | alpha |"));
 
-    // --format raw still preserves exact unmodified JSON bytes.
+    // A raw fetch still preserves the exact unmodified JSON bytes.
     let raw_out = fetch_raw(&ctx, &format!("{base}/api/items.json"), false)
         .await
         .unwrap();

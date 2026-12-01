@@ -1523,7 +1523,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
 }
 
 #[tokio::test]
-async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers() {
+async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1632,7 +1632,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
     )
     .await;
 
-    // 1. tools/list schema checks (`expand`, `no_navigate`, optional `url`).
+    // 1. tools/list schema checks (`reveal`, `no_navigate`, optional `url`).
     let list_resp = send_rpc(
         &mut writer,
         &mut reader,

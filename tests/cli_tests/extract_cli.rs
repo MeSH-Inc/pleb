@@ -48,7 +48,7 @@ const TABBED_HTML: &str = concat!(
 );
 
 #[test]
-fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
+fn extract_stdin_file_reveal_section_offset_and_zero_home_touch() {
     let dir = TempStateDir::new();
     let html_file = dir.path().join("snapshot.html");
     fs::write(&html_file, TABBED_HTML).unwrap();
@@ -56,7 +56,7 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
     // Even with an unwritable PLEB_HOME, offline extract succeeds without touching ~/.pleb or creating daemon.sock.
     let unwritable_home = "/dev/null/pleb-extract-nope";
 
-    // 1. Stdin with `--expand none` emits UI-Gated cue on stderr and keeps hidden Rust panel out.
+    // 1. Stdin with the default `--reveal none` emits UI-Gated cue on stderr and keeps hidden Rust panel out.
     let stdin_none = run_with_stdin(
         &["extract", "--url", "https://docs.example.com/api", "-"],
         TABBED_HTML.as_bytes(),
