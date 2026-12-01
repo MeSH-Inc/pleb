@@ -7,10 +7,12 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::arguments::extract::ExtractArguments;
+use crate::arguments::fetch::FetchArguments;
+use crate::arguments::BatchConcurrency;
 use crate::auth::{CredentialProvider, CredentialStorage};
-use crate::extract::RevealPolicy;
-use crate::extract::{ExtractionScope, OutputFormat};
-use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode, ToolPolicy};
+use crate::extract::ExtractionScope;
+use crate::policy::RobotsPolicy;
 use crate::schema::SchemaOperation;
 use crate::search::{Freshness, SearchMode, SearchProvider};
 use crate::setup;
@@ -125,55 +127,6 @@ fn parse_flag_argument(value: &str) -> Result<bool, String> {
         .ok_or_else(|| "expected 1, true, yes, on, 0, false, no, or off".to_string())
 }
 
-#[derive(clap::Args)]
-pub struct ProjectionArguments {
-    /// Output format
-    #[arg(long, value_enum, default_value_t = OutputFormat::Markdown)]
-    pub format: OutputFormat,
-    /// Content extraction scope
-    #[arg(long, value_enum, default_value_t = ExtractionScope::Clean)]
-    pub scope: ExtractionScope,
-    /// Hidden tabs and disclosures to reveal; browser renders click before capture, other paths rescue panels already in the DOM
-    #[arg(long, value_enum, default_value_t = RevealPolicy::None)]
-    pub reveal: RevealPolicy,
-    /// Linked resource policy
-    #[arg(long, value_enum, default_value_t = ResourcePolicy::None)]
-    pub resources: ResourcePolicy,
-    /// WebMCP tool indexing policy
-    #[arg(long, value_enum, default_value_t = ToolPolicy::None)]
-    pub tools: ToolPolicy,
-    /// Strip image references from markdown output
-    #[arg(long)]
-    pub no_images: bool,
-    /// Unwrap hyperlink URLs in markdown output
-    #[arg(long)]
-    pub no_links: bool,
-    /// Truncate extracted content to at most N bytes
-    #[arg(long)]
-    pub max_bytes: Option<usize>,
-    /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
-    #[arg(long)]
-    pub focus: Option<String>,
-    /// Select Markdown sections by heading, including subsections (repeatable)
-    #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
-    pub sections: Vec<String>,
-    /// Include only resource descriptors of these kinds (repeatable)
-    #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
-    pub resource_kinds: Vec<crate::extract::ResourceKind>,
-    /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
-    #[arg(long)]
-    pub outline: bool,
-    /// Start byte offset within the extracted content for fence-safe sequential continuation
-    #[arg(long, default_value_t = 0)]
-    pub offset: usize,
-    /// Omit the content field from JSON output and emit metadata only
-    #[arg(long)]
-    pub metadata_only: bool,
-    /// Write output to file path instead of stdout after success
-    #[arg(short = 'o', long, conflicts_with = "metadata_only")]
-    pub output: Option<PathBuf>,
-}
-
 #[derive(Subcommand)]
 pub enum Command {
     /// Print the offline JSON Schema contract catalog
@@ -185,52 +138,34 @@ pub enum Command {
     Fetch {
         /// Target URL(s) (http/https), or '-' to read URLs from stdin (optional with --no-navigate as origin assertion)
         urls: Vec<String>,
-        /// Attach read-only to an already-loaded loopback /devtools/page/<id> tab without navigating
-        #[arg(long)]
-        no_navigate: bool,
         #[command(flatten)]
-        projection: ProjectionArguments,
-        /// Progressive viewport scroll steps before DOM capture (0-20)
-        #[arg(long, default_value_t = 0)]
-        scroll: usize,
-        /// Transport mode
-        #[arg(long, value_enum, default_value_t = RenderMode::Auto)]
-        render: RenderMode,
-        /// Structured source negotiation mode
-        #[arg(long, value_enum, default_value_t = SourceMode::Auto)]
-        source: SourceMode,
-        /// Stage or inline resource IDs from the current page (e.g. r_01ab23cd,r_45ef6789)
-        #[arg(long, value_delimiter = ',')]
-        stage_resources: Vec<String>,
+        arguments: FetchArguments,
         /// Optional parent page URL used to compute Referer and Sec-Fetch-* headers
         #[arg(long)]
         referer: Option<String>,
         /// Write the raw response bytes, without extraction, to stdout or --output
-        #[arg(long, conflicts_with_all = ["format", "scope"])]
+        #[arg(long, conflicts_with_all = [
+            "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        ])]
         raw: bool,
         /// Stage a single fetched asset into <state_dir>/artifacts/ and print its local path
-        #[arg(long, conflicts_with_all = ["output", "metadata_only", "jsonl"])]
+        #[arg(long, conflicts_with_all = [
+            "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        ])]
         stage: bool,
-        /// CSS selector to wait for when CEF or CDP renders
-        #[arg(long)]
-        wait_for_selector: Option<String>,
-        /// Whether to honor robots.txt for this fetch
-        #[arg(long, value_enum, default_value_t = RobotsPolicy::Ignore)]
-        robots: RobotsPolicy,
-        /// Bypass the local unauthenticated HTTP pagination cache (no reads, no writes)
-        #[arg(long)]
-        no_cache: bool,
-        /// Require the acquired representation to match this SHA-256 digest
-        #[arg(long = "expect-sha256", value_name = "SHA256")]
-        expected_sha256: Option<String>,
-        /// Maximum concurrent requests in batch mode (1-16)
-        #[arg(long, default_value = "4")]
-        concurrency: usize,
+        /// Write output to file path instead of stdout after success
+        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+        output: Option<PathBuf>,
+        /// Maximum concurrent requests in batch mode
+        #[arg(long, default_value_t)]
+        concurrency: BatchConcurrency,
         /// Stream one JSON object per completed URL in batch mode
         #[arg(long, conflicts_with = "json")]
         jsonl: bool,
         /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
-        #[arg(long, value_name = "PATH|-")]
+        #[arg(long, value_name = "PATH|-", conflicts_with = "no_navigate")]
         storage_state: Option<PathBuf>,
         /// Bare DNS hostname pinning cookie eligibility when --storage-state is provided
         #[arg(long, value_name = "HOST")]
@@ -244,14 +179,11 @@ pub enum Command {
         /// Input file path, or '-' to read from stdin
         #[arg(value_name = "INPUT")]
         input: Option<PathBuf>,
-        /// Credential-free http/https origin URL for link resolution, base href fallback, and metadata (never fetched; relative links stay unexpanded when omitted)
-        #[arg(long)]
-        url: Option<String>,
-        /// MIME Content-Type of the input payload (inferred from file/URL extension when omitted; defaults to text/html)
-        #[arg(long)]
-        content_type: Option<String>,
         #[command(flatten)]
-        projection: ProjectionArguments,
+        arguments: ExtractArguments,
+        /// Write output to file path instead of stdout after success
+        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+        output: Option<PathBuf>,
         /// Maximum raw input bytes to read before rejecting (default: 16 MiB)
         #[arg(long, default_value_t = crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)]
         max_input_bytes: usize,

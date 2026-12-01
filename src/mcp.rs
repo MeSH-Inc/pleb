@@ -8,20 +8,25 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::arguments::extract::ExtractArguments;
+use crate::arguments::fetch::{BatchItemArguments, FetchArguments, FetchPlan};
+use crate::arguments::{
+    parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString, Surface, ValidationContext,
+};
 use crate::context::RuntimeContext;
 use crate::crawl::{
     self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest, MAX_CRAWL_DEPTH,
     MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS,
 };
-use crate::extract::RevealPolicy;
-use crate::extract::{
-    ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
-};
+use crate::extract::{ExtractionScope, OutputFormat};
 use crate::fetch::{
     self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
-    FetchOptions, PublicFetchRequest, PublicRequestError,
+    PublicFetchRequest, PublicRequestError,
 };
-use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
+use crate::policy::{ResourcePolicy, RobotsPolicy};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
     BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
@@ -29,7 +34,6 @@ use crate::schema::{
 };
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider, MAX_SEARCH_LIMIT};
 use crate::transport::cef;
-use crate::transport::reveal::MAX_SCROLL_STEPS;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -442,6 +446,9 @@ async fn call_tool(
         "pleb_status" => Status,
         _ => return Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     };
+    let mut args = args.clone();
+    remove_absent(&mut args);
+    let args = &args;
     let allowed = mcp_input_property_keys(operation);
     if let Some(key) = args.keys().find(|key| !allowed.contains(*key)) {
         return Err(RpcError::invalid_params(format!(
@@ -459,139 +466,61 @@ async fn call_tool(
     }
 }
 
+/// Target parameters of MCP `pleb_fetch`; exactly one is given unless `no_navigate` is set.
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default)]
+pub struct FetchTargetArguments {
+    /// HTTP(S) URL.
+    pub url: Option<HttpUrl>,
+    /// Public HTTP(S) URLs fetched as one batch.
+    #[schemars(length(min = 1, max = MAX_MCP_BATCH_URLS))]
+    pub urls: Vec<HttpUrl>,
+    /// Public URLs with per-item selection.
+    #[schemars(with = "Vec<BatchItemArguments>", length(min = 1, max = MAX_MCP_BATCH_URLS))]
+    pub requests: Vec<Value>,
+}
+
+fn invalid_arguments(surface: Surface) -> impl Fn(ArgumentError) -> RpcError {
+    move |error| RpcError::invalid_params(error.render(surface))
+}
+
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let batch_requests = args
-        .get("requests")
-        .map(|value| bounded_array(value, "requests", MAX_MCP_BATCH_URLS))
-        .transpose()?;
-    if batch_requests.is_some() {
-        for key in REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS) {
-            if args.contains_key(*key) {
-                return Err(RpcError::invalid_params(format!(
-                    "'requests' cannot be combined with top-level '{key}'"
-                )));
-            }
-        }
-    }
-    let no_navigate = opt_bool(args, "no_navigate")?.unwrap_or(false);
-    let has_url = !matches!(args.get("url"), None | Some(Value::Null));
-    let batch_urls = match args.get("urls") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => {
-            if has_url {
-                return Err(RpcError::invalid_params(
-                    "'url' and 'urls' are mutually exclusive",
-                ));
-            }
-            if no_navigate {
-                return Err(RpcError::invalid_params(
-                    "'urls' cannot be combined with 'no_navigate'",
-                ));
-            }
-            if items.is_empty() || items.len() > MAX_MCP_BATCH_URLS {
-                return Err(RpcError::invalid_params(format!(
-                    "'urls' must contain between 1 and {MAX_MCP_BATCH_URLS} URLs"
-                )));
-            }
-            let mut urls = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                let raw = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        RpcError::invalid_params(format!(
-                            "'urls[{idx}]' must be a non-empty http or https URL string"
-                        ))
-                    })?;
-                urls.push(raw);
-            }
-            Some(urls)
-        }
-        Some(_) => {
-            return Err(RpcError::invalid_params(
-                "parameter 'urls' must be an array of http/https URL strings",
-            ));
-        }
-    };
-
-    let is_batch = batch_urls.is_some() || batch_requests.is_some();
-    let url = if is_batch {
-        None
-    } else {
-        match args.get("url") {
-            None | Some(Value::Null) => {
-                if no_navigate {
-                    None
-                } else {
-                    return Err(RpcError::invalid_params(
-                        "missing required parameter 'url', 'urls', or 'requests'",
-                    ));
-                }
-            }
-            Some(Value::String(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Err(RpcError::invalid_params(
-                        "parameter 'url' must be a non-empty http or https URL",
-                    ));
-                }
-                let parsed = fetch::parse_http_url(trimmed)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
-                Some(parsed.to_string())
-            }
-            Some(_) => {
-                return Err(RpcError::invalid_params("parameter 'url' must be a string"));
-            }
-        }
-    };
-
-    let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
-    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
-    let reveal = parse_opt_enum::<RevealPolicy>(args, "reveal")?.unwrap_or_default();
-    let scroll = opt_nonneg_usize(args, "scroll")?.unwrap_or(0);
-    let render = parse_opt_enum::<RenderMode>(args, "render")?.unwrap_or(RenderMode::Auto);
-    let source = parse_opt_enum::<SourceMode>(args, "source")?.unwrap_or(SourceMode::Auto);
-    let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
-    let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
-    let stage_resources = opt_string_list(args, "stage_resources")?;
+    let invalid = invalid_arguments(Surface::McpFetch);
+    let target: FetchTargetArguments = parse_group(args).map_err(&invalid)?;
+    let arguments = FetchArguments::from_map(args).map_err(&invalid)?;
+    let context = ValidationContext::new(&ctx.config);
     let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
-    let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
-    let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
-    let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
-    let wait_for_selector = opt_nonempty_str(args, "wait_for_selector")?;
-    let respect_robots = parse_opt_enum::<RobotsPolicy>(args, "robots")?
-        .unwrap_or(RobotsPolicy::Ignore)
-        .is_respected();
 
-    let has_stage_request = !stage_resources.is_empty();
-    let mut opts = FetchOptions {
-        extract: ExtractOptions {
-            format,
-            scope,
-            reveal,
-            include_images: !no_images,
-            include_links: !no_links,
-            ..Default::default()
-        },
-        render,
-        scroll_steps: scroll,
-        source,
-        resources,
-        tools,
-        stage_resources,
-        wait_for_selector,
-        respect_robots,
-        no_cache,
-        ..Default::default()
+    let batch_parameter = match (target.urls.is_empty(), target.requests.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some("urls"),
+        (true, false) => Some("requests"),
+        (false, false) => {
+            return Err(RpcError::invalid_params(
+                "'urls' and 'requests' are mutually exclusive",
+            ))
+        }
     };
-    let metadata_only = apply_fetch_projection(&mut opts, args)?;
-
-    if is_batch {
+    if let Some(batch_parameter) = batch_parameter {
+        if target.url.is_some() {
+            return Err(RpcError::invalid_params(format!(
+                "'url' and '{batch_parameter}' are mutually exclusive"
+            )));
+        }
+        if arguments.document.no_navigate {
+            return Err(RpcError::invalid_params(format!(
+                "'{batch_parameter}' cannot be combined with 'no_navigate'"
+            )));
+        }
+        if target.urls.len().max(target.requests.len()) > MAX_MCP_BATCH_URLS {
+            return Err(RpcError::invalid_params(format!(
+                "'{batch_parameter}' accepts at most {MAX_MCP_BATCH_URLS} items"
+            )));
+        }
         for key in BATCH_FORBIDDEN_OPTIONS {
             if args.contains_key(*key) {
                 return Err(RpcError::invalid_params(format!(
@@ -599,36 +528,55 @@ async fn call_fetch(
                 )));
             }
         }
-        let requests = if let Some(items) = batch_requests {
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    parse_batch_request(ctx, value, &opts).map_err(|error| {
-                        RpcError::invalid_params(format!("requests[{index}]: {}", error.message))
-                    })
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
+        let format = arguments.document.format;
+        let requests = if target.requests.is_empty() {
             if args.contains_key("expected_sha256") {
                 return Err(RpcError::invalid_params(
                     "'expected_sha256' cannot be combined with 'urls'; use 'requests' for per-item digests",
                 ));
             }
-            batch_urls
-                .expect("batch URL list was parsed")
-                .into_iter()
+            let plan = arguments.validate(&context).map_err(&invalid)?;
+            target
+                .urls
+                .iter()
                 .enumerate()
                 .map(|(index, url)| {
                     PublicFetchRequest::with_url_parameter(
                         ctx,
-                        url,
+                        url.as_str(),
                         &format!("urls[{index}]"),
-                        opts.clone(),
-                        metadata_only,
+                        plan.options.clone(),
+                        plan.metadata_only,
                     )
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            for key in REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS) {
+                if args.contains_key(*key) {
+                    return Err(RpcError::invalid_params(format!(
+                        "'requests' cannot be combined with top-level '{key}'"
+                    )));
+                }
+            }
+            target
+                .requests
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let item = BatchItemArguments::from_value(index, item).map_err(&invalid)?;
+                    let plan = item
+                        .fetch_arguments(&arguments)
+                        .validate(&context)
+                        .map_err(|error| invalid(error.within(&format!("requests[{index}]"))))?;
+                    Ok(PublicFetchRequest::with_url_parameter(
+                        ctx,
+                        item.target.url.as_str(),
+                        &format!("requests[{index}].url"),
+                        plan.options,
+                        plan.metadata_only,
+                    )?)
+                })
+                .collect::<std::result::Result<Vec<_>, RpcError>>()?
         };
 
         let item_count = requests.len();
@@ -653,58 +601,25 @@ async fn call_fetch(
         );
     }
 
-    if scroll > MAX_SCROLL_STEPS {
-        return Err(RpcError::invalid_params(format!(
-            "'scroll' must be between 0 and {MAX_SCROLL_STEPS}"
-        )));
-    }
-    if scroll > 0 && no_navigate {
+    if target.url.is_none() && !arguments.document.no_navigate {
         return Err(RpcError::invalid_params(
-            "'no_navigate' is passive and cannot be combined with 'scroll'",
+            "missing required parameter 'url', 'urls', or 'requests'",
         ));
     }
-    if scroll > 0 && render == RenderMode::Cronet {
-        return Err(RpcError::invalid_params(
-            "'scroll' requires a browser renderer (render='cef', 'cdp', or 'auto')",
-        ));
-    }
-    fetch::validate_fetch_options(&opts)
-        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-
-    if no_navigate {
-        if render != RenderMode::Cdp {
-            return Err(RpcError::invalid_params(
-                "'no_navigate' requires render='cdp'",
-            ));
-        }
-        if ctx.config.proxy.is_some() {
-            return Err(RpcError::invalid_params(
-                "'no_navigate' cannot be combined with --proxy",
-            ));
-        }
-        let Some(cdp_raw) = ctx.configured_cdp_url() else {
-            return Err(RpcError::invalid_params(
-                "'no_navigate' requires PLEB_CDP_URL / --cdp-url pointing to ws://<loopback>/devtools/page/<id>",
-            ));
-        };
-        if let Err(err) = crate::transport::cdp::validate_loopback_page_cdp_url(&cdp_raw) {
-            return Err(RpcError::invalid_params(err.to_string()));
-        }
-        if source == SourceMode::Negotiate
-            || respect_robots
-            || !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest)
-            || has_stage_request
-        {
-            return Err(RpcError::invalid_params(
-                "'no_navigate' forbids source=\"negotiate\", robots=\"respect\", stage_resources, and network resources policies",
-            ));
-        }
-    }
+    let FetchPlan {
+        options: mut opts,
+        metadata_only,
+        passive_attach,
+    } = arguments.validate(&context).map_err(&invalid)?;
+    let resources = opts.resources;
+    let tools = opts.tools;
+    let has_stage_request = !opts.stage_resources.is_empty();
+    let url = target.url.map(|url| url.to_string());
 
     opts.extract.max_bytes =
         document_max_bytes(opts.extract.max_bytes, opts.extract.focus.is_some());
 
-    let target = if no_navigate {
+    let target = if passive_attach {
         fetch::FetchTarget::AttachCdp {
             expected_origin: url,
         }
@@ -788,112 +703,6 @@ async fn call_fetch(
             Ok(tool_success(text, bounded))
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
-    }
-}
-
-fn parse_batch_request(
-    ctx: &RuntimeContext,
-    value: &Value,
-    shared: &FetchOptions,
-) -> std::result::Result<PublicFetchRequest, RpcError> {
-    let args = value
-        .as_object()
-        .ok_or_else(|| RpcError::invalid_params("expected an object"))?;
-    for (key, value) in args {
-        if key != "url" && !BATCH_ITEM_OPTIONS.contains(&key.as_str()) {
-            return Err(RpcError::invalid_params(format!(
-                "unknown property '{key}'"
-            )));
-        }
-        if value.is_null() {
-            return Err(RpcError::invalid_params(format!("'{key}' cannot be null")));
-        }
-    }
-    let url = required_str(args, "url")?;
-    let mut fetch = shared.clone();
-    let metadata_only = apply_fetch_projection(&mut fetch, args)?;
-    Ok(PublicFetchRequest::new(ctx, &url, fetch, metadata_only)?)
-}
-
-fn apply_fetch_projection(
-    options: &mut FetchOptions,
-    args: &serde_json::Map<String, Value>,
-) -> std::result::Result<bool, RpcError> {
-    let extract = &mut options.extract;
-    extract.focus = opt_nonempty_str(args, "focus")?;
-    extract.sections = parse_sections(args)?;
-    extract.resource_kinds = parse_resource_kinds(args)?;
-    extract.outline = opt_bool(args, "outline")?.unwrap_or(false);
-    extract.offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
-    extract.max_bytes = opt_positive_usize(args, "max_bytes")?;
-    options.expected_sha256 = args
-        .get("expected_sha256")
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| RpcError::invalid_params("'expected_sha256' must be a string"))
-        })
-        .transpose()?;
-    Ok(opt_bool(args, "metadata_only")?.unwrap_or(false))
-}
-
-fn bounded_array<'a>(
-    value: &'a Value,
-    key: &str,
-    max: usize,
-) -> std::result::Result<&'a [Value], RpcError> {
-    value
-        .as_array()
-        .filter(|items| (1..=max).contains(&items.len()))
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            RpcError::invalid_params(format!("'{key}' must be an array of 1 to {max} items"))
-        })
-}
-
-fn section_selector(value: &Value) -> std::result::Result<String, RpcError> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|selector| !selector.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| RpcError::invalid_params("section selectors must be nonblank strings"))
-}
-
-fn parse_sections(
-    args: &serde_json::Map<String, Value>,
-) -> std::result::Result<Vec<String>, RpcError> {
-    match args.get("sections") {
-        Some(value) => bounded_array(value, "sections", MAX_SECTION_SELECTORS)?
-            .iter()
-            .map(section_selector)
-            .collect(),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn parse_resource_kinds(
-    args: &serde_json::Map<String, Value>,
-) -> std::result::Result<Vec<ResourceKind>, RpcError> {
-    match args.get("resource_kinds") {
-        None => Ok(Vec::new()),
-        Some(value) => bounded_array(
-            value,
-            "resource_kinds",
-            ResourceKind::value_variants().len(),
-        )?
-        .iter()
-        .map(|item| {
-            let kind = item.as_str().and_then(|name| {
-                ResourceKind::value_variants()
-                    .iter()
-                    .copied()
-                    .find(|kind| kind.as_str() == name)
-            });
-            kind.ok_or_else(|| RpcError::invalid_params("invalid 'resource_kinds' item"))
-        })
-        .collect(),
     }
 }
 
@@ -1417,57 +1226,40 @@ fn fit_mcp_batch_output(
     budget.require_fit(assemble(0, 0, false))
 }
 
+/// Input parameters of MCP `pleb_extract`; exactly one is given.
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default)]
+pub struct ExtractInputArguments {
+    /// Inline text (1.5 MiB UTF-8 byte ceiling).
+    pub content: Option<String>,
+    /// Staged file within `<state_dir>/artifacts`.
+    pub artifact_path: Option<NonblankString>,
+}
+
 async fn call_extract(
     ctx: &Arc<RuntimeContext>,
     structured: bool,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let inline_content = match args.get("content") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => {
-            return Err(RpcError::invalid_params("'content' must be a string"));
-        }
-    };
-    let artifact_ref = opt_nonempty_str(args, "artifact_path")?;
-
-    if inline_content.is_some() == artifact_ref.is_some() {
+    let invalid = invalid_arguments(Surface::McpExtract);
+    let input: ExtractInputArguments = parse_group(args).map_err(&invalid)?;
+    let plan = ExtractArguments::from_map(args)
+        .and_then(ExtractArguments::validate)
+        .map_err(&invalid)?;
+    if input.content.is_some() == input.artifact_path.is_some() {
         return Err(RpcError::invalid_params(
             "provide exactly one of 'content' or 'artifact_path'",
         ));
     }
 
     let start = Instant::now();
-    let url = opt_nonempty_str(args, "url")?;
-    let parsed_url = fetch::offline_base_url(url.as_deref()).map_err(RpcError::invalid_params)?;
-
-    let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
-    if format == OutputFormat::Axtree {
-        return Err(RpcError::invalid_params(
-            "pleb_extract supports only format 'markdown', 'text', or 'html'",
-        ));
-    }
-    let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
-    let reveal = parse_opt_enum::<RevealPolicy>(args, "reveal")?.unwrap_or_default();
-    let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
-    if !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest) {
-        return Err(RpcError::invalid_params(
-            "pleb_extract supports only resources='none' or 'manifest'",
-        ));
-    }
-    let tools = parse_opt_enum::<crate::policy::ToolPolicy>(args, "tools")?.unwrap_or_default();
-    let focus = opt_nonempty_str(args, "focus")?;
-    let sections = parse_sections(args)?;
-    let resource_kinds = parse_resource_kinds(args)?;
-    let outline = opt_bool(args, "outline")?.unwrap_or(false);
-    let offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
-    let max_bytes = document_max_bytes(opt_positive_usize(args, "max_bytes")?, focus.is_some());
-    let no_images = opt_bool(args, "no_images")?.unwrap_or(false);
-    let no_links = opt_bool(args, "no_links")?.unwrap_or(false);
-    let metadata_only = opt_bool(args, "metadata_only")?.unwrap_or(false);
-    let explicit_ct = opt_nonempty_str(args, "content_type")?;
-
-    validate_extract_projection_params(format, focus.is_some(), &sections, outline, offset)?;
+    let parsed_url = plan.base_url();
+    let explicit_ct = plan.content_type.clone();
+    let metadata_only = plan.metadata_only;
+    let mut extract_opts = plan.options;
+    extract_opts.max_bytes =
+        document_max_bytes(extract_opts.max_bytes, extract_opts.focus.is_some());
+    let inline_content = input.content.as_deref();
 
     let (raw_bytes, initial_content_type) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
@@ -1503,8 +1295,9 @@ async fn call_extract(
         });
         (Cow::Borrowed(bytes), ct)
     } else {
-        let raw_ref = artifact_ref.expect("checked XOR above");
-        let (basename, ext) = resolve_confined_artifact_basename(&ctx.config.state_dir, &raw_ref)?;
+        let raw_ref = input.artifact_path.expect("checked XOR above");
+        let (basename, ext) =
+            resolve_confined_artifact_basename(&ctx.config.state_dir, raw_ref.as_str())?;
         let (bytes, ct) = read_confined_artifact_bytes_and_type(
             &ctx.config.state_dir,
             &basename,
@@ -1514,27 +1307,14 @@ async fn call_extract(
         )?;
         (Cow::Owned(bytes), ct)
     };
-    let extract_opts = ExtractOptions {
-        format,
-        scope,
-        reveal,
-        include_images: !no_images,
-        include_links: !no_links,
-        max_bytes,
-        focus,
-        sections,
-        resource_kinds,
-        outline,
-        offset,
-    };
 
     let offline = match fetch::extract_offline_bytes(
         &raw_bytes,
         &parsed_url,
         initial_content_type,
         &extract_opts,
-        resources == ResourcePolicy::Manifest,
-        tools == crate::policy::ToolPolicy::Manifest,
+        plan.resource_manifest,
+        plan.tool_manifest,
         ctx.config.pdf_worker_executable.as_deref(),
     )
     .await
@@ -1572,7 +1352,11 @@ async fn call_extract(
             "tools": doc.tools, "ui_gates": doc.ui_gates,
         });
         set_optional(&mut metadata, "next_offset", next_offset);
-        set_optional(&mut metadata, "url", url);
+        set_optional(
+            &mut metadata,
+            "url",
+            plan.url.as_ref().map(url::Url::as_str),
+        );
         set_optional(&mut metadata, "warning", doc.warning.as_ref());
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
@@ -1607,16 +1391,12 @@ async fn call_extract(
     append_discovery_cues(
         &mut lines,
         crate::extract::InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
-        if resources == ResourcePolicy::None {
+        if plan.resource_manifest {
+            &[]
+        } else {
             &doc.resources
-        } else {
-            &[]
         },
-        if tools == crate::policy::ToolPolicy::None {
-            &doc.tools
-        } else {
-            &[]
-        },
+        if plan.tool_manifest { &[] } else { &doc.tools },
         &doc.ui_gates,
         Surface::McpExtract,
     );
@@ -1645,17 +1425,6 @@ fn document_max_bytes(requested: Option<usize>, has_focus: bool) -> Option<usize
         None if has_focus => None,
         None => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
     }
-}
-
-fn validate_extract_projection_params(
-    format: OutputFormat,
-    has_focus: bool,
-    sections: &[String],
-    outline: bool,
-    offset: usize,
-) -> std::result::Result<(), RpcError> {
-    crate::extract::validate_projection_options(format, has_focus, sections, outline, offset, false)
-        .map_err(RpcError::invalid_params)
 }
 
 fn resolve_artifact_type_and_limit(
@@ -2613,21 +2382,6 @@ fn json_as_u64(value: &Value) -> Option<u64> {
     })
 }
 
-fn opt_nonneg_usize(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Option<usize>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            let n = json_as_u64(v).ok_or_else(|| {
-                RpcError::invalid_params(format!("'{key}' must be an integer >= 0"))
-            })?;
-            Ok(Some(n.min(usize::MAX as u64) as usize))
-        }
-    }
-}
-
 fn opt_positive_usize(
     args: &serde_json::Map<String, Value>,
     key: &str,
@@ -2677,38 +2431,6 @@ fn parse_opt_enum<T: ValueEnum>(
     T::from_str(&raw, false)
         .map(Some)
         .map_err(|msg| RpcError::invalid_params(format!("invalid '{key}': {msg}")))
-}
-
-fn opt_string_list(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-) -> std::result::Result<Vec<String>, RpcError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(s)) => Ok(s
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| {
-                        RpcError::invalid_params(format!(
-                            "'{key}' array items must be non-empty strings"
-                        ))
-                    })
-            })
-            .collect(),
-        Some(_) => Err(RpcError::invalid_params(format!(
-            "'{key}' must be a comma-separated string or array of strings"
-        ))),
-    }
 }
 
 #[cfg(test)]

@@ -36,40 +36,8 @@ pub use webmcp::{
     WebMcpToolSource,
 };
 
+use crate::arguments::{ArgumentError, Surface};
 use anyhow::{bail, Result};
-
-/// The request interface that reads a cue line, so every hint names an argument its reader
-/// can actually pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Surface {
-    /// `pleb fetch` command-line flags.
-    CliFetch,
-    /// `pleb extract` command-line flags; network actions point at `pleb fetch`.
-    CliExtract,
-    /// `pleb_fetch` MCP tool arguments.
-    McpFetch,
-    /// `pleb_extract` MCP tool arguments.
-    McpExtract,
-}
-
-impl Surface {
-    /// Spells parameter `name` (snake_case) set to `value` for this interface.
-    pub fn param(self, name: &str, value: &str) -> String {
-        match self {
-            Self::McpFetch | Self::McpExtract => format!("{name}=\"{value}\""),
-            Self::CliFetch | Self::CliExtract => format!("--{} {value}", name.replace('_', "-")),
-        }
-    }
-
-    /// Spells an action that needs network acquisition, which offline extraction cannot do.
-    pub fn fetch_action(self, name: &str, value: &str) -> String {
-        match self {
-            Self::CliExtract => format!("re-fetch with pleb fetch {}", self.param(name, value)),
-            Self::McpExtract => format!("re-fetch with pleb_fetch {}", self.param(name, value)),
-            Self::CliFetch | Self::McpFetch => format!("pass {}", self.param(name, value)),
-        }
-    }
-}
 
 pub(crate) const TRUNCATED_SUFFIX: &str = "\n\n[... truncated]";
 
@@ -93,6 +61,37 @@ pub enum OutputFormat {
     Html,
     Text,
     Axtree,
+}
+
+/// Format delivered by offline extraction, which has no accessibility tree.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentFormat {
+    #[default]
+    Markdown,
+    Html,
+    Text,
+}
+
+impl From<DocumentFormat> for OutputFormat {
+    fn from(format: DocumentFormat) -> Self {
+        match format {
+            DocumentFormat::Markdown => Self::Markdown,
+            DocumentFormat::Html => Self::Html,
+            DocumentFormat::Text => Self::Text,
+        }
+    }
 }
 
 /// Extraction scope: how much of the page counts as document content.
@@ -201,14 +200,14 @@ impl Default for ExtractOptions {
 }
 
 impl ExtractOptions {
-    pub(crate) fn validate_projection(&self, stage: bool) -> std::result::Result<(), &'static str> {
-        validate_projection_options(
+    /// Checks the projection and slicing rules that argument validation enforces.
+    pub(crate) fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
+        crate::arguments::document::check_projection(
             self.format,
             self.focus.is_some(),
-            &self.sections,
+            self.sections.len(),
             self.outline,
-            self.offset,
-            stage,
+            self.offset as u64,
         )
     }
 
@@ -249,61 +248,6 @@ impl ExtractOptions {
             ..self.clone()
         }
     }
-}
-
-/// Validates mutually exclusive projection and slicing options across CLI and MCP surfaces.
-pub fn validate_projection_options(
-    format: OutputFormat,
-    has_focus: bool,
-    sections: &[String],
-    outline: bool,
-    offset: usize,
-    stage: bool,
-) -> std::result::Result<(), &'static str> {
-    let has_section = !sections.is_empty();
-    if sections.iter().any(|selector| selector.trim().is_empty()) {
-        return Err("section selectors cannot be empty or whitespace-only");
-    }
-    if sections.len() > MAX_SECTION_SELECTORS {
-        return Err("at most 16 section selectors are supported");
-    }
-    if sections.len() >= 2 && offset > 0 {
-        return Err("offset cannot be combined with multiple section selectors");
-    }
-    if has_focus && (stage || !matches!(format, OutputFormat::Markdown | OutputFormat::Text)) {
-        return Err(
-            "focus is only supported with format markdown or text (cannot be combined with stage, html, or axtree)",
-        );
-    }
-    if outline && (stage || format != OutputFormat::Markdown) {
-        return Err(
-            "outline is only supported with format markdown (cannot be combined with stage, text, html, or axtree)",
-        );
-    }
-    if outline && has_focus {
-        return Err("outline cannot be combined with focus");
-    }
-    if outline && has_section {
-        return Err("outline cannot be combined with section");
-    }
-    if outline && offset > 0 {
-        return Err("outline cannot be combined with offset");
-    }
-    if has_section && has_focus {
-        return Err("section cannot be combined with focus");
-    }
-    if offset > 0 && has_focus {
-        return Err("offset cannot be combined with focus");
-    }
-    if has_section && (stage || format != OutputFormat::Markdown) {
-        return Err(
-            "section is only supported with format markdown (cannot be combined with stage, text, html, or axtree)",
-        );
-    }
-    if offset > 0 && stage {
-        return Err("offset cannot be combined with stage");
-    }
-    Ok(())
 }
 
 /// Source-document byte origin for a projected or sliced output body.
@@ -405,9 +349,10 @@ pub fn wrap_raw_code_document(
     language: Option<&str>,
     options: &ExtractOptions,
 ) -> anyhow::Result<ExtractedDocument> {
-    options
-        .validate_projection(false)
-        .map_err(anyhow::Error::msg)?;
+    debug_assert!(
+        options.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     Ok(raw_code_draft(filename, code, language, options).finalize(options, false, false))
 }
 
@@ -636,9 +581,10 @@ pub(crate) fn extract_document_core(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocumentDraft> {
-    options
-        .validate_projection(false)
-        .map_err(anyhow::Error::msg)?;
+    debug_assert!(
+        options.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     if options.format == OutputFormat::Axtree {
         bail!("OutputFormat::Axtree requires CDP Accessibility.getFullAXTree");
     }
@@ -872,9 +818,10 @@ pub fn finalize_extracted_document(
     append_resources_manifest: bool,
     append_tools_manifest: bool,
 ) -> anyhow::Result<()> {
-    options
-        .validate_projection(false)
-        .map_err(anyhow::Error::msg)?;
+    debug_assert!(
+        options.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     finalize_document(
         doc,
         options,

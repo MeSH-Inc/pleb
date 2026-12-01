@@ -1,25 +1,23 @@
 use clap::{CommandFactory, Parser};
+use pleb::arguments::fetch::FetchPlan;
+use pleb::arguments::{ArgumentError, Surface, ValidationContext};
 use pleb::auth::{self, CredentialProvider, CredentialSource, SecretString};
-use pleb::cli::{
-    AuthAction, Cli, Command, DaemonAction, HookAction, ProjectionArguments, SessionAction,
-    SkillAction,
-};
+use pleb::cli::{AuthAction, Cli, Command, DaemonAction, HookAction, SessionAction, SkillAction};
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
 use pleb::extract::RevealPolicy;
-use pleb::extract::{format_page_section, InDomRescue, OutputFormat, Surface};
+use pleb::extract::{format_page_section, InDomRescue, OutputFormat};
 use pleb::fetch::{
     self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput, FetchOptions,
 };
-use pleb::policy::{RenderMode, ResourcePolicy, SourceMode, ToolPolicy};
+use pleb::policy::{RenderMode, ResourcePolicy, ToolPolicy};
 use pleb::schema::{contract_catalog, SchemaOperation};
 use pleb::search::{self, SearchOptions, SearchProviderStatus};
 use pleb::setup;
 use pleb::transport::cdp;
 use pleb::transport::cef::{self, RendererProbe};
-use pleb::transport::reveal::MAX_SCROLL_STEPS;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -48,6 +46,10 @@ impl CliError {
             block_reason: None,
             exit_code: 1,
         }
+    }
+
+    fn invalid_argument(error: ArgumentError, surface: Surface) -> Self {
+        Self::invalid_input(error.render(surface))
     }
 
     fn from_fetch(err: FetchError) -> Self {
@@ -541,43 +543,28 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         },
         Command::Fetch {
             urls,
-            no_navigate,
-            projection:
-                ProjectionArguments {
-                    format,
-                    scope,
-                    reveal,
-                    resources,
-                    tools,
-                    no_images,
-                    no_links,
-                    max_bytes,
-                    focus,
-                    sections,
-                    resource_kinds,
-                    outline,
-                    offset,
-                    metadata_only,
-                    output,
-                },
-            scroll,
-            render,
-            source,
-            stage_resources,
+            arguments,
             referer,
             raw,
             stage,
-            wait_for_selector,
-            robots,
-            no_cache,
+            output,
             concurrency,
-            expected_sha256,
             jsonl,
             storage_state,
             cookie_domain,
             output_dir,
         } => {
-            let respect_robots = robots.is_respected();
+            let validation = ValidationContext::new(&config);
+            let FetchPlan {
+                options: mut opts,
+                metadata_only,
+                passive_attach: no_navigate,
+            } = arguments
+                .validate(&validation)
+                .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+            opts.referer = referer;
+            let respect_robots = opts.respect_robots;
+            let render = opts.render;
             if storage_state.is_some() != cookie_domain.is_some() {
                 return Err(CliError::invalid_input(
                     "--storage-state and --cookie-domain must be provided together",
@@ -605,14 +592,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             let batch_mode = !no_navigate && (is_stdin || urls.len() > 1);
-            let expected_sha256 = expected_sha256
-                .as_deref()
-                .map(fetch::normalize_sha256_hex)
-                .transpose()
-                .map_err(CliError::invalid_input)?;
-            if expected_sha256.is_some() && (stage || raw || batch_mode) {
+            if opts.expected_sha256.is_some() && batch_mode {
                 return Err(CliError::invalid_input(
-                    "--expect-sha256 cannot be combined with --stage, --raw, or batch mode",
+                    "--expect-sha256 cannot be combined with batch mode",
                 ));
             }
             let is_authenticated = storage_state.is_some();
@@ -638,105 +620,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         fetch::parse_http_url(raw_expected).map_err(CliError::from_fetch)?;
                     expected_attach_origin = Some(parsed.to_string());
                 }
-                if render != RenderMode::Cdp {
-                    return Err(CliError::invalid_input(
-                        "--no-navigate requires --render cdp",
-                    ));
-                }
-                if config.proxy.is_some() {
-                    return Err(CliError::invalid_input(
-                        "--no-navigate cannot be combined with --proxy",
-                    ));
-                }
-                let Some(cdp_raw) = config.cdp_url.as_deref() else {
-                    return Err(CliError::invalid_input(
-                        "--no-navigate requires --cdp-url or PLEB_CDP_URL pointing to ws://<loopback>/devtools/page/<id>",
-                    ));
-                };
-                if let Err(err) = pleb::transport::cdp::validate_loopback_page_cdp_url(cdp_raw) {
-                    return Err(CliError::invalid_input(err.to_string()));
-                }
-                if stage
-                    || raw
-                    || source == SourceMode::Negotiate
-                    || respect_robots
-                    || !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest)
-                    || !stage_resources.is_empty()
-                {
-                    return Err(CliError::invalid_input(
-                        "--no-navigate forbids --stage, --raw, --source negotiate, --robots respect, --stage-resources, and network --resources modes",
-                    ));
-                }
-            }
-
-            if scroll > MAX_SCROLL_STEPS {
-                return Err(CliError::invalid_input(format!(
-                    "--scroll exceeds maximum {MAX_SCROLL_STEPS} steps"
-                )));
-            }
-            if scroll > 0 && no_navigate {
-                return Err(CliError::invalid_input(
-                    "--no-navigate is passive and cannot be combined with --scroll",
-                ));
-            }
-            if scroll > 0 && render == RenderMode::Cronet {
-                return Err(CliError::invalid_input(
-                    "--scroll requires a browser renderer (--render cef, cdp, or auto)",
-                ));
-            }
-            if (reveal != RevealPolicy::None || scroll > 0) && (stage || raw) {
-                return Err(CliError::invalid_input(
-                    "--reveal and --scroll cannot be combined with --stage or --raw",
-                ));
             }
             if stage && batch_mode {
                 return Err(CliError::invalid_input(
                     "--stage cannot be combined with batch mode",
                 ));
             }
-            if stage && raw {
+            if raw && (json || batch_mode) {
                 return Err(CliError::invalid_input(
-                    "--stage cannot be combined with --raw",
+                    "--raw cannot be combined with batch mode or --json",
                 ));
             }
-            if tools == ToolPolicy::Manifest && (stage || raw) {
-                return Err(CliError::invalid_input(
-                    "--tools manifest cannot be combined with --stage or --raw",
-                ));
-            }
-            if format == OutputFormat::Axtree {
-                if stage {
-                    return Err(CliError::invalid_input(
-                        "--format axtree cannot be combined with --stage",
-                    ));
-                }
-                if matches!(render, RenderMode::Cronet | RenderMode::Cef) {
-                    return Err(CliError::invalid_input(
-                        "--format axtree requires CDP rendering (cannot use --render cronet or --render cef)",
-                    ));
-                }
-                if config.cdp_url.is_none() {
-                    return Err(CliError::invalid_input(
-                        "--format axtree requires --cdp-url or PLEB_CDP_URL",
-                    ));
-                }
-            }
-            let focus = normalize_optional_query(focus);
-            if raw
-                && (json
-                    || jsonl
-                    || metadata_only
-                    || batch_mode
-                    || focus.is_some()
-                    || !sections.is_empty()
-                    || outline
-                    || offset > 0)
-            {
-                return Err(CliError::invalid_input(
-                    "--raw cannot be combined with batch mode, --json, --jsonl, --metadata-only, --focus, --section, --outline, or --offset",
-                ));
-            }
-            validate_projection_flags(format, &focus, &sections, outline, offset, stage)?;
             if batch_mode && output.is_some() {
                 return Err(CliError::invalid_input(
                     "--output cannot be combined with batch mode",
@@ -748,21 +642,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
 
-            let stage_resources: Vec<String> = stage_resources
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
             if is_authenticated {
+                let format = opts.extract.format;
                 if render == RenderMode::Cef {
                     return Err(CliError::invalid_input(
                         "--storage-state cannot be combined with --render cef",
-                    ));
-                }
-                if no_navigate {
-                    return Err(CliError::invalid_input(
-                        "--storage-state cannot be combined with --no-navigate",
                     ));
                 }
                 if render == RenderMode::Cdp && (raw || stage) {
@@ -770,9 +654,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         "--storage-state cannot combine --render cdp with --raw or --stage",
                     ));
                 }
-                let requires_cdp = scroll > 0
-                    || (reveal != RevealPolicy::None && render != RenderMode::Cronet)
-                    || wait_for_selector.is_some()
+                let requires_cdp = opts.scroll_steps > 0
+                    || (opts.extract.reveal != RevealPolicy::None && render != RenderMode::Cronet)
+                    || opts.wait_for_selector.is_some()
                     || format == OutputFormat::Axtree;
                 if requires_cdp && render != RenderMode::Cdp {
                     return Err(CliError::invalid_input(
@@ -789,8 +673,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         .map_err(|e| CliError::invalid_input(e.to_string()))?;
                 }
                 let writes_staged = stage
-                    || !stage_resources.is_empty()
-                    || matches!(resources, ResourcePolicy::Diagrams | ResourcePolicy::All);
+                    || !opts.stage_resources.is_empty()
+                    || matches!(
+                        opts.resources,
+                        ResourcePolicy::Diagrams | ResourcePolicy::All
+                    );
                 if writes_staged && output_dir.is_none() {
                     return Err(CliError::invalid_input(
                         "authenticated staging (--stage, --stage-resources, --resources diagrams|all) requires an explicit private --output-dir <DIR>",
@@ -832,9 +719,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             if stage {
                 let url = &target_urls[0];
-                let res = fetch::fetch_staged_asset(&ctx, url, referer.as_deref(), respect_robots)
-                    .await
-                    .map_err(CliError::from_fetch)?;
+                let res =
+                    fetch::fetch_staged_asset(&ctx, url, opts.referer.as_deref(), respect_robots)
+                        .await
+                        .map_err(CliError::from_fetch)?;
                 if json {
                     print_json(&res)?;
                 } else {
@@ -869,34 +757,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-
-            let opts = FetchOptions {
-                extract: pleb::extract::ExtractOptions {
-                    format,
-                    scope,
-                    reveal,
-                    include_images: !no_images,
-                    include_links: !no_links,
-                    max_bytes,
-                    focus,
-                    sections,
-                    resource_kinds,
-                    outline,
-                    offset,
-                },
-                render,
-                scroll_steps: scroll,
-                source,
-                resources,
-                tools,
-                stage_resources,
-                referer,
-                wait_for_selector,
-                respect_robots,
-                no_cache,
-                public_only: false,
-                expected_sha256,
-            };
 
             if !batch_mode {
                 let (display_url, target) = if no_navigate {
@@ -987,6 +847,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            let concurrency = concurrency.as_usize();
             let batch_opts = BatchFetchOptions {
                 fetch: opts,
                 concurrency,
@@ -1069,26 +930,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
         Command::Extract {
             input,
-            url,
-            content_type,
-            projection:
-                ProjectionArguments {
-                    format,
-                    scope,
-                    reveal,
-                    resources,
-                    tools,
-                    no_images,
-                    no_links,
-                    max_bytes,
-                    focus,
-                    sections,
-                    resource_kinds,
-                    outline,
-                    offset,
-                    metadata_only,
-                    output,
-                },
+            arguments,
+            output,
             max_input_bytes,
         } => {
             if config.max_response_bytes.is_some() {
@@ -1096,29 +939,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "use --max-input-bytes with 'pleb extract' instead of --max-response-bytes",
                 ));
             }
-            if metadata_only && !json {
+            let plan = arguments
+                .validate()
+                .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
+            if plan.metadata_only && !json {
                 return Err(CliError::invalid_input("--metadata-only requires --json"));
-            }
-            if format == OutputFormat::Axtree {
-                return Err(CliError::invalid_input(
-                    "offline extract supports only --format markdown, text, or html",
-                ));
-            }
-            if !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest) {
-                return Err(CliError::invalid_input(
-                    "offline extract supports only --resources none or manifest",
-                ));
             }
             if max_input_bytes == 0 || max_input_bytes.checked_add(1).is_none() {
                 return Err(CliError::invalid_input(
                     "--max-input-bytes must be a positive integer below usize::MAX",
                 ));
             }
-            let focus = normalize_optional_query(focus);
-            validate_projection_flags(format, &focus, &sections, outline, offset, false)?;
-
-            let parsed_url = fetch::offline_base_url(url.as_deref())
-                .map_err(|e| CliError::runtime("invalid_url", e))?;
+            let parsed_url = plan.base_url();
             let read_limit = max_input_bytes.checked_add(1).expect("checked above");
             let raw_bytes = match input.as_deref() {
                 None => read_bounded_stdin(read_limit)?,
@@ -1145,33 +977,22 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .and_then(|p| (p != Path::new("-")).then(|| p.extension().and_then(|e| e.to_str())))
                 .flatten()
                 .map(|s| s.to_ascii_lowercase());
-            let initial_content_type = content_type.unwrap_or_else(|| {
+            let initial_content_type = plan.content_type.clone().unwrap_or_else(|| {
                 fetch::infer_offline_content_type(input_ext.as_deref(), parsed_url.path())
                     .to_string()
             });
 
             let start = std::time::Instant::now();
-            let extract_opts = pleb::extract::ExtractOptions {
-                format,
-                scope,
-                reveal,
-                include_images: !no_images,
-                include_links: !no_links,
-                max_bytes,
-                focus,
-                sections,
-                resource_kinds,
-                outline,
-                offset,
-            };
+            let extract_opts = &plan.options;
+            let metadata_only = plan.metadata_only;
 
             let offline = fetch::extract_offline_bytes(
                 &raw_bytes,
                 &parsed_url,
                 initial_content_type,
-                &extract_opts,
-                resources == ResourcePolicy::Manifest,
-                tools == ToolPolicy::Manifest,
+                extract_opts,
+                plan.resource_manifest,
+                plan.tool_manifest,
                 config.pdf_worker_executable.as_deref(),
             )
             .await
@@ -1195,7 +1016,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             if json {
                 let payload = ExtractOutput {
-                    url: url.is_some().then_some(parsed_url.as_str()),
+                    url: plan.url.as_ref().map(url::Url::as_str),
                     content_type: &content_type,
                     title: doc.title.as_deref(),
                     content: (!metadata_only).then_some(doc.content.as_str()),
@@ -1231,14 +1052,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     ) {
                         eprintln!("{cue}");
                     }
-                    if resources == ResourcePolicy::None {
+                    if !plan.resource_manifest {
                         if let Some(cue) =
                             fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
                         {
                             eprintln!("{cue}");
                         }
                     }
-                    if tools == ToolPolicy::None {
+                    if !plan.tool_manifest {
                         if let Some(cue) =
                             pleb::extract::format_webmcp_cue(&doc.tools, Surface::CliExtract)
                         {
@@ -1247,7 +1068,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     }
                     if let Some(cue) = pleb::extract::format_ui_gates_cue(
                         &doc.ui_gates,
-                        InDomRescue::for_document(format, scope, false),
+                        InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
                         Surface::CliExtract,
                     ) {
                         eprintln!("{cue}");
@@ -2109,25 +1930,6 @@ fn resolve_skill_install_targets(dir: Option<PathBuf>) -> Result<Vec<PathBuf>, C
 
 fn normalize_optional_query(val: Option<String>) -> Option<String> {
     val.map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
-}
-
-fn validate_projection_flags(
-    format: OutputFormat,
-    focus: &Option<String>,
-    sections: &[String],
-    outline: bool,
-    offset: usize,
-    stage: bool,
-) -> Result<(), CliError> {
-    pleb::extract::validate_projection_options(
-        format,
-        focus.is_some(),
-        sections,
-        outline,
-        offset,
-        stage,
-    )
-    .map_err(CliError::invalid_input)
 }
 
 fn read_bounded_stdin(read_limit: usize) -> Result<Vec<u8>, CliError> {

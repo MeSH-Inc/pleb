@@ -45,6 +45,26 @@ pub enum ResourcePolicy {
     All,
 }
 
+/// Resource descriptor listing of offline extraction, which cannot fetch resources.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceListing {
+    #[default]
+    None,
+    Manifest,
+}
+
 /// WebMCP tool indexing policy.
 #[derive(
     Debug,

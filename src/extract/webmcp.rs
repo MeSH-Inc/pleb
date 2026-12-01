@@ -726,25 +726,25 @@ pub fn format_webmcp_manifest_markdown(tools: &[WebMcpToolDescriptor]) -> String
 /// Formats the `Tools:` cue line with an action spelled for `surface`.
 pub fn format_webmcp_cue(
     tools: &[WebMcpToolDescriptor],
-    surface: super::Surface,
+    surface: crate::arguments::Surface,
 ) -> Option<String> {
     format_webmcp_cue_with_details(tools, surface, true)
 }
 
 pub fn format_webmcp_cue_with_details(
     tools: &[WebMcpToolDescriptor],
-    surface: super::Surface,
+    surface: crate::arguments::Surface,
     include_details: bool,
 ) -> Option<String> {
     if tools.is_empty() {
         return None;
     }
     let hint = match surface {
-        super::Surface::McpFetch | super::Surface::McpExtract => {
-            format!("pass {}", surface.param("tools", "manifest"))
+        crate::arguments::Surface::McpFetch | crate::arguments::Surface::McpExtract => {
+            format!("pass {}", surface.setting("tools", "manifest"))
         }
-        super::Surface::CliFetch | super::Surface::CliExtract => {
-            format!("pass {} or --json", surface.param("tools", "manifest"))
+        crate::arguments::Surface::CliFetch | crate::arguments::Surface::CliExtract => {
+            format!("pass {} or --json", surface.setting("tools", "manifest"))
         }
     };
     let noun = if tools.len() == 1 { "tool" } else { "tools" };

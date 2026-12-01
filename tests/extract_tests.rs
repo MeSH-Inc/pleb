@@ -1844,9 +1844,8 @@ fn adversarial_canary_inverse_false_positives_preserve_valid_content() {
 
 #[test]
 fn webmcp_declarative_forms_extract_schemas_prune_chrome_and_preserve_normal_forms() {
-    use pleb::extract::{
-        format_webmcp_cue, format_webmcp_manifest_markdown, Surface, WebMcpToolSource,
-    };
+    use pleb::arguments::Surface;
+    use pleb::extract::{format_webmcp_cue, format_webmcp_manifest_markdown, WebMcpToolSource};
     use serde_json::json;
 
     let html = r#"<!doctype html>
@@ -2628,7 +2627,7 @@ fn webmcp_and_axtree_boundary_and_counterexample_guards() {
     assert_eq!(merged[0].source, WebMcpToolSource::Declarative);
     assert_eq!(merged[0].description, "Valid declarative");
 
-    let cue = format_webmcp_cue(&adv_doc.tools, pleb::extract::Surface::CliFetch).unwrap();
+    let cue = format_webmcp_cue(&adv_doc.tools, pleb::arguments::Surface::CliFetch).unwrap();
     assert!(cue.contains("+24 more"), "unexpected cue: {cue}");
 
     // 5. `format_axtree_from_cdp_json`: deep tree (> 512 depth) terminates cleanly, bidi controls stripped,
@@ -2719,8 +2718,9 @@ fn concealed_channel_stripping_preserves_benign_styles_webmcp_and_full_mode() {
 
 #[test]
 fn ui_gate_cues_name_parameters_of_the_reading_surface() {
+    use pleb::arguments::Surface;
     use pleb::extract::{
-        format_ui_gates_cue, InDomRescue, Surface, UiGateDescriptor, UiGateKind, UiGatePresence,
+        format_ui_gates_cue, InDomRescue, UiGateDescriptor, UiGateKind, UiGatePresence,
     };
     let gate = |kind, presence| UiGateDescriptor {
         identifier: "g_00000000".to_string(),
@@ -4410,7 +4410,8 @@ fn multi_entry_feed_excerpt_handles_leading_code_fence_and_trailing_heading() {
 
 #[test]
 fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_docs() {
-    use pleb::extract::{extract_outline, format_sections_cue, Surface, SECTIONS_CUE_MIN_BYTES};
+    use pleb::arguments::Surface;
+    use pleb::extract::{extract_outline, format_sections_cue, SECTIONS_CUE_MIN_BYTES};
 
     let filler = "Detailed reference paragraph explaining protocol behavior. ".repeat(140);
     let md = format!(
@@ -4447,7 +4448,8 @@ fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_d
 
 #[test]
 fn markdown_projections_share_setext_and_atx_heading_boundaries() {
-    use pleb::extract::{extract_outline, format_sections_cue, Surface};
+    use pleb::arguments::Surface;
+    use pleb::extract::{extract_outline, format_sections_cue};
 
     let filler = "A paragraph with enough text to trigger a sections cue. ".repeat(240);
     let markdown = format!(
@@ -4524,7 +4526,8 @@ fn setext_scanner_rejects_non_heading_blocks() {
 
 #[test]
 fn truncated_markdown_retains_whole_document_sections_cue() {
-    use pleb::extract::{format_sections_cue, Surface, SECTIONS_CUE_MIN_BYTES};
+    use pleb::arguments::Surface;
+    use pleb::extract::{format_sections_cue, SECTIONS_CUE_MIN_BYTES};
 
     let filler = "Details about the document. ".repeat(500);
     let markdown = format!("# Guide\n\n{filler}\n\n## Setup\n\nInstall.\n\n## Usage\n\nRun.");
@@ -5007,23 +5010,6 @@ fn multi_section_projection_deduplicates_and_accounts_for_delivered_source() {
     assert_eq!(cut.section_matches[0].content_bytes, 0);
     assert_eq!(cut.section_matches[1].content_bytes, 1);
     assert!(!cut.section_matches[5].matched && !cut.section_matches[5].truncated);
-
-    options.offset = 1;
-    assert!(extract(&options)
-        .unwrap_err()
-        .to_string()
-        .contains("offset"));
-    options.offset = 0;
-    options.sections = vec![" \t ".into()];
-    assert!(extract(&options)
-        .unwrap_err()
-        .to_string()
-        .contains("whitespace-only"));
-    options.sections = vec!["Auth".into(); pleb::extract::MAX_SECTION_SELECTORS + 1];
-    assert!(extract(&options)
-        .unwrap_err()
-        .to_string()
-        .contains("at most 16"));
 }
 
 #[test]
@@ -5230,23 +5216,25 @@ fn openapi_clipping_marks_only_the_affected_section() {
 }
 
 #[test]
-fn raw_code_and_finalization_reject_seventeen_selectors() {
-    let options = ExtractOptions {
-        sections: vec!["Private heading".into(); 17],
-        ..Default::default()
+fn extract_arguments_reject_selection_conflicts_before_extraction() {
+    use pleb::arguments::extract::ExtractArguments;
+    use pleb::arguments::Surface;
+    let reject = |arguments: serde_json::Value| {
+        ExtractArguments::from_map(arguments.as_object().unwrap())
+            .and_then(ExtractArguments::validate)
+            .unwrap_err()
+            .render(Surface::McpExtract)
     };
-    let url = Url::parse("https://example.com/code.md").unwrap();
-    let mut document = extract_document(
-        "# Private heading",
-        &url,
-        Some("text/markdown"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    let error = finalize_extracted_document(&mut document, &options, false, false).unwrap_err();
-    assert!(error.to_string().contains("at most 16 section selectors"));
-    assert_eq!(document.content, "# Private heading");
-    let error =
-        wrap_raw_code_document("main.rs", "fn main() {}", Some("rust"), &options).unwrap_err();
-    assert!(error.to_string().contains("at most 16 section selectors"));
+    assert_eq!(
+        reject(serde_json::json!({"sections": ["Auth", "Setup"], "offset": 1})),
+        "'offset' cannot be combined with more than one of 'sections'"
+    );
+    assert_eq!(
+        reject(serde_json::json!({"sections": [" \t "]})),
+        "invalid 'sections[0]': must not be blank"
+    );
+    assert_eq!(
+        reject(serde_json::json!({"sections": vec!["Auth"; 17]})),
+        "'sections' accepts at most 16 selectors"
+    );
 }

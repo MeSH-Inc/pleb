@@ -410,7 +410,7 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
         ),
         (
             vec!["--json", "extract", "--url", "ftp://docs.example.com/file"],
-            "invalid_url",
+            "invalid_input",
         ),
         (
             vec![
@@ -419,7 +419,7 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
                 "--url",
                 "https://user:pw@docs.example.com/",
             ],
-            "invalid_url",
+            "invalid_input",
         ),
     ] {
         let out = run_with_stdin(&args, TABBED_HTML.as_bytes(), unwritable_home);

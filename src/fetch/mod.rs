@@ -205,7 +205,7 @@ pub struct FetchOptions {
     pub scroll_steps: usize,
     pub no_cache: bool,
     pub public_only: bool,
-    pub expected_sha256: Option<String>,
+    pub expected_sha256: Option<crate::arguments::Sha256Digest>,
 }
 
 impl Default for FetchOptions {
@@ -271,20 +271,6 @@ fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolves the optional base URL of offline extraction: a credential-free http/https URL,
-/// or the no-base sentinel that leaves relative links unexpanded when none is given.
-pub fn offline_base_url(raw: Option<&str>) -> std::result::Result<url::Url, String> {
-    let Some(raw) = raw else {
-        return Ok(url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
-            .expect("static offline sentinel URL is valid"));
-    };
-    let parsed = parse_http_url(raw).map_err(|e| format!("invalid 'url': {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("'url' must not contain userinfo credentials".to_string());
-    }
-    Ok(parsed)
-}
-
 /// Infer an offline extraction MIME type from a lowercase file extension or URL path.
 pub fn infer_offline_content_type(ext: Option<&str>, url_path: &str) -> &'static str {
     if let Some(mime) = ext.and_then(mime_for_known_extension) {
@@ -326,9 +312,10 @@ pub async fn extract_offline_bytes(
     include_tool_manifest: bool,
     pdf_worker_executable: Option<&std::path::Path>,
 ) -> std::result::Result<OfflineExtractResult, OfflineExtractError> {
-    extract_opts
-        .validate_projection(false)
-        .map_err(|message| OfflineExtractError::Extract(anyhow::Error::msg(message)))?;
+    debug_assert!(
+        extract_opts.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     let mut content_type = initial_content_type;
     let declared_html = matches!(
         extract::extract_mime(Some(&content_type)).as_deref(),
@@ -388,26 +375,6 @@ pub async fn extract_offline_bytes(
         content_outcome,
         acquired_sha256,
     })
-}
-
-pub fn normalize_sha256_hex(raw: &str) -> std::result::Result<String, String> {
-    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("expected SHA-256 must be exactly 64 ASCII hexadecimal digits".to_owned());
-    }
-    Ok(raw.to_ascii_lowercase())
-}
-
-pub(crate) fn validate_fetch_options(
-    options: &FetchOptions,
-) -> std::result::Result<(), FetchError> {
-    options
-        .extract
-        .validate_projection(false)
-        .map_err(|message| FetchError::InvalidInput(message.to_owned()))?;
-    if let Some(expected) = options.expected_sha256.as_deref() {
-        normalize_sha256_hex(expected).map_err(FetchError::InvalidInput)?;
-    }
-    Ok(())
 }
 
 fn acquired_digest(
@@ -599,7 +566,10 @@ pub async fn fetch_document_with_links(
     options: &FetchOptions,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    validate_fetch_options(options)?;
+    debug_assert!(
+        options.extract.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     let start = Instant::now();
     let is_axtree = options.extract.format == OutputFormat::Axtree;
     validate_axtree_prereqs(ctx, options, is_axtree)?;
@@ -925,7 +895,10 @@ pub async fn fetch_target(
     target: FetchTarget,
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
-    validate_fetch_options(options)?;
+    debug_assert!(
+        options.extract.validate_projection().is_ok(),
+        "unvalidated projection"
+    );
     let start = Instant::now();
 
     let is_axtree = options.extract.format == OutputFormat::Axtree;
@@ -1878,11 +1851,15 @@ mod tests {
             )
         };
         let wrong_digest = FetchOptions {
-            expected_sha256: Some("0".repeat(64)),
+            expected_sha256: Some("0".repeat(64).parse().unwrap()),
             ..opts.clone()
         };
         let right_digest = FetchOptions {
-            expected_sha256: Some(sha256_hex(b"# Forge source\n\nCommitted documentation.")),
+            expected_sha256: Some(
+                sha256_hex(b"# Forge source\n\nCommitted documentation.")
+                    .parse()
+                    .unwrap(),
+            ),
             ..opts.clone()
         };
         assert_eq!(
@@ -1916,7 +1893,7 @@ mod tests {
             kind: RawSourceKind::Markdown,
         };
         let original_digest = FetchOptions {
-            expected_sha256: Some(sha256_hex(b"# Original forge content")),
+            expected_sha256: Some(sha256_hex(b"# Original forge content").parse().unwrap()),
             ..opts.clone()
         };
         let fetch_replacement = || {
@@ -2138,7 +2115,7 @@ mod tests {
                 content_type: None,
             },
         ];
-        use crate::extract::Surface;
+        use crate::arguments::Surface;
         let cue = format_resource_cue(&resources, Surface::CliFetch).unwrap();
         assert_eq!(
             cue,

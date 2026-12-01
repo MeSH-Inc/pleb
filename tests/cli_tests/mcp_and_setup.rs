@@ -348,7 +348,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
                 "arguments": {
                     "url": format!("{base}/diagram-page"),
                     "render": "cronet",
-                    "stage_resources": diagram_id
+                    "stage_resources": [diagram_id]
                 }
             }
         }),
@@ -375,7 +375,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
                 "arguments": {
                     "url": format!("{base}/diagram-page"),
                     "render": "cronet",
-                    "stage_resources": "r_deadbeef"
+                    "stage_resources": ["r_deadbeef"]
                 }
             }
         }),

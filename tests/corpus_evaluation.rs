@@ -627,7 +627,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 format_ui_gates_cue(
                     &doc.ui_gates,
                     in_dom_rescue,
-                    pleb::extract::Surface::CliFetch
+                    pleb::arguments::Surface::CliFetch
                 )
                 .unwrap_or_default(),
             )

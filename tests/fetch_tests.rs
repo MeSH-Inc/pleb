@@ -4608,7 +4608,8 @@ fn projection_context(state: &TempStateDir) -> RuntimeContext {
 
 #[tokio::test]
 async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() {
-    use pleb::extract::{ResourceKind, Surface};
+    use pleb::arguments::Surface;
+    use pleb::extract::ResourceKind;
     use pleb::policy::ResourcePolicy;
     let (base, _, assets, _) = spawn_projection_server().await;
     let state = TempStateDir::new();
@@ -4742,7 +4743,7 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
         &FetchOptions {
             render: RenderMode::Cronet,
             source: SourceMode::Literal,
-            expected_sha256: Some("0".repeat(64)),
+            expected_sha256: Some("0".repeat(64).parse().unwrap()),
             ..Default::default()
         },
     )
@@ -4763,16 +4764,15 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
     let selected = |value: String| FetchOptions {
         render: RenderMode::Cronet,
         source: SourceMode::Auto,
-        expected_sha256: Some(value),
+        expected_sha256: Some(value.parse().unwrap()),
         ..Default::default()
     };
     let digest = sha256_hex(PROJECTION_HTML.as_bytes());
     let wrong = "0".repeat(64);
-    let invalid = fetch_document(&ctx, &format!("{base}/document"), &selected("é".repeat(32)))
-        .await
-        .unwrap_err();
-    assert_eq!(invalid.kind(), "invalid_input");
-    assert_eq!(total.load(Ordering::SeqCst), 0);
+    assert!("é"
+        .repeat(32)
+        .parse::<pleb::arguments::Sha256Digest>()
+        .is_err());
     let mut mismatch = selected(wrong.clone());
     mismatch.resources = ResourcePolicy::All;
     mismatch.stage_resources = vec![format!("{base}/arch.png")];
@@ -4929,11 +4929,11 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
     let old = FetchOptions {
         render: RenderMode::Cronet,
         respect_robots: false,
-        expected_sha256: Some(sha256_hex(OLD.as_bytes())),
+        expected_sha256: Some(sha256_hex(OLD.as_bytes()).parse().unwrap()),
         ..Default::default()
     };
     let new = FetchOptions {
-        expected_sha256: Some(sha256_hex(NEW.as_bytes())),
+        expected_sha256: Some(sha256_hex(NEW.as_bytes()).parse().unwrap()),
         ..old.clone()
     };
 

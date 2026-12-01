@@ -7,11 +7,12 @@ use super::{
     execute_ctx_http_get, sanitize_diagnostic_origin, stage_for_ctx, FetchError, FetchOptions,
     MAX_STAGED_ARTIFACTS, MAX_SUBRESOURCE_BYTES, MAX_TRANSCRIPT_FETCHES,
 };
+use crate::arguments::Surface;
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{
     self, ExtractOptions, ExtractionScope, OutputFormat, ResourceDescriptor, ResourceKind,
-    ResourceSalience, Surface,
+    ResourceSalience,
 };
 use crate::policy::{compute_safe_referer, is_safe_subresource_url, ResourcePolicy};
 use crate::transport::{transport_error_kind, HttpResponse, RequestHeaderOptions, SubresourceDest};
@@ -55,13 +56,13 @@ pub fn format_resource_cue_with_details(
     if parts.is_empty() {
         return None;
     }
-    let manifest = surface.param("resources", "manifest");
+    let manifest = surface.setting("resources", "manifest");
     let hint = match surface {
         Surface::CliExtract | Surface::McpExtract => format!("pass {manifest}"),
         Surface::CliFetch | Surface::McpFetch => {
             format!(
                 "pass {manifest} or {}",
-                surface.param("stage_resources", "<ids>")
+                surface.setting("stage_resources", "<ids>")
             )
         }
     };

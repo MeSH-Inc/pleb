@@ -6,8 +6,9 @@ use super::markdown::{
     truncate_markdown_with_source, FenceLine, FenceTracker,
 };
 use super::{
-    native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, SectionMatch, Surface,
+    native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, SectionMatch,
 };
+use crate::arguments::Surface;
 
 /// Default byte budget (~4,000 tokens) when `--focus` is used without explicit `--max-bytes`.
 pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
@@ -147,13 +148,13 @@ impl PreSliceSections {
     }
 
     fn format(&self, surface: Surface) -> String {
-        let focus_arg = surface.param("focus", "<query>");
+        let focus_arg = surface.setting("focus", "<query>");
         let (section_arg, outline_arg) = match surface {
             Surface::McpFetch | Surface::McpExtract => {
                 (r#"sections=["<heading>"]"#.to_string(), "outline=true")
             }
             Surface::CliFetch | Surface::CliExtract => {
-                (surface.param("section", "<heading>"), "--outline")
+                (surface.setting("sections", "<heading>"), "--outline")
             }
         };
         format!(

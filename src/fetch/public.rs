@@ -27,15 +27,11 @@ pub enum PublicRequestError {
         "'{parameter}' targets a local or private host, which is disallowed for public requests"
     )]
     PrivateHost { parameter: String },
-    #[error(transparent)]
-    InvalidOptions(#[from] FetchError),
     #[error("public requests forbid format='axtree'")]
     OutputFormat,
     #[error("public requests require render='auto' or 'cronet'")]
     RenderMode,
-    #[error(
-        "public requests forbid browser actions ('reveal', 'scroll', and 'wait_for_selector')"
-    )]
+    #[error("public requests forbid browser actions ('scroll' and 'wait_for_selector')")]
     BrowserAction,
     #[error("public requests permit only resources='none' or 'manifest'")]
     ResourcePolicy,
@@ -136,7 +132,10 @@ impl PublicFetchRequest {
     ) -> Result<Self, PublicRequestError> {
         let public_only = public_egress(ctx)?;
         let url = PublicUrl::parse(ctx, raw_url, parameter)?;
-        super::validate_fetch_options(&options)?;
+        debug_assert!(
+            options.extract.validate_projection().is_ok(),
+            "public requests receive validated options"
+        );
         validate_public_format(options.extract.format)?;
         if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
             return Err(PublicRequestError::RenderMode);
@@ -420,27 +419,6 @@ mod tests {
             },
             PublicRequestError::ResourceStaging,
         );
-        for options in [
-            FetchOptions {
-                extract: ExtractOptions {
-                    outline: true,
-                    focus: Some("guide".to_owned()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            FetchOptions {
-                expected_sha256: Some("invalid".to_owned()),
-                ..Default::default()
-            },
-        ] {
-            assert!(matches!(
-                PublicFetchRequest::new(&ctx, PUBLIC_URL, options, false),
-                Err(PublicRequestError::InvalidOptions(
-                    FetchError::InvalidInput(_)
-                ))
-            ));
-        }
     }
 
     #[test]

@@ -206,14 +206,14 @@ impl InDomRescue {
         }
     }
 
-    fn action(self, surface: super::Surface, reveal: &str) -> Option<String> {
+    fn action(self, surface: crate::arguments::Surface, reveal: &str) -> Option<String> {
         match self {
             Self::Unavailable => None,
-            Self::Reveal => Some(format!("pass {}", surface.param("reveal", reveal))),
+            Self::Reveal => Some(format!("pass {}", surface.setting("reveal", reveal))),
             Self::NetworkReveal => Some(format!(
                 "pass {} {}",
-                surface.param("render", "cronet"),
-                surface.param("reveal", reveal)
+                surface.setting("render", "cronet"),
+                surface.setting("reveal", reveal)
             )),
         }
     }
@@ -223,7 +223,7 @@ impl InDomRescue {
 pub fn format_ui_gates_cue(
     gates: &[UiGateDescriptor],
     in_dom_rescue: InDomRescue,
-    surface: super::Surface,
+    surface: crate::arguments::Surface,
 ) -> Option<String> {
     format_ui_gates_cue_with_details(gates, in_dom_rescue, surface, true)
 }
@@ -232,7 +232,7 @@ pub fn format_ui_gates_cue(
 pub fn format_ui_gates_cue_with_details(
     gates: &[UiGateDescriptor],
     in_dom_rescue: InDomRescue,
-    surface: super::Surface,
+    surface: crate::arguments::Surface,
     include_details: bool,
 ) -> Option<String> {
     if gates.is_empty() {
@@ -349,12 +349,16 @@ pub fn format_ui_gates_cue_with_details(
             (true, false) => surface.fetch_action("reveal", "tabs"),
             (false, true) => surface.fetch_action("reveal", "disclosures"),
             (false, false) => match surface {
-                super::Surface::CliFetch => "escalate to browser or attach via --no-navigate",
-                super::Surface::CliExtract => {
+                crate::arguments::Surface::CliFetch => {
+                    "escalate to browser or attach via --no-navigate"
+                }
+                crate::arguments::Surface::CliExtract => {
                     "escalate to browser or attach via pleb fetch --no-navigate"
                 }
-                super::Surface::McpFetch => "escalate to browser or attach via no_navigate=true",
-                super::Surface::McpExtract => {
+                crate::arguments::Surface::McpFetch => {
+                    "escalate to browser or attach via no_navigate=true"
+                }
+                crate::arguments::Surface::McpExtract => {
                     "escalate to browser or attach via pleb_fetch no_navigate=true"
                 }
             }
@@ -362,7 +366,7 @@ pub fn format_ui_gates_cue_with_details(
         })
     } else if matches!(
         surface,
-        super::Surface::McpFetch | super::Surface::McpExtract
+        crate::arguments::Surface::McpFetch | crate::arguments::Surface::McpExtract
     ) {
         None
     } else {

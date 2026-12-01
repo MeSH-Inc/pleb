@@ -5,9 +5,14 @@
 //! each operation's validator owns every rule both interfaces share
 //! (`docs/16-typed-option-contract.md`).
 
+pub mod document;
+pub mod extract;
+pub mod fetch;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use schemars::generate::SchemaSettings;
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -36,39 +41,100 @@ pub type ScrollSteps = Bounded<0, 20, 0>;
 pub type BatchConcurrency = Bounded<1, 16, 4>;
 /// Positive byte budget.
 pub type ByteCount = Bounded<1, { u64::MAX }>;
+/// Byte offset into extracted content.
+pub type ByteOffset = Bounded<0, { u64::MAX }>;
 
-/// How an interface spells parameter names in messages.
+/// The request interface that reads a message or cue, so every hint names an argument its
+/// reader can actually pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interface {
-    /// Command-line flags such as `--max-bytes`.
-    CommandLine,
-    /// MCP tool arguments such as `max_bytes`.
-    Mcp,
+pub enum Surface {
+    /// `pleb fetch` command-line flags.
+    CliFetch,
+    /// `pleb extract` command-line flags; network actions point at `pleb fetch`.
+    CliExtract,
+    /// `pleb_fetch` MCP tool arguments.
+    McpFetch,
+    /// `pleb_extract` MCP tool arguments.
+    McpExtract,
 }
 
-impl Interface {
-    /// Spells parameter `name` (snake_case).
-    pub fn parameter(self, name: &str) -> String {
+impl Surface {
+    /// Name of the MCP tool, or of the `pleb` subcommand for command-line surfaces.
+    pub const fn operation(self) -> &'static str {
         match self {
-            Self::CommandLine => format!("--{}", name.replace('_', "-")),
-            Self::Mcp => format!("'{name}'"),
+            Self::CliFetch => "fetch",
+            Self::CliExtract => "extract",
+            Self::McpFetch => "pleb_fetch",
+            Self::McpExtract => "pleb_extract",
         }
     }
 
-    /// Spells parameter `name` (snake_case) set to `value`.
-    pub fn setting(self, name: &str, value: &str) -> String {
-        match self {
-            Self::CommandLine => format!("--{} {value}", name.replace('_', "-")),
-            Self::Mcp => format!("{name}=\"{value}\""),
+    const fn is_command_line(self) -> bool {
+        matches!(self, Self::CliFetch | Self::CliExtract)
+    }
+
+    /// Spells parameter `name` (the snake_case field identifier), as `--max-bytes` or `'max_bytes'`.
+    pub fn parameter(self, name: &str) -> String {
+        if self.is_command_line() {
+            command_line_flag(self.operation(), name)
+        } else {
+            format!("'{name}'")
         }
+    }
+
+    /// Spells parameter `name` set to `value`, as `--render cronet` or `render="cronet"`.
+    pub fn setting(self, name: &str, value: &str) -> String {
+        if self.is_command_line() {
+            format!("{} {value}", command_line_flag(self.operation(), name))
+        } else {
+            format!("{name}=\"{value}\"")
+        }
+    }
+
+    /// Spells an action that needs network acquisition, which offline extraction cannot do.
+    pub fn fetch_action(self, name: &str, value: &str) -> String {
+        match self {
+            Self::CliExtract => format!(
+                "re-fetch with pleb fetch {}",
+                Self::CliFetch.setting(name, value)
+            ),
+            Self::McpExtract => format!(
+                "re-fetch with pleb_fetch {}",
+                Self::McpFetch.setting(name, value)
+            ),
+            Self::CliFetch | Self::McpFetch => format!("pass {}", self.setting(name, value)),
+        }
+    }
+}
+
+/// The long flag that `pleb <command>` declares for field `name`, read from the clap
+/// definition so renamed flags such as `--section` (field `sections`) spell correctly.
+fn command_line_flag(command: &str, name: &str) -> String {
+    static COMMAND: OnceLock<clap::Command> = OnceLock::new();
+    let long = COMMAND
+        .get_or_init(<crate::cli::Cli as clap::CommandFactory>::command)
+        .find_subcommand(command)
+        .and_then(|command| {
+            command
+                .get_arguments()
+                .find(|argument| argument.get_id() == name)
+        })
+        .and_then(clap::Arg::get_long);
+    debug_assert!(
+        long.is_some(),
+        "pleb {command} declares no flag for '{name}'"
+    );
+    match long {
+        Some(long) => format!("--{long}"),
+        None => format!("--{}", name.replace('_', "-")),
     }
 }
 
 /// A parameter mentioned by an [`ArgumentError`], optionally with the value that triggered it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parameter {
     name: &'static str,
-    value: Option<&'static str>,
+    value: Option<Cow<'static, str>>,
 }
 
 impl Parameter {
@@ -76,33 +142,43 @@ impl Parameter {
         Self { name, value: None }
     }
 
-    pub const fn set_to(name: &'static str, value: &'static str) -> Self {
+    pub fn set_to(name: &'static str, value: impl Into<Cow<'static, str>>) -> Self {
         Self {
             name,
-            value: Some(value),
+            value: Some(value.into()),
         }
     }
 
-    fn render(self, interface: Interface) -> String {
-        match self.value {
-            Some(value) => interface.setting(self.name, value),
-            None => interface.parameter(self.name),
+    /// `name` set to the canonical spelling of enum `value`.
+    pub fn set_to_variant(name: &'static str, value: impl clap::ValueEnum) -> Self {
+        let value = value
+            .to_possible_value()
+            .expect("option enum variants are visible");
+        Self::set_to(name, value.get_name().to_owned())
+    }
+
+    fn render(&self, surface: Surface) -> String {
+        match &self.value {
+            Some(value) => surface.setting(self.name, value),
+            None => surface.parameter(self.name),
         }
     }
 }
 
-/// An argument rejected before any work starts; rendered in the caller's interface spelling.
+/// An argument rejected before any work starts; rendered in the caller's surface spelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArgumentError {
     /// A value failed to parse; `path` is a JSON path such as `requests[3].max_bytes`.
     Invalid { path: String, message: String },
-    /// An argument the tool does not define.
-    Unknown { name: String, tool: &'static str },
+    /// An argument the tool does not define; `name` may be indexed, as `requests[3].proxy`.
+    Unknown { name: String },
     /// A cross-field rule; `template` refers to `parameters` as `{0}`, `{1}`, and so on.
     Rule {
         template: &'static str,
         parameters: Vec<Parameter>,
     },
+    /// A rule broken by one element of an argument list, such as `requests[3]`.
+    Element { path: String, error: Box<Self> },
 }
 
 impl ArgumentError {
@@ -113,39 +189,45 @@ impl ArgumentError {
         }
     }
 
-    /// Prefixes the path of an invalid value, as for `requests[3]`.
-    pub fn within(self, prefix: &str) -> Self {
+    /// Places the error inside list element `path`, as `requests[3]`.
+    pub fn within(self, path: &str) -> Self {
         match self {
-            Self::Invalid { path, message } => Self::Invalid {
-                path: format!("{prefix}.{path}"),
+            Self::Invalid {
+                path: inner,
+                message,
+            } => Self::Invalid {
+                path: join_path(path, &inner),
                 message,
             },
-            other => other,
+            Self::Unknown { name } => Self::Unknown {
+                name: join_path(path, &name),
+            },
+            rule => Self::Element {
+                path: path.to_owned(),
+                error: Box::new(rule),
+            },
         }
     }
 
-    pub fn render(&self, interface: Interface) -> String {
+    pub fn render(&self, surface: Surface) -> String {
         match self {
-            Self::Invalid { path, message } => match interface {
-                Interface::CommandLine => {
-                    format!("invalid {}: {message}", interface.parameter(path))
-                }
-                Interface::Mcp => format!("invalid '{path}': {message}"),
-            },
-            Self::Unknown { name, tool } => match interface {
-                Interface::CommandLine => {
-                    format!("unexpected argument {}", interface.parameter(name))
-                }
-                Interface::Mcp => format!("unknown argument '{name}' for {tool}"),
-            },
+            Self::Invalid { path, message } if surface.is_command_line() => {
+                format!("invalid {}: {message}", surface.parameter(path))
+            }
+            Self::Invalid { path, message } => format!("invalid '{path}': {message}"),
+            Self::Unknown { name } if surface.is_command_line() => {
+                format!("unexpected argument {}", surface.parameter(name))
+            }
+            Self::Unknown { name } => {
+                format!("unknown argument '{name}' for {}", surface.operation())
+            }
             Self::Rule {
                 template,
                 parameters,
             } => {
                 let mut message = (*template).to_owned();
                 for (index, parameter) in parameters.iter().enumerate() {
-                    message =
-                        message.replace(&format!("{{{index}}}"), &parameter.render(interface));
+                    message = message.replace(&format!("{{{index}}}"), &parameter.render(surface));
                 }
                 debug_assert!(
                     !message.contains("{0}"),
@@ -153,6 +235,58 @@ impl ArgumentError {
                 );
                 message
             }
+            Self::Element { path, error } => format!("{path}: {}", error.render(surface)),
+        }
+    }
+}
+
+fn join_path(prefix: &str, path: &str) -> String {
+    if path.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}.{path}")
+    }
+}
+
+/// Kind of the configured Chrome DevTools Protocol endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CdpEndpoint {
+    /// A loopback `ws://<host>/devtools/page/<id>` tab, the only target of passive attach.
+    LoopbackPage,
+    /// A browser-level `/devtools/browser` endpoint.
+    Browser,
+    /// Any other endpoint.
+    Other,
+}
+
+impl CdpEndpoint {
+    fn classify(url: &str) -> Self {
+        if crate::transport::cdp::validate_loopback_page_cdp_url(url).is_ok() {
+            Self::LoopbackPage
+        } else if crate::transport::cdp::validate_browser_cdp_url(url).is_ok() {
+            Self::Browser
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Runtime facts the validators need, read from a `RuntimeConfig` before any runtime starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValidationContext {
+    /// The configured CDP endpoint, if any.
+    pub cdp_endpoint: Option<CdpEndpoint>,
+    /// Whether an explicit proxy is configured.
+    pub proxy: bool,
+}
+
+impl ValidationContext {
+    pub fn new(config: &crate::context::RuntimeConfig) -> Self {
+        Self {
+            cdp_endpoint: config
+                .resolve_cdp_url()
+                .map(|url| CdpEndpoint::classify(&url)),
+            proxy: config.proxy.is_some(),
         }
     }
 }
@@ -162,35 +296,42 @@ pub fn remove_absent(arguments: &mut Map<String, Value>) {
     arguments.retain(|_, value| !(value.is_null() || value.as_array().is_some_and(Vec::is_empty)));
 }
 
-/// Rejects arguments that are not properties of the tool's input schema.
-pub fn reject_unknown(
-    arguments: &Map<String, Value>,
-    input_schema: &Value,
-    tool: &'static str,
-) -> Result<(), ArgumentError> {
-    let properties = input_schema["properties"]
-        .as_object()
-        .expect("tool input schema declares properties");
+/// Rejects arguments that are not properties of the input schema of `T`.
+pub fn reject_unknown<T: JsonSchema>(arguments: &Map<String, Value>) -> Result<(), ArgumentError> {
+    let properties = property_names::<T>();
     match arguments
         .keys()
-        .find(|name| !properties.contains_key(*name))
+        .find(|name| !properties.iter().any(|property| property == *name))
     {
-        Some(name) => Err(ArgumentError::Unknown {
-            name: name.clone(),
-            tool,
-        }),
+        Some(name) => Err(ArgumentError::Unknown { name: name.clone() }),
         None => Ok(()),
     }
+}
+
+/// Parameter names declared by the input schema of `T`, in declaration order.
+pub fn property_names<T: JsonSchema>() -> Vec<String> {
+    catalog_input_schema::<T>()["properties"]
+        .as_object()
+        .expect("argument schema declares properties")
+        .keys()
+        .cloned()
+        .collect()
 }
 
 /// Deserializes one argument group from a tool's argument object.
 ///
 /// Groups parse independently instead of through `#[serde(flatten)]`, which drops the
 /// parameter path from error messages.
-pub fn parse_group<T: DeserializeOwned>(arguments: &Value) -> Result<T, ArgumentError> {
-    serde_path_to_error::deserialize(arguments).map_err(|error| ArgumentError::Invalid {
-        path: error.path().to_string(),
-        message: error.inner().to_string(),
+pub fn parse_group<T: DeserializeOwned>(
+    arguments: &Map<String, Value>,
+) -> Result<T, ArgumentError> {
+    serde_path_to_error::deserialize(arguments).map_err(|error| {
+        let path = error.path().to_string();
+        ArgumentError::Invalid {
+            // The root of the argument object displays as ".".
+            path: if path == "." { String::new() } else { path },
+            message: error.inner().to_string(),
+        }
     })
 }
 
@@ -249,6 +390,11 @@ fn compact_schema(schema: &mut Value) {
                     object.insert("type".into(), only);
                 }
             }
+            if let Some(variants) = documented_variants(object) {
+                object.remove("oneOf");
+                object.insert("type".into(), "string".into());
+                object.insert("enum".into(), variants.into());
+            }
             if let Some(Value::String(description)) = object.get_mut("description") {
                 if let Some((summary, _)) = description.split_once("\n\n") {
                     *description = summary.to_owned();
@@ -259,6 +405,22 @@ fn compact_schema(schema: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(compact_schema),
         _ => {}
     }
+}
+
+/// The values of an enum whose variants carry doc comments, which schemars emits as a
+/// `oneOf` of string `const` schemas.
+fn documented_variants(object: &Map<String, Value>) -> Option<Vec<Value>> {
+    object
+        .get("oneOf")?
+        .as_array()?
+        .iter()
+        .map(|variant| {
+            variant
+                .get("const")
+                .filter(|value| value.is_string())
+                .cloned()
+        })
+        .collect()
 }
 
 /// Integer constrained to `MIN..=MAX` with default `DEFAULT`, parsed identically from
@@ -531,11 +693,22 @@ impl Sha256Digest {
     }
 }
 
+impl std::ops::Deref for Sha256Digest {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl FromStr for Sha256Digest {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        crate::fetch::normalize_sha256_hex(text).map(Self)
+        if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("expected a SHA-256 digest of exactly 64 hexadecimal digits".to_owned());
+        }
+        Ok(Self(text.to_ascii_lowercase()))
     }
 }
 
@@ -594,7 +767,7 @@ mod tests {
             unreachable!("arguments are an object");
         };
         remove_absent(&mut arguments);
-        parse_group(&Value::Object(arguments))
+        parse_group(&arguments)
     }
 
     #[test]
@@ -624,7 +797,7 @@ mod tests {
         assert_eq!(SampleGroup::default().limit.get(), 8);
         let error = parse(json!({"focus": "  "})).unwrap_err();
         assert_eq!(
-            error.render(Interface::Mcp),
+            error.render(Surface::McpFetch),
             "invalid 'focus': must not be blank"
         );
         let error = parse(json!({"sections": ["Setup", 7]}))
@@ -632,28 +805,32 @@ mod tests {
             .within("requests[3]");
         assert!(
             error
-                .render(Interface::Mcp)
+                .render(Surface::McpFetch)
                 .starts_with("invalid 'requests[3].sections[1]': invalid type: integer `7`"),
             "{error:?}"
         );
     }
 
     #[test]
-    fn rules_spell_parameters_in_each_interface() {
+    fn rules_spell_parameters_on_each_surface() {
         let error = ArgumentError::rule(
             "{0} cannot be combined with {1}",
             [
-                Parameter::named("no_navigate"),
+                Parameter::named("sections"),
                 Parameter::set_to("render", "cronet"),
             ],
         );
         assert_eq!(
-            error.render(Interface::CommandLine),
-            "--no-navigate cannot be combined with --render cronet"
+            error.render(Surface::CliFetch),
+            "--section cannot be combined with --render cronet"
         );
         assert_eq!(
-            error.render(Interface::Mcp),
-            "'no_navigate' cannot be combined with render=\"cronet\""
+            error.render(Surface::McpFetch),
+            "'sections' cannot be combined with render=\"cronet\""
+        );
+        assert_eq!(
+            error.within("requests[2]").render(Surface::McpFetch),
+            "requests[2]: 'sections' cannot be combined with render=\"cronet\""
         );
     }
 
