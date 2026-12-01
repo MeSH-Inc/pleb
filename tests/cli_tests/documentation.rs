@@ -68,3 +68,240 @@ fn reference_blocks_are_current() {
         "stale reference blocks in {stale:?}; run PLEB_UPDATE_REFERENCE=1 cargo test --features cronet --test cli_tests reference_blocks_are_current"
     );
 }
+
+/// Documents whose invocations are checked; generated reference blocks are skipped.
+const INVOCATION_DOCUMENTS: [&str; 5] = [
+    "skills/pleb/SKILL.md",
+    "README.md",
+    "llms.txt",
+    "README-FULL.md",
+    "llms-full.txt",
+];
+
+/// Code fragments of a Markdown document: each fenced code line and each inline code span,
+/// outside generated reference blocks.
+fn code_fragments(text: &str) -> Vec<String> {
+    let mut fragments = Vec::new();
+    let mut fenced = false;
+    let mut generated = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("<!-- pleb:reference ") {
+            generated = true;
+            continue;
+        }
+        if trimmed.starts_with(BLOCK_END) {
+            generated = false;
+            continue;
+        }
+        if generated {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            fragments.push(line.to_owned());
+        } else {
+            fragments.extend(
+                line.split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(|span| span.replace("\\|", "|")),
+            );
+        }
+    }
+    fragments
+}
+
+/// Shell words of `fragment`, with quoted words kept whole and `#` comments dropped.
+fn shell_words(fragment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for character in fragment.chars() {
+        match (quote, character) {
+            (Some(open), _) if character == open => quote = None,
+            (Some(_), _) => word.push(character),
+            (None, '"' | '\'') => quote = Some(character),
+            (None, '#') if word.is_empty() => break,
+            (None, _) if character.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, _) => word.push(character),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn is_separator(word: &str) -> bool {
+    matches!(word, "|" | "||" | "&&" | ";" | "$(")
+}
+
+/// Checks one `pleb` invocation (the words after `pleb`) against the clap definition.
+fn check_invocation(root: &clap::Command, words: &[String]) -> Result<(), String> {
+    let global = |flag: &str| {
+        root.get_arguments().any(|argument| {
+            argument.is_global_set() && argument.get_long() == Some(flag)
+                || argument.is_global_set()
+                    && flag.len() == 1
+                    && argument.get_short() == flag.chars().next()
+        })
+    };
+    let mut command = root;
+    let mut descended = false;
+    let mut words = words.iter().peekable();
+    while let Some(word) = words.next() {
+        if is_separator(word) {
+            break;
+        }
+        let word = word.trim_start_matches('[').trim_end_matches([']', ',']);
+        let flag = word
+            .strip_prefix("--")
+            .or_else(|| word.strip_prefix('-').filter(|short| short.len() == 1));
+        let Some(flag) = flag.filter(|flag| !flag.is_empty()) else {
+            if word.is_empty() || !command.has_subcommands() {
+                continue;
+            }
+            match command.find_subcommand(word) {
+                Some(subcommand) => {
+                    command = subcommand;
+                    descended = true;
+                    continue;
+                }
+                // A placeholder such as `<status|stop|run>` names no single subcommand.
+                None if word.starts_with('<') || word.contains('|') => return Ok(()),
+                None => return Err(format!("unknown subcommand '{word}'")),
+            }
+        };
+        let (flag, inline_value) = match flag.split_once('=') {
+            Some((flag, _)) => (flag, true),
+            None => (flag, false),
+        };
+        if matches!(flag, "help" | "version") {
+            continue;
+        }
+        let own = command.get_arguments().find(|argument| {
+            argument.get_long() == Some(flag)
+                || flag.len() == 1 && argument.get_short() == flag.chars().next()
+        });
+        let argument = match own {
+            Some(argument) if descended || argument.is_global_set() => argument,
+            _ if global(flag) => root
+                .get_arguments()
+                .find(|argument| {
+                    argument.get_long() == Some(flag)
+                        || flag.len() == 1 && argument.get_short() == flag.chars().next()
+                })
+                .unwrap(),
+            _ if descended => {
+                return Err(format!(
+                    "pleb {} defines no option --{flag}",
+                    command.get_name()
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "--{flag} is not global and must follow the subcommand"
+                ))
+            }
+        };
+        if !inline_value && argument.get_action().takes_values() {
+            words.next();
+        }
+    }
+    Ok(())
+}
+
+/// The `{"name": "pleb_*", "arguments": {…}}` objects anywhere inside `value`.
+fn tool_calls(value: &serde_json::Value, calls: &mut Vec<(String, serde_json::Value)>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let (Some(name), Some(arguments)) = (
+                object.get("name").and_then(serde_json::Value::as_str),
+                object.get("arguments"),
+            ) {
+                if name.starts_with("pleb_") {
+                    calls.push((name.to_owned(), arguments.clone()));
+                }
+            }
+            object.values().for_each(|value| tool_calls(value, calls));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|value| tool_calls(value, calls)),
+        _ => {}
+    }
+}
+
+/// Every documented `pleb <command> … --flag` names an option the command defines, global
+/// options alone precede the subcommand, and every documented MCP tool call passes the
+/// MCP parser.
+#[test]
+fn documented_invocations_use_existing_options() {
+    use clap::CommandFactory;
+    use pleb::arguments::{CdpEndpoint, ValidationContext};
+
+    let mut root = pleb::cli::Cli::command();
+    root.build();
+    let context = ValidationContext {
+        cdp_endpoint: Some(CdpEndpoint::LoopbackPage),
+        proxy: false,
+    };
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut problems = Vec::new();
+    let mut invocations = 0;
+    let mut calls = Vec::new();
+    for document in INVOCATION_DOCUMENTS {
+        let text = std::fs::read_to_string(base.join(document)).unwrap();
+        let fragments = code_fragments(&text);
+        for fragment in &fragments {
+            let words = shell_words(fragment);
+            for (index, word) in words.iter().enumerate() {
+                let at_command = index == 0 || is_separator(&words[index - 1]);
+                if word != "pleb" || !at_command {
+                    continue;
+                }
+                invocations += 1;
+                if let Err(problem) = check_invocation(&root, &words[index + 1..]) {
+                    problems.push(format!("{document}: `{}`: {problem}", fragment.trim()));
+                }
+            }
+        }
+        let mut document_calls = Vec::new();
+        for start in text.match_indices('{').map(|(start, _)| start) {
+            let mut stream =
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(value)) = stream.next() {
+                tool_calls(&value, &mut document_calls);
+            }
+        }
+        // Nested objects are found again from their own opening brace.
+        document_calls.dedup();
+        calls.extend(document_calls.into_iter().map(|call| (document, call)));
+    }
+    calls.sort_by(|left, right| left.1 .0.cmp(&right.1 .0).then(left.0.cmp(right.0)));
+    calls.dedup();
+    for (document, (name, arguments)) in &calls {
+        let arguments = arguments
+            .as_object()
+            .unwrap_or_else(|| panic!("{document}: {name} arguments are not an object"));
+        if let Err(error) = pleb::mcp::plan_tool_call(name, arguments, &context) {
+            problems.push(format!("{document}: {name} {arguments:?}: {error}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "stale documented options:\n{}",
+        problems.join("\n")
+    );
+    assert!(invocations >= 100, "checked only {invocations} invocations");
+    assert!(
+        !calls.is_empty(),
+        "no documented MCP tool calls were checked"
+    );
+}

@@ -791,6 +791,18 @@ MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonbla
 
 Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
+This `tools/call` request fetches two public pages, each with its own selection:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "pleb_fetch", "arguments": {
+  "requests": [
+    {"url": "https://docs.example.com/install", "sections": ["Requirements"]},
+    {"url": "https://docs.example.com/api", "outline": true}
+  ],
+  "resources": "manifest"
+}}}
+```
+
 ---
 
 ## Configuration and State Layout
