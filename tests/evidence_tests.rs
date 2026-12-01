@@ -967,6 +967,112 @@ async fn localhost_capture_never_retries_disallowed_headers_after_a_short_body()
     }
 }
 
+#[tokio::test]
+async fn localhost_capture_keeps_a_header_confirmed_challenge_after_a_short_body() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    let collection = "audit".parse().unwrap();
+    let cache_headers = "Cache-Control: public, max-age=60\r\n";
+    for (path, status, challenge, privacy) in [
+        (
+            "/cookie",
+            "403 Forbidden",
+            "CF-Mitigated: challenge",
+            "Set-Cookie: sid=1\r\n",
+        ),
+        (
+            "/public",
+            "403 Forbidden",
+            "CF-Mitigated: challenge",
+            cache_headers,
+        ),
+        (
+            "/waf",
+            "503 Service Unavailable",
+            "X-Amzn-Waf-Action: challenge",
+            cache_headers,
+        ),
+    ] {
+        let first_reply = || {
+            format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{challenge}\r\n{privacy}Content-Length: 1000\r\nConnection: close\r\n\r\nshort").into_bytes()
+        };
+        origin.serve(path, Response::html(HTML, cache_headers));
+        origin
+            .first_replies
+            .lock()
+            .unwrap()
+            .insert(path.into(), first_reply());
+        let url = origin.url(path);
+        let expected_status: u16 = status[..3].parse().unwrap();
+        let error =
+            capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
+                .await
+                .unwrap_err();
+        assert_eq!(error.kind(), "challenge", "{error}");
+        assert_eq!(error.exit_code(), 2);
+        assert!(matches!(
+            error,
+            pleb::evidence::EvidenceError::Fetch(pleb::fetch::FetchError::Challenge {
+                url: challenged_url,
+                status: challenged_status,
+                ..
+            }) if challenged_url == url && challenged_status == expected_status
+        ));
+        assert_eq!(
+            origin
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(requested, _)| requested == path)
+                .count(),
+            1,
+        );
+        assert!(!state.path().join("evidence").exists());
+
+        #[cfg(feature = "cronet")]
+        {
+            use pleb::transport::{transport_error_kind, RequestHeaderOptions, TransportErrorKind};
+            let path = format!("{path}-cronet");
+            origin.serve(&path, Response::html(HTML, cache_headers));
+            origin
+                .first_replies
+                .lock()
+                .unwrap()
+                .insert(path.clone(), first_reply());
+            let error = context
+                .client
+                .get_with_request_options(
+                    &origin.url(&path),
+                    context.config.timeout,
+                    4096,
+                    &RequestHeaderOptions {
+                        disable_redirects: true,
+                        require_public_capture_headers: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                transport_error_kind(&error),
+                Some(TransportErrorKind::ChallengeBlocked)
+            );
+            assert_eq!(
+                origin
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(requested, _)| requested == &path)
+                    .count(),
+                1,
+            );
+        }
+    }
+}
+
 #[test]
 fn offline_evidence_read_reports_invalid_citation_in_json() {
     let state = TempStateDir::new();
@@ -978,6 +1084,63 @@ fn offline_evidence_read_reports_invalid_citation_in_json() {
         1,
         "invalid_citation",
     );
+}
+
+#[test]
+fn offline_evidence_diff_reports_invalid_citation_for_either_operand() {
+    let state = TempStateDir::new();
+    let invalid = "cite:audit/ev_0123456789abcdef#doc@2..1";
+    let valid = "cite:audit/ev_0123456789abcdef#doc";
+    for (left, right) in [(invalid, valid), (valid, invalid)] {
+        error(
+            evidence(state.path(), &["diff", left, right]),
+            1,
+            "invalid_citation",
+        );
+    }
+}
+
+#[test]
+fn offline_import_rejects_html_shells_declared_as_markdown() {
+    let state = TempStateDir::new();
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain(
+            std::str::from_utf8(SHELL)
+                .unwrap()
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect();
+    for (name, bytes) in [("commented.md", SHELL), ("utf16.md", utf16.as_slice())] {
+        let path = write_input(state.path(), name, bytes);
+        error(
+            import_file(
+                state.path(),
+                "audit",
+                &path,
+                &["--content-type", "text/markdown"],
+            ),
+            1,
+            "incomplete_document",
+        );
+    }
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[test]
+fn offline_import_rejects_directory_suffixes_on_regular_files() {
+    let state = TempStateDir::new();
+    let path = write_input(state.path(), "manual.md", b"# Manual\n\nImported text.");
+    for suffix in ["/", "/."] {
+        let input = format!("{}{suffix}", path.display());
+        error(
+            import_file(state.path(), "audit", Path::new(&input), &[]),
+            1,
+            "invalid_input",
+        );
+    }
+    assert!(!state.path().join("evidence").exists());
 }
 
 #[test]

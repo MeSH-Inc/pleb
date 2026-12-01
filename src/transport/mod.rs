@@ -371,6 +371,7 @@ pub enum TransportErrorKind {
     ProtocolMismatch,
     RedirectBlocked,
     PublicCaptureDisallowed,
+    ChallengeBlocked,
     Network,
 }
 
@@ -397,6 +398,13 @@ impl TransportError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP {status} challenge: {reason}")]
+pub(crate) struct ChallengeTransportError {
+    pub(crate) status: u16,
+    pub(crate) reason: crate::policy::classify::DefinitiveChallenge,
+}
+
 pub(crate) const PUBLIC_CAPTURE_DISALLOWED: &str =
     "response hop lacks complete anonymous public cache evidence";
 
@@ -415,6 +423,9 @@ pub fn is_retryable_network_error(err: &anyhow::Error) -> bool {
 pub fn transport_error_kind(err: &anyhow::Error) -> Option<TransportErrorKind> {
     if let Some(te) = err.downcast_ref::<TransportError>() {
         return Some(te.kind);
+    }
+    if err.is::<ChallengeTransportError>() {
+        return Some(TransportErrorKind::ChallengeBlocked);
     }
     if err.is::<ResponseTooLargeError>() {
         return Some(TransportErrorKind::ResponseTooLarge);
@@ -1278,6 +1289,13 @@ async fn execute_reqwest_get(
             cache_evidence.had_set_cookie_any_hop = true;
         } else if is_cache_policy_header_name(name.as_str()) {
             cache_evidence.cache_evidence_complete = false;
+        }
+    }
+    if policy.require_public_capture_headers {
+        if let Some(reason) =
+            crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
+        {
+            return Err(ChallengeTransportError { status, reason }.into());
         }
     }
     let disallowed = policy.require_public_capture_headers

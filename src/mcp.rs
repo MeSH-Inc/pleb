@@ -1665,7 +1665,7 @@ async fn call_extract(
             .unwrap_or(&[]);
         let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
         let is_textual_with_embedded_marker = !starts_with_pdf
-            && (crate::extract::has_positive_html_prefix(bytes)
+            && (crate::extract::has_positive_html_prefix(bytes, explicit_ct.as_deref())
                 || explicit_ct
                     .as_deref()
                     .and_then(|raw| crate::extract::extract_mime(Some(raw)))
@@ -1829,13 +1829,13 @@ fn resolve_artifact_type_and_limit(
         explicit_mime.as_deref(),
         Some("text/html" | "application/xhtml+xml")
     );
-    if declared_html || crate::extract::has_positive_html_prefix(prefix) {
+    if declared_html || crate::extract::has_positive_html_prefix(prefix, explicit_ct) {
         let ct = if declared_html {
             explicit_ct
                 .unwrap_or("text/html; charset=utf-8")
                 .to_string()
         } else {
-            "text/html; charset=utf-8".to_string()
+            crate::extract::html_content_type(explicit_ct)
         };
         return (ct, crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
     }
@@ -2024,10 +2024,10 @@ fn read_confined_artifact_bytes_and_type(
         ));
     }
 
-    // Read a bounded 1024-byte prefix from the verified FD to determine exact type & limit once.
+    // Read a bounded prefix from the verified FD to determine exact type & limit once.
     let mut buf = Vec::new();
     (&mut file)
-        .take(1024)
+        .take(crate::extract::HTML_PREFIX_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
     let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);
@@ -2063,7 +2063,7 @@ fn read_confined_artifact_bytes_and_type(
         .map_err(|e| RpcError::invalid_params(format!("failed opening staged artifact: {e}")))?;
     let mut buf = Vec::new();
     (&mut file)
-        .take(1024)
+        .take(crate::extract::HTML_PREFIX_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|e| RpcError::invalid_params(format!("failed reading staged artifact: {e}")))?;
     let (effective_ct, limit) = resolve_artifact_type_and_limit(&buf, explicit_ct, ext, url_path);

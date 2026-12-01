@@ -518,6 +518,7 @@ fn output_definitions() -> Value {
             "daemon_error",
             "extract_error",
             "hook_error",
+            "interrupted",
             "io_error",
             "map_error",
             "mcp_error",
@@ -528,6 +529,7 @@ fn output_definitions() -> Value {
             "setup_error",
             "skill_error",
             "status_error",
+            "wire_limit",
         ])
         .collect::<std::collections::BTreeSet<_>>();
     let error_required = json!({

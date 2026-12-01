@@ -445,6 +445,15 @@ fn tampering_is_detected_and_blob_verification_is_optional() {
         if entry == &blob {
             assert!(store.read_citation(&handle, false).is_ok());
         }
+        if entry == &blob || entry == &metadata {
+            assert_eq!(
+                store
+                    .read_verified_blob(&name, &record.acquired_sha256)
+                    .unwrap_err()
+                    .kind(),
+                "integrity_mismatch"
+            );
+        }
         fs::write(entry, original).unwrap();
     }
     let other = path.join("external-projection");
@@ -468,6 +477,27 @@ fn tampering_is_detected_and_blob_verification_is_optional() {
     );
     fs::set_permissions(&projection, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(store.read_citation(&handle, true).is_ok());
+}
+
+#[test]
+fn writable_state_bootstrap_handles_missing_ancestors_and_rejects_leaf_symlinks() {
+    let state = StateDirectory::new();
+    let root = state.path().join("new/state");
+    crate::context::ensure_private_dir(&root).unwrap();
+    assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = state.path().join("alias");
+    symlink(&root, &alias).unwrap();
+    let alias = PathBuf::from(format!("{}/.", alias.display()));
+    assert!(crate::context::ensure_private_dir(&alias).is_err());
+    assert!(matches!(
+        EvidenceStore::new(&alias),
+        Err(EvidenceError::IntegrityMismatch(_))
+    ));
+    assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o755);
+    drop(EvidenceStore::new(&root).unwrap());
+    assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
 }
 
 #[test]
@@ -685,6 +715,130 @@ fn index_preserves_setext_boundaries_and_empty_atx_headings() {
         "Setext\ncontinuation\n======\n"
     );
     assert!(markdown[units[2].byte_start..].starts_with("#\n"));
+}
+
+#[test]
+fn inline_setext_headings_share_outline_and_evidence_boundaries() {
+    let markdown = "# First\n\n<em>Inline title</em>\n===\n\n<code>api</code>\n---\n\n<a href=\"https://example.com\">Title</a>\n===\n\nA | B\n---\n\n<DIV>Block</DIV>\n===\n\n<!-- comment -->\n===\n\n| Table cell |\n===";
+    let headings = [
+        "<em>Inline title</em>",
+        "<code>api</code>",
+        "<a href=\"https://example.com\">Title</a>",
+        "A | B",
+    ];
+    let outline = crate::extract::extract_outline(markdown);
+    let units = index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(
+        outline.content.lines().count(),
+        headings.len() + 1,
+        "{}",
+        outline.content
+    );
+    assert_eq!(units.len(), headings.len() + 1);
+    for (unit, heading) in units[1..].iter().zip(headings) {
+        assert!(markdown[unit.byte_start..unit.byte_end].starts_with(heading));
+    }
+    for title in ["Inline title", "api", "Title", "A | B"] {
+        assert!(outline.content.contains(title), "{}", outline.content);
+    }
+}
+
+#[test]
+fn legacy_mcp_access_requires_explicit_initialization_to_publish() {
+    let state = StateDirectory::new();
+    let name = CollectionName::parse("legacy").unwrap();
+    let index = state.path().join("evidence/.locks/_mcp_exposed.json");
+    let store = EvidenceStore::new(state.path()).unwrap();
+    store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::ReadWrite)
+        .unwrap();
+    // Older stores held the access value only in the collection manifest.
+    fs::remove_file(&index).unwrap();
+    drop(store);
+
+    let check_denied = || {
+        let result = ops::list_evidence_with_access(state.path(), Some(&name), McpAccess::ReadOnly);
+        assert!(matches!(result, Err(EvidenceError::AccessDenied(_))));
+    };
+    check_denied();
+    drop(EvidenceStore::new(state.path()).unwrap());
+    assert_eq!(fs::read(&index).unwrap(), b"{}");
+    check_denied();
+
+    let output = ops::init_collection(
+        state.path(),
+        &name,
+        DEFAULT_MAX_TOTAL_BYTES,
+        4,
+        McpAccess::ReadWrite,
+    )
+    .unwrap();
+    assert!(!output.created);
+    let grants: serde_json::Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+    assert_eq!(grants, serde_json::json!({"legacy": "read_write"}));
+    let reopened = EvidenceStore::open_existing(state.path()).unwrap().unwrap();
+    assert!(reopened
+        .lock_collection_with_access(&name, McpAccess::ReadWrite)
+        .is_ok());
+}
+
+#[test]
+fn schema_one_record_over_four_mib_remains_readable_and_deletable() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 2);
+    let markdown = format!("# {}\n\ntext", "a".repeat(5 * 1024 * 1024));
+    let mut record = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(b"source", &document("# Short\n\ntext")),
+        )
+        .unwrap();
+
+    // Recreate a v1 record written before heading metadata and JSON were capped.
+    let mut manifest = store.list_snapshots(&name).unwrap();
+    let entry = manifest
+        .snapshots
+        .get_mut(record.snapshot_id.as_str())
+        .unwrap();
+    record.units[0].heading = "a".repeat(5 * 1024 * 1024);
+    record.units[0].heading_path = vec![record.units[0].heading.clone()];
+    record.units[0].byte_end = markdown.len();
+    record.units[0].unit_sha256 = crate::fetch::sha256_hex(markdown.as_bytes());
+    record.unit_index_sha256 = unit_index_sha256(&record.units);
+    record.projected_sha256 = record.units[0].unit_sha256.clone();
+    record.projected_bytes = markdown.len() as u64;
+    let bytes = serde_json::to_vec(&record).unwrap();
+    assert!(bytes.len() > 4 * 1024 * 1024);
+    let snapshots = path.join("snapshots");
+    fs::write(
+        snapshots.join(format!("{}.json", record.snapshot_id)),
+        &bytes,
+    )
+    .unwrap();
+    fs::write(
+        snapshots.join(format!("{}.md", record.snapshot_id)),
+        &markdown,
+    )
+    .unwrap();
+    entry.record_sha256 = crate::fetch::sha256_hex(&bytes);
+    entry.projected_sha256 = record.projected_sha256.clone();
+    entry.bytes_on_disk = bytes.len() as u64 + record.projected_bytes;
+    manifest.total_bytes = entry.bytes_on_disk + record.source_bytes;
+    fs::write(
+        path.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .read_citation(&handle(&name, &record), true)
+            .unwrap()
+            .passage(),
+        markdown
+    );
+    store.delete_collection(&name).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]

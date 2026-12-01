@@ -162,7 +162,8 @@ pub(super) async fn check_capture_robots(
 }
 
 fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(), FetchError> {
-    let html = response.is_html() || extract::has_positive_html_prefix(&response.body);
+    let html = response.is_html()
+        || extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
     if html || matches!(response.status, 403 | 429 | 503) {
         if let ResponseClassification::Challenge { status, reason } = classify_response_with_headers(
             response.status,
@@ -185,17 +186,24 @@ fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(
 
 fn admit_capture_probe(response: &crate::transport::HttpResponse) -> Result<bool, FetchError> {
     reject_probe_challenge(response)?;
-    Ok(!extract::has_positive_html_prefix(&response.body)
-        && extract::detect_evidence_binary_content(
-            response.content_type.as_deref(),
-            &response.body,
-        )
-        .is_none())
+    Ok(
+        !extract::has_positive_html_prefix(&response.body, response.content_type.as_deref())
+            && extract::detect_evidence_binary_content(
+                response.content_type.as_deref(),
+                &response.body,
+            )
+            .is_none(),
+    )
 }
 
 fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
     error.is::<FetchError>()
-        || transport_error_kind(error) == Some(TransportErrorKind::PublicCaptureDisallowed)
+        || matches!(
+            transport_error_kind(error),
+            Some(
+                TransportErrorKind::PublicCaptureDisallowed | TransportErrorKind::ChallengeBlocked
+            )
+        )
 }
 
 fn capture_request_headers(options: &RequestHeaderOptions) -> RequestHeaderOptions {
@@ -702,6 +710,9 @@ pub(super) async fn acquire_raw_source(
                 r.cache_evidence.had_set_cookie_any_hop |= hop_set_cookie;
                 r.cache_evidence.disqualified_any_hop |= hop_disqualified;
                 r
+            }
+            Err(err) if evidence_capture && is_terminal_capture_error(&err) => {
+                return Err(map_acquisition_error(raw_str, err, max_bytes));
             }
             Err(_) => return Ok(None),
         };
@@ -1734,7 +1745,8 @@ pub(super) async fn acquire_page(
                 extract::extract_mime(content_type.as_deref()).as_deref(),
                 Some("text/html" | "application/xhtml+xml")
             );
-            let sniffed_html = extract::has_positive_html_prefix(&resp.body);
+            let sniffed_html =
+                extract::has_positive_html_prefix(&resp.body, content_type.as_deref());
             let is_html = resp.is_html() || sniffed_html;
 
             if status == 406 && effective_accept_markdown && !retried_406 {
@@ -2964,6 +2976,13 @@ pub(super) fn map_transport_error(
     err: anyhow::Error,
     max_response_bytes: usize,
 ) -> FetchError {
+    if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
+        return FetchError::Challenge {
+            url: url.to_owned(),
+            status: challenge.status,
+            reason: challenge.reason.to_string(),
+        };
+    }
     if transport_error_kind(&err) == Some(TransportErrorKind::PublicCaptureDisallowed) {
         return FetchError::InvalidInput(crate::transport::PUBLIC_CAPTURE_DISALLOWED.into());
     }

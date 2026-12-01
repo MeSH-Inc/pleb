@@ -22,6 +22,13 @@ impl Directory {
         Self::verify(file, &path.display().to_string())
     }
 
+    pub(super) fn open_or_create_state(path: &Path) -> Result<Self, EvidenceError> {
+        let name = path.display().to_string();
+        let file = anchored_file::ensure_private_directory_fd(path)
+            .map_err(|error| opening_error(&name, error))?;
+        Self::verify(file, &name)
+    }
+
     fn verify(file: File, name: &str) -> Result<Self, EvidenceError> {
         let metadata = file.metadata()?;
         // Unix directories have link counts determined by the filesystem and
@@ -52,15 +59,18 @@ impl Directory {
     }
 
     pub(super) fn open_or_create(&self, name: &str) -> Result<Self, EvidenceError> {
-        if let Some(directory) = self.open_optional(name)? {
-            return Ok(directory);
-        }
-        match self.mkdir(name) {
-            Ok(()) => self.sync()?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        self.open_required(name)
+        let directory = if let Some(directory) = self.open_optional(name)? {
+            directory
+        } else {
+            match self.mkdir(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.open_required(name)?
+        };
+        self.sync()?;
+        Ok(directory)
     }
 
     fn mkdir(&self, name: &str) -> io::Result<()> {

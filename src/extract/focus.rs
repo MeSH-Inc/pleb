@@ -783,8 +783,15 @@ fn setext_level(line: &str) -> Option<u8> {
 }
 
 fn is_setext_heading_text(line: &str) -> bool {
-    if line.trim().is_empty()
-        || line.starts_with(['>', '|', '<'])
+    let line = line.trim_end();
+    let pipe_delimited = line
+        .strip_prefix('|')
+        .or_else(|| line.strip_suffix('|'))
+        .is_some_and(|row| row.contains('|'));
+    if line.is_empty()
+        || line.starts_with('>')
+        || pipe_delimited
+        || starts_html_block(line)
         || is_empty_atx_heading(line)
         || is_thematic_break(line, false)
     {
@@ -798,6 +805,33 @@ fn is_setext_heading_text(line: &str) -> bool {
         return !after_marker.is_empty() && !after_marker.starts_with([' ', '\t']);
     }
     true
+}
+
+fn starts_html_block(line: &str) -> bool {
+    let Some(tag) = line.strip_prefix('<') else {
+        return false;
+    };
+    // CommonMark comments, declarations and processing instructions.
+    if tag.starts_with(['!', '?']) {
+        return true;
+    }
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    let name = tag
+        .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '>' | '/'))
+        .next()
+        .unwrap_or_default();
+    // CommonMark raw-text and block tags, which can interrupt a paragraph.
+    const BLOCK_TAGS: &str = concat!(
+        "address article aside base basefont blockquote body caption center col colgroup dd ",
+        "details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 ",
+        "h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav ",
+        "noframes ol optgroup option p param pre script search section style summary table ",
+        "tbody td textarea tfoot th thead title tr track ul",
+    );
+    !name.is_empty()
+        && BLOCK_TAGS
+            .split_ascii_whitespace()
+            .any(|tag| tag.eq_ignore_ascii_case(name))
 }
 
 fn split_subblocks(body: &str) -> Vec<String> {

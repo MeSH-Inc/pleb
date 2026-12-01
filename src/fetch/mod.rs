@@ -329,9 +329,9 @@ pub async fn extract_offline_bytes(
         extract::extract_mime(Some(&content_type)).as_deref(),
         Some("text/html" | "application/xhtml+xml")
     );
-    let sniffed_html = extract::has_positive_html_prefix(raw_bytes);
+    let sniffed_html = extract::has_positive_html_prefix(raw_bytes, Some(&content_type));
     if sniffed_html && !declared_html {
-        content_type = "text/html; charset=utf-8".to_string();
+        content_type = extract::html_content_type(Some(&content_type));
     }
     let acquired_sha256 = sha256_hex(raw_bytes);
 
@@ -832,6 +832,7 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
                 Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
                 Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
                 Some(TransportErrorKind::PublicCaptureDisallowed) => "public_capture_disallowed",
+                Some(TransportErrorKind::ChallengeBlocked) => "challenge",
                 Some(TransportErrorKind::Network) => "network",
                 None => "transport",
             };
@@ -1722,6 +1723,30 @@ mod tests {
     use crate::extract::{ResourceDescriptor, ResourceSalience};
     use crate::policy::{RawSourceCandidate, RawSourceKind};
     use crate::transport::TransportError;
+
+    #[test]
+    fn definitive_challenge_transport_error_is_terminal() {
+        use crate::policy::classify::classify_definitive_challenge_headers;
+        use crate::transport::{ChallengeTransportError, DiagnosticHeaders};
+
+        let mut headers = DiagnosticHeaders::default();
+        headers.capture_header("cf-mitigated", "Challenge");
+        let reason = classify_definitive_challenge_headers(403, &headers).unwrap();
+        assert!(classify_definitive_challenge_headers(200, &headers).is_none());
+        let error = anyhow::Error::new(ChallengeTransportError {
+            status: 403,
+            reason,
+        });
+        assert_eq!(
+            transport_error_kind(&error),
+            Some(TransportErrorKind::ChallengeBlocked)
+        );
+        assert!(!crate::transport::is_retryable_network_error(&error));
+        let error = super::acquire::map_transport_error("https://example.org", error, 4096);
+        assert_eq!(error.kind(), "challenge");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.block_reason(), Some(BlockReason::CloudflareChallenge));
+    }
 
     #[test]
     fn transport_error_kind_maps_directly_to_fetch_error() {

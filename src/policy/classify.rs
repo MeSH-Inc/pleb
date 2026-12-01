@@ -97,6 +97,37 @@ pub fn classify_response_with_context(
     )
 }
 
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub(crate) enum DefinitiveChallenge {
+    #[error("Cloudflare managed challenge (cf-mitigated)")]
+    Cloudflare,
+    #[error("AWS WAF challenge (x-amzn-waf-action)")]
+    AwsWaf,
+}
+
+pub(crate) fn classify_definitive_challenge_headers(
+    status: u16,
+    headers: &DiagnosticHeaders,
+) -> Option<DefinitiveChallenge> {
+    if !matches!(status, 403 | 503) {
+        return None;
+    }
+    if headers
+        .cf_mitigated
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+    {
+        return Some(DefinitiveChallenge::Cloudflare);
+    }
+    if headers.waf_action.as_deref().is_some_and(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.starts_with("aws-waf:") && (lower.contains("challenge") || lower.contains("captcha"))
+    }) {
+        return Some(DefinitiveChallenge::AwsWaf);
+    }
+    None
+}
+
 pub fn classify_response_with_headers(
     status: u16,
     is_html: bool,
@@ -106,27 +137,13 @@ pub fn classify_response_with_headers(
     headers: &DiagnosticHeaders,
     parsed: &mut Option<dom::ParsedHtml>,
 ) -> ResponseClassification {
+    if let Some(reason) = classify_definitive_challenge_headers(status, headers) {
+        return ResponseClassification::Challenge {
+            status,
+            reason: reason.to_string(),
+        };
+    }
     if status == 403 || status == 503 {
-        if headers
-            .cf_mitigated
-            .as_deref()
-            .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"))
-        {
-            return ResponseClassification::Challenge {
-                status,
-                reason: "Cloudflare managed challenge (cf-mitigated)".to_string(),
-            };
-        }
-        if headers.waf_action.as_deref().is_some_and(|v| {
-            let lower = v.to_ascii_lowercase();
-            lower.starts_with("aws-waf:")
-                && (lower.contains("challenge") || lower.contains("captcha"))
-        }) {
-            return ResponseClassification::Challenge {
-                status,
-                reason: "AWS WAF challenge (x-amzn-waf-action)".to_string(),
-            };
-        }
         let lower = body.to_ascii_lowercase();
         if let Some(reason) = detect_challenge_lower(&lower) {
             return ResponseClassification::Challenge { status, reason };

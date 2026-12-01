@@ -383,7 +383,7 @@ pub(super) fn network_recipe(
     strategy: &str,
     content_type: Option<&str>,
 ) -> ProjectionRecipe {
-    if strategy == "markdown_mirror" && !extract::has_positive_html_prefix(body) {
+    if strategy == "markdown_mirror" && !extract::has_positive_html_prefix(body, content_type) {
         return ProjectionRecipe::MarkdownMirror {
             html_final_url: final_url.to_string(),
             mirror_url: representation_url.unwrap_or(final_url.as_str()).to_owned(),
@@ -401,7 +401,8 @@ pub(crate) fn document_recipe(
     let mime = extract::extract_mime(content_type);
     if extract::is_verified_pdf_payload(content_type, format_url.path(), body) {
         ProjectionRecipe::Pdf
-    } else if extract::has_positive_html_prefix(body) || extract::is_html_content_type(content_type)
+    } else if extract::has_positive_html_prefix(body, content_type)
+        || extract::is_html_content_type(content_type)
     {
         ProjectionRecipe::Html { base_url }
     } else if crate::policy::is_markdown_content_type(content_type) {

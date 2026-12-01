@@ -2,7 +2,6 @@ mod directory;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -257,9 +256,9 @@ pub struct LockedCollection {
 }
 
 impl EvidenceStore {
-    /// Open the evidence store beneath an existing private runtime state directory.
+    /// Open the evidence store, creating private directories as needed.
     pub fn new(state_dir: &Path) -> Result<Self, EvidenceError> {
-        let state = Directory::open_state(state_dir)?;
+        let state = Directory::open_or_create_state(state_dir)?;
         let directory = state.open_or_create("evidence")?;
         let locks = directory.open_or_create(".locks")?;
         let store = Self { directory, locks };
@@ -270,15 +269,7 @@ impl EvidenceStore {
 
     fn ensure_exposure_index(&self) -> Result<(), EvidenceError> {
         if self.read_exposure_index()?.is_none() {
-            let mut exposed = ExposureIndex::new();
-            for name in collection_names(&self.directory)? {
-                let collection = self.lock_collection(&name)?;
-                let access = collection.manifest.mcp_access;
-                if access != McpAccess::None {
-                    exposed.insert(name, access);
-                }
-            }
-            self.write_exposure_index(&exposed)?;
+            self.write_exposure_index(&ExposureIndex::new())?;
         }
         Ok(())
     }
@@ -345,10 +336,12 @@ impl EvidenceStore {
         } else {
             index.insert(name.clone(), access)
         };
-        if previous.unwrap_or_default() != access {
-            self.write_exposure_index(&index)?;
+        if previous.unwrap_or_default() == access {
+            // A prior writer may have been interrupted between rename and sync.
+            self.locks.sync()
+        } else {
+            self.write_exposure_index(&index)
         }
-        Ok(())
     }
 
     fn authorize_collections(
@@ -415,6 +408,9 @@ impl EvidenceStore {
             if collection.manifest.total_bytes != verified.total_bytes {
                 collection.manifest.total_bytes = verified.total_bytes;
                 collection.write_manifest()?;
+            }
+            if mcp_access != McpAccess::None {
+                self.set_exposure(name, mcp_access)?;
             }
             return Ok((collection.manifest, false));
         }
@@ -506,15 +502,6 @@ impl EvidenceStore {
         self.commit(params, record, None, McpAccess::None, |_| Ok(()))
     }
 
-    pub(super) fn open_writable(state_dir: &Path) -> Result<Self, EvidenceError> {
-        match std::fs::DirBuilder::new().mode(0o700).create(state_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        Self::new(state_dir)
-    }
-
     pub(super) fn commit_with_initial_manifest(
         state_dir: &Path,
         initial: CollectionManifest,
@@ -552,7 +539,7 @@ impl EvidenceStore {
                 ));
             }
         }
-        Self::open_writable(state_dir)?.commit(
+        Self::new(state_dir)?.commit(
             params,
             record,
             Some(initial),
@@ -1026,15 +1013,15 @@ impl LockedCollection {
         if !valid_digest(digest) {
             return Err(EvidenceError::InvalidInput("invalid blob SHA-256".into()));
         }
-        if !self
+        let (id, entry) = self
             .manifest
             .snapshots
-            .values()
-            .any(|entry| entry.acquired_sha256 == digest)
-        {
-            return Err(EvidenceError::NotFound(digest.into()));
-        }
-        self.read_blob(digest, self.manifest.max_total_bytes)
+            .iter()
+            .find(|(_, entry)| entry.acquired_sha256 == digest)
+            .ok_or_else(|| EvidenceError::NotFound(digest.into()))?;
+        let id = SnapshotId::parse(id).map_err(|_| integrity(MANIFEST))?;
+        let record = self.read_record(&id, entry)?;
+        self.read_snapshot_blob(&record)
     }
 
     pub(super) fn read_record(
@@ -1045,7 +1032,7 @@ impl LockedCollection {
         let record_name = record_filename(snapshot_id);
         let encoded = self.snapshots.read_required(
             &record_name,
-            entry.bytes_on_disk.min(MAX_RECORD_JSON_BYTES as u64),
+            entry.bytes_on_disk.min(self.manifest.max_total_bytes),
         )?;
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
@@ -1085,15 +1072,6 @@ impl LockedCollection {
         let projection = String::from_utf8(bytes).map_err(|_| integrity(&projection_name))?;
         verify_partition(&projection, &record.units)?;
         Ok((record, projection))
-    }
-
-    fn read_blob(&self, digest: &str, max_bytes: u64) -> Result<Vec<u8>, EvidenceError> {
-        let filename = blob_filename(digest);
-        let bytes = self.blobs.read_required(&filename, max_bytes)?;
-        if sha256_hex(&bytes) != digest {
-            return Err(integrity(&filename));
-        }
-        Ok(bytes)
     }
 
     pub(super) fn read_snapshot_blob(

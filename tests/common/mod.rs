@@ -13,18 +13,21 @@ pub struct TempStateDir(PathBuf);
 impl TempStateDir {
     pub fn new() -> Self {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
-        // A directory with this process's id can only be left over from an earlier, killed run.
-        let _ = fs::remove_dir_all(&path);
         let mut directory = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             directory.mode(0o700);
         }
-        directory.create(&path).unwrap();
-        Self(path)
+        loop {
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
+            match directory.create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create test state {}: {error}", path.display()),
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {

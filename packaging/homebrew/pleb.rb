@@ -58,7 +58,8 @@ class Pleb < Formula
                                    "scripts/install-cef-linux.sh",
                                    "scripts/download-cronet-macos.sh",
                                    "scripts/download-cronet-linux.sh",
-                                   "scripts/install-skill.sh"
+                                   "scripts/install-skill.sh",
+                                   "scripts/generate-reveal-header.py"
       (pkgshare/"cef").install Dir["cef/*"]
       (pkgshare/"skills").install "skills/pleb"
       prefix.install "THIRD_PARTY_NOTICES.md" if File.exist?("THIRD_PARTY_NOTICES.md")

@@ -825,6 +825,20 @@ unsafe extern "C" fn on_response_started(
             *lock_unpoisoned(&state.final_url) = final_url;
         }
         let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
+        if state.public_capture_veto.is_some() {
+            let status = code as u16;
+            if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
+                status,
+                &parsed_headers.diagnostics,
+            ) {
+                complete(
+                    state,
+                    Err(super::ChallengeTransportError { status, reason }.into()),
+                );
+                cancel_state_request(state);
+                return;
+            }
+        }
         if record_public_capture_veto(state, &parsed_headers.cache_evidence)
             && !matches!(code, 403 | 503)
         {

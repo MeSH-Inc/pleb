@@ -4492,7 +4492,7 @@ fn setext_scanner_rejects_non_heading_blocks() {
     use pleb::extract::extract_outline;
 
     for preceding in [
-        "prose on the first line\nprose on the second line",
+        "prose on the first line\nprose on the second line\n",
         "> Quoted text",
         "- List item",
         "* List item",

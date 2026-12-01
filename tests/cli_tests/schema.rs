@@ -37,6 +37,26 @@ fn success(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn fetch_schema_accepts_wire_limit_and_interrupted_errors() {
+    let catalog = success(pleb(UNWRITABLE).args(["schema", "fetch"]).output().unwrap());
+    let schema = &catalog["outputs"]["mcp_structured"];
+    let batch = json!({
+        "mode": "batch", "count": 1, "succeeded": 0, "failed": 1, "truncated": true,
+        "items": [{
+            "index": 0, "url": URL, "ok": false, "kind": "wire_limit", "exit_code": 1,
+            "error": "final redirect URL exceeded MCP wire envelope budget"
+        }]
+    });
+    assert!(schema_accepts(schema, schema, &batch), "{batch}");
+    let schema = &catalog["errors"]["cli_error_envelope"];
+    let interrupted = json!({"kind": "interrupted", "error": "interrupted", "exit_code": 130});
+    assert!(
+        schema_accepts(schema, schema, &interrupted),
+        "{interrupted}"
+    );
+}
+
 fn schema_catalog() -> Value {
     success(pleb(UNWRITABLE).arg("schema").output().unwrap())
 }

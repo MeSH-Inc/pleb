@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Bounded, ByteCount, ByteOffset, HttpUrl, NonblankString, Sha256Digest};
-use crate::evidence::diff::{DiffReference, DiffTarget};
+use crate::evidence::diff::DiffTarget;
 use crate::evidence::ops::{DeleteTarget, ImportOptions, ImportSource};
 use crate::evidence::search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT};
 use crate::evidence::{
@@ -127,10 +127,10 @@ pub struct EvidenceDiffArguments {
         required_unless_present = "collection",
         conflicts_with = "collection"
     )]
-    pub left: Option<DiffReference>,
+    pub left: Option<String>,
     /// Right citation or collection/snapshot_id reference.
     #[arg(requires = "left")]
-    pub right: Option<DiffReference>,
+    pub right: Option<String>,
     /// Collection to search for the latest two snapshots of a URL.
     #[arg(long, requires = "url")]
     pub collection: Option<CollectionName>,
@@ -149,7 +149,10 @@ pub struct EvidenceDiffArguments {
 impl EvidenceDiffArguments {
     pub fn into_target(self) -> Result<DiffTarget, EvidenceError> {
         match (self.left, self.right, self.collection, self.url) {
-            (Some(left), Some(right), None, None) => Ok(DiffTarget::Pair { left, right }),
+            (Some(left), Some(right), None, None) => Ok(DiffTarget::Pair {
+                left: left.parse()?,
+                right: right.parse()?,
+            }),
             (None, None, Some(collection), Some(url)) => Ok(DiffTarget::LatestForUrl {
                 collection,
                 url: url.to_string(),

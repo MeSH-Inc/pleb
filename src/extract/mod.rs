@@ -1053,7 +1053,7 @@ pub(crate) fn detect_evidence_binary_content(
     content_type: Option<&str>,
     bytes: &[u8],
 ) -> Option<Option<String>> {
-    let content_type = if has_positive_html_prefix(bytes) {
+    let content_type = if has_positive_html_prefix(bytes, content_type) {
         // Use the effective HTML type while retaining any declared charset.
         Some(html_content_type(content_type))
     } else {
@@ -1410,23 +1410,37 @@ pub fn is_html_content_type(content_type: Option<&str>) -> bool {
     }
 }
 
-/// Returns true if the leading 1,024 bytes (after optional UTF-8 BOM and ASCII
-/// whitespace) begin with an unambiguous HTML document/tag marker.
-pub fn has_positive_html_prefix(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
-    let stripped = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
-    let Some(start) = stripped.iter().position(|b| !b.is_ascii_whitespace()) else {
+pub(crate) const HTML_PREFIX_BYTES: usize = 8 * 1024;
+
+/// Recognize a document or container tag after optional whitespace and HTML comments.
+pub fn has_positive_html_prefix(bytes: &[u8], content_type: Option<&str>) -> bool {
+    let prefix = decode_text_bytes(&bytes[..bytes.len().min(HTML_PREFIX_BYTES)], content_type);
+    let mut rest = prefix.trim_start();
+    while let Some(comment) = rest.strip_prefix("<!--") {
+        let Some((_, following)) = comment.split_once("-->") else {
+            return false;
+        };
+        rest = following.trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else {
         return false;
     };
-    let rest = &stripped[start..];
-    let probe = &rest[..rest.len().min(16)];
-    let lower: Vec<u8> = probe.iter().map(u8::to_ascii_lowercase).collect();
-    lower.starts_with(b"<!doctype html")
-        || lower.starts_with(b"<html")
-        || lower.starts_with(b"<head")
-        || lower.starts_with(b"<body")
-        || lower.starts_with(b"<script")
-        || lower.starts_with(b"<meta")
+    let name = tag
+        .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+        .next()
+        .unwrap_or_default();
+    if name.eq_ignore_ascii_case("!doctype") {
+        let document_type = tag[name.len()..].trim_start();
+        return document_type
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '>')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("html"));
+    }
+    [
+        "html", "head", "body", "main", "article", "script", "div", "meta", "section",
+    ]
+    .iter()
+    .any(|html| name.eq_ignore_ascii_case(html))
 }
 
 pub fn url_path_ends_with_pdf(path: &str) -> bool {
@@ -1440,7 +1454,7 @@ pub fn url_path_ends_with_pdf(path: &str) -> bool {
 pub fn is_verified_pdf_payload(content_type: Option<&str>, url_path: &str, bytes: &[u8]) -> bool {
     let mime = extract_mime(content_type);
     if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml"))
-        || has_positive_html_prefix(bytes)
+        || has_positive_html_prefix(bytes, content_type)
     {
         return false;
     }

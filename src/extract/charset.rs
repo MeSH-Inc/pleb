@@ -40,8 +40,8 @@ const WINDOWS_1252_80_9F: [char; 32] = [
 
 const META_SNIFF_LIMIT: usize = 2048;
 
-/// Decode raw HTTP response bytes into a `String` using BOMs, valid UTF-8 fast-path,
-/// `Content-Type` `charset=` parameter, or `<meta>` charset sniffing (first 2048 bytes).
+/// Decode raw HTTP response bytes using BOMs, declared UTF-16, the UTF-8
+/// fast path, or a charset from `Content-Type` or the first 2048 bytes of HTML.
 ///
 /// Per WHATWG encoding rules, `iso-8859-1`, `latin1`, `latin-1`, `cp1252`, and
 /// `windows-1252` are decoded with the Windows-1252 table. Unknown encodings fall
@@ -57,12 +57,18 @@ pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
         return decode_utf16(rest, u16::from_be_bytes);
     }
 
-    if let Ok(s) = std::str::from_utf8(body) {
-        return s.to_string();
+    let declared = extract_charset_from_content_type(content_type);
+    // ASCII-range UTF-16 code units can pass UTF-8 validation.
+    if !matches!(
+        declared.as_deref(),
+        Some("utf-16" | "utf-16le" | "utf-16be")
+    ) {
+        if let Ok(s) = std::str::from_utf8(body) {
+            return s.to_string();
+        }
     }
 
-    let charset =
-        extract_charset_from_content_type(content_type).or_else(|| sniff_meta_charset(body));
+    let charset = declared.or_else(|| sniff_meta_charset(body));
 
     match charset.as_deref() {
         Some(

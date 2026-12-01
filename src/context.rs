@@ -170,40 +170,12 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path)?;
-            std::fs::symlink_metadata(path)?
-        }
-        Err(err) => return Err(err.into()),
-    };
-    if meta.file_type().is_symlink() {
-        anyhow::bail!(
-            "refusing to use symlink as private directory: {}",
+    crate::anchored_file::ensure_private_directory_fd(path).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot use {} as a private directory (requires current ownership and no leaf symlink): {error}",
             path.display()
-        );
-    }
-    if !meta.is_dir() {
-        anyhow::bail!(
-            "expected private directory, found non-directory: {}",
-            path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let current_uid = unsafe { libc::geteuid() };
-        if meta.uid() != current_uid {
-            anyhow::bail!(
-                "refusing to use private directory {} owned by uid {} (expected uid {})",
-                path.display(),
-                meta.uid(),
-                current_uid
-            );
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
+        )
+    })?;
     Ok(())
 }
 

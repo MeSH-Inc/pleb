@@ -36,7 +36,7 @@ pub enum ProjectionRecipe {
     MarkdownMirror { html_final_url: String, mirror_url: String },
     NegotiatedMarkdown { base_url: Option<String> },
     Pdf,
-    StructuredData { content_type: Option<String> },
+    StructuredData { content_type: Option<String>, base_url: Option<String> },
     PlainText { content_type: Option<String> },
 }
 
@@ -47,6 +47,7 @@ pub(crate) struct AcquiredRepresentation {
     pub status_code: u16,
     pub content_type: Option<String>,
     pub strategy: String,
+    pub content_outcome: ContentOutcome,
     pub acquired_sha256: String,            // SHA-256 of raw_bytes before decoding
     pub raw_bytes: Vec<u8>,
     pub cache_evidence: HttpCacheEvidence,  // complete combined evidence across contributing hops

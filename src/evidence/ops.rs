@@ -58,7 +58,7 @@ pub fn init_collection(
     max_snapshots: usize,
     mcp_access: McpAccess,
 ) -> Result<InitOutput, EvidenceError> {
-    let (manifest, created) = EvidenceStore::open_writable(state_dir)?.initialize_collection(
+    let (manifest, created) = EvidenceStore::new(state_dir)?.initialize_collection(
         collection,
         max_total_bytes,
         max_snapshots,
@@ -732,11 +732,11 @@ pub fn delete_evidence(
 ) -> Result<DeleteOutput, EvidenceError> {
     match target {
         DeleteTarget::Snapshot(id) => {
-            let store = EvidenceStore::open_writable(state_dir)?;
+            let store = EvidenceStore::new(state_dir)?;
             delete_snapshot(&store, collection, id, McpAccess::None)
         }
         DeleteTarget::All => {
-            EvidenceStore::open_writable(state_dir)?.delete_collection(collection)?;
+            EvidenceStore::new(state_dir)?.delete_collection(collection)?;
             Ok(DeleteOutput {
                 collection: collection.clone(),
                 deleted_all: true,
