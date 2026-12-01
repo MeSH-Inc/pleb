@@ -494,8 +494,6 @@ fn documented_variants(object: &Map<String, Value>) -> Option<Vec<Value>> {
 pub struct Bounded<const MIN: u64, const MAX: u64, const DEFAULT: u64 = MIN>(u64);
 
 impl<const MIN: u64, const MAX: u64, const DEFAULT: u64> Bounded<MIN, MAX, DEFAULT> {
-    /// Least accepted value.
-    pub const MIN: u64 = MIN;
     /// Greatest accepted value.
     pub const MAX: u64 = MAX;
     /// Value taken when the parameter is absent.
@@ -751,12 +749,6 @@ impl JsonSchema for HttpUrl {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Sha256Digest(String);
-
-impl Sha256Digest {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 impl std::ops::Deref for Sha256Digest {
     type Target = str;
