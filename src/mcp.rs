@@ -8,8 +8,9 @@ use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::arguments::evidence::{CollectionByteLimit, EvidenceSearchLimit};
 use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::{
     public_batch_exclusions, BatchItemArguments, FetchArguments, FetchPlan,
@@ -17,11 +18,15 @@ use crate::arguments::fetch::{
 use crate::arguments::search::{SearchArguments, SearchPlan};
 use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
-    catalog_input_schema, parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString,
-    Surface, ValidationContext,
+    catalog_input_schema, parse_group, reject_unknown, remove_absent, ArgumentError, ByteCount,
+    ByteOffset, HttpUrl, NonblankString, Sha256Digest, Surface, ValidationContext,
 };
 use crate::context::RuntimeContext;
 use crate::crawl::{self, PublicCrawlRequest, PublicMapRequest};
+use crate::evidence::diff::{diff_evidence_with_access, DiffReference, DiffTarget};
+use crate::evidence::ops::{self, CaptureOutput, DeleteOutput, ReadOutput};
+use crate::evidence::search::search_evidence_collection_with_access;
+use crate::evidence::{CitationHandle, CollectionName, EvidenceError, McpAccess, SnapshotId};
 use crate::extract::OutputFormat;
 use crate::fetch::{
     self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
@@ -426,6 +431,11 @@ fn tool_definitions() -> Value {
             "inputSchema": mcp_input_schema(SchemaOperation::Extract)
         },
         {
+            "name": "pleb_evidence",
+            "description": tool_description::<EvidenceToolArguments>(),
+            "inputSchema": mcp_input_schema(SchemaOperation::Evidence)
+        },
+        {
             "name": "pleb_status",
             "description": "Report renderer and cache status.",
             "inputSchema": mcp_input_schema(SchemaOperation::Status)
@@ -458,9 +468,19 @@ async fn call_tool(
         "pleb_search" => Search,
         "pleb_crawl" => Crawl,
         "pleb_map" => Map,
+        "pleb_evidence" => Evidence,
         "pleb_status" => Status,
         _ => return Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
     };
+    if operation == Evidence {
+        reject_unknown::<EvidenceToolArguments>(args).map_err(invalid_evidence_arguments)?;
+        let arguments: EvidenceToolArguments =
+            parse_group(args).map_err(invalid_evidence_arguments)?;
+        arguments.validate(args)?;
+        return Ok(call_evidence(ctx, budget, arguments)
+            .await
+            .unwrap_or_else(|error| evidence_tool_error(budget, &error)));
+    }
     let mut args = args.clone();
     remove_absent(&mut args);
     let args = &args;
@@ -477,7 +497,7 @@ async fn call_tool(
         Crawl => call_crawl(ctx, budget, args).await,
         Map => call_map(ctx, budget, args).await,
         Status => format_mcp_status(budget, build_mcp_status(ctx)),
-        All => unreachable!("all is a catalog selector"),
+        All | Evidence => unreachable!("operation handled before dispatch"),
     }
 }
 
@@ -522,6 +542,171 @@ pub struct CrawlToolArguments {
 pub struct MapToolArguments {
     #[schemars(flatten)]
     pub map: MapArguments,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceActionKind {
+    Capture,
+    Read,
+    Search,
+    Diff,
+    List,
+    Delete,
+}
+
+/// Manage evidence.
+///
+/// Collections grant MCP read or write access. Capture acquires a fresh public
+/// representation, while all other actions operate on local snapshots.
+#[derive(Deserialize, JsonSchema)]
+pub struct EvidenceToolArguments {
+    /// Action.
+    action: EvidenceActionKind,
+    /// Collection.
+    collection: Option<CollectionName>,
+    /// URL.
+    url: Option<HttpUrl>,
+    /// SHA-256.
+    ///
+    /// SHA-256 of the acquired source bytes for capture.
+    expected_sha256: Option<Sha256Digest>,
+    /// Quota.
+    ///
+    /// Sets the cap for a new collection or verifies the cap of an existing one.
+    max_collection_bytes: Option<CollectionByteLimit>,
+    /// Citation.
+    citation: Option<CitationHandle>,
+    /// Query.
+    query: Option<NonblankString>,
+    /// Limit.
+    ///
+    /// Maximum number of matching passages; the default is eight passages.
+    #[schemars(extend("default" = EvidenceSearchLimit::DEFAULT))]
+    limit: Option<EvidenceSearchLimit>,
+    /// Left.
+    ///
+    /// Left diff operand; both operands must be citations or both must be collection/snapshot IDs.
+    left: Option<DiffReference>,
+    /// Right.
+    ///
+    /// Right diff operand; both operands must be citations or both must be collection/snapshot IDs.
+    right: Option<DiffReference>,
+    /// Snapshot.
+    ///
+    /// Snapshot ID (`ev_<16-hex>`).
+    snapshot_id: Option<SnapshotId>,
+    /// Offset.
+    ///
+    /// Start byte offset within the cited passage.
+    #[schemars(extend("default" = ByteOffset::DEFAULT))]
+    offset: Option<ByteOffset>,
+    /// Cap.
+    ///
+    /// Maximum bytes for the passage, each search snippet, or the combined line diff.
+    max_bytes: Option<ByteCount>,
+    /// Verify.
+    ///
+    /// Also verify the original acquired source blob against `acquired_sha256`.
+    #[serde(default)]
+    verify_blob: bool,
+    /// Re-extract.
+    ///
+    /// Project both verified raw blobs again using the current extractor without mutating disk.
+    #[serde(default)]
+    reextract: bool,
+}
+
+pub(crate) struct EvidenceActionContract {
+    pub action: EvidenceActionKind,
+    pub required: &'static [&'static str],
+    pub optional: &'static [&'static str],
+}
+
+impl EvidenceActionContract {
+    pub const CASES: [Self; 7] = {
+        use EvidenceActionKind::*;
+        [
+            Self {
+                action: Capture,
+                required: &["collection", "url"],
+                optional: &["expected_sha256", "max_collection_bytes"],
+            },
+            Self {
+                action: Read,
+                required: &["citation"],
+                optional: &["offset", "max_bytes", "verify_blob"],
+            },
+            Self {
+                action: Search,
+                required: &["collection", "query"],
+                optional: &["limit", "max_bytes"],
+            },
+            Self {
+                action: Diff,
+                required: &["left", "right"],
+                optional: &["reextract", "max_bytes"],
+            },
+            Self {
+                action: Diff,
+                required: &["collection", "url"],
+                optional: &["reextract", "max_bytes"],
+            },
+            Self {
+                action: List,
+                required: &[],
+                optional: &["collection"],
+            },
+            Self {
+                action: Delete,
+                required: &["collection", "snapshot_id"],
+                optional: &[],
+            },
+        ]
+    };
+    pub fn allows(&self, key: &str) -> bool {
+        key == "action" || self.required.contains(&key) || self.optional.contains(&key)
+    }
+
+    pub fn allows_disabled_flag(&self, key: &str) -> bool {
+        self.action == EvidenceActionKind::Capture && matches!(key, "verify_blob" | "reextract")
+    }
+
+    pub fn is_diff_pair(&self) -> bool {
+        self.action == EvidenceActionKind::Diff && self.required.contains(&"left")
+    }
+}
+
+impl EvidenceToolArguments {
+    fn validate(&self, arguments: &serde_json::Map<String, Value>) -> Result<(), RpcError> {
+        let valid = EvidenceActionContract::CASES.iter().any(|contract| {
+            contract.action == self.action
+                && contract
+                    .required
+                    .iter()
+                    .all(|&key| arguments.get(key).is_some_and(|value| !value.is_null()))
+                && arguments.iter().all(|(key, value)| {
+                    contract.allows(key) || (contract.allows_disabled_flag(key) && value == false)
+                })
+        });
+        if !valid {
+            return Err(RpcError::invalid_params(
+                "missing or forbidden arguments for evidence action",
+            ));
+        }
+        if let (Some(left), Some(right)) = (&self.left, &self.right) {
+            if matches!(left, DiffReference::Citation(_))
+                != matches!(right, DiffReference::Citation(_))
+            {
+                return Err(RpcError::invalid_params(
+                    "diff requires two citations or two snapshot references",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Target parameters of MCP `pleb_fetch`; exactly one is given unless `no_navigate` is set.
@@ -837,9 +1022,12 @@ impl WireBudget<'_> {
         tool_success(text, self.structured.then(metadata))
     }
 
-    fn fits(self, result: &Value) -> bool {
+    fn response_len(self, result: &Value) -> usize {
         json_line_len(&json!({"jsonrpc": "2.0", "id": self.id, "result": result}))
-            <= MAX_MCP_BATCH_RESPONSE_BYTES
+    }
+
+    fn fits(self, result: &Value) -> bool {
+        self.response_len(result) <= MAX_MCP_BATCH_RESPONSE_BYTES
     }
 
     fn fitting(self, result: Value) -> Option<Value> {
@@ -2207,7 +2395,7 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
     assemble(url_count, leaf_count, failure_count)
 }
 
-fn fitting_item_count(maximum: usize, fits: impl Fn(usize) -> bool) -> usize {
+fn fitting_item_count(maximum: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     let mut low = 0;
     let mut high = maximum + 1;
     while high - low > 1 {
@@ -2269,6 +2457,309 @@ async fn call_map(
             }))),
         },
     }
+}
+
+fn invalid_evidence_arguments(error: ArgumentError) -> RpcError {
+    let message = match error {
+        ArgumentError::Invalid { path, message } if path.is_empty() => {
+            format!("invalid arguments for pleb_evidence: {message}")
+        }
+        ArgumentError::Invalid { path, message } => format!("invalid '{path}': {message}"),
+        ArgumentError::Unknown { name } => format!("unknown argument '{name}' for pleb_evidence"),
+        _ => {
+            unreachable!("typed evidence argument parsing emits only invalid or unknown arguments")
+        }
+    };
+    RpcError::invalid_params(clamp_meta_field(&message, 8192))
+}
+
+async fn call_evidence(
+    ctx: &RuntimeContext,
+    budget: WireBudget<'_>,
+    args: EvidenceToolArguments,
+) -> Result<Value, EvidenceError> {
+    use EvidenceActionKind::*;
+    let state_dir = &ctx.config.state_dir;
+    let max_bytes = args.max_bytes.map(ByteCount::as_usize);
+    let read_access = McpAccess::ReadOnly;
+    let mut metadata = match args.action {
+        Capture => {
+            let collection = args.collection.expect("validated collection");
+            let url = args.url.expect("validated URL");
+            let preflight = |record: &crate::evidence::SnapshotRecord| {
+                let receipt = CaptureOutput::receipt(record);
+                let mut metadata = evidence_metadata(Capture, &receipt);
+                set_omission(&mut metadata, "omitted_units", receipt.unit_count);
+                preflight_evidence_receipt(budget, &metadata)
+            };
+            let receipt = ops::capture_mcp_snapshot(
+                ctx,
+                &collection,
+                url.as_str(),
+                args.expected_sha256,
+                args.max_collection_bytes.map(CollectionByteLimit::get),
+                &preflight,
+            )
+            .await?;
+            evidence_metadata(Capture, &receipt)
+        }
+        Read => {
+            let output = ops::read_evidence_citation_with_access(
+                state_dir,
+                &args.citation.expect("validated citation"),
+                args.offset.unwrap_or_default().as_usize(),
+                max_bytes,
+                args.verify_blob,
+                read_access,
+            )?;
+            return fit_evidence_read(budget, output);
+        }
+        Search => evidence_metadata(
+            Search,
+            &search_evidence_collection_with_access(
+                state_dir,
+                &args.collection.expect("validated collection"),
+                args.query.expect("validated query").as_str(),
+                args.limit.unwrap_or_default().as_usize(),
+                max_bytes,
+                read_access,
+            )?,
+        ),
+        Diff => {
+            let target = match args.left {
+                Some(left) => DiffTarget::Pair {
+                    left,
+                    right: args.right.expect("validated right reference"),
+                },
+                None => DiffTarget::LatestForUrl {
+                    collection: args.collection.expect("validated collection"),
+                    url: args.url.expect("validated URL").to_string(),
+                },
+            };
+            let output = diff_evidence_with_access(
+                state_dir,
+                ctx.config.pdf_worker_executable.as_deref(),
+                target,
+                args.reextract,
+                max_bytes,
+                read_access,
+            )
+            .await?;
+            evidence_metadata(Diff, &output)
+        }
+        List => evidence_metadata(
+            List,
+            &ops::list_evidence_with_access(state_dir, args.collection.as_ref(), read_access)?,
+        ),
+        Delete => {
+            let receipt = DeleteOutput {
+                collection: args.collection.expect("validated collection"),
+                deleted_snapshot_id: args.snapshot_id,
+                deleted_all: false,
+                remaining_snapshots: usize::MAX,
+                total_bytes: u64::MAX,
+            };
+            preflight_evidence_receipt(budget, &evidence_metadata(Delete, &receipt))?;
+            let output = ops::delete_mcp_snapshot(
+                state_dir,
+                &receipt.collection,
+                receipt.deleted_snapshot_id.expect("validated snapshot ID"),
+            )?;
+            return Ok(evidence_success(
+                budget,
+                &evidence_metadata(Delete, &output),
+            ));
+        }
+    };
+
+    let (fields, omitted): (&[&str], _) = match args.action {
+        Capture => (&["units"], "omitted_units"),
+        Search => (&["matches"], "omitted_matches"),
+        List if metadata.get("collections").is_some() => (&["collections"], "omitted_collections"),
+        List => (&["snapshots"], "omitted_snapshots"),
+        Diff if metadata.get("line_diff").is_some() => {
+            return fit_evidence_line_diff(budget, &mut metadata)
+        }
+        Diff => (
+            &[
+                "changed_units",
+                "added_units",
+                "removed_units",
+                "ambiguous_units",
+            ],
+            "omitted_units",
+        ),
+        Read | Delete => unreachable!("action already fitted"),
+    };
+    fit_evidence_prefix(budget, metadata, fields, omitted)
+}
+
+fn evidence_metadata(action: EvidenceActionKind, output: &impl Serialize) -> Value {
+    let mut metadata = serde_json::to_value(output).expect("serializable evidence output");
+    metadata["action"] = json!(action);
+    metadata
+}
+
+fn evidence_success(budget: WireBudget<'_>, metadata: &Value) -> Value {
+    if !budget.structured {
+        return tool_ok(metadata.to_string());
+    }
+    let action = metadata["action"].as_str().expect("evidence action name");
+    let text = metadata["citation"].as_str().map_or_else(
+        || format!("Evidence {action} complete."),
+        |citation| format!("Citation: {citation}"),
+    );
+    tool_success(text, Some(metadata.clone()))
+}
+
+fn fits_evidence(budget: WireBudget<'_>, result: &Value) -> bool {
+    budget.response_len(result) < MAX_MCP_BATCH_RESPONSE_BYTES
+        && result.get("structuredContent").is_none_or(|metadata| {
+            !matches!(metadata["action"].as_str(), Some("capture" | "read"))
+                || json_line_len(metadata) - 1 <= MAX_MCP_SINGLE_STRUCTURED_BYTES
+        })
+}
+
+fn evidence_wire_error() -> EvidenceError {
+    EvidenceError::BudgetExceeded("mandatory evidence response exceeds the MCP wire budget".into())
+}
+
+fn preflight_evidence_receipt(
+    budget: WireBudget<'_>,
+    metadata: &Value,
+) -> Result<(), EvidenceError> {
+    fits_evidence(budget, &evidence_success(budget, metadata))
+        .then_some(())
+        .ok_or_else(evidence_wire_error)
+}
+
+fn fit_evidence_prefix(
+    budget: WireBudget<'_>,
+    mut metadata: Value,
+    fields: &[&str],
+    omitted: &str,
+) -> Result<Value, EvidenceError> {
+    let lists: Vec<Vec<Value>> = fields
+        .iter()
+        .map(|&field| match std::mem::take(&mut metadata[field]) {
+            Value::Array(items) => items,
+            _ => unreachable!("evidence collection field contains an array"),
+        })
+        .collect();
+    let total = lists.iter().map(Vec::len).sum::<usize>();
+    // Bound the initial candidate by the raw array item sizes. JSON escaping in
+    // legacy text and the surrounding envelope can only reduce the final prefix.
+    let byte_limit = if budget.structured && metadata["action"] == "capture" {
+        MAX_MCP_SINGLE_STRUCTURED_BYTES
+    } else {
+        MAX_MCP_BATCH_RESPONSE_BYTES
+    };
+    let mut item_bytes = 0;
+    let maximum = lists
+        .iter()
+        .flatten()
+        .take_while(|item| {
+            item_bytes += json_line_len(item) - 1;
+            item_bytes < byte_limit
+        })
+        .count();
+    let mut candidate = |count: usize| {
+        let mut remaining = count;
+        for (&field, items) in fields.iter().zip(&lists) {
+            let retained = remaining.min(items.len());
+            metadata[field] = json!(items[..retained]);
+            remaining -= retained;
+        }
+        set_omission(&mut metadata, omitted, total - count);
+        evidence_success(budget, &metadata)
+    };
+    fit_evidence(budget, maximum, &mut candidate)
+}
+
+fn fit_evidence_line_diff(
+    budget: WireBudget<'_>,
+    metadata: &mut Value,
+) -> Result<Value, EvidenceError> {
+    let line_diff = match std::mem::take(&mut metadata["line_diff"]) {
+        Value::String(text) => text,
+        _ => unreachable!("passage diff contains line diff text"),
+    };
+    let truncated = metadata["line_diff_truncated"] == true;
+    fit_evidence(budget, line_diff.len(), |count| {
+        let end = crate::extract::floor_char_boundary(&line_diff, count);
+        metadata["line_diff"] = json!(&line_diff[..end]);
+        metadata["line_diff_truncated"] = json!(truncated || end < line_diff.len());
+        evidence_success(budget, metadata)
+    })
+}
+
+fn fit_evidence_read(budget: WireBudget<'_>, mut read: ReadOutput) -> Result<Value, EvidenceError> {
+    let body = std::mem::take(&mut read.content);
+    let mut metadata = evidence_metadata(EvidenceActionKind::Read, &read);
+    metadata
+        .as_object_mut()
+        .expect("read metadata object")
+        .remove("content");
+    let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
+    fit_evidence(budget, body.len(), |count| {
+        let end = crate::extract::floor_char_boundary(&body, count);
+        let truncated = read.truncated || end < body.len();
+        let next_offset = (truncated && end != 0).then_some(read.offset + end);
+        metadata["returned_bytes"] = json!(end);
+        metadata["truncated"] = json!(truncated);
+        set_optional(&mut metadata, "next_offset", next_offset);
+        let continuation = match next_offset {
+            Some(next) => format!("\nNext offset: {next}"),
+            None if truncated => "\nIncrease max_bytes to read the next character.".into(),
+            None => String::new(),
+        };
+        let text = format!(
+            "Citation: {}\nIntegrity: {integrity}\nReturned bytes: {end}\nTruncated: {truncated}{continuation}\n\n{}",
+            read.citation, &body[..end],
+        );
+        budget.success(text, || metadata.clone())
+    })
+}
+
+fn fit_evidence(
+    budget: WireBudget<'_>,
+    maximum: usize,
+    mut candidate: impl FnMut(usize) -> Value,
+) -> Result<Value, EvidenceError> {
+    // No response can carry more unescaped content bytes than its entire wire limit.
+    let maximum = maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES);
+    let full = candidate(maximum);
+    if fits_evidence(budget, &full) {
+        return Ok(full);
+    }
+    let empty = candidate(0);
+    if !fits_evidence(budget, &empty) {
+        return Err(evidence_wire_error());
+    }
+    let count = fitting_item_count(maximum, |count| fits_evidence(budget, &candidate(count)));
+    Ok(if count == 0 { empty } else { candidate(count) })
+}
+
+fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
+    let mut payload = json!({
+        "kind": error.kind(),
+        "exit_code": error.exit_code(),
+    });
+    if let EvidenceError::Fetch(error) = error {
+        set_optional(&mut payload, "block_reason", error.block_reason());
+    }
+    let message = error.to_string();
+    // The canonical envelope and request ID are bounded. Only the diagnostic varies.
+    let mut candidate = |count| {
+        let end = crate::extract::floor_char_boundary(&message, count);
+        payload["error"] = json!(if end == message.len() {
+            message.clone()
+        } else {
+            format!("{}…", &message[..end])
+        });
+        tool_error(payload.clone())
+    };
+    fit_evidence(budget, message.len(), &mut candidate).expect("bounded evidence error envelope")
 }
 
 fn build_mcp_status(ctx: &RuntimeContext) -> Value {
@@ -2631,5 +3122,187 @@ mod wire_tests {
             assert_eq!(retained, url);
             assert!(!text.contains(url));
         }
+    }
+    #[tokio::test]
+    async fn evidence_read_fits_exact_utf8_and_continues_from_the_reported_offset() {
+        use crate::evidence::{ops::Provenance, IntegrityReport, OriginKind, UnitKind};
+
+        let id = json!("\"\\\t".repeat(160));
+        let body = "é🚀\"\\\n\0".repeat(70_000);
+        let offset = 17;
+        for structured in [true, false] {
+            let budget = WireBudget {
+                id: &id,
+                structured,
+            };
+            let read = ReadOutput {
+                citation: "cite:audit/ev_0123456789abcdef#doc".into(),
+                collection: "audit".parse().unwrap(),
+                snapshot_id: "ev_0123456789abcdef".parse().unwrap(),
+                locator: "doc".into(),
+                unit_kind: UnitKind::Document,
+                heading: String::new(),
+                heading_path: Vec::new(),
+                alignment_key: "doc".into(),
+                byte_start: 0,
+                byte_end: offset + body.len(),
+                cited_bytes: offset + body.len(),
+                slice_sha256: "a".repeat(64),
+                offset,
+                returned_bytes: body.len(),
+                truncated: false,
+                next_offset: None,
+                content: body.clone(),
+                provenance: Provenance {
+                    origin_kind: OriginKind::PublicHttp,
+                    requested_url: None,
+                    final_url: None,
+                    representation_url: None,
+                    status_code: Some(200),
+                    content_type: Some("text/markdown".into()),
+                    title: None,
+                    strategy: "cronet".into(),
+                    acquired_sha256: "b".repeat(64),
+                    projected_sha256: "c".repeat(64),
+                    unit_index_sha256: "d".repeat(64),
+                    extractor_version: "pleb".into(),
+                    captured_at_unix: 0,
+                    warning: None,
+                },
+                integrity: IntegrityReport {
+                    record_verified: true,
+                    projection_verified: true,
+                    unit_verified: true,
+                    blob_verified: Some(true),
+                },
+            };
+            let result = fit_evidence_read(budget, read).unwrap();
+            assert!(budget.response_len(&result) < 262_144);
+            let result = emitted_result(&id, Ok(result)).await;
+            let (header, passage) = result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .split_once("\n\n")
+                .unwrap();
+            assert!(!passage.is_empty() && passage.len() < body.len());
+            assert!(body.is_char_boundary(passage.len()));
+            assert_eq!(passage, &body[..passage.len()]);
+            assert!(header.contains(&format!("Returned bytes: {}", passage.len())));
+            assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
+            if structured {
+                let metadata = &result["structuredContent"];
+                assert!(serde_json::to_vec(metadata).unwrap().len() <= 65_536);
+                assert!(metadata.get("content").is_none());
+                assert_eq!(metadata["offset"], offset);
+                assert_eq!(metadata["returned_bytes"], passage.len());
+                assert_eq!(metadata["next_offset"], offset + passage.len());
+                assert_eq!(metadata["truncated"], true);
+            } else {
+                assert!(result.get("structuredContent").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_collections_and_diffs_fit_wire_with_accurate_omissions() {
+        let id = json!("\"\\\t".repeat(160));
+        let large = "\"\\🚀\n".repeat(4000);
+        let items = (0..18)
+            .map(|index| json!({"index": index, "value": large}))
+            .collect::<Vec<_>>();
+        for structured in [true, false] {
+            let budget = WireBudget {
+                id: &id,
+                structured,
+            };
+            for (action, fields, omission) in [
+                ("capture", &["units"][..], "omitted_units"),
+                ("search", &["matches"][..], "omitted_matches"),
+                ("list", &["collections"][..], "omitted_collections"),
+                ("list", &["snapshots"][..], "omitted_snapshots"),
+                (
+                    "diff",
+                    &[
+                        "changed_units",
+                        "added_units",
+                        "removed_units",
+                        "ambiguous_units",
+                    ][..],
+                    "omitted_units",
+                ),
+            ] {
+                let mut full = json!({"action": action});
+                for &field in fields {
+                    full[field] = json!(items);
+                }
+                assert!(!fits_evidence(budget, &evidence_success(budget, &full)));
+                let result = fit_evidence_prefix(budget, full, fields, omission).unwrap();
+                assert!(budget.response_len(&result) < 262_144);
+                let result = emitted_result(&id, Ok(result)).await;
+                let metadata: Value = if structured {
+                    let metadata = result["structuredContent"].clone();
+                    if action == "capture" {
+                        assert!(serde_json::to_vec(&metadata).unwrap().len() <= 65_536);
+                    }
+                    metadata
+                } else {
+                    assert!(result.get("structuredContent").is_none());
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+                };
+                let mut retained = 0;
+                for &field in fields {
+                    let prefix = metadata[field].as_array().unwrap();
+                    assert_eq!(prefix, &items[..prefix.len()]);
+                    if retained % items.len() != 0 {
+                        assert!(prefix.is_empty());
+                    }
+                    retained += prefix.len();
+                }
+                let total = fields.len() * items.len();
+                assert!(retained > 0 && retained < total, "{action}");
+                assert_eq!(metadata[omission], total - retained);
+            }
+        }
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let full_diff = large.repeat(14);
+        let mut metadata =
+            json!({"action": "diff", "line_diff": full_diff, "line_diff_truncated": false});
+        let result = fit_evidence_line_diff(budget, &mut metadata).unwrap();
+        assert!(budget.response_len(&result) < 262_144);
+        let result = emitted_result(&id, Ok(result)).await;
+        let metadata = &result["structuredContent"];
+        let diff = metadata["line_diff"].as_str().unwrap();
+        assert!(!diff.is_empty() && diff.len() < full_diff.len());
+        assert!(full_diff.starts_with(diff));
+        assert_eq!(metadata["line_diff_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn evidence_error_keeps_fetch_classification_and_fits_escaped_diagnostics() {
+        let id = json!("\"\\\t".repeat(160));
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let error = FetchError::Blocked {
+            status: 403,
+            url: "https://example.com".into(),
+            reason: crate::policy::BlockReason::OriginForbidden,
+            detail: "\"\\\n🚀".repeat(70_000),
+        };
+        let result = evidence_tool_error(budget, &error.into());
+        assert!(budget.response_len(&result) < 262_144);
+        let result = emitted_result(&id, Ok(result)).await;
+        assert_eq!(result["isError"], true);
+        assert!(result.get("structuredContent").is_none());
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["kind"], "blocked");
+        assert_eq!(payload["exit_code"], 2);
+        assert_eq!(payload["block_reason"], "origin_forbidden");
+        assert_eq!(payload.as_object().unwrap().len(), 4);
     }
 }

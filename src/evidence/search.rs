@@ -53,6 +53,27 @@ pub fn search_evidence_collection(
     limit: usize,
     max_bytes: Option<usize>,
 ) -> Result<SearchOutput, EvidenceError> {
+    search_evidence_collection_with_access(
+        state_dir,
+        collection,
+        query,
+        limit,
+        max_bytes,
+        super::McpAccess::None,
+    )
+}
+
+pub(crate) fn search_evidence_collection_with_access(
+    state_dir: &Path,
+    collection: &CollectionName,
+    query: &str,
+    limit: usize,
+    max_bytes: Option<usize>,
+    required_access: super::McpAccess,
+) -> Result<SearchOutput, EvidenceError> {
+    let store = existing_store(state_dir, collection)?;
+    let locked = store.lock_collection(collection)?;
+    locked.manifest().require_access(required_access)?;
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
         return Err(EvidenceError::InvalidInput(
             "search limit is out of range".into(),
@@ -69,8 +90,6 @@ pub fn search_evidence_collection(
         .enumerate()
         .map(|(index, term)| (term.as_str(), index))
         .collect();
-    let store = existing_store(state_dir, collection)?;
-    let locked = store.lock_collection(collection)?;
     let snapshots = &locked.manifest().snapshots;
 
     let mut searched_units = 0;

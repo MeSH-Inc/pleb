@@ -23,6 +23,7 @@ use pleb::policy::{page_cache::page_cache_stats, RenderMode};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_pleb");
 const SHELL: &[u8] = include_bytes!("corpus/ratchet_js_shell.html");
@@ -668,10 +669,16 @@ impl Response {
     }
 }
 
+struct PausedReply {
+    requested: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
 struct Origin {
     base: String,
     requests: Arc<Mutex<Vec<(String, String)>>>,
     routes: Arc<Mutex<BTreeMap<String, Response>>>,
+    paused_replies: Arc<Mutex<BTreeMap<String, PausedReply>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -681,12 +688,15 @@ impl Origin {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let routes = Arc::new(Mutex::new(BTreeMap::<String, Response>::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let paused_replies = Arc::new(Mutex::new(BTreeMap::<String, PausedReply>::new()));
+        let server_paused_replies = Arc::clone(&paused_replies);
         let server_routes = Arc::clone(&routes);
         let server_requests = Arc::clone(&requests);
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let routes = Arc::clone(&server_routes);
                 let requests = Arc::clone(&server_requests);
+                let paused_replies = Arc::clone(&server_paused_replies);
                 tokio::spawn(async move {
                     let mut socket = BufReader::new(socket);
                     let mut request = String::new();
@@ -701,6 +711,13 @@ impl Origin {
                     }
                     let path = request.split_whitespace().nth(1).unwrap().to_owned();
                     requests.lock().unwrap().push((path.clone(), request));
+                    let paused = paused_replies.lock().unwrap().remove(&path);
+                    if let Some(paused) = paused {
+                        let _ = paused.requested.send(());
+                        if paused.resume.await.is_err() {
+                            return;
+                        }
+                    }
                     let response =
                         routes
                             .lock()
@@ -735,12 +752,25 @@ impl Origin {
             base,
             requests,
             routes,
+            paused_replies,
             task,
         }
     }
 
     fn serve(&self, path: &str, response: Response) {
         self.routes.lock().unwrap().insert(path.into(), response);
+    }
+
+    fn pause_reply(&self, path: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (requested, received) = oneshot::channel();
+        let (send, resume) = oneshot::channel();
+        let previous = self
+            .paused_replies
+            .lock()
+            .unwrap()
+            .insert(path.into(), PausedReply { requested, resume });
+        assert!(previous.is_none());
+        (received, send)
     }
 
     fn url(&self, path: &str) -> String {
@@ -1232,4 +1262,65 @@ async fn localhost_capture_diff_aligns_two_versions_after_origin_shutdown() {
         latest["changed_units"][0]["left"]["heading"],
         "Architecture"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
+    use common::{initialize_request, send_rpc};
+    use pleb::evidence::ops::{self, DeleteTarget};
+
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let context = Arc::new(RuntimeContext::new(real_runtime(state)).unwrap());
+    let origin = Origin::start().await;
+    origin.serve("/guide", Response::html(HTML, ""));
+    let collection = "audit".parse().unwrap();
+    ops::init_collection(state, &collection, 1_000_000, 4, McpAccess::ReadWrite).unwrap();
+
+    let (requested, resume) = origin.pause_reply("/guide");
+    let (mut writer, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_in) = tokio::io::duplex(4096);
+    let server = tokio::spawn(pleb::mcp::serve_io(
+        context,
+        BufReader::new(server_in),
+        server_out,
+    ));
+    let mut reader = BufReader::new(client_in);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(1, "2025-06-18"),
+    )
+    .await;
+    let url = origin.url("/guide");
+    let capture = tokio::spawn(async move {
+        send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "pleb_evidence", "arguments": {
+                    "action": "capture", "collection": "audit", "url": url,
+                }},
+            }),
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), requested)
+        .await
+        .unwrap()
+        .unwrap();
+    ops::delete_evidence(state, &collection, DeleteTarget::All).unwrap();
+    ops::init_collection(state, &collection, 1_000_000, 4, McpAccess::None).unwrap();
+    let before = files(&state.join("evidence"));
+    resume.send(()).unwrap();
+
+    let result = &capture.await.unwrap()["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    let payload: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["kind"], "evidence_access_denied");
+    assert_eq!(payload["exit_code"], 1);
+    assert_eq!(files(&state.join("evidence")), before);
+    server.await.unwrap().unwrap();
 }

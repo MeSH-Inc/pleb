@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-async fn spawn_mcp_test_origin() -> String {
+pub(super) async fn spawn_mcp_test_origin() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -152,7 +152,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     assert_eq!(ping_resp["id"], 2);
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 3. tools/list returns all 6 expected tools.
+    // 3. tools/list returns all 7 expected tools.
     let list_resp = send_rpc(
         &mut writer,
         &mut reader,
@@ -173,12 +173,13 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
             "pleb_crawl",
             "pleb_map",
             "pleb_extract",
+            "pleb_evidence",
             "pleb_status"
         ]
     );
     let tools = &list_resp["result"]["tools"];
     let catalog_bytes = serde_json::to_string(tools).unwrap().len();
-    assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
+    assert!(catalog_bytes < 9216, "catalog is {catalog_bytes} bytes");
     assert!(tools
         .as_array()
         .unwrap()
@@ -2016,4 +2017,290 @@ async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
         drop(writer);
         server.await.unwrap().unwrap();
     }
+}
+
+struct EvidenceSession {
+    writer: tokio::io::DuplexStream,
+    reader: BufReader<tokio::io::DuplexStream>,
+    server: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl EvidenceSession {
+    fn context(state: &TempStateDir, allow_local: bool) -> Arc<RuntimeContext> {
+        Arc::new(
+            RuntimeContext::new(RuntimeConfig {
+                state_dir: state.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                use_daemon: false,
+                no_web_bot_auth: true,
+                allow_local_mcp_batch_for_tests: allow_local,
+                cef_renderer_executable: Some(state.path().join("missing-cef")),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    async fn start(context: Arc<RuntimeContext>, protocol: &str) -> Self {
+        let (mut writer, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_in) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_io(context, BufReader::new(server_in), server_out));
+        let mut reader = BufReader::new(client_in);
+        let response = send_rpc(&mut writer, &mut reader, &initialize_request(1, protocol)).await;
+        assert_eq!(response["result"]["protocolVersion"], protocol);
+        Self {
+            writer,
+            reader,
+            server,
+        }
+    }
+
+    async fn call(&mut self, arguments: Value) -> Value {
+        let response = send_rpc(
+            &mut self.writer,
+            &mut self.reader,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "pleb_evidence", "arguments": arguments}}),
+        )
+        .await;
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    }
+
+    async fn output(&mut self, arguments: Value) -> Value {
+        let result = self.call(arguments).await;
+        assert_eq!(result["isError"], false, "{result}");
+        result
+    }
+
+    async fn error(&mut self, arguments: Value, kind: &str, exit_code: i32) -> Value {
+        let result = self.call(arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result.get("structuredContent").is_none());
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["kind"], kind, "{payload}");
+        assert_eq!(payload["exit_code"], exit_code, "{payload}");
+        assert!(payload["error"].is_string());
+        assert!(payload.as_object().unwrap().keys().all(|key| [
+            "error",
+            "kind",
+            "exit_code",
+            "block_reason"
+        ]
+        .contains(&key.as_str())));
+        payload
+    }
+
+    async fn close(self) {
+        drop(self.writer);
+        self.server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline() {
+    use pleb::evidence::{ops, McpAccess};
+
+    let state = TempStateDir::new();
+    let input = state.path().join("manual.md");
+    std::fs::write(&input, "# Manual\n\nCafé latency guide.\n").unwrap();
+    let mut receipts = Vec::new();
+    for (name, access) in [
+        ("hidden", McpAccess::None),
+        ("reader", McpAccess::ReadOnly),
+        ("writer", McpAccess::ReadWrite),
+    ] {
+        let collection = name.parse().unwrap();
+        ops::init_collection(state.path(), &collection, 1_000_000, 4, access).unwrap();
+        receipts.push(
+            ops::import_local_snapshot(
+                state.path(),
+                None,
+                &collection,
+                ops::ImportOptions {
+                    source: ops::ImportSource::Path(input.clone()),
+                    url: None,
+                    content_type: None,
+                    allow_mcp_exposure: true,
+                    max_collection_bytes: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let [hidden, reader, writer] = receipts.as_slice() else {
+        unreachable!()
+    };
+    let context = EvidenceSession::context(&state, false);
+    let mut session = EvidenceSession::start(context.clone(), "2025-06-18").await;
+
+    let result = session.output(json!({"action": "list"})).await;
+    let collections = result["structuredContent"]["collections"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        collections
+            .iter()
+            .map(|summary| summary["collection"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reader", "writer"]
+    );
+    assert!(!result.to_string().contains("hidden"));
+
+    let local_url = "http://127.0.0.1:1/public";
+    for arguments in [
+        json!({"action": "list", "collection": "hidden"}),
+        json!({"action": "read", "citation": hidden.citation}),
+        json!({"action": "search", "collection": "hidden", "query": "latency"}),
+        json!({"action": "diff", "left": hidden.citation, "right": reader.citation}),
+        json!({"action": "diff", "left": reader.citation, "right": hidden.citation}),
+        json!({"action": "diff", "collection": "hidden", "url": local_url}),
+        json!({"action": "capture", "collection": "hidden", "url": local_url}),
+        json!({"action": "delete", "collection": "hidden", "snapshot_id": hidden.snapshot_id}),
+        json!({"action": "capture", "collection": "reader", "url": local_url}),
+        json!({"action": "delete", "collection": "reader", "snapshot_id": reader.snapshot_id}),
+    ] {
+        session.error(arguments, "evidence_access_denied", 1).await;
+    }
+
+    assert_eq!(
+        session
+            .output(json!({"action": "list", "collection": "reader"}))
+            .await["structuredContent"]["snapshot_count"],
+        1
+    );
+    assert_eq!(
+        session
+            .output(json!({"action": "search", "collection": "reader", "query": "latency"}))
+            .await["structuredContent"]["match_outcome"],
+        "matched"
+    );
+    assert_eq!(
+        session
+            .output(json!({"action": "diff", "left": reader.citation, "right": writer.citation}))
+            .await["structuredContent"]["passage_changed"],
+        false
+    );
+
+    let read = ops::read_evidence_citation(
+        state.path(),
+        &reader.citation.parse().unwrap(),
+        0,
+        None,
+        true,
+    )
+    .unwrap();
+    let offset = read.content.find("Café").unwrap();
+    let arguments = json!({"action": "read", "citation": reader.citation, "verify_blob": true, "offset": offset, "max_bytes": 5});
+    let result = session.output(arguments.clone()).await;
+    let metadata = &result["structuredContent"];
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let (header, passage) = text.split_once("\n\n").unwrap();
+    assert_eq!(passage, "Café");
+    assert_eq!(text.matches("Café").count(), 1);
+    assert!(header.contains(&format!("Next offset: {}", offset + passage.len())));
+    assert!(metadata.get("content").is_none());
+    assert_eq!(metadata["truncated"], true);
+    assert_eq!(metadata["next_offset"], offset + passage.len());
+    assert_eq!(metadata["returned_bytes"], passage.len());
+    assert_eq!(metadata["integrity"]["blob_verified"], true);
+
+    let mut legacy = EvidenceSession::start(context, "2024-11-05").await;
+    let legacy_read = legacy.output(arguments).await;
+    assert!(legacy_read.get("structuredContent").is_none());
+    assert_eq!(legacy_read["content"], result["content"]);
+    let legacy_list = legacy
+        .output(json!({"action": "list", "collection": "reader"}))
+        .await;
+    assert!(legacy_list.get("structuredContent").is_none());
+    let legacy_metadata: Value =
+        serde_json::from_str(legacy_list["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(legacy_metadata["snapshots"][0]["citation"], reader.citation);
+    legacy.close().await;
+    session.close().await;
+}
+
+#[tokio::test]
+async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots() {
+    use pleb::evidence::{ops, McpAccess};
+
+    let state = TempStateDir::new();
+    let origin = spawn_mcp_test_origin().await;
+    let url = format!("{origin}/doc");
+    ops::init_collection(
+        state.path(),
+        &"writer".parse().unwrap(),
+        1_000_000,
+        4,
+        McpAccess::ReadWrite,
+    )
+    .unwrap();
+    let mut session =
+        EvidenceSession::start(EvidenceSession::context(&state, true), "2025-06-18").await;
+    session.error(json!({"action": "capture", "collection": "writer", "url": url, "max_collection_bytes": 900_000}), "invalid_input", 1).await;
+    session.error(json!({"action": "capture", "collection": "rejected", "url": url, "expected_sha256": "0".repeat(64)}), "digest_mismatch", 1).await;
+    assert!(!state.path().join("evidence/rejected").exists());
+
+    let capture = |collection| json!({"action": "capture", "collection": collection, "url": url});
+    let first = session.output(capture("writer")).await;
+    let second = session.output(capture("writer")).await;
+    let automatic = session.output(capture("automatic")).await;
+    let first = &first["structuredContent"];
+    let second = &second["structuredContent"];
+    let automatic = &automatic["structuredContent"];
+
+    let output = session
+        .output(json!({"action": "list", "collection": "automatic"}))
+        .await;
+    assert_eq!(output["structuredContent"]["mcp_access"], "read_write");
+    assert_eq!(
+        output["structuredContent"]["snapshots"][0]["snapshot_id"],
+        automatic["snapshot_id"]
+    );
+    let result = session
+        .output(json!({"action": "search", "collection": "writer", "query": "guide"}))
+        .await;
+    assert_eq!(result["structuredContent"]["match_outcome"], "matched");
+    let result = session.output(json!({"action": "read", "citation": first["citation"], "verify_blob": true, "offset": 2, "max_bytes": 7})).await;
+    assert_eq!(
+        result["structuredContent"]["integrity"]["blob_verified"],
+        true
+    );
+    assert_eq!(result["structuredContent"]["returned_bytes"], 7);
+
+    let slice = |output: &Value| format!("{}@0..8", output["citation"].as_str().unwrap());
+    let reference = |output: &Value| format!("writer/{}", output["snapshot_id"].as_str().unwrap());
+    for (arguments, mode, details) in [
+        (
+            json!({"action": "diff", "left": slice(first), "right": slice(second)}),
+            "stored",
+            "left_slice_sha256",
+        ),
+        (
+            json!({"action": "diff", "left": reference(first), "right": reference(second)}),
+            "stored",
+            "changed_units",
+        ),
+        (
+            json!({"action": "diff", "collection": "writer", "url": url, "reextract": true}),
+            "reextracted",
+            "changed_units",
+        ),
+    ] {
+        let result = session.output(arguments).await;
+        let output = &result["structuredContent"];
+        assert_eq!(output["comparison_mode"], mode);
+        assert_eq!(output["passage_changed"], false);
+        assert!(output.get(details).is_some());
+    }
+    for (collection, snapshot, remaining) in [("writer", first, 1), ("automatic", automatic, 0)] {
+        let result = session.output(json!({"action": "delete", "collection": collection, "snapshot_id": snapshot["snapshot_id"]})).await;
+        let output = &result["structuredContent"];
+        assert_eq!(output["deleted_all"], false);
+        assert_eq!(output["deleted_snapshot_id"], snapshot["snapshot_id"]);
+        assert_eq!(output["remaining_snapshots"], remaining);
+    }
+    session.close().await;
 }

@@ -1,15 +1,22 @@
 //! Offline, versioned JSON Schema catalog for pleb's machine interfaces.
 
 use clap::ValueEnum;
+use schemars::generate::{Contract, SchemaSettings};
+use schemars::JsonSchema;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::arguments::{catalog_input_schema, tool_input_schema};
+use crate::evidence::diff::DiffOutput;
+use crate::evidence::ops::{
+    CaptureOutput, DeleteOutput, ImportOutput, InitOutput, ListOutput, ReadOutput,
+};
+use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
 use crate::mcp::{
-    CrawlToolArguments, ExtractToolArguments, FetchToolArguments, MapToolArguments,
-    SearchToolArguments,
+    CrawlToolArguments, EvidenceActionContract, EvidenceActionKind, EvidenceToolArguments,
+    ExtractToolArguments, FetchToolArguments, MapToolArguments, SearchToolArguments,
 };
 
 pub const CONTRACT_VERSION: u32 = 1;
@@ -28,16 +35,18 @@ pub enum SchemaOperation {
     Crawl,
     Map,
     Status,
+    Evidence,
 }
 
 impl SchemaOperation {
-    const OPERATIONS: [Self; 6] = [
+    const OPERATIONS: [Self; 7] = [
         Self::Fetch,
         Self::Extract,
         Self::Search,
         Self::Crawl,
         Self::Map,
         Self::Status,
+        Self::Evidence,
     ];
 
     fn name(self) -> String {
@@ -111,6 +120,19 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("mcp_status_json", reference("McpStatusJson")),
             ],
         ),
+        Evidence => schema_entries(
+            definitions,
+            [
+                ("cli_init_json", reference("InitOutput")),
+                ("cli_capture_json", reference("CaptureOutput")),
+                ("cli_import_json", reference("ImportOutput")),
+                ("cli_read_json", reference("ReadOutput")),
+                ("cli_search_json", reference("EvidenceSearchOutput")),
+                ("cli_diff_json", reference("DiffOutput")),
+                ("cli_list_json", reference("ListOutput")),
+                ("cli_delete_json", reference("DeleteOutput")),
+            ],
+        ),
         All => unreachable!("all is a catalog selector"),
     };
     let structured = match operation {
@@ -120,6 +142,11 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
         Crawl => reference("McpCrawl"),
         Map => reference("McpMap"),
         Status => reference("McpStatusJson"),
+        Evidence => json!({"oneOf": [
+            reference("McpEvidenceCapture"), reference("McpEvidenceRead"),
+            reference("McpEvidenceSearch"), reference("McpEvidenceDiff"),
+            reference("McpEvidenceList"), reference("McpEvidenceDelete"),
+        ]}),
         All => unreachable!("all is a catalog selector"),
     };
     outputs.insert(
@@ -189,6 +216,26 @@ pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
         SchemaOperation::Crawl => tool_input_schema::<CrawlToolArguments>(),
         SchemaOperation::Map => tool_input_schema::<MapToolArguments>(),
         SchemaOperation::Status => status_input(),
+        SchemaOperation::Evidence => {
+            let mut input = tool_input_schema::<EvidenceToolArguments>();
+            let properties = input["properties"].as_object_mut().unwrap();
+            // Keep every property's JSON Schema type, action enum, and description in discovery.
+            // The standalone contract carries the complete regex patterns, bounds, and action grammar.
+            for (name, schema) in properties {
+                let schema = schema.as_object_mut().unwrap();
+                if name == "action" {
+                    schema.retain(|key, _| matches!(key.as_str(), "type" | "enum" | "description"));
+                } else {
+                    let kind = schema
+                        .get("type")
+                        .cloned()
+                        .unwrap_or_else(|| json!("string"));
+                    schema.retain(|key, _| key == "description");
+                    schema.insert("type".into(), kind);
+                }
+            }
+            input
+        }
         SchemaOperation::All => unreachable!("all is a catalog selector"),
     }
 }
@@ -226,6 +273,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
         SchemaOperation::Search => catalog_input_schema::<SearchToolArguments>(),
         SchemaOperation::Crawl => catalog_input_schema::<CrawlToolArguments>(),
         SchemaOperation::Map => catalog_input_schema::<MapToolArguments>(),
+        SchemaOperation::Evidence => catalog_input_schema::<EvidenceToolArguments>(),
         SchemaOperation::Status | SchemaOperation::All => mcp_input_schema(operation),
     };
     input["additionalProperties"] = json!(false);
@@ -286,9 +334,58 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["oneOf"] = json!([required("content"), required("artifact_path")]);
             input["allOf"] = json!(projection_constraints());
         }
+        SchemaOperation::Evidence => {
+            input["oneOf"] = evidence_action_constraints(input["properties"].as_object().unwrap());
+        }
         _ => {}
     }
     input
+}
+
+fn evidence_action_constraints(properties: &Map<String, Value>) -> Value {
+    let case_schema = |contract: &EvidenceActionContract| {
+        let mut constraints =
+            Map::from_iter([("action".into(), json!({"const": contract.action}))]);
+        let mut forbidden = Vec::new();
+        for key in properties.keys().map(String::as_str) {
+            if contract.required.contains(&key) {
+                constraints.insert(key.into(), json!({"not": {"type": "null"}}));
+            } else if !contract.allows(key) {
+                if contract.allows_disabled_flag(key) {
+                    constraints.insert(key.into(), json!({"const": false}));
+                } else {
+                    forbidden.push(required(key));
+                }
+            }
+        }
+        let mut case = json!({"required": contract.required, "properties": constraints});
+        if !forbidden.is_empty() {
+            case["not"] = json!({"anyOf": forbidden});
+        }
+        if contract.is_diff_pair() {
+            let citation = json!({"pattern": "^cite:"});
+            let snapshot = json!({"not": citation});
+            case["oneOf"] = json!([
+                {"properties": {"left": citation, "right": citation}},
+                {"properties": {"left": snapshot, "right": snapshot}},
+            ]);
+        }
+        case
+    };
+    json!(EvidenceActionKind::value_variants()
+        .iter()
+        .map(|action| {
+            let mut cases = EvidenceActionContract::CASES
+                .iter()
+                .filter(|contract| contract.action == *action)
+                .map(case_schema);
+            let first = cases.next().expect("every evidence action has a contract");
+            match cases.next() {
+                Some(second) => json!({"oneOf": [first, second]}),
+                None => first,
+            }
+        })
+        .collect::<Vec<_>>())
 }
 
 fn public_batch_input(name: &str, exclusions: impl IntoIterator<Item = String>) -> Value {
@@ -687,6 +784,145 @@ fn output_definitions() -> Value {
     let Value::Object(structured) = structured else {
         unreachable!("structured schema definitions are an object");
     };
-    definitions.as_object_mut().unwrap().extend(structured);
+    let entries = definitions.as_object_mut().unwrap();
+    entries.extend(structured);
+    entries.extend(evidence_output_definitions());
     definitions
+}
+
+fn evidence_output_definitions() -> Map<String, Value> {
+    let capture = evidence_output_schema::<CaptureOutput>();
+    let read = evidence_output_schema::<ReadOutput>();
+    let search = evidence_output_schema::<EvidenceSearchOutput>();
+    let mut diff = evidence_output_schema::<DiffOutput>();
+    let list = evidence_output_schema::<ListOutput>();
+    let delete = evidence_output_schema::<DeleteOutput>();
+
+    // Flattened enum variants share the containing object's fields on the wire.
+    // Give each diff alternative its own full set before closing the object.
+    let alternatives = diff
+        .as_object_mut()
+        .unwrap()
+        .remove("anyOf")
+        .expect("flattened diff details alternatives");
+    diff = json!({"anyOf": alternatives.as_array().unwrap().iter().map(|variant| {
+        let mut schema = diff.clone();
+        schema["properties"].as_object_mut().unwrap()
+            .extend(variant["properties"].as_object().unwrap().clone());
+        schema["required"].as_array_mut().unwrap()
+            .extend(variant["required"].as_array().unwrap().iter().cloned());
+        schema
+    }).collect::<Vec<_>>()});
+
+    let mut mcp_read = evidence_action_output(read.clone(), EvidenceActionKind::Read, None);
+    mcp_read["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("content");
+    mcp_read["properties"]["next_offset"] = json!({"type": "integer", "minimum": 1});
+    mcp_read["required"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|field| field != "content" && field != "next_offset");
+
+    let mcp_list = evidence_alternatives(
+        &list,
+        EvidenceActionKind::List,
+        "collections",
+        "omitted_collections",
+        Some("omitted_snapshots"),
+    );
+    let mcp_diff = evidence_alternatives(
+        &diff,
+        EvidenceActionKind::Diff,
+        "changed_units",
+        "omitted_units",
+        None,
+    );
+
+    let mut mcp_delete = evidence_action_output(delete.clone(), EvidenceActionKind::Delete, None);
+    mcp_delete["properties"]["deleted_all"] = json!({"const": false});
+    mcp_delete["properties"]["deleted_snapshot_id"]["type"] = json!("string");
+
+    let mut definitions = json!({
+        "InitOutput": evidence_output_schema::<InitOutput>(),
+        "CaptureOutput": capture,
+        "ImportOutput": evidence_output_schema::<ImportOutput>(),
+        "ReadOutput": read,
+        "EvidenceSearchOutput": search,
+        "DiffOutput": diff,
+        "ListOutput": list,
+        "DeleteOutput": delete,
+        "McpEvidenceCapture": evidence_action_output(capture, EvidenceActionKind::Capture, Some("omitted_units")),
+        "McpEvidenceRead": mcp_read,
+        "McpEvidenceSearch": evidence_action_output(search, EvidenceActionKind::Search, Some("omitted_matches")),
+        "McpEvidenceDiff": mcp_diff,
+        "McpEvidenceList": mcp_list,
+        "McpEvidenceDelete": mcp_delete,
+    });
+    close_evidence_objects(&mut definitions);
+    definitions.as_object_mut().map(std::mem::take).unwrap()
+}
+
+fn evidence_output_schema<T: JsonSchema>() -> Value {
+    let mut schema = SchemaSettings::draft2020_12()
+        .with(|settings| {
+            settings.contract = Contract::Serialize;
+            settings.inline_subschemas = true;
+            settings.meta_schema = None;
+        })
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    schema.as_object_mut().unwrap().remove("title");
+    schema
+}
+
+fn evidence_action_output(
+    mut schema: Value,
+    action: EvidenceActionKind,
+    omission: Option<&str>,
+) -> Value {
+    schema["properties"]["action"] = json!({"const": action});
+    schema["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("action"));
+    if let Some(omission) = omission {
+        schema["properties"][omission] = json!({"type": "integer", "minimum": 1});
+    }
+    schema
+}
+
+fn evidence_alternatives(
+    schema: &Value,
+    action: EvidenceActionKind,
+    property: &str,
+    omission: &str,
+    other_omission: Option<&str>,
+) -> Value {
+    let alternatives = schema["anyOf"]
+        .as_array()
+        .expect("evidence output alternatives");
+    json!({"oneOf": alternatives.iter().map(|alternative| {
+        let omission = if alternative["properties"].get(property).is_some() {
+            Some(omission)
+        } else {
+            other_omission
+        };
+        evidence_action_output(alternative.clone(), action, omission)
+    }).collect::<Vec<_>>()})
+}
+
+fn close_evidence_objects(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            object.values_mut().for_each(close_evidence_objects);
+            if object.get("type").is_some_and(|kind| kind == "object") {
+                object.insert("additionalProperties".into(), json!(false));
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(close_evidence_objects),
+        _ => {}
+    }
 }

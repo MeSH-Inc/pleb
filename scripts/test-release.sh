@@ -400,9 +400,9 @@ assert init_res["serverInfo"]["name"] == "pleb", init_res
 assert init_res["serverInfo"]["version"] == expected_ver, init_res
 tools = lines[1]["result"]["tools"]
 tool_names = {tool["name"] for tool in tools}
-assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_status"}, tool_names
+assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence", "pleb_status"}, tool_names
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert catalog_bytes < 8192, f"MCP tool catalog is {catalog_bytes} bytes"
+assert catalog_bytes < 9216, f"MCP tool catalog is {catalog_bytes} bytes"
 extract = lines[2]["result"]
 assert extract["structuredContent"]["content_outcome"] == "complete", extract
 assert extract["content"][0]["text"].strip(), extract

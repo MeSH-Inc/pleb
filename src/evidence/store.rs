@@ -52,6 +52,19 @@ pub struct CollectionManifest {
 }
 
 impl CollectionManifest {
+    pub(super) fn require_access(&self, required: McpAccess) -> Result<(), EvidenceError> {
+        let permitted = match required {
+            McpAccess::None => true,
+            McpAccess::ReadOnly => self.mcp_access != McpAccess::None,
+            McpAccess::ReadWrite => self.mcp_access == McpAccess::ReadWrite,
+        };
+        if permitted {
+            Ok(())
+        } else {
+            Err(EvidenceError::AccessDenied(self.collection.to_string()))
+        }
+    }
+
     pub(super) fn empty(
         name: &CollectionName,
         max_total_bytes: u64,
@@ -343,8 +356,11 @@ impl EvidenceStore {
         initial: CollectionManifest,
         params: CommitSnapshot<'_>,
         check_existing: impl FnOnce(&CollectionManifest) -> Result<(), EvidenceError>,
+        preflight: impl FnOnce(&SnapshotRecord) -> Result<(), EvidenceError>,
     ) -> Result<SnapshotRecord, EvidenceError> {
         let record = params.record(&initial.collection)?;
+        // The provisional ID and every committed ID have identical wire lengths.
+        preflight(&record)?;
         // A rejected first write must not leave a registry or collection lock file.
         // The provisional ID has the same encoded length as every committed ID.
         let initial_bytes =
@@ -574,7 +590,17 @@ impl EvidenceStore {
         name: &CollectionName,
         snapshot_id: &SnapshotId,
     ) -> Result<CollectionManifest, EvidenceError> {
+        self.delete_snapshot_with_access(name, snapshot_id, McpAccess::None)
+    }
+
+    pub(super) fn delete_snapshot_with_access(
+        &self,
+        name: &CollectionName,
+        snapshot_id: &SnapshotId,
+        required_access: McpAccess,
+    ) -> Result<CollectionManifest, EvidenceError> {
         let mut collection = self.open_collection(name, true)?;
+        collection.manifest.require_access(required_access)?;
         let verified = collection.verify_membership()?;
         collection.collect_orphans(&verified.blob_sizes)?;
         let removed = collection

@@ -88,23 +88,23 @@ pub struct Provenance {
     pub warning: Option<String>,
 }
 
-impl From<SnapshotRecord> for Provenance {
-    fn from(record: SnapshotRecord) -> Self {
+impl From<&SnapshotRecord> for Provenance {
+    fn from(record: &SnapshotRecord) -> Self {
         Self {
             origin_kind: record.origin_kind,
-            requested_url: record.requested_url,
-            final_url: record.final_url,
-            representation_url: record.representation_url,
+            requested_url: record.requested_url.clone(),
+            final_url: record.final_url.clone(),
+            representation_url: record.representation_url.clone(),
             status_code: record.status_code,
-            content_type: record.content_type,
-            title: record.title,
-            strategy: record.strategy,
-            acquired_sha256: record.acquired_sha256,
-            projected_sha256: record.projected_sha256,
-            unit_index_sha256: record.unit_index_sha256,
-            extractor_version: record.extractor_version,
+            content_type: record.content_type.clone(),
+            title: record.title.clone(),
+            strategy: record.strategy.clone(),
+            acquired_sha256: record.acquired_sha256.clone(),
+            projected_sha256: record.projected_sha256.clone(),
+            unit_index_sha256: record.unit_index_sha256.clone(),
+            extractor_version: record.extractor_version.clone(),
             captured_at_unix: record.captured_at_unix,
-            warning: record.warning,
+            warning: record.warning.clone(),
         }
     }
 }
@@ -154,12 +154,8 @@ pub struct CaptureOutput {
     pub units: Vec<PassageUnitSummary>,
 }
 
-impl From<SnapshotRecord> for CaptureOutput {
-    fn from(mut record: SnapshotRecord) -> Self {
-        let units = std::mem::take(&mut record.units)
-            .into_iter()
-            .map(|unit| PassageUnitSummary::new(&record.collection, &record.snapshot_id, unit))
-            .collect::<Vec<_>>();
+impl CaptureOutput {
+    pub(crate) fn receipt(record: &SnapshotRecord) -> Self {
         Self {
             citation: document_citation(&record.collection, record.snapshot_id.as_str()),
             collection: record.collection.clone(),
@@ -168,9 +164,21 @@ impl From<SnapshotRecord> for CaptureOutput {
             source_bytes: record.source_bytes,
             projected_bytes: record.projected_bytes,
             provenance: record.into(),
-            unit_count: units.len(),
-            units,
+            unit_count: record.units.len(),
+            units: Vec::new(),
         }
+    }
+}
+
+impl From<SnapshotRecord> for CaptureOutput {
+    fn from(record: SnapshotRecord) -> Self {
+        let mut receipt = Self::receipt(&record);
+        receipt.units = record
+            .units
+            .into_iter()
+            .map(|unit| PassageUnitSummary::new(&record.collection, &record.snapshot_id, unit))
+            .collect();
+        receipt
     }
 }
 
@@ -182,6 +190,76 @@ pub async fn capture_public_snapshot(
     max_collection_bytes: Option<u64>,
     default_mcp_access: McpAccess,
 ) -> Result<CaptureOutput, EvidenceError> {
+    capture_public_snapshot_checked(
+        ctx,
+        collection,
+        url,
+        expected_sha256,
+        max_collection_bytes,
+        CaptureAuthority::Local(default_mcp_access),
+    )
+    .await
+}
+
+type CapturePreflight<'a> = &'a (dyn Fn(&SnapshotRecord) -> Result<(), EvidenceError> + Sync);
+
+enum CaptureAuthority<'a> {
+    Local(McpAccess),
+    Mcp(CapturePreflight<'a>),
+}
+
+pub(crate) async fn capture_mcp_snapshot(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+    max_collection_bytes: Option<u64>,
+    preflight: CapturePreflight<'_>,
+) -> Result<CaptureOutput, EvidenceError> {
+    capture_public_snapshot_checked(
+        ctx,
+        collection,
+        url,
+        expected_sha256,
+        max_collection_bytes,
+        CaptureAuthority::Mcp(preflight),
+    )
+    .await
+}
+
+async fn capture_public_snapshot_checked(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+    max_collection_bytes: Option<u64>,
+    authority: CaptureAuthority<'_>,
+) -> Result<CaptureOutput, EvidenceError> {
+    let state_dir = &ctx.config.state_dir;
+    let check = |manifest: &CollectionManifest| {
+        if matches!(authority, CaptureAuthority::Mcp(_)) {
+            manifest.require_access(McpAccess::ReadWrite)?;
+        }
+        check_budget(manifest, max_collection_bytes)?;
+        if manifest.total_bytes >= manifest.max_total_bytes {
+            return Err(EvidenceError::BudgetExceeded(
+                "collection byte limit".into(),
+            ));
+        }
+        if manifest.snapshots.len() >= manifest.max_snapshots {
+            return Err(EvidenceError::BudgetExceeded(
+                "collection snapshot limit".into(),
+            ));
+        }
+        Ok(())
+    };
+    let default_mcp_access = match authority {
+        CaptureAuthority::Local(access) => access,
+        CaptureAuthority::Mcp(_) => McpAccess::ReadWrite,
+    };
+    let initial = initial_manifest(collection, max_collection_bytes, default_mcp_access)?;
+    check_collection_if_present(state_dir, collection, check)?;
+
     let request = PublicFetchRequest::new(
         ctx,
         url,
@@ -197,10 +275,6 @@ pub async fn capture_public_snapshot(
     )
     .map_err(FetchError::from)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
-    let state_dir = &ctx.config.state_dir;
-    let check = |manifest: &CollectionManifest| check_budget(manifest, max_collection_bytes);
-    let initial = initial_manifest(collection, max_collection_bytes, default_mcp_access)?;
-    check_collection_if_present(state_dir, collection, check)?;
     let acquired = fetch::acquire_public_representation_for_evidence(ctx, &request).await?;
     let projected = fetch::project_representation(
         ctx,
@@ -215,6 +289,10 @@ pub async fn capture_public_snapshot(
         initial,
         CommitSnapshot::public_http(&acquired, &projected),
         check,
+        |record| match authority {
+            CaptureAuthority::Mcp(preflight) => preflight(record),
+            CaptureAuthority::Local(_) => Ok(()),
+        },
     )?;
     Ok(record.into())
 }
@@ -314,6 +392,7 @@ pub async fn import_local_snapshot(
             projected: &projected,
         },
         check,
+        |_| Ok(()),
     )?;
     Ok(record.into())
 }
@@ -479,7 +558,28 @@ pub fn read_evidence_citation(
     max_bytes: Option<usize>,
     verify_blob: bool,
 ) -> Result<ReadOutput, EvidenceError> {
-    let read = existing_store(state_dir, &handle.collection)?.read_citation(handle, verify_blob)?;
+    read_evidence_citation_with_access(
+        state_dir,
+        handle,
+        offset,
+        max_bytes,
+        verify_blob,
+        McpAccess::None,
+    )
+}
+
+pub(crate) fn read_evidence_citation_with_access(
+    state_dir: &Path,
+    handle: &CitationHandle,
+    offset: usize,
+    max_bytes: Option<usize>,
+    verify_blob: bool,
+    required_access: McpAccess,
+) -> Result<ReadOutput, EvidenceError> {
+    let store = existing_store(state_dir, &handle.collection)?;
+    let locked = store.lock_collection(&handle.collection)?;
+    locked.manifest().require_access(required_access)?;
+    let read = locked.read_citation(handle, verify_blob)?;
     let cited = read.passage;
     if offset > cited.len() {
         return Err(EvidenceError::InvalidInput(
@@ -530,7 +630,7 @@ pub fn read_evidence_citation(
         truncated,
         next_offset,
         content: remaining[..returned_bytes].to_owned(),
-        provenance: read.record.into(),
+        provenance: (&read.record).into(),
         integrity: read.integrity,
     })
 }
@@ -563,8 +663,17 @@ pub fn list_evidence(
     state_dir: &Path,
     collection: Option<&CollectionName>,
 ) -> Result<ListOutput, EvidenceError> {
+    list_evidence_with_access(state_dir, collection, McpAccess::None)
+}
+
+pub(crate) fn list_evidence_with_access(
+    state_dir: &Path,
+    collection: Option<&CollectionName>,
+    required_access: McpAccess,
+) -> Result<ListOutput, EvidenceError> {
     if let Some(collection) = collection {
         let manifest = existing_store(state_dir, collection)?.list_snapshots(collection)?;
+        manifest.require_access(required_access)?;
         let summary = (&manifest).into();
         let snapshots = manifest
             .snapshots
@@ -587,6 +696,7 @@ pub fn list_evidence(
             Some(store) => store
                 .list_collections()?
                 .iter()
+                .filter(|manifest| manifest.require_access(required_access).is_ok())
                 .map(CollectionSummary::from)
                 .collect(),
             None => Vec::new(),
@@ -615,22 +725,45 @@ pub fn delete_evidence(
     collection: &CollectionName,
     target: DeleteTarget,
 ) -> Result<DeleteOutput, EvidenceError> {
-    let store = EvidenceStore::open_writable(state_dir)?;
-    let (deleted_snapshot_id, remaining_snapshots, total_bytes) = match target {
+    match target {
         DeleteTarget::Snapshot(id) => {
-            let manifest = store.delete_snapshot(collection, &id)?;
-            (Some(id), manifest.snapshots.len(), manifest.total_bytes)
+            let store = EvidenceStore::open_writable(state_dir)?;
+            delete_snapshot(&store, collection, id, McpAccess::None)
         }
         DeleteTarget::All => {
-            store.delete_collection(collection)?;
-            (None, 0, 0)
+            EvidenceStore::open_writable(state_dir)?.delete_collection(collection)?;
+            Ok(DeleteOutput {
+                collection: collection.clone(),
+                deleted_all: true,
+                deleted_snapshot_id: None,
+                remaining_snapshots: 0,
+                total_bytes: 0,
+            })
         }
-    };
+    }
+}
+
+pub(crate) fn delete_mcp_snapshot(
+    state_dir: &Path,
+    collection: &CollectionName,
+    snapshot_id: SnapshotId,
+) -> Result<DeleteOutput, EvidenceError> {
+    let store = existing_store(state_dir, collection)?;
+    delete_snapshot(&store, collection, snapshot_id, McpAccess::ReadWrite)
+}
+
+fn delete_snapshot(
+    store: &EvidenceStore,
+    collection: &CollectionName,
+    snapshot_id: SnapshotId,
+    required_access: McpAccess,
+) -> Result<DeleteOutput, EvidenceError> {
+    let manifest = store.delete_snapshot_with_access(collection, &snapshot_id, required_access)?;
     Ok(DeleteOutput {
         collection: collection.clone(),
-        deleted_all: deleted_snapshot_id.is_none(),
-        deleted_snapshot_id,
-        remaining_snapshots,
-        total_bytes,
+        deleted_all: false,
+        deleted_snapshot_id: Some(snapshot_id),
+        remaining_snapshots: manifest.snapshots.len(),
+        total_bytes: manifest.total_bytes,
     })
 }

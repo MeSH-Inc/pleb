@@ -17,7 +17,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-const OPERATIONS: [&str; 6] = ["fetch", "extract", "search", "crawl", "map", "status"];
+const OPERATIONS: [&str; 7] = [
+    "fetch", "extract", "search", "crawl", "map", "status", "evidence",
+];
 const UNWRITABLE: &str = "/dev/null/unwritable";
 const URL: &str = "https://example.com/manual";
 const FINAL_URL: &str = "https://example.com/manual/";
@@ -214,6 +216,7 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
             "string" => value.is_string(),
             "boolean" => value.is_boolean(),
             "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+            "number" => value.is_number(),
             "null" => value.is_null(),
             other => panic!("unimplemented type {other}"),
         })
@@ -296,6 +299,25 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
                         && string
                             .bytes()
                             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }
+                "^cite:" => string.starts_with("cite:"),
+                "^[a-z0-9][a-z0-9_-]{0,63}$" => {
+                    string.parse::<pleb::evidence::CollectionName>().is_ok()
+                }
+                "^ev_[0-9a-f]{16}$" => string.parse::<pleb::evidence::SnapshotId>().is_ok(),
+                "^[a-z0-9][a-z0-9_-]{0,63}/ev_[0-9a-f]{16}$" => {
+                    matches!(
+                        string.parse::<pleb::evidence::diff::DiffReference>(),
+                        Ok(pleb::evidence::diff::DiffReference::Snapshot { .. })
+                    )
+                }
+                citation
+                    if citation
+                        == pleb::arguments::catalog_input_schema::<
+                            pleb::evidence::CitationHandle,
+                        >()["pattern"] =>
+                {
+                    string.parse::<pleb::evidence::CitationHandle>().is_ok()
                 }
                 other => panic!("unimplemented pattern {other}"),
             };
@@ -1106,6 +1128,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         ("crawl", 2),
         ("map", 2),
         ("status", 3),
+        ("evidence", 9),
     ] {
         assert_eq!(
             operations[operation]["outputs"].as_object().unwrap().len(),
@@ -1203,7 +1226,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let responses = mcp_responses(state.path());
     let catalog_json = serde_json::to_string(&responses[0]["result"]["tools"]).unwrap();
     let catalog_bytes = catalog_json.len();
-    assert!(catalog_bytes <= 8186, "catalog is {catalog_bytes} bytes");
+    assert!(catalog_bytes < 9216, "catalog is {catalog_bytes} bytes");
     assert!(!catalog_json.contains("#/properties/"));
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
@@ -1215,6 +1238,14 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             .find(|tool| tool["name"] == operation["tool"])
             .unwrap();
         assert!(tool.get("outputSchema").is_none(), "{name}");
+        assert_eq!(tool.as_object().unwrap().len(), 3, "{name}");
+        if name == "evidence" {
+            let bytes = serde_json::to_vec(tool).unwrap().len();
+            assert!(bytes <= 1024, "evidence descriptor is {bytes} bytes");
+            eprintln!(
+                "evidence descriptor: {bytes} bytes, tools/list array: {catalog_bytes} bytes"
+            );
+        }
         let listed = &tool["inputSchema"];
         let properties = &listed["properties"];
         if name == "extract" {
@@ -1234,12 +1265,28 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             "{name}"
         );
         for (key, schema) in properties.as_object().unwrap() {
-            assert_compacted(
-                schema,
-                &canonical_properties[key],
-                true,
-                &format!("{name}.{key}"),
+            assert!(
+                schema["type"].is_string(),
+                "{name}.{key} must declare a concrete JSON Schema type in tools/list: {schema}"
             );
+            let mut canonical = canonical_properties[key].clone();
+            if name == "evidence" {
+                let detail = canonical.as_object_mut().unwrap();
+                match key.as_str() {
+                    "action" => {}
+                    "offset" | "limit" | "max_collection_bytes" | "max_bytes" => {
+                        detail.remove("default");
+                        detail.remove("minimum");
+                        detail.remove("maximum");
+                    }
+                    "verify_blob" | "reextract" => {}
+                    _ => {
+                        detail.retain(|key, _| key == "description");
+                        detail.insert("type".into(), json!("string"));
+                    }
+                }
+            }
+            assert_compacted(schema, &canonical, true, &format!("{name}.{key}"));
         }
         if name == "fetch" {
             assert_eq!(
@@ -1293,13 +1340,14 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 "{name}: {field}"
             );
         }
-        for field in ["expected_sha256", "requests"] {
-            assert_eq!(
-                input["properties"].get(field).is_some(),
-                name == "fetch",
-                "{name}: {field}"
-            );
-        }
+        assert_eq!(
+            input["properties"].get("requests").is_some(),
+            name == "fetch"
+        );
+        assert_eq!(
+            input["properties"].get("expected_sha256").is_some(),
+            matches!(name, "fetch" | "evidence")
+        );
         if let Some(formats) = input["properties"]["format"]["enum"].as_array() {
             assert!(!formats.contains(&json!("raw")), "{name}");
         }
@@ -1569,6 +1617,25 @@ fn omitted_options_default_identically_on_both_surfaces() {
             compared += 1;
         }
     }
+    let evidence = command.find_subcommand("evidence").unwrap();
+    let properties = &catalog["operations"]["evidence"]["mcp_input"]["properties"];
+    for (action, field) in [
+        ("read", "offset"),
+        ("read", "verify_blob"),
+        ("search", "limit"),
+        ("diff", "reextract"),
+    ] {
+        let argument = evidence
+            .find_subcommand(action)
+            .unwrap()
+            .get_arguments()
+            .find(|argument| argument.get_id() == field)
+            .unwrap();
+        assert_eq!(
+            argument.get_default_values(),
+            &[properties[field]["default"].to_string()]
+        );
+    }
     assert!(compared >= 60, "compared only {compared} parameters");
 }
 
@@ -1627,9 +1694,21 @@ fn option_enums_spell_variants_identically_everywhere() {
     spellings::<SearchProvider>();
     spellings::<SearchMode>();
     spellings::<Freshness>();
+    spellings::<pleb::mcp::EvidenceActionKind>();
 
-    let catalog = schema_catalog();
     let command = pleb::cli::Cli::command();
+    let cli_evidence = command.find_subcommand("evidence").unwrap();
+    let cli_actions: Vec<_> = cli_evidence
+        .get_subcommands()
+        .map(|command| json!(command.get_name()))
+        .filter(|action| action != "init" && action != "import")
+        .collect();
+    let catalog = schema_catalog();
+    assert_eq!(
+        cli_actions,
+        members(&catalog["operations"]["evidence"]["mcp_input"]["properties"]["action"])
+    );
+
     let mut compared = 0;
     for operation in ["fetch", "extract", "search", "crawl", "map"] {
         let subcommand = command.find_subcommand(operation).unwrap();
@@ -1656,4 +1735,283 @@ fn option_enums_spell_variants_identically_everywhere() {
         }
     }
     assert!(compared >= 20, "compared only {compared} enum parameters");
+}
+
+fn extra_field(instance: &Value) -> Value {
+    let mut invalid = instance.clone();
+    invalid["unexpected"] = json!(true);
+    invalid
+}
+
+fn evidence_schema() -> Value {
+    success(
+        pleb(UNWRITABLE)
+            .args(["schema", "evidence"])
+            .output()
+            .unwrap(),
+    )
+}
+
+fn check_evidence_output(catalog: &Value, name: &str, output: &Value) {
+    check_entry(
+        name,
+        &catalog["outputs"][name],
+        std::slice::from_ref(output),
+        &[extra_field(output)],
+    );
+}
+
+#[test]
+fn evidence_input_constraints_agree_with_rpc_validation() {
+    let state = TempStateDir::new();
+    let catalog = evidence_schema();
+    let citation = "cite:audit/ev_0123456789abcdef#doc@0..5";
+    let reference = "audit/ev_0123456789abcdef";
+    let valid = [
+        json!({"action": "capture", "collection": "audit", "url": URL, "expected_sha256": "0".repeat(64), "max_collection_bytes": 1024, "verify_blob": false, "reextract": false}),
+        json!({"action": "read", "citation": citation, "offset": 0, "max_bytes": 5, "verify_blob": true}),
+        json!({"action": "search", "collection": "audit", "query": "term", "limit": 8, "max_bytes": 5}),
+        json!({"action": "diff", "left": citation, "right": citation, "reextract": true}),
+        json!({"action": "diff", "left": reference, "right": reference, "max_bytes": 5}),
+        json!({"action": "diff", "collection": "audit", "url": URL}),
+        json!({"action": "list"}),
+        json!({"action": "list", "collection": "audit"}),
+        json!({"action": "delete", "collection": "audit", "snapshot_id": "ev_0123456789abcdef"}),
+    ];
+    let mut invalid = vec![
+        json!({}),
+        json!({"action": "import"}),
+        json!({"action": "read", "citation": "bad"}),
+        json!({"action": "read", "citation": citation, "offset": -1}),
+        json!({"action": "read", "citation": citation, "max_bytes": 0}),
+        json!({"action": "search", "collection": "audit", "query": " ", "limit": 51}),
+        json!({"action": "capture", "collection": "Audit", "url": URL}),
+        json!({"action": "capture", "collection": "audit", "url": "file:///tmp/attestation"}),
+        json!({"action": "capture", "collection": "audit", "url": URL, "expected_sha256": "bad"}),
+        json!({"action": "diff", "left": reference, "right": citation}),
+        json!({"action": "diff", "left": citation, "right": citation, "collection": "audit"}),
+        json!({"action": "delete", "collection": "audit"}),
+        json!({"action": "delete", "collection": "audit", "snapshot_id": "bad"}),
+        json!({"action": "delete", "collection": "audit", "snapshot_id": "ev_0123456789abcdef", "all": true}),
+        json!({"action": "list", "offset": []}),
+        json!({"action": "list", "left": null}),
+        json!({"action": "list", "verify_blob": true}),
+        json!({"action": "list", "verify_blob": false}),
+        json!({"action": "capture", "collection": "audit", "url": URL, "reextract": true}),
+        json!({"action": "read", "citation": null}),
+    ];
+    for key in [
+        "all",
+        "mcp_access",
+        "allow_mcp_exposure",
+        "source",
+        "content_type",
+        "unknown",
+    ] {
+        let mut arguments = json!({"action": "list"});
+        arguments[key] = Value::Null;
+        invalid.push(arguments);
+    }
+    check_entry("evidence input", &catalog["mcp_input"], &valid, &invalid);
+    let responses = mcp_exchange(
+        state.path(),
+        invalid.iter().enumerate().map(|(id, arguments)| {
+            (
+                id,
+                "tools/call",
+                json!({"name": "pleb_evidence", "arguments": arguments}),
+            )
+        }),
+    );
+    assert_eq!(responses.len(), invalid.len());
+    for (response, arguments) in responses.iter().zip(invalid) {
+        assert_eq!(response["error"]["code"], -32602, "{arguments}: {response}");
+    }
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[test]
+fn offline_evidence_outputs_validate_against_their_schema() {
+    let state = TempStateDir::new();
+    let catalog = evidence_schema();
+    let cli = |arguments: &[&str]| {
+        success(
+            pleb(state.path())
+                .args(["evidence", "--json"])
+                .args(arguments)
+                .output()
+                .unwrap(),
+        )
+    };
+    let initialized = cli(&["init", "audit", "--mcp-access", "read-write"]);
+    check_evidence_output(&catalog, "cli_init_json", &initialized);
+
+    let path = state.path().join("manual.md");
+    let import = |text| {
+        std::fs::write(&path, text).unwrap();
+        cli(&[
+            "import",
+            "audit",
+            path.to_str().unwrap(),
+            "--allow-mcp-exposure",
+            "--url",
+            URL,
+        ])
+    };
+    let first = import("# Manual\n\nCafé latency was stable.\n");
+    let second = import("# Manual\n\nCafé latency improved.\n");
+    check_evidence_output(&catalog, "cli_import_json", &first);
+
+    let citation = first["citation"].as_str().unwrap();
+    let other = second["citation"].as_str().unwrap();
+    let id = first["snapshot_id"].as_str().unwrap();
+    let read = cli(&["read", citation, "--verify-blob"]);
+    let mut nested_extra = read.clone();
+    nested_extra["provenance"]["unexpected"] = json!(true);
+    check_entry(
+        "cli_read_json",
+        &catalog["outputs"]["cli_read_json"],
+        &[read],
+        &[nested_extra],
+    );
+    for (name, output) in [
+        ("cli_search_json", cli(&["search", "audit", "latency"])),
+        ("cli_diff_json", cli(&["diff", citation, other])),
+        (
+            "cli_diff_json",
+            cli(&["diff", "--collection", "audit", "--url", URL]),
+        ),
+        ("cli_list_json", cli(&["list"])),
+        ("cli_list_json", cli(&["list", "audit"])),
+    ] {
+        check_evidence_output(&catalog, name, &output);
+    }
+    let requests = [
+        json!({"action": "read", "citation": citation, "verify_blob": true, "max_bytes": 6}),
+        json!({"action": "search", "collection": "audit", "query": "latency"}),
+        json!({"action": "diff", "left": citation, "right": other}),
+        json!({"action": "diff", "collection": "audit", "url": URL, "reextract": true}),
+        json!({"action": "list"}),
+        json!({"action": "list", "collection": "audit"}),
+        json!({"action": "delete", "collection": "audit", "snapshot_id": id}),
+        json!({"action": "read", "citation": citation}),
+    ];
+    let responses = mcp_exchange(
+        state.path(),
+        std::iter::once((0, "initialize", initialize_params("2025-06-18"))).chain(
+            requests.iter().enumerate().map(|(index, arguments)| {
+                (
+                    index + 1,
+                    "tools/call",
+                    json!({"name": "pleb_evidence", "arguments": arguments}),
+                )
+            }),
+        ),
+    );
+    assert_eq!(responses.len(), requests.len() + 1);
+    for (response, arguments) in responses[1..responses.len() - 1].iter().zip(requests) {
+        let result = &response["result"];
+        assert_eq!(result["isError"], false, "{response}");
+        let metadata = &result["structuredContent"];
+        assert_eq!(metadata["action"], arguments["action"]);
+        check_evidence_output(&catalog, "mcp_structured", metadata);
+    }
+    let result = &responses.last().unwrap()["result"];
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(result.get("structuredContent").is_none());
+    let error: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error["kind"], "not_found");
+    check_entry(
+        "evidence MCP error",
+        &catalog["errors"]["mcp_tool_error"],
+        std::slice::from_ref(&error),
+        &[extra_field(&error)],
+    );
+    check_evidence_output(
+        &catalog,
+        "cli_delete_json",
+        &cli(&["delete", "audit", second["snapshot_id"].as_str().unwrap()]),
+    );
+    check_evidence_output(
+        &catalog,
+        "cli_delete_json",
+        &cli(&["delete", "audit", "--all"]),
+    );
+}
+
+#[tokio::test]
+async fn localhost_evidence_capture_outputs_validate_against_their_schema() {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::evidence::{ops::capture_public_snapshot, McpAccess};
+    use std::sync::Arc;
+
+    let state = TempStateDir::new();
+    let catalog = evidence_schema();
+    let origin = super::mcp_and_setup::spawn_mcp_test_origin().await;
+    let url = format!("{origin}/doc");
+    let context = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            cef_renderer_executable: Some(state.path().join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    // Capture uses the CLI's real operation and JSON type with the same local origin as MCP.
+    // The production CLI bars localhost capture.
+    let captured = capture_public_snapshot(
+        &context,
+        &"cli".parse().unwrap(),
+        &url,
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap();
+    check_evidence_output(&catalog, "cli_capture_json", &serialized(captured));
+
+    let (mut writer, server_in) = tokio::io::duplex(4096);
+    let (server_out, client_in) = tokio::io::duplex(4096);
+    let server = tokio::spawn(pleb::mcp::serve_io(
+        context,
+        tokio::io::BufReader::new(server_in),
+        server_out,
+    ));
+    let mut reader = tokio::io::BufReader::new(client_in);
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(1, "2025-06-18"),
+    )
+    .await;
+    let response = send_rpc(&mut writer, &mut reader, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "pleb_evidence", "arguments": {"action": "capture", "collection": "mcp", "url": url}},
+    })).await;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    check_evidence_output(
+        &catalog,
+        "mcp_structured",
+        &response["result"]["structuredContent"],
+    );
+    drop(writer);
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "requires PLEB_TEST_PUBLIC_EVIDENCE_URL for a public origin that permits anonymous capture"]
+fn public_evidence_capture_cli_json_matches_its_schema() {
+    let state = TempStateDir::new();
+    let url = std::env::var("PLEB_TEST_PUBLIC_EVIDENCE_URL").unwrap();
+    let output = success(
+        pleb(state.path())
+            .args(["evidence", "--json", "capture", "audit", &url])
+            .output()
+            .unwrap(),
+    );
+    check_evidence_output(&evidence_schema(), "cli_capture_json", &output);
 }

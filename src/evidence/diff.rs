@@ -176,6 +176,25 @@ pub async fn diff_evidence(
     reextract: bool,
     max_bytes: Option<usize>,
 ) -> Result<DiffOutput, EvidenceError> {
+    diff_evidence_with_access(
+        state_dir,
+        pdf_worker_executable,
+        target,
+        reextract,
+        max_bytes,
+        super::McpAccess::None,
+    )
+    .await
+}
+
+pub(crate) async fn diff_evidence_with_access(
+    state_dir: &Path,
+    pdf_worker_executable: Option<&Path>,
+    target: DiffTarget,
+    reextract: bool,
+    max_bytes: Option<usize>,
+    required_access: super::McpAccess,
+) -> Result<DiffOutput, EvidenceError> {
     let (left_handle, right_handle, literal, left, right) = match target {
         DiffTarget::Pair { left, right } => {
             let literal = matches!(left, DiffReference::Citation(_));
@@ -195,6 +214,10 @@ pub async fn diff_evidence(
             } else {
                 (second, &first)
             };
+            left_collection.manifest().require_access(required_access)?;
+            right_collection
+                .manifest()
+                .require_access(required_access)?;
             let left_read = load_snapshot(
                 left_collection,
                 &left.snapshot_id,
@@ -216,6 +239,7 @@ pub async fn diff_evidence(
                 .map_err(|error| EvidenceError::InvalidInput(error.to_string()))?;
             let store = existing_store(state_dir, &collection)?;
             let locked = store.lock_collection(&collection)?;
+            locked.manifest().require_access(required_access)?;
             let [left_id, right_id] = latest_for_url(&locked, canonical_url.as_str())?;
             let left_read =
                 load_snapshot(&locked, &left_id, reextract, pdf_worker_executable).await?;
