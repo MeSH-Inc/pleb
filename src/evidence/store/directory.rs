@@ -75,9 +75,25 @@ impl Directory {
     }
 
     pub(super) fn lock(&self, name: &str, exclusive: bool) -> Result<Lock, EvidenceError> {
-        let file = self
-            .open_at(name, libc::O_RDWR | libc::O_CREAT | FILE_FLAGS, 0o600)
-            .map_err(|error| opening_error(name, error))?;
+        self.lock_optional(name, exclusive)?
+            .ok_or_else(|| integrity(name))
+    }
+
+    pub(super) fn lock_optional(
+        &self,
+        name: &str,
+        exclusive: bool,
+    ) -> Result<Option<Lock>, EvidenceError> {
+        let flags = if exclusive {
+            libc::O_RDWR | libc::O_CREAT
+        } else {
+            libc::O_RDONLY
+        };
+        let file = match self.open_at(name, flags | FILE_FLAGS, 0o600) {
+            Ok(file) => file,
+            Err(error) if !exclusive && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(opening_error(name, error)),
+        };
         verify_file(&file, name, 0)?;
         let operation = if exclusive {
             libc::LOCK_EX
@@ -91,7 +107,7 @@ impl Directory {
                 result => result?,
             }
             verify_file(&file, name, 0)?;
-            return Ok(Lock { _file: file });
+            return Ok(Some(Lock { _file: file }));
         }
     }
 

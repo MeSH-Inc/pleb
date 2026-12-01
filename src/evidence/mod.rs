@@ -1,5 +1,8 @@
 pub mod citation;
+pub mod diff;
 pub mod index;
+pub mod ops;
+pub mod search;
 pub mod store;
 
 pub use citation::{ByteSlice, CitationHandle, CitationLocator, CollectionName, SnapshotId};
@@ -23,7 +26,18 @@ pub fn current_extractor_version() -> String {
     format!("{}+e{EXTRACTOR_EPOCH}", env!("CARGO_PKG_VERSION"))
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum McpAccess {
     #[default]
@@ -32,7 +46,7 @@ pub enum McpAccess {
     ReadWrite,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OriginKind {
     PublicHttp,
@@ -75,7 +89,7 @@ impl CanonicalExtractOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrityReport {
     pub record_verified: bool,
     pub projection_verified: bool,

@@ -1,3 +1,5 @@
+mod evidence_command;
+
 use clap::{CommandFactory, Parser};
 use pleb::arguments::fetch::FetchPlan;
 use pleb::arguments::search::SearchPlan;
@@ -261,6 +263,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
     match cli.command {
         Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
+        Command::Evidence { action } => evidence_command::run(action, config, json).await,
         Command::Daemon { action } => match action {
             DaemonAction::Run { .. } => {
                 #[cfg(unix)]

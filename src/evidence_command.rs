@@ -1,0 +1,270 @@
+use std::process::ExitCode;
+
+use pleb::arguments::Bounded;
+use pleb::cli::EvidenceAction;
+use pleb::context::{RuntimeConfig, RuntimeContext};
+use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffOutput};
+use pleb::evidence::ops::{
+    capture_public_snapshot, delete_evidence, import_local_snapshot, init_collection,
+    list_evidence, read_evidence_citation, CaptureOutput, CollectionSummary, ListOutput,
+};
+use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
+use pleb::evidence::{EvidenceError, McpAccess};
+use serde::Serialize;
+
+use crate::{print_json, CliError};
+
+impl From<EvidenceError> for CliError {
+    fn from(error: EvidenceError) -> Self {
+        if let EvidenceError::Fetch(error) = error {
+            return Self::from_fetch(error);
+        }
+        Self {
+            kind: error.kind(),
+            exit_code: error.exit_code() as u8,
+            message: error.to_string(),
+            block_reason: None,
+        }
+    }
+}
+
+pub async fn run(
+    action: EvidenceAction,
+    config: RuntimeConfig,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let state_dir = &config.state_dir;
+    let pdf_worker = config.pdf_worker_executable.as_deref();
+    match action {
+        EvidenceAction::Init(args) => {
+            let result = init_collection(
+                state_dir,
+                &args.collection,
+                args.max_bytes.get(),
+                args.max_snapshots.as_usize(),
+                args.mcp_access,
+            )?;
+            emit(json, &result, |result| print_collection(&result.summary))?;
+        }
+        EvidenceAction::Capture(args) => {
+            if config.proxy.is_some()
+                || std::env::var("PLEB_PROXY").is_ok_and(|proxy| !proxy.trim().is_empty())
+            {
+                return Err(CliError::invalid_input(
+                    "public requests cannot run when an explicit proxy is configured",
+                ));
+            }
+            // Public capture dispatches to in-process, DNS-pinned HTTP. Use a
+            // lazy context so request validation runs before transport setup.
+            let context = RuntimeContext::new(RuntimeConfig {
+                use_daemon: true,
+                ..config
+            })
+            .map_err(|error| CliError::runtime("runtime_error", error))?;
+            let result = capture_public_snapshot(
+                &context,
+                &args.collection,
+                args.url.as_str(),
+                args.expected_sha256,
+                args.max_collection_bytes.map(Bounded::get),
+                McpAccess::None,
+            )
+            .await?;
+            emit(json, &result, print_capture)?;
+        }
+        EvidenceAction::Import(args) => {
+            let (collection, options) = args.into_import();
+            let result = import_local_snapshot(state_dir, pdf_worker, &collection, options).await?;
+            emit(json, &result, print_capture)?;
+        }
+        EvidenceAction::Read(args) => {
+            let result = read_evidence_citation(
+                state_dir,
+                &args.citation,
+                args.offset.as_usize(),
+                args.max_bytes.map(Bounded::as_usize),
+                args.verify_blob,
+            )?;
+            emit(json, &result, |result| {
+                println!("`{}`\n", result.citation);
+                if result.truncated {
+                    if let Some(offset) = result.next_offset {
+                        println!("> Passage truncated. Continue with `--offset {offset}`.\n");
+                    } else {
+                        println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
+                    }
+                }
+                print!("{}", result.content);
+            })?;
+        }
+        EvidenceAction::Search(args) => {
+            let result = search_evidence_collection(
+                state_dir,
+                &args.collection,
+                args.query.as_str(),
+                args.limit.as_usize(),
+                args.max_bytes.map(Bounded::as_usize),
+            )?;
+            emit(json, &result, |result| {
+                if result.match_outcome == MatchOutcome::NoMatch {
+                    println!("No matching passages in `{}`.", result.collection);
+                }
+                for hit in &result.matches {
+                    println!(
+                        "- `{}` ({:.6})\n\n  {}\n",
+                        hit.citation,
+                        hit.score,
+                        hit.snippet.replace('\n', "\n  ")
+                    );
+                }
+            })?;
+        }
+        EvidenceAction::Diff(args) => {
+            let (reextract, max_bytes) = (args.reextract, args.max_bytes.map(Bounded::as_usize));
+            let result = diff_evidence(
+                state_dir,
+                pdf_worker,
+                args.into_target()?,
+                reextract,
+                max_bytes,
+            )
+            .await?;
+            emit(json, &result, print_diff)?;
+        }
+        EvidenceAction::List(args) => {
+            let result = list_evidence(state_dir, args.collection.as_ref())?;
+            emit(json, &result, |result| match result {
+                ListOutput::Collections { collections } => {
+                    if collections.is_empty() {
+                        println!("No evidence collections.");
+                    }
+                    for collection in collections {
+                        print_collection(collection);
+                    }
+                }
+                ListOutput::Snapshots { summary, snapshots } => {
+                    print_collection(summary);
+                    for snapshot in snapshots {
+                        if let Some(url) = &snapshot.final_url {
+                            println!("- `{}` ({url})", snapshot.citation);
+                        } else {
+                            println!("- `{}`", snapshot.citation);
+                        }
+                    }
+                }
+            })?;
+        }
+        EvidenceAction::Delete(args) => {
+            let (collection, target) = args.into_target()?;
+            let result = delete_evidence(state_dir, &collection, target)?;
+            emit(json, &result, |result| match &result.deleted_snapshot_id {
+                Some(id) => println!(
+                    "Deleted `{}/{id}`. {} snapshots remain.",
+                    result.collection, result.remaining_snapshots
+                ),
+                None => println!("Deleted collection `{}`.", result.collection),
+            })?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit<T: Serialize>(json: bool, result: &T, markdown: impl FnOnce(&T)) -> Result<(), CliError> {
+    if json {
+        print_json(result)
+    } else {
+        markdown(result);
+        Ok(())
+    }
+}
+
+fn print_collection(summary: &CollectionSummary) {
+    println!(
+        "- `{}` · {}/{} snapshots · {}/{} bytes · MCP {}",
+        summary.collection,
+        summary.snapshot_count,
+        summary.max_snapshots,
+        summary.total_bytes,
+        summary.max_total_bytes,
+        clap::ValueEnum::to_possible_value(&summary.mcp_access)
+            .unwrap()
+            .get_name(),
+    );
+}
+
+fn print_capture(result: &CaptureOutput) {
+    println!("`{}`\n", result.citation);
+    for unit in &result.units {
+        println!("- `{}` {}", unit.citation, unit.heading);
+    }
+}
+
+fn print_diff(result: &DiffOutput) {
+    println!(
+        "`{}` → `{}` ({:?})\n",
+        result.left_citation, result.right_citation, result.comparison_mode
+    );
+    println!("- Source bytes changed: {}", result.source_bytes_changed);
+    println!(
+        "- Projected text changed: {}",
+        result.projected_text_changed
+    );
+    println!("- Passage changed: {}", result.passage_changed);
+    println!(
+        "- Extractor version changed: {}",
+        result.extractor_version_changed
+    );
+
+    match &result.details {
+        DiffDetails::Passage {
+            line_diff,
+            line_diff_truncated,
+            ..
+        } => {
+            print_line_diff(line_diff, *line_diff_truncated);
+        }
+        DiffDetails::Snapshot {
+            changed_units,
+            added_units,
+            removed_units,
+            ambiguous_units,
+            unchanged_unit_count,
+        } => {
+            println!("- Unchanged passages: {unchanged_unit_count}");
+            for unit in changed_units {
+                println!(
+                    "\nChanged `{}` → `{}`",
+                    unit.left.citation, unit.right.citation
+                );
+                print_line_diff(&unit.line_diff, unit.line_diff_truncated);
+            }
+            for unit in added_units {
+                println!("- Added `{}`", unit.citation);
+            }
+            for unit in removed_units {
+                println!("- Removed `{}`", unit.citation);
+            }
+            for group in ambiguous_units {
+                println!("- Ambiguous alignment `{}`", group.alignment_key);
+                for unit in &group.left {
+                    println!("  - Left `{}`", unit.citation);
+                }
+                for unit in &group.right {
+                    println!("  - Right `{}`", unit.citation);
+                }
+            }
+        }
+    }
+}
+
+fn print_line_diff(diff: &str, truncated: bool) {
+    if !diff.is_empty() {
+        println!();
+        for line in diff.lines() {
+            println!("    {line}");
+        }
+    }
+    if truncated {
+        println!("\n> Line diff truncated.");
+    }
+}

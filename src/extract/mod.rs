@@ -1151,9 +1151,7 @@ pub(crate) fn apply_projection_or_slice(
             warning,
         };
     }
-    while start < working_str.len() && !working_str.is_char_boundary(start) {
-        start += 1;
-    }
+    start = ceil_char_boundary(working_str, start);
     if start >= working_str.len() {
         return ProjectionResult {
             content: String::new(),
@@ -1302,6 +1300,14 @@ pub(crate) fn choose_boundary_cut(text: &str, limit: usize) -> usize {
         }
     }
     clamped
+}
+
+pub(crate) fn ceil_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
 }
 
 pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

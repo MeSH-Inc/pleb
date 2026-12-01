@@ -1,0 +1,636 @@
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::{
+    CanonicalExtractOptions, CitationHandle, CollectionManifest, CollectionName, CommitSnapshot,
+    EvidenceError, EvidenceStore, IntegrityReport, McpAccess, OriginKind, PassageUnit, SnapshotId,
+    SnapshotRecord, UnitKind, DEFAULT_MAX_SNAPSHOTS, DEFAULT_MAX_TOTAL_BYTES,
+};
+use crate::arguments::Sha256Digest;
+use crate::context::RuntimeContext;
+use crate::extract;
+use crate::fetch::{
+    self, sha256_hex, ContentOutcome, FetchError, FetchOptions, ProjectionRecipe,
+    PublicFetchRequest, UnsupportedContentReason,
+};
+use crate::policy::RenderMode;
+use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CollectionSummary {
+    pub collection: CollectionName,
+    pub mcp_access: McpAccess,
+    pub max_total_bytes: u64,
+    pub max_snapshots: usize,
+    pub total_bytes: u64,
+    pub snapshot_count: usize,
+}
+
+impl From<&CollectionManifest> for CollectionSummary {
+    fn from(manifest: &CollectionManifest) -> Self {
+        Self {
+            collection: manifest.collection.clone(),
+            mcp_access: manifest.mcp_access,
+            max_total_bytes: manifest.max_total_bytes,
+            max_snapshots: manifest.max_snapshots,
+            total_bytes: manifest.total_bytes,
+            snapshot_count: manifest.snapshots.len(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InitOutput {
+    #[serde(flatten)]
+    pub summary: CollectionSummary,
+    pub created: bool,
+}
+
+pub fn init_collection(
+    state_dir: &Path,
+    collection: &CollectionName,
+    max_total_bytes: u64,
+    max_snapshots: usize,
+    mcp_access: McpAccess,
+) -> Result<InitOutput, EvidenceError> {
+    let (manifest, created) = EvidenceStore::open_writable(state_dir)?.initialize_collection(
+        collection,
+        max_total_bytes,
+        max_snapshots,
+        mcp_access,
+    )?;
+    Ok(InitOutput {
+        summary: (&manifest).into(),
+        created,
+    })
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Provenance {
+    pub origin_kind: OriginKind,
+    pub requested_url: Option<String>,
+    pub final_url: Option<String>,
+    pub representation_url: Option<String>,
+    pub status_code: Option<u16>,
+    pub content_type: Option<String>,
+    pub title: Option<String>,
+    pub strategy: String,
+    pub acquired_sha256: String,
+    pub projected_sha256: String,
+    pub unit_index_sha256: String,
+    pub extractor_version: String,
+    pub captured_at_unix: u64,
+    pub warning: Option<String>,
+}
+
+impl From<SnapshotRecord> for Provenance {
+    fn from(record: SnapshotRecord) -> Self {
+        Self {
+            origin_kind: record.origin_kind,
+            requested_url: record.requested_url,
+            final_url: record.final_url,
+            representation_url: record.representation_url,
+            status_code: record.status_code,
+            content_type: record.content_type,
+            title: record.title,
+            strategy: record.strategy,
+            acquired_sha256: record.acquired_sha256,
+            projected_sha256: record.projected_sha256,
+            unit_index_sha256: record.unit_index_sha256,
+            extractor_version: record.extractor_version,
+            captured_at_unix: record.captured_at_unix,
+            warning: record.warning,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PassageUnitSummary {
+    pub citation: String,
+    pub locator: String,
+    pub kind: UnitKind,
+    pub heading: String,
+    pub heading_path: Vec<String>,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub alignment_key: String,
+}
+
+impl PassageUnitSummary {
+    pub(super) fn new(
+        collection: &CollectionName,
+        snapshot_id: &SnapshotId,
+        unit: PassageUnit,
+    ) -> Self {
+        Self {
+            citation: format!("cite:{collection}/{snapshot_id}#{}", unit.locator),
+            locator: unit.locator,
+            kind: unit.kind,
+            heading: unit.heading,
+            heading_path: unit.heading_path,
+            byte_start: unit.byte_start,
+            byte_end: unit.byte_end,
+            alignment_key: unit.alignment_key,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CaptureOutput {
+    pub snapshot_id: SnapshotId,
+    pub collection: CollectionName,
+    pub citation: String,
+    #[serde(flatten)]
+    pub provenance: Provenance,
+    pub content_outcome: ContentOutcome,
+    pub source_bytes: u64,
+    pub projected_bytes: u64,
+    pub unit_count: usize,
+    pub units: Vec<PassageUnitSummary>,
+}
+
+impl From<SnapshotRecord> for CaptureOutput {
+    fn from(mut record: SnapshotRecord) -> Self {
+        let units = std::mem::take(&mut record.units)
+            .into_iter()
+            .map(|unit| PassageUnitSummary::new(&record.collection, &record.snapshot_id, unit))
+            .collect::<Vec<_>>();
+        Self {
+            citation: document_citation(&record.collection, record.snapshot_id.as_str()),
+            collection: record.collection.clone(),
+            snapshot_id: record.snapshot_id.clone(),
+            content_outcome: record.content_outcome,
+            source_bytes: record.source_bytes,
+            projected_bytes: record.projected_bytes,
+            provenance: record.into(),
+            unit_count: units.len(),
+            units,
+        }
+    }
+}
+
+pub async fn capture_public_snapshot(
+    ctx: &RuntimeContext,
+    collection: &CollectionName,
+    url: &str,
+    expected_sha256: Option<Sha256Digest>,
+    max_collection_bytes: Option<u64>,
+    default_mcp_access: McpAccess,
+) -> Result<CaptureOutput, EvidenceError> {
+    let request = PublicFetchRequest::new(
+        ctx,
+        url,
+        FetchOptions {
+            extract: CanonicalExtractOptions::canonical().to_extract_options(),
+            render: RenderMode::Cronet,
+            respect_robots: true,
+            no_cache: true,
+            expected_sha256,
+            ..FetchOptions::default()
+        },
+        false,
+    )
+    .map_err(FetchError::from)?;
+    // Capture always uses the anonymous HTTP transport. CDP is never consulted.
+    let state_dir = &ctx.config.state_dir;
+    let check = |manifest: &CollectionManifest| check_budget(manifest, max_collection_bytes);
+    let initial = initial_manifest(collection, max_collection_bytes, default_mcp_access)?;
+    check_collection_if_present(state_dir, collection, check)?;
+    let acquired = fetch::acquire_public_representation_for_evidence(ctx, &request).await?;
+    let projected = fetch::project_representation(
+        ctx,
+        &acquired.raw_bytes,
+        &acquired.recipe,
+        acquired.content_type.as_deref(),
+        &request.options().extract,
+    )
+    .await?;
+    let record = EvidenceStore::commit_with_initial_manifest(
+        state_dir,
+        initial,
+        CommitSnapshot::public_http(&acquired, &projected),
+        check,
+    )?;
+    Ok(record.into())
+}
+
+#[derive(Debug, Clone)]
+pub enum ImportSource {
+    Path(PathBuf),
+    Stdin,
+}
+
+#[derive(Debug)]
+pub struct ImportOptions {
+    pub source: ImportSource,
+    pub url: Option<String>,
+    pub content_type: Option<String>,
+    pub allow_mcp_exposure: bool,
+    pub max_collection_bytes: Option<u64>,
+}
+
+pub type ImportOutput = CaptureOutput;
+
+pub async fn import_local_snapshot(
+    state_dir: &Path,
+    pdf_worker_executable: Option<&Path>,
+    collection: &CollectionName,
+    options: ImportOptions,
+) -> Result<ImportOutput, EvidenceError> {
+    let check = |manifest: &CollectionManifest| {
+        if manifest.mcp_access != McpAccess::None && !options.allow_mcp_exposure {
+            return Err(EvidenceError::AccessDenied(
+                "importing local files into an MCP-accessible collection requires --allow-mcp-exposure".into(),
+            ));
+        }
+        check_budget(manifest, options.max_collection_bytes)
+    };
+    let initial = initial_manifest(collection, options.max_collection_bytes, McpAccess::None)?;
+    check_collection_if_present(state_dir, collection, check)?;
+
+    let base_url = options.url.as_deref().map(offline_base_url).transpose()?;
+    let url_path = base_url.as_ref().map_or("", url::Url::path);
+    let extension = match &options.source {
+        ImportSource::Path(path) => path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase),
+        ImportSource::Stdin => None,
+    };
+    let content_type = options
+        .content_type
+        .as_deref()
+        .unwrap_or_else(|| fetch::infer_offline_content_type(extension.as_deref(), url_path));
+    let mut format_url = base_url.clone().unwrap_or_else(|| {
+        url::Url::parse(extract::url::OFFLINE_NO_BASE_URL).expect("static offline URL")
+    });
+    if let Some(extension) = &extension {
+        if url_path.is_empty() || matches!(extension.as_str(), "pdf" | "csv" | "tsv") {
+            format_url.set_path(&format!("/document.{extension}"));
+        }
+    }
+
+    let (raw_bytes, recipe) = match &options.source {
+        ImportSource::Path(path) => read_import(
+            open_import(path)?,
+            &format_url,
+            base_url.as_ref(),
+            content_type,
+        )?,
+        ImportSource::Stdin => read_import(
+            io::stdin().lock(),
+            &format_url,
+            base_url.as_ref(),
+            content_type,
+        )?,
+    };
+    let projected = fetch::project_representation_offline(
+        pdf_worker_executable,
+        &raw_bytes,
+        &recipe,
+        Some(content_type),
+        &CanonicalExtractOptions::canonical().to_extract_options(),
+    )
+    .await?;
+    let base_url = base_url.as_ref().map(url::Url::as_str);
+    let record = EvidenceStore::commit_with_initial_manifest(
+        state_dir,
+        initial,
+        CommitSnapshot {
+            origin_kind: OriginKind::LocalImport,
+            requested_url: base_url,
+            final_url: base_url,
+            representation_url: None,
+            status_code: None,
+            content_type: Some(content_type),
+            strategy: "local_import",
+            raw_bytes: &raw_bytes,
+            recipe: &recipe,
+            projected: &projected,
+        },
+        check,
+    )?;
+    Ok(record.into())
+}
+
+fn offline_base_url(raw: &str) -> Result<url::Url, EvidenceError> {
+    let url = fetch::parse_http_url(raw)
+        .map_err(|error| EvidenceError::InvalidInput(error.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(EvidenceError::InvalidInput(
+            "base URL must not contain userinfo credentials".into(),
+        ));
+    }
+    Ok(url)
+}
+
+fn open_import(path: &Path) -> Result<File, EvidenceError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            EvidenceError::InvalidInput(format!(
+                "cannot open import input {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(EvidenceError::InvalidInput(
+            "import input must be a regular file".into(),
+        ));
+    }
+    Ok(file)
+}
+
+fn read_import(
+    mut reader: impl Read,
+    format_url: &url::Url,
+    base_url: Option<&url::Url>,
+    content_type: &str,
+) -> Result<(Vec<u8>, ProjectionRecipe), EvidenceError> {
+    const PREFIX_BYTES: u64 = 8 * 1024;
+    let mut bytes = Vec::new();
+    (&mut reader).take(PREFIX_BYTES).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(EvidenceError::InvalidInput("empty import input".into()));
+    }
+    let recipe = fetch::document_recipe(
+        &bytes,
+        format_url,
+        base_url.map(ToString::to_string),
+        Some(content_type),
+    );
+    let cap = if matches!(recipe, ProjectionRecipe::Pdf) {
+        DEFAULT_PDF_MAX_RESPONSE_BYTES
+    } else {
+        DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES
+    };
+    reader
+        .take((cap + 1 - bytes.len()) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(FetchError::ResponseTooLarge {
+            url: "local import".into(),
+            limit_bytes: cap,
+        }
+        .into());
+    }
+    if recipe != ProjectionRecipe::Pdf {
+        if let Some(detected) =
+            extract::detect_binary_content_with_magic_sniff(Some(content_type), &bytes, true)
+        {
+            return Err(FetchError::UnsupportedContentType {
+                url: "local import".into(),
+                content_type: detected,
+                byte_count: bytes.len(),
+                reason: UnsupportedContentReason::BinaryPayload,
+            }
+            .into());
+        }
+    }
+    Ok((bytes, recipe))
+}
+
+fn initial_manifest(
+    collection: &CollectionName,
+    max_collection_bytes: Option<u64>,
+    mcp_access: McpAccess,
+) -> Result<CollectionManifest, EvidenceError> {
+    CollectionManifest::empty(
+        collection,
+        max_collection_bytes.unwrap_or(DEFAULT_MAX_TOTAL_BYTES),
+        DEFAULT_MAX_SNAPSHOTS,
+        mcp_access,
+    )
+}
+
+fn check_budget(
+    manifest: &CollectionManifest,
+    max_collection_bytes: Option<u64>,
+) -> Result<(), EvidenceError> {
+    if max_collection_bytes.is_some_and(|bytes| bytes != manifest.max_total_bytes) {
+        return Err(EvidenceError::InvalidInput(
+            "collection already exists with a different byte budget".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_collection_if_present(
+    state_dir: &Path,
+    collection: &CollectionName,
+    check: impl FnOnce(&CollectionManifest) -> Result<(), EvidenceError>,
+) -> Result<(), EvidenceError> {
+    if let Some(store) = EvidenceStore::open_existing(state_dir)? {
+        match store.lock_collection(collection) {
+            Ok(collection) => check(collection.manifest())?,
+            Err(EvidenceError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn existing_store(
+    state_dir: &Path,
+    collection: &CollectionName,
+) -> Result<EvidenceStore, EvidenceError> {
+    EvidenceStore::open_existing(state_dir)?
+        .ok_or_else(|| EvidenceError::NotFound(collection.to_string()))
+}
+
+fn document_citation(collection: &CollectionName, id: &str) -> String {
+    format!("cite:{collection}/{id}#doc")
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadOutput {
+    pub citation: String,
+    pub collection: CollectionName,
+    pub snapshot_id: SnapshotId,
+    pub locator: String,
+    pub unit_kind: UnitKind,
+    pub heading: String,
+    pub heading_path: Vec<String>,
+    pub alignment_key: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub cited_bytes: usize,
+    pub slice_sha256: String,
+    pub offset: usize,
+    pub returned_bytes: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+    pub content: String,
+    pub provenance: Provenance,
+    pub integrity: IntegrityReport,
+}
+
+pub fn read_evidence_citation(
+    state_dir: &Path,
+    handle: &CitationHandle,
+    offset: usize,
+    max_bytes: Option<usize>,
+    verify_blob: bool,
+) -> Result<ReadOutput, EvidenceError> {
+    let read = existing_store(state_dir, &handle.collection)?.read_citation(handle, verify_blob)?;
+    let cited = read.passage;
+    if offset > cited.len() {
+        return Err(EvidenceError::InvalidInput(
+            "offset exceeds cited passage length".into(),
+        ));
+    }
+    // Match fetch's forward alignment when an offset lands inside a character.
+    let offset = extract::ceil_char_boundary(&cited, offset);
+    let remaining = &cited[offset..];
+    let returned_bytes =
+        extract::floor_char_boundary(remaining, max_bytes.unwrap_or(remaining.len()));
+    let truncated = returned_bytes < remaining.len();
+    let next_offset = (truncated && returned_bytes != 0).then_some(offset + returned_bytes);
+    let locator = handle.locator.to_string();
+    let (unit_kind, heading, heading_path, alignment_key) = read.unit.map_or_else(
+        || {
+            (
+                UnitKind::Document,
+                String::new(),
+                Vec::new(),
+                locator.clone(),
+            )
+        },
+        |unit| {
+            (
+                unit.kind,
+                unit.heading,
+                unit.heading_path,
+                unit.alignment_key,
+            )
+        },
+    );
+    Ok(ReadOutput {
+        citation: handle.to_string(),
+        collection: handle.collection.clone(),
+        snapshot_id: handle.snapshot_id.clone(),
+        locator,
+        unit_kind,
+        heading,
+        heading_path,
+        alignment_key,
+        byte_start: read.byte_range.start,
+        byte_end: read.byte_range.end,
+        cited_bytes: cited.len(),
+        slice_sha256: sha256_hex(cited.as_bytes()),
+        offset,
+        returned_bytes,
+        truncated,
+        next_offset,
+        content: remaining[..returned_bytes].to_owned(),
+        provenance: read.record.into(),
+        integrity: read.integrity,
+    })
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapshotSummary {
+    pub snapshot_id: SnapshotId,
+    pub citation: String,
+    pub final_url: Option<String>,
+    pub acquired_sha256: String,
+    pub projected_sha256: String,
+    pub bytes_on_disk: u64,
+    pub captured_at_unix: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ListOutput {
+    Collections {
+        collections: Vec<CollectionSummary>,
+    },
+    Snapshots {
+        #[serde(flatten)]
+        summary: CollectionSummary,
+        snapshots: Vec<SnapshotSummary>,
+    },
+}
+
+pub fn list_evidence(
+    state_dir: &Path,
+    collection: Option<&CollectionName>,
+) -> Result<ListOutput, EvidenceError> {
+    if let Some(collection) = collection {
+        let manifest = existing_store(state_dir, collection)?.list_snapshots(collection)?;
+        let summary = (&manifest).into();
+        let snapshots = manifest
+            .snapshots
+            .into_iter()
+            .map(|(id, entry)| {
+                Ok(SnapshotSummary {
+                    citation: document_citation(collection, &id),
+                    snapshot_id: SnapshotId::parse(&id)?,
+                    final_url: entry.final_url,
+                    acquired_sha256: entry.acquired_sha256,
+                    projected_sha256: entry.projected_sha256,
+                    bytes_on_disk: entry.bytes_on_disk,
+                    captured_at_unix: entry.captured_at_unix,
+                })
+            })
+            .collect::<Result<_, EvidenceError>>()?;
+        Ok(ListOutput::Snapshots { summary, snapshots })
+    } else {
+        let collections = match EvidenceStore::open_existing(state_dir)? {
+            Some(store) => store
+                .list_collections()?
+                .iter()
+                .map(CollectionSummary::from)
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(ListOutput::Collections { collections })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DeleteTarget {
+    Snapshot(SnapshotId),
+    All,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeleteOutput {
+    pub collection: CollectionName,
+    pub deleted_all: bool,
+    pub deleted_snapshot_id: Option<SnapshotId>,
+    pub remaining_snapshots: usize,
+    pub total_bytes: u64,
+}
+
+pub fn delete_evidence(
+    state_dir: &Path,
+    collection: &CollectionName,
+    target: DeleteTarget,
+) -> Result<DeleteOutput, EvidenceError> {
+    let store = EvidenceStore::open_writable(state_dir)?;
+    let (deleted_snapshot_id, remaining_snapshots, total_bytes) = match target {
+        DeleteTarget::Snapshot(id) => {
+            let manifest = store.delete_snapshot(collection, &id)?;
+            (Some(id), manifest.snapshots.len(), manifest.total_bytes)
+        }
+        DeleteTarget::All => {
+            store.delete_collection(collection)?;
+            (None, 0, 0)
+        }
+    };
+    Ok(DeleteOutput {
+        collection: collection.clone(),
+        deleted_all: deleted_snapshot_id.is_none(),
+        deleted_snapshot_id,
+        remaining_snapshots,
+        total_bytes,
+    })
+}

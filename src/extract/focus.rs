@@ -808,30 +808,33 @@ fn strip_inline_markdown_links(text: &str) -> String {
     out
 }
 
-fn tokenize_terms(text: &str) -> Vec<String> {
+pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            emit_identifier_tokens(&cur, &mut terms);
-            cur.clear();
-        }
-    }
-    if !cur.is_empty() {
-        emit_identifier_tokens(&cur, &mut terms);
-    }
+    for_each_term(text, |_, term| terms.push(term));
     terms
 }
 
-fn emit_identifier_tokens(raw: &str, out: &mut Vec<String>) {
+pub(crate) fn for_each_term(text: &str, mut emit: impl FnMut(usize, String)) {
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            emit_identifier_tokens(&text[begin..index], |term| emit(begin, term));
+        }
+    }
+    if let Some(begin) = start {
+        emit_identifier_tokens(&text[begin..], |term| emit(begin, term));
+    }
+}
+
+fn emit_identifier_tokens(raw: &str, mut emit: impl FnMut(String)) {
     let trimmed = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     if trimmed.is_empty() {
         return;
     }
     let lower = trimmed.to_ascii_lowercase();
-    out.push(lower.clone());
+    emit(lower.clone());
     // Split snake_case, kebab-case, paths, and camelCase identifiers into sub-tokens.
     for seg in trimmed
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -839,14 +842,14 @@ fn emit_identifier_tokens(raw: &str, out: &mut Vec<String>) {
     {
         let seg_lower = seg.to_ascii_lowercase();
         if seg_lower.len() >= 2 && seg_lower != lower {
-            out.push(seg_lower.clone());
+            emit(seg_lower.clone());
         }
         let bytes = seg.as_bytes();
         let mut start = 0usize;
         let mut push_part = |part: &str| {
             let p = part.to_ascii_lowercase();
             if p.len() >= 2 && p != seg_lower && p != lower {
-                out.push(p);
+                emit(p);
             }
         };
         for idx in 1..bytes.len() {

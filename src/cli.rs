@@ -8,6 +8,11 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use crate::arguments::evidence::{
+    EvidenceCaptureArguments, EvidenceDeleteArguments, EvidenceDiffArguments,
+    EvidenceImportArguments, EvidenceInitArguments, EvidenceListArguments, EvidenceReadArguments,
+    EvidenceSearchArguments,
+};
 use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
 use crate::arguments::search::SearchArguments;
@@ -165,6 +170,11 @@ pub enum Command {
         #[arg(value_enum, default_value_t = SchemaOperation::All)]
         operation: SchemaOperation,
     },
+    /// Manage local evidence snapshots and replay citations
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceAction,
+    },
     /// Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
     Fetch {
         /// Target URL(s) (http/https), or '-' to read URLs from stdin (optional with --no-navigate as origin assertion)
@@ -313,6 +323,26 @@ pub enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
+}
+
+#[derive(Subcommand)]
+pub enum EvidenceAction {
+    /// Initialize a collection with explicit custody and budget settings
+    Init(EvidenceInitArguments),
+    /// Capture a fresh public representation
+    Capture(EvidenceCaptureArguments),
+    /// Import a local file or stdin
+    Import(EvidenceImportArguments),
+    /// Replay and verify an exact citation
+    Read(EvidenceReadArguments),
+    /// Search the passages in a collection
+    Search(EvidenceSearchArguments),
+    /// Compare citations or align snapshots
+    Diff(EvidenceDiffArguments),
+    /// List collections or their snapshots
+    List(EvidenceListArguments),
+    /// Delete a snapshot or collection
+    Delete(EvidenceDeleteArguments),
 }
 
 #[derive(Subcommand)]

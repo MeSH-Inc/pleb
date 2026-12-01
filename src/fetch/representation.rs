@@ -194,6 +194,23 @@ pub async fn project_representation(
     content_type: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ProjectedRepresentation, FetchError> {
+    project_representation_offline(
+        ctx.config.pdf_worker_executable.as_deref(),
+        raw_bytes,
+        recipe,
+        content_type,
+        options,
+    )
+    .await
+}
+
+pub async fn project_representation_offline(
+    pdf_worker_executable: Option<&std::path::Path>,
+    raw_bytes: &[u8],
+    recipe: &ProjectionRecipe,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ProjectedRepresentation, FetchError> {
     let canonical = CanonicalExtractOptions::canonical().to_extract_options();
     if options.format != canonical.format
         || options.scope != canonical.scope
@@ -212,18 +229,15 @@ pub async fn project_representation(
         ));
     }
     if *recipe == ProjectionRecipe::Pdf {
-        let result = extract::pdf::extract_pdf_supervised(
-            raw_bytes,
-            options,
-            ctx.config.pdf_worker_executable.as_deref(),
-        )
-        .await
-        .map_err(|error| FetchError::UnsupportedContentType {
-            url: "stored representation".into(),
-            content_type: Some("application/pdf".into()),
-            byte_count: raw_bytes.len(),
-            reason: error.into_unsupported_reason(),
-        })?;
+        let result =
+            extract::pdf::extract_pdf_supervised(raw_bytes, options, pdf_worker_executable)
+                .await
+                .map_err(|error| FetchError::UnsupportedContentType {
+                    url: "stored representation".into(),
+                    content_type: Some("application/pdf".into()),
+                    byte_count: raw_bytes.len(),
+                    reason: error.into_unsupported_reason(),
+                })?;
         return Ok(ProjectedRepresentation {
             document: result.document,
             content_outcome: result.content_outcome,
@@ -238,12 +252,23 @@ pub async fn project_representation(
             .expect("static offline sentinel URL is valid")),
     };
     let mut draft = match recipe {
-        ProjectionRecipe::Html { base_url } => extract::extract_document_bytes_draft(
-            raw_bytes,
-            &base(base_url.as_deref())?,
-            content_type.or(Some("text/html")),
-            options,
-        )?,
+        ProjectionRecipe::Html { base_url } => {
+            let inferred;
+            let mime = if extract::is_html_content_type(content_type) {
+                content_type
+            } else {
+                inferred = content_type
+                    .and_then(|mime| mime.split_once(';'))
+                    .map(|(_, parameters)| format!("text/html;{parameters}"));
+                Some(inferred.as_deref().unwrap_or("text/html"))
+            };
+            extract::extract_document_bytes_draft(
+                raw_bytes,
+                &base(base_url.as_deref())?,
+                mime,
+                options,
+            )?
+        }
         ProjectionRecipe::RawForgeCode { .. } | ProjectionRecipe::RawForgeMarkdown { .. } => {
             raw_forge_draft(raw_bytes, recipe, content_type, options)?
         }
@@ -349,39 +374,62 @@ pub(super) fn network_recipe(
     strategy: &str,
     content_type: Option<&str>,
 ) -> ProjectionRecipe {
-    let base_url = Some(final_url.to_string());
-    let mime = extract::extract_mime(content_type);
     if strategy == "markdown_mirror" {
-        ProjectionRecipe::MarkdownMirror {
+        return ProjectionRecipe::MarkdownMirror {
             html_final_url: final_url.to_string(),
             mirror_url: representation_url.unwrap_or(final_url.as_str()).to_owned(),
-        }
-    } else if extract::is_verified_pdf_payload(content_type, final_url.path(), body) {
+        };
+    }
+    document_recipe(body, final_url, Some(final_url.to_string()), content_type)
+}
+
+pub(crate) fn document_recipe(
+    body: &[u8],
+    format_url: &url::Url,
+    base_url: Option<String>,
+    content_type: Option<&str>,
+) -> ProjectionRecipe {
+    let mime = extract::extract_mime(content_type);
+    if extract::is_verified_pdf_payload(content_type, format_url.path(), body) {
         ProjectionRecipe::Pdf
     } else if crate::policy::is_markdown_content_type(content_type) {
         ProjectionRecipe::NegotiatedMarkdown { base_url }
     } else if extract::is_html_content_type(content_type) || extract::has_positive_html_prefix(body)
     {
         ProjectionRecipe::Html { base_url }
-    } else if let Some(data) = extract::effective_data_format(mime.as_deref(), final_url) {
-        let structured_mime = match (mime.as_deref(), data) {
-            (Some("text/plain"), extract::data::DataFormat::Csv) => Some("text/csv"),
-            (Some("text/plain"), extract::data::DataFormat::Tsv) => {
+    } else {
+        let data = extract::effective_data_format(mime.as_deref(), format_url);
+        let inferred_mime = match (mime.as_deref(), data) {
+            (Some("text/plain"), Some(extract::data::DataFormat::Csv)) => Some("text/csv"),
+            (Some("text/plain"), Some(extract::data::DataFormat::Tsv)) => {
                 Some("text/tab-separated-values")
             }
             _ => None,
         };
-        let content_type = match (structured_mime, content_type) {
-            (Some(mime), Some(original)) => Some(original.split_once(';').map_or_else(
+        let content_type = if let (Some(mime), Some(original)) = (inferred_mime, content_type) {
+            Some(original.split_once(';').map_or_else(
                 || mime.to_owned(),
                 |(_, parameters)| format!("{mime};{parameters}"),
-            )),
-            (_, original) => original.map(str::to_owned),
+            ))
+        } else {
+            content_type.map(str::to_owned)
         };
-        ProjectionRecipe::StructuredData { content_type }
-    } else {
-        ProjectionRecipe::PlainText {
-            content_type: content_type.map(str::to_owned),
+        if data.is_some()
+            || matches!(
+                mime.as_deref(),
+                Some(
+                    "application/xml"
+                        | "text/xml"
+                        | "application/rss+xml"
+                        | "application/atom+xml"
+                        | "application/rdf+xml"
+                        | "application/feed+json"
+                )
+            )
+        {
+            ProjectionRecipe::StructuredData { content_type }
+        } else {
+            ProjectionRecipe::PlainText { content_type }
         }
     }
 }
@@ -464,6 +512,109 @@ mod tests {
         );
         assert!(require_public_hop(&mirror).is_ok());
         assert_eq!(mirror.cache_control, ["max-age=0, no-cache"]);
+    }
+
+    #[tokio::test]
+    async fn localhost_raw_source_capture_sends_unsigned_requests() {
+        use crate::auth::{init_web_bot_auth, CredentialStorage};
+        use crate::policy::{RawSourceCandidate, RawSourceKind};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state = StateDirectory::new();
+        init_web_bot_auth(
+            state.path(),
+            "https://agent.example.org/",
+            CredentialStorage::File,
+            false,
+        )
+        .unwrap();
+        let context = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            allow_local_mcp_batch_for_tests: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(context
+            .web_bot_auth_signer_for_url(&"https://example.org".parse().unwrap())
+            .unwrap()
+            .is_some());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, _) = line.split_once(':').unwrap();
+                    assert!(!matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "signature"
+                            | "signature-input"
+                            | "signature-agent"
+                            | "cookie"
+                            | "authorization"
+                    ));
+                }
+                let body = if path == "/robots.txt" {
+                    "User-agent: *\nAllow: /\n"
+                } else {
+                    "fn main() {}\n"
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                paths.push(path);
+            }
+            paths
+        });
+        let logical =
+            url::Url::parse("https://github.com/example/project/blob/main/main.rs").unwrap();
+        let candidate = RawSourceCandidate {
+            raw_url: url::Url::parse(&format!("{base}/main.rs")).unwrap(),
+            filename: "main.rs".into(),
+            kind: RawSourceKind::Code {
+                language: Some("rust"),
+            },
+        };
+        let client = crate::transport::TransportClient::new_anonymous_cookieless(
+            None,
+            context.config.timeout,
+        )
+        .unwrap();
+        let result = acquire_raw_source(
+            &context,
+            logical.as_str(),
+            &logical,
+            &candidate,
+            &super::super::FetchOptions {
+                respect_robots: true,
+                no_cache: true,
+                render: RenderMode::Cronet,
+                ..Default::default()
+            },
+            None,
+            Some(&client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.strategy, "raw_source");
+        assert_eq!(
+            result.representation_url.as_deref(),
+            Some(candidate.raw_url.as_str())
+        );
+        assert_eq!(server.await.unwrap(), ["/robots.txt", "/main.rs"]);
     }
 
     #[tokio::test]

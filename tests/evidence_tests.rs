@@ -1,0 +1,1235 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, Once};
+
+use common::{build_minimal_text_pdf, TempStateDir};
+use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+use pleb::auth::{init_web_bot_auth, CredentialStorage};
+use pleb::context::{RuntimeConfig, RuntimeContext};
+use pleb::evidence::ops::capture_public_snapshot;
+use pleb::evidence::{
+    CanonicalExtractOptions, CollectionName, CommitSnapshot, EvidenceStore, McpAccess, OriginKind,
+};
+use pleb::fetch::{
+    fetch_document, project_representation_offline, sha256_hex, FetchOptions, ProjectionRecipe,
+};
+use pleb::policy::{page_cache::page_cache_stats, RenderMode};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_pleb");
+const SHELL: &[u8] = include_bytes!("corpus/ratchet_js_shell.html");
+const HTML: &str = "<!doctype html><html><head><title>System Guide</title></head><body><main><h1>System Guide</h1><h2>Architecture</h2><p>The durable projection records café latency and verification details.</p><h2>Operations</h2><p>The runbook explains safe restarts and rollback for the service.</p></main></body></html>";
+const OPEN_API: &[u8] = br#"{"openapi":"3.0.3","info":{"title":"Pets","version":"1"},"paths":{"/pets":{"get":{"summary":"List pets","responses":{}}}}}"#;
+
+fn configure_environment() {
+    static SET: Once = Once::new();
+    SET.call_once(|| {
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+    });
+}
+
+fn command(state: &Path) -> Command {
+    let mut command = Command::new(BINARY);
+    command
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--json")
+        .env("PLEB_HOME", state)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env_remove("PLEB_PROXY");
+    command
+}
+
+fn evidence(state: &Path, args: &[&str]) -> Output {
+    command(state).arg("evidence").args(args).output().unwrap()
+}
+
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn error(output: Output, code: i32, kind: &str) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["kind"], kind, "{error}");
+    assert_eq!(error["exit_code"], code);
+    error
+}
+
+fn import_file(state: &Path, collection: &str, path: &Path, flags: &[&str]) -> Output {
+    command(state)
+        .args(["evidence", "import", collection])
+        .arg(path)
+        .args(flags)
+        .output()
+        .unwrap()
+}
+
+fn write_input(state: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = state.join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn string<'value>(value: &'value Value, field: &str) -> &'value str {
+    value[field].as_str().unwrap()
+}
+
+fn files(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn collect(root: &Path, at: &Path, result: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect(root, &path, result);
+            } else {
+                result.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    collect(root, root, &mut result);
+    result
+}
+
+#[test]
+fn read_only_operations_leave_missing_state_untouched() {
+    let parent = TempStateDir::new();
+    let missing = parent.path().join("missing");
+    let reference = "audit/ev_0123456789abcdef";
+    let citation = format!("cite:{reference}#doc");
+    for state in [&missing, &parent.path().to_path_buf()] {
+        assert_eq!(
+            success(evidence(state, &["list"])),
+            json!({"collections": []})
+        );
+        for args in [
+            vec!["list", "audit"],
+            vec!["read", &citation],
+            vec!["search", "audit", "evidence"],
+            vec!["diff", reference, reference],
+        ] {
+            error(evidence(state, &args), 1, "not_found");
+        }
+        assert!(!state.join("evidence").exists());
+    }
+    assert!(!missing.exists());
+    let evidence_root = parent.path().join("evidence");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&evidence_root)
+        .unwrap();
+    assert_eq!(
+        success(evidence(parent.path(), &["list"])),
+        json!({"collections": []})
+    );
+    assert!(!evidence_root.join(".locks").exists());
+    let initialized = success(evidence(&missing, &["init", "audit"]));
+    assert_eq!(fs::metadata(&missing).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(initialized["max_total_bytes"], 256 * 1024 * 1024);
+    assert_eq!(initialized["max_snapshots"], 2048);
+    assert_eq!(initialized["mcp_access"], "none");
+    assert_eq!(initialized["created"], true);
+    assert_eq!(
+        success(evidence(&missing, &["init", "audit"]))["created"],
+        false
+    );
+    error(
+        evidence(&missing, &["init", "audit", "--max-snapshots", "1"]),
+        1,
+        "invalid_input",
+    );
+    error(
+        evidence(&missing, &["init", "audit", "--mcp-access", "read-only"]),
+        1,
+        "invalid_input",
+    );
+    error(
+        evidence(&missing, &["init", "large", "--max-bytes", "1073741825"]),
+        1,
+        "invalid_input",
+    );
+    let before = files(&missing);
+    error(evidence(&missing, &["list", "absent"]), 1, "not_found");
+    assert_eq!(files(&missing), before);
+}
+
+#[test]
+fn offline_import_admission_and_exposure() {
+    let state = TempStateDir::new();
+    let state = state.path();
+    let html = write_input(state, "guide.html", b"<!doctype html><html><body><main><h1>Guide</h1><p>Follow <a href='next.html'>the next guide</a> for the rest of the procedure.</p></main></body></html>");
+    let local = success(import_file(state, "imports", &html, &[]));
+    let before_budget_failure = files(&state.join("evidence"));
+    error(
+        import_file(state, "too-small", &html, &["--max-collection-bytes", "1"]),
+        1,
+        "budget_exceeded",
+    );
+    assert_eq!(files(&state.join("evidence")), before_budget_failure);
+    assert_eq!(local["origin_kind"], "local_import");
+    assert_eq!(local["requested_url"], Value::Null);
+    assert_eq!(local["final_url"], Value::Null);
+    assert_eq!(local["representation_url"], Value::Null);
+    assert_eq!(local["status_code"], Value::Null);
+    assert_eq!(local["strategy"], "local_import");
+    let text = success(evidence(state, &["read", string(&local, "citation")]));
+    assert!(
+        string(&text, "content").contains("[the next guide](next.html)"),
+        "{text}"
+    );
+    let with_base = success(import_file(
+        state,
+        "imports",
+        &html,
+        &["--url", "https://example.org/manual/guide.html"],
+    ));
+    let text = success(evidence(state, &["read", string(&with_base, "citation")]));
+    assert!(
+        string(&text, "content").contains("[the next guide](https://example.org/manual/next.html)")
+    );
+    for url in ["file:///tmp/guide.html", "https://user:secret@example.org/"] {
+        error(
+            import_file(state, "imports", &html, &["--url", url]),
+            1,
+            "invalid_input",
+        );
+    }
+
+    let mut stdin_import = command(state)
+        .args([
+            "evidence",
+            "import",
+            "imports",
+            "-",
+            "--content-type",
+            "text/markdown",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"# Stdin
+
+A regular Markdown document on stdin.
+",
+        )
+        .unwrap();
+    let stdin = success(stdin_import.wait_with_output().unwrap());
+    assert_eq!(
+        stdin["source_bytes"],
+        b"# Stdin\n\nA regular Markdown document on stdin.\n".len()
+    );
+    let read = success(evidence(state, &["read", string(&stdin, "citation")]));
+    assert!(string(&read, "content").contains("regular Markdown document on stdin"));
+
+    let link = state.join("symlink");
+    symlink(&html, &link).unwrap();
+    let empty = write_input(state, "empty.txt", b"");
+    let binary = write_input(state, "binary.txt", b"GIF89aabcdef");
+    let shell = write_input(state, "shell.html", SHELL);
+    let oversized = state.join("oversized.txt");
+    File::create(&oversized)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    for (input, code, kind) in [
+        (link.as_path(), 1, "invalid_input"),
+        (state, 1, "invalid_input"),
+        (empty.as_path(), 1, "invalid_input"),
+        (binary.as_path(), 5, "unsupported_content_type"),
+        (shell.as_path(), 1, "incomplete_document"),
+        (oversized.as_path(), 1, "response_too_large"),
+    ] {
+        let before = files(&state.join("evidence"));
+        error(import_file(state, "rejected", input, &[]), code, kind);
+        assert_eq!(files(&state.join("evidence")), before, "{kind}");
+    }
+    let blank_pdf = write_input(state, "blank.pdf", &build_minimal_text_pdf(&[""]));
+    error(
+        import_file(state, "rejected", &blank_pdf, &[]),
+        1,
+        "incomplete_document",
+    );
+
+    for (collection, access) in [("shared-read", "read-only"), ("shared-write", "read-write")] {
+        success(evidence(
+            state,
+            &["init", collection, "--mcp-access", access],
+        ));
+        error(
+            import_file(state, collection, &state.join("missing-file"), &[]),
+            1,
+            "evidence_access_denied",
+        );
+        error(
+            import_file(
+                state,
+                collection,
+                &html,
+                &["--max-collection-bytes", "123", "--allow-mcp-exposure"],
+            ),
+            1,
+            "invalid_input",
+        );
+        let receipt = success(import_file(
+            state,
+            collection,
+            &html,
+            &["--allow-mcp-exposure"],
+        ));
+        assert_eq!(receipt["collection"], collection);
+    }
+}
+
+#[test]
+fn offline_search_read_budgets_and_blob_lifetime() {
+    let state = TempStateDir::new();
+    let state = state.path();
+    let input = write_input(state, "reference.md", "# Guide\n\nA café ☕ checklist.\n\n## Latency\n\nThe latency verification plan includes repeated latency checks.\n\n## Packet Loss\n\nThe packet counters indicate loss and retries.\n".as_bytes());
+    success(evidence(state, &["init", "audit", "--max-snapshots", "2"]));
+    let first = success(import_file(state, "audit", &input, &[]));
+    let second = success(import_file(state, "audit", &input, &[]));
+    let first_citation = string(&first, "citation");
+    let second_citation = string(&second, "citation");
+    assert_ne!(first_citation, second_citation);
+    let list = success(evidence(state, &["list", "audit"]));
+    assert_eq!(list["snapshot_count"], 2);
+    assert_eq!(list["snapshots"].as_array().unwrap().len(), 2);
+
+    let matched = success(evidence(
+        state,
+        &["search", "audit", "latency", "-n", "2", "--max-bytes", "40"],
+    ));
+    assert_eq!(matched["match_outcome"], "matched");
+    assert_eq!(matched["total_matches"], 2);
+    let hits = matched["matches"].as_array().unwrap();
+    assert!(string(&hits[0], "snapshot_id") < string(&hits[1], "snapshot_id"));
+    for hit in hits {
+        assert!(string(hit, "citation").ends_with("#sec:1"));
+        let snippet = string(hit, "snippet");
+        assert!(snippet.len() <= 40 && snippet.to_ascii_lowercase().contains("latency"));
+        assert!(hit["score"].as_f64().unwrap().is_finite());
+    }
+    let absent = success(evidence(state, &["search", "audit", "inexistent"]));
+    assert_eq!(absent["match_outcome"], "no_match");
+    assert_eq!(absent["matches"], json!([]));
+    for query in ["", "   ", "?!", "-:"] {
+        error(
+            evidence(state, &["search", "audit", query]),
+            1,
+            "invalid_input",
+        );
+    }
+
+    let whole = success(evidence(state, &["read", first_citation]));
+    let content = string(&whole, "content");
+    let start = content.find("café").unwrap();
+    let cited = "café ☕";
+    let handle = format!("{first_citation}@{start}..{}", start + cited.len());
+    let read = success(evidence(
+        state,
+        &[
+            "read",
+            &handle,
+            "--offset",
+            "1",
+            "--max-bytes",
+            "3",
+            "--verify-blob",
+        ],
+    ));
+    assert_eq!(read["content"], "af");
+    assert_eq!(read["cited_bytes"], cited.len());
+    assert_eq!(read["slice_sha256"], sha256_hex(cited.as_bytes()));
+    assert_eq!(read["returned_bytes"], 2);
+    assert_eq!(read["next_offset"], 3);
+    assert_eq!(
+        read["integrity"],
+        json!({"record_verified":true, "projection_verified":true, "unit_verified":true, "blob_verified":true})
+    );
+    let next_read = success(evidence(
+        state,
+        &["read", &handle, "--offset", "3", "--max-bytes", "6"],
+    ));
+    assert_eq!(next_read["content"], "é ☕");
+    assert_eq!(next_read["next_offset"], Value::Null);
+    assert_eq!(
+        success(evidence(state, &["read", &handle, "--offset", "4"]))["content"],
+        " ☕"
+    );
+    error(
+        evidence(state, &["read", &handle, "--offset", "100"]),
+        1,
+        "invalid_input",
+    );
+
+    let before = files(&state.join("evidence"));
+    error(
+        import_file(state, "audit", &input, &[]),
+        1,
+        "budget_exceeded",
+    );
+    assert_eq!(files(&state.join("evidence")), before);
+    let root = state.join("evidence");
+    let blob = root
+        .join("audit/blobs")
+        .join(format!("{}.blob", string(&first, "acquired_sha256")));
+    let lock = root.join(".locks/audit.lock");
+    let lock_inode = fs::metadata(&lock).unwrap().ino();
+    let deleted = success(evidence(
+        state,
+        &["delete", "audit", string(&first, "snapshot_id")],
+    ));
+    assert_eq!(deleted["remaining_snapshots"], 1);
+    assert!(blob.is_file());
+    error(evidence(state, &["read", first_citation]), 1, "not_found");
+    success(evidence(state, &["read", second_citation, "--verify-blob"]));
+    let deleted = success(evidence(
+        state,
+        &["delete", "audit", string(&second, "snapshot_id")],
+    ));
+    assert_eq!(deleted["total_bytes"], 0);
+    assert!(!blob.exists());
+    let deleted = success(evidence(state, &["delete", "audit", "--all"]));
+    assert_eq!(deleted["deleted_all"], true);
+    assert!(!root.join("audit").exists());
+    assert_eq!(fs::metadata(lock).unwrap().ino(), lock_inode);
+}
+
+#[test]
+fn offline_diff_aligns_shifted_headings_and_bounds_utf8_output() {
+    let state = TempStateDir::new();
+    let state = state.path();
+    let before = write_input(state, "before.md", b"# Guide\n\nIntro.\n\n## Target\n\nThe exact cited quotation stays the same. Old sibling sentence.\n\n## Retired\n\nOld instructions.\n\n## Stable\n\nSame instructions.\n");
+    let after = write_input(state, "after.md", "# Guide\n\nIntro.\n\n## Added\n\nNew material.\n\n## Target\n\nThe exact cited quotation stays the same. New café sibling sentence.\n\n## Stable\n\nSame instructions.\n".as_bytes());
+    let url = "https://example.org/guide.md";
+    let old = success(import_file(state, "audit", &before, &["--url", url]));
+    let new = success(import_file(state, "audit", &after, &["--url", url]));
+    let old_id = string(&old, "snapshot_id");
+    let new_id = string(&new, "snapshot_id");
+    let old_slice = format!("cite:audit/{old_id}#sec:1@0..30");
+    let new_slice = format!("cite:audit/{new_id}#sec:2@0..30");
+    let literal = success(evidence(state, &["diff", &old_slice, &new_slice]));
+    assert_eq!(literal["source_bytes_changed"], true);
+    assert_eq!(literal["projected_text_changed"], true);
+    assert_eq!(literal["passage_changed"], false);
+    assert_eq!(literal["left_slice_sha256"], literal["right_slice_sha256"]);
+    assert_eq!(literal["line_diff"], "");
+    let whole_left = format!("audit/{old_id}");
+    let whole_right = format!("audit/{new_id}");
+    let aligned = success(evidence(
+        state,
+        &["diff", &whole_left, &whole_right, "--max-bytes", "40"],
+    ));
+    let changed = &aligned["changed_units"][0];
+    assert_eq!(changed["left"]["locator"], "sec:1");
+    assert_eq!(changed["right"]["locator"], "sec:2");
+    assert!(string(changed, "line_diff").len() <= 40);
+    assert_eq!(changed["line_diff_truncated"], true);
+    assert_eq!(aligned["added_units"][0]["heading"], "Added");
+    assert_eq!(aligned["removed_units"][0]["heading"], "Retired");
+    assert_eq!(aligned["unchanged_unit_count"], 2);
+    let latest = success(evidence(
+        state,
+        &[
+            "diff",
+            "--collection",
+            "audit",
+            "--url",
+            "https://EXAMPLE.ORG:443/guide.md",
+        ],
+    ));
+    assert_eq!(latest["changed_units"][0]["left"]["heading"], "Target");
+    assert_ne!(latest["left_citation"], latest["right_citation"]);
+    error(
+        evidence(state, &["diff", &old_slice, &whole_right]),
+        1,
+        "invalid_input",
+    );
+    error(
+        evidence(
+            state,
+            &[
+                "diff",
+                "--collection",
+                "audit",
+                "--url",
+                "https://example.org/no-snapshots",
+            ],
+        ),
+        1,
+        "not_found",
+    );
+    let literal_documents = success(evidence(
+        state,
+        &[
+            "diff",
+            &format!("cite:{whole_left}"),
+            &format!("cite:{whole_right}"),
+        ],
+    ));
+    assert_eq!(literal_documents["passage_changed"], true);
+    assert_ne!(
+        literal_documents["left_slice_sha256"],
+        literal_documents["right_slice_sha256"]
+    );
+
+    let repeated = write_input(
+        state,
+        "repeated.md",
+        b"# Parent\n\n## Repeated\n\nOne.\n\n## Repeated\n\nTwo.\n",
+    );
+    let fewer = write_input(state, "fewer.md", b"# Parent\n\n## Repeated\n\nTwo.\n");
+    let left = success(import_file(state, "z", &repeated, &[]));
+    let right = success(import_file(state, "a", &fewer, &[]));
+    let comparison = success(evidence(
+        state,
+        &[
+            "diff",
+            &format!("z/{}", left["snapshot_id"].as_str().unwrap()),
+            &format!("a/{}", right["snapshot_id"].as_str().unwrap()),
+        ],
+    ));
+    assert_eq!(
+        comparison["ambiguous_units"][0]["left"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        comparison["ambiguous_units"][0]["right"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(comparison["changed_units"], json!([]));
+}
+
+#[tokio::test]
+async fn offline_reextract_reproduces_html_mirror_forge_openapi_and_pdf() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let collection: CollectionName = "replay".parse().unwrap();
+    success(evidence(state, &["init", "replay"]));
+    let store = EvidenceStore::open_existing(state).unwrap().unwrap();
+    let pdf = build_minimal_text_pdf(&["Verified archival PDF receipt", "Physical page two"]);
+    let html_url = "https://example.org/docs/guide";
+    let samples = [
+        (
+            HTML.as_bytes(),
+            ProjectionRecipe::Html {
+                base_url: Some(html_url.into()),
+            },
+            "text/html",
+            "Architecture",
+        ),
+        (
+            b"# Guide\n\nSee [the next page](next.md).\n".as_slice(),
+            ProjectionRecipe::MarkdownMirror {
+                html_final_url: html_url.into(),
+                mirror_url: "https://example.org/mirror/guide.md".into(),
+            },
+            "text/markdown",
+            "/mirror/next.md",
+        ),
+        (
+            b"fn main() {}\n".as_slice(),
+            ProjectionRecipe::RawForgeCode {
+                filename: "main.rs".into(),
+                language: Some("rust".into()),
+            },
+            "text/plain",
+            "```rust",
+        ),
+        (
+            b"# Forge\n\n[the next page](next.md).\n".as_slice(),
+            ProjectionRecipe::RawForgeMarkdown {
+                raw_url: "https://example.org/raw/guide.md".into(),
+                logical_url: html_url.into(),
+            },
+            "text/plain",
+            "/docs/next.md",
+        ),
+        (
+            OPEN_API,
+            ProjectionRecipe::StructuredData {
+                content_type: Some("application/json".into()),
+            },
+            "application/json",
+            "GET /pets",
+        ),
+        (
+            pdf.as_slice(),
+            ProjectionRecipe::Pdf,
+            "application/pdf",
+            "Verified archival PDF receipt",
+        ),
+    ];
+    for (bytes, recipe, mime, expected) in samples {
+        let projected = project_representation_offline(
+            Some(Path::new(BINARY)),
+            bytes,
+            &recipe,
+            Some(mime),
+            &CanonicalExtractOptions::canonical().to_extract_options(),
+        )
+        .await
+        .unwrap();
+        assert!(projected.document.content.contains(expected), "{recipe:?}");
+        let record = store
+            .commit_snapshot(
+                &collection,
+                CommitSnapshot {
+                    origin_kind: OriginKind::LocalImport,
+                    requested_url: None,
+                    final_url: None,
+                    representation_url: None,
+                    status_code: None,
+                    content_type: Some(mime),
+                    strategy: "local_import",
+                    raw_bytes: bytes,
+                    recipe: &recipe,
+                    projected: &projected,
+                },
+            )
+            .unwrap();
+        let before = files(&state.join("evidence"));
+        let citation = format!("cite:replay/{}#doc", record.snapshot_id);
+        let diff = success(evidence(
+            state,
+            &["diff", &citation, &citation, "--reextract"],
+        ));
+        assert_eq!(diff["comparison_mode"], "reextracted");
+        assert_eq!(diff["left_slice_sha256"], record.projected_sha256);
+        assert_eq!(diff["right_slice_sha256"], record.projected_sha256);
+        assert_eq!(diff["projected_text_changed"], false);
+        assert_eq!(files(&state.join("evidence")), before);
+    }
+    let path = write_input(state, "receipt.pdf", &pdf);
+    let receipt = success(import_file(state, "replay", &path, &[]));
+    let page = format!(
+        "cite:replay/{}#page:2",
+        receipt["snapshot_id"].as_str().unwrap()
+    );
+    let read = success(evidence(state, &["read", &page, "--verify-blob"]));
+    assert!(string(&read, "content").contains("Physical page two"));
+}
+
+#[derive(Clone)]
+struct Response {
+    status: &'static str,
+    content_type: &'static str,
+    headers: &'static str,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn html(body: &str, headers: &'static str) -> Self {
+        Self {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+}
+
+struct Origin {
+    base: String,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+    routes: Arc<Mutex<BTreeMap<String, Response>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Origin {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(Mutex::new(BTreeMap::<String, Response>::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_routes = Arc::clone(&routes);
+        let server_requests = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let routes = Arc::clone(&server_routes);
+                let requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    loop {
+                        let start = request.len();
+                        if socket.read_line(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if &request[start..] == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap().to_owned();
+                    requests.lock().unwrap().push((path.clone(), request));
+                    let response =
+                        routes
+                            .lock()
+                            .unwrap()
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if path == "/robots.txt" {
+                                    Response {
+                                        status: "200 OK",
+                                        content_type: "text/plain",
+                                        headers: "",
+                                        body: b"User-agent: *\nDisallow: /blocked\n".to_vec(),
+                                    }
+                                } else {
+                                    Response {
+                                        status: "404 Not Found",
+                                        content_type: "text/plain",
+                                        headers: "",
+                                        body: Vec::new(),
+                                    }
+                                }
+                            });
+                    let header = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n", response.status, response.content_type, response.headers, response.body.len());
+                    if socket.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(&response.body).await;
+                    }
+                });
+            }
+        });
+        Self {
+            base,
+            requests,
+            routes,
+            task,
+        }
+    }
+
+    fn serve(&self, path: &str, response: Response) {
+        self.routes.lock().unwrap().insert(path.into(), response);
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn real_runtime(state_dir: &Path) -> RuntimeConfig {
+    configure_environment();
+    RuntimeConfig {
+        state_dir: state_dir.to_owned(),
+        use_daemon: false,
+        daemon_executable: Some(BINARY.into()),
+        pdf_worker_executable: Some(BINARY.into()),
+        allow_local_mcp_batch_for_tests: true,
+        allow_local_page_cache_for_tests: true,
+        ..RuntimeConfig::default()
+    }
+}
+
+async fn warm_cache(context: &RuntimeContext, url: &str) {
+    let options = FetchOptions {
+        render: RenderMode::Cronet,
+        ..FetchOptions::default()
+    };
+    assert!(!fetch_document(context, url, &options).await.unwrap().cached);
+    assert!(fetch_document(context, url, &options).await.unwrap().cached);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn localhost_golden_replay_survives_session_clear_and_origin_shutdown() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let context = RuntimeContext::new(real_runtime(state)).unwrap();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/guide",
+        Response::html(HTML, "Cache-Control: public, max-age=3600\r\n"),
+    );
+    let url = origin.url("/guide");
+    let collection = "audit".parse().unwrap();
+    let receipt = capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
+        .await
+        .unwrap();
+    assert_eq!(page_cache_stats(state).entries, 0);
+    assert!(!state.join("site-cache.json").exists());
+    // The local cache opt-in is available only to library test contexts. Exercise
+    // the real CLI fetch as well, then populate its cache through the same fetch operation.
+    let cli_fetch = success(
+        command(state)
+            .args(["fetch", &url, "--render", "cronet", "--no-daemon"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        cli_fetch["acquired_sha256"],
+        receipt.provenance.acquired_sha256
+    );
+    warm_cache(&context, &url).await;
+    assert_eq!(page_cache_stats(state).entries, 1);
+    let section = receipt
+        .units
+        .iter()
+        .find(|unit| unit.heading == "Architecture")
+        .unwrap();
+    assert_eq!(section.locator, "sec:1");
+    let projected = EvidenceStore::open_existing(state)
+        .unwrap()
+        .unwrap()
+        .read_snapshot_and_projection(&collection, &receipt.snapshot_id, false)
+        .unwrap()
+        .projection;
+    let expected = &projected[section.byte_start..section.byte_end];
+    assert!(
+        expected.contains("The durable projection records café latency and verification details.")
+    );
+    origin.serve(
+        "/guide",
+        Response::html(&HTML.replace("durable projection", "altered origin"), ""),
+    );
+    let fresh = fetch_document(
+        &context,
+        &url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            no_cache: true,
+            ..FetchOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_ne!(fresh.acquired_sha256, receipt.provenance.acquired_sha256);
+    drop(origin);
+
+    let before = files(&state.join("evidence"));
+    success(command(state).args(["session", "clear"]).output().unwrap());
+    assert!(!state.join("page-cache").exists());
+    assert_eq!(files(&state.join("evidence")), before);
+    let read = success(evidence(
+        state,
+        &["read", &section.citation, "--verify-blob"],
+    ));
+    assert_eq!(read["content"], expected);
+    assert_eq!(read["slice_sha256"], sha256_hex(expected.as_bytes()));
+    assert_eq!(
+        read["provenance"],
+        serde_json::to_value(&receipt.provenance).unwrap()
+    );
+    assert_eq!(read["provenance"]["requested_url"], url);
+    assert_eq!(read["provenance"]["final_url"], url);
+    assert_eq!(read["provenance"]["status_code"], 200);
+    assert_eq!(
+        read["integrity"],
+        json!({"record_verified":true, "projection_verified":true, "unit_verified":true, "blob_verified":true})
+    );
+}
+
+#[tokio::test]
+async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/guide",
+        Response::html(
+            HTML,
+            "Cache-Control: public, max-age=3600\r\nETag: \"v1\"\r\n",
+        ),
+    );
+    let url = origin.url("/guide");
+    let context = RuntimeContext::new(real_runtime(state)).unwrap();
+    warm_cache(&context, &url).await;
+    let collection = "audit".parse().unwrap();
+    for headers in [
+        "Cache-Control: private\r\n",
+        "Set-Cookie: sid=1\r\n",
+        "Cache-Control: no-store\r\n",
+        "Vary: Cookie\r\n",
+    ] {
+        origin.serve("/guide", Response::html(HTML, headers));
+        let count = origin.requests.lock().unwrap().len();
+        let result =
+            capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
+                .await
+                .unwrap_err();
+        assert_eq!(result.kind(), "invalid_input", "{result}");
+        assert!(!state.join("evidence").exists());
+        let requests = origin.requests.lock().unwrap();
+        assert!(requests[count..].iter().any(|(path, _)| path == "/guide"));
+        for (_, request) in &requests[count..] {
+            let request = request.to_ascii_lowercase();
+            assert!(!request.contains("\r\nif-none-match:") && !request.contains("\r\ncookie:"));
+        }
+    }
+    assert_eq!(page_cache_stats(state).entries, 1);
+    origin.serve(
+        "/image.pdf",
+        Response {
+            status: "200 OK",
+            content_type: "application/pdf",
+            headers: "",
+            body: build_minimal_text_pdf(&[""]),
+        },
+    );
+    let result = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/image.pdf"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "incomplete_document");
+    assert!(!state.join("evidence").exists());
+    origin.serve(
+        "/shell",
+        Response::html(std::str::from_utf8(SHELL).unwrap(), ""),
+    );
+    let result = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/shell"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "incomplete_document");
+    assert!(!state.join("evidence").exists());
+    let result = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/blocked"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "robots_disallowed");
+    assert_eq!(result.exit_code(), 2);
+    assert!(!state.join("evidence").exists());
+
+    success(evidence(state, &["init", "audit", "--max-bytes", "16384"]));
+    let before = files(&state.join("evidence"));
+    let count = origin.requests.lock().unwrap().len();
+    let result = capture_public_snapshot(
+        &context,
+        &collection,
+        &url,
+        None,
+        Some(256),
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "invalid_input");
+    assert_eq!(origin.requests.lock().unwrap().len(), count);
+    assert_eq!(files(&state.join("evidence")), before);
+    origin.serve("/guide", Response::html(HTML, ""));
+    let wrong = "0".repeat(64).parse().unwrap();
+    let failure = capture_public_snapshot(
+        &context,
+        &collection,
+        &url,
+        Some(wrong),
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.kind(), "digest_mismatch");
+    assert_eq!(files(&state.join("evidence")), before);
+}
+
+#[tokio::test]
+async fn localhost_unsigned_capture_across_redirect_and_markdown_mirror() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let origin = Origin::start().await;
+    configure_environment();
+    init_web_bot_auth(
+        state,
+        "https://agent.example.org/",
+        CredentialStorage::File,
+        false,
+    )
+    .unwrap();
+    let context = RuntimeContext::new(real_runtime(state)).unwrap();
+    assert!(context
+        .web_bot_auth_signer_for_url(&"https://example.org/".parse().unwrap())
+        .unwrap()
+        .is_some());
+    origin.serve(
+        "/start",
+        Response {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: "Location: /guide\r\n",
+            body: Vec::new(),
+        },
+    );
+    origin.serve(
+        "/guide",
+        Response::html(
+            HTML,
+            "Link: </guide.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n",
+        ),
+    );
+    let markdown = b"# Archival Mirror\n\nThe signed runtime sends anonymous requests to this Markdown mirror.\n";
+    origin.serve(
+        "/guide.md",
+        Response {
+            status: "200 OK",
+            content_type: "text/markdown",
+            headers: "Vary: Accept\r\n",
+            body: markdown.to_vec(),
+        },
+    );
+    let receipt = capture_public_snapshot(
+        &context,
+        &"signed".parse().unwrap(),
+        &origin.url("/start"),
+        None,
+        None,
+        McpAccess::ReadWrite,
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.provenance.strategy, "markdown_mirror");
+    assert_eq!(
+        receipt.provenance.final_url.as_deref(),
+        Some(origin.url("/guide").as_str())
+    );
+    assert_eq!(
+        receipt.provenance.representation_url.as_deref(),
+        Some(origin.url("/guide.md").as_str())
+    );
+    assert_eq!(receipt.provenance.acquired_sha256, sha256_hex(markdown));
+    let requests = origin.requests.lock().unwrap();
+    for path in ["/start", "/guide", "/guide.md"] {
+        assert!(
+            requests.iter().any(|(request, _)| request == path),
+            "{requests:?}"
+        );
+    }
+    for (_, request) in requests.iter() {
+        for header in [
+            "signature",
+            "signature-input",
+            "signature-agent",
+            "cookie",
+            "authorization",
+        ] {
+            assert!(!request
+                .to_ascii_lowercase()
+                .contains(&format!("\r\n{header}:")));
+        }
+    }
+    assert_eq!(
+        success(evidence(state, &["list", "signed"]))["mcp_access"],
+        "read_write"
+    );
+}
+
+#[tokio::test]
+async fn capture_rejects_authentication_proxy_and_private_cli_inputs() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let jar = PinnedCookieJar::from_json_bytes(
+        br#"{"cookies":[],"origins":[]}"#,
+        CookieDomainPin::parse("example.org").unwrap(),
+    )
+    .unwrap();
+    let authenticated = RuntimeContext::new_authenticated(real_runtime(state), jar, None).unwrap();
+    let collection = "audit".parse().unwrap();
+    let result = capture_public_snapshot(
+        &authenticated,
+        &collection,
+        "https://example.org/",
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "invalid_input");
+    assert!(result.to_string().contains("authenticated"));
+    let mut context = RuntimeContext::new(real_runtime(state)).unwrap();
+    context.config.proxy = Some("socks5://127.0.0.1:9".into());
+    let result = capture_public_snapshot(
+        &context,
+        &collection,
+        "https://example.org/",
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.kind(), "invalid_input");
+    assert!(result.to_string().contains("proxy"));
+
+    for args in [
+        vec!["capture", "audit", "http://127.0.0.1:9/"],
+        vec![
+            "capture",
+            "audit",
+            "https://example.org/",
+            "--storage-state",
+            "secret.json",
+        ],
+        vec![
+            "capture",
+            "audit",
+            "https://example.org/",
+            "--proxy",
+            "socks5://127.0.0.1:9",
+        ],
+        vec!["capture", "audit", "https://user:password@example.org/"],
+    ] {
+        error(evidence(state, &args), 1, "invalid_input");
+    }
+    assert!(!state.join("evidence").exists());
+}
+
+#[test]
+fn offline_import_recovers_orphans_only_after_verifying_membership() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let input = write_input(
+        state,
+        "source.txt",
+        b"Evidence that survived an orphaned transaction.",
+    );
+    let first = success(import_file(state, "audit", &input, &[]));
+    let snapshots = state.join("evidence/audit/snapshots");
+    let orphan = write_input(&snapshots, ".tmp-abandoned", b"unfinished transaction");
+    let blob = state
+        .join("evidence/audit/blobs")
+        .join(format!("{}.blob", string(&first, "acquired_sha256")));
+    let original = fs::read(&blob).unwrap();
+    fs::write(&blob, b"Corrupted bytes").unwrap();
+    error(
+        import_file(state, "audit", &input, &[]),
+        1,
+        "integrity_mismatch",
+    );
+    assert!(orphan.is_file());
+    fs::write(&blob, original).unwrap();
+    success(import_file(state, "audit", &input, &[]));
+    assert!(!orphan.exists());
+    success(evidence(
+        state,
+        &["read", string(&first, "citation"), "--verify-blob"],
+    ));
+}
+
+#[tokio::test]
+async fn localhost_capture_diff_aligns_two_versions_after_origin_shutdown() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let context = RuntimeContext::new(real_runtime(state)).unwrap();
+    let origin = Origin::start().await;
+    let url = origin.url("/guide");
+    let collection = "audit".parse().unwrap();
+    origin.serve("/guide", Response::html(HTML, ""));
+    let left = capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
+        .await
+        .unwrap();
+    let changed = HTML.replace(
+        "<h2>Architecture</h2>",
+        "<h2>Installation</h2><p>The package includes the prerequisites and setup steps for installation.</p><h2>Architecture</h2>",
+    ).replace("latency and verification details.", "latency and revised operating guidance.");
+    origin.serve("/guide", Response::html(&changed, ""));
+    let right = capture_public_snapshot(&context, &collection, &url, None, None, McpAccess::None)
+        .await
+        .unwrap();
+    drop(origin);
+    let left_unit = left
+        .units
+        .iter()
+        .find(|unit| unit.heading == "Architecture")
+        .unwrap();
+    let right_unit = right
+        .units
+        .iter()
+        .find(|unit| unit.heading == "Architecture")
+        .unwrap();
+    assert_ne!(left_unit.locator, right_unit.locator);
+    let left_slice = format!("{}@0..30", left_unit.citation);
+    let right_slice = format!("{}@0..30", right_unit.citation);
+    let literal = success(evidence(
+        state,
+        &["diff", &left_slice, &right_slice, "--reextract"],
+    ));
+    assert_eq!(literal["source_bytes_changed"], true);
+    assert_eq!(literal["projected_text_changed"], true);
+    assert_eq!(literal["passage_changed"], false);
+    let left_reference = format!("audit/{}", left.snapshot_id);
+    let right_reference = format!("audit/{}", right.snapshot_id);
+    let pair = success(evidence(
+        state,
+        &["diff", &left_reference, &right_reference],
+    ));
+    assert_eq!(pair["added_units"][0]["heading"], "Installation");
+    assert_eq!(
+        pair["changed_units"][0]["left"]["citation"],
+        left_unit.citation
+    );
+    assert_eq!(
+        pair["changed_units"][0]["right"]["citation"],
+        right_unit.citation
+    );
+    let latest = success(evidence(
+        state,
+        &["diff", "--collection", "audit", "--url", &url],
+    ));
+    assert_eq!(
+        latest["changed_units"][0]["left"]["heading"],
+        "Architecture"
+    );
+}

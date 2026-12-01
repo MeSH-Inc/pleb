@@ -9,7 +9,7 @@ use crate::fetch::{sha256_hex, ProjectionUnitsHint};
 
 pub const MAX_UNITS_PER_SNAPSHOT: usize = 4_096;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UnitKind {
     Document,

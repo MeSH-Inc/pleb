@@ -13,9 +13,11 @@ pub use public::{
     fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
 };
 pub(crate) use public::{public_egress, validate_public_format, validate_public_runtime};
+pub(crate) use representation::document_recipe;
 pub use representation::{
-    acquire_public_representation_for_evidence, project_representation, AcquiredRepresentation,
-    ProjectedRepresentation, ProjectionRecipe, ProjectionUnitStart, ProjectionUnitsHint,
+    acquire_public_representation_for_evidence, project_representation,
+    project_representation_offline, AcquiredRepresentation, ProjectedRepresentation,
+    ProjectionRecipe, ProjectionUnitStart, ProjectionUnitsHint,
 };
 pub use resources::{
     format_resource_cue, format_resource_cue_with_details, format_staged_resources_line,
@@ -241,7 +243,7 @@ impl FetchOptions {
 }
 
 /// Machine-readable completeness classification of acquired document content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentOutcome {
     /// Acquired document passed response classification with usable content.
@@ -270,6 +272,9 @@ fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
         "ndjson" | "jsonl" => Some("application/x-ndjson"),
         "csv" => Some("text/csv"),
         "tsv" => Some("text/tab-separated-values"),
+        "xml" => Some("application/xml"),
+        "rss" => Some("application/rss+xml"),
+        "atom" => Some("application/atom+xml"),
         "md" | "markdown" => Some("text/markdown; charset=utf-8"),
         "txt" => Some("text/plain; charset=utf-8"),
         _ => None,

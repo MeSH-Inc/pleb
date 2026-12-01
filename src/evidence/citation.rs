@@ -1,6 +1,7 @@
 use std::{fmt, ops::Range, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{EvidenceError, PassageUnit};
 use crate::fetch::sha256_hex;
@@ -167,6 +168,64 @@ pub struct CitationHandle {
     pub locator: CitationLocator,
     pub slice: Option<ByteSlice>,
 }
+
+impl FromStr for CitationHandle {
+    type Err = EvidenceError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for CitationHandle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CitationHandle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+macro_rules! identifier_schema {
+    ($identifier:ty, $pattern:expr) => {
+        impl JsonSchema for $identifier {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($identifier).into()
+            }
+
+            fn inline_schema() -> bool {
+                true
+            }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema {
+                json_schema!({"type": "string", "pattern": $pattern})
+            }
+        }
+    };
+}
+
+const COLLECTION_PATTERN: &str = "[a-z0-9][a-z0-9_-]{0,63}";
+const SNAPSHOT_PATTERN: &str = "ev_[0-9a-f]{16}";
+pub(super) const CITATION_FRAGMENT_PATTERN: &str =
+    "(?:#(?:doc|toc|tail|sec:[0-9]+|page:0*[1-9][0-9]*)(?:@[0-9]+\\.\\.[0-9]+)?)?";
+pub(super) fn snapshot_reference_pattern() -> String {
+    format!("{COLLECTION_PATTERN}/{SNAPSHOT_PATTERN}")
+}
+
+identifier_schema!(CollectionName, format!("^{COLLECTION_PATTERN}$"));
+identifier_schema!(SnapshotId, format!("^{SNAPSHOT_PATTERN}$"));
+identifier_schema!(
+    CitationHandle,
+    format!(
+        "^cite:{}{CITATION_FRAGMENT_PATTERN}$",
+        snapshot_reference_pattern()
+    )
+);
 
 impl CitationHandle {
     pub fn parse(raw: &str) -> Result<Self, EvidenceError> {

@@ -6,6 +6,7 @@
 //! (`docs/16-typed-option-contract.md`).
 
 pub mod document;
+pub mod evidence;
 pub mod extract;
 pub mod fetch;
 pub mod search;

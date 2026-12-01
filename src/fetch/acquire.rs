@@ -1786,11 +1786,13 @@ pub(super) async fn acquire_page(
                             }
                             _ => None,
                         };
-                        ctx.site_cache.record(
-                            host,
-                            network_strategy,
-                            start.elapsed().as_millis() as u64,
-                        );
+                        if !evidence_capture {
+                            ctx.site_cache.record(
+                                host,
+                                network_strategy,
+                                start.elapsed().as_millis() as u64,
+                            );
+                        }
                         return Ok(AcquiredPage {
                             cache_evidence: Some(cache_evidence),
                             body: resp.body,
@@ -1994,8 +1996,10 @@ pub(super) async fn acquire_page(
                 );
             }
         }
-        ctx.site_cache
-            .record(host, network_strategy, start.elapsed().as_millis() as u64);
+        if !evidence_capture {
+            ctx.site_cache
+                .record(host, network_strategy, start.elapsed().as_millis() as u64);
+        }
         Ok(AcquiredPage {
             cache_evidence: Some(admit_evidence.clone()),
             body,
