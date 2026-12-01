@@ -1488,3 +1488,172 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
     );
     server.abort();
 }
+
+/// Docs/16 gate 1: omitted options take the same value on both surfaces, and every
+/// command-line default equals the MCP catalog `default`.
+#[test]
+fn omitted_options_default_identically_on_both_surfaces() {
+    use clap::{CommandFactory, Parser};
+    use pleb::arguments::extract::ExtractArguments;
+    use pleb::arguments::fetch::FetchArguments;
+    use pleb::arguments::parse_group;
+    use pleb::arguments::search::SearchArguments;
+    use pleb::arguments::traversal::{CrawlArguments, MapArguments};
+    use pleb::cli::{Cli, Command};
+
+    let parse = |line: &[&str]| {
+        Cli::try_parse_from(std::iter::once("pleb").chain(line.iter().copied()))
+            .unwrap()
+            .command
+    };
+    let arguments = |value: Value| value.as_object().unwrap().clone();
+    let Command::Fetch { arguments: cli, .. } = parse(&["fetch", URL]) else {
+        unreachable!("fetch parses into Command::Fetch")
+    };
+    assert_eq!(
+        cli,
+        FetchArguments::from_map(&arguments(json!({}))).unwrap()
+    );
+    let Command::Extract { arguments: cli, .. } = parse(&["extract"]) else {
+        unreachable!("extract parses into Command::Extract")
+    };
+    assert_eq!(
+        cli,
+        ExtractArguments::from_map(&arguments(json!({}))).unwrap()
+    );
+    let Command::Search { arguments: cli, .. } = parse(&["search", "manual"]) else {
+        unreachable!("search parses into Command::Search")
+    };
+    let mcp: SearchArguments = parse_group(&arguments(json!({"query": "manual"}))).unwrap();
+    assert_eq!(cli, mcp);
+    let Command::Crawl { arguments: cli, .. } = parse(&["crawl", URL]) else {
+        unreachable!("crawl parses into Command::Crawl")
+    };
+    let mcp: CrawlArguments = parse_group(&arguments(json!({"url": URL}))).unwrap();
+    assert_eq!(cli, mcp);
+    let Command::Map { arguments: cli, .. } = parse(&["map", URL]) else {
+        unreachable!("map parses into Command::Map")
+    };
+    let mcp: MapArguments = parse_group(&arguments(json!({"url": URL}))).unwrap();
+    assert_eq!(cli, mcp);
+
+    let catalog = schema_catalog();
+    let mut command = Cli::command();
+    // Building fills in implied defaults such as `false` for boolean flags.
+    command.build();
+    let mut compared = 0;
+    for operation in ["fetch", "extract", "search", "crawl", "map"] {
+        let subcommand = command.find_subcommand(operation).unwrap();
+        let properties = catalog["operations"][operation]["mcp_input"]["properties"]
+            .as_object()
+            .unwrap();
+        for (name, property) in properties {
+            let Some(argument) = subcommand
+                .get_arguments()
+                .find(|argument| argument.get_id() == name.as_str())
+            else {
+                continue;
+            };
+            let command_line: Vec<String> = argument
+                .get_default_values()
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect();
+            let catalog_default = match property.get("default") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) if items.is_empty() => Vec::new(),
+                Some(Value::String(text)) => vec![text.clone()],
+                Some(other) => vec![other.to_string()],
+            };
+            assert_eq!(command_line, catalog_default, "{operation}.{name}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 60, "compared only {compared} parameters");
+}
+
+/// Docs/16 gate 2: every option enum spells each variant identically in clap, serde and
+/// the schema, and every catalog enum lists exactly the command-line possible values.
+#[test]
+fn option_enums_spell_variants_identically_everywhere() {
+    use clap::{CommandFactory, ValueEnum};
+    use pleb::extract::{
+        DocumentFormat, ExtractionScope, OutputFormat, ResourceKind, RevealPolicy,
+    };
+    use pleb::policy::{
+        RenderMode, ResourceListing, ResourcePolicy, RobotsPolicy, SourceMode, ToolPolicy,
+    };
+    use pleb::search::{Freshness, SearchMode, SearchProvider};
+
+    fn members(schema: &Value) -> Vec<Value> {
+        let members = match (schema.get("enum"), schema.get("oneOf")) {
+            (Some(Value::Array(members)), _) => members.clone(),
+            (None, Some(Value::Array(variants))) => variants
+                .iter()
+                .map(|variant| variant["const"].clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        members
+            .into_iter()
+            .filter(|member| !member.is_null())
+            .collect()
+    }
+    fn spellings<T: ValueEnum + Serialize + schemars::JsonSchema>() {
+        let command_line: Vec<Value> = T::value_variants()
+            .iter()
+            .map(|variant| json!(variant.to_possible_value().unwrap().get_name()))
+            .collect();
+        let serde: Vec<Value> = T::value_variants()
+            .iter()
+            .map(|variant| serde_json::to_value(variant).unwrap())
+            .collect();
+        let schema = members(&pleb::arguments::catalog_input_schema::<T>());
+        let name = std::any::type_name::<T>();
+        assert_eq!(command_line, serde, "{name}");
+        assert_eq!(command_line, schema, "{name}");
+    }
+    spellings::<OutputFormat>();
+    spellings::<DocumentFormat>();
+    spellings::<ExtractionScope>();
+    spellings::<RevealPolicy>();
+    spellings::<RenderMode>();
+    spellings::<SourceMode>();
+    spellings::<RobotsPolicy>();
+    spellings::<ResourcePolicy>();
+    spellings::<ResourceListing>();
+    spellings::<ToolPolicy>();
+    spellings::<ResourceKind>();
+    spellings::<SearchProvider>();
+    spellings::<SearchMode>();
+    spellings::<Freshness>();
+
+    let catalog = schema_catalog();
+    let command = pleb::cli::Cli::command();
+    let mut compared = 0;
+    for operation in ["fetch", "extract", "search", "crawl", "map"] {
+        let subcommand = command.find_subcommand(operation).unwrap();
+        let properties = catalog["operations"][operation]["mcp_input"]["properties"]
+            .as_object()
+            .unwrap();
+        for (name, property) in properties {
+            let schema = members(property.get("items").unwrap_or(property));
+            if schema.is_empty() {
+                continue;
+            }
+            let argument = subcommand
+                .get_arguments()
+                .find(|argument| argument.get_id() == name.as_str())
+                .unwrap_or_else(|| panic!("pleb {operation} lacks a flag for {name}"));
+            let command_line: Vec<Value> = argument
+                .get_possible_values()
+                .iter()
+                .filter(|value| !value.is_hide_set())
+                .map(|value| json!(value.get_name()))
+                .collect();
+            assert_eq!(command_line, schema, "{operation}.{name}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 20, "compared only {compared} enum parameters");
+}

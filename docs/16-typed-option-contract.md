@@ -346,9 +346,10 @@ Leaf groups, composites, `ValidationContext` and the `validate()` bodies land wi
 
 ### Wave 3 — Search, Crawl, Map, and Network Scoping
 
-- **Parsing.** `search`, `crawl` and `map` parse on both surfaces into `SearchArguments`, `CrawlArguments` and `MapArguments`. `Bounded` rejection replaces every CLI clamp and literal default.
-- **Scoping.** `NetworkArguments` is scoped (Section 4.7).
-- **Deletions.** The last MCP helpers, the input property builders in `schema.rs`, and the derived limit constants go. `tools/list` becomes fully generated and passes the size gate.
+- **Parsing.** `search`, `crawl` and `map` parse on both surfaces into `SearchArguments`, `CrawlArguments` and `MapArguments`. `Bounded` rejection replaces every CLI clamp and literal default. These operations share no cross-field rule, so each converts infallibly through `plan()` instead of `validate()`.
+- **Scoping.** `NetworkArguments` is scoped (Section 4.7). No `auth` subcommand probes CDP Access, so none takes the network flags, and `auth status` no longer reads `--no-web-bot-auth`. Among `daemon` actions only `daemon run` builds a runtime, so only it takes them. Network flags follow the subcommand name, because clap accepts flags before a subcommand only when they are `global`.
+- **Deletions.** The last MCP helpers, the input property builders in `schema.rs`, and the derived limit constants go. `tools/list` becomes fully generated and passes the size gate; `pleb_status` keeps its hand-written empty input. To fit the gate, compaction also drops the `null` member of optional enums and `minLength: 1` beside a pattern that requires a non-whitespace character.
+- **Gates.** The default-agreement and enum-spelling gates (Section 8, gates 1–2) live in `tests/cli_tests/schema.rs` beside the other catalog tests.
 
 ### Wave 4 — Reference Documentation and Barrier
 
