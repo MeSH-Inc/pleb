@@ -411,6 +411,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &[
             json!({"query": " "}),
             json!({"query": "manual", "limit": 21}),
+            json!({"query": "manual", "site": " "}),
         ],
     );
     check_entry(
@@ -420,6 +421,8 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &[
             json!({"url": URL, "depth": 6}),
             json!({"url": URL, "max_attempts": 0}),
+            json!({"url": URL, "path_filter": " "}),
+            json!({"url": URL, "focus": ""}),
         ],
     );
     check_entry(
@@ -429,6 +432,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
         &[
             json!({"url": URL, "limit": 5001}),
             json!({"url": URL, "max_attempts": 201}),
+            json!({"url": URL, "path_filter": " "}),
         ],
     );
     check_entry(
@@ -1112,8 +1116,9 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
 
 /// Asserts that `listed` is `catalog` with only unconstraining members removed: descriptions
 /// cut to their first paragraph and kept on top-level parameters only, `null`/`false`/empty
-/// defaults, integer `format` annotations, the `null` member of optional types, `oneOf`
-/// string constants spelled as a plain `enum`, and the catalog-only `allOf` conditionals.
+/// defaults, integer `format` annotations, the `null` member of optional types and enums,
+/// `minLength: 1` beside a pattern requiring a non-whitespace character, `oneOf` string
+/// constants spelled as a plain `enum`, and the catalog-only `allOf` conditionals.
 fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str) {
     match (listed, catalog) {
         (Value::Object(listed), Value::Object(catalog)) => {
@@ -1148,6 +1153,11 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                     "enum" if catalog.get("enum").is_none() => {
                         assert_eq!(Some(value.as_array().unwrap()), variants.as_ref(), "{path}");
                     }
+                    "enum" if catalog.get("enum") != Some(value) => {
+                        let mut members = catalog["enum"].as_array().unwrap().clone();
+                        members.retain(|member| !member.is_null());
+                        assert_eq!(*value, Value::Array(members), "{path}: enum");
+                    }
                     _ => assert_compacted(
                         value,
                         catalog.get(key).unwrap_or(&Value::Null),
@@ -1165,6 +1175,11 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                     "default" => value.is_null() || *value == json!(false) || *value == json!([]),
                     "format" => value.as_str().is_some_and(|format| format.contains("int")),
                     "oneOf" => listed.contains_key("enum"),
+                    "minLength" => {
+                        *value == json!(1)
+                            && [json!(r"\S"), json!(r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S")]
+                                .contains(&catalog["pattern"])
+                    }
                     "allOf" => true,
                     _ => false,
                 };

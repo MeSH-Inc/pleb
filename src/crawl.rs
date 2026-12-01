@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use url::Url;
 
-use crate::arguments::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount, TraversalAttempts};
+use crate::arguments::{MapAttempts, MapUrlCount};
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract::{
@@ -27,10 +27,6 @@ const DEFAULT_POLITE_SPACING: Duration = Duration::from_millis(100);
 const MAX_SITEMAP_DEPTH: usize = 3;
 const MAX_SITEMAPS: usize = 64;
 const MAX_SITEMAP_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_CRAWL_DEPTH: u32 = CrawlDepth::MAX as u32;
-pub const MAX_CRAWL_PAGES: u32 = CrawlPageCount::MAX as u32;
-pub const MAX_MAP_URLS: u32 = MapUrlCount::MAX as u32;
-pub const MAX_TRAVERSAL_ATTEMPTS: u32 = TraversalAttempts::MAX as u32;
 pub const DEFAULT_CRAWL_PER_PAGE_MAX_BYTES: usize = 10_000;
 pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 1_000;
 

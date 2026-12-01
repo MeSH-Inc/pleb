@@ -34,11 +34,11 @@ pub struct SearchArguments {
     #[arg(long)]
     #[serde(default)]
     pub site: Option<NonblankString>,
-    /// One bare URL per line.
+    /// Bare URLs only.
     #[arg(long, conflicts_with = "json")]
     #[serde(default)]
     pub urls_only: bool,
-    /// Extra snippet excerpts.
+    /// Extra snippets.
     ///
     /// Requested from providers that support them.
     #[arg(long)]

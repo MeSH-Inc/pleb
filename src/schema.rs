@@ -5,11 +5,12 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
-use crate::arguments::{catalog_input_schema, tool_input_schema, HTTP_URL_PATTERN};
-use crate::crawl::{MAX_CRAWL_DEPTH, MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS};
+use crate::arguments::{catalog_input_schema, tool_input_schema};
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
-use crate::mcp::{ExtractToolArguments, FetchToolArguments};
-use crate::search::MAX_SEARCH_LIMIT;
+use crate::mcp::{
+    CrawlToolArguments, ExtractToolArguments, FetchToolArguments, MapToolArguments,
+    SearchToolArguments,
+};
 
 pub const CONTRACT_VERSION: u32 = 1;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -184,9 +185,9 @@ pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
     match operation {
         SchemaOperation::Fetch => tool_input_schema::<FetchToolArguments>(),
         SchemaOperation::Extract => tool_input_schema::<ExtractToolArguments>(),
-        SchemaOperation::Search => search_input(),
-        SchemaOperation::Crawl => crawl_input(),
-        SchemaOperation::Map => map_input(),
+        SchemaOperation::Search => tool_input_schema::<SearchToolArguments>(),
+        SchemaOperation::Crawl => tool_input_schema::<CrawlToolArguments>(),
+        SchemaOperation::Map => tool_input_schema::<MapToolArguments>(),
         SchemaOperation::Status => status_input(),
         SchemaOperation::All => unreachable!("all is a catalog selector"),
     }
@@ -222,7 +223,10 @@ fn canonical_input(operation: SchemaOperation) -> Value {
     let mut input = match operation {
         SchemaOperation::Fetch => catalog_input_schema::<FetchToolArguments>(),
         SchemaOperation::Extract => catalog_input_schema::<ExtractToolArguments>(),
-        _ => mcp_input_schema(operation),
+        SchemaOperation::Search => catalog_input_schema::<SearchToolArguments>(),
+        SchemaOperation::Crawl => catalog_input_schema::<CrawlToolArguments>(),
+        SchemaOperation::Map => catalog_input_schema::<MapToolArguments>(),
+        SchemaOperation::Status | SchemaOperation::All => mcp_input_schema(operation),
     };
     input["additionalProperties"] = json!(false);
     match operation {
@@ -321,10 +325,6 @@ fn nonblank_string() -> Value {
     json!({"type": "string", "minLength": 1, "pattern": r"\S"})
 }
 
-fn http_url(description: &str) -> Value {
-    json!({"type": "string", "minLength": 1, "pattern": HTTP_URL_PATTERN, "description": description})
-}
-
 fn projection_constraints() -> Vec<Value> {
     let focus = when("focus", json!({"pattern": r"\S"}));
     let section = required("sections");
@@ -351,59 +351,6 @@ fn projection_constraints() -> Vec<Value> {
             "then": {"properties": {"format": {"const": "markdown"}}}
         }),
     ]
-}
-
-fn search_input() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "query": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Search query" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT, "description": "Default 8" },
-            "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Default auto" },
-            "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Default auto" },
-            "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency" },
-            "site": { "type": "string", "description": "Domain filter" },
-            "urls_only": { "type": "boolean", "description": "Default false" },
-            "extra_snippets": { "type": "boolean", "description": "Default false" }
-        },
-        "required": ["query"]
-    })
-}
-
-fn crawl_input() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "url": http_url("Public HTTP(S), no userinfo"),
-            "depth": { "type": "integer", "minimum": 0, "maximum": MAX_CRAWL_DEPTH, "description": "Default 2" },
-            "max_pages": { "type": "integer", "minimum": 1, "maximum": MAX_CRAWL_PAGES, "description": "Default 10" },
-            "scope": { "type": "string", "enum": ["clean", "article", "full"], "description": "Default clean" },
-            "path_filter": { "type": "string", "description": "Path prefix" },
-            "focus": { "type": "string", "description": "Page query" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Seed and skips count" },
-            "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Total body bytes" },
-            "no_cache": { "type": "boolean", "description": "Default false" },
-            "include_leaves": { "type": "boolean", "description": "False inventories leaves" },
-            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default respect (honors delay)" }
-        },
-        "required": ["url"]
-    })
-}
-
-fn map_input() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "url": http_url("Public HTTP(S), no userinfo"),
-            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MAP_URLS, "description": "Default 100" },
-            "no_sitemap": { "type": "boolean", "description": "Skip sitemap.xml" },
-            "path_filter": { "type": "string", "description": "Path prefix" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Default 20" },
-            "no_cache": { "type": "boolean", "description": "Default false" },
-            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default respect" }
-        },
-        "required": ["url"]
-    })
 }
 
 fn status_input() -> Value {

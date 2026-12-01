@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
+use crate::arguments::SearchLimit;
 use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential};
 use crate::context::RuntimeContext;
 use crate::extract::url::normalize_crawl_url;
@@ -29,7 +30,6 @@ const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 const SERPER_SEARCH_ENDPOINT: &str = "https://google.serper.dev/search";
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
-pub const MAX_SEARCH_LIMIT: usize = crate::arguments::SearchLimit::MAX as usize;
 const MAX_EXTRA_SNIPPETS: usize = 5;
 const MAX_ALTERNATE_URLS: usize = 3;
 const RRF_K: f64 = 60.0;
@@ -657,7 +657,7 @@ pub async fn search_with_endpoints(
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
     let start = Instant::now();
-    let count = options.limit.clamp(1, MAX_SEARCH_LIMIT);
+    let count = options.limit.clamp(1, SearchLimit::MAX as usize);
 
     let mut response = match options.provider {
         SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await?,
@@ -916,7 +916,7 @@ async fn search_federated(
         .map(|(_, _, wait_ms)| *wait_ms)
         .max()
         .unwrap_or(0);
-    let sub_limit = count.clamp(10, MAX_SEARCH_LIMIT);
+    let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
 
     if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo

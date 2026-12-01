@@ -402,7 +402,8 @@ fn remove_descriptions(schema: &mut Value) {
 }
 
 /// Drops members that cost catalog bytes without constraining input: integer `format`
-/// annotations, `null`/`false`/empty defaults, the `null` member of optional types, and
+/// annotations, `null`/`false`/empty defaults, the `null` member of optional types and
+/// enums, `minLength: 1` beside a pattern that requires a non-whitespace character, and
 /// every description paragraph after the first.
 fn compact_schema(schema: &mut Value) {
     match schema {
@@ -426,7 +427,19 @@ fn compact_schema(schema: &mut Value) {
                 if let [only] = present[..] {
                     let only = only.clone();
                     object.insert("type".into(), only);
+                    if let Some(Value::Array(members)) = object.get_mut("enum") {
+                        members.retain(|member| !member.is_null());
+                    }
                 }
+            }
+            // Both patterns require a non-whitespace character, so they already reject empty text.
+            if object.get("minLength") == Some(&Value::from(1))
+                && object
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pattern| pattern == r"\S" || pattern == HTTP_URL_PATTERN)
+            {
+                object.remove("minLength");
             }
             if let Some(variants) = documented_variants(object) {
                 object.remove("oneOf");
@@ -889,10 +902,10 @@ mod tests {
             json!({
                 "type": "object",
                 "properties": {
-                    "focus": {"description": "Query text.", "type": "string", "minLength": 1, "pattern": r"\S"},
+                    "focus": {"description": "Query text.", "type": "string", "pattern": r"\S"},
                     "limit": {"description": "Result count.", "type": "integer", "minimum": 1, "maximum": 20, "default": 8},
                     "no_cache": {"description": "Bypass the cache.", "type": "boolean"},
-                    "sections": {"description": "Section selectors.", "type": "array", "items": {"type": "string", "minLength": 1, "pattern": r"\S"}}
+                    "sections": {"description": "Section selectors.", "type": "array", "items": {"type": "string", "pattern": r"\S"}}
                 }
             })
         );

@@ -407,17 +407,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pleb_search",
-            "description": "Search with DuckDuckGo fallback.",
+            "description": tool_description::<SearchToolArguments>(),
             "inputSchema": mcp_input_schema(SchemaOperation::Search)
         },
         {
             "name": "pleb_crawl",
-            "description": "Crawl same-origin pages.",
+            "description": tool_description::<CrawlToolArguments>(),
             "inputSchema": mcp_input_schema(SchemaOperation::Crawl)
         },
         {
             "name": "pleb_map",
-            "description": "Discover sitemap and page URLs.",
+            "description": tool_description::<MapToolArguments>(),
             "inputSchema": mcp_input_schema(SchemaOperation::Map)
         },
         {
@@ -501,6 +501,27 @@ pub struct ExtractToolArguments {
     pub input: ExtractInputArguments,
     #[schemars(flatten)]
     pub extract: ExtractArguments,
+}
+
+/// Search with DuckDuckGo fallback.
+#[derive(JsonSchema)]
+pub struct SearchToolArguments {
+    #[schemars(flatten)]
+    pub search: SearchArguments,
+}
+
+/// Crawl same-origin pages.
+#[derive(JsonSchema)]
+pub struct CrawlToolArguments {
+    #[schemars(flatten)]
+    pub crawl: CrawlArguments,
+}
+
+/// Discover sitemap and page URLs.
+#[derive(JsonSchema)]
+pub struct MapToolArguments {
+    #[schemars(flatten)]
+    pub map: MapArguments,
 }
 
 /// Target parameters of MCP `pleb_fetch`; exactly one is given unless `no_navigate` is set.

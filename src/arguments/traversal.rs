@@ -22,11 +22,11 @@ pub struct CrawlArguments {
     /// Seed URL.
     #[arg(value_name = "URL")]
     pub url: HttpUrl,
-    /// Link depth below the seed.
+    /// Link depth.
     #[arg(short, long, default_value_t)]
     #[serde(default)]
     pub depth: CrawlDepth,
-    /// Pages to return.
+    /// Page count.
     #[arg(short = 'n', long, default_value_t)]
     #[serde(default)]
     pub max_pages: CrawlPageCount,
@@ -34,15 +34,15 @@ pub struct CrawlArguments {
     #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
     pub scope: ExtractionScope,
-    /// Path prefix to follow.
+    /// Path prefix.
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
-    /// Per-page BM25 query.
+    /// BM25 query per page.
     #[arg(long)]
     #[serde(default)]
     pub focus: Option<NonblankString>,
-    /// Page acquisition attempts.
+    /// Page attempts.
     ///
     /// Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and
     /// `max_pages` plus 4.
@@ -110,7 +110,7 @@ pub struct MapArguments {
     /// Seed URL.
     #[arg(value_name = "URL")]
     pub url: HttpUrl,
-    /// URLs to discover.
+    /// URL count.
     #[arg(short = 'n', long, default_value_t)]
     #[serde(default)]
     pub limit: MapUrlCount,
@@ -118,11 +118,11 @@ pub struct MapArguments {
     #[arg(long)]
     #[serde(default)]
     pub no_sitemap: bool,
-    /// Path prefix to include.
+    /// Path prefix.
     #[arg(long)]
     #[serde(default)]
     pub path_filter: Option<NonblankString>,
-    /// HTML page attempts.
+    /// Page attempts.
     #[arg(long, default_value_t)]
     #[serde(default)]
     pub max_attempts: MapAttempts,
