@@ -989,3 +989,341 @@ fn commit_rejects_a_record_that_exceeds_the_cumulative_json_limit() {
         .snapshots
         .is_empty());
 }
+
+#[test]
+fn snippet_citation_requires_a_valid_slice() {
+    let collection = CollectionName::parse("audit").unwrap();
+    let snapshot = SnapshotId::parse(SNAPSHOT).unwrap();
+    let slice = ByteSlice { start: 3, end: 12 };
+    for locator in [
+        CitationLocator::Doc,
+        CitationLocator::Toc,
+        CitationLocator::Tail,
+        CitationLocator::Section(0),
+        CitationLocator::Page(2),
+    ] {
+        let raw = format!("cite:{collection}/{snapshot}#{locator}@3..12");
+        let constructed =
+            SnippetCitation::new(collection.clone(), snapshot.clone(), locator, slice).unwrap();
+        let parsed: SnippetCitation = raw.parse().unwrap();
+        assert_eq!(parsed, constructed);
+        assert_eq!(parsed.slice(), slice);
+        assert_eq!(parsed.to_string(), raw);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+        assert_eq!(
+            serde_json::from_value::<SnippetCitation>(serde_json::json!(raw)).unwrap(),
+            parsed
+        );
+        assert_eq!(parsed.as_handle(), &CitationHandle::parse(&raw).unwrap());
+        assert_eq!(parsed.clone().into_handle(), *parsed.as_handle());
+    }
+    for fragment in [
+        "",
+        "#doc",
+        "#page:0@3..12",
+        "#invalid@3..12",
+        "#doc@3..3",
+        "#doc@12..3",
+        "#doc@0..x",
+        "#doc@3..12\n",
+    ] {
+        let raw = format!("cite:{collection}/{snapshot}{fragment}");
+        assert!(matches!(
+            SnippetCitation::parse(&raw),
+            Err(EvidenceError::InvalidCitation(_))
+        ));
+        assert!(serde_json::from_value::<SnippetCitation>(serde_json::json!(raw)).is_err());
+    }
+    for (locator, slice) in [
+        (CitationLocator::Page(0), slice),
+        (CitationLocator::Doc, ByteSlice { start: 3, end: 3 }),
+        (CitationLocator::Doc, ByteSlice { start: 4, end: 3 }),
+    ] {
+        assert!(matches!(
+            SnippetCitation::new(collection.clone(), snapshot.clone(), locator, slice),
+            Err(EvidenceError::InvalidCitation(_))
+        ));
+    }
+}
+
+#[test]
+fn snippet_windows_match_the_exhaustive_interval_oracle() {
+    use super::search::select_snippet_window;
+    use crate::extract::focus::for_each_term;
+    use std::cmp::Reverse;
+
+    fn oracle(
+        passage: &str,
+        occurrences: &[(usize, usize, usize)],
+        maximum: usize,
+    ) -> (String, Option<(usize, usize)>) {
+        if maximum == 0 || occurrences.is_empty() {
+            return (String::new(), None);
+        }
+
+        let term_count = occurrences.iter().map(|occ| occ.2).max().unwrap() + 1;
+        let mut best = None;
+        // Enumerate every interval. For each start, bucket each term's earliest
+        // fully contained endpoint so extending one byte updates coverage in O(1).
+        for start in 0..passage.len() {
+            let mut first_ends = vec![usize::MAX; term_count];
+            for &(begin, end, term) in occurrences {
+                if begin >= start {
+                    first_ends[term] = first_ends[term].min(end);
+                }
+            }
+            let mut additions = vec![0; passage.len() + 1];
+            for end in first_ends.into_iter().filter(|&end| end != usize::MAX) {
+                additions[end] += 1;
+            }
+            let mut distinct = 0;
+            let end_limit = start.saturating_add(maximum).min(passage.len());
+            for (end, count) in additions
+                .iter()
+                .enumerate()
+                .take(end_limit + 1)
+                .skip(start + 1)
+            {
+                distinct += count;
+                if distinct != 0 {
+                    let rank = (Reverse(distinct), end - start, start);
+                    best = Some(best.map_or(rank, |previous| rank.min(previous)));
+                }
+            }
+        }
+        let start = match best {
+            Some((_, length, start)) => start.saturating_sub((maximum - length) / 4),
+            None => occurrences.iter().map(|occ| occ.0).min().unwrap(),
+        };
+        let start = (start..=passage.len())
+            .find(|&index| passage.is_char_boundary(index))
+            .unwrap();
+        let end = (start..=start.saturating_add(maximum).min(passage.len()))
+            .rev()
+            .find(|&index| passage.is_char_boundary(index))
+            .unwrap();
+        let trimmed = passage[start..end].trim();
+        if trimmed.is_empty() {
+            (String::new(), None)
+        } else {
+            let begin = trimmed.as_ptr() as usize - passage.as_ptr() as usize;
+            (trimmed.to_owned(), Some((begin, begin + trimmed.len())))
+        }
+    }
+
+    for (passage, terms) in [
+        ("aa_aa_cc_aa", vec!["aa", "cc", "aa_aa_cc_aa"]),
+        ("aa_aa_cc_aa", vec!["aa", "cc"]),
+        ("aa aa before a distant bb_cc aa", vec!["aa", "bb", "cc"]),
+        ("aa ... bb    bb aa", vec!["aa", "bb"]),
+        ("aa bb    bb aa", vec!["aa", "bb"]),
+        ("oversized", vec!["oversized"]),
+        ("  🚀中文é aa 船 café bb 🚲  ", vec!["aa", "bb", "caf"]),
+        ("🚀中文", vec!["absent"]),
+    ] {
+        let mut occurrences = Vec::new();
+        for_each_term(passage, |start, term| {
+            if let Some(index) = terms.iter().position(|&query| query == term) {
+                occurrences.push((start, start + term.len(), index));
+            }
+        });
+        // Exercise duplicate and unsorted input as well as nested tokenizer spans.
+        occurrences.extend_from_within(..);
+        occurrences.reverse();
+        for maximum in (0..=passage.len() + 4).chain([usize::MAX]) {
+            let actual = select_snippet_window(passage, &occurrences, maximum);
+            assert_eq!(
+                actual,
+                oracle(passage, &occurrences, maximum),
+                "{passage:?}, {maximum} bytes"
+            );
+            assert_eq!(actual.0.is_empty(), actual.1.is_none());
+            if let Some((start, end)) = actual.1 {
+                assert!(passage.is_char_boundary(start) && passage.is_char_boundary(end));
+                assert!(start < end && end <= passage.len());
+                assert_eq!(&passage[start..end], actual.0);
+                assert!(actual.0.len() <= maximum);
+            }
+        }
+    }
+
+    assert_eq!(
+        select_snippet_window(
+            "aa_aa_cc_aa",
+            &[(0, 11, 0), (0, 2, 1), (3, 5, 1), (6, 8, 2), (9, 11, 1)],
+            5
+        ),
+        ("aa_cc".into(), Some((3, 8)))
+    );
+}
+
+fn verify_search_ranking_and_reads(snapshot_count: usize, units_per_snapshot: usize) {
+    use super::search::{search_snapshots, MatchOutcome};
+    use crate::extract::focus::tokenize_terms;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let state = StateDirectory::new();
+    let (store, collection, _) = initialize(&state, snapshot_count);
+    for snapshot in 0..snapshot_count {
+        let mut content =
+            format!("# Preface\n\nArchive {snapshot} describes unrelated material.\n");
+        for unit in 0..units_per_snapshot {
+            let section = match unit {
+                0 if snapshot < 2 => "## omega\n\nomega omega omega omega alpha omega omega\n",
+                1 if snapshot < 2 => "### Details\n\nomega omega omega omega alpha omega omega\n",
+                0 => "## omega\n\nomega alpha omega\n",
+                1 => "### Details\n\nalpha omega\n",
+                2 => "### Heading only\n\nalpha record\n",
+                3 if snapshot < 2 => "## alpha omega\n\nalpha omega omega omega\n",
+                _ => "## Record\n\nDocumenting a longer passage for alpha and archive tests.\n",
+            };
+            content.push_str(section);
+        }
+        store
+            .commit_snapshot(
+                &collection,
+                local_snapshot(content.as_bytes(), &document(&content)),
+            )
+            .unwrap();
+    }
+
+    let locked = store.lock_collection(&collection).unwrap();
+    let manifest = locked.manifest();
+    let mut units = Vec::new();
+    let mut expected_scan = Vec::new();
+    for id in manifest.snapshots.keys() {
+        let id = SnapshotId::parse(id).unwrap();
+        let read = locked.read_snapshot_and_projection(&id, false).unwrap();
+        expected_scan.push(id.to_string());
+        for (index, unit) in read.record.units.iter().enumerate() {
+            let passage = &read.projection[unit.byte_start..unit.byte_end];
+            units.push((id.clone(), index, unit.clone(), tokenize_terms(passage)));
+        }
+    }
+    let count = units.len() as f64;
+    let average_length = units.iter().map(|unit| unit.3.len()).sum::<usize>() as f64 / count;
+    let query = ["alpha", "omega"];
+    let mut expected = Vec::new();
+    for (id, index, unit, tokens) in &units {
+        let matching: Vec<_> = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|token| query.contains(token))
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut score = 0.0;
+        for &term in &matching {
+            if seen.insert(term) {
+                let frequency = matching.iter().filter(|&&token| token == term).count() as f64;
+                let df = units
+                    .iter()
+                    .filter(|unit| unit.3.iter().any(|token| token == term))
+                    .count() as f64;
+                let idf = (1.0 + (count - df + 0.5) / (df + 0.5)).ln();
+                score += idf * (frequency * 2.5)
+                    / (frequency + 1.5 * (0.25 + 0.75 * tokens.len() as f64 / average_length));
+            }
+        }
+        let heading_tokens =
+            tokenize_terms(&format!("{} {}", unit.heading, unit.heading_path.join(" ")));
+        if heading_tokens
+            .iter()
+            .any(|token| seen.contains(token.as_str()))
+        {
+            score *= 1.6;
+        }
+        let score = (score * 1_000_000.0).round() / 1_000_000.0;
+        expected.push((id, *index, &unit.locator, score));
+    }
+    expected.sort_by(|a, b| b.3.total_cmp(&a.3).then(a.0.cmp(b.0)).then(a.1.cmp(&b.1)));
+
+    let search = |query, limit, maximum| {
+        let mut reads = Vec::new();
+        let output = search_snapshots(manifest, query, limit, maximum, &mut |id| {
+            reads.push(id.to_string());
+            locked.read_snapshot_and_projection(id, false)
+        })
+        .unwrap();
+        (output, reads)
+    };
+    let (absent, reads) = search("unfindable", 5, None);
+    assert_eq!(absent.match_outcome, MatchOutcome::NoMatch);
+    assert_eq!(absent.total_matches, 0);
+    assert!(absent.matches.is_empty());
+    assert_eq!(reads, expected_scan);
+
+    let limit = if expected.len() <= 50 {
+        expected.len()
+    } else {
+        5
+    };
+    let (actual, reads) = search("omega alpha omega", limit, Some(24));
+    assert_eq!(actual.match_outcome, MatchOutcome::Matched);
+    assert_eq!(actual.searched_snapshots, snapshot_count);
+    assert_eq!(actual.searched_units, units.len());
+    assert_eq!(actual.total_matches, snapshot_count * units_per_snapshot);
+    assert_eq!(actual.total_matches, expected.len());
+    assert_eq!(actual.matches.len(), limit);
+    for (hit, &(id, _, locator, score)) in actual.matches.iter().zip(&expected) {
+        assert_eq!(
+            (&hit.snapshot_id, &hit.locator, hit.score),
+            (id, locator, score)
+        );
+        let snippet = hit.snippet_citation.as_ref().unwrap();
+        let read = locked.read_snapshot_and_projection(id, false).unwrap();
+        let (range, _) = snippet
+            .as_handle()
+            .resolve_range(&read.projection, &read.record.units)
+            .unwrap();
+        assert_eq!(&read.projection[range], hit.snippet);
+        assert!(hit.snippet.len() <= 24);
+    }
+    assert_eq!(&reads[..snapshot_count], &expected_scan);
+    if expected.len() <= 128 {
+        assert_eq!(reads.len(), snapshot_count);
+        let (empty_snippets, reads) = search("alpha", limit, Some(0));
+        assert_eq!(reads, expected_scan);
+        assert!(empty_snippets
+            .matches
+            .iter()
+            .all(|hit| hit.snippet.is_empty()
+                && hit.snippet_citation.is_none()
+                && serde_json::to_value(hit).unwrap().get("snippet_citation")
+                    == Some(&serde_json::Value::Null)));
+    } else {
+        let distinct_winners: BTreeSet<_> = actual
+            .matches
+            .iter()
+            .map(|hit| hit.snapshot_id.as_str())
+            .collect();
+        assert!((2..limit).contains(&distinct_winners.len()));
+        let reread_counts =
+            reads[snapshot_count..]
+                .iter()
+                .fold(BTreeMap::new(), |mut counts, id| {
+                    *counts.entry(id.as_str()).or_insert(0) += 1;
+                    counts
+                });
+        assert!(reread_counts
+            .keys()
+            .copied()
+            .eq(distinct_winners.iter().copied()));
+        assert!(reread_counts.values().all(|&count| count == 1));
+        assert_eq!(reads.len(), snapshot_count + distinct_winners.len());
+        assert!(reads.len() <= snapshot_count + limit && reads.len() < 2 * snapshot_count);
+    }
+}
+
+#[test]
+fn evidence_search_matches_reference_bm25_with_one_read_per_snapshot_at_the_inline_cap() {
+    verify_search_ranking_and_reads(4, 8);
+    verify_search_ranking_and_reads(16, 8);
+}
+
+#[test]
+fn evidence_search_matches_reference_bm25_and_rereads_only_distinct_winning_snapshots() {
+    verify_search_ranking_and_reads(15, 10);
+}

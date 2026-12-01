@@ -110,9 +110,13 @@ pub async fn run(
                     println!("No matching passages in `{}`.", result.collection);
                 }
                 for hit in &result.matches {
+                    let citation = hit
+                        .snippet_citation
+                        .as_ref()
+                        .map_or_else(|| hit.citation.clone(), ToString::to_string);
                     println!(
                         "- `{}` ({:.6})\n\n  {}\n",
-                        hit.citation,
+                        citation,
                         hit.score,
                         hit.snippet.replace('\n', "\n  ")
                     );

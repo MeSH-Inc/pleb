@@ -1053,6 +1053,9 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             assert!(line.ends_with('\n'));
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
+            if id.is_string() {
+                assert!(bytes <= 8730, "tools/list response grew to {bytes} bytes");
+            }
             eprintln!(
                 "tools/list response with {}-byte ID: {bytes} bytes",
                 id.to_string().len()
@@ -1082,6 +1085,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
             assert!(bytes <= 950, "evidence descriptor is {bytes} bytes");
+            assert!(bytes <= 940, "evidence descriptor grew to {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             assert_eq!(properties.len(), 15);
             assert!(properties["action"]["enum"].is_array());
@@ -1597,6 +1601,37 @@ fn check_evidence_output(catalog: &Value, name: &str, output: &Value) {
     );
 }
 
+fn check_evidence_search_output(catalog: &Value, name: &str, output: &Value) {
+    let hit = &output["matches"][0];
+    let snippet_citation = hit["snippet_citation"].as_str().unwrap();
+    assert!(!hit["snippet"].as_str().unwrap().is_empty());
+
+    let mut trimmed = output.clone();
+    trimmed["matches"][0]["snippet"] = json!("");
+    trimmed["matches"][0]["snippet_citation"] = Value::Null;
+    let mut missing = output.clone();
+    missing["matches"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("snippet_citation");
+    let mut invalid = vec![missing];
+    for citation in [
+        "malformed".to_owned(),
+        "cite:audit/ev_0123456789abcdef#sec:0".to_owned(),
+        format!("{snippet_citation}\n"),
+    ] {
+        let mut malformed = output.clone();
+        malformed["matches"][0]["snippet_citation"] = json!(citation);
+        invalid.push(malformed);
+    }
+    check_entry(
+        name,
+        &catalog["outputs"][name],
+        &[output.clone(), trimmed],
+        &invalid,
+    );
+}
+
 #[test]
 fn evidence_input_constraints_agree_with_rpc_validation() {
     let state = TempStateDir::new();
@@ -1727,8 +1762,9 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         &[read],
         &[nested_extra],
     );
+    let search = cli(&["search", "audit", "latency"]);
+    check_evidence_search_output(&catalog, "cli_search_json", &search);
     for (name, output) in [
-        ("cli_search_json", cli(&["search", "audit", "latency"])),
         ("cli_diff_json", cli(&["diff", citation, other])),
         (
             "cli_diff_json",
@@ -1768,6 +1804,9 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         let metadata = &result["structuredContent"];
         assert_eq!(metadata["action"], arguments["action"]);
         check_evidence_output(&catalog, "mcp_structured", metadata);
+        if metadata["action"] == "search" {
+            check_evidence_search_output(&catalog, "mcp_structured", metadata);
+        }
     }
     let result = &responses.last().unwrap()["result"];
     assert_eq!(result["isError"], true, "{result}");

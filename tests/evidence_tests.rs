@@ -39,11 +39,16 @@ fn configure_environment() {
 }
 
 fn command(state: &Path) -> Command {
+    let mut command = plain_command(state);
+    command.arg("--json");
+    command
+}
+
+fn plain_command(state: &Path) -> Command {
     let mut command = Command::new(BINARY);
     command
         .arg("--state-dir")
         .arg(state)
-        .arg("--json")
         .env("PLEB_HOME", state)
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
@@ -461,6 +466,154 @@ fn offline_search_read_budgets_and_blob_lifetime() {
     assert_eq!(deleted["deleted_all"], true);
     assert!(!root.join("audit").exists());
     assert_eq!(fs::metadata(lock).unwrap().ino(), lock_inode);
+}
+
+#[tokio::test]
+async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
+    use common::{initialize_request, send_rpc};
+    use pleb::evidence::{SnippetCitation, MAX_UNITS_PER_SNAPSHOT};
+
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    success(evidence(
+        state,
+        &["init", "audit", "--mcp-access", "read-only"],
+    ));
+    let mut overflow = "## Unrelated\n\nUnrelated content.\n\n".repeat(MAX_UNITS_PER_SNAPSHOT + 1);
+    overflow.push_str("Café 🚀 near overflowmarker and its final notes.\n");
+    let specimens = [
+        (
+            "sections.md",
+            "# Manual\n\nGeneral notes.\n\n## Procedure\n\nCafé 🚀 near sectionmarker and its details.\n"
+                .as_bytes().to_vec(),
+            "sectionmarker",
+            "sec:1",
+        ),
+        (
+            "pages.pdf",
+            build_minimal_text_pdf(&["General notes", "A lead-in before pagemarker and its details"]),
+            "pagemarker",
+            "page:2",
+        ),
+        ("overflow.md", overflow.into_bytes(), "overflowmarker", "tail"),
+        (
+            "document.md",
+            "Café 🚀 near documentmarker 船é🚀 and its details.\n".as_bytes().to_vec(),
+            "documentmarker",
+            "doc",
+        ),
+    ];
+    for (filename, bytes, _, _) in &specimens {
+        let path = write_input(state, filename, bytes);
+        success(import_file(
+            state,
+            "audit",
+            &path,
+            &["--allow-mcp-exposure"],
+        ));
+    }
+    let mut expected_hits = Vec::new();
+    for (_, _, query, locator) in specimens {
+        let arguments = ["search", "audit", query, "--max-bytes", "26"];
+        let output = success(evidence(state, &arguments));
+        assert_eq!(output["total_matches"], 1, "{query}");
+        let hit = &output["matches"][0];
+        assert_eq!(hit["locator"], locator);
+        let citation = string(hit, "snippet_citation");
+        let sliced: SnippetCitation = citation.parse().unwrap();
+        assert!(sliced.slice().start > 0, "{citation}");
+        assert!(citation.starts_with(&format!("{}@", string(hit, "citation"))));
+        let snippet = string(hit, "snippet");
+        assert!(snippet.contains(query));
+        let read = success(evidence(state, &["read", citation]));
+        assert_eq!(read["content"], snippet);
+        assert_eq!(read["truncated"], false);
+        let absolute_start = read["byte_start"].as_u64().unwrap() as usize;
+        assert_eq!(absolute_start == sliced.slice().start, locator == "doc");
+
+        let plain = plain_command(state)
+            .arg("evidence")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            plain.status.success(),
+            "{}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        let text = String::from_utf8(plain.stdout).unwrap();
+        assert!(text.starts_with(&format!("- `{citation}` (")), "{text}");
+        assert_eq!(
+            text.split_once("\n\n  ").unwrap().1,
+            format!("{}\n\n", snippet.replace('\n', "\n  "))
+        );
+        expected_hits.push((query, hit.clone()));
+    }
+
+    for protocol in ["2025-06-18", "2025-03-26"] {
+        let mut command = tokio::process::Command::from(plain_command(state));
+        let mut child = command
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let initialized =
+            send_rpc(&mut writer, &mut reader, &initialize_request(1, protocol)).await;
+        assert_eq!(initialized["result"]["protocolVersion"], protocol);
+        let request = |id, arguments| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "pleb_evidence", "arguments": arguments},
+            })
+        };
+        for (query, expected) in &expected_hits {
+            let search = send_rpc(
+                &mut writer,
+                &mut reader,
+                &request(
+                    2,
+                    json!({
+                        "action": "search", "collection": "audit", "query": query, "max_bytes": 26,
+                    }),
+                ),
+            )
+            .await;
+            let result = &search["result"];
+            assert_eq!(result["isError"], false, "{search}");
+            let metadata = if protocol == "2025-06-18" {
+                result["structuredContent"].clone()
+            } else {
+                serde_json::from_str(string(&result["content"][0], "text")).unwrap()
+            };
+            assert_eq!(metadata["total_matches"], 1);
+            assert_eq!(&metadata["matches"][0], expected);
+            let hit = &metadata["matches"][0];
+            let read = send_rpc(
+                &mut writer,
+                &mut reader,
+                &request(
+                    3,
+                    json!({
+                        "action": "read", "citation": hit["snippet_citation"],
+                    }),
+                ),
+            )
+            .await;
+            let result = &read["result"];
+            assert_eq!(result["isError"], false, "{read}");
+            let (header, body) = string(&result["content"][0], "text")
+                .split_once("\n\n")
+                .unwrap();
+            assert!(header.starts_with(&format!("Citation: {}\n", string(hit, "snippet_citation"))));
+            assert_eq!(body, string(hit, "snippet"));
+        }
+        drop(writer);
+        assert!(child.wait().await.unwrap().success());
+    }
 }
 
 #[test]

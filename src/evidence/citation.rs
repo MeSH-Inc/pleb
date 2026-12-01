@@ -309,3 +309,100 @@ impl fmt::Display for CitationHandle {
         Ok(())
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetCitation(CitationHandle);
+
+impl SnippetCitation {
+    pub fn new(
+        collection: CollectionName,
+        snapshot_id: SnapshotId,
+        locator: CitationLocator,
+        slice: ByteSlice,
+    ) -> Result<Self, EvidenceError> {
+        if slice.start >= slice.end || locator == CitationLocator::Page(0) {
+            return Err(EvidenceError::InvalidCitation(
+                "snippet requires a valid locator and a nonempty byte slice".into(),
+            ));
+        }
+        Ok(Self(CitationHandle {
+            collection,
+            snapshot_id,
+            locator,
+            slice: Some(slice),
+        }))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, EvidenceError> {
+        let handle = CitationHandle::parse(raw)?;
+        if handle.slice.is_none() {
+            return Err(EvidenceError::InvalidCitation(
+                "snippet citation requires a byte slice".into(),
+            ));
+        }
+        Ok(Self(handle))
+    }
+
+    pub fn as_handle(&self) -> &CitationHandle {
+        &self.0
+    }
+
+    pub fn into_handle(self) -> CitationHandle {
+        self.0
+    }
+
+    pub fn slice(&self) -> ByteSlice {
+        self.0
+            .slice
+            .expect("snippet citation contains a byte slice")
+    }
+}
+
+impl FromStr for SnippetCitation {
+    type Err = EvidenceError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl fmt::Display for SnippetCitation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Serialize for SnippetCitation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SnippetCitation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for SnippetCitation {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SnippetCitation".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": format!(
+                r"^cite:{}#(?:doc|toc|tail|sec:[0-9]+|page:0*[1-9][0-9]*)@[0-9]+\.\.[0-9]+$",
+                snapshot_reference_pattern()
+            ),
+            "$comment": "Runtime validates numeric range order, bounds, and UTF-8 boundaries."
+        })
+    }
+}

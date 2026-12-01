@@ -260,7 +260,7 @@ CLI / Library Call
 | `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
-| `docs/` | Milestone architecture specifications (`01` through `14`) |
+| `docs/` | Milestone architecture specifications (`01` through `17`) |
 | `tests/` | Integration suites, CLI/parity checks, and corpus fixtures (`tests/corpus/`, `tests/corpus_evaluation.rs`) |
 
 ---
@@ -578,7 +578,7 @@ pleb evidence delete audit ev_0123456789abcdef
 
 ### Capture and Import Custody
 
-- **Capture** makes a fresh unsigned, anonymous public HTTP(S) acquisition. It bypasses the page cache, sends no cookies or credentials, and checks robots rules and public egress on acquisition hops. Headers such as `Set-Cookie`, `Cache-Control: private` or `no-store`, and `Vary` on fields other than `Accept` and `Accept-Encoding` veto capture. A header privacy veto is terminal, including on raw-source and mirror paths. Use `--expect-sha256` to require a digest of the acquired bytes.
+- **Capture** makes a fresh unsigned, anonymous public HTTP(S) acquisition. It bypasses the page cache, sends no cookies or credentials, and checks robots rules and public egress on acquisition hops. Headers such as `Set-Cookie`, `Cache-Control: private` or `no-store`, and `Vary` on fields other than `Accept` and `Accept-Encoding` veto capture. A privacy refusal is terminal, including on raw-source and mirror paths. Its redacted `invalid_input` diagnostic reports the first applicable category across contributing hops (`set_cookie`, `unsupported_vary`, `no_store`, `private`, `incomplete_headers`, `invalid_cache_control`, `authenticated_request`, or `transport_used_cookies`) and omits cookie data, raw headers, and redirect URLs. Use `--expect-sha256` to require a digest of the acquired bytes.
 - **Import** works offline from a regular file or stdin (`-`). It validates and reads through one open file descriptor with bounded input (16 MiB for documents, 20 MiB for verified PDFs). An optional `--url` supplies a base for resolving links without making a request. Import into any MCP-exposed collection requires `--allow-mcp-exposure`.
 - Reads, searches, diffs, lists, and deletes operate on local state. Explicit CLI capture or import can create a private collection. MCP capture requires an existing collection with a write grant.
 
@@ -588,7 +588,7 @@ A handle has the form `'cite:<collection>/<snapshot_id>#<locator>[@start..end]'`
 
 The read `IntegrityReport` reports `record_verified`, `projection_verified`, and `unit_verified` separately. `blob_verified` is `null` unless `--verify-blob` also hashes the original bytes against `acquired_sha256`. Missing or corrupted committed data fails with `integrity_mismatch`.
 
-Offline BM25 search ranks only passages with normalized query-token overlap. It returns citations and snippets with `match_outcome: "matched"` or an empty result with `match_outcome: "no_match"`.
+Offline BM25 search ranks only passages with normalized query-token overlap. Each hit includes a whole-passage `citation` and a sliced `snippet_citation` that replays the displayed `snippet` byte-for-byte through evidence read. An empty snippet carries an explicit `snippet_citation: null`, including after MCP wire trimming. Plain-text CLI search displays the sliced citation when available and the whole-passage citation otherwise. A search with no overlap returns `match_outcome: "no_match"` and an empty hit list.
 
 Diff compares exact cited slices or aligns whole-snapshot passages using two `<collection>/<snapshot_id>` references. The URL form compares the latest two snapshots for that URL in the collection. Results distinguish changed source bytes, projected text, and cited passage where applicable. The default `stored` mode compares saved projections. `--reextract` verifies both source blobs and runs the current extractor in memory, reporting `reextracted` without changing the stored snapshots.
 
@@ -1027,6 +1027,8 @@ The milestone specifications in `docs/` record point-in-time design history (ear
 - [docs/13-openapi-operation-reader.md](docs/13-openapi-operation-reader.md) — Milestone 13 design specification (offline, bounded OpenAPI operation reading).
 - [docs/14-machine-contracts-and-multi-projection.md](docs/14-machine-contracts-and-multi-projection.md) — Milestone 14 design specification for machine contracts, multi-section projection, batch requests, and negotiated MCP results.
 - [docs/15-local-evidence-snapshots-and-citations.md](docs/15-local-evidence-snapshots-and-citations.md) — Milestone 15 design specification for local evidence snapshots and citations.
+- [docs/16-typed-option-contract.md](docs/16-typed-option-contract.md) — Milestone 16 specification for typed CLI and MCP options.
+- [docs/17-exact-evidence-passages-and-typed-refusals.md](docs/17-exact-evidence-passages-and-typed-refusals.md) — Milestone 17 specification for exact passage replay and typed public-capture refusals.
 
 ---
 

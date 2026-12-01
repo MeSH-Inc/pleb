@@ -5,7 +5,9 @@ pub mod ops;
 pub mod search;
 pub mod store;
 
-pub use citation::{ByteSlice, CitationHandle, CitationLocator, CollectionName, SnapshotId};
+pub use citation::{
+    ByteSlice, CitationHandle, CitationLocator, CollectionName, SnapshotId, SnippetCitation,
+};
 pub use index::{
     index_projection, unit_index_sha256, PassageUnit, UnitKind, MAX_UNITS_PER_SNAPSHOT,
 };

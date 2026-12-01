@@ -2759,6 +2759,7 @@ fn fit_evidence_prefix(
         candidate["matches"] = json!([first]);
         if !fits_evidence(budget, &evidence_success(budget, &candidate)) {
             first["snippet"] = json!("");
+            first["snippet_citation"] = Value::Null;
             first["heading"] = json!("");
             first["heading_path"] = json!([]);
             candidate["matches"] = json!([first]);
@@ -3457,29 +3458,49 @@ mod wire_tests {
 
     #[test]
     fn evidence_search_keeps_a_citation_when_the_first_hit_needs_trimming() {
-        for structured in [true, false] {
+        for protocol in ["2025-06-18", "2025-03-26"] {
+            let structured = emits_structured_content(Some(protocol));
             let budget = WireBudget {
                 id: &json!(1),
                 structured,
             };
             let citation = "cite:audit/ev_0123456789abcdef#sec:0";
-            let metadata = json!({
+            let snippet_citation = format!("{citation}@10..15");
+            let mut metadata = json!({
                 "action": "search",
+                "collection": "audit",
+                "query": "guide",
                 "match_outcome": "matched",
-                "matches": [{"citation": citation, "heading": "\\".repeat(300_000),
-                    "heading_path": ["Manual"], "snippet": "Guide"}],
+                "searched_snapshots": 1,
+                "searched_units": 1,
+                "total_matches": 1,
+                "matches": [{
+                    "citation": citation, "snapshot_id": "ev_0123456789abcdef",
+                    "locator": "sec:0", "url": null, "representation_url": null,
+                    "acquired_sha256": "0".repeat(64), "heading": "Manual",
+                    "heading_path": ["Manual"], "score": 0.5, "snippet": "Guide",
+                    "snippet_citation": snippet_citation, "unit_bytes": 50
+                }],
             });
-            let output =
-                fit_evidence_prefix(budget, metadata.clone(), &["matches"], "omitted_matches")
-                    .unwrap();
-            let fitted = if structured {
-                output["structuredContent"].clone()
-            } else {
-                serde_json::from_str(output["content"][0]["text"].as_str().unwrap()).unwrap()
+            let fit = |metadata| {
+                let output =
+                    fit_evidence_prefix(budget, metadata, &["matches"], "omitted_matches").unwrap();
+                if structured {
+                    output["structuredContent"].clone()
+                } else {
+                    serde_json::from_str(output["content"][0]["text"].as_str().unwrap()).unwrap()
+                }
             };
+            assert_eq!(fit(metadata.clone()), metadata);
+
+            metadata["matches"][0]["heading"] = json!("\\".repeat(300_000));
+            let fitted = fit(metadata.clone());
             assert_eq!(fitted["match_outcome"], "matched");
             assert_eq!(fitted["matches"].as_array().unwrap().len(), 1);
-            assert_eq!(fitted["matches"][0]["citation"], citation);
+            let hit = &fitted["matches"][0];
+            assert_eq!(hit["citation"], citation);
+            assert_eq!(hit["snippet"], "");
+            assert_eq!(hit.get("snippet_citation"), Some(&Value::Null));
 
             let mut oversized = metadata;
             oversized["matches"][0]["url"] = json!("a".repeat(300_000));

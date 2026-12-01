@@ -279,10 +279,15 @@ pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
                     if citation
                         == pleb::arguments::catalog_input_schema::<
                             pleb::evidence::CitationHandle,
-                        >()["pattern"] =>
+                        >()["pattern"]
+                        || citation
+                            == pleb::arguments::catalog_input_schema::<
+                                pleb::evidence::SnippetCitation,
+                            >()["pattern"] =>
                 {
                     // Check the emitted regex independently of the citation parser.
-                    std::process::Command::new("python3")
+                    !string.contains('\n')
+                        && std::process::Command::new("python3")
                         .args([
                             "-c",
                             "import re, sys; sys.exit(re.search(sys.argv[1], sys.argv[2]) is None)",
