@@ -393,7 +393,10 @@ pub(crate) fn longest_backtick_run(s: &str) -> usize {
     best
 }
 
-fn effective_data_format(mime: Option<&str>, page_url: &::url::Url) -> Option<data::DataFormat> {
+pub(crate) fn effective_data_format(
+    mime: Option<&str>,
+    page_url: &::url::Url,
+) -> Option<data::DataFormat> {
     if let Some(fmt) = data::detect_data_format(mime) {
         return Some(fmt);
     }
@@ -528,6 +531,7 @@ enum AppliedSelection {
 pub(crate) struct ExtractedDocumentDraft {
     pub(crate) document: ExtractedDocument,
     selection: AppliedSelection,
+    pub(crate) open_api_spans: Vec<crate::fetch::ProjectionUnitStart>,
 }
 
 impl From<ExtractedDocument> for ExtractedDocumentDraft {
@@ -535,6 +539,7 @@ impl From<ExtractedDocument> for ExtractedDocumentDraft {
         Self {
             document,
             selection: AppliedSelection::None,
+            open_api_spans: Vec::new(),
         }
     }
 }

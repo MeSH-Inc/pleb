@@ -119,6 +119,8 @@ struct PdfWorkerResponseMeta {
     outcome: Option<ContentOutcome>,
     #[serde(default)]
     warning_kind: Option<PdfWarningKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    page_starts: Vec<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -133,6 +135,7 @@ pub struct PdfExtractionResult {
     pub content_outcome: ContentOutcome,
     pub warning_kind: Option<PdfWarningKind>,
     pub page_count: usize,
+    pub(crate) page_starts: Vec<(usize, usize)>,
 }
 
 pub fn resolve_pdf_worker_executable(override_exe: Option<&Path>) -> Result<PathBuf> {
@@ -352,6 +355,24 @@ async fn extract_pdf_worker(
 
     let resp = res_rx.await.map_err(|_| PdfWorkerError::WorkerFailed)??;
 
+    let mut page_starts = resp.meta.page_starts;
+    if options.format == OutputFormat::Markdown && super::strips_concealed_unicode(options) {
+        let mut previous = 0;
+        let mut removed = 0;
+        for (_, start) in &mut page_starts {
+            let prefix = resp
+                .content
+                .get(previous..*start)
+                .ok_or(PdfWorkerError::WorkerFailed)?;
+            removed += prefix
+                .chars()
+                .filter(|&character| super::is_concealed_unicode(character))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            previous = *start;
+            *start -= removed;
+        }
+    }
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = resp
             .content
@@ -374,6 +395,7 @@ async fn extract_pdf_worker(
         content_outcome: resp.meta.outcome.unwrap_or(ContentOutcome::Complete),
         warning_kind: resp.meta.warning_kind,
         page_count: resp.meta.page_count,
+        page_starts,
     })
 }
 
@@ -463,6 +485,7 @@ fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
             truncated: false,
             outcome: None,
             warning_kind: None,
+            page_starts: Vec::new(),
         },
         content: String::new(),
     }
@@ -616,6 +639,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
 
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
+    let mut page_starts = Vec::new();
 
     for page_idx in 0..pages_to_inspect {
         let raw_page = if is_md {
@@ -653,6 +677,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             format!("[Page {}]\n{}\n\n", page_idx + 1, formatted_body)
         };
 
+        let remaining = max_text_bytes.saturating_sub(out.len());
+        if is_md && page_block.find('\n').is_some_and(|end| end < remaining) {
+            page_starts.push((page_idx + 1, out.len()));
+        }
         if out.len().saturating_add(page_block.len()) > max_text_bytes {
             let rem = max_text_bytes.saturating_sub(out.len());
             if rem > 0 {
@@ -701,6 +729,8 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         ContentOutcome::IncompleteShell
     };
 
+    let content = out.trim_end().to_owned();
+    page_starts.retain(|&(_, start)| start < content.len());
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
             ok: true,
@@ -710,8 +740,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             truncated,
             outcome: Some(outcome),
             warning_kind,
+            page_starts,
         },
-        content: out.trim_end().to_string(),
+        content,
     }
 }
 

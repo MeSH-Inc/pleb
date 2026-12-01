@@ -113,7 +113,11 @@ impl<'a> Specification<'a> {
         writer: &mut BoundedWriter,
         options: &ExtractOptions,
         selection: Selection<'_>,
-    ) -> (AppliedSelection, Option<String>) {
+    ) -> (
+        AppliedSelection,
+        Option<String>,
+        Vec<crate::fetch::ProjectionUnitStart>,
+    ) {
         let mut operations = Vec::new();
         let mut unresolved = Vec::new();
         for (path, item) in self.paths.iter().filter(|(path, _)| path.starts_with('/')) {
@@ -181,6 +185,7 @@ impl<'a> Specification<'a> {
                 false,
             )
         };
+        let mut spans = Vec::new();
         for (index, unit) in units.enumerate() {
             let mask = membership.get(index).copied().unwrap_or(u16::MAX);
             if mask == 0 {
@@ -192,6 +197,28 @@ impl<'a> Specification<'a> {
                 focus::account_section(&mut matches, mask, 0..0, true);
                 continue;
             }
+            let boundary = (output.markdown
+                && output.outline.is_none()
+                && matches!(selection, Selection::None))
+            .then(|| {
+                let (mut heading, _) = unit.heading();
+                let mut alignment_key = match &unit {
+                    Unit::Title(_) => "overview".to_owned(),
+                    Unit::Operations => "index".to_owned(),
+                    Unit::UnresolvedPaths => "unresolved_paths".to_owned(),
+                    Unit::Operation(operation) => format!("op:{}", operation.heading()),
+                    Unit::Schemas(_) => "schemas".to_owned(),
+                };
+                if output.sanitize {
+                    strip_concealed_unicode(&mut heading);
+                    strip_concealed_unicode(&mut alignment_key);
+                }
+                crate::fetch::ProjectionUnitStart {
+                    byte_start: start,
+                    heading,
+                    alignment_key,
+                }
+            });
             match unit {
                 Unit::Title(title) => {
                     output.heading(1, title);
@@ -247,6 +274,9 @@ impl<'a> Specification<'a> {
                     .writer
                     .record_structural_omissions(output.clipping.omissions.take());
             }
+            if let Some(boundary) = boundary.filter(|_| output.writer.len() > start) {
+                spans.push(boundary);
+            }
             let unit_truncated = output.writer.omission_count() > omissions_before;
             focus::account_section(
                 &mut matches,
@@ -272,7 +302,7 @@ impl<'a> Specification<'a> {
             }
             Selection::None => AppliedSelection::None,
         };
-        (applied, warning)
+        (applied, warning, spans)
     }
 
     fn metadata(&self, output: &mut Projection<'_>) {

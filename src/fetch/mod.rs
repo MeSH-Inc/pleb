@@ -1,6 +1,7 @@
 mod acquire;
 mod batch;
 mod public;
+mod representation;
 mod resources;
 
 pub use batch::{
@@ -12,6 +13,10 @@ pub use public::{
     fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
 };
 pub(crate) use public::{public_egress, validate_public_format, validate_public_runtime};
+pub use representation::{
+    acquire_public_representation_for_evidence, project_representation, AcquiredRepresentation,
+    ProjectedRepresentation, ProjectionRecipe, ProjectionUnitStart, ProjectionUnitsHint,
+};
 pub use resources::{
     format_resource_cue, format_resource_cue_with_details, format_staged_resources_line,
     format_staged_resources_line_with_details,
@@ -381,7 +386,10 @@ fn acquired_digest(
     bytes: &[u8],
     expected: Option<&str>,
 ) -> std::result::Result<String, FetchError> {
-    let actual = sha256_hex(bytes);
+    verify_acquired_digest(sha256_hex(bytes), expected)
+}
+
+fn verify_acquired_digest(actual: String, expected: Option<&str>) -> Result<String, FetchError> {
     if let Some(expected) = expected.filter(|expected| !actual.eq_ignore_ascii_case(expected)) {
         return Err(FetchError::DigestMismatch {
             expected: expected.to_ascii_lowercase(),
@@ -604,6 +612,7 @@ pub struct StagedAssetOutput {
     pub timing_ms: u64,
 }
 
+#[derive(Debug)]
 pub(super) struct PendingPdfCacheCommit {
     pub(super) cache_gen: u64,
     pub(super) key_hex: String,
@@ -613,6 +622,7 @@ pub(super) struct PendingPdfCacheCommit {
 }
 
 struct AcquiredPage {
+    pub(super) cache_evidence: Option<crate::transport::HttpCacheEvidence>,
     pub(super) body: Vec<u8>,
     pub(super) acquired_sha256: Option<String>,
     pub(super) final_url: String,
@@ -632,25 +642,91 @@ struct AcquiredPage {
     pub(super) navigational_links: Vec<(url::Url, Option<String>)>,
 }
 
+struct AcquiredPageDetails {
+    extract_base_url: Option<url::Url>,
+    final_url: url::Url,
+    content_outcome: ContentOutcome,
+    escalated: bool,
+    warning: Option<String>,
+    parsed: Option<ParsedHtml>,
+    axtree_text: Option<String>,
+    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
+    capture_meta: crate::transport::BrowserCaptureMetadata,
+}
+
 impl AcquiredPage {
+    fn into_handoff(
+        self,
+        requested_url: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(AcquiredRepresentation, AcquiredPageDetails), FetchError> {
+        let acquired_sha256 = match self.acquired_sha256 {
+            Some(digest) => digest,
+            None => acquired_digest(&self.body, expected_sha256)?,
+        };
+        let final_url =
+            url::Url::parse(&self.final_url).or_else(|_| parse_http_url(requested_url))?;
+        let representation_url = self
+            .extract_base_url
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|url| url != &self.final_url);
+        let recipe = representation::network_recipe(
+            &self.body,
+            &final_url,
+            representation_url.as_deref(),
+            &self.strategy,
+            self.content_type.as_deref(),
+        );
+        Ok((
+            AcquiredRepresentation {
+                recipe,
+                acquired_sha256,
+                raw_bytes: self.body,
+                requested_url: requested_url.to_owned(),
+                final_url: self.final_url,
+                representation_url,
+                status_code: self.status_code,
+                content_type: self.content_type,
+                strategy: self.strategy,
+                cache_evidence: self.cache_evidence.unwrap_or_default(),
+                navigational_links: self.navigational_links,
+                pending_pdf_cache: self.pending_pdf_cache,
+                cached: self.cached,
+            },
+            AcquiredPageDetails {
+                extract_base_url: self.extract_base_url,
+                final_url,
+                content_outcome: self.content_outcome,
+                escalated: self.escalated,
+                warning: self.warning,
+                parsed: self.parsed,
+                axtree_text: self.axtree_text,
+                imperative_tools: self.imperative_tools,
+                capture_meta: self.capture_meta,
+            },
+        ))
+    }
+}
+
+impl AcquiredRepresentation {
     fn into_output(
         self,
-        url: &str,
-        representation_url: Option<String>,
-        acquired_sha256: String,
+        outcome: ContentOutcome,
+        escalated: bool,
         start: Instant,
         document: extract::ExtractedDocument,
     ) -> FetchOutput {
         FetchOutput::from_document(
-            url,
+            &self.requested_url,
             self.final_url,
-            representation_url,
+            self.representation_url,
             self.status_code,
             self.content_type,
             self.strategy,
-            self.content_outcome,
-            acquired_sha256,
-            self.escalated,
+            outcome,
+            self.acquired_sha256,
+            escalated,
             self.cached,
             start,
             document,
@@ -658,7 +734,7 @@ impl AcquiredPage {
     }
 }
 
-/// Target for `fetch_target`: either a normal URL navigation or a passive loopback CDP attach.
+/// Target for a normal URL navigation or a passive loopback CDP attach.
 #[derive(Debug, Clone)]
 pub enum FetchTarget {
     /// Standard network/rendered fetch of an `http://` or `https://` URL.
@@ -1143,6 +1219,7 @@ async fn fetch_navigated_with_links(
         authorized_origin.as_ref(),
         collect_links,
         options.expected_sha256.as_deref(),
+        None,
     )
     .await?;
 
@@ -1163,33 +1240,19 @@ async fn fetch_navigated_with_links(
 async fn extract_and_finalize_page_with_links(
     ctx: &RuntimeContext,
     url: &str,
-    mut page: AcquiredPage,
+    page: AcquiredPage,
     options: &FetchOptions,
     is_axtree: bool,
     authorized_origin: Option<&CanonicalOrigin>,
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let acquired_sha256 = match page.acquired_sha256.take() {
-        Some(digest) => digest,
-        None => acquired_digest(&page.body, options.expected_sha256.as_deref())?,
-    };
-    let representation_url = page
-        .extract_base_url
-        .as_ref()
-        .map(|u| u.as_str().to_string())
-        .filter(|u| u != &page.final_url);
-    let final_url_parsed = url::Url::parse(&page.final_url).or_else(|_| parse_http_url(url))?;
-
-    if !is_axtree
-        && extract::is_verified_pdf_payload(
-            page.content_type.as_deref(),
-            final_url_parsed.path(),
-            &page.body,
-        )
-    {
+    let (mut representation, mut page) =
+        page.into_handoff(url, options.expected_sha256.as_deref())?;
+    let final_url_parsed = &page.final_url;
+    if !is_axtree && matches!(representation.recipe, ProjectionRecipe::Pdf) {
         let mut pdf_res = match extract::pdf::extract_pdf_for_document(
-            &page.body,
+            &representation.raw_bytes,
             &options.extract,
             ctx.config.pdf_worker_executable.as_deref(),
             ctx.is_authenticated(),
@@ -1198,7 +1261,7 @@ async fn extract_and_finalize_page_with_links(
         {
             Ok(res) => res,
             Err(worker_err) => {
-                if let Some(ref commit) = page.pending_pdf_cache {
+                if let Some(ref commit) = representation.pending_pdf_cache {
                     if let Some(stale_rev) = commit.stale_revision {
                         let _ = ctx.page_cache.evict_if_matches(
                             commit.cache_gen,
@@ -1208,14 +1271,14 @@ async fn extract_and_finalize_page_with_links(
                     }
                 }
                 return Err(FetchError::UnsupportedContentType {
-                    url: page.final_url.clone(),
-                    content_type: page.content_type.clone(),
-                    byte_count: page.body.len(),
+                    url: representation.final_url.clone(),
+                    content_type: representation.content_type.clone(),
+                    byte_count: representation.raw_bytes.len(),
                     reason: worker_err.into_unsupported_reason(),
                 });
             }
         };
-        if let Some(ref commit) = page.pending_pdf_cache {
+        if let Some(ref commit) = representation.pending_pdf_cache {
             ctx.page_cache.commit_or_evict(
                 commit.cache_gen,
                 &commit.key_hex,
@@ -1224,18 +1287,18 @@ async fn extract_and_finalize_page_with_links(
                     .map(|revision| (commit.key_hex.as_str(), revision)),
                 crate::policy::PageCacheStoreInput {
                     request_url: commit.request_url.clone(),
-                    final_url: page.final_url.clone(),
+                    final_url: representation.final_url.clone(),
                     extract_base_url: None,
                     navigational_links: None,
-                    status_code: page.status_code,
+                    status_code: representation.status_code,
                     content_type: Some("application/pdf".to_string()),
-                    strategy: page.strategy.clone(),
+                    strategy: representation.strategy.clone(),
                     content_outcome: pdf_res.content_outcome,
-                    body: &page.body,
+                    body: &representation.raw_bytes,
                 },
                 &commit.evidence,
                 crate::policy::page_cache::now_unix_secs(),
-                &acquired_sha256,
+                &representation.acquired_sha256,
             );
         }
         let had_page_warning = page.warning.is_some();
@@ -1251,10 +1314,9 @@ async fn extract_and_finalize_page_with_links(
         pdf_res.document.warning = warning;
         page.content_outcome = pdf_res.content_outcome;
         return Ok(FetchedNavigationDocument {
-            output: page.into_output(
-                url,
-                representation_url,
-                acquired_sha256,
+            output: representation.into_output(
+                page.content_outcome,
+                page.escalated,
                 start,
                 pdf_res.document,
             ),
@@ -1262,27 +1324,33 @@ async fn extract_and_finalize_page_with_links(
         });
     }
 
-    let extract_url = page.extract_base_url.as_ref().unwrap_or(&final_url_parsed);
+    let extract_url = page.extract_base_url.as_ref().unwrap_or(final_url_parsed);
     let mut decoded_body_cache: Option<String> = None;
     let discovered_links_with_titles = if collect_links {
-        if page.strategy == "markdown_mirror" {
-            std::mem::take(&mut page.navigational_links)
-        } else if extract::is_html_content_type(page.content_type.as_deref()) {
+        if representation.strategy == "markdown_mirror" {
+            std::mem::take(&mut representation.navigational_links)
+        } else if extract::is_html_content_type(representation.content_type.as_deref()) {
             let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+                crate::extract::decode_text_bytes(
+                    &representation.raw_bytes,
+                    representation.content_type.as_deref(),
+                )
             });
             let parsed = page
                 .parsed
                 .get_or_insert_with(|| ParsedHtml::parse(body_text));
-            parsed.links_with_titles(&final_url_parsed)
-        } else if crate::policy::is_markdown_content_type(page.content_type.as_deref())
+            parsed.links_with_titles(final_url_parsed)
+        } else if crate::policy::is_markdown_content_type(representation.content_type.as_deref())
             || matches!(
-                page.strategy.as_str(),
+                representation.strategy.as_str(),
                 "markdown_negotiated" | "markdown_mirror"
             )
         {
             let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+                crate::extract::decode_text_bytes(
+                    &representation.raw_bytes,
+                    representation.content_type.as_deref(),
+                )
             });
             extract_markdown_links_with_titles(body_text, extract_url)
         } else {
@@ -1307,20 +1375,23 @@ async fn extract_and_finalize_page_with_links(
     };
     let mut draft = if page.parsed.is_some() {
         let body_text = decoded_body_cache.unwrap_or_else(|| {
-            crate::extract::decode_text_bytes(&page.body, page.content_type.as_deref())
+            crate::extract::decode_text_bytes(
+                &representation.raw_bytes,
+                representation.content_type.as_deref(),
+            )
         });
         extract::extract_document_parsed_draft(
             &body_text,
             page.parsed.take(),
             extract_url,
-            page.content_type.as_deref(),
+            representation.content_type.as_deref(),
             &initial_extract_opts,
         )?
     } else {
         extract::extract_document_bytes_draft(
-            &page.body,
+            &representation.raw_bytes,
             extract_url,
-            page.content_type.as_deref(),
+            representation.content_type.as_deref(),
             &initial_extract_opts,
         )?
     };
@@ -1345,7 +1416,7 @@ async fn extract_and_finalize_page_with_links(
     // authenticated so opaque token-bearing API URLs are never promoted.
     if !ctx.is_authenticated() {
         crate::transport::reveal::filter_and_index_xhr_datasets(
-            &final_url_parsed,
+            final_url_parsed,
             &page.capture_meta.datasets,
             &mut extracted.resources,
         );
@@ -1385,7 +1456,7 @@ async fn extract_and_finalize_page_with_links(
     if needs_enrichment {
         let missing_resources = enrich_document_resources(
             ctx,
-            &final_url_parsed,
+            final_url_parsed,
             authorized_origin,
             &mut extracted.content,
             &mut extracted.resources,
@@ -1411,7 +1482,7 @@ async fn extract_and_finalize_page_with_links(
 
     extracted.warning = warning;
     Ok(FetchedNavigationDocument {
-        output: page.into_output(url, representation_url, acquired_sha256, start, extracted),
+        output: representation.into_output(page.content_outcome, page.escalated, start, extracted),
         discovered_links_with_titles,
     })
 }

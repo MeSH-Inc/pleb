@@ -1,0 +1,615 @@
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::extract::ExtractedDocument;
+use crate::fetch::{
+    ContentOutcome, ProjectedRepresentation, ProjectionRecipe, ProjectionUnitsHint,
+};
+
+pub(crate) struct StateDirectory(PathBuf);
+
+impl StateDirectory {
+    pub(crate) fn new() -> Self {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create evidence test state: {error}"),
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StateDirectory {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).expect("remove test state");
+    }
+}
+
+const SNAPSHOT: &str = "ev_0123456789abcdef";
+
+fn citation(fragment: &str) -> CitationHandle {
+    CitationHandle::parse(&format!("cite:audit/{SNAPSHOT}{fragment}")).unwrap()
+}
+
+#[test]
+fn identifiers_and_citation_grammar() {
+    for name in ["a", "0", "our_collection-9", &"a".repeat(64)] {
+        assert_eq!(CollectionName::parse(name).unwrap().as_str(), name);
+    }
+    for invalid in [
+        "",
+        "_hidden",
+        "-hidden",
+        ".",
+        "A",
+        "a/b",
+        "a\n",
+        "é",
+        &"a".repeat(65),
+    ] {
+        assert!(CollectionName::parse(invalid).is_err(), "{invalid:?}");
+        assert!(serde_json::from_value::<CollectionName>(serde_json::json!(invalid)).is_err());
+    }
+    assert_eq!(
+        serde_json::to_string(&SnapshotId::parse(SNAPSHOT).unwrap()).unwrap(),
+        format!("\"{SNAPSHOT}\"")
+    );
+    for invalid in [
+        "ev_a",
+        "ev_0123456789ABCDEf",
+        "EV_0123456789abcdef",
+        "ev_0123456789abcdef0",
+    ] {
+        assert!(SnapshotId::parse(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(citation(""), citation("#doc"));
+    for fragment in [
+        "#doc",
+        "#toc",
+        "#tail",
+        "#sec:0",
+        "#page:1",
+        "#doc@0..2",
+        "#page:12@1..10",
+    ] {
+        assert_eq!(
+            citation(fragment).to_string(),
+            format!("cite:audit/{SNAPSHOT}{fragment}")
+        );
+    }
+    assert_eq!(
+        citation("#sec:000@00..002").to_string(),
+        format!("cite:audit/{SNAPSHOT}#sec:0@0..2")
+    );
+    for fragment in [
+        "@",
+        "#",
+        "#page:0",
+        "#sec:１",
+        "#sec:+1",
+        "#sec:-1",
+        "#sec: 1",
+        "#page:18446744073709551616",
+        "#doc@2..1",
+        "#doc@2..2",
+        "#doc@+0..2",
+        "#doc@0..2 ",
+        "#doc@0..2@0..1",
+        "#doc@0..2..3",
+        "#doc#",
+        "#doc@٠..2",
+    ] {
+        let error = CitationHandle::parse(&format!("cite:audit/{SNAPSHOT}{fragment}")).unwrap_err();
+        assert_eq!(error.kind(), "invalid_citation", "{fragment}");
+    }
+}
+
+#[test]
+fn markdown_partitions_exact_bytes_and_aligns_shifted_headings() {
+    let markdown = "préface\n\n# Retries\n\n```md\n# Ignore\n```\n\n## Exponential Backoff\nα\n## exponential  backoff\nβ\n";
+    let units = index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(units.len(), 4);
+    assert_eq!(units[0].kind, UnitKind::Preamble);
+    assert_eq!(units[0].locator, "sec:0");
+    assert_eq!(units[2].heading_path, ["Retries", "Exponential Backoff"]);
+    assert_eq!(units[2].alignment_key, "h:retries/exponential backoff#0");
+    assert_eq!(units[3].alignment_key, "h:retries/exponential backoff#1");
+    assert_eq!(units[3].occurrence, 1);
+    assert_eq!(
+        unit_index_sha256(&units),
+        unit_index_sha256(&index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap())
+    );
+    let shifted = format!("# Introduction\n\n{markdown}");
+    let shifted_units = index_projection(&shifted, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(shifted_units[2].alignment_key, units[2].alignment_key);
+    assert_ne!(shifted_units[2].byte_start, units[2].byte_start);
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| &markdown[unit.byte_start..unit.byte_end])
+            .collect::<String>(),
+        markdown
+    );
+}
+
+#[test]
+fn markdown_scans_normalized_setext_and_keeps_indented_code_inside_its_unit() {
+    let markdown = "Lead\n\nTitle\n=====\n\n    ```\n\n## Part #\nBody";
+    let units = index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.heading.as_str())
+            .collect::<Vec<_>>(),
+        ["", "Title", "Part"]
+    );
+    assert_eq!(units[2].heading_path, ["Title", "Part"]);
+    assert_eq!(
+        &markdown[units[1].byte_start..units[1].byte_end],
+        "Title\n=====\n\n    ```\n\n"
+    );
+}
+
+#[test]
+fn citations_validate_relative_utf8_ranges() {
+    let markdown = "é\n# α\nβ";
+    let units = index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    let (range, unit) = citation("#sec:0@0..2")
+        .resolve_range(markdown, &units)
+        .unwrap();
+    assert_eq!(&markdown[range], "é");
+    assert_eq!(unit.unwrap().kind, UnitKind::Preamble);
+    let (range, _) = citation("#sec:1@2..4")
+        .resolve_range(markdown, &units)
+        .unwrap();
+    assert_eq!(&markdown[range], "α");
+    assert_eq!(
+        citation("").resolve_range(markdown, &units).unwrap().0,
+        0..markdown.len()
+    );
+    for fragment in ["#doc@1..2", "#doc@0..1", "#sec:1@2..3", "#sec:0@0..4"] {
+        assert_eq!(
+            citation(fragment)
+                .resolve_range(markdown, &units)
+                .unwrap_err()
+                .kind(),
+            "invalid_citation"
+        );
+    }
+    assert_eq!(
+        citation("#toc")
+            .resolve_range(markdown, &units)
+            .unwrap_err()
+            .kind(),
+        "not_found"
+    );
+}
+
+#[test]
+fn unit_overflow_reserves_the_final_unit_for_the_tail() {
+    let markdown = "### heading\nbody\n".repeat(MAX_UNITS_PER_SNAPSHOT + 2);
+    let units = index_projection(&markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(units.len(), MAX_UNITS_PER_SNAPSHOT);
+    let (range, unit) = citation("#tail").resolve_range(&markdown, &units).unwrap();
+    assert_eq!(unit.unwrap().kind, UnitKind::OverflowTail);
+    assert_eq!(&markdown[range], "### heading\nbody\n".repeat(3));
+    let markdown = "## heading\n".repeat(MAX_UNITS_PER_SNAPSHOT);
+    let units = index_projection(&markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(units.last().unwrap().kind, UnitKind::MarkdownSection);
+}
+
+#[test]
+fn pdf_contents_and_physical_pages_use_emission_boundaries() {
+    let markdown =
+        "## Contents\n\n- One\n\n## Page 1\n\né\n```md\n## Page 2\n```\n\n## Page 3\n\nγ";
+    let hint = ProjectionUnitsHint::Pdf {
+        pages: vec![
+            (1, markdown.find("## Page 1").unwrap()),
+            (3, markdown.find("## Page 3").unwrap()),
+        ],
+    };
+    let units = index_projection(markdown, &hint).unwrap();
+    let (range, unit) = citation("#toc").resolve_range(markdown, &units).unwrap();
+    assert_eq!(&markdown[range], "## Contents\n\n- One\n\n");
+    assert_eq!(unit.unwrap().kind, UnitKind::PdfContents);
+    let (range, unit) = citation("#page:3").resolve_range(markdown, &units).unwrap();
+    assert_eq!(&markdown[range], "## Page 3\n\nγ");
+    assert_eq!(unit.unwrap().alignment_key, "page:3");
+    assert_eq!(
+        citation("#page:2")
+            .resolve_range(markdown, &units)
+            .unwrap_err()
+            .kind(),
+        "not_found"
+    );
+}
+
+fn local_snapshot<'input>(
+    raw_bytes: &'input [u8],
+    projected: &'input ProjectedRepresentation,
+) -> CommitSnapshot<'input> {
+    static RECIPE: ProjectionRecipe = ProjectionRecipe::PlainText { content_type: None };
+    CommitSnapshot {
+        origin_kind: OriginKind::LocalImport,
+        requested_url: None,
+        final_url: None,
+        representation_url: None,
+        status_code: None,
+        content_type: None,
+        strategy: "local_import",
+        raw_bytes,
+        recipe: &RECIPE,
+        projected,
+    }
+}
+
+fn document(content: &str) -> ProjectedRepresentation {
+    ProjectedRepresentation {
+        document: ExtractedDocument {
+            content: content.into(),
+            ..Default::default()
+        },
+        content_outcome: ContentOutcome::Complete,
+        units_hint: ProjectionUnitsHint::Markdown,
+    }
+}
+
+fn initialize(
+    state: &StateDirectory,
+    max_snapshots: usize,
+) -> (EvidenceStore, CollectionName, PathBuf) {
+    let store = EvidenceStore::new(state.path()).unwrap();
+    let name = CollectionName::parse("audit").unwrap();
+    store
+        .init_collection(
+            &name,
+            DEFAULT_MAX_TOTAL_BYTES,
+            max_snapshots,
+            McpAccess::None,
+        )
+        .unwrap();
+    let path = state.path().join("evidence/audit");
+    (store, name, path)
+}
+
+fn handle(name: &CollectionName, record: &SnapshotRecord) -> CitationHandle {
+    CitationHandle {
+        collection: name.clone(),
+        snapshot_id: record.snapshot_id.clone(),
+        locator: CitationLocator::Section(0),
+        slice: None,
+    }
+}
+
+#[test]
+fn manifest_budgets_and_deduplicated_blob_garbage_collection() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 2);
+    let projection = document("# Book\n\névidence");
+    let raw = b"shared source";
+    let first = store
+        .commit_snapshot(&name, local_snapshot(raw, &projection))
+        .unwrap();
+    let second = store
+        .commit_snapshot(&name, local_snapshot(raw, &projection))
+        .unwrap();
+    assert_ne!(first.snapshot_id, second.snapshot_id);
+    let manifest = store.list_snapshots(&name).unwrap();
+    assert_eq!(
+        manifest.total_bytes,
+        raw.len() as u64
+            + manifest
+                .snapshots
+                .values()
+                .map(|entry| entry.bytes_on_disk)
+                .sum::<u64>()
+    );
+    assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 1);
+    assert_eq!(store.list_collections().unwrap(), vec![manifest.clone()]);
+    assert_eq!(
+        store
+            .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 2, McpAccess::None)
+            .unwrap(),
+        manifest
+    );
+    assert_eq!(
+        store
+            .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 2, McpAccess::ReadOnly)
+            .unwrap_err()
+            .kind(),
+        "invalid_input"
+    );
+    let prior_manifest = fs::read(path.join("manifest.json")).unwrap();
+    let sequence_path = state.path().join("evidence/.locks/audit.sequence");
+    let prior_sequence = fs::read(&sequence_path).unwrap();
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(b"not published", &projection))
+            .unwrap_err()
+            .kind(),
+        "budget_exceeded"
+    );
+    assert_eq!(
+        fs::read(path.join("manifest.json")).unwrap(),
+        prior_manifest
+    );
+    assert_eq!(fs::read(sequence_path).unwrap(), prior_sequence);
+    assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(path.join("snapshots")).unwrap().count(), 4);
+    assert_eq!(
+        store
+            .read_citation(&handle(&name, &first), true)
+            .unwrap()
+            .passage,
+        projection.document.content
+    );
+    store.delete_snapshot(&name, &first.snapshot_id).unwrap();
+    assert_eq!(
+        store
+            .read_verified_blob(&name, &first.acquired_sha256)
+            .unwrap(),
+        raw
+    );
+    assert_eq!(
+        store
+            .read_citation(&handle(&name, &second), true)
+            .unwrap()
+            .passage,
+        projection.document.content
+    );
+    store.delete_snapshot(&name, &second.snapshot_id).unwrap();
+    assert_eq!(store.list_snapshots(&name).unwrap().total_bytes, 0);
+    assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 0);
+}
+
+#[test]
+fn byte_budget_preflight_creates_no_snapshot_files() {
+    let state = StateDirectory::new();
+    let store = EvidenceStore::new(state.path()).unwrap();
+    let name = CollectionName::parse("audit").unwrap();
+    store
+        .init_collection(&name, 20, 2, McpAccess::None)
+        .unwrap();
+    let projection = document("# A");
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(b"data", &projection))
+            .unwrap_err()
+            .kind(),
+        "budget_exceeded"
+    );
+    let path = state.path().join("evidence");
+    assert_eq!(fs::read_dir(path.join("audit/blobs")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_dir(path.join("audit/snapshots")).unwrap().count(),
+        0
+    );
+    assert!(!path.join(".locks/audit.sequence").exists());
+}
+
+#[test]
+fn tampering_is_detected_and_blob_verification_is_optional() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 5);
+    let record = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(b"original", &document("# Heading\n\ntext")),
+        )
+        .unwrap();
+    let handle = handle(&name, &record);
+    let expected = IntegrityReport {
+        record_verified: true,
+        projection_verified: true,
+        unit_verified: true,
+        blob_verified: None,
+    };
+    assert_eq!(
+        store.read_citation(&handle, false).unwrap().integrity,
+        expected
+    );
+    assert_eq!(
+        store.read_citation(&handle, true).unwrap().integrity,
+        IntegrityReport {
+            blob_verified: Some(true),
+            ..expected
+        }
+    );
+    let blob = path.join(format!("blobs/{}.blob", record.acquired_sha256));
+    let metadata = path.join(format!("snapshots/{}.json", record.snapshot_id));
+    let projection = path.join(format!("snapshots/{}.md", record.snapshot_id));
+    for entry in [&metadata, &projection, &blob] {
+        let original = fs::read(entry).unwrap();
+        let mut altered = original.clone();
+        altered[0] ^= 1;
+        fs::write(entry, altered).unwrap();
+        assert_eq!(
+            store.read_citation(&handle, true).unwrap_err().kind(),
+            "integrity_mismatch"
+        );
+        if entry == &blob {
+            assert!(store.read_citation(&handle, false).is_ok());
+        }
+        fs::write(entry, original).unwrap();
+    }
+    let other = path.join("external-projection");
+    fs::rename(&projection, &other).unwrap();
+    symlink(&other, &projection).unwrap();
+    assert_eq!(
+        store.read_citation(&handle, false).unwrap_err().kind(),
+        "integrity_mismatch"
+    );
+    fs::remove_file(&projection).unwrap();
+    fs::hard_link(&other, &projection).unwrap();
+    assert_eq!(
+        store.read_citation(&handle, false).unwrap_err().kind(),
+        "integrity_mismatch"
+    );
+    fs::remove_file(&other).unwrap();
+    fs::set_permissions(&projection, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        store.read_citation(&handle, false).unwrap_err().kind(),
+        "integrity_mismatch"
+    );
+    fs::set_permissions(&projection, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(store.read_citation(&handle, true).is_ok());
+}
+
+#[test]
+fn directory_and_lock_symlinks_are_rejected() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 1);
+    let snapshots = path.join("snapshots");
+    let moved = path.join("moved");
+    fs::rename(&snapshots, &moved).unwrap();
+    symlink(&moved, &snapshots).unwrap();
+    assert_eq!(
+        store.list_snapshots(&name).unwrap_err().kind(),
+        "integrity_mismatch"
+    );
+    let lock = state.path().join("evidence/.locks/audit.lock");
+    fs::remove_file(&lock).unwrap();
+    symlink(state.path().join("evidence/.locks/_registry.lock"), &lock).unwrap();
+    assert_eq!(
+        store.list_snapshots(&name).unwrap_err().kind(),
+        "integrity_mismatch"
+    );
+}
+
+#[test]
+fn external_lock_and_sequence_survive_delete_and_recreate() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 5);
+    let projection = document("# A\nA");
+    let first = store
+        .commit_snapshot(&name, local_snapshot(b"data", &projection))
+        .unwrap();
+    let lock_path = state.path().join("evidence/.locks/audit.lock");
+    let old_lock = fs::metadata(&lock_path).unwrap();
+    {
+        use std::os::fd::AsRawFd;
+        let _reader = store.lock_collection(&name).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        // SAFETY: the opened lock file owns this FD throughout the flock call.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    store.delete_collection(&name).unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::metadata(&lock_path).unwrap().ino(), old_lock.ino());
+    assert!(store.list_collections().unwrap().is_empty());
+    store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 5, McpAccess::None)
+        .unwrap();
+    let second = store
+        .commit_snapshot(&name, local_snapshot(b"data", &projection))
+        .unwrap();
+    assert_ne!(first.snapshot_id, second.snapshot_id);
+    assert_eq!(
+        store
+            .read_citation(&handle(&name, &first), false)
+            .unwrap_err()
+            .kind(),
+        "not_found"
+    );
+    assert_eq!(fs::metadata(lock_path).unwrap().ino(), old_lock.ino());
+    let other = CollectionName::parse("a").unwrap();
+    store
+        .init_collection(&other, DEFAULT_MAX_TOTAL_BYTES, 5, McpAccess::None)
+        .unwrap();
+    let (earlier, later) = store.lock_two_collections(&name, &other).unwrap();
+    assert_eq!(earlier.manifest().collection, other);
+    assert_eq!(later.unwrap().manifest().collection, name);
+    assert!(store
+        .lock_two_collections(&name, &name)
+        .unwrap()
+        .1
+        .is_none());
+}
+
+fn orphan(path: &Path) {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(b"crashed write")
+        .unwrap();
+}
+
+#[test]
+fn recovery_verifies_all_members_before_collecting_orphans() {
+    let state = StateDirectory::new();
+    let (store, name, path) = initialize(&state, 5);
+    let projection = document("# Doc\n\nFirst version");
+    let record = store
+        .commit_snapshot(&name, local_snapshot(b"committed", &projection))
+        .unwrap();
+    let orphans = [
+        path.join(".tmp-orphan"),
+        path.join("snapshots/.tmp-orphan"),
+        path.join(format!("snapshots/{SNAPSHOT}.json")),
+        path.join(format!("blobs/{}.blob", "0".repeat(64))),
+    ];
+    for entry in &orphans {
+        orphan(entry);
+    }
+    let referenced = path.join(format!("snapshots/{}.json", record.snapshot_id));
+    let saved = fs::read(&referenced).unwrap();
+    fs::remove_file(&referenced).unwrap();
+    assert_eq!(
+        store
+            .commit_snapshot(&name, local_snapshot(b"new", &projection))
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphans.iter().all(|entry| entry.exists()));
+    orphan(&referenced);
+    fs::write(&referenced, saved).unwrap();
+    let blob = path.join(format!("blobs/{}.blob", record.acquired_sha256));
+    fs::write(&blob, b"corrupted").unwrap();
+    assert_eq!(
+        store
+            .delete_snapshot(&name, &record.snapshot_id)
+            .unwrap_err()
+            .kind(),
+        "integrity_mismatch"
+    );
+    assert!(orphans.iter().all(|entry| entry.exists()));
+    fs::write(&blob, b"committed").unwrap();
+    let manifest_file = path.join("manifest.json");
+    let mut manifest = store.list_snapshots(&name).unwrap();
+    let original_total = manifest.total_bytes;
+    manifest.total_bytes = 0;
+    fs::write(manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let repaired = store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 5, McpAccess::None)
+        .unwrap();
+    assert!(orphans.iter().all(|entry| !entry.exists()));
+    assert_eq!(repaired.total_bytes, original_total);
+    assert!(store.read_citation(&handle(&name, &record), true).is_ok());
+}

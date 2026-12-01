@@ -1,0 +1,336 @@
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use super::{integrity, EvidenceError};
+
+const DIRECTORY_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const FILE_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+
+pub(super) struct Directory(File);
+
+pub(super) struct Lock {
+    _file: File,
+}
+
+impl Directory {
+    pub(super) fn open_state(path: &Path) -> Result<Self, EvidenceError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(DIRECTORY_FLAGS)
+            .open(path)
+            .map_err(|error| opening_error(&path.display().to_string(), error))?;
+        Self::verify(file, &path.display().to_string())
+    }
+
+    fn verify(file: File, name: &str) -> Result<Self, EvidenceError> {
+        let metadata = file.metadata()?;
+        // Unix directories have link counts determined by the filesystem and
+        // child directories. The single-link invariant applies to regular files.
+        if !metadata.is_dir() || !private_mode(&metadata, 0o700) || metadata.nlink() == 0 {
+            return Err(integrity(name));
+        }
+        Ok(Self(file))
+    }
+
+    pub(super) fn open_optional(&self, name: &str) -> Result<Option<Self>, EvidenceError> {
+        match self.open_at(name, DIRECTORY_FLAGS, 0) {
+            Ok(file) => Self::verify(file, name).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(opening_error(name, error)),
+        }
+    }
+
+    pub(super) fn open_required(&self, name: &str) -> Result<Self, EvidenceError> {
+        self.open_optional(name)?.ok_or_else(|| integrity(name))
+    }
+
+    pub(super) fn create(&self, name: &str) -> Result<Self, EvidenceError> {
+        self.mkdir(name)?;
+        let child = self.open_required(name)?;
+        self.sync()?;
+        Ok(child)
+    }
+
+    pub(super) fn open_or_create(&self, name: &str) -> Result<Self, EvidenceError> {
+        if let Some(directory) = self.open_optional(name)? {
+            return Ok(directory);
+        }
+        match self.mkdir(name) {
+            Ok(()) => self.sync()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.open_required(name)
+    }
+
+    fn mkdir(&self, name: &str) -> io::Result<()> {
+        let name = component(name);
+        // SAFETY: name is a NUL-terminated single component and the FD is live.
+        check(unsafe { libc::mkdirat(self.fd(), name.as_ptr(), 0o700) })
+    }
+
+    pub(super) fn lock(&self, name: &str, exclusive: bool) -> Result<Lock, EvidenceError> {
+        let file = self
+            .open_at(name, libc::O_RDWR | libc::O_CREAT | FILE_FLAGS, 0o600)
+            .map_err(|error| opening_error(name, error))?;
+        verify_file(&file, name, 0)?;
+        let operation = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            // SAFETY: file owns the FD for the lifetime of the flock.
+            match check(unsafe { libc::flock(file.as_raw_fd(), operation) }) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            }
+            verify_file(&file, name, 0)?;
+            return Ok(Lock { _file: file });
+        }
+    }
+
+    pub(super) fn exists(&self, name: &str) -> Result<bool, EvidenceError> {
+        let name = component(name);
+        let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstatat receives valid pointers and does not follow the named entry.
+        match check(unsafe {
+            libc::fstatat(
+                self.fd(),
+                name.as_ptr(),
+                status.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn read_optional(
+        &self,
+        name: &str,
+        maximum: u64,
+    ) -> Result<Option<Vec<u8>>, EvidenceError> {
+        let mut file = match self.open_at(name, libc::O_RDONLY | FILE_FLAGS, 0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(opening_error(name, error)),
+        };
+        let size = verify_file(&file, name, maximum)?;
+        let mut bytes = Vec::new();
+        (&mut file).take(size + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size || verify_file(&file, name, maximum)? != size {
+            return Err(integrity(name));
+        }
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn read_required(&self, name: &str, maximum: u64) -> Result<Vec<u8>, EvidenceError> {
+        self.read_optional(name, maximum)?
+            .ok_or_else(|| integrity(name))
+    }
+
+    pub(super) fn create_file(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {
+        let mut file = self
+            .open_at(
+                name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | FILE_FLAGS,
+                0o600,
+            )
+            .map_err(|error| opening_error(name, error))?;
+        verify_file(&file, name, 0)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {
+        let temporary = temporary_name()?;
+        self.create_file(&temporary, bytes)?;
+        let source = component(&temporary);
+        let target = component(name);
+        // SAFETY: both names are valid single components under the verified directory.
+        // linkat publishes without overwriting, even if the destination is a symlink.
+        check(unsafe { libc::linkat(self.fd(), source.as_ptr(), self.fd(), target.as_ptr(), 0) })?;
+        self.unlink(&temporary)
+    }
+
+    pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), EvidenceError> {
+        // Replacements are serialized by the destination's external lock.
+        let temporary = format!(".tmp-{name}");
+        self.unlink_if_present(&temporary)?;
+        self.create_file(&temporary, bytes)?;
+        self.rename(&temporary, name)
+    }
+
+    pub(super) fn rename(&self, source: &str, target: &str) -> Result<(), EvidenceError> {
+        let source = component(source);
+        let target = component(target);
+        // SAFETY: both names are valid single components under the verified directory.
+        check(unsafe { libc::renameat(self.fd(), source.as_ptr(), self.fd(), target.as_ptr()) })?;
+        self.sync()
+    }
+
+    pub(super) fn unlink(&self, name: &str) -> Result<(), EvidenceError> {
+        self.unlink_at(name, 0).map_err(Into::into)
+    }
+
+    pub(super) fn unlink_if_present(&self, name: &str) -> Result<(), EvidenceError> {
+        match self.unlink_at(name, 0) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(Into::into),
+        }
+    }
+
+    pub(super) fn remove_directory(&self, name: &str) -> Result<(), EvidenceError> {
+        self.unlink_at(name, libc::AT_REMOVEDIR).map_err(Into::into)
+    }
+
+    fn unlink_at(&self, name: &str, flags: libc::c_int) -> io::Result<()> {
+        let name = component(name);
+        // SAFETY: name is a NUL-terminated single component and the FD is live.
+        check(unsafe { libc::unlinkat(self.fd(), name.as_ptr(), flags) })
+    }
+
+    pub(super) fn remove_matching(
+        &self,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<(), EvidenceError> {
+        let mut removed = false;
+        for name in self.names()?.into_iter().filter(|name| predicate(name)) {
+            self.unlink(&name)?;
+            removed = true;
+        }
+        if removed {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn names(&self) -> Result<Vec<String>, EvidenceError> {
+        // A separate open file description keeps readdir's position local to this scan.
+        let handle = self.open_at(".", DIRECTORY_FLAGS, 0)?;
+        // SAFETY: successful fdopendir takes ownership of this live directory FD.
+        let stream = unsafe { libc::fdopendir(handle.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _ = handle.into_raw_fd();
+        let stream = DirectoryStream(stream);
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: errno is thread-local and readdir's entry is valid until the next call.
+            let entry = unsafe {
+                *errno() = 0;
+                libc::readdir(stream.0)
+            };
+            if entry.is_null() {
+                // SAFETY: this is the same thread-local errno accessed above.
+                let error = unsafe { *errno() };
+                if error != 0 {
+                    return Err(io::Error::from_raw_os_error(error).into());
+                }
+                break;
+            }
+            // SAFETY: d_name is a NUL-terminated field in the live directory entry.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name = name
+                .to_str()
+                .map_err(|_| integrity("non-UTF-8 directory entry"))?;
+            if !matches!(name, "." | "..") {
+                entries.push(name.to_owned());
+            }
+        }
+        entries.sort_unstable();
+        Ok(entries)
+    }
+
+    pub(super) fn sync(&self) -> Result<(), EvidenceError> {
+        self.0.sync_all().map_err(Into::into)
+    }
+
+    fn fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    fn open_at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+        let name = component(name);
+        // SAFETY: name is a NUL-terminated single component and the FD is live.
+        let fd = unsafe { libc::openat(self.fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) };
+        check(fd)?;
+        // SAFETY: successful openat returned a new owned file descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+struct DirectoryStream(*mut libc::DIR);
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: this stream owns the fdopendir handle.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+use libc::__errno as errno;
+#[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+use libc::__errno_location as errno;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+use libc::__error as errno;
+
+fn verify_file(file: &File, name: &str, maximum: u64) -> Result<u64, EvidenceError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || !private_mode(&metadata, 0o600)
+        || metadata.nlink() != 1
+        || metadata.len() > maximum
+    {
+        return Err(integrity(name));
+    }
+    Ok(metadata.len())
+}
+
+fn private_mode(metadata: &Metadata, mode: u32) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == mode
+}
+
+fn component(name: &str) -> CString {
+    assert!(!name.is_empty() && !name.contains('/') && name != "..");
+    CString::new(name).expect("filesystem component has no NUL")
+}
+
+fn check(result: libc::c_int) -> io::Result<()> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn opening_error(name: &str, error: io::Error) -> EvidenceError {
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM)
+    ) {
+        integrity(name)
+    } else {
+        error.into()
+    }
+}
+
+fn temporary_name() -> Result<String, EvidenceError> {
+    let random = ring::rand::generate::<[u8; 16]>(&ring::rand::SystemRandom::new())
+        .map_err(|_| io::Error::other("failed to generate evidence temporary filename"))?
+        .expose();
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(".tmp-{suffix}"))
+}

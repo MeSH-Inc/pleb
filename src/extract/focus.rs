@@ -725,12 +725,12 @@ fn join_section_lines(lines: &[&str]) -> String {
     lines[start..].join("\n").trim_end().to_string()
 }
 
-fn block_line_start(line: &str) -> Option<&str> {
+pub(crate) fn block_line_start(line: &str) -> Option<&str> {
     let start = line.trim_start_matches(' ');
     (line.len() - start.len() <= 3 && !start.starts_with('\t')).then_some(start)
 }
 
-fn setext_level(line: &str) -> Option<u8> {
+pub(crate) fn setext_level(line: &str) -> Option<u8> {
     let underline = block_line_start(line)?.trim_end_matches([' ', '\t']);
     let marker = *underline.as_bytes().first()?;
     let level = match marker {
@@ -744,7 +744,7 @@ fn setext_level(line: &str) -> Option<u8> {
         .then_some(level)
 }
 
-fn is_setext_heading_text(line: &str) -> bool {
+pub(crate) fn is_setext_heading_text(line: &str) -> bool {
     if line.trim().is_empty()
         || line.starts_with(['>', '|', '<'])
         || is_empty_atx_heading(line)

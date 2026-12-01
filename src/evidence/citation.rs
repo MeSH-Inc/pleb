@@ -1,0 +1,242 @@
+use std::{fmt, ops::Range, str::FromStr};
+
+use serde::{Deserialize, Serialize};
+
+use super::{EvidenceError, PassageUnit};
+use crate::fetch::sha256_hex;
+
+fn lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && lowercase_hex(value)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct CollectionName(String);
+
+impl CollectionName {
+    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
+        let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        if !(1..=64).contains(&value.len())
+            || !value.bytes().next().is_some_and(alphanumeric)
+            || !value
+                .bytes()
+                .all(|byte| alphanumeric(byte) || matches!(byte, b'_' | b'-'))
+        {
+            return Err(EvidenceError::InvalidInput(format!(
+                "invalid collection name {value:?}"
+            )));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
+        if !value
+            .strip_prefix("ev_")
+            .is_some_and(|hex| hex.len() == 16 && lowercase_hex(hex))
+        {
+            return Err(EvidenceError::InvalidInput(format!(
+                "invalid snapshot ID {value:?}"
+            )));
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub(super) fn derive(provenance: &[u8]) -> Self {
+        Self(format!("ev_{}", &sha256_hex(provenance)[..16]))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+macro_rules! string_identifier {
+    ($identifier:ty) => {
+        impl TryFrom<String> for $identifier {
+            type Error = EvidenceError;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                Self::parse(&value)
+            }
+        }
+
+        impl FromStr for $identifier {
+            type Err = EvidenceError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::parse(value)
+            }
+        }
+
+        impl fmt::Display for $identifier {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+string_identifier!(CollectionName);
+string_identifier!(SnapshotId);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSlice {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CitationLocator {
+    Doc,
+    Toc,
+    Tail,
+    Section(usize),
+    Page(usize),
+}
+
+impl fmt::Display for CitationLocator {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Doc => formatter.write_str("doc"),
+            Self::Toc => formatter.write_str("toc"),
+            Self::Tail => formatter.write_str("tail"),
+            Self::Section(number) => write!(formatter, "sec:{number}"),
+            Self::Page(number) => write!(formatter, "page:{number}"),
+        }
+    }
+}
+
+fn decimal(value: &str) -> Option<usize> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+impl CitationLocator {
+    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
+        let locator = match value {
+            "doc" => Some(Self::Doc),
+            "toc" => Some(Self::Toc),
+            "tail" => Some(Self::Tail),
+            _ => value
+                .strip_prefix("sec:")
+                .and_then(decimal)
+                .map(Self::Section)
+                .or_else(|| {
+                    value
+                        .strip_prefix("page:")
+                        .and_then(decimal)
+                        .filter(|number| *number > 0)
+                        .map(Self::Page)
+                }),
+        };
+        locator.ok_or_else(|| EvidenceError::InvalidCitation(format!("invalid locator {value:?}")))
+    }
+}
+
+impl ByteSlice {
+    pub fn parse(value: &str) -> Result<Self, EvidenceError> {
+        let slice = value.split_once("..").and_then(|(start, end)| {
+            let (start, end) = (decimal(start)?, decimal(end)?);
+            (start < end).then_some(Self { start, end })
+        });
+        slice.ok_or_else(|| EvidenceError::InvalidCitation(format!("invalid byte slice {value:?}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationHandle {
+    pub collection: CollectionName,
+    pub snapshot_id: SnapshotId,
+    pub locator: CitationLocator,
+    pub slice: Option<ByteSlice>,
+}
+
+impl CitationHandle {
+    pub fn parse(raw: &str) -> Result<Self, EvidenceError> {
+        let invalid = || EvidenceError::InvalidCitation(format!("invalid handle {raw:?}"));
+        let qualified = raw.strip_prefix("cite:").ok_or_else(invalid)?;
+        let (snapshot, fragment) = qualified.split_once('#').unwrap_or((qualified, "doc"));
+        let (collection, snapshot_id) = snapshot.split_once('/').ok_or_else(invalid)?;
+        let (locator, slice) = match fragment.split_once('@') {
+            Some((locator, slice)) => (locator, Some(ByteSlice::parse(slice)?)),
+            None => (fragment, None),
+        };
+        Ok(Self {
+            collection: CollectionName::parse(collection).map_err(|_| invalid())?,
+            snapshot_id: SnapshotId::parse(snapshot_id).map_err(|_| invalid())?,
+            locator: CitationLocator::parse(locator)?,
+            slice,
+        })
+    }
+
+    pub fn resolve_range<'units>(
+        &self,
+        projection: &str,
+        units: &'units [PassageUnit],
+    ) -> Result<(Range<usize>, Option<&'units PassageUnit>), EvidenceError> {
+        if self.locator == CitationLocator::Page(0) {
+            return Err(EvidenceError::InvalidCitation(
+                "PDF pages are numbered from 1".into(),
+            ));
+        }
+        let locator = self.locator.to_string();
+        let unit = units.iter().find(|unit| unit.locator == locator);
+        let range = if self.locator == CitationLocator::Doc {
+            0..projection.len()
+        } else {
+            let unit = unit.ok_or_else(|| EvidenceError::NotFound(self.to_string()))?;
+            unit.byte_start..unit.byte_end
+        };
+        if projection.get(range.clone()).is_none() {
+            return Err(EvidenceError::IntegrityMismatch(format!(
+                "invalid range for {locator}"
+            )));
+        }
+        let Some(slice) = self.slice else {
+            return Ok((range, unit));
+        };
+        if slice.start >= slice.end || slice.end > range.len() {
+            return Err(EvidenceError::InvalidCitation(
+                "byte slice is outside the passage".into(),
+            ));
+        }
+        let slice_range = range.start + slice.start..range.start + slice.end;
+        if projection.get(slice_range.clone()).is_none() {
+            return Err(EvidenceError::InvalidCitation(
+                "byte slice splits a UTF-8 character".into(),
+            ));
+        }
+        Ok((slice_range, unit))
+    }
+}
+
+impl fmt::Display for CitationHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "cite:{}/{}#{}",
+            self.collection, self.snapshot_id, self.locator
+        )?;
+        if let Some(slice) = self.slice {
+            write!(formatter, "@{}..{}", slice.start, slice.end)?;
+        }
+        Ok(())
+    }
+}

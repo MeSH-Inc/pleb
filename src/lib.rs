@@ -17,6 +17,7 @@ pub mod cli;
 pub mod context;
 pub mod crawl;
 pub mod daemon;
+pub mod evidence;
 pub mod extract;
 pub mod fetch;
 pub mod mcp;

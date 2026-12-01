@@ -1,0 +1,132 @@
+pub mod citation;
+pub mod index;
+pub mod store;
+
+pub use citation::{ByteSlice, CitationHandle, CitationLocator, CollectionName, SnapshotId};
+pub use index::{
+    index_projection, unit_index_sha256, PassageUnit, UnitKind, MAX_UNITS_PER_SNAPSHOT,
+};
+pub use store::{
+    CitationRead, CollectionManifest, CommitSnapshot, EvidenceStore, LockedCollection,
+    ManifestSnapshotEntry, SnapshotRead, SnapshotRecord, DEFAULT_MAX_SNAPSHOTS,
+    DEFAULT_MAX_TOTAL_BYTES, MAX_SNAPSHOTS, MAX_TOTAL_BYTES,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::extract::{DocumentFormat, ExtractOptions, ExtractionScope, RevealPolicy};
+use crate::fetch::FetchError;
+
+pub const EXTRACTOR_EPOCH: u32 = 1;
+
+pub fn current_extractor_version() -> String {
+    format!("{}+e{EXTRACTOR_EPOCH}", env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccess {
+    #[default]
+    None,
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    PublicHttp,
+    LocalImport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalExtractOptions {
+    pub format: DocumentFormat,
+    pub scope: ExtractionScope,
+    pub reveal: RevealPolicy,
+    pub include_images: bool,
+    pub include_links: bool,
+    pub append_resources_manifest: bool,
+    pub append_tools_manifest: bool,
+}
+
+impl CanonicalExtractOptions {
+    pub const fn canonical() -> Self {
+        Self {
+            format: DocumentFormat::Markdown,
+            scope: ExtractionScope::Clean,
+            reveal: RevealPolicy::None,
+            include_images: true,
+            include_links: true,
+            append_resources_manifest: false,
+            append_tools_manifest: false,
+        }
+    }
+
+    pub fn to_extract_options(&self) -> ExtractOptions {
+        ExtractOptions {
+            format: self.format.into(),
+            scope: self.scope,
+            reveal: self.reveal,
+            include_images: self.include_images,
+            include_links: self.include_links,
+            ..ExtractOptions::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityReport {
+    pub record_verified: bool,
+    pub projection_verified: bool,
+    pub unit_verified: bool,
+    pub blob_verified: Option<bool>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EvidenceError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("invalid citation: {0}")]
+    InvalidCitation(String),
+    #[error("evidence budget exceeded: {0}")]
+    BudgetExceeded(String),
+    #[error("evidence integrity mismatch: {0}")]
+    IntegrityMismatch(String),
+    #[error("evidence not found: {0}")]
+    NotFound(String),
+    #[error("incomplete document: {0}")]
+    IncompleteDocument(String),
+    #[error("evidence access denied: {0}")]
+    AccessDenied(String),
+    #[error("evidence storage: {0}")]
+    Storage(#[from] std::io::Error),
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+}
+
+impl EvidenceError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::InvalidInput(_) => "invalid_input",
+            Self::InvalidCitation(_) => "invalid_citation",
+            Self::BudgetExceeded(_) => "budget_exceeded",
+            Self::IntegrityMismatch(_) => "integrity_mismatch",
+            Self::NotFound(_) => "not_found",
+            Self::IncompleteDocument(_) => "incomplete_document",
+            Self::AccessDenied(_) => "evidence_access_denied",
+            Self::Storage(_) => "evidence_error",
+            Self::Fetch(error) => error.kind(),
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Fetch(error) => error.exit_code(),
+            _ => 1,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

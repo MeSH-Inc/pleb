@@ -1,0 +1,604 @@
+use serde::{Deserialize, Serialize};
+
+use super::{
+    acquire::{acquire_page, acquire_raw_source, check_capture_robots},
+    validate_public_runtime, ContentOutcome, FetchError, PublicFetchRequest,
+};
+use crate::context::RuntimeContext;
+use crate::evidence::CanonicalExtractOptions;
+use crate::extract::{self, ExtractOptions, ExtractedDocument, RevealPolicy};
+use crate::policy::{RenderMode, ResourcePolicy};
+use crate::transport::HttpCacheEvidence;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectionRecipe {
+    Html {
+        base_url: Option<String>,
+    },
+    RawForgeCode {
+        filename: String,
+        language: Option<String>,
+    },
+    RawForgeMarkdown {
+        raw_url: String,
+        logical_url: String,
+    },
+    MarkdownMirror {
+        html_final_url: String,
+        mirror_url: String,
+    },
+    NegotiatedMarkdown {
+        base_url: Option<String>,
+    },
+    Pdf,
+    StructuredData {
+        content_type: Option<String>,
+    },
+    PlainText {
+        content_type: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub struct AcquiredRepresentation {
+    pub raw_bytes: Vec<u8>,
+    pub acquired_sha256: String,
+    pub requested_url: String,
+    pub final_url: String,
+    pub representation_url: Option<String>,
+    pub status_code: u16,
+    pub content_type: Option<String>,
+    pub strategy: String,
+    pub cache_evidence: HttpCacheEvidence,
+    pub recipe: ProjectionRecipe,
+    pub navigational_links: super::NavigationLinks,
+    pub(super) pending_pdf_cache: Option<super::PendingPdfCacheCommit>,
+    pub(super) cached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionUnitStart {
+    pub byte_start: usize,
+    pub heading: String,
+    pub alignment_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionUnitsHint {
+    Markdown,
+    Pdf { pages: Vec<(usize, usize)> },
+    OpenApi { spans: Vec<ProjectionUnitStart> },
+}
+
+#[derive(Debug)]
+pub struct ProjectedRepresentation {
+    pub document: ExtractedDocument,
+    pub content_outcome: ContentOutcome,
+    pub units_hint: ProjectionUnitsHint,
+}
+
+pub(super) fn require_public_hop(evidence: &HttpCacheEvidence) -> Result<(), FetchError> {
+    if crate::policy::page_cache::is_hop_evidence_disqualifying(evidence) {
+        return Err(FetchError::InvalidInput(
+            "response hop lacks complete anonymous public cache evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn combine_evidence(target: &mut HttpCacheEvidence, previous: &HttpCacheEvidence) {
+    // Cache-Control and validators describe the final response. Evaluate each
+    // prior response separately so different valid freshness directives do not
+    // become malformed directives for a single response.
+    target.cache_evidence_complete &= previous.cache_evidence_complete;
+    target.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
+    target.disqualified_any_hop |=
+        crate::policy::page_cache::is_hop_evidence_disqualifying(previous);
+    target.transport_used_cookies |= previous.transport_used_cookies;
+}
+
+pub async fn acquire_public_representation_for_evidence(
+    ctx: &RuntimeContext,
+    request: &PublicFetchRequest,
+) -> Result<AcquiredRepresentation, FetchError> {
+    let options = request.options();
+    validate_public_runtime(ctx, options.public_only)?;
+    if options.extract.reveal != RevealPolicy::None
+        || options.resources != ResourcePolicy::None
+        || options.tools != super::ToolPolicy::None
+        || options.referer.is_some()
+    {
+        return Err(FetchError::InvalidInput(
+            "evidence capture forbids browser actions, manifests and referer".into(),
+        ));
+    }
+    // Public transport uses an isolated, DNS-pinned client for every hop.
+    // The permitted localhost test egress also needs a fresh, cookieless client.
+    let local_client;
+    let client = if options.public_only {
+        &ctx.client
+    } else {
+        local_client =
+            crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
+        &local_client
+    };
+    let requested = super::parse_http_url(request.url())?;
+    let effective = super::resolve_target_url(ctx, &requested, options.applies_rewrites());
+    let raw_source = options
+        .applies_rewrites()
+        .then(|| crate::policy::resolve_raw_source_candidate(&effective))
+        .flatten();
+    if effective != requested || raw_source.is_some() {
+        check_capture_robots(ctx, client, &requested, options.public_only).await?;
+    }
+    if effective != requested && raw_source.is_some() {
+        check_capture_robots(ctx, client, &effective, options.public_only).await?;
+    }
+    let representation = if let Some(raw) = raw_source {
+        acquire_raw_source(
+            ctx,
+            request.url(),
+            &effective,
+            &raw,
+            options,
+            None,
+            Some(client),
+        )
+        .await?
+    } else {
+        None
+    };
+    let representation = match representation {
+        Some(representation) => representation,
+        None => {
+            acquire_page(
+                ctx,
+                &effective,
+                RenderMode::Cronet,
+                options.source,
+                None,
+                true,
+                false,
+                RevealPolicy::None,
+                0,
+                true,
+                options.applies_rewrites(),
+                options.public_only,
+                None,
+                false,
+                options.expected_sha256.as_deref(),
+                Some(client),
+            )
+            .await?
+            .into_handoff(request.url(), options.expected_sha256.as_deref())?
+            .0
+        }
+    };
+    debug_assert!(representation.pending_pdf_cache.is_none());
+    if representation.status_code != 200 {
+        return Err(FetchError::HttpError {
+            url: representation.final_url,
+            status: representation.status_code,
+        });
+    }
+    require_public_hop(&representation.cache_evidence)?;
+    Ok(representation)
+}
+
+/// Project the exact stored representation without network access.
+pub async fn project_representation(
+    ctx: &RuntimeContext,
+    raw_bytes: &[u8],
+    recipe: &ProjectionRecipe,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<ProjectedRepresentation, FetchError> {
+    let canonical = CanonicalExtractOptions::canonical().to_extract_options();
+    if options.format != canonical.format
+        || options.scope != canonical.scope
+        || options.reveal != canonical.reveal
+        || options.include_images != canonical.include_images
+        || options.include_links != canonical.include_links
+        || options.max_bytes.is_some()
+        || options.focus.is_some()
+        || !options.sections.is_empty()
+        || !options.resource_kinds.is_empty()
+        || options.outline
+        || options.offset != 0
+    {
+        return Err(FetchError::InvalidInput(
+            "projection requires canonical extraction options".into(),
+        ));
+    }
+    if *recipe == ProjectionRecipe::Pdf {
+        let result = extract::pdf::extract_pdf_supervised(
+            raw_bytes,
+            options,
+            ctx.config.pdf_worker_executable.as_deref(),
+        )
+        .await
+        .map_err(|error| FetchError::UnsupportedContentType {
+            url: "stored representation".into(),
+            content_type: Some("application/pdf".into()),
+            byte_count: raw_bytes.len(),
+            reason: error.into_unsupported_reason(),
+        })?;
+        return Ok(ProjectedRepresentation {
+            document: result.document,
+            content_outcome: result.content_outcome,
+            units_hint: ProjectionUnitsHint::Pdf {
+                pages: result.page_starts,
+            },
+        });
+    }
+    let base = |url: Option<&str>| match url {
+        Some(url) => super::parse_http_url(url),
+        None => Ok(url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
+            .expect("static offline sentinel URL is valid")),
+    };
+    let mut draft = match recipe {
+        ProjectionRecipe::Html { base_url } => extract::extract_document_bytes_draft(
+            raw_bytes,
+            &base(base_url.as_deref())?,
+            content_type.or(Some("text/html")),
+            options,
+        )?,
+        ProjectionRecipe::RawForgeCode { .. } | ProjectionRecipe::RawForgeMarkdown { .. } => {
+            raw_forge_draft(raw_bytes, recipe, content_type, options)?
+        }
+        ProjectionRecipe::MarkdownMirror { mirror_url, .. } => {
+            let url = base(Some(mirror_url))?;
+            markdown_draft(raw_bytes, content_type, &url, &url, options)?
+        }
+        ProjectionRecipe::NegotiatedMarkdown { base_url } => {
+            let url = base(base_url.as_deref())?;
+            markdown_draft(raw_bytes, content_type, &url, &url, options)?
+        }
+        ProjectionRecipe::StructuredData { content_type: mime }
+        | ProjectionRecipe::PlainText { content_type: mime } => {
+            extract::extract_document_bytes_draft(
+                raw_bytes,
+                &base(None)?,
+                mime.as_deref().or(content_type).or(Some("text/plain")),
+                options,
+            )?
+        }
+        ProjectionRecipe::Pdf => unreachable!("PDF dispatched to the worker"),
+    };
+    let spans = std::mem::take(&mut draft.open_api_spans);
+    let document = draft.finalize(options, false, false);
+    let units_hint = if spans.is_empty() {
+        ProjectionUnitsHint::Markdown
+    } else {
+        ProjectionUnitsHint::OpenApi { spans }
+    };
+    let incomplete = document.content.trim().is_empty()
+        || matches!(recipe, ProjectionRecipe::Html { .. })
+            && matches!(
+                crate::policy::classify_response_with_headers(
+                    200,
+                    true,
+                    None,
+                    None,
+                    &extract::decode_text_bytes(raw_bytes, content_type),
+                    &Default::default(),
+                    &mut None,
+                ),
+                crate::policy::ResponseClassification::JavaScriptShell { .. }
+            );
+    Ok(ProjectedRepresentation {
+        document,
+        content_outcome: if incomplete {
+            ContentOutcome::IncompleteShell
+        } else {
+            ContentOutcome::Complete
+        },
+        units_hint,
+    })
+}
+
+pub(super) fn markdown_draft(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    page_url: &url::Url,
+    link_base: &url::Url,
+    options: &ExtractOptions,
+) -> Result<extract::ExtractedDocumentDraft, FetchError> {
+    Ok(extract::extract_document_core(
+        &extract::decode_text_bytes(bytes, content_type),
+        None,
+        page_url,
+        link_base,
+        Some("text/markdown"),
+        options,
+    )?)
+}
+
+pub(super) fn raw_forge_draft(
+    bytes: &[u8],
+    recipe: &ProjectionRecipe,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<extract::ExtractedDocumentDraft, FetchError> {
+    match recipe {
+        ProjectionRecipe::RawForgeCode { filename, language } => Ok(extract::raw_code_draft(
+            filename,
+            &extract::decode_text_bytes(bytes, content_type),
+            language.as_deref(),
+            options,
+        )),
+        ProjectionRecipe::RawForgeMarkdown {
+            raw_url,
+            logical_url,
+        } => markdown_draft(
+            bytes,
+            content_type,
+            &super::parse_http_url(raw_url)?,
+            &super::parse_http_url(logical_url)?,
+            options,
+        ),
+        _ => unreachable!("expected forge recipe"),
+    }
+}
+
+pub(super) fn network_recipe(
+    body: &[u8],
+    final_url: &url::Url,
+    representation_url: Option<&str>,
+    strategy: &str,
+    content_type: Option<&str>,
+) -> ProjectionRecipe {
+    let base_url = Some(final_url.to_string());
+    let mime = extract::extract_mime(content_type);
+    if strategy == "markdown_mirror" {
+        ProjectionRecipe::MarkdownMirror {
+            html_final_url: final_url.to_string(),
+            mirror_url: representation_url.unwrap_or(final_url.as_str()).to_owned(),
+        }
+    } else if extract::is_verified_pdf_payload(content_type, final_url.path(), body) {
+        ProjectionRecipe::Pdf
+    } else if crate::policy::is_markdown_content_type(content_type) {
+        ProjectionRecipe::NegotiatedMarkdown { base_url }
+    } else if extract::is_html_content_type(content_type) || extract::has_positive_html_prefix(body)
+    {
+        ProjectionRecipe::Html { base_url }
+    } else if let Some(data) = extract::effective_data_format(mime.as_deref(), final_url) {
+        let structured_mime = match (mime.as_deref(), data) {
+            (Some("text/plain"), extract::data::DataFormat::Csv) => Some("text/csv"),
+            (Some("text/plain"), extract::data::DataFormat::Tsv) => {
+                Some("text/tab-separated-values")
+            }
+            _ => None,
+        };
+        let content_type = match (structured_mime, content_type) {
+            (Some(mime), Some(original)) => Some(original.split_once(';').map_or_else(
+                || mime.to_owned(),
+                |(_, parameters)| format!("{mime};{parameters}"),
+            )),
+            (_, original) => original.map(str::to_owned),
+        };
+        ProjectionRecipe::StructuredData { content_type }
+    } else {
+        ProjectionRecipe::PlainText {
+            content_type: content_type.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::RuntimeConfig;
+    use crate::evidence::tests::StateDirectory;
+    use crate::evidence::{
+        index_projection, CollectionName, CommitSnapshot, EvidenceStore, McpAccess, OriginKind,
+        UnitKind, DEFAULT_MAX_TOTAL_BYTES,
+    };
+
+    #[test]
+    fn public_hop_admission_uses_privacy_and_completeness_without_freshness() {
+        let public = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            cache_control: vec!["max-age=0, no-cache".into()],
+            vary: vec!["Accept-Encoding, accept".into()],
+            ..Default::default()
+        };
+        assert!(require_public_hop(&public).is_ok());
+        for evidence in [
+            HttpCacheEvidence {
+                cache_evidence_complete: false,
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                disqualified_any_hop: true,
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                had_set_cookie_any_hop: true,
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                transport_used_cookies: true,
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                cache_control: vec!["private=\"Set-Cookie\"".into()],
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                cache_control: vec!["no-store".into()],
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                vary: vec!["Accept, Authorization".into()],
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                vary: vec!["User-Agent".into()],
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                vary: vec!["Cookie".into()],
+                ..public.clone()
+            },
+            HttpCacheEvidence {
+                vary: vec!["*".into()],
+                ..public.clone()
+            },
+        ] {
+            assert!(require_public_hop(&evidence).is_err());
+            let mut mirror = public.clone();
+            combine_evidence(&mut mirror, &evidence);
+            assert!(require_public_hop(&mirror).is_err());
+        }
+        let mut mirror = public;
+        combine_evidence(
+            &mut mirror,
+            &HttpCacheEvidence {
+                cache_evidence_complete: true,
+                cache_control: vec!["max-age=42".into()],
+                vary: vec!["Accept".into()],
+                ..Default::default()
+            },
+        );
+        assert!(require_public_hop(&mirror).is_ok());
+        assert_eq!(mirror.cache_control, ["max-age=0, no-cache"]);
+    }
+
+    #[tokio::test]
+    async fn recorded_recipes_reproduce_canonical_projection_offline() {
+        let state = StateDirectory::new();
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let options = CanonicalExtractOptions::canonical().to_extract_options();
+        let url = "https://example.com/folder/article";
+        let markdown = "# Guide\n\n[part](part.md) and café.";
+        let schema = br##"{
+            "openapi":"3.0.3","info":{"title":"Pets","version":"1"},
+            "paths":{"/lost":{"$ref":"#/missing"},"/pets":{"get":{"summary":"List","responses":{}}}},
+            "components":{"schemas":{"Pet":{"type":"object"}}}
+        }"##;
+        let samples: &[(&[u8], ProjectionRecipe, Option<&str>, &str)] = &[
+            (b"<html><title>Guide</title><body><main><p>Read <a href='part.md'>this page</a> for details.</p></main></body></html>",
+                ProjectionRecipe::Html { base_url: Some(url.into()) }, Some("text/html"), "https://example.com/folder/part.md"),
+            (b"<html><title>Local</title><body><main><p>Read <a href='part.md'>this page</a> offline.</p></main></body></html>",
+                ProjectionRecipe::Html { base_url: None }, Some("text/html"), "[this page](part.md)"),
+            (b"fn main() { /* ``` */ }",
+                ProjectionRecipe::RawForgeCode { filename: "example.rs".into(), language: Some("rust".into()) },
+                Some("text/plain"), "````rust"),
+            (markdown.as_bytes(), ProjectionRecipe::RawForgeMarkdown {
+                raw_url: "https://raw.example.net/project/article".into(), logical_url: url.into()
+            }, Some("text/plain"), "https://example.com/folder/part.md"),
+            (markdown.as_bytes(), ProjectionRecipe::MarkdownMirror {
+                html_final_url: url.into(), mirror_url: "https://example.net/mirror/article.md".into()
+            }, Some("text/plain"), "https://example.net/mirror/part.md"),
+            (markdown.as_bytes(), ProjectionRecipe::NegotiatedMarkdown { base_url: Some(url.into()) },
+                Some("text/markdown"), "https://example.com/folder/part.md"),
+            (schema, ProjectionRecipe::StructuredData { content_type: Some("application/json".into()) },
+                Some("application/json"), "GET /pets"),
+            (b"\xef\xbb\xbfcaf\xc3\xa9", ProjectionRecipe::PlainText { content_type: Some("text/plain".into()) },
+                Some("text/plain"), "café"),
+        ];
+        let store = EvidenceStore::new(state.path()).unwrap();
+        let collection = CollectionName::parse("replay").unwrap();
+        store
+            .init_collection(
+                &collection,
+                DEFAULT_MAX_TOTAL_BYTES,
+                samples.len(),
+                McpAccess::None,
+            )
+            .unwrap();
+        for (bytes, recipe, mime, expected) in samples {
+            let first = project_representation(&ctx, bytes, recipe, *mime, &options)
+                .await
+                .unwrap();
+            let saved = store
+                .commit_snapshot(
+                    &collection,
+                    CommitSnapshot {
+                        origin_kind: OriginKind::LocalImport,
+                        requested_url: None,
+                        final_url: None,
+                        representation_url: None,
+                        status_code: None,
+                        content_type: *mime,
+                        strategy: "local_import",
+                        raw_bytes: bytes,
+                        recipe,
+                        projected: &first,
+                    },
+                )
+                .unwrap();
+            let snapshot = store
+                .read_snapshot_and_projection(&collection, &saved.snapshot_id, true)
+                .unwrap();
+            let source = store
+                .read_verified_blob(&collection, &snapshot.record.acquired_sha256)
+                .unwrap();
+            let second = project_representation(
+                &ctx,
+                &source,
+                &snapshot.record.recipe,
+                snapshot.record.content_type.as_deref(),
+                &snapshot.record.extract_options.to_extract_options(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                snapshot.projection.as_bytes(),
+                second.document.content.as_bytes(),
+                "{recipe:?}"
+            );
+            assert_eq!(
+                first.content_outcome,
+                ContentOutcome::Complete,
+                "{recipe:?}"
+            );
+            assert_eq!(first.units_hint, second.units_hint);
+            assert!(
+                first.document.content.contains(expected),
+                "{recipe:?}: {}",
+                first.document.content
+            );
+            let units = index_projection(&first.document.content, &first.units_hint).unwrap();
+            if matches!(recipe, ProjectionRecipe::StructuredData { .. }) {
+                assert_eq!(
+                    units
+                        .iter()
+                        .map(|unit| unit.alignment_key.as_str())
+                        .collect::<Vec<_>>(),
+                    [
+                        "overview",
+                        "index",
+                        "unresolved_paths",
+                        "op:GET /pets",
+                        "schemas"
+                    ]
+                );
+                assert!(units.iter().all(|unit| unit.kind == UnitKind::OpenApiUnit));
+                assert!(
+                    first.document.content[units[3].byte_start..units[3].byte_end]
+                        .trim_start()
+                        .starts_with("## GET /pets")
+                );
+            }
+        }
+        let shell = project_representation(
+            &ctx,
+            b"<html><body><div id='root'></div><script src='/app.js'></script></body></html>",
+            &ProjectionRecipe::Html {
+                base_url: Some(url.into()),
+            },
+            Some("text/html"),
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shell.content_outcome, ContentOutcome::IncompleteShell);
+    }
+}

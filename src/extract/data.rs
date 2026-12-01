@@ -927,7 +927,8 @@ fn project_json(
             MAX_OPENAPI_OUTPUT_BYTES
         };
         let mut writer = BoundedWriter::new(limit);
-        let (selection, references_warning) = api.render(&mut writer, options, selection);
+        let (selection, references_warning, open_api_spans) =
+            api.render(&mut writer, options, selection);
         let truncated = writer.is_truncated() || input_too_large;
         let output_warning =
             data_warning(DataFormat::Json, input_too_large, false, writer.truncated);
@@ -943,6 +944,7 @@ fn project_json(
             )
             .with_warning(warning),
             selection,
+            open_api_spans,
         };
     }
     if options.scope == ExtractionScope::Full {
