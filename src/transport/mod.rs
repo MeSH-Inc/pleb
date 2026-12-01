@@ -13,6 +13,7 @@ pub use reveal::{
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const CHROME_MAJOR: usize = 154;
@@ -479,6 +480,82 @@ pub struct TransportClient {
     has_explicit_proxy: bool,
 }
 
+/// Process-wide cached native root CA store loaded once from the OS trust store.
+pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
+    static ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+    if let Some(store) = ROOT_STORE.get() {
+        return Ok(Arc::clone(store));
+    }
+
+    let mut root_store = rustls::RootCertStore::empty();
+    let cert_res = rustls_native_certs::load_native_certs();
+    if !cert_res.errors.is_empty() {
+        tracing::warn!(
+            "native root CA certificate loading errors: {:?}",
+            cert_res.errors
+        );
+    }
+    let (added, invalid) = root_store.add_parsable_certificates(cert_res.certs);
+    if added == 0 {
+        let detail = if !cert_res.errors.is_empty() {
+            cert_res
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        } else if invalid > 0 {
+            "zero valid certificates found in native root store".to_string()
+        } else {
+            "no native root CA certificates available".to_string()
+        };
+        return Err(anyhow::anyhow!("{detail}"));
+    }
+
+    let arc_store = Arc::new(root_store);
+    let _ = ROOT_STORE.set(Arc::clone(&arc_store));
+    Ok(ROOT_STORE.get().map(Arc::clone).unwrap_or(arc_store))
+}
+
+/// Process-wide cached `rustls::ClientConfig` for `reqwest` HTTP clients.
+pub(crate) fn shared_reqwest_tls_config() -> Result<rustls::ClientConfig> {
+    static TLS_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+    if let Some(cfg) = TLS_CONFIG.get() {
+        return Ok(cfg.clone());
+    }
+
+    let root_store = shared_native_root_store()?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("failed to initialize HTTP TLS protocol versions: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    // `reqwest` is compiled without the `http2` feature; mirror its default ALPN.
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let _ = TLS_CONFIG.set(cfg.clone());
+    Ok(TLS_CONFIG.get().cloned().unwrap_or(cfg))
+}
+
+/// Process-wide cached `rustls::ClientConfig` for `wss://` CDP WebSocket connections.
+pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CDP_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CDP_TLS_CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+
+    let root_store = shared_native_root_store()?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("failed to initialize CDP TLS protocol versions: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let arc_cfg = Arc::new(cfg);
+    let _ = CDP_TLS_CONFIG.set(Arc::clone(&arc_cfg));
+    Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
+}
+
 fn build_reqwest_client(
     proxy: Option<&str>,
     redirect_policy: reqwest::redirect::Policy,
@@ -486,6 +563,7 @@ fn build_reqwest_client(
     cookie_store: bool,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(shared_reqwest_tls_config()?)
         .user_agent(chrome_user_agent())
         .redirect(redirect_policy)
         .cookie_store(cookie_store)
@@ -1394,6 +1472,7 @@ async fn execute_public_only_get(
         }
 
         let pinned_client = reqwest::Client::builder()
+            .use_preconfigured_tls(shared_reqwest_tls_config()?)
             .user_agent(chrome_user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .cookie_store(false)

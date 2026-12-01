@@ -498,6 +498,7 @@ impl RuntimeContext {
             return Ok(client.clone());
         }
         let mut builder = reqwest::Client::builder()
+            .use_preconfigured_tls(crate::transport::shared_reqwest_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
             .timeout(self.config.timeout);
         if let Some(proxy_url) = self.config.proxy.as_deref() {

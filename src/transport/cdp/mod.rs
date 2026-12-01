@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::error::Error as WsError;
@@ -90,7 +90,6 @@ pub struct CdpRenderer {
     state_dir: PathBuf,
     proxy: Option<String>,
     env_only_access_creds: bool,
-    tls_config: Arc<Mutex<Option<Arc<rustls::ClientConfig>>>>,
 }
 
 impl fmt::Debug for CdpRenderer {
@@ -111,7 +110,6 @@ impl CdpRenderer {
             state_dir,
             proxy,
             env_only_access_creds: false,
-            tls_config: Arc::new(Mutex::new(None)),
         }
     }
 

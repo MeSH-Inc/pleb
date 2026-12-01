@@ -2017,6 +2017,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
         cdp_url: Some(cdp_page_url.clone()),
         timeout: Duration::from_millis(120),
         cef_timeout: Duration::from_millis(120),
+        cdp_timeout: Duration::from_millis(120),
         use_daemon: false,
         no_web_bot_auth: true,
         cef_renderer_executable: Some(timeout_dir.path().join("missing-cef")),

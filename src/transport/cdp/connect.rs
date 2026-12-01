@@ -18,43 +18,8 @@ use crate::transport::TransportErrorKind;
 
 impl CdpRenderer {
     fn rustls_client_config(&self) -> Result<Arc<rustls::ClientConfig>> {
-        let mut guard = self
-            .tls_config
-            .lock()
-            .map_err(|_| cdp_err(TransportErrorKind::Network, "CDP TLS config lock poisoned"))?;
-        if let Some(ref cfg) = *guard {
-            return Ok(Arc::clone(cfg));
-        }
-
-        let mut root_store = rustls::RootCertStore::empty();
-        let cert_res = rustls_native_certs::load_native_certs();
-        if !cert_res.errors.is_empty() {
-            tracing::warn!(
-                "native root CA certificate loading errors for CDP TLS: {:?}",
-                cert_res.errors
-            );
-        }
-        let (added, _) = root_store.add_parsable_certificates(cert_res.certs);
-        if added == 0 {
-            return Err(cdp_err(
-                TransportErrorKind::Network,
-                "no native root CA certificates available for wss:// CDP connection",
-            ));
-        }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| {
-                cdp_err(
-                    TransportErrorKind::Network,
-                    format!("failed to initialize CDP TLS protocol versions: {e}"),
-                )
-            })?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let arc_cfg = Arc::new(cfg);
-        *guard = Some(Arc::clone(&arc_cfg));
-        Ok(arc_cfg)
+        crate::transport::shared_cdp_tls_config()
+            .map_err(|e| cdp_err(TransportErrorKind::Network, e.to_string()))
     }
 
     pub(super) async fn connect_cdp_ws(
