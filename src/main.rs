@@ -14,8 +14,7 @@ use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeCo
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
-use pleb::extract::RevealPolicy;
-use pleb::extract::{format_page_section, InDomRescue, OutputFormat};
+use pleb::extract::{format_page_section, InDomRescue, OutputFormat, RevealPolicy};
 use pleb::fetch::{
     self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput, FetchOptions,
 };
