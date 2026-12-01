@@ -15,6 +15,8 @@ impl TempStateDir {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
+        // A directory with this process's id can only be left over from an earlier, killed run.
+        let _ = fs::remove_dir_all(&path);
         let mut directory = DirBuilder::new();
         #[cfg(unix)]
         {
