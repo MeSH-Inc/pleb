@@ -10,6 +10,7 @@
 //! TLS/HTTP2/QUIC fingerprinting when built from a repository checkout containing
 //! prebuilt Cronet libraries.
 
+pub mod arguments;
 pub mod artifacts;
 pub mod auth;
 pub mod context;
