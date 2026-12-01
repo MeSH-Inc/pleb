@@ -428,6 +428,19 @@ fn mcp_exchange(
     state: &Path,
     requests: impl IntoIterator<Item = (usize, &'static str, Value)>,
 ) -> Vec<Value> {
+    let stdout = mcp_wire(
+        state,
+        requests.into_iter().map(|(id, method, params)| {
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        }),
+    );
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn mcp_wire(state: &Path, requests: impl IntoIterator<Item = Value>) -> String {
     let mut child = pleb(state)
         .args(["mcp", "--no-daemon"])
         .stdin(Stdio::piped())
@@ -437,22 +450,13 @@ fn mcp_exchange(
         .unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
-        for (id, method, params) in requests {
-            writeln!(
-                stdin,
-                "{}",
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-            )
-            .unwrap();
+        for request in requests {
+            writeln!(stdin, "{request}").unwrap();
         }
     }
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]
@@ -948,7 +952,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
 }
 
 /// Asserts that `listed` is `catalog` with only unconstraining members removed: descriptions
-/// cut to their first paragraph and kept on top-level parameters only, `null`/`false`/empty
+/// omitted or kept as first paragraphs on top-level parameters, `null`/`false`/empty
 /// defaults, integer `format` annotations, the `null` member of optional types and enums,
 /// `minLength: 1` beside a pattern requiring a non-whitespace character, `oneOf` string
 /// constants spelled as a plain `enum`, and the catalog-only `allOf` conditionals.
@@ -1004,7 +1008,7 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
                     continue;
                 }
                 let removable = match key.as_str() {
-                    "description" => !top_level,
+                    "description" => true,
                     "default" => value.is_null() || *value == json!(false) || *value == json!([]),
                     "format" => value.as_str().is_some_and(|format| format.contains("int")),
                     "oneOf" => listed.contains_key("enum"),
@@ -1033,12 +1037,38 @@ fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str
 fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
     let state = TempStateDir::new();
-    let responses = mcp_responses(state.path());
-    let catalog_json = serde_json::to_string(&responses[0]["result"]["tools"]).unwrap();
+    let maximum_id = json!("x".repeat(1022));
+    assert_eq!(maximum_id.to_string().len(), 1024);
+    let stdout = mcp_wire(
+        state.path(),
+        [json!(1), maximum_id.clone()]
+            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})),
+    );
+    let lines: Vec<_> = stdout.split_inclusive('\n').collect();
+    assert_eq!(lines.len(), 2);
+    let responses = [json!(1), maximum_id]
+        .into_iter()
+        .zip(lines)
+        .map(|(id, line)| {
+            assert!(line.ends_with('\n'));
+            let bytes = line.len();
+            assert!(bytes < 9216, "tools/list response is {bytes} bytes");
+            eprintln!(
+                "tools/list response with {}-byte ID: {bytes} bytes",
+                id.to_string().len()
+            );
+            let response: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["jsonrpc"], "2.0");
+            response
+        })
+        .collect::<Vec<_>>();
+    let catalog_json = serde_json::to_string(&responses[1]["result"]["tools"]).unwrap();
     let catalog_bytes = catalog_json.len();
     assert!(catalog_bytes < 9216, "catalog is {catalog_bytes} bytes");
     assert!(!catalog_json.contains("#/properties/"));
-    let tools = responses[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(responses[0]["result"], responses[1]["result"]);
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
     for name in OPERATIONS {
         let operation = &catalog["operations"][name];
@@ -1054,6 +1084,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             assert!(bytes <= 950, "evidence descriptor is {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             assert_eq!(properties.len(), 15);
+            assert!(properties["action"]["enum"].is_array());
             assert!(properties
                 .values()
                 .all(|property| property["type"].is_string()));
@@ -1084,26 +1115,15 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 schema["type"].is_string(),
                 "{name}.{key} must declare a concrete JSON Schema type in tools/list: {schema}"
             );
-            let mut canonical = canonical_properties[key].clone();
-            if name == "evidence" {
-                let detail = canonical.as_object_mut().unwrap();
-                detail.remove("description");
-                match key.as_str() {
-                    "action" => {}
-                    "offset" | "limit" | "max_collection_bytes" | "max_bytes" => {
-                        detail.remove("default");
-                        detail.remove("minimum");
-                        detail.remove("maximum");
-                    }
-                    "verify_blob" | "reextract" => {}
-                    _ => {
-                        detail.retain(|key, _| key == "description");
-                        detail.insert("type".into(), json!("string"));
-                    }
-                }
-            }
+            let canonical =
+                if name == "evidence" && matches!(key.as_str(), "citation" | "left" | "right") {
+                    json!({"type": "string"})
+                } else {
+                    canonical_properties[key].clone()
+                };
             assert_compacted(schema, &canonical, true, &format!("{name}.{key}"));
         }
+        assert_eq!(listed.get("required"), input.get("required"), "{name}");
         if name == "fetch" {
             assert_eq!(
                 properties["requests"]["items"]["additionalProperties"],
@@ -1138,17 +1158,12 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 assert!(!schema_accepts(input, input, &invalid), "{key}");
             }
         }
-        for (parameter, schema) in properties.as_object().unwrap() {
-            let described = if name == "evidence" {
-                &canonical_properties[parameter]
-            } else {
-                schema
-            };
+        for (parameter, schema) in canonical_properties.as_object().unwrap() {
             assert!(
-                described["description"]
+                schema["description"]
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty()),
-                "{name}.{parameter} requires a description"
+                "{name}.{parameter} requires a catalog description"
             );
         }
         for field in ["storage_state", "cookie_domain", "output_dir", "stage"] {
@@ -1586,6 +1601,11 @@ fn check_evidence_output(catalog: &Value, name: &str, output: &Value) {
 fn evidence_input_constraints_agree_with_rpc_validation() {
     let state = TempStateDir::new();
     let catalog = evidence_schema();
+    let properties = &catalog["mcp_input"]["properties"];
+    assert_eq!(properties["limit"]["type"], "integer");
+    assert_eq!(properties["limit"]["default"], 8);
+    assert_eq!(properties["offset"]["type"], "integer");
+    assert_eq!(properties["offset"]["default"], 0);
     let citation = "cite:audit/ev_0123456789abcdef#doc@0..5";
     let reference = "audit/ev_0123456789abcdef";
     let valid = [
@@ -1628,6 +1648,9 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
         json!({"action": "list", "verify_blob": false}),
         json!({"action": "capture", "collection": "audit", "url": URL, "reextract": true}),
         json!({"action": "read", "citation": null}),
+        json!({"action": "read", "citation": []}),
+        json!({"action": "capture", "collection": "audit", "url": URL, "verify_blob": null}),
+        json!({"action": "capture", "collection": "audit", "url": URL, "reextract": []}),
     ];
     for key in [
         "all",

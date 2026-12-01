@@ -18,7 +18,7 @@ use crate::arguments::fetch::{
 use crate::arguments::search::{SearchArguments, SearchPlan};
 use crate::arguments::traversal::{CrawlArguments, CrawlPlan, MapArguments, MapPlan};
 use crate::arguments::{
-    catalog_input_schema, parse_group, reject_unknown, remove_absent, ArgumentError, ByteCount,
+    is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, ByteCount,
     ByteOffset, HttpUrl, NonblankString, Parameter, Sha256Digest, Surface, ValidationContext,
 };
 use crate::context::RuntimeContext;
@@ -33,9 +33,7 @@ use crate::fetch::{
     FetchOptions, PublicFetchRequest, PublicRequestError,
 };
 use crate::policy::{RenderMode, ResourcePolicy};
-use crate::schema::{
-    mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
-};
+use crate::schema::{mcp_input_property_keys, mcp_tool_definitions, SchemaOperation};
 use crate::search;
 use crate::transport::cef;
 
@@ -121,7 +119,11 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    mcp_input_property_key_table();
+    // Initialize validation tables before handling any request. The descriptor
+    // cache uses the same typed schemas when discovery is requested.
+    mcp_input_property_keys(SchemaOperation::Fetch);
+    public_batch_exclusions();
+    BatchItemArguments::override_names();
     let mut negotiated_protocol = None;
     loop {
         let line = match read_mcp_line_recoverable(&mut reader, MAX_MCP_LINE_BYTES).await? {
@@ -371,7 +373,7 @@ async fn dispatch_method(
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
             let params_obj = params
                 .and_then(Value::as_object)
@@ -404,58 +406,6 @@ async fn dispatch_method(
         }
         other => Err(RpcError::method_not_found(other)),
     }
-}
-
-fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "pleb_fetch",
-            "description": tool_description::<FetchToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Fetch)
-        },
-        {
-            "name": "pleb_search",
-            "description": tool_description::<SearchToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Search)
-        },
-        {
-            "name": "pleb_crawl",
-            "description": tool_description::<CrawlToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Crawl)
-        },
-        {
-            "name": "pleb_map",
-            "description": tool_description::<MapToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Map)
-        },
-        {
-            "name": "pleb_extract",
-            "description": tool_description::<ExtractToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Extract)
-        },
-        {
-            "name": "pleb_evidence",
-            "description": tool_description::<EvidenceToolArguments>(),
-            "inputSchema": mcp_input_schema(SchemaOperation::Evidence)
-        },
-        {
-            "name": "pleb_status",
-            "description": "Report renderer and cache status.",
-            "inputSchema": mcp_input_schema(SchemaOperation::Status)
-        }
-    ])
-}
-
-/// First paragraph of the doc comment on a tool's argument type.
-fn tool_description<T: JsonSchema>() -> String {
-    let schema = catalog_input_schema::<T>();
-    let description = schema["description"]
-        .as_str()
-        .expect("tool argument types carry a doc comment");
-    description
-        .split_once("\n\n")
-        .map_or(description, |(summary, _)| summary)
-        .to_owned()
 }
 
 async fn call_tool(
@@ -535,11 +485,14 @@ pub fn plan_tool_call(
         "pleb_map" => (Map, Surface::McpMap),
         "pleb_status" => (Status, Surface::McpStatus),
         "pleb_evidence" => {
-            reject_unknown::<EvidenceToolArguments>(arguments)
+            reject_unknown_keys(arguments, mcp_input_property_keys(Evidence))
                 .map_err(invalid_evidence_arguments)?;
+            EvidenceActionContract::validate_arguments(arguments)?;
+            let mut normalized = arguments.clone();
+            remove_absent(&mut normalized);
             let evidence: EvidenceToolArguments =
-                parse_group(arguments).map_err(invalid_evidence_arguments)?;
-            evidence.validate(arguments)?;
+                parse_group(&normalized).map_err(invalid_evidence_arguments)?;
+            evidence.validate_diff_operands()?;
             return Ok(ToolCall::Evidence(Box::new(evidence)));
         }
         _ => return Err(ToolCallError::UnknownTool(name.to_owned())),
@@ -548,12 +501,7 @@ pub fn plan_tool_call(
     remove_absent(&mut arguments);
     let arguments = &arguments;
     let plan = || {
-        if let Some(key) = arguments
-            .keys()
-            .find(|key| !mcp_input_property_keys(operation).contains(*key))
-        {
-            return Err(ArgumentError::Unknown { name: key.clone() });
-        }
+        reject_unknown_keys(arguments, mcp_input_property_keys(operation))?;
         Ok(match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
             Extract => {
@@ -663,8 +611,8 @@ pub struct EvidenceToolArguments {
     /// Limit.
     ///
     /// Maximum number of matching passages; the default is eight passages.
-    #[schemars(extend("default" = EvidenceSearchLimit::DEFAULT))]
-    limit: Option<EvidenceSearchLimit>,
+    #[serde(default)]
+    limit: EvidenceSearchLimit,
     /// Left.
     ///
     /// Left diff operand; both operands must be citations or both must be collection/snapshot IDs.
@@ -680,8 +628,8 @@ pub struct EvidenceToolArguments {
     /// Offset.
     ///
     /// Start byte offset within the cited passage.
-    #[schemars(extend("default" = ByteOffset::DEFAULT))]
-    offset: Option<ByteOffset>,
+    #[serde(default)]
+    offset: ByteOffset,
     /// Cap.
     ///
     /// Maximum bytes for the passage, each search snippet, or the combined line diff.
@@ -756,25 +704,35 @@ impl EvidenceActionContract {
     pub fn is_diff_pair(&self) -> bool {
         self.action == EvidenceActionKind::Diff && self.required.contains(&"left")
     }
-}
+    fn validate_arguments(arguments: &serde_json::Map<String, Value>) -> Result<(), ToolCallError> {
+        #[derive(Deserialize)]
+        struct ActionArgument {
+            action: EvidenceActionKind,
+        }
 
-impl EvidenceToolArguments {
-    fn validate(&self, arguments: &serde_json::Map<String, Value>) -> Result<(), ToolCallError> {
-        let valid = EvidenceActionContract::CASES.iter().any(|contract| {
-            contract.action == self.action
+        let ActionArgument { action } =
+            parse_group(arguments).map_err(invalid_evidence_arguments)?;
+        if Self::CASES.iter().any(|contract| {
+            contract.action == action
                 && contract
                     .required
                     .iter()
-                    .all(|&key| arguments.get(key).is_some_and(|value| !value.is_null()))
+                    .all(|&key| arguments.get(key).is_some_and(|value| !is_absent(value)))
                 && arguments.iter().all(|(key, value)| {
                     contract.allows(key) || (contract.allows_disabled_flag(key) && value == false)
                 })
-        });
-        if !valid {
-            return Err(ToolCallError::Evidence(
+        }) {
+            Ok(())
+        } else {
+            Err(ToolCallError::Evidence(
                 "missing or forbidden arguments for evidence action".to_owned(),
-            ));
+            ))
         }
+    }
+}
+
+impl EvidenceToolArguments {
+    fn validate_diff_operands(&self) -> Result<(), ToolCallError> {
         if let (Some(left), Some(right)) = (&self.left, &self.right) {
             if matches!(left, DiffReference::Citation(_))
                 != matches!(right, DiffReference::Citation(_))
@@ -887,8 +845,8 @@ impl FetchToolArguments {
             ));
         }
         if let Some(key) = public_batch_exclusions()
-            .into_iter()
-            .find(|key| arguments.contains_key(key))
+            .iter()
+            .find(|key| arguments.contains_key(key.as_str()))
         {
             return Err(ArgumentError::rule(
                 "public batches forbid {0}",
@@ -925,9 +883,10 @@ impl FetchToolArguments {
         } else {
             // A shared offset would slice items whose own selection forbids it.
             if let Some(key) = BatchItemArguments::override_names()
-                .into_iter()
-                .chain(["offset".to_owned()])
-                .find(|key| arguments.contains_key(key))
+                .iter()
+                .map(String::as_str)
+                .chain(["offset"])
+                .find(|key| arguments.contains_key(*key))
             {
                 return Err(ArgumentError::rule(
                     "{0} cannot be combined with top-level {1}",
@@ -2651,7 +2610,7 @@ async fn call_evidence(
             let output = ops::read_evidence_citation_with_access(
                 state_dir,
                 &args.citation.expect("validated citation"),
-                args.offset.unwrap_or_default().as_usize(),
+                args.offset.as_usize(),
                 max_bytes,
                 args.verify_blob,
                 read_access,
@@ -2664,7 +2623,7 @@ async fn call_evidence(
                 state_dir,
                 &args.collection.expect("validated collection"),
                 args.query.expect("validated query").as_str(),
-                args.limit.unwrap_or_default().as_usize(),
+                args.limit.as_usize(),
                 max_bytes,
                 read_access,
             )?,

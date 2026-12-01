@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
-use crate::arguments::{catalog_input_schema, tool_input_schema};
+use crate::arguments::{catalog_input_schema, compact_tool_input};
 use crate::evidence::diff::DiffOutput;
 use crate::evidence::ops::{CaptureOutput, DeleteOutput, InitOutput, ListOutput, ReadOutput};
 use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
@@ -36,12 +36,12 @@ pub enum SchemaOperation {
 impl SchemaOperation {
     const OPERATIONS: [Self; 7] = [
         Self::Fetch,
-        Self::Extract,
         Self::Search,
         Self::Crawl,
         Self::Map,
-        Self::Status,
+        Self::Extract,
         Self::Evidence,
+        Self::Status,
     ];
 
     fn name(self) -> String {
@@ -202,75 +202,97 @@ fn standalone_schema(mut body: Value, all_defs: &Value) -> Value {
     body
 }
 
-/// Shared property schemas for the MCP tool list and the standalone catalog.
-pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
-    match operation {
-        SchemaOperation::Fetch => tool_input_schema::<FetchToolArguments>(),
-        SchemaOperation::Extract => tool_input_schema::<ExtractToolArguments>(),
-        SchemaOperation::Search => tool_input_schema::<SearchToolArguments>(),
-        SchemaOperation::Crawl => tool_input_schema::<CrawlToolArguments>(),
-        SchemaOperation::Map => tool_input_schema::<MapToolArguments>(),
-        SchemaOperation::Status => status_input(),
-        SchemaOperation::Evidence => {
-            let mut input = tool_input_schema::<EvidenceToolArguments>();
-            let properties = input["properties"].as_object_mut().unwrap();
-            // Keep every property's JSON Schema type and the action enum in discovery.
-            // The standalone contract carries the complete regex patterns, bounds, and action grammar.
-            for (name, schema) in properties {
-                let schema = schema.as_object_mut().unwrap();
-                if name == "action" {
-                    schema.retain(|key, _| matches!(key.as_str(), "type" | "enum"));
-                } else {
-                    let kind = schema
-                        .get("type")
-                        .cloned()
-                        .unwrap_or_else(|| json!("string"));
-                    schema.clear();
-                    schema.insert("type".into(), kind);
+pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
+    static TOOLS: OnceLock<[Value; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        SchemaOperation::OPERATIONS.map(|operation| {
+            let schema = typed_input(operation);
+            let mut input = compact_tool_input(schema.clone());
+            match operation {
+                SchemaOperation::Fetch => {
+                    for (name, property) in schema["properties"].as_object().unwrap() {
+                        input["properties"][name]["description"] =
+                            json!(description_summary(property));
+                    }
                 }
+                SchemaOperation::Extract => {
+                    // The byte cap has no equivalent JSON Schema length constraint.
+                    input["properties"]["content"]["description"] =
+                        json!(description_summary(&schema["properties"]["content"]));
+                }
+                SchemaOperation::Evidence => {
+                    let properties = &mut input["properties"];
+                    // Full citation and diff operand grammars live in the catalog.
+                    for name in ["citation", "left", "right"] {
+                        properties[name] = json!({"type": "string"});
+                    }
+                }
+                _ => {}
             }
-            input
-        }
-        SchemaOperation::All => unreachable!("all is a catalog selector"),
-    }
+            json!({
+                "name": format!("pleb_{}", operation.name()),
+                "description": description_summary(schema),
+                "inputSchema": input,
+            })
+        })
+    })
+}
+
+fn description_summary(schema: &Value) -> &str {
+    let description = schema["description"]
+        .as_str()
+        .expect("tool or property schema carries a description");
+    description
+        .split_once("\n\n")
+        .map_or(description, |(summary, _)| summary)
+}
+
+fn operation_index(operation: SchemaOperation) -> usize {
+    SchemaOperation::OPERATIONS
+        .iter()
+        .position(|candidate| *candidate == operation)
+        .expect("MCP tool operation")
 }
 
 pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> &'static [String] {
-    let index = SchemaOperation::OPERATIONS
-        .iter()
-        .position(|candidate| *candidate == operation)
-        .expect("MCP tool operation");
-    &mcp_input_property_key_table()[index]
-}
-
-pub(crate) fn mcp_input_property_key_table(
-) -> &'static [Vec<String>; SchemaOperation::OPERATIONS.len()] {
-    static PROPERTY_KEYS: OnceLock<[Vec<String>; SchemaOperation::OPERATIONS.len()]> =
-        OnceLock::new();
-    PROPERTY_KEYS.get_or_init(|| {
+    static KEYS: OnceLock<[Vec<String>; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
+    &KEYS.get_or_init(|| {
         SchemaOperation::OPERATIONS.map(|operation| {
-            mcp_input_schema(operation)["properties"]
+            typed_input(operation)["properties"]
                 .as_object()
                 .expect("MCP tool input declares properties")
                 .keys()
                 .cloned()
                 .collect()
         })
-    })
+    })[operation_index(operation)]
+}
+
+fn typed_input(operation: SchemaOperation) -> &'static Value {
+    use SchemaOperation::*;
+    static INPUTS: OnceLock<[Value; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
+    &INPUTS.get_or_init(|| {
+        SchemaOperation::OPERATIONS.map(|operation| match operation {
+            Fetch => catalog_input_schema::<FetchToolArguments>(),
+            Extract => catalog_input_schema::<ExtractToolArguments>(),
+            Search => catalog_input_schema::<SearchToolArguments>(),
+            Crawl => catalog_input_schema::<CrawlToolArguments>(),
+            Map => catalog_input_schema::<MapToolArguments>(),
+            Evidence => catalog_input_schema::<EvidenceToolArguments>(),
+            Status => json!({
+                "description": "Report renderer and cache status.",
+                "type": "object",
+                "properties": {}
+            }),
+            All => unreachable!("all is a catalog selector"),
+        })
+    })[operation_index(operation)]
 }
 
 /// Catalog input of `operation`: generated properties plus the cross-field conditionals
 /// that `validate()` enforces.
 fn canonical_input(operation: SchemaOperation) -> Value {
-    let mut input = match operation {
-        SchemaOperation::Fetch => catalog_input_schema::<FetchToolArguments>(),
-        SchemaOperation::Extract => catalog_input_schema::<ExtractToolArguments>(),
-        SchemaOperation::Search => catalog_input_schema::<SearchToolArguments>(),
-        SchemaOperation::Crawl => catalog_input_schema::<CrawlToolArguments>(),
-        SchemaOperation::Map => catalog_input_schema::<MapToolArguments>(),
-        SchemaOperation::Evidence => catalog_input_schema::<EvidenceToolArguments>(),
-        SchemaOperation::Status | SchemaOperation::All => mcp_input_schema(operation),
-    };
+    let mut input = typed_input(operation).clone();
     input["additionalProperties"] = json!(false);
     match operation {
         SchemaOperation::Fetch => {
@@ -299,7 +321,7 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                     ["url", "urls", "offset"]
                         .map(String::from)
                         .into_iter()
-                        .chain(BatchItemArguments::override_names())
+                        .chain(BatchItemArguments::override_names().iter().cloned())
                 )
             ]);
             let mut rules = projection_constraints();
@@ -330,6 +352,9 @@ fn canonical_input(operation: SchemaOperation) -> Value {
             input["allOf"] = json!(projection_constraints());
         }
         SchemaOperation::Evidence => {
+            input["$comment"] = json!(
+                "Validate action and allowed keys on the original arguments, then omit optional null values and empty arrays before validating argument types."
+            );
             input["oneOf"] = evidence_action_constraints(input["properties"].as_object().unwrap());
         }
         _ => {}
@@ -344,7 +369,7 @@ fn evidence_action_constraints(properties: &Map<String, Value>) -> Value {
         let mut forbidden = Vec::new();
         for key in properties.keys().map(String::as_str) {
             if contract.required.contains(&key) {
-                constraints.insert(key.into(), json!({"not": {"type": "null"}}));
+                constraints.insert(key.into(), json!({"not": absent()}));
             } else if !contract.allows(key) {
                 if contract.allows_disabled_flag(key) {
                     constraints.insert(key.into(), json!({"const": false}));
@@ -386,9 +411,9 @@ fn evidence_action_constraints(properties: &Map<String, Value>) -> Value {
 
 fn public_batch_input(name: &str, exclusions: impl IntoIterator<Item = String>) -> Value {
     let forbidden: Vec<_> = public_batch_exclusions()
-        .into_iter()
-        .chain(exclusions)
-        .map(|name| given(&name))
+        .iter()
+        .map(|name| given(name))
+        .chain(exclusions.into_iter().map(|name| given(&name)))
         .collect();
     json!({
         "required": [name],
@@ -452,13 +477,6 @@ fn projection_constraints() -> Vec<Value> {
             "then": {"properties": {"format": {"const": "markdown"}}}
         }),
     ]
-}
-
-fn status_input() -> Value {
-    json!({
-        "type": "object",
-        "properties": {}
-    })
 }
 
 fn reference(name: &str) -> Value {

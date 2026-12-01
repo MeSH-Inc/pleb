@@ -390,28 +390,44 @@ assert "mcp_structured" in schema["outputs"], schema
 assert "cli_read_json" in schema["outputs"], schema
 PYTHON
 
-MCP_OUT="$(
-    printf '%s\n' \
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
-        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"list"}}}' \
-    | "$PLEB_BIN" mcp
-)"
+MCP_LIST_ID="$(python3 -c 'print("x" * 1022)')"
+MCP_OUT="$WORK_DIR/mcp.jsonl"
+printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":\"$MCP_LIST_ID\",\"method\":\"tools/list\",\"params\":{}}" \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"list"}}}' \
+    | "$PLEB_BIN" mcp > "$MCP_OUT"
 python3 - "$MCP_OUT" "$EXPECTED_VERSION" <<'PY'
 import json, sys
-lines = [json.loads(line) for line in sys.argv[1].splitlines() if line.strip()]
+with open(sys.argv[1], "rb") as responses:
+    wire_lines = responses.readlines()
+lines = [json.loads(line) for line in wire_lines]
 expected_ver = sys.argv[2]
 assert len(lines) == 4, f"expected 4 JSON-RPC responses, got {len(lines)}: {lines}"
 init_res = lines[0]["result"]
 assert init_res["protocolVersion"] == "2025-06-18", init_res
 assert init_res["serverInfo"]["name"] == "pleb", init_res
 assert init_res["serverInfo"]["version"] == expected_ver, init_res
+list_response = wire_lines[1]
+assert list_response.endswith(b"\n"), "MCP tools/list response lacks a newline"
+assert len(list_response) < 9216, f"MCP tools/list response is {len(list_response)} bytes"
+assert lines[1]["id"] == "x" * 1022, lines[1]["id"]
+assert len(json.dumps(lines[1]["id"]).encode("utf-8")) == 1024
 tools = lines[1]["result"]["tools"]
 tool_names = {tool["name"] for tool in tools}
+assert len(tools) == 7, tool_names
 assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence", "pleb_status"}, tool_names
 catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 assert catalog_bytes < 9216, f"MCP tool catalog is {catalog_bytes} bytes"
+assert all("outputSchema" not in tool for tool in tools), tools
+assert "#/properties/" not in json.dumps(tools), tools
+evidence_tool = next(tool for tool in tools if tool["name"] == "pleb_evidence")
+evidence_bytes = len(json.dumps(evidence_tool, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+assert evidence_bytes <= 950, f"MCP evidence descriptor is {evidence_bytes} bytes"
+properties = evidence_tool["inputSchema"]["properties"]
+assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
+assert isinstance(properties["action"]["enum"], list)
 extract = lines[2]["result"]
 assert extract["structuredContent"]["content_outcome"] == "complete", extract
 assert extract["content"][0]["text"].strip(), extract

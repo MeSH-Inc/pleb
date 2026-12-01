@@ -10,6 +10,7 @@ set -euo pipefail
 
 FORCE=0
 PREFIX=""
+PREFIX_EXPLICIT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --force)
@@ -21,10 +22,12 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --prefix requires a non-empty directory argument." >&2
                 exit 1
             fi
+            PREFIX_EXPLICIT=1
             PREFIX="$2"
             shift 2
             ;;
         --prefix=*)
+            PREFIX_EXPLICIT=1
             PREFIX="${1#--prefix=}"
             if [[ -z "$PREFIX" ]]; then
                 echo "Error: --prefix requires a non-empty directory argument." >&2
@@ -74,11 +77,24 @@ if [[ -z "$RENDERER_PROTOCOL" ]]; then
 fi
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
-if [[ -n "$PREFIX" ]]; then
-    INSTALL_DIR="$PREFIX"
-else
-    INSTALL_DIR="$STATE_HOME/cef"
+if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
+    PREFIX="$STATE_HOME/cef"
 fi
+PREFIX_EXISTED=0
+if [[ -d "$PREFIX" ]]; then
+    PREFIX_EXISTED=1
+fi
+if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
+    mkdir -p -- "$PREFIX"
+    chmod -- 700 "$STATE_HOME" "$PREFIX"
+elif [[ "$PREFIX_EXISTED" -eq 0 ]]; then
+    mkdir -p -- "$(dirname -- "$PREFIX")"
+    if ! mkdir -m 700 -- "$PREFIX" && [[ ! -d "$PREFIX" ]]; then
+        exit 1
+    fi
+fi
+INSTALL_DIR="$(cd -- "$PREFIX" && pwd -P)"
+INSTALL_LOCK="$INSTALL_DIR/.pleb-cef-install.lock"
 
 CEF_VERSION="154.0.34+g14c5a08+chromium-154.0.8037.98"
 CEF_API_VERSION="15400"
@@ -97,13 +113,6 @@ SDK_LOCK_DIR="${SDK_CACHE_DIR}/.lock.d"
 APP_DIR="$INSTALL_DIR/pleb-renderer.app"
 RENDERER_BIN="$APP_DIR/Contents/MacOS/pleb-renderer"
 
-mkdir -p "$INSTALL_DIR"
-if [[ -z "$PREFIX" ]]; then
-    chmod 700 "$STATE_HOME" "$INSTALL_DIR" 2>/dev/null || true
-else
-    chmod 700 "$INSTALL_DIR" 2>/dev/null || true
-fi
-
 if [[ "$FORCE" -eq 0 && -f "$RENDERER_BIN" ]] && \
    grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$RENDERER_BIN" 2>/dev/null; then
     echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $APP_DIR (use --force to rebuild)."
@@ -114,6 +123,8 @@ GEN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pleb-cef-build.XXXXXX")"
 TMP_BUILD_BIN="$GEN_DIR/pleb-renderer"
 TMP_TAR=""
 LOCK_HELD_DIR=0
+INSTALL_LOCK_HELD=0
+STAGE_DIR=""
 
 release_sdk_lock() {
     if [[ "$LOCK_HELD_DIR" -eq 1 ]]; then
@@ -122,14 +133,36 @@ release_sdk_lock() {
     fi
 }
 
+cleanup_stage() {
+    if [[ -e "$STAGE_DIR/previous.app" || -L "$STAGE_DIR/previous.app" ]] &&
+       [[ ! -e "$APP_DIR" && ! -L "$APP_DIR" ]]; then
+        if ! mv -- "$STAGE_DIR/previous.app" "$APP_DIR"; then
+            echo "Error: previous CEF renderer retained at $STAGE_DIR/previous.app." >&2
+            return 1
+        fi
+    fi
+    rm -rf -- "$STAGE_DIR"
+}
+
 cleanup() {
-    rm -rf "$GEN_DIR"
+    local status=$?
+    if [[ -n "$STAGE_DIR" ]]; then
+        cleanup_stage || status=1
+    fi
+    if [[ "$INSTALL_LOCK_HELD" -eq 1 ]]; then
+        rmdir -- "$INSTALL_LOCK" || status=1
+    fi
+    rm -rf -- "$GEN_DIR"
     if [[ -n "$TMP_TAR" ]]; then
-        rm -f "$TMP_TAR"
+        rm -f -- "$TMP_TAR"
     fi
     release_sdk_lock
+    exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 python3 "$SCRIPT_DIR/generate-reveal-header.py" \
     "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
@@ -194,10 +227,12 @@ clang -o "$TMP_BUILD_BIN" "$RENDERER_SRC/renderer.m" \
     -rpath "@executable_path/../Frameworks" \
     -fobjc-arc
 
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks"
+STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.pleb-cef-stage.XXXXXX")"
+STAGED_APP="$STAGE_DIR/pleb-renderer.app"
+STAGED_BIN="$STAGED_APP/Contents/MacOS/pleb-renderer"
+mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Frameworks"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
+cat > "$STAGED_APP/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -223,22 +258,38 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-echo -n "APPL????" > "$APP_DIR/Contents/PkgInfo"
-mv "$TMP_BUILD_BIN" "$RENDERER_BIN"
-chmod +x "$RENDERER_BIN"
+echo -n "APPL????" > "$STAGED_APP/Contents/PkgInfo"
+mv "$TMP_BUILD_BIN" "$STAGED_BIN"
+chmod +x "$STAGED_BIN"
 
 echo "Copying Chromium Embedded Framework.framework..."
 cp -R "$SDK_DIR/Release/Chromium Embedded Framework.framework" \
-    "$APP_DIR/Contents/Frameworks/"
+    "$STAGED_APP/Contents/Frameworks/"
 
 echo "Building CEF helper bundles..."
-bash "$RENDERER_SRC/setup-helpers.sh" "$APP_DIR/Contents/Frameworks" "$SDK_DIR" "$CEF_API_VERSION" "$GEN_DIR"
+bash "$RENDERER_SRC/setup-helpers.sh" "$STAGED_APP/Contents/Frameworks" "$SDK_DIR" "$CEF_API_VERSION" "$GEN_DIR"
 
 # Each helper .app looks in its own Contents/Frameworks via @executable_path/../Frameworks.
-for helper in "$APP_DIR/Contents/Frameworks"/pleb\ Helper*.app; do
+for helper in "$STAGED_APP/Contents/Frameworks"/pleb\ Helper*.app; do
     mkdir -p "$helper/Contents/Frameworks"
     ln -sf "../../../Chromium Embedded Framework.framework" \
         "$helper/Contents/Frameworks/Chromium Embedded Framework.framework"
 done
+
+if ! STAGED_PROTOCOL="$("$STAGED_BIN" --protocol-version)" ||
+   [[ "$STAGED_PROTOCOL" != "$RENDERER_PROTOCOL" ]]; then
+    echo "Error: staged CEF renderer did not report protocol $RENDERER_PROTOCOL." >&2
+    exit 1
+fi
+
+if ! mkdir -- "$INSTALL_LOCK"; then
+    echo "Error: cannot acquire CEF publication lock at $INSTALL_LOCK." >&2
+    exit 1
+fi
+INSTALL_LOCK_HELD=1
+if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
+    mv -- "$APP_DIR" "$STAGE_DIR/previous.app"
+fi
+mv -- "$STAGED_APP" "$APP_DIR"
 
 echo "Installed CEF renderer (${RENDERER_PROTOCOL}) at $APP_DIR"

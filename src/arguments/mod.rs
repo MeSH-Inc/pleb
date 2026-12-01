@@ -320,16 +320,19 @@ impl ValidationContext {
 
 /// Treats `null` values and empty arrays as absent, so the parameter's default applies.
 pub fn remove_absent(arguments: &mut Map<String, Value>) {
-    arguments.retain(|_, value| !(value.is_null() || value.as_array().is_some_and(Vec::is_empty)));
+    arguments.retain(|_, value| !is_absent(value));
 }
 
-/// Rejects arguments that are not properties of the input schema of `T`.
-pub fn reject_unknown<T: JsonSchema>(arguments: &Map<String, Value>) -> Result<(), ArgumentError> {
-    let properties = property_names::<T>();
-    match arguments
-        .keys()
-        .find(|name| !properties.iter().any(|property| property == *name))
-    {
+pub(crate) fn is_absent(value: &Value) -> bool {
+    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+}
+
+/// Rejects arguments that are not in the permitted property slice.
+pub(crate) fn reject_unknown_keys(
+    arguments: &Map<String, Value>,
+    allowed_keys: &[String],
+) -> Result<(), ArgumentError> {
+    match arguments.keys().find(|name| !allowed_keys.contains(name)) {
         Some(name) => Err(ArgumentError::Unknown { name: name.clone() }),
         None => Ok(()),
     }
@@ -379,29 +382,13 @@ pub fn catalog_input_schema<T: JsonSchema>() -> Value {
     schema
 }
 
-/// Compact input schema for `tools/list`: first-paragraph descriptions on top-level
-/// parameters only, and no members that leave input unconstrained.
-pub fn tool_input_schema<T: JsonSchema>() -> Value {
-    let mut schema = catalog_input_schema::<T>();
-    schema
-        .as_object_mut()
-        .expect("input schema is an object")
-        .remove("description");
+/// Compacts the catalog schema for discovery. Full descriptions remain in the catalog.
+pub(crate) fn compact_tool_input(mut schema: Value) -> Value {
+    remove_descriptions(&mut schema);
     compact_schema(&mut schema);
-    if let Some(properties) = schema["properties"].as_object_mut() {
-        for property in properties.values_mut() {
-            for (key, member) in property.as_object_mut().into_iter().flatten() {
-                if key != "description" {
-                    remove_descriptions(member);
-                }
-            }
-        }
-    }
     schema
 }
 
-/// Removes descriptions below a parameter, such as those of array items and of `requests`
-/// item properties, which restate top-level parameters.
 fn remove_descriptions(schema: &mut Value) {
     match schema {
         Value::Object(object) => {
@@ -415,8 +402,7 @@ fn remove_descriptions(schema: &mut Value) {
 
 /// Drops members that cost catalog bytes without constraining input: integer `format`
 /// annotations, `null`/`false`/empty defaults, the `null` member of optional types and
-/// enums, `minLength: 1` beside a pattern that requires a non-whitespace character, and
-/// every description paragraph after the first.
+/// enums, `minLength: 1` beside a pattern that requires a non-whitespace character.
 fn compact_schema(schema: &mut Value) {
     match schema {
         Value::Object(object) => {
@@ -457,11 +443,6 @@ fn compact_schema(schema: &mut Value) {
                 object.remove("oneOf");
                 object.insert("type".into(), "string".into());
                 object.insert("enum".into(), variants.into());
-            }
-            if let Some(Value::String(description)) = object.get_mut("description") {
-                if let Some((summary, _)) = description.split_once("\n\n") {
-                    *description = summary.to_owned();
-                }
             }
             object.values_mut().for_each(compact_schema);
         }
@@ -902,14 +883,14 @@ mod tests {
     #[test]
     fn tool_schema_keeps_only_constraining_members() {
         assert_eq!(
-            tool_input_schema::<SampleGroup>(),
+            compact_tool_input(catalog_input_schema::<SampleGroup>()),
             json!({
                 "type": "object",
                 "properties": {
-                    "focus": {"description": "Query text.", "type": "string", "pattern": r"\S"},
-                    "limit": {"description": "Result count.", "type": "integer", "minimum": 1, "maximum": 20, "default": 8},
-                    "no_cache": {"description": "Bypass the cache.", "type": "boolean"},
-                    "sections": {"description": "Section selectors.", "type": "array", "items": {"type": "string", "pattern": r"\S"}}
+                    "focus": {"type": "string", "pattern": r"\S"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                    "no_cache": {"type": "boolean"},
+                    "sections": {"type": "array", "items": {"type": "string", "pattern": r"\S"}}
                 }
             })
         );

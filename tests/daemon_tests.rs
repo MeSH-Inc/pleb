@@ -204,6 +204,40 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
 }
 
 #[tokio::test]
+async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
+    let state = TempStateDir::new();
+    let socket = socket_path(state.path());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lock = std::fs::File::create_new(lock_path(state.path())).unwrap();
+    lock.lock().unwrap();
+
+    // A lock-holding daemon that disconnects before acknowledging shutdown
+    // retains ownership of the listening socket.
+    let disconnect = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut request = String::new();
+        BufReader::new(stream)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert!(!request.is_empty());
+    };
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(daemon_stop(state.path()), disconnect)
+    })
+    .await
+    .expect("daemon stop should send shutdown and handle the disconnect");
+    assert!(stopped.is_err());
+    assert!(socket.exists());
+
+    // The abandoned socket must also be left for a server that holds the lock.
+    drop(listener);
+    drop(lock);
+    assert!(!daemon_stop(state.path()).await.unwrap());
+    assert!(socket.exists());
+}
+
+#[tokio::test]
 async fn daemon_proxy_partitioning_stop_restart_idle_and_legacy_cleanup() {
     let (base, _, _) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();

@@ -411,7 +411,9 @@ impl CefRenderer {
             }
         };
 
-        let renderer_dir = renderer_path
+        let resolved_renderer =
+            std::fs::canonicalize(&renderer_path).unwrap_or_else(|_| renderer_path.clone());
+        let renderer_dir = resolved_renderer
             .parent()
             .ok_or_else(|| anyhow::anyhow!("renderer path has no parent directory"))?
             .to_path_buf();

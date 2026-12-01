@@ -2104,7 +2104,12 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
 
     let state = TempStateDir::new();
     let input = state.path().join("manual.md");
-    std::fs::write(&input, "# Manual\n\nCafé latency guide.\n").unwrap();
+    let mut manual = "# Manual\n\nCafé latency guide.\n".to_owned();
+    for section in 1..=9 {
+        use std::fmt::Write;
+        write!(manual, "\n## Section {section}\n\nLatency notes.\n").unwrap();
+    }
+    std::fs::write(&input, manual).unwrap();
     let mut receipts = Vec::new();
     for (name, access) in [
         ("hidden", McpAccess::None),
@@ -2229,6 +2234,37 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
         );
     }
     assert!(!state.path().join("evidence/.locks/absent.lock").exists());
+
+    assert_eq!(
+        session
+            .output(json!({"action": "list", "collection": []}))
+            .await,
+        session.output(json!({"action": "list"})).await
+    );
+    let defaulted_read = session
+        .output(json!({
+            "action": "read", "citation": reader.citation, "verify_blob": null, "offset": []
+        }))
+        .await;
+    assert_eq!(
+        defaulted_read["structuredContent"]["integrity"].get("blob_verified"),
+        Some(&Value::Null)
+    );
+    assert_eq!(defaulted_read["structuredContent"]["offset"], 0);
+    assert_eq!(
+        defaulted_read,
+        session
+            .output(json!({"action": "read", "citation": reader.citation}))
+            .await
+    );
+    let defaulted_search = session
+        .output(json!({
+            "action": "search", "collection": "reader", "query": "latency", "limit": null
+        }))
+        .await;
+    let search = &defaulted_search["structuredContent"];
+    assert!(search["total_matches"].as_u64().unwrap() > 8);
+    assert_eq!(search["matches"].as_array().unwrap().len(), 8);
 
     assert_eq!(
         session

@@ -17,6 +17,10 @@ static int get_exe_dir(char* buf, size_t bufsize) {
 }
 
 int main(int argc, char* argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--protocol-version") == 0) {
+        return puts(PLEB_RENDERER_PROTOCOL_VERSION) == EOF ? 1 : 0;
+    }
+
     const char* display_env = getenv("DISPLAY");
     int has_display = (display_env != NULL && display_env[0] != '\0');
     int extra_args = has_display ? 6 : 8;

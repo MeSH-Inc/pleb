@@ -146,7 +146,7 @@ To render JavaScript-heavy pages and automatically escalate blocked (`403`/`503`
 # macOS Apple Silicon (installs ~/.pleb/cef/pleb-renderer.app)
 bash scripts/install-cef-mac.sh --force
 
-# Linux x86_64 or aarch64 (installs ~/.pleb/cef/pleb-renderer and pleb-helper)
+# Linux x86_64 or aarch64 (installs ~/.pleb/cef/pleb-renderer and its managed runtime)
 bash scripts/install-cef-linux.sh --force
 ```
 
@@ -853,7 +853,7 @@ pleb skill install          # Write bundled SKILL.md into local agent skill dire
 
 For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `16000` bytes. Use `offset` with the returned `Next-Offset` to continue.
 
-The seven-tool `tools/list` catalog is under 9,216 bytes and includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`.
+The complete `tools/list` JSON-RPC response line stays under 9,216 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`.
 
 MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 

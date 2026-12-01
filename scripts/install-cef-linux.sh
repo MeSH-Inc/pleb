@@ -4,13 +4,15 @@
 # Usage:
 #   bash scripts/install-cef-linux.sh [--force] [--prefix <dir>]
 #
-# Installs pleb-renderer, pleb-helper, and CEF runtime files into
-# --prefix <dir> (default: ${PLEB_HOME:-$HOME/.pleb}/cef).
+# Installs pleb-renderer in --prefix <dir>, with its helper and CEF assets
+# in a managed runtime directory beneath the prefix.
+# The default prefix is ${PLEB_HOME:-$HOME/.pleb}/cef.
 
 set -euo pipefail
 
 FORCE=0
 PREFIX=""
+PREFIX_EXPLICIT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --force)
@@ -22,10 +24,12 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --prefix requires a non-empty directory argument." >&2
                 exit 1
             fi
+            PREFIX_EXPLICIT=1
             PREFIX="$2"
             shift 2
             ;;
         --prefix=*)
+            PREFIX_EXPLICIT=1
             PREFIX="${1#--prefix=}"
             if [[ -z "$PREFIX" ]]; then
                 echo "Error: --prefix requires a non-empty directory argument." >&2
@@ -75,11 +79,24 @@ if [[ -z "$RENDERER_PROTOCOL" ]]; then
 fi
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
-if [[ -n "$PREFIX" ]]; then
-    INSTALL_DIR="$PREFIX"
-else
-    INSTALL_DIR="$STATE_HOME/cef"
+if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
+    PREFIX="$STATE_HOME/cef"
 fi
+PREFIX_EXISTED=0
+if [[ -d "$PREFIX" ]]; then
+    PREFIX_EXISTED=1
+fi
+if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
+    mkdir -p -- "$PREFIX"
+    chmod -- 700 "$STATE_HOME" "$PREFIX"
+elif [[ "$PREFIX_EXISTED" -eq 0 ]]; then
+    mkdir -p -- "$(dirname -- "$PREFIX")"
+    if ! mkdir -m 700 -- "$PREFIX" && [[ ! -d "$PREFIX" ]]; then
+        exit 1
+    fi
+fi
+INSTALL_DIR="$(cd -- "$PREFIX" && pwd -P)"
+INSTALL_LOCK="$INSTALL_DIR/.pleb-cef-install.lock"
 
 CEF_VERSION="154.0.34+g14c5a08+chromium-154.0.8037.98"
 CEF_API_VERSION="15400"
@@ -110,27 +127,24 @@ SDK_LOCK_DIR="${SDK_CACHE_DIR}/.lock.d"
 
 RENDERER_BIN="$INSTALL_DIR/pleb-renderer"
 
-mkdir -p "$INSTALL_DIR"
-if [[ -z "$PREFIX" ]]; then
-    chmod 700 "$STATE_HOME" "$INSTALL_DIR" 2>/dev/null || true
-else
-    chmod 700 "$INSTALL_DIR" 2>/dev/null || true
-fi
-
-if [[ "$FORCE" -eq 0 \
-      && -x "$RENDERER_BIN" \
-      && -x "$INSTALL_DIR/pleb-helper" \
-      && -f "$INSTALL_DIR/libcef.so" \
-      && -f "$INSTALL_DIR/icudtl.dat" \
-      && -f "$INSTALL_DIR/resources.pak" ]] && \
-   grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$RENDERER_BIN" 2>/dev/null; then
-    echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $INSTALL_DIR (use --force to rebuild)."
-    exit 0
+if [[ "$FORCE" -eq 0 && -x "$RENDERER_BIN" ]]; then
+    INSTALLED_BIN="$(realpath -- "$RENDERER_BIN")"
+    INSTALLED_RUNTIME="${INSTALLED_BIN%/*}"
+    if [[ -x "$INSTALLED_RUNTIME/pleb-helper" \
+          && -f "$INSTALLED_RUNTIME/libcef.so" \
+          && -f "$INSTALLED_RUNTIME/icudtl.dat" \
+          && -f "$INSTALLED_RUNTIME/resources.pak" ]] && \
+       grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$INSTALLED_BIN" 2>/dev/null; then
+        echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $INSTALL_DIR (use --force to rebuild)."
+        exit 0
+    fi
 fi
 
 GEN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pleb-cef-build.XXXXXX")"
 TMP_TAR=""
 LOCK_HELD_DIR=0
+INSTALL_LOCK_HELD=0
+STAGE_DIR=""
 
 release_sdk_lock() {
     if [[ "$LOCK_HELD_DIR" -eq 1 ]]; then
@@ -139,14 +153,36 @@ release_sdk_lock() {
     fi
 }
 
+cleanup_stage() {
+    local live_target
+    if [[ -L "$RENDERER_BIN" ]]; then
+        live_target="$(readlink -- "$RENDERER_BIN")" || return 1
+        if [[ "$live_target" == "${STAGE_DIR##*/}/pleb-renderer" ]]; then
+            return 0
+        fi
+    fi
+    rm -rf -- "$STAGE_DIR"
+}
+
 cleanup() {
-    rm -rf "$GEN_DIR"
+    local status=$?
+    if [[ -n "$STAGE_DIR" ]]; then
+        cleanup_stage || status=1
+    fi
+    if [[ "$INSTALL_LOCK_HELD" -eq 1 ]]; then
+        rmdir -- "$INSTALL_LOCK" || status=1
+    fi
+    rm -rf -- "$GEN_DIR"
     if [[ -n "$TMP_TAR" ]]; then
-        rm -f "$TMP_TAR"
+        rm -f -- "$TMP_TAR"
     fi
     release_sdk_lock
+    exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 python3 "$SCRIPT_DIR/generate-reveal-header.py" \
     "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
@@ -201,21 +237,22 @@ else
     release_sdk_lock
 fi
 
-cd "$INSTALL_DIR"
+STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.pleb-cef-runtime.XXXXXX")"
+cd "$STAGE_DIR"
 
 echo "Copying CEF runtime files..."
 cp -f "$SDK_DIR/Release/libcef.so" .
-cp -f "$SDK_DIR/Release/libEGL.so" . 2>/dev/null || true
-cp -f "$SDK_DIR/Release/libGLESv2.so" . 2>/dev/null || true
-cp -f "$SDK_DIR/Release/libvk_swiftshader.so" . 2>/dev/null || true
-cp -f "$SDK_DIR/Release/libvulkan.so.1" . 2>/dev/null || true
+for library in libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1; do
+    if [[ -f "$SDK_DIR/Release/$library" ]]; then
+        cp "$SDK_DIR/Release/$library" .
+    fi
+done
 cp -f "$SDK_DIR/Release/v8_context_snapshot.bin" .
 cp -f "$SDK_DIR/Resources/icudtl.dat" .
 cp -f "$SDK_DIR/Resources/resources.pak" .
 cp -f "$SDK_DIR/Resources/chrome_100_percent.pak" .
 cp -f "$SDK_DIR/Resources/chrome_200_percent.pak" .
-rm -rf locales
-cp -rf "$SDK_DIR/Resources/locales" .
+cp -R "$SDK_DIR/Resources/locales" .
 strip libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 2>/dev/null || true
 
 echo "Compiling pleb-renderer and pleb-helper (${RENDERER_PROTOCOL})..."
@@ -239,5 +276,48 @@ gcc -o pleb-helper "$RENDERER_SRC/helper_linux.c" \
 
 strip pleb-renderer pleb-helper 2>/dev/null || true
 chmod +x pleb-renderer pleb-helper
+
+if ! STAGED_PROTOCOL="$("$STAGE_DIR/pleb-renderer" --protocol-version)" ||
+   [[ "$STAGED_PROTOCOL" != "$RENDERER_PROTOCOL" ]]; then
+    echo "Error: staged CEF renderer did not report protocol $RENDERER_PROTOCOL." >&2
+    exit 1
+fi
+
+# The executable resolves its real path to load the helper and resources.
+# Publish it with one rename. If the rename fails, the old entry point
+# still selects the entire previous runtime.
+ln -s "${STAGE_DIR##*/}/pleb-renderer" "$STAGE_DIR/renderer-link"
+chmod -- a+rx "$STAGE_DIR"
+cd "$INSTALL_DIR"
+if ! mkdir -- "$INSTALL_LOCK"; then
+    echo "Error: cannot acquire CEF publication lock at $INSTALL_LOCK." >&2
+    exit 1
+fi
+INSTALL_LOCK_HELD=1
+PREVIOUS_TARGET=""
+WAS_FLAT_INSTALL=0
+if [[ -L "$RENDERER_BIN" ]]; then
+    PREVIOUS_TARGET="$(readlink -- "$RENDERER_BIN")"
+elif [[ -f "$RENDERER_BIN" ]]; then
+    WAS_FLAT_INSTALL=1
+fi
+mv -Tf -- "$STAGE_DIR/renderer-link" "$RENDERER_BIN"
+if [[ "$PREVIOUS_TARGET" =~ ^[.]pleb-cef-runtime[.][[:alnum:]]{6}/pleb-renderer$ ]]; then
+    rm -rf -- "${INSTALL_DIR:?}/${PREVIOUS_TARGET%/*}"
+elif [[ "$WAS_FLAT_INSTALL" -eq 1 ]]; then
+    rm -rf -- \
+        "$INSTALL_DIR/pleb-helper" \
+        "$INSTALL_DIR/libcef.so" \
+        "$INSTALL_DIR/libEGL.so" \
+        "$INSTALL_DIR/libGLESv2.so" \
+        "$INSTALL_DIR/libvk_swiftshader.so" \
+        "$INSTALL_DIR/libvulkan.so.1" \
+        "$INSTALL_DIR/v8_context_snapshot.bin" \
+        "$INSTALL_DIR/icudtl.dat" \
+        "$INSTALL_DIR/resources.pak" \
+        "$INSTALL_DIR/chrome_100_percent.pak" \
+        "$INSTALL_DIR/chrome_200_percent.pak" \
+        "$INSTALL_DIR/locales"
+fi
 
 echo "Installed CEF renderer (${RENDERER_PROTOCOL}) at $INSTALL_DIR"

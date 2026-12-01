@@ -7,6 +7,10 @@
 #include "renderer_core.h"
 
 int main(int argc, char* argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--protocol-version") == 0) {
+        return puts(PLEB_RENDERER_PROTOCOL_VERSION) == EOF ? 1 : 0;
+    }
+
     char exe_buf[4096];
     uint32_t exe_buf_size = sizeof(exe_buf);
     if (_NSGetExecutablePath(exe_buf, &exe_buf_size) != 0) {

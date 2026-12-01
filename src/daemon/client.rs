@@ -20,7 +20,7 @@ use crate::transport::{
     TransportError, TransportErrorKind,
 };
 
-const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(3);
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
 
 pub fn is_daemon_running(state_dir: &Path) -> bool {
@@ -72,9 +72,6 @@ pub async fn daemon_stop(state_dir: &Path) -> Result<bool> {
                 if is_daemon_running(state_dir) {
                     return Err(err);
                 }
-            }
-            if sock.exists() {
-                let _ = std::fs::remove_file(&sock);
             }
             Ok(false)
         }

@@ -3,10 +3,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
 use super::document::{SelectionArguments, TextArguments};
 use super::{
-    parse_group, property_names, reject_unknown, remove_absent, ArgumentError, ByteOffset,
+    parse_group, property_names, reject_unknown_keys, remove_absent, ArgumentError, ByteOffset,
     CdpEndpoint, HttpUrl, NonblankString, Parameter, ScrollSteps, Sha256Digest, ValidationContext,
 };
 use crate::extract::OutputFormat;
@@ -94,11 +95,13 @@ pub struct BrowserActionArguments {
 }
 
 /// Parameters a public batch forbids: every browser action, and resource staging.
-pub fn public_batch_exclusions() -> Vec<String> {
-    property_names::<BrowserActionArguments>()
-        .into_iter()
-        .chain(["stage_resources".to_owned()])
-        .collect()
+pub fn public_batch_exclusions() -> &'static [String] {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = property_names::<BrowserActionArguments>();
+        keys.push("stage_resources".into());
+        keys
+    })
 }
 
 /// Options shared by CLI `pleb fetch` and MCP `pleb_fetch`.
@@ -290,6 +293,11 @@ pub struct BatchItemArguments {
     pub selection: SelectionArguments,
 }
 
+fn batch_item_property_keys() -> &'static [String] {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    KEYS.get_or_init(property_names::<BatchItemArguments>)
+}
+
 impl BatchItemArguments {
     /// Parses item `index` of the `requests` list; errors name the item.
     pub fn from_value(index: usize, value: Value) -> Result<Self, ArgumentError> {
@@ -302,7 +310,7 @@ impl BatchItemArguments {
         };
         remove_absent(&mut item);
         let parse = || {
-            reject_unknown::<Self>(&item)?;
+            reject_unknown_keys(&item, batch_item_property_keys())?;
             Ok(Self {
                 target: parse_group(&item)?,
                 selection: parse_group(&item)?,
@@ -312,11 +320,15 @@ impl BatchItemArguments {
     }
 
     /// Parameters a `requests` item overrides, which therefore cannot appear at top level.
-    pub fn override_names() -> Vec<String> {
-        property_names::<Self>()
-            .into_iter()
-            .filter(|name| name != "url")
-            .collect()
+    pub fn override_names() -> &'static [String] {
+        static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+        KEYS.get_or_init(|| {
+            batch_item_property_keys()
+                .iter()
+                .filter(|name| *name != "url")
+                .cloned()
+                .collect()
+        })
     }
 
     /// The fetch arguments of this item: `shared` with the item's selection and digest.
