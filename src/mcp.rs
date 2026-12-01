@@ -8,13 +8,13 @@ use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::context::RuntimeContext;
-use crate::crawl::{self, CrawlOptions, MapOptions};
+use crate::crawl::{self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest};
 use crate::extract::{
     ExtractMode, ExtractOptions, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
 use crate::fetch::{
-    self, BatchItemFailure, BatchItemResult, BatchItemSuccess, BatchRequest, ContentOutcome,
-    FetchError, FetchOptions,
+    self, BatchItemFailure, BatchItemResult, BatchItemSuccess, ContentOutcome, FetchError,
+    FetchOptions, PublicFetchRequest, PublicRequestError,
 };
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::schema::{
@@ -213,6 +213,12 @@ impl RpcError {
             code: -32601,
             message: format!("method not found: {method}"),
         }
+    }
+}
+
+impl From<PublicRequestError> for RpcError {
+    fn from(error: PublicRequestError) -> Self {
+        Self::invalid_params(error.to_string())
     }
 }
 
@@ -507,7 +513,7 @@ async fn call_fetch(
                     "'urls' must contain between 1 and {MAX_MCP_BATCH_URLS} URLs"
                 )));
             }
-            let mut validated = Vec::with_capacity(items.len());
+            let mut urls = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let raw = item
                     .as_str()
@@ -518,9 +524,9 @@ async fn call_fetch(
                             "'urls[{idx}]' must be a non-empty http or https URL string"
                         ))
                     })?;
-                validated.push(validate_public_seed(ctx, raw, &format!("urls[{idx}]"))?);
+                urls.push(raw);
             }
-            Some(validated)
+            Some(urls)
         }
         Some(_) => {
             return Err(RpcError::invalid_params(
@@ -561,7 +567,7 @@ async fn call_fetch(
     };
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
-    if format == OutputFormat::Raw {
+    if !is_batch && format == OutputFormat::Raw {
         return Err(RpcError::invalid_params(
             "format 'raw' is not supported over MCP; use markdown, html, text, or axtree",
         ));
@@ -584,27 +590,6 @@ async fn call_fetch(
     let wait_for_selector = opt_nonempty_str(args, "wait_for_selector")?;
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(false);
 
-    if scroll > MAX_SCROLL_STEPS {
-        return Err(RpcError::invalid_params(format!(
-            "'scroll' must be between 0 and {MAX_SCROLL_STEPS}"
-        )));
-    }
-    let has_browser_actions = reveal != RevealPolicy::None || scroll > 0;
-    if has_browser_actions && no_navigate {
-        return Err(RpcError::invalid_params(
-            "'no_navigate' is passive and cannot be combined with 'reveal' or 'scroll'",
-        ));
-    }
-    if has_browser_actions && render == RenderMode::Cronet {
-        return Err(RpcError::invalid_params(
-            "'reveal' and 'scroll' require a browser renderer (render='cef', 'cdp', or 'auto')",
-        ));
-    }
-    if expand != crate::extract::ExpandPolicy::None && format == OutputFormat::Axtree {
-        return Err(RpcError::invalid_params(
-            "'expand' cannot be combined with format 'axtree'",
-        ));
-    }
     let has_stage_request = !stage_resources.is_empty();
     let mut opts = FetchOptions {
         extract: ExtractOptions {
@@ -631,11 +616,6 @@ async fn call_fetch(
     let metadata_only = apply_fetch_projection(&mut opts, args)?;
 
     if is_batch {
-        if ctx.config.proxy.is_some() {
-            return Err(RpcError::invalid_params(
-                "MCP public batch is unsupported when an explicit proxy is configured",
-            ));
-        }
         for key in BATCH_FORBIDDEN_OPTIONS {
             if args.contains_key(*key) {
                 return Err(RpcError::invalid_params(format!(
@@ -643,16 +623,6 @@ async fn call_fetch(
                 )));
             }
         }
-        if matches!(render, RenderMode::Cef | RenderMode::Cdp)
-            || format == OutputFormat::Axtree
-            || !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest)
-        {
-            return Err(RpcError::invalid_params(
-                "MCP public batch requires render='auto' or 'cronet', forbids format='axtree', and permits only resources='none' or 'manifest'",
-            ));
-        }
-        opts.public_only = !ctx.config.allow_local_mcp_batch_for_tests;
-        opts.render = RenderMode::Cronet;
         let requests = if let Some(items) = batch_requests {
             items
                 .iter()
@@ -670,29 +640,30 @@ async fn call_fetch(
                 ));
             }
             batch_urls
-                .expect("batch URL list was validated")
+                .expect("batch URL list was parsed")
                 .into_iter()
-                .map(|url| BatchRequest {
-                    url,
-                    fetch: opts.clone(),
-                    metadata_only,
+                .enumerate()
+                .map(|(index, url)| {
+                    PublicFetchRequest::with_url_parameter(
+                        ctx,
+                        url,
+                        &format!("urls[{index}]"),
+                        opts.clone(),
+                        metadata_only,
+                    )
                 })
-                .collect()
+                .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
         let item_count = requests.len();
-        preflight_mcp_batch(budget, requests.iter().map(|request| request.url.as_str()))?;
+        preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
 
         let per_url_char_cap = max_chars_per_url
             .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
             .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
 
-        let ceilings: Vec<_> = requests
-            .iter()
-            .map(|request| request.fetch.extract.max_bytes)
-            .collect();
-        let mut results =
-            fetch::fetch_batch_requests(Arc::clone(ctx), requests, 4, |_, _| {}).await;
+        let ceilings: Vec<_> = requests.iter().map(PublicFetchRequest::max_bytes).collect();
+        let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
         results.sort_by_key(|(idx, _)| *idx);
         let ordered = results
             .into_iter()
@@ -705,6 +676,30 @@ async fn call_fetch(
             format == OutputFormat::Markdown,
         );
     }
+
+    if scroll > MAX_SCROLL_STEPS {
+        return Err(RpcError::invalid_params(format!(
+            "'scroll' must be between 0 and {MAX_SCROLL_STEPS}"
+        )));
+    }
+    let has_browser_actions = reveal != RevealPolicy::None || scroll > 0;
+    if has_browser_actions && no_navigate {
+        return Err(RpcError::invalid_params(
+            "'no_navigate' is passive and cannot be combined with 'reveal' or 'scroll'",
+        ));
+    }
+    if has_browser_actions && render == RenderMode::Cronet {
+        return Err(RpcError::invalid_params(
+            "'reveal' and 'scroll' require a browser renderer (render='cef', 'cdp', or 'auto')",
+        ));
+    }
+    if expand != crate::extract::ExpandPolicy::None && format == OutputFormat::Axtree {
+        return Err(RpcError::invalid_params(
+            "'expand' cannot be combined with format 'axtree'",
+        ));
+    }
+    fetch::validate_fetch_options(&opts)
+        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
 
     if no_navigate {
         if render != RenderMode::Cdp {
@@ -826,7 +821,7 @@ fn parse_batch_request(
     ctx: &RuntimeContext,
     value: &Value,
     shared: &FetchOptions,
-) -> std::result::Result<BatchRequest, RpcError> {
+) -> std::result::Result<PublicFetchRequest, RpcError> {
     let args = value
         .as_object()
         .ok_or_else(|| RpcError::invalid_params("expected an object"))?;
@@ -840,14 +835,10 @@ fn parse_batch_request(
             return Err(RpcError::invalid_params(format!("'{key}' cannot be null")));
         }
     }
-    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
+    let url = required_str(args, "url")?;
     let mut fetch = shared.clone();
     let metadata_only = apply_fetch_projection(&mut fetch, args)?;
-    Ok(BatchRequest {
-        url,
-        fetch,
-        metadata_only,
-    })
+    Ok(PublicFetchRequest::new(ctx, &url, fetch, metadata_only)?)
 }
 
 fn apply_fetch_projection(
@@ -861,20 +852,13 @@ fn apply_fetch_projection(
     extract.outline = opt_bool(args, "outline")?.unwrap_or(false);
     extract.offset = opt_nonneg_usize(args, "offset")?.unwrap_or(0);
     extract.max_bytes = opt_positive_usize(args, "max_bytes")?;
-    validate_extract_projection_params(
-        extract.format,
-        extract.focus.is_some(),
-        &extract.sections,
-        extract.outline,
-        extract.offset,
-    )?;
     options.expected_sha256 = args
         .get("expected_sha256")
         .map(|value| {
-            let raw = value
+            value
                 .as_str()
-                .ok_or_else(|| RpcError::invalid_params("'expected_sha256' must be a string"))?;
-            fetch::normalize_sha256_hex(raw).map_err(RpcError::invalid_params)
+                .map(str::to_owned)
+                .ok_or_else(|| RpcError::invalid_params("'expected_sha256' must be a string"))
         })
         .transpose()?;
     Ok(opt_bool(args, "metadata_only")?.unwrap_or(false))
@@ -2461,34 +2445,12 @@ fn fitting_item_count(maximum: usize, fits: impl Fn(usize) -> bool) -> usize {
     low
 }
 
-fn validate_public_seed(
-    ctx: &RuntimeContext,
-    raw: &str,
-    parameter: &str,
-) -> std::result::Result<String, RpcError> {
-    let parsed = fetch::parse_http_url(raw)
-        .map_err(|err| RpcError::invalid_params(format!("invalid '{parameter}': {err}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(RpcError::invalid_params(format!(
-            "'{parameter}' must not contain userinfo credentials"
-        )));
-    }
-    if !ctx.config.allow_local_mcp_batch_for_tests
-        && crate::policy::is_local_or_private_host(parsed.host_str().unwrap_or(""))
-    {
-        return Err(RpcError::invalid_params(format!(
-            "'{parameter}' targets a local or private host, which is disallowed in MCP batch mode"
-        )));
-    }
-    Ok(parsed.into())
-}
-
 async fn call_crawl(
     ctx: &RuntimeContext,
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
+    let raw_url = required_str(args, "url")?;
     let max_depth = opt_u32_range(args, "depth", 0, CRAWL_DEPTH_LIMIT)?.unwrap_or(2);
     let max_pages = opt_u32_range(args, "max_pages", 1, CRAWL_PAGE_LIMIT)?.unwrap_or(10);
     let extract_mode =
@@ -2512,12 +2474,13 @@ async fn call_crawl(
         max_output_bytes,
         focus,
         no_cache,
-        public_only: !ctx.config.allow_local_mcp_batch_for_tests,
         include_document_leaves,
         ..Default::default()
     };
 
-    match crawl::crawl(ctx, &url, opts).await {
+    let request = PublicCrawlRequest::new(ctx, &raw_url, opts)?;
+    let url = request.url().to_owned();
+    match crawl::crawl_public(ctx, request).await {
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
         Err(err) => match err.downcast::<FetchError>() {
             Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
@@ -2535,7 +2498,7 @@ async fn call_map(
     budget: WireBudget<'_>,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let url = validate_public_seed(ctx, &required_str(args, "url")?, "url")?;
+    let raw_url = required_str(args, "url")?;
     let limit = opt_u32_range(args, "limit", 1, MAP_URL_LIMIT)?.unwrap_or(100);
     let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
@@ -2550,10 +2513,12 @@ async fn call_map(
         path_filter,
         max_attempts,
         no_cache,
-        public_only: !ctx.config.allow_local_mcp_batch_for_tests,
+        ..Default::default()
     };
 
-    match crawl::map(ctx, &url, opts).await {
+    let request = PublicMapRequest::new(ctx, &raw_url, opts)?;
+    let url = request.url().to_owned();
+    match crawl::map_public(ctx, request).await {
         Ok(result) if budget.structured => format_structured_map(budget, &result, &url),
         Ok(result) => {
             let host = crawl::url_host_or_raw(&url);

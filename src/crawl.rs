@@ -12,7 +12,11 @@ use url::Url;
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract::{self, url::normalize_crawl_url, ExtractMode, ExtractOptions, OutputFormat};
-use crate::fetch::{self, sanitize_diagnostic_origin, ContentOutcome, FetchError, FetchOptions};
+use crate::fetch::{
+    self, public_egress, sanitize_diagnostic_origin, validate_public_format,
+    validate_public_runtime, ContentOutcome, FetchError, FetchOptions, PublicRequestError,
+    PublicUrl,
+};
 use crate::policy::{RenderMode, SourceMode};
 
 const DEFAULT_CRAWL_CONCURRENCY: usize = 4;
@@ -130,6 +134,42 @@ impl Default for CrawlOptions {
             include_document_leaves: false,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct PublicCrawlRequest {
+    url: PublicUrl,
+    options: CrawlOptions,
+}
+
+impl PublicCrawlRequest {
+    pub fn new(
+        ctx: &RuntimeContext,
+        raw_url: &str,
+        mut options: CrawlOptions,
+    ) -> Result<Self, PublicRequestError> {
+        let public_only = public_egress(ctx)?;
+        let url = PublicUrl::parse(ctx, raw_url, "url")?;
+        validate_public_format(options.format)?;
+        options.public_only = public_only;
+        Ok(Self { url, options })
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn options(&self) -> &CrawlOptions {
+        &self.options
+    }
+}
+
+pub async fn crawl_public(
+    ctx: &RuntimeContext,
+    request: PublicCrawlRequest,
+) -> Result<CrawlResult> {
+    validate_public_runtime(ctx, request.options.public_only)?;
+    crawl(ctx, request.url.as_str(), request.options).await
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1068,6 +1108,37 @@ impl Default for MapOptions {
             public_only: false,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct PublicMapRequest {
+    url: PublicUrl,
+    options: MapOptions,
+}
+
+impl PublicMapRequest {
+    pub fn new(
+        ctx: &RuntimeContext,
+        raw_url: &str,
+        mut options: MapOptions,
+    ) -> Result<Self, PublicRequestError> {
+        options.public_only = public_egress(ctx)?;
+        let url = PublicUrl::parse(ctx, raw_url, "url")?;
+        Ok(Self { url, options })
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn options(&self) -> &MapOptions {
+        &self.options
+    }
+}
+
+pub async fn map_public(ctx: &RuntimeContext, request: PublicMapRequest) -> Result<MapResult> {
+    validate_public_runtime(ctx, request.options.public_only)?;
+    map(ctx, request.url.as_str(), request.options).await
 }
 
 #[derive(Debug, Clone, Serialize)]

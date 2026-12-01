@@ -1,5 +1,6 @@
 mod acquire;
 mod batch;
+mod public;
 mod resources;
 
 pub use batch::{
@@ -7,6 +8,10 @@ pub use batch::{
     parse_batch_stdin, BatchFetchOptions, BatchItemFailure, BatchItemResult, BatchItemSuccess,
     BatchRequest, BatchSummary,
 };
+pub use public::{
+    fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
+};
+pub(crate) use public::{public_egress, validate_public_format, validate_public_runtime};
 pub use resources::{
     format_resource_cue, format_resource_cue_with_details, format_staged_resources_line,
     format_staged_resources_line_with_details,
@@ -388,7 +393,9 @@ pub fn normalize_sha256_hex(raw: &str) -> std::result::Result<String, String> {
     Ok(raw.to_ascii_lowercase())
 }
 
-fn validate_fetch_options(options: &FetchOptions) -> std::result::Result<(), FetchError> {
+pub(crate) fn validate_fetch_options(
+    options: &FetchOptions,
+) -> std::result::Result<(), FetchError> {
     options
         .extract
         .validate_projection(false)
