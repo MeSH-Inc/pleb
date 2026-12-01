@@ -1,3 +1,4 @@
+use pleb::arguments::SearchLimit;
 use pleb::auth::CredentialProvider;
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::search::{
@@ -591,7 +592,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         &ctx,
         "spawn task",
         &SearchOptions {
-            limit: 5,
+            limit: SearchLimit::new(5).unwrap(),
             provider: SearchProvider::Tavily,
             freshness: Some(Freshness::Week),
             site: Some("https://docs.rs/tokio/".to_string()),
@@ -629,7 +630,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         &ctx,
         "E0382",
         &SearchOptions {
-            limit: 4,
+            limit: SearchLimit::new(4).unwrap(),
             provider: SearchProvider::Serper,
             freshness: Some(Freshness::Month),
             extra_snippets: true,
@@ -666,7 +667,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         &ctx,
         "local-first crdt",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Exa,
             freshness: Some(Freshness::Day),
             site: Some("https://inkandswitch.com/".to_string()),
@@ -706,7 +707,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
         &ctx,
         "rust",
         &SearchOptions {
-            limit: 2,
+            limit: SearchLimit::new(2).unwrap(),
             provider: SearchProvider::Searxng,
             freshness: Some(Freshness::Day),
             ..SearchOptions::default()
@@ -759,7 +760,7 @@ async fn ddg_202_and_anomaly_challenge_record_15s_cooldown() {
         &ctx,
         "rust",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::DuckDuckGo,
             ..SearchOptions::default()
         },
@@ -788,7 +789,7 @@ async fn ddg_202_and_anomaly_challenge_record_15s_cooldown() {
         &ctx,
         "rust",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::DuckDuckGo,
             ..SearchOptions::default()
         },
@@ -882,7 +883,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "general query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Auto,
                 ..SearchOptions::default()
             },
@@ -907,7 +908,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "date retry",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Brave,
                 ..SearchOptions::default()
             },
@@ -931,7 +932,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "quota limit",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Brave,
                 ..SearchOptions::default()
             },
@@ -952,7 +953,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "general query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Auto,
                 ..SearchOptions::default()
             },
@@ -971,7 +972,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "another query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Auto,
                 ..SearchOptions::default()
             },
@@ -991,7 +992,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "rotated query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Brave,
                 ..SearchOptions::default()
             },
@@ -1013,7 +1014,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "waf query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Brave,
                 ..SearchOptions::default()
             },
@@ -1040,7 +1041,7 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
             &ctx,
             "bad query",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Brave,
                 ..SearchOptions::default()
             },
@@ -1112,7 +1113,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         &ctx,
         "how does rust async work",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Auto,
             site: Some("docs.rs".to_string()),
             ..SearchOptions::default()
@@ -1181,7 +1182,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         &ctx,
         "E0382 borrow of moved value",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Auto,
             ..SearchOptions::default()
         },
@@ -1196,7 +1197,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         &ctx,
         "local first collaborative software",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Auto,
             mode: SearchMode::Semantic,
             ..SearchOptions::default()
@@ -1213,7 +1214,7 @@ async fn brave_burst_spillover_and_intent_routing() {
         &ctx,
         "rust async streams",
         &SearchOptions {
-            limit: 3,
+            limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Auto,
             extra_snippets: true,
             ..SearchOptions::default()
@@ -1311,7 +1312,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
             &ctx,
             "rust reqwest",
             &SearchOptions {
-                limit: 3,
+                limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Federated,
                 extra_snippets: true,
                 ..SearchOptions::default()
@@ -1357,7 +1358,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
             &ctx,
             "rust reqwest",
             &SearchOptions {
-                limit: 5,
+                limit: SearchLimit::new(5).unwrap(),
                 provider: SearchProvider::Federated,
                 ..SearchOptions::default()
             },
@@ -1380,7 +1381,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
             &ctx,
             "rust",
             &SearchOptions {
-                limit: 5,
+                limit: SearchLimit::new(5).unwrap(),
                 provider: SearchProvider::Federated,
                 ..SearchOptions::default()
             },
@@ -1583,7 +1584,7 @@ async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_
         &ctx,
         "compat matrix",
         &SearchOptions {
-            limit: 6,
+            limit: SearchLimit::new(6).unwrap(),
             provider: SearchProvider::Brave,
             extra_snippets: false,
             ..SearchOptions::default()
@@ -1604,7 +1605,7 @@ async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_
         &ctx,
         "compat matrix",
         &SearchOptions {
-            limit: 6,
+            limit: SearchLimit::new(6).unwrap(),
             provider: SearchProvider::Brave,
             extra_snippets: true,
             ..SearchOptions::default()

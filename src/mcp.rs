@@ -2089,7 +2089,7 @@ async fn call_search(
         options: opts,
         urls_only,
     } = plan;
-    let limit = opts.limit;
+    let limit = opts.limit.as_usize();
     match search::search(ctx, &query, &opts).await {
         Ok(response) => format_mcp_search(budget, response, urls_only, limit),
         Err(err) => Ok(tool_error(json!({

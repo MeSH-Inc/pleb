@@ -61,7 +61,7 @@ impl SearchArguments {
         SearchPlan {
             query: self.query.into_string(),
             options: SearchOptions {
-                limit: self.limit.as_usize(),
+                limit: self.limit,
                 provider: self.provider,
                 mode: self.mode,
                 freshness: self.freshness,

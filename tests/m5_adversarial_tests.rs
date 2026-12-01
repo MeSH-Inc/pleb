@@ -1,3 +1,4 @@
+use pleb::arguments::SearchLimit;
 use pleb::auth::{
     remove_credential, resolve_credential, set_credential, CredentialProvider, CredentialSource,
     CredentialStorage,
@@ -461,7 +462,7 @@ async fn adversarial_concurrent_brave_burst_spills_over_atomically_to_tavily() {
     .unwrap();
 
     let opts = SearchOptions {
-        limit: 5,
+        limit: SearchLimit::new(5).unwrap(),
         provider: SearchProvider::Auto,
         mode: SearchMode::Auto,
         freshness: None,
@@ -536,7 +537,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
     .unwrap();
 
     let opts = SearchOptions {
-        limit: 5,
+        limit: SearchLimit::new(5).unwrap(),
         provider: SearchProvider::Federated,
         mode: SearchMode::Auto,
         freshness: None,

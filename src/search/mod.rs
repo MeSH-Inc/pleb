@@ -186,7 +186,7 @@ impl Freshness {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOptions {
-    pub limit: usize,
+    pub limit: SearchLimit,
     pub provider: SearchProvider,
     pub mode: SearchMode,
     pub freshness: Option<Freshness>,
@@ -657,7 +657,7 @@ pub async fn search_with_endpoints(
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
     let start = Instant::now();
-    let count = options.limit.clamp(1, SearchLimit::MAX as usize);
+    let count = options.limit.as_usize();
 
     let mut response = match options.provider {
         SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await?,

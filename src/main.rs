@@ -1124,7 +1124,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let response = search::search(&ctx, &query, &opts)
                 .await
                 .map_err(|e| CliError::runtime("search_error", e))?;
-            let effective_limit = opts.limit;
+            let effective_limit = opts.limit.as_usize();
             if urls_only {
                 if !quiet {
                     eprintln!(
