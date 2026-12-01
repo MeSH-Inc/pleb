@@ -219,13 +219,23 @@ pub(super) fn snapshot_reference_pattern() -> String {
 
 identifier_schema!(CollectionName, format!("^{COLLECTION_PATTERN}$"));
 identifier_schema!(SnapshotId, format!("^{SNAPSHOT_PATTERN}$"));
-identifier_schema!(
-    CitationHandle,
-    format!(
-        "^cite:{}{CITATION_FRAGMENT_PATTERN}$",
-        snapshot_reference_pattern()
-    )
-);
+impl JsonSchema for CitationHandle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "CitationHandle".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": format!("^cite:{}{CITATION_FRAGMENT_PATTERN}$", snapshot_reference_pattern()),
+            "$comment": "Runtime validates numeric range order, bounds, and UTF-8 boundaries."
+        })
+    }
+}
 
 impl CitationHandle {
     pub fn parse(raw: &str) -> Result<Self, EvidenceError> {

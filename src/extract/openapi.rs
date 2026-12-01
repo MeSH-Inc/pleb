@@ -193,6 +193,7 @@ impl<'a> Specification<'a> {
             }
             let omissions_before = output.writer.omission_count();
             let start = output.writer.len();
+            let first_boundary = spans.len();
             if output.omit_if_full() {
                 focus::account_section(&mut matches, mask, 0..0, true);
                 continue;
@@ -262,10 +263,24 @@ impl<'a> Specification<'a> {
                         if output.omit_if_full() {
                             break;
                         }
+                        let schema_start = output.writer.len();
                         output.bullet(
                             &clipped(&output.clipping, name, 100),
                             &self.named_shape(&output.clipping, schema),
                         );
+                        if boundary.is_some() && output.writer.len() > schema_start {
+                            let mut heading = name.clone();
+                            let mut alignment_key = format!("schema:{name}");
+                            if output.sanitize {
+                                strip_concealed_unicode(&mut heading);
+                                strip_concealed_unicode(&mut alignment_key);
+                            }
+                            spans.push(crate::fetch::ProjectionUnitStart {
+                                byte_start: schema_start,
+                                heading,
+                                alignment_key,
+                            });
+                        }
                     }
                 }
             }
@@ -275,7 +290,7 @@ impl<'a> Specification<'a> {
                     .record_structural_omissions(output.clipping.omissions.take());
             }
             if let Some(boundary) = boundary.filter(|_| output.writer.len() > start) {
-                spans.push(boundary);
+                spans.insert(first_boundary, boundary);
             }
             let unit_truncated = output.writer.omission_count() > omissions_before;
             focus::account_section(

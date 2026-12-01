@@ -1041,7 +1041,12 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         assert_eq!(tool.as_object().unwrap().len(), 3, "{name}");
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
-            assert!(bytes <= 1024, "evidence descriptor is {bytes} bytes");
+            assert!(bytes <= 950, "evidence descriptor is {bytes} bytes");
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert_eq!(properties.len(), 15);
+            assert!(properties
+                .values()
+                .all(|property| property["type"].is_string()));
             eprintln!(
                 "evidence descriptor: {bytes} bytes, tools/list array: {catalog_bytes} bytes"
             );
@@ -1072,6 +1077,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let mut canonical = canonical_properties[key].clone();
             if name == "evidence" {
                 let detail = canonical.as_object_mut().unwrap();
+                detail.remove("description");
                 match key.as_str() {
                     "action" => {}
                     "offset" | "limit" | "max_collection_bytes" | "max_bytes" => {
@@ -1123,8 +1129,13 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             }
         }
         for (parameter, schema) in properties.as_object().unwrap() {
+            let described = if name == "evidence" {
+                &canonical_properties[parameter]
+            } else {
+                schema
+            };
             assert!(
-                schema["description"]
+                described["description"]
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty()),
                 "{name}.{parameter} requires a description"
@@ -1578,6 +1589,14 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
         json!({"action": "list", "collection": "audit"}),
         json!({"action": "delete", "collection": "audit", "snapshot_id": "ev_0123456789abcdef"}),
     ];
+    // The regex validates address syntax. Runtime additionally validates the
+    // numeric relationship between the endpoints.
+    let reversed = json!({"action": "read", "citation": "cite:audit/ev_0123456789abcdef#doc@2..1"});
+    assert!(schema_accepts(
+        &catalog["mcp_input"],
+        &catalog["mcp_input"],
+        &reversed
+    ));
     let mut invalid = vec![
         json!({}),
         json!({"action": "import"}),
@@ -1613,6 +1632,7 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
         invalid.push(arguments);
     }
     check_entry("evidence input", &catalog["mcp_input"], &valid, &invalid);
+    invalid.push(reversed);
     let responses = mcp_exchange(
         state.path(),
         invalid.iter().enumerate().map(|(id, arguments)| {
@@ -1775,6 +1795,14 @@ async fn localhost_evidence_capture_outputs_validate_against_their_schema() {
     .unwrap();
     check_evidence_output(&catalog, "cli_capture_json", &serialized(captured));
 
+    pleb::evidence::ops::init_collection(
+        state.path(),
+        &"mcp".parse().unwrap(),
+        1_000_000,
+        4,
+        McpAccess::ReadWrite,
+    )
+    .unwrap();
     let (mut writer, server_in) = tokio::io::duplex(4096);
     let (server_out, client_in) = tokio::io::duplex(4096);
     let server = tokio::spawn(pleb::mcp::serve_io(

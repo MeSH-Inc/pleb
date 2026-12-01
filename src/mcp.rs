@@ -633,7 +633,7 @@ pub enum EvidenceActionKind {
     Delete,
 }
 
-/// Manage evidence.
+/// Capture and cite evidence.
 ///
 /// Collections grant MCP read or write access. Capture acquires a fresh public
 /// representation, while all other actions operate on local snapshots.
@@ -651,7 +651,7 @@ pub struct EvidenceToolArguments {
     expected_sha256: Option<Sha256Digest>,
     /// Quota.
     ///
-    /// Sets the cap for a new collection or verifies the cap of an existing one.
+    /// Verify the existing collection byte limit.
     max_collection_bytes: Option<CollectionByteLimit>,
     /// Citation.
     citation: Option<CitationHandle>,
@@ -1205,9 +1205,8 @@ impl WireBudget<'_> {
     }
 
     fn fit_prefix(self, maximum: usize, candidate: impl Fn(usize) -> Value) -> Value {
-        candidate(fitting_item_count(maximum, |count| {
-            self.fits(&candidate(count))
-        }))
+        fit_response_prefix(maximum, &candidate, |result| self.fits(result))
+            .unwrap_or_else(|| candidate(0))
     }
 }
 
@@ -2781,7 +2780,7 @@ fn fit_evidence_prefix(
     fields: &[&str],
     omitted: &str,
 ) -> Result<Value, EvidenceError> {
-    let lists: Vec<Vec<Value>> = fields
+    let mut lists: Vec<Vec<Value>> = fields
         .iter()
         .map(|&field| match std::mem::take(&mut metadata[field]) {
             Value::Array(items) => items,
@@ -2789,6 +2788,23 @@ fn fit_evidence_prefix(
         })
         .collect();
     let total = lists.iter().map(Vec::len).sum::<usize>();
+    if metadata["action"] == "search" && metadata["match_outcome"] == "matched" {
+        let Some(first) = lists[0].first_mut() else {
+            return Err(evidence_wire_error());
+        };
+        let mut candidate = metadata.clone();
+        set_omission(&mut candidate, omitted, total - 1);
+        candidate["matches"] = json!([first]);
+        if !fits_evidence(budget, &evidence_success(budget, &candidate)) {
+            first["snippet"] = json!("");
+            first["heading"] = json!("");
+            first["heading_path"] = json!([]);
+            candidate["matches"] = json!([first]);
+            if !fits_evidence(budget, &evidence_success(budget, &candidate)) {
+                return Err(evidence_wire_error());
+            }
+        }
+    }
     // Bound the initial candidate by the raw array item sizes. JSON escaping in
     // legacy text and the surrounding envelope can only reduce the final prefix.
     let byte_limit = if budget.structured && metadata["action"] == "capture" {
@@ -2805,7 +2821,10 @@ fn fit_evidence_prefix(
             item_bytes < byte_limit
         })
         .count();
-    let mut candidate = |count: usize| {
+    let minimum =
+        usize::from(metadata["action"] == "search" && metadata["match_outcome"] == "matched");
+    let mut candidate = |prefix: usize| {
+        let count = prefix + minimum;
         let mut remaining = count;
         for (&field, items) in fields.iter().zip(&lists) {
             let retained = remaining.min(items.len());
@@ -2815,7 +2834,7 @@ fn fit_evidence_prefix(
         set_omission(&mut metadata, omitted, total - count);
         evidence_success(budget, &metadata)
     };
-    fit_evidence(budget, maximum, &mut candidate)
+    fit_evidence(budget, maximum.saturating_sub(minimum), &mut candidate)
 }
 
 fn fit_evidence_line_diff(
@@ -2831,6 +2850,7 @@ fn fit_evidence_line_diff(
         let end = crate::extract::floor_char_boundary(&line_diff, count);
         metadata["line_diff"] = json!(&line_diff[..end]);
         metadata["line_diff_truncated"] = json!(truncated || end < line_diff.len());
+        set_omission(metadata, "omitted_line_diff_bytes", line_diff.len() - end);
         evidence_success(budget, metadata)
     })
 }
@@ -2842,6 +2862,28 @@ fn fit_evidence_read(budget: WireBudget<'_>, mut read: ReadOutput) -> Result<Val
         .as_object_mut()
         .expect("read metadata object")
         .remove("content");
+    if budget.structured && json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
+        // Provenance is available in the stored record. Keep mandatory citation,
+        // verification, pagination and digest fields within the read wire cap.
+        for field in [
+            "title",
+            "warning",
+            "content_type",
+            "requested_url",
+            "final_url",
+            "representation_url",
+        ] {
+            let value = &mut metadata["provenance"][field];
+            if value.as_str().is_some_and(|text| text.len() > 1_024) {
+                *value = Value::Null;
+            }
+        }
+        if json_line_len(&metadata) - 1 > MAX_MCP_SINGLE_STRUCTURED_BYTES - 128 {
+            metadata["heading"] = json!("");
+            metadata["heading_path"] = json!([]);
+            metadata["alignment_key"] = json!("");
+        }
+    }
     let integrity = serde_json::to_string(&read.integrity).expect("serializable integrity report");
     fit_evidence(budget, body.len(), |count| {
         let end = crate::extract::floor_char_boundary(&body, count);
@@ -2863,23 +2905,48 @@ fn fit_evidence_read(budget: WireBudget<'_>, mut read: ReadOutput) -> Result<Val
     })
 }
 
+#[cfg(test)]
+pub(crate) fn fit_structured_evidence_read_for_test(
+    read: ReadOutput,
+) -> Result<Value, EvidenceError> {
+    fit_evidence_read(
+        WireBudget {
+            id: &json!(1),
+            structured: true,
+        },
+        read,
+    )
+}
+
 fn fit_evidence(
     budget: WireBudget<'_>,
     maximum: usize,
     mut candidate: impl FnMut(usize) -> Value,
 ) -> Result<Value, EvidenceError> {
     // No response can carry more unescaped content bytes than its entire wire limit.
-    let maximum = maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES);
+    fit_response_prefix(
+        maximum.min(MAX_MCP_BATCH_RESPONSE_BYTES),
+        &mut candidate,
+        |result| fits_evidence(budget, result),
+    )
+    .ok_or_else(evidence_wire_error)
+}
+
+fn fit_response_prefix(
+    maximum: usize,
+    mut candidate: impl FnMut(usize) -> Value,
+    fits: impl Fn(&Value) -> bool,
+) -> Option<Value> {
     let full = candidate(maximum);
-    if fits_evidence(budget, &full) {
-        return Ok(full);
+    if fits(&full) {
+        return Some(full);
     }
     let empty = candidate(0);
-    if !fits_evidence(budget, &empty) {
-        return Err(evidence_wire_error());
+    if !fits(&empty) {
+        return None;
     }
-    let count = fitting_item_count(maximum, |count| fits_evidence(budget, &candidate(count)));
-    Ok(if count == 0 { empty } else { candidate(count) })
+    let count = fitting_item_count(maximum, |count| fits(&candidate(count)));
+    Some(if count == 0 { empty } else { candidate(count) })
 }
 
 fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
@@ -3420,6 +3487,45 @@ mod wire_tests {
         assert!(!diff.is_empty() && diff.len() < full_diff.len());
         assert!(full_diff.starts_with(diff));
         assert_eq!(metadata["line_diff_truncated"], true);
+        assert_eq!(
+            metadata["omitted_line_diff_bytes"],
+            full_diff.len() - diff.len()
+        );
+    }
+
+    #[test]
+    fn evidence_search_keeps_a_citation_when_the_first_hit_needs_trimming() {
+        for structured in [true, false] {
+            let budget = WireBudget {
+                id: &json!(1),
+                structured,
+            };
+            let citation = "cite:audit/ev_0123456789abcdef#sec:0";
+            let metadata = json!({
+                "action": "search",
+                "match_outcome": "matched",
+                "matches": [{"citation": citation, "heading": "\\".repeat(300_000),
+                    "heading_path": ["Manual"], "snippet": "Guide"}],
+            });
+            let output =
+                fit_evidence_prefix(budget, metadata.clone(), &["matches"], "omitted_matches")
+                    .unwrap();
+            let fitted = if structured {
+                output["structuredContent"].clone()
+            } else {
+                serde_json::from_str(output["content"][0]["text"].as_str().unwrap()).unwrap()
+            };
+            assert_eq!(fitted["match_outcome"], "matched");
+            assert_eq!(fitted["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(fitted["matches"][0]["citation"], citation);
+
+            let mut oversized = metadata;
+            oversized["matches"][0]["url"] = json!("a".repeat(300_000));
+            assert!(matches!(
+                fit_evidence_prefix(budget, oversized, &["matches"], "omitted_matches"),
+                Err(EvidenceError::BudgetExceeded(_))
+            ));
+        }
     }
 
     #[tokio::test]

@@ -165,22 +165,20 @@ impl FetchError {
         }
     }
 
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::InvalidInput(_) => "invalid_input",
-            Self::DigestMismatch { .. } => "digest_mismatch",
-            Self::InvalidUrl(_) => "invalid_url",
-            Self::RobotsDisallowed { .. } => "robots_disallowed",
-            Self::Blocked { .. } => "blocked",
-            Self::Challenge { .. } => "challenge",
-            Self::HttpError { .. } => "http_error",
-            Self::UnsupportedContentType { .. } => "unsupported_content_type",
-            Self::CefUnavailable(_) => "cef_unavailable",
-            Self::CdpUnavailable(_) => "cdp_unavailable",
-            Self::Timeout { .. } => "timeout",
-            Self::ResponseTooLarge { .. } => "response_too_large",
-            Self::Transport(_) => "transport",
-        }
+    error_kinds! {
+        Self::InvalidInput(_) => "invalid_input",
+        Self::DigestMismatch { .. } => "digest_mismatch",
+        Self::InvalidUrl(_) => "invalid_url",
+        Self::RobotsDisallowed { .. } => "robots_disallowed",
+        Self::Blocked { .. } => "blocked",
+        Self::Challenge { .. } => "challenge",
+        Self::HttpError { .. } => "http_error",
+        Self::UnsupportedContentType { .. } => "unsupported_content_type",
+        Self::CefUnavailable(_) => "cef_unavailable",
+        Self::CdpUnavailable(_) => "cdp_unavailable",
+        Self::Timeout { .. } => "timeout",
+        Self::ResponseTooLarge { .. } => "response_too_large",
+        Self::Transport(_) => "transport",
     }
 
     pub fn block_reason(&self) -> Option<BlockReason> {
@@ -694,6 +692,7 @@ impl AcquiredPage {
                 status_code: self.status_code,
                 content_type: self.content_type,
                 strategy: self.strategy,
+                content_outcome: self.content_outcome,
                 cache_evidence: self.cache_evidence.unwrap_or_default(),
                 navigational_links: self.navigational_links,
                 pending_pdf_cache: self.pending_pdf_cache,
@@ -832,6 +831,7 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
                 Some(TransportErrorKind::Canceled) => "canceled",
                 Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
                 Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
+                Some(TransportErrorKind::PublicCaptureDisallowed) => "public_capture_disallowed",
                 Some(TransportErrorKind::Network) => "network",
                 None => "transport",
             };

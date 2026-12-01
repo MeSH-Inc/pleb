@@ -205,19 +205,18 @@ pub(crate) async fn diff_evidence_with_access(
             }
             let left = left.into_handle();
             let right = right.into_handle();
-            let store = existing_store(state_dir, &left.collection)?;
-            let (first, second) =
-                store.lock_two_collections(&left.collection, &right.collection)?;
+            let store = existing_store(state_dir, &left.collection, required_access)?;
+            let (first, second) = store.lock_two_collections_with_access(
+                &left.collection,
+                &right.collection,
+                required_access,
+            )?;
             let second = second.as_ref().unwrap_or(&first);
             let (left_collection, right_collection) = if left.collection <= right.collection {
                 (&first, second)
             } else {
                 (second, &first)
             };
-            left_collection.manifest().require_access(required_access)?;
-            right_collection
-                .manifest()
-                .require_access(required_access)?;
             let left_read = load_snapshot(
                 left_collection,
                 &left.snapshot_id,
@@ -237,9 +236,8 @@ pub(crate) async fn diff_evidence_with_access(
         DiffTarget::LatestForUrl { collection, url } => {
             let canonical_url = fetch::parse_http_url(&url)
                 .map_err(|error| EvidenceError::InvalidInput(error.to_string()))?;
-            let store = existing_store(state_dir, &collection)?;
-            let locked = store.lock_collection(&collection)?;
-            locked.manifest().require_access(required_access)?;
+            let store = existing_store(state_dir, &collection, required_access)?;
+            let locked = store.lock_collection_with_access(&collection, required_access)?;
             let [left_id, right_id] = latest_for_url(&locked, canonical_url.as_str())?;
             let left_read =
                 load_snapshot(&locked, &left_id, reextract, pdf_worker_executable).await?;
@@ -332,7 +330,7 @@ async fn load_snapshot(
     let mut read = collection.read_snapshot_and_projection(id, false)?;
     if reextract {
         let record = &mut read.record;
-        let blob = collection.read_verified_blob(&record.acquired_sha256)?;
+        let blob = collection.read_snapshot_blob(record)?;
         let projected = fetch::project_representation_offline(
             pdf_worker_executable,
             &blob,
@@ -408,6 +406,11 @@ fn align_snapshots(left: &SnapshotRead, right: &SnapshotRead, budget: &mut usize
     let mut unchanged_unit_count = 0;
 
     for (group, (left_units, right_units)) in groups {
+        if left_units.is_empty() || right_units.is_empty() {
+            added_units.extend(right_units.into_iter().map(right_summary));
+            removed_units.extend(left_units.into_iter().map(left_summary));
+            continue;
+        }
         let max_count = left_units.len().max(right_units.len());
         let duplicates = |units: &[&PassageUnit]| {
             let mut keys = HashSet::new();

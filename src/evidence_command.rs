@@ -80,7 +80,7 @@ pub async fn run(
         EvidenceAction::Read(args) => {
             let result = read_evidence_citation(
                 state_dir,
-                &args.citation,
+                &args.citation.parse()?,
                 args.offset.as_usize(),
                 args.max_bytes.map(Bounded::as_usize),
                 args.verify_blob,

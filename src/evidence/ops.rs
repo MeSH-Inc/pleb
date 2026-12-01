@@ -1,11 +1,11 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::store::collection_access_denied;
 use super::{
     CanonicalExtractOptions, CitationHandle, CollectionManifest, CollectionName, CommitSnapshot,
     EvidenceError, EvidenceStore, IntegrityReport, McpAccess, OriginKind, PassageUnit, SnapshotId,
@@ -21,7 +21,7 @@ use crate::fetch::{
 use crate::policy::RenderMode;
 use crate::transport::{DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_PDF_MAX_RESPONSE_BYTES};
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct CollectionSummary {
     pub collection: CollectionName,
     pub mcp_access: McpAccess,
@@ -237,15 +237,7 @@ async fn capture_public_snapshot_checked(
 ) -> Result<CaptureOutput, EvidenceError> {
     let state_dir = &ctx.config.state_dir;
     let check = |manifest: &CollectionManifest| {
-        if matches!(authority, CaptureAuthority::Mcp(_)) {
-            manifest.require_access(McpAccess::ReadWrite)?;
-        }
         check_budget(manifest, max_collection_bytes)?;
-        if manifest.total_bytes >= manifest.max_total_bytes {
-            return Err(EvidenceError::BudgetExceeded(
-                "collection byte limit".into(),
-            ));
-        }
         if manifest.snapshots.len() >= manifest.max_snapshots {
             return Err(EvidenceError::BudgetExceeded(
                 "collection snapshot limit".into(),
@@ -253,12 +245,18 @@ async fn capture_public_snapshot_checked(
         }
         Ok(())
     };
-    let default_mcp_access = match authority {
-        CaptureAuthority::Local(access) => access,
-        CaptureAuthority::Mcp(_) => McpAccess::ReadWrite,
+    let (initial_access, required_access) = match authority {
+        CaptureAuthority::Local(access) => (access, McpAccess::None),
+        CaptureAuthority::Mcp(_) => (McpAccess::None, McpAccess::ReadWrite),
     };
-    let initial = initial_manifest(collection, max_collection_bytes, default_mcp_access)?;
-    check_collection_if_present(state_dir, collection, check)?;
+    let initial = initial_manifest(collection, max_collection_bytes, initial_access)?;
+    if required_access == McpAccess::None {
+        check_collection_if_present(state_dir, collection, check)?;
+    } else {
+        let store = existing_store(state_dir, collection, required_access)?;
+        let locked = store.lock_collection_with_access(collection, required_access)?;
+        check(locked.manifest())?;
+    }
 
     let request = PublicFetchRequest::new(
         ctx,
@@ -276,6 +274,11 @@ async fn capture_public_snapshot_checked(
     .map_err(FetchError::from)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
     let acquired = fetch::acquire_public_representation_for_evidence(ctx, &request).await?;
+    if acquired.content_outcome != ContentOutcome::Complete {
+        return Err(EvidenceError::IncompleteDocument(
+            acquired.content_outcome.as_str().into(),
+        ));
+    }
     let projected = fetch::project_representation(
         ctx,
         &acquired.raw_bytes,
@@ -284,10 +287,13 @@ async fn capture_public_snapshot_checked(
         &request.options().extract,
     )
     .await?;
+    let (snapshot, admitted_digest) = CommitSnapshot::public_http(&acquired, &projected);
     let record = EvidenceStore::commit_with_initial_manifest(
         state_dir,
         initial,
-        CommitSnapshot::public_http(&acquired, &projected),
+        snapshot,
+        Some(admitted_digest),
+        required_access,
         check,
         |record| match authority {
             CaptureAuthority::Mcp(preflight) => preflight(record),
@@ -391,6 +397,8 @@ pub async fn import_local_snapshot(
             recipe: &recipe,
             projected: &projected,
         },
+        None,
+        McpAccess::None,
         check,
         |_| Ok(()),
     )?;
@@ -409,16 +417,12 @@ fn offline_base_url(raw: &str) -> Result<url::Url, EvidenceError> {
 }
 
 fn open_import(path: &Path) -> Result<File, EvidenceError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| {
-            EvidenceError::InvalidInput(format!(
-                "cannot open import input {}: {error}",
-                path.display()
-            ))
-        })?;
+    let file = crate::anchored_file::open_path_without_symlinks(path).map_err(|error| {
+        EvidenceError::InvalidInput(format!(
+            "cannot open import input {}: {error}",
+            path.display()
+        ))
+    })?;
     if !file.metadata()?.is_file() {
         return Err(EvidenceError::InvalidInput(
             "import input must be a regular file".into(),
@@ -461,8 +465,7 @@ fn read_import(
         .into());
     }
     if recipe != ProjectionRecipe::Pdf {
-        if let Some(detected) =
-            extract::detect_binary_content_with_magic_sniff(Some(content_type), &bytes, true)
+        if let Some(detected) = extract::detect_evidence_binary_content(Some(content_type), &bytes)
         {
             return Err(FetchError::UnsupportedContentType {
                 url: "local import".into(),
@@ -519,9 +522,15 @@ fn check_collection_if_present(
 pub(super) fn existing_store(
     state_dir: &Path,
     collection: &CollectionName,
+    required_access: McpAccess,
 ) -> Result<EvidenceStore, EvidenceError> {
-    EvidenceStore::open_existing(state_dir)?
-        .ok_or_else(|| EvidenceError::NotFound(collection.to_string()))
+    EvidenceStore::open_existing_with_access(state_dir, required_access)?.ok_or_else(|| {
+        if required_access == McpAccess::None {
+            EvidenceError::NotFound(collection.to_string())
+        } else {
+            collection_access_denied()
+        }
+    })
 }
 
 fn document_citation(collection: &CollectionName, id: &str) -> String {
@@ -576,25 +585,24 @@ pub(crate) fn read_evidence_citation_with_access(
     verify_blob: bool,
     required_access: McpAccess,
 ) -> Result<ReadOutput, EvidenceError> {
-    let store = existing_store(state_dir, &handle.collection)?;
-    let locked = store.lock_collection(&handle.collection)?;
-    locked.manifest().require_access(required_access)?;
+    let store = existing_store(state_dir, &handle.collection, required_access)?;
+    let locked = store.lock_collection_with_access(&handle.collection, required_access)?;
     let read = locked.read_citation(handle, verify_blob)?;
-    let cited = read.passage;
+    let cited = read.passage();
     if offset > cited.len() {
         return Err(EvidenceError::InvalidInput(
             "offset exceeds cited passage length".into(),
         ));
     }
     // Match fetch's forward alignment when an offset lands inside a character.
-    let offset = extract::ceil_char_boundary(&cited, offset);
+    let offset = extract::ceil_char_boundary(cited, offset);
     let remaining = &cited[offset..];
     let returned_bytes =
         extract::floor_char_boundary(remaining, max_bytes.unwrap_or(remaining.len()));
     let truncated = returned_bytes < remaining.len();
     let next_offset = (truncated && returned_bytes != 0).then_some(offset + returned_bytes);
     let locator = handle.locator.to_string();
-    let (unit_kind, heading, heading_path, alignment_key) = read.unit.map_or_else(
+    let (unit_kind, heading, heading_path, alignment_key) = read.unit.as_ref().map_or_else(
         || {
             (
                 UnitKind::Document,
@@ -606,9 +614,9 @@ pub(crate) fn read_evidence_citation_with_access(
         |unit| {
             (
                 unit.kind,
-                unit.heading,
-                unit.heading_path,
-                unit.alignment_key,
+                unit.heading.clone(),
+                unit.heading_path.clone(),
+                unit.alignment_key.clone(),
             )
         },
     );
@@ -672,19 +680,20 @@ pub(crate) fn list_evidence_with_access(
     required_access: McpAccess,
 ) -> Result<ListOutput, EvidenceError> {
     if let Some(collection) = collection {
-        let manifest = existing_store(state_dir, collection)?.list_snapshots(collection)?;
-        manifest.require_access(required_access)?;
-        let summary = (&manifest).into();
+        let store = existing_store(state_dir, collection, required_access)?;
+        let locked = store.lock_collection_with_access(collection, required_access)?;
+        let manifest = locked.manifest();
+        let summary = manifest.into();
         let snapshots = manifest
             .snapshots
-            .into_iter()
+            .iter()
             .map(|(id, entry)| {
                 Ok(SnapshotSummary {
-                    citation: document_citation(collection, &id),
-                    snapshot_id: SnapshotId::parse(&id)?,
-                    final_url: entry.final_url,
-                    acquired_sha256: entry.acquired_sha256,
-                    projected_sha256: entry.projected_sha256,
+                    citation: document_citation(collection, id),
+                    snapshot_id: SnapshotId::parse(id)?,
+                    final_url: entry.final_url.clone(),
+                    acquired_sha256: entry.acquired_sha256.clone(),
+                    projected_sha256: entry.projected_sha256.clone(),
                     bytes_on_disk: entry.bytes_on_disk,
                     captured_at_unix: entry.captured_at_unix,
                 })
@@ -692,15 +701,11 @@ pub(crate) fn list_evidence_with_access(
             .collect::<Result<_, EvidenceError>>()?;
         Ok(ListOutput::Snapshots { summary, snapshots })
     } else {
-        let collections = match EvidenceStore::open_existing(state_dir)? {
-            Some(store) => store
-                .list_collections()?
-                .iter()
-                .filter(|manifest| manifest.require_access(required_access).is_ok())
-                .map(CollectionSummary::from)
-                .collect(),
-            None => Vec::new(),
-        };
+        let collections =
+            match EvidenceStore::open_existing_with_access(state_dir, required_access)? {
+                Some(store) => store.list_collections_with_access(required_access)?,
+                None => Vec::new(),
+            };
         Ok(ListOutput::Collections { collections })
     }
 }
@@ -748,7 +753,7 @@ pub(crate) fn delete_mcp_snapshot(
     collection: &CollectionName,
     snapshot_id: SnapshotId,
 ) -> Result<DeleteOutput, EvidenceError> {
-    let store = existing_store(state_dir, collection)?;
+    let store = existing_store(state_dir, collection, McpAccess::ReadWrite)?;
     delete_snapshot(&store, collection, snapshot_id, McpAccess::ReadWrite)
 }
 

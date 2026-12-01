@@ -120,18 +120,16 @@ pub enum EvidenceError {
 }
 
 impl EvidenceError {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::InvalidInput(_) => "invalid_input",
-            Self::InvalidCitation(_) => "invalid_citation",
-            Self::BudgetExceeded(_) => "budget_exceeded",
-            Self::IntegrityMismatch(_) => "integrity_mismatch",
-            Self::NotFound(_) => "not_found",
-            Self::IncompleteDocument(_) => "incomplete_document",
-            Self::AccessDenied(_) => "evidence_access_denied",
-            Self::Storage(_) => "evidence_error",
-            Self::Fetch(error) => error.kind(),
-        }
+    error_kinds! {
+        Self::InvalidInput(_) => "invalid_input",
+        Self::InvalidCitation(_) => "invalid_citation",
+        Self::BudgetExceeded(_) => "budget_exceeded",
+        Self::IntegrityMismatch(_) => "integrity_mismatch",
+        Self::NotFound(_) => "not_found",
+        Self::IncompleteDocument(_) => "incomplete_document",
+        Self::AccessDenied(_) => "evidence_access_denied",
+        Self::Storage(_) => "evidence_error",
+        @forward Self::Fetch(error) => error.kind()
     }
 
     pub fn exit_code(&self) -> i32 {

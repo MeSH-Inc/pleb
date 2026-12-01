@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+#[cfg(not(unix))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1060,36 +1061,18 @@ fn encode_record(header: &PageCacheRecordHeader, body: &[u8]) -> Result<Vec<u8>>
 }
 
 #[cfg(unix)]
-fn open_verified_cache_dir(dir: &Path) -> Result<std::os::unix::io::OwnedFd> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+fn open_verified_cache_dir(dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
 
-    let c_dir = CString::new(dir.as_os_str().as_bytes())?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        anyhow::bail!("page cache directory is not a directory");
-    }
-    if st.st_uid != unsafe { libc::geteuid() } {
+    let directory = crate::anchored_file::open_directory(dir)?;
+    let metadata = directory.metadata()?;
+    if !crate::anchored_file::owned_by_current_user(&metadata) {
         anyhow::bail!("page cache directory owned by another uid");
     }
-    if (st.st_mode as u32 & 0o077) != 0 {
+    if metadata.mode() & 0o077 != 0 {
         anyhow::bail!("page cache directory has group/other permissions");
     }
-    Ok(dir_fd)
+    Ok(directory)
 }
 
 fn read_verified_record_anchored(
@@ -1100,36 +1083,30 @@ fn read_verified_record_anchored(
 ) -> Result<Option<(CachedPageEntry, std::fs::File)>> {
     #[cfg(unix)]
     let file = {
+        use crate::anchored_file::{open_at, PRIVATE_FILE_FLAGS};
         use std::ffi::CString;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
 
         let dir_fd = match open_verified_cache_dir(dir) {
             Ok(fd) => fd,
-            Err(err) => {
-                if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                    if io_err.kind() == std::io::ErrorKind::NotFound {
-                        return Ok(None);
-                    }
-                }
-                return Err(err);
-            }
-        };
-        let c_name = CString::new(filename)?;
-        let raw_fd = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw_fd < 0 {
-            let io_err = std::io::Error::last_os_error();
-            if io_err.kind() == std::io::ErrorKind::NotFound {
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 return Ok(None);
             }
-            return Err(io_err.into());
+            Err(err) => return Err(err),
+        };
+        match open_at(
+            &dir_fd,
+            &CString::new(filename)?,
+            libc::O_RDONLY | PRIVATE_FILE_FLAGS,
+            0,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
-        unsafe { std::fs::File::from_raw_fd(raw_fd) }
     };
 
     #[cfg(not(unix))]
@@ -1147,18 +1124,10 @@ fn read_verified_record_anchored(
         anyhow::bail!("page cache entry is not a regular file");
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current_uid = unsafe { libc::geteuid() };
-        if meta.uid() != current_uid {
-            anyhow::bail!("page cache entry owned by another uid");
-        }
-        if meta.nlink() != 1 {
-            anyhow::bail!("page cache entry must not be hardlinked");
-        }
-        if (meta.mode() & 0o077) != 0 {
-            anyhow::bail!("page cache entry has group/other permissions");
-        }
+    if !crate::anchored_file::is_private_regular_file(&meta) {
+        anyhow::bail!(
+            "page cache entry must be private, owned by the current uid, and single-linked"
+        );
     }
     let max_file_len = (RECORD_MAGIC.len()
         + 4
@@ -1169,8 +1138,14 @@ fn read_verified_record_anchored(
         anyhow::bail!("page cache record exceeded maximum size");
     }
 
-    let mut raw = Vec::new();
-    (&file).take(max_file_len + 1).read_to_end(&mut raw)?;
+    #[cfg(unix)]
+    let raw = crate::anchored_file::read_at_most(&file, max_file_len + 1)?;
+    #[cfg(not(unix))]
+    let raw = {
+        let mut bytes = Vec::new();
+        (&file).take(max_file_len + 1).read_to_end(&mut bytes)?;
+        bytes
+    };
     if raw.len() as u64 > max_file_len || raw.len() < RECORD_MAGIC.len() + 4 + TRAILER_SHA256_BYTES
     {
         anyhow::bail!("page cache record truncated or oversized");
@@ -1290,25 +1265,19 @@ fn write_record_atomic_anchored(dir: &Path, filename: &str, bytes: &[u8]) -> Res
     {
         use std::ffi::CString;
         use std::io::Write;
-        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::io::AsRawFd;
 
         let dir_fd = open_verified_cache_dir(dir)?;
         let seq = REVISION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_name = format!(".{filename}.tmp.{}.{seq}", std::process::id());
         let c_tmp = CString::new(tmp_name.as_str())?;
         let c_final = CString::new(filename)?;
-        let raw_fd = unsafe {
-            libc::openat(
-                dir_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let mut file = crate::anchored_file::open_at(
+            &dir_fd,
+            &c_tmp,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )?;
         let write_res = (|| -> Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;

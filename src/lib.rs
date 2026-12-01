@@ -10,6 +10,23 @@
 //! TLS/HTTP2/QUIC fingerprinting when built from a repository checkout containing
 //! prebuilt Cronet libraries.
 
+// Generate the public error vocabulary from the same patterns used at runtime.
+macro_rules! error_kinds {
+    ($($pattern:pat => $kind:literal,)* $(@forward $fallback:pat => $forward:expr)?) => {
+        pub(crate) const ERROR_KINDS: &'static [&'static str] = &[$($kind),*];
+
+        pub fn kind(&self) -> &'static str {
+            match self {
+                $($pattern => $kind,)*
+                $($fallback => $forward,)?
+            }
+        }
+    };
+}
+
+#[cfg(unix)]
+mod anchored_file;
+
 pub mod arguments;
 pub mod artifacts;
 pub mod auth;

@@ -352,6 +352,10 @@ pub struct RequestHeaderOptions {
     pub stateless_anonymous: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_public_capture_headers: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_http1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_max_body_bytes: Option<usize>,
 }
@@ -366,6 +370,7 @@ pub enum TransportErrorKind {
     Canceled,
     ProtocolMismatch,
     RedirectBlocked,
+    PublicCaptureDisallowed,
     Network,
 }
 
@@ -390,6 +395,16 @@ impl TransportError {
         self.retryable = retryable;
         self
     }
+}
+
+pub(crate) const PUBLIC_CAPTURE_DISALLOWED: &str =
+    "response hop lacks complete anonymous public cache evidence";
+
+pub(crate) fn public_capture_disallowed() -> TransportError {
+    TransportError::new(
+        TransportErrorKind::PublicCaptureDisallowed,
+        PUBLIC_CAPTURE_DISALLOWED,
+    )
 }
 
 pub fn is_retryable_network_error(err: &anyhow::Error) -> bool {
@@ -795,7 +810,7 @@ impl TransportClient {
                 headers,
                 timeout,
                 max_body_bytes,
-                opts.pdf_max_body_bytes,
+                opts,
                 disable_redirects,
             )
             .await?;
@@ -846,6 +861,7 @@ impl TransportClient {
                         max_body_bytes,
                         opts.pdf_max_body_bytes,
                         disable_redirects,
+                        opts.require_public_capture_headers,
                     )
                     .await?;
                 Ok(HttpResponse {
@@ -876,7 +892,7 @@ impl TransportClient {
                         headers,
                         timeout,
                         max_body_bytes,
-                        opts.pdf_max_body_bytes,
+                        opts,
                         stateless_no_redirects,
                     )
                     .await
@@ -898,8 +914,11 @@ impl TransportClient {
                             base: max_body_bytes,
                             pdf: opts.pdf_max_body_bytes,
                         },
-                        *has_cookie_store,
-                        no_redirects,
+                        ResponseHeaderPolicy {
+                            transport_used_cookies: *has_cookie_store,
+                            single_hop: no_redirects,
+                            require_public_capture_headers: opts.require_public_capture_headers,
+                        },
                     )
                     .await
                 }
@@ -938,6 +957,7 @@ impl TransportClient {
                         max_body_bytes,
                         opts.pdf_max_body_bytes,
                         true,
+                        opts.require_public_capture_headers,
                     )
                     .await?;
                 if auth_header.is_some() {
@@ -976,8 +996,11 @@ impl TransportClient {
                         base: max_body_bytes,
                         pdf: opts.pdf_max_body_bytes,
                     },
-                    *has_cookie_store || auth_header.is_some(),
-                    true,
+                    ResponseHeaderPolicy {
+                        transport_used_cookies: *has_cookie_store || auth_header.is_some(),
+                        single_hop: true,
+                        require_public_capture_headers: opts.require_public_capture_headers,
+                    },
                 )
                 .await
             }
@@ -1189,72 +1212,82 @@ fn chrome_header_pairs(include_zstd: bool) -> Vec<(&'static str, String)> {
     ]
 }
 
+struct ResponseHeaderPolicy {
+    transport_used_cookies: bool,
+    single_hop: bool,
+    require_public_capture_headers: bool,
+}
+
 async fn execute_reqwest_get(
     client: &reqwest::Client,
     url: &str,
     headers: reqwest::header::HeaderMap,
     timeout: Duration,
     limits: BodySizeLimits,
-    transport_used_cookies: bool,
-    single_hop: bool,
+    policy: ResponseHeaderPolicy,
 ) -> Result<HttpResponse> {
-    let fut = async {
-        let mut resp = client
-            .get(url)
-            .headers(headers)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(map_reqwest_send_error)?;
-        let final_url = resp.url().to_string();
-        let status = resp.status().as_u16();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+    let mut resp = client
+        .get(url)
+        .headers(headers)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(map_reqwest_send_error)?;
+    let final_url = resp.url().to_string();
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let link_values: Vec<&str> = resp
+        .headers()
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let link_header = (!link_values.is_empty()).then(|| link_values.join(", "));
+    let location_header = if (300..400).contains(&status) {
+        resp.headers()
+            .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let link_values: Vec<&str> = resp
-            .headers()
-            .get_all(reqwest::header::LINK)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let link_header = (!link_values.is_empty()).then(|| link_values.join(", "));
-        let location_header = if (300..400).contains(&status) {
-            resp.headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        } else {
-            None
-        };
-        let set_cookies: Vec<String> = resp
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let mut diagnostics = DiagnosticHeaders::default();
-        let mut cache_evidence = HttpCacheEvidence {
-            transport_used_cookies,
-            cache_evidence_complete: single_hop || final_url == url,
-            ..Default::default()
-        };
-        for (name, value) in resp.headers() {
-            if let Ok(val_str) = value.to_str() {
-                diagnostics.capture_header(name.as_str(), val_str);
-                cache_evidence.capture_header(name.as_str(), val_str);
-            } else if name.as_str().eq_ignore_ascii_case("set-cookie") {
-                cache_evidence.had_set_cookie_any_hop = true;
-            } else if is_cache_policy_header_name(name.as_str()) {
-                cache_evidence.cache_evidence_complete = false;
-            }
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut diagnostics = DiagnosticHeaders::default();
+    let mut cache_evidence = HttpCacheEvidence {
+        transport_used_cookies: policy.transport_used_cookies,
+        cache_evidence_complete: policy.single_hop || final_url == url,
+        ..Default::default()
+    };
+    for (name, value) in resp.headers() {
+        if let Ok(val_str) = value.to_str() {
+            diagnostics.capture_header(name.as_str(), val_str);
+            cache_evidence.capture_header(name.as_str(), val_str);
+        } else if name.as_str().eq_ignore_ascii_case("set-cookie") {
+            cache_evidence.had_set_cookie_any_hop = true;
+        } else if is_cache_policy_header_name(name.as_str()) {
+            cache_evidence.cache_evidence_complete = false;
         }
-        let effective_limit =
-            effective_response_body_limit(limits, content_type.as_deref(), &final_url);
+    }
+    let disallowed = policy.require_public_capture_headers
+        && crate::policy::page_cache::is_hop_evidence_disqualifying(&cache_evidence);
+    if disallowed && !matches!(status, 403 | 503) {
+        return Err(public_capture_disallowed().into());
+    }
+    let effective_limit =
+        effective_response_body_limit(limits, content_type.as_deref(), &final_url);
+    let body = async {
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_send_error)? {
             if body.len().saturating_add(chunk.len()) > effective_limit {
@@ -1264,26 +1297,27 @@ async fn execute_reqwest_get(
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(HttpResponse {
-            status,
-            final_url,
-            content_type,
-            link_header,
-            location_header,
-            set_cookies,
-            diagnostics,
-            cache_evidence,
-            body,
-        })
-    };
-
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => Err(anyhow::Error::new(TransportError::new(
-            TransportErrorKind::Timeout,
-            format!("request timed out after {:?}", timeout),
-        ))),
+        Ok(body)
     }
+    .await
+    .map_err(|error| {
+        if disallowed {
+            public_capture_disallowed().into()
+        } else {
+            error
+        }
+    })?;
+    Ok(HttpResponse {
+        status,
+        final_url,
+        content_type,
+        link_header,
+        location_header,
+        set_cookies,
+        diagnostics,
+        cache_evidence,
+        body,
+    })
 }
 
 async fn execute_reqwest_stateless_get(
@@ -1292,7 +1326,7 @@ async fn execute_reqwest_stateless_get(
     mut headers: reqwest::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
-    pdf_max_body_bytes: Option<usize>,
+    opts: &RequestHeaderOptions,
     disable_redirects: bool,
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1321,10 +1355,13 @@ async fn execute_reqwest_stateless_get(
             remaining,
             BodySizeLimits {
                 base: max_body_bytes,
-                pdf: pdf_max_body_bytes,
+                pdf: opts.pdf_max_body_bytes,
             },
-            false,
-            true,
+            ResponseHeaderPolicy {
+                transport_used_cookies: false,
+                single_hop: true,
+                require_public_capture_headers: opts.require_public_capture_headers,
+            },
         )
         .await?;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
@@ -1383,7 +1420,7 @@ async fn execute_public_only_get(
     mut headers: reqwest::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
-    pdf_max_body_bytes: Option<usize>,
+    opts: &RequestHeaderOptions,
     disable_redirects: bool,
 ) -> Result<HttpResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -1471,7 +1508,7 @@ async fn execute_public_only_get(
             )));
         }
 
-        let pinned_client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .use_preconfigured_tls(shared_reqwest_tls_config()?)
             .user_agent(chrome_user_agent())
             .redirect(reqwest::redirect::Policy::none())
@@ -1480,8 +1517,13 @@ async fn execute_public_only_get(
             .gzip(true)
             .brotli(true)
             .deflate(true)
-            .resolve_to_addrs(host, &resolved)
-            .build()?;
+            .resolve_to_addrs(host, &resolved);
+        let builder = if opts.force_http1 {
+            builder.http1_only()
+        } else {
+            builder
+        };
+        let pinned_client = builder.build()?;
 
         let mut resp = execute_reqwest_get(
             &pinned_client,
@@ -1490,10 +1532,13 @@ async fn execute_public_only_get(
             remaining_after_dns,
             BodySizeLimits {
                 base: max_body_bytes,
-                pdf: pdf_max_body_bytes,
+                pdf: opts.pdf_max_body_bytes,
             },
-            false,
-            true,
+            ResponseHeaderPolicy {
+                transport_used_cookies: false,
+                single_hop: true,
+                require_public_capture_headers: opts.require_public_capture_headers,
+            },
         )
         .await?;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;

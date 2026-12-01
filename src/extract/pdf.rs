@@ -102,6 +102,8 @@ struct PdfWorkerRequestHeader {
     format: PdfWorkerFormat,
     max_pages: usize,
     max_text_bytes: usize,
+    #[serde(default)]
+    strip_concealed_unicode: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -218,6 +220,7 @@ async fn extract_pdf_worker(
         format: worker_format,
         max_pages: MAX_PDF_PAGES,
         max_text_bytes: MAX_PDF_TEXT_BYTES,
+        strip_concealed_unicode: super::strips_concealed_unicode(options),
     };
     let header_bytes = serde_json::to_vec(&req_header).map_err(|_| PdfWorkerError::WorkerFailed)?;
     let pdf_owned = pdf_bytes.to_vec();
@@ -355,24 +358,7 @@ async fn extract_pdf_worker(
 
     let resp = res_rx.await.map_err(|_| PdfWorkerError::WorkerFailed)??;
 
-    let mut page_starts = resp.meta.page_starts;
-    if options.format == OutputFormat::Markdown && super::strips_concealed_unicode(options) {
-        let mut previous = 0;
-        let mut removed = 0;
-        for (_, start) in &mut page_starts {
-            let prefix = resp
-                .content
-                .get(previous..*start)
-                .ok_or(PdfWorkerError::WorkerFailed)?;
-            removed += prefix
-                .chars()
-                .filter(|&character| super::is_concealed_unicode(character))
-                .map(char::len_utf8)
-                .sum::<usize>();
-            previous = *start;
-            *start -= removed;
-        }
-    }
+    let page_starts = resp.meta.page_starts;
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = resp
             .content
@@ -615,6 +601,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         let mut outline_buf = String::new();
         let mut emitted = 0usize;
         render_outline_items(&outline, 0, &mut emitted, &mut outline_buf);
+        if req.strip_concealed_unicode {
+            super::strip_concealed_unicode(&mut outline_buf);
+        }
         if emitted > 0 {
             let section = if is_md {
                 format!("## Contents\n\n{}\n", outline_buf.trim_end())
@@ -642,13 +631,37 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut page_starts = Vec::new();
 
     for page_idx in 0..pages_to_inspect {
-        let raw_page = if is_md {
-            doc.to_markdown(page_idx, &conv_opts)
+        // The Markdown converter can fabricate an OCR notice for an empty page.
+        // Count source text before deciding whether to emit any page content.
+        let visible_chars = if is_md && req.strip_concealed_unicode {
+            doc.extract_text(page_idx).map(|text| {
+                Some(
+                    text.chars()
+                        .filter(|&ch| !ch.is_whitespace() && !super::is_concealed_unicode(ch))
+                        .count(),
+                )
+            })
         } else {
-            doc.extract_text(page_idx)
+            Ok(None)
         };
-        let page_text = match raw_page {
-            Ok(s) => s,
+        let page = visible_chars.and_then(|visible_chars| {
+            if visible_chars == Some(0) {
+                return Ok((String::new(), 0));
+            }
+            let mut page_text = if is_md {
+                doc.to_markdown(page_idx, &conv_opts)?
+            } else {
+                doc.extract_text(page_idx)?
+            };
+            if req.strip_concealed_unicode {
+                super::strip_concealed_unicode(&mut page_text);
+            }
+            let characters = visible_chars
+                .unwrap_or_else(|| page_text.chars().filter(|ch| !ch.is_whitespace()).count());
+            Ok((page_text, characters))
+        });
+        let (page_text, non_ws) = match page {
+            Ok(page) => page,
             Err(_) => {
                 failed_pages += 1;
                 if page_count <= 1 {
@@ -657,14 +670,11 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
                 continue;
             }
         };
-
-        let trimmed = page_text.trim();
-        // Spec §5.2: count extracted non-whitespace characters BEFORE adding ## Page <n> scaffolding.
-        let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-        extracted_text_chars = extracted_text_chars.saturating_add(non_ws);
         if non_ws == 0 {
             continue;
         }
+        let trimmed = page_text.trim();
+        extracted_text_chars = extracted_text_chars.saturating_add(non_ws);
 
         let formatted_body = if is_md {
             demote_pdf_page_headings(trimmed)

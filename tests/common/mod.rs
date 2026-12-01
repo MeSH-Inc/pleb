@@ -276,7 +276,17 @@ pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
                             pleb::evidence::CitationHandle,
                         >()["pattern"] =>
                 {
-                    string.parse::<pleb::evidence::CitationHandle>().is_ok()
+                    // Check the emitted regex independently of the citation parser.
+                    std::process::Command::new("python3")
+                        .args([
+                            "-c",
+                            "import re, sys; sys.exit(re.search(sys.argv[1], sys.argv[2]) is None)",
+                            citation,
+                            string,
+                        ])
+                        .status()
+                        .expect("Python 3 available for citation schema tests")
+                        .success()
                 }
                 other => panic!("unimplemented pattern {other}"),
             };

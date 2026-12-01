@@ -1049,6 +1049,32 @@ pub fn detect_binary_content_with_magic_sniff(
     None
 }
 
+pub(crate) fn detect_evidence_binary_content(
+    content_type: Option<&str>,
+    bytes: &[u8],
+) -> Option<Option<String>> {
+    let content_type = if has_positive_html_prefix(bytes) {
+        // Use the effective HTML type while retaining any declared charset.
+        Some(html_content_type(content_type))
+    } else {
+        content_type.map(str::to_owned)
+    };
+    let content_type = content_type.as_deref();
+    detect_binary_content_with_magic_sniff(content_type, bytes, true).or_else(|| {
+        (!is_declared_or_bom_utf16(content_type, bytes) && bytes.contains(&0))
+            .then(|| extract_mime(content_type))
+    })
+}
+
+pub(crate) fn html_content_type(content_type: Option<&str>) -> String {
+    content_type
+        .and_then(|mime| mime.split_once(';'))
+        .map_or_else(
+            || "text/html".into(),
+            |(_, parameters)| format!("text/html;{parameters}"),
+        )
+}
+
 fn has_binary_magic_header(body: &[u8]) -> bool {
     const MAGICS: &[&[u8]] = &[
         b"%PDF-",

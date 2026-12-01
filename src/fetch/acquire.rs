@@ -112,10 +112,10 @@ async fn execute_acquisition_get(
         if let Some(evidence) = previous.take() {
             combine_evidence(&mut response.cache_evidence, &evidence);
         }
-        if let Err(error) = require_public_hop(&response.cache_evidence) {
+        if require_public_hop(&response.cache_evidence).is_err() {
             // Preserve active challenge verdicts from origins that also disable caching.
             reject_probe_challenge(&response)?;
-            return Err(error.into());
+            return Err(crate::transport::public_capture_disallowed().into());
         }
         let location = response
             .location_header
@@ -163,7 +163,7 @@ pub(super) async fn check_capture_robots(
 
 fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(), FetchError> {
     let html = response.is_html() || extract::has_positive_html_prefix(&response.body);
-    if html || matches!(response.status, 403 | 503) {
+    if html || matches!(response.status, 403 | 429 | 503) {
         if let ResponseClassification::Challenge { status, reason } = classify_response_with_headers(
             response.status,
             html,
@@ -183,6 +183,21 @@ fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(
     Ok(())
 }
 
+fn admit_capture_probe(response: &crate::transport::HttpResponse) -> Result<bool, FetchError> {
+    reject_probe_challenge(response)?;
+    Ok(!extract::has_positive_html_prefix(&response.body)
+        && extract::detect_evidence_binary_content(
+            response.content_type.as_deref(),
+            &response.body,
+        )
+        .is_none())
+}
+
+fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
+    error.is::<FetchError>()
+        || transport_error_kind(error) == Some(TransportErrorKind::PublicCaptureDisallowed)
+}
+
 fn capture_request_headers(options: &RequestHeaderOptions) -> RequestHeaderOptions {
     // Construct a fresh header set before calling transport. This also bypasses
     // signer discovery, validator injection and authenticated cookie handling.
@@ -190,6 +205,8 @@ fn capture_request_headers(options: &RequestHeaderOptions) -> RequestHeaderOptio
         accept_markdown: options.accept_markdown,
         pdf_max_body_bytes: options.pdf_max_body_bytes,
         stateless_anonymous: true,
+        require_public_capture_headers: true,
+        force_http1: options.force_http1,
         public_only: options.public_only,
         disable_redirects: true,
         ..Default::default()
@@ -599,7 +616,7 @@ pub(super) async fn acquire_raw_source(
     {
         Ok(resp) => resp,
         Err(err) => {
-            if evidence_capture && err.is::<FetchError>() {
+            if evidence_capture && is_terminal_capture_error(&err) {
                 return Err(map_acquisition_error(raw_str, err, max_bytes));
             }
             if (ctx.is_authenticated() || options.public_only)
@@ -708,8 +725,8 @@ pub(super) async fn acquire_raw_source(
     }
 
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    if evidence_capture {
-        reject_probe_challenge(&resp)?;
+    if evidence_capture && !admit_capture_probe(&resp)? {
+        return Ok(None);
     }
     let usable = resp.status < 400
         && !resp.is_html()
@@ -812,6 +829,7 @@ fn raw_representation(
         status_code,
         content_type,
         strategy: "raw_source".into(),
+        content_outcome: ContentOutcome::Complete,
         cache_evidence,
         recipe,
         navigational_links: Vec::new(),
@@ -982,7 +1000,7 @@ async fn fetch_validated_mirror(
         {
             Ok(r) => r,
             Err(err) => {
-                if evidence_capture && err.is::<FetchError>() {
+                if evidence_capture && is_terminal_capture_error(&err) {
                     return Err(map_acquisition_error(
                         current_mirror.as_str(),
                         err,
@@ -1040,8 +1058,8 @@ async fn fetch_validated_mirror(
         return Ok(None);
     };
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    if evidence_capture {
-        reject_probe_challenge(&resp)?;
+    if evidence_capture && !admit_capture_probe(&resp)? {
+        return Ok(None);
     }
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
@@ -1436,10 +1454,11 @@ pub(super) async fn acquire_page(
                 && stale_entry
                     .as_ref()
                     .is_some_and(|e| e.representation_url() == current_url);
-            let req_opts = RequestHeaderOptions {
+            let mut req_opts = RequestHeaderOptions {
                 accept_markdown: effective_accept_markdown,
                 stateless_anonymous: cache_eligible,
                 public_only,
+                force_http1: used_http1_fallback,
                 disable_redirects: send_validators,
                 pdf_max_body_bytes,
                 if_none_match: send_validators
@@ -1480,6 +1499,9 @@ pub(super) async fn acquire_page(
             let resp = match primary_res {
                 Ok(resp) => resp,
                 Err(primary_err) => {
+                    if evidence_capture && is_terminal_capture_error(&primary_err) {
+                        return Err(map_acquisition_error(&current_url, primary_err, max_bytes));
+                    }
                     let remaining = http_deadline.saturating_duration_since(Instant::now());
                     if !retried_network
                         && is_retryable_network_error(&primary_err)
@@ -1499,6 +1521,7 @@ pub(super) async fn acquire_page(
                                 "primary transport failed with retryable network error; trying HTTP/1.1 fallback"
                             );
                         }
+                        req_opts.force_http1 = true;
                         let h1_res = match ctx.http1_fallback_client() {
                             Ok(h1_client) => execute_acquisition_get(
                                 ctx,
@@ -1516,6 +1539,9 @@ pub(super) async fn acquire_page(
                         };
                         match h1_res {
                             Ok((h1_strategy, h1_resp)) => {
+                                if evidence_capture {
+                                    reject_probe_challenge(&h1_resp)?;
+                                }
                                 if cfg!(feature = "cronet")
                                     && plan.escalation == EscalationBackend::None
                                     && matches!(h1_resp.status, 403 | 429 | 503)
@@ -1532,7 +1558,7 @@ pub(super) async fn acquire_page(
                                 h1_resp
                             }
                             Err(h1_err) => {
-                                if evidence_capture && h1_err.is::<FetchError>() {
+                                if evidence_capture && is_terminal_capture_error(&h1_err) {
                                     return Err(map_acquisition_error(
                                         &current_url,
                                         h1_err,
@@ -1704,13 +1730,12 @@ pub(super) async fn acquire_page(
                 });
             }
 
-            let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
             let declared_html = matches!(
                 extract::extract_mime(content_type.as_deref()).as_deref(),
                 Some("text/html" | "application/xhtml+xml")
             );
             let sniffed_html = extract::has_positive_html_prefix(&resp.body);
-            let mut is_html = resp.is_html() || sniffed_html;
+            let is_html = resp.is_html() || sniffed_html;
 
             if status == 406 && effective_accept_markdown && !retried_406 {
                 effective_accept_markdown = false;
@@ -1734,96 +1759,107 @@ pub(super) async fn acquire_page(
                 }
             }
 
+            let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
             if status < 400 {
-                if sniffed_html && !declared_html {
-                    is_html = true;
-                    content_type = Some("text/html; charset=utf-8".to_string());
-                } else {
-                    let final_path = url::Url::parse(&final_url)
-                        .map(|u| u.path().to_string())
-                        .unwrap_or_else(|_| parsed.path().to_string());
-                    if extract::is_verified_pdf_payload(
+                let final_path = url::Url::parse(&final_url)
+                    .map(|url| url.path().to_owned())
+                    .unwrap_or_else(|_| parsed.path().to_owned());
+                let verified_pdf = !sniffed_html
+                    && extract::is_verified_pdf_payload(
                         content_type.as_deref(),
                         &final_path,
                         &resp.body,
-                    ) {
-                        let actual_key = if used_http1_fallback {
-                            cache_eligible
-                                .then(|| build_cache_key_for_encoding("gzip, deflate, br"))
-                        } else {
-                            cache_key.clone()
-                        };
-                        let can_store = !evidence_capture
-                            && !retried_406
-                            && can_admit_final_urls(ctx, &final_url, None)
-                            && ctx.page_cache.can_admit_store(
-                                status,
-                                ContentOutcome::Complete,
-                                resp.body.len(),
-                                &cache_evidence,
-                                now_unix_secs(),
-                            );
-                        if !can_store {
-                            evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
-                        }
-                        let acquired_sha256 = verify_acquired_digest(
-                            fresh_digest.unwrap_or_else(|| sha256_hex(&resp.body)),
-                            expected_sha256,
-                        )?;
-                        let pending_pdf_cache = match (actual_key, cache_gen) {
-                            (Some(key_hex), Some(gen)) if can_store && !skip_cache_admit => {
-                                let stale_revision = stale_entry
-                                    .as_ref()
-                                    .filter(|_| cache_key.as_deref() == Some(key_hex.as_str()))
-                                    .map(|entry| entry.revision);
-                                Some(PendingPdfCacheCommit {
-                                    cache_gen: gen,
-                                    key_hex,
-                                    request_url: url_str.to_string(),
-                                    stale_revision,
-                                    evidence: cache_evidence.clone(),
-                                })
-                            }
-                            _ => None,
-                        };
-                        if !evidence_capture {
-                            ctx.site_cache.record(
-                                host,
-                                network_strategy,
-                                start.elapsed().as_millis() as u64,
-                            );
-                        }
-                        return Ok(AcquiredPage {
-                            cache_evidence: Some(cache_evidence),
-                            body: resp.body,
-                            acquired_sha256: Some(acquired_sha256),
-                            final_url,
-                            extract_base_url: None,
-                            status_code: status,
-                            content_type: Some("application/pdf".to_string()),
-                            strategy: network_strategy.to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            escalated: fallback_used,
-                            cached: false,
-                            warning: None,
-                            parsed: None,
-                            axtree_text: None,
-                            imperative_tools: Vec::new(),
-                            capture_meta: Default::default(),
-                            pending_pdf_cache,
-                            navigational_links: Vec::new(),
-                        });
+                    );
+                if evidence_capture && !verified_pdf && resp.body.len() > max_bytes {
+                    return Err(FetchError::ResponseTooLarge {
+                        url: final_url,
+                        limit_bytes: max_bytes,
+                    });
+                }
+                if sniffed_html && !declared_html && !evidence_capture {
+                    content_type = Some(extract::html_content_type(content_type.as_deref()));
+                }
+                if verified_pdf {
+                    let actual_key = if used_http1_fallback {
+                        cache_eligible.then(|| build_cache_key_for_encoding("gzip, deflate, br"))
+                    } else {
+                        cache_key.clone()
+                    };
+                    let can_store = !evidence_capture
+                        && !retried_406
+                        && can_admit_final_urls(ctx, &final_url, None)
+                        && ctx.page_cache.can_admit_store(
+                            status,
+                            ContentOutcome::Complete,
+                            resp.body.len(),
+                            &cache_evidence,
+                            now_unix_secs(),
+                        );
+                    if !can_store {
+                        evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
                     }
-                    if let Some(detected_mime) =
-                        extract::detect_binary_content(content_type.as_deref(), &resp.body)
-                    {
-                        return Err(FetchError::UnsupportedContentType {
-                            url: final_url,
-                            content_type: detected_mime.or(content_type),
-                            byte_count: resp.body.len(),
-                            reason: super::UnsupportedContentReason::BinaryPayload,
-                        });
+                    let acquired_sha256 = verify_acquired_digest(
+                        fresh_digest.unwrap_or_else(|| sha256_hex(&resp.body)),
+                        expected_sha256,
+                    )?;
+                    let pending_pdf_cache = match (actual_key, cache_gen) {
+                        (Some(key_hex), Some(gen)) if can_store && !skip_cache_admit => {
+                            let stale_revision = stale_entry
+                                .as_ref()
+                                .filter(|_| cache_key.as_deref() == Some(key_hex.as_str()))
+                                .map(|entry| entry.revision);
+                            Some(PendingPdfCacheCommit {
+                                cache_gen: gen,
+                                key_hex,
+                                request_url: url_str.to_string(),
+                                stale_revision,
+                                evidence: cache_evidence.clone(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if !evidence_capture {
+                        ctx.site_cache.record(
+                            host,
+                            network_strategy,
+                            start.elapsed().as_millis() as u64,
+                        );
                     }
+                    return Ok(AcquiredPage {
+                        cache_evidence: Some(cache_evidence),
+                        body: resp.body,
+                        acquired_sha256: Some(acquired_sha256),
+                        final_url,
+                        extract_base_url: None,
+                        status_code: status,
+                        content_type: Some("application/pdf".to_string()),
+                        strategy: network_strategy.to_string(),
+                        content_outcome: ContentOutcome::Complete,
+                        escalated: fallback_used,
+                        cached: false,
+                        warning: None,
+                        parsed: None,
+                        axtree_text: None,
+                        imperative_tools: Vec::new(),
+                        capture_meta: Default::default(),
+                        pending_pdf_cache,
+                        navigational_links: Vec::new(),
+                    });
+                }
+                let binary = if evidence_capture {
+                    extract::detect_evidence_binary_content(content_type.as_deref(), &resp.body)
+                } else if !sniffed_html || declared_html {
+                    extract::detect_binary_content(content_type.as_deref(), &resp.body)
+                } else {
+                    None
+                };
+                if let Some(detected_mime) = binary {
+                    return Err(FetchError::UnsupportedContentType {
+                        url: final_url,
+                        content_type: detected_mime.or(content_type),
+                        byte_count: resp.body.len(),
+                        reason: super::UnsupportedContentReason::BinaryPayload,
+                    });
                 }
             }
 
@@ -2025,6 +2061,7 @@ pub(super) async fn acquire_page(
     match classification {
         ResponseClassification::Ok => {
             if effective_accept_markdown
+                && !is_html
                 && status < 400
                 && is_markdown_content_type(content_type.as_deref())
             {
@@ -2927,6 +2964,9 @@ pub(super) fn map_transport_error(
     err: anyhow::Error,
     max_response_bytes: usize,
 ) -> FetchError {
+    if transport_error_kind(&err) == Some(TransportErrorKind::PublicCaptureDisallowed) {
+        return FetchError::InvalidInput(crate::transport::PUBLIC_CAPTURE_DISALLOWED.into());
+    }
     map_backend_error(url, err, max_response_bytes, FetchError::CefUnavailable)
 }
 

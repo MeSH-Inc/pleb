@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::ops::existing_store;
-use super::{CollectionName, EvidenceError, PassageUnit, SnapshotId};
-use crate::extract::focus::{for_each_term, tokenize_terms};
+use super::{CollectionName, EvidenceError, SnapshotId};
+use crate::extract::focus::{bm25_idf, bm25_term_score, for_each_term, tokenize_terms};
 use crate::extract::{ceil_char_boundary, floor_char_boundary};
 
 const SNIPPET_BYTES: usize = 320;
@@ -71,9 +71,8 @@ pub(crate) fn search_evidence_collection_with_access(
     max_bytes: Option<usize>,
     required_access: super::McpAccess,
 ) -> Result<SearchOutput, EvidenceError> {
-    let store = existing_store(state_dir, collection)?;
-    let locked = store.lock_collection(collection)?;
-    locked.manifest().require_access(required_access)?;
+    let store = existing_store(state_dir, collection, required_access)?;
+    let locked = store.lock_collection_with_access(collection, required_access)?;
     if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
         return Err(EvidenceError::InvalidInput(
             "search limit is out of range".into(),
@@ -100,7 +99,7 @@ pub(crate) fn search_evidence_collection_with_access(
         let read = locked.read_snapshot_and_projection(&SnapshotId::parse(id)?, false)?;
         for unit in &read.record.units {
             let passage = &read.projection[unit.byte_start..unit.byte_end];
-            statistics.measure(passage, unit, &term_indices);
+            statistics.measure(passage, &term_indices);
             searched_units += 1;
             total_length += statistics.length;
             for &index in &statistics.matched_terms {
@@ -111,14 +110,11 @@ pub(crate) fn search_evidence_collection_with_access(
 
     let mut total_matches = 0;
     let mut ranked = Vec::<EvidenceSearchHit>::with_capacity(limit);
-    if total_length > 0 {
+    if document_frequencies.iter().any(|&frequency| frequency != 0) {
         let average_length = total_length as f64 / searched_units as f64;
         let inverse_frequencies: Vec<_> = document_frequencies
             .into_iter()
-            .map(|frequency| {
-                let frequency = frequency as f64;
-                (1.0 + (searched_units as f64 - frequency + 0.5) / (frequency + 0.5)).ln()
-            })
+            .map(|frequency| bm25_idf(searched_units, frequency))
             .collect();
         let snippet_bytes = max_bytes.unwrap_or(SNIPPET_BYTES).min(SNIPPET_BYTES);
         for id in snapshots.keys() {
@@ -126,16 +122,19 @@ pub(crate) fn search_evidence_collection_with_access(
             let record = read.record;
             for unit in record.units {
                 let passage = &read.projection[unit.byte_start..unit.byte_end];
-                statistics.measure(passage, &unit, &term_indices);
+                statistics.measure(passage, &term_indices);
                 if statistics.matched_terms.is_empty() {
                     continue;
                 }
                 total_matches += 1;
-                let heading_match = statistics.heading_match
-                    || unit.heading_path.iter().any(|heading| {
-                        tokenize_terms(heading)
-                            .iter()
-                            .any(|term| term_indices.contains_key(term.as_str()))
+                let heading_match = std::iter::once(&unit.heading)
+                    .chain(&unit.heading_path)
+                    .any(|heading| {
+                        tokenize_terms(heading).iter().any(|term| {
+                            term_indices
+                                .get(term.as_str())
+                                .is_some_and(|&index| statistics.frequencies[index] != 0)
+                        })
                     });
                 let score = statistics.score(average_length, &inverse_frequencies, heading_match);
                 let score = (score * 1_000_000.0).round() / 1_000_000.0;
@@ -190,7 +189,6 @@ struct UnitStatistics {
     frequencies: Vec<usize>,
     matched_terms: Vec<usize>,
     first_match: Option<usize>,
-    heading_match: bool,
 }
 
 impl UnitStatistics {
@@ -200,29 +198,20 @@ impl UnitStatistics {
             frequencies: vec![0; term_count],
             matched_terms: Vec::new(),
             first_match: None,
-            heading_match: false,
         }
     }
 
-    fn measure(&mut self, passage: &str, unit: &PassageUnit, term_indices: &BTreeMap<&str, usize>) {
+    fn measure(&mut self, passage: &str, term_indices: &BTreeMap<&str, usize>) {
         for index in self.matched_terms.drain(..) {
             self.frequencies[index] = 0;
         }
         self.length = 0;
         self.first_match = None;
-        self.heading_match = false;
         for_each_term(passage, |offset, term| {
             self.length += 1;
             if let Some(&index) = term_indices.get(term.as_str()) {
                 self.count(index);
                 self.first_match.get_or_insert(offset);
-            }
-        });
-        for_each_term(&unit.heading, |_, term| {
-            self.length += 1;
-            if let Some(&index) = term_indices.get(term.as_str()) {
-                self.count(index);
-                self.heading_match = true;
             }
         });
     }
@@ -235,17 +224,16 @@ impl UnitStatistics {
     }
 
     fn score(&self, average_length: f64, inverse_frequencies: &[f64], heading_match: bool) -> f64 {
-        let saturation = 1.5;
-        let length_weight = 0.75;
-        let normalization = saturation
-            * (1.0 - length_weight + length_weight * self.length as f64 / average_length);
         let mut score: f64 = self
             .matched_terms
             .iter()
             .map(|&index| {
-                let frequency = self.frequencies[index] as f64;
-                inverse_frequencies[index] * frequency * (saturation + 1.0)
-                    / (frequency + normalization)
+                bm25_term_score(
+                    inverse_frequencies[index],
+                    self.frequencies[index],
+                    self.length,
+                    average_length,
+                )
             })
             .sum();
         if heading_match {

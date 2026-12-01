@@ -9,9 +9,7 @@ use std::sync::OnceLock;
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::arguments::{catalog_input_schema, tool_input_schema};
 use crate::evidence::diff::DiffOutput;
-use crate::evidence::ops::{
-    CaptureOutput, DeleteOutput, ImportOutput, InitOutput, ListOutput, ReadOutput,
-};
+use crate::evidence::ops::{CaptureOutput, DeleteOutput, InitOutput, ListOutput, ReadOutput};
 use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
 use crate::mcp::{
@@ -125,7 +123,7 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
             [
                 ("cli_init_json", reference("InitOutput")),
                 ("cli_capture_json", reference("CaptureOutput")),
-                ("cli_import_json", reference("ImportOutput")),
+                ("cli_import_json", reference("CaptureOutput")),
                 ("cli_read_json", reference("ReadOutput")),
                 ("cli_search_json", reference("EvidenceSearchOutput")),
                 ("cli_diff_json", reference("DiffOutput")),
@@ -219,18 +217,18 @@ pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
         SchemaOperation::Evidence => {
             let mut input = tool_input_schema::<EvidenceToolArguments>();
             let properties = input["properties"].as_object_mut().unwrap();
-            // Keep every property's JSON Schema type, action enum, and description in discovery.
+            // Keep every property's JSON Schema type and the action enum in discovery.
             // The standalone contract carries the complete regex patterns, bounds, and action grammar.
             for (name, schema) in properties {
                 let schema = schema.as_object_mut().unwrap();
                 if name == "action" {
-                    schema.retain(|key, _| matches!(key.as_str(), "type" | "enum" | "description"));
+                    schema.retain(|key, _| matches!(key.as_str(), "type" | "enum"));
                 } else {
                     let kind = schema
                         .get("type")
                         .cloned()
                         .unwrap_or_else(|| json!("string"));
-                    schema.retain(|key, _| key == "description");
+                    schema.clear();
                     schema.insert("type".into(), kind);
                 }
             }
@@ -512,8 +510,31 @@ fn output_definitions() -> Value {
     let status_code = json!({"type": "integer", "minimum": 0, "maximum": u16::MAX});
     let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
     let cached = json!({"const": true});
+    let error_kinds = crate::fetch::FetchError::ERROR_KINDS
+        .iter()
+        .chain(crate::evidence::EvidenceError::ERROR_KINDS)
+        .copied()
+        .chain([
+            "auth_error",
+            "context_error",
+            "crawl_error",
+            "daemon_error",
+            "extract_error",
+            "hook_error",
+            "io_error",
+            "map_error",
+            "mcp_error",
+            "runtime_error",
+            "search_error",
+            "serialization_error",
+            "session_error",
+            "setup_error",
+            "skill_error",
+            "status_error",
+        ])
+        .collect::<std::collections::BTreeSet<_>>();
     let error_required = json!({
-        "error": string, "kind": {"type": "string", "examples": ["digest_mismatch"]},
+        "error": string, "kind": {"type": "string", "enum": error_kinds},
         "exit_code": {"type": "integer", "minimum": 1, "maximum": u8::MAX}
     });
     let error_optional = json!({"block_reason": reference("BlockReason")});
@@ -846,7 +867,7 @@ fn evidence_output_definitions() -> Map<String, Value> {
         EvidenceActionKind::Diff,
         "changed_units",
         "omitted_units",
-        None,
+        Some("omitted_line_diff_bytes"),
     );
 
     let mut mcp_delete = evidence_action_output(delete.clone(), EvidenceActionKind::Delete, None);
@@ -856,7 +877,6 @@ fn evidence_output_definitions() -> Map<String, Value> {
     let mut definitions = json!({
         "InitOutput": evidence_output_schema::<InitOutput>(),
         "CaptureOutput": capture,
-        "ImportOutput": evidence_output_schema::<ImportOutput>(),
         "ReadOutput": read,
         "EvidenceSearchOutput": search,
         "DiffOutput": diff,

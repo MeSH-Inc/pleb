@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{CitationLocator, EvidenceError};
-use crate::extract::focus::{block_line_start, is_setext_heading_text, setext_level};
-use crate::extract::markdown::{split_atx_heading, FenceLine, FenceTracker};
+use crate::extract::{floor_char_boundary, focus::heading_boundaries};
 use crate::fetch::{sha256_hex, ProjectionUnitsHint};
 
 pub const MAX_UNITS_PER_SNAPSHOT: usize = 4_096;
+const MAX_HEADING_METADATA_BYTES: usize = 256;
+const MAX_HEADING_PATH_DEPTH: usize = 16;
+const MAX_UNIT_METADATA_BYTES: usize = 2_048;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -109,9 +111,12 @@ pub fn index_projection(
                     UnitKind::OpenApiUnit,
                     span.byte_start,
                 );
-                unit.heading.clone_from(&span.heading);
-                unit.heading_path.push(span.heading.clone());
-                unit.alignment_key.clone_from(&span.alignment_key);
+                unit.heading = heading_label(&span.heading);
+                unit.heading_path.push(unit.heading.clone());
+                unit.alignment_key = bounded_key(
+                    &span.alignment_key,
+                    MAX_UNIT_METADATA_BYTES - 2 * unit.heading.len(),
+                );
                 unit
             })
             .collect(),
@@ -134,45 +139,31 @@ pub fn index_projection(
         unit.unit_sha256 = sha256_hex(content.as_bytes());
         end = unit.byte_start;
     }
-    verify_partition(markdown, &units)?;
+    validate_partition(markdown, &units, false)?;
     Ok(units)
 }
 
 fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
     let mut units = Vec::new();
-    let mut ancestors = Vec::<(u8, &str)>::new();
-    let mut occurrences = BTreeMap::<Vec<String>, u32>::new();
-    let mut fence = FenceTracker::default();
-    let mut start = 0;
-    let mut previous_blank = true;
-    let mut lines = markdown.split_inclusive('\n').peekable();
-    while let Some(raw_line) = lines.next() {
-        let line_start = start;
-        start += raw_line.len();
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        let block = block_line_start(line);
-        let outside = fence.step(block.unwrap_or_default()) == FenceLine::Outside;
-        let follows_blank = std::mem::replace(&mut previous_blank, line.trim().is_empty());
-        let Some(block) = block.filter(|_| outside) else {
-            continue;
-        };
-        let (level, heading) = if let Some((level, _, heading)) = split_atx_heading(block) {
-            let without_hashes = heading.trim_end_matches('#');
-            let heading = if without_hashes.ends_with([' ', '\t']) {
-                without_hashes.trim_end()
-            } else {
-                heading
-            };
-            (level, heading)
-        } else if let Some(level) = lines
-            .peek()
-            .filter(|_| follows_blank && is_setext_heading_text(block))
-            .and_then(|line| setext_level(line.trim_end_matches(['\r', '\n'])))
-        {
-            start += lines.next().expect("peeked Setext underline").len();
-            (level, block.trim_end())
+    let mut ancestors = Vec::<(u8, String, String)>::new();
+    let mut occurrences = BTreeMap::<String, u32>::new();
+    for boundary in heading_boundaries(markdown) {
+        let line_start = boundary.start;
+        let level = boundary.level;
+        let heading = heading_label(boundary.label);
+        let normalized = heading
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let escaped = normalized
+            .replace('%', "%25")
+            .replace('/', "%2f")
+            .replace('#', "%23");
+        let identity = if boundary.label.len() > MAX_HEADING_METADATA_BYTES {
+            format!("{escaped}%{}", sha256_hex(boundary.label.as_bytes()))
         } else {
-            continue;
+            escaped
         };
         if units.is_empty() && line_start != 0 {
             units.push(PassageUnit::start(
@@ -183,37 +174,27 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
         }
         while ancestors
             .last()
-            .is_some_and(|(ancestor, _)| *ancestor >= level)
+            .is_some_and(|(ancestor, _, _)| *ancestor >= level)
         {
             ancestors.pop();
         }
-        ancestors.push((level, heading));
+        ancestors.push((level, heading.clone(), identity));
+        let ancestors = &ancestors[ancestors.len().saturating_sub(MAX_HEADING_PATH_DEPTH)..];
         let heading_path: Vec<_> = ancestors
             .iter()
-            .map(|(_, title)| (*title).to_owned())
+            .map(|(_, title, _)| title.clone())
             .collect();
-        let normalized: Vec<_> = heading_path
+        let path = ancestors
             .iter()
-            .map(|title| {
-                title
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_lowercase()
-            })
-            .collect();
-        let occurrence = occurrences.entry(normalized.clone()).or_default();
-        // Escape the path and occurrence delimiters before joining components.
-        let path = normalized
-            .iter()
-            .map(|title| {
-                title
-                    .replace('%', "%25")
-                    .replace('/', "%2f")
-                    .replace('#', "%23")
-            })
+            .map(|(_, _, identity)| identity.as_str())
             .collect::<Vec<_>>()
             .join("/");
+        let path_budget = MAX_UNIT_METADATA_BYTES
+            - heading.len()
+            - heading_path.iter().map(String::len).sum::<usize>()
+            - 16; // Alignment prefix, separator, and occurrence.
+        let path = bounded_key(&path, path_budget);
+        let occurrence = occurrences.entry(path.clone()).or_default();
         let mut unit = PassageUnit::start(
             CitationLocator::Section(units.len()),
             UnitKind::MarkdownSection,
@@ -222,7 +203,7 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
         unit.alignment_key = format!("h:{path}#{occurrence}");
         unit.occurrence = *occurrence;
         *occurrence += 1;
-        unit.heading = heading.to_owned();
+        unit.heading = heading;
         unit.heading_path = heading_path;
         units.push(unit);
         if units.len() > MAX_UNITS_PER_SNAPSHOT {
@@ -239,11 +220,35 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
     units
 }
 
+fn heading_label(label: &str) -> String {
+    label[..floor_char_boundary(label, MAX_HEADING_METADATA_BYTES)]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn bounded_key(key: &str, maximum: usize) -> String {
+    if key.len() <= maximum {
+        return key.to_owned();
+    }
+    let digest = sha256_hex(key.as_bytes());
+    let end = floor_char_boundary(key, maximum - digest.len() - 1);
+    format!("{}%{digest}", &key[..end])
+}
+
 pub fn unit_index_sha256(units: &[PassageUnit]) -> String {
     sha256_hex(&serde_json::to_vec(units).expect("passage units are JSON serializable"))
 }
 
 pub(super) fn verify_partition(markdown: &str, units: &[PassageUnit]) -> Result<(), EvidenceError> {
+    validate_partition(markdown, units, true)
+}
+
+fn validate_partition(
+    markdown: &str,
+    units: &[PassageUnit],
+    verify_hashes: bool,
+) -> Result<(), EvidenceError> {
     let mut offset = 0;
     let mut locators = BTreeSet::new();
     if units.is_empty() || units.len() > MAX_UNITS_PER_SNAPSHOT {
@@ -258,7 +263,8 @@ pub(super) fn verify_partition(markdown: &str, units: &[PassageUnit]) -> Result<
             || !locators.insert(&unit.locator)
             || !CitationLocator::parse(&unit.locator)
                 .is_ok_and(|locator| locator.to_string() == unit.locator)
-            || content.is_none_or(|text| sha256_hex(text.as_bytes()) != unit.unit_sha256)
+            || content
+                .is_none_or(|text| verify_hashes && sha256_hex(text.as_bytes()) != unit.unit_sha256)
         {
             return Err(EvidenceError::IntegrityMismatch(format!(
                 "invalid passage unit {}",

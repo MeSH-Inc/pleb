@@ -1,15 +1,13 @@
 use std::ffi::{CStr, CString};
-use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{File, Metadata};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::{integrity, EvidenceError};
 
-const DIRECTORY_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-const FILE_FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+use crate::anchored_file::{self, DIRECTORY_FLAGS, PRIVATE_FILE_FLAGS as FILE_FLAGS};
 
 pub(super) struct Directory(File);
 
@@ -19,10 +17,7 @@ pub(super) struct Lock {
 
 impl Directory {
     pub(super) fn open_state(path: &Path) -> Result<Self, EvidenceError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(DIRECTORY_FLAGS)
-            .open(path)
+        let file = anchored_file::open_directory(path)
             .map_err(|error| opening_error(&path.display().to_string(), error))?;
         Self::verify(file, &path.display().to_string())
     }
@@ -84,14 +79,29 @@ impl Directory {
         name: &str,
         exclusive: bool,
     ) -> Result<Option<Lock>, EvidenceError> {
+        self.acquire_lock(name, exclusive, false)
+    }
+
+    pub(super) fn create_lock(&self, name: &str) -> Result<Lock, EvidenceError> {
+        self.acquire_lock(name, true, true)?
+            .ok_or_else(|| integrity(name))
+    }
+
+    fn acquire_lock(
+        &self,
+        name: &str,
+        exclusive: bool,
+        create: bool,
+    ) -> Result<Option<Lock>, EvidenceError> {
         let flags = if exclusive {
-            libc::O_RDWR | libc::O_CREAT
+            libc::O_RDWR
         } else {
             libc::O_RDONLY
         };
-        let file = match self.open_at(name, flags | FILE_FLAGS, 0o600) {
+        let flags = flags | FILE_FLAGS | if create { libc::O_CREAT } else { 0 };
+        let file = match self.open_at(name, flags, 0o600) {
             Ok(file) => file,
-            Err(error) if !exclusive && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(opening_error(name, error)),
         };
         verify_file(&file, name, 0)?;
@@ -107,6 +117,9 @@ impl Directory {
                 result => result?,
             }
             verify_file(&file, name, 0)?;
+            if create {
+                self.sync()?;
+            }
             return Ok(Some(Lock { _file: file }));
         }
     }
@@ -134,14 +147,25 @@ impl Directory {
         name: &str,
         maximum: u64,
     ) -> Result<Option<Vec<u8>>, EvidenceError> {
-        let mut file = match self.open_at(name, libc::O_RDONLY | FILE_FLAGS, 0) {
+        self.read_optional_with_minimum(name, 0, maximum)
+    }
+
+    fn read_optional_with_minimum(
+        &self,
+        name: &str,
+        minimum: u64,
+        maximum: u64,
+    ) -> Result<Option<Vec<u8>>, EvidenceError> {
+        let file = match self.open_at(name, libc::O_RDONLY | FILE_FLAGS, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(opening_error(name, error)),
         };
         let size = verify_file(&file, name, maximum)?;
-        let mut bytes = Vec::new();
-        (&mut file).take(size + 1).read_to_end(&mut bytes)?;
+        if size < minimum {
+            return Err(integrity(name));
+        }
+        let bytes = anchored_file::read_at_most(&file, size + 1)?;
         if bytes.len() as u64 != size || verify_file(&file, name, maximum)? != size {
             return Err(integrity(name));
         }
@@ -150,6 +174,11 @@ impl Directory {
 
     pub(super) fn read_required(&self, name: &str, maximum: u64) -> Result<Vec<u8>, EvidenceError> {
         self.read_optional(name, maximum)?
+            .ok_or_else(|| integrity(name))
+    }
+
+    pub(super) fn read_exact(&self, name: &str, size: u64) -> Result<Vec<u8>, EvidenceError> {
+        self.read_optional_with_minimum(name, size, size)?
             .ok_or_else(|| integrity(name))
     }
 
@@ -277,12 +306,7 @@ impl Directory {
     }
 
     fn open_at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
-        let name = component(name);
-        // SAFETY: name is a NUL-terminated single component and the FD is live.
-        let fd = unsafe { libc::openat(self.fd(), name.as_ptr(), flags, libc::c_uint::from(mode)) };
-        check(fd)?;
-        // SAFETY: successful openat returned a new owned file descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        anchored_file::open_at(&self.0, &component(name), flags, mode)
     }
 }
 
@@ -304,9 +328,8 @@ use libc::__error as errno;
 
 fn verify_file(file: &File, name: &str, maximum: u64) -> Result<u64, EvidenceError> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || !private_mode(&metadata, 0o600)
-        || metadata.nlink() != 1
+    if !anchored_file::is_private_regular_file(&metadata)
+        || metadata.mode() & 0o7777 != 0o600
         || metadata.len() > maximum
     {
         return Err(integrity(name));
@@ -315,8 +338,7 @@ fn verify_file(file: &File, name: &str, maximum: u64) -> Result<u64, EvidenceErr
 }
 
 fn private_mode(metadata: &Metadata, mode: u32) -> bool {
-    // SAFETY: geteuid has no preconditions.
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == mode
+    anchored_file::owned_by_current_user(metadata) && metadata.mode() & 0o7777 == mode
 }
 
 fn component(name: &str) -> CString {

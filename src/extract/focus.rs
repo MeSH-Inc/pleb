@@ -659,75 +659,116 @@ fn join_subblocks(blocks: &[String], chosen: &[usize]) -> String {
 }
 
 fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
-    let (frontmatter, body) = parse_leading_frontmatter(markdown)
-        .map_or(("", markdown), |frontmatter| {
-            markdown.split_at(frontmatter.end_offset)
-        });
-    let mut preamble: Vec<&str> = frontmatter.lines().collect();
+    let mut headings = heading_boundaries(markdown).peekable();
+    let preamble_end = headings
+        .peek()
+        .map_or(markdown.len(), |heading| heading.start);
     let mut sections = Vec::new();
-    let mut heading = None;
-    let mut section_lines = Vec::new();
-    let mut fence = FenceTracker::default();
-    let mut previous_blank = frontmatter.is_empty();
-    let mut lines = body.lines().peekable();
+    while let Some(heading) = headings.next() {
+        let end = headings.peek().map_or(markdown.len(), |next| next.start);
+        let display = if heading.setext {
+            let label = heading
+                .label
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
+            Cow::Owned(format!("{} {label}", "#".repeat(heading.level.into())))
+        } else {
+            Cow::Borrowed(heading.source)
+        };
+        sections.push(SectionBlock {
+            heading: display,
+            level: heading.level,
+            body: section_text(&markdown[heading.end..end]),
+        });
+    }
+    (section_text(&markdown[..preamble_end]), sections)
+}
 
-    while let Some(line) = lines.next() {
-        let start = block_line_start(line);
-        let outside_fence = fence.step(start.unwrap_or("")) == FenceLine::Outside;
-        let next_heading = start.filter(|_| outside_fence).and_then(|start| {
-            if let Some((level, _, _)) = split_atx_heading(start) {
-                return Some((Cow::Borrowed(start), level));
+fn section_text(text: &str) -> String {
+    text.lines()
+        .skip_while(|line| line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
+}
+
+pub(crate) struct HeadingBoundary<'a> {
+    pub start: usize,
+    end: usize,
+    pub level: u8,
+    pub label: &'a str,
+    source: &'a str,
+    setext: bool,
+}
+
+pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
+    let mut offset =
+        parse_leading_frontmatter(markdown).map_or(0, |frontmatter| frontmatter.end_offset);
+    let mut paragraph = None;
+    let mut fence = FenceTracker::default();
+    markdown[offset..]
+        .split_inclusive('\n')
+        .filter_map(move |raw| {
+            let start = offset;
+            offset += raw.len();
+            let line = raw.trim_end_matches(['\r', '\n']);
+            let block = block_line_start(line);
+            if fence.step(block.unwrap_or_default()) != FenceLine::Outside || block.is_none() {
+                paragraph = None;
+                return None;
             }
-            if previous_blank && is_setext_heading_text(start) {
-                if let Some(level) = lines.peek().and_then(|next| setext_level(next)) {
-                    lines.next();
-                    let hashes = if level == 1 { "#" } else { "##" };
-                    return Some((Cow::Owned(format!("{hashes} {}", start.trim_end())), level));
-                }
+            let block = block.expect("unindented line outside fenced code");
+            let atx = split_atx_heading(block)
+                .map(|(level, _, label)| (level, label))
+                .or_else(|| {
+                    is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
+                });
+            if let Some((level, label)) = atx {
+                paragraph = None;
+                let prefix = label.trim_end_matches('#');
+                let label = if prefix.is_empty() || prefix.ends_with([' ', '\t']) {
+                    prefix.trim_end()
+                } else {
+                    label
+                };
+                return Some(HeadingBoundary {
+                    start,
+                    end: offset,
+                    level,
+                    label,
+                    source: block,
+                    setext: false,
+                });
+            }
+            if let Some((level, paragraph_start)) = setext_level(block).zip(paragraph) {
+                paragraph = None;
+                return Some(HeadingBoundary {
+                    start: paragraph_start,
+                    end: offset,
+                    level,
+                    label: markdown[paragraph_start..start].trim(),
+                    source: "",
+                    setext: true,
+                });
+            }
+            if is_setext_heading_text(block) {
+                paragraph.get_or_insert(start);
+            } else {
+                paragraph = None;
             }
             None
-        });
-        previous_blank = line.trim().is_empty();
-
-        if let Some(next_heading) = next_heading {
-            if let Some((heading, level)) = heading.replace(next_heading) {
-                sections.push(section_block(heading, level, &section_lines));
-                section_lines.clear();
-            }
-        } else if heading.is_some() {
-            section_lines.push(line);
-        } else {
-            preamble.push(line);
-        }
-    }
-    if let Some((heading, level)) = heading {
-        sections.push(section_block(heading, level, &section_lines));
-    }
-    (join_section_lines(&preamble), sections)
+        })
 }
 
-fn section_block<'a>(heading: Cow<'a, str>, level: u8, lines: &[&str]) -> SectionBlock<'a> {
-    SectionBlock {
-        heading,
-        level,
-        body: join_section_lines(lines),
-    }
-}
-
-fn join_section_lines(lines: &[&str]) -> String {
-    let start = lines
-        .iter()
-        .position(|line| !line.trim().is_empty())
-        .unwrap_or(lines.len());
-    lines[start..].join("\n").trim_end().to_string()
-}
-
-pub(crate) fn block_line_start(line: &str) -> Option<&str> {
+fn block_line_start(line: &str) -> Option<&str> {
     let start = line.trim_start_matches(' ');
     (line.len() - start.len() <= 3 && !start.starts_with('\t')).then_some(start)
 }
 
-pub(crate) fn setext_level(line: &str) -> Option<u8> {
+fn setext_level(line: &str) -> Option<u8> {
     let underline = block_line_start(line)?.trim_end_matches([' ', '\t']);
     let marker = *underline.as_bytes().first()?;
     let level = match marker {
@@ -741,7 +782,7 @@ pub(crate) fn setext_level(line: &str) -> Option<u8> {
         .then_some(level)
 }
 
-pub(crate) fn is_setext_heading_text(line: &str) -> bool {
+fn is_setext_heading_text(line: &str) -> bool {
     if line.trim().is_empty()
         || line.starts_with(['>', '|', '<'])
         || is_empty_atx_heading(line)
@@ -864,6 +905,24 @@ fn emit_identifier_tokens(raw: &str, mut emit: impl FnMut(String)) {
     }
 }
 
+pub(crate) fn bm25_idf(document_count: usize, document_frequency: usize) -> f64 {
+    let frequency = document_frequency as f64;
+    (1.0 + (document_count as f64 - frequency + 0.5) / (frequency + 0.5)).ln()
+}
+
+pub(crate) fn bm25_term_score(
+    idf: f64,
+    frequency: usize,
+    length: usize,
+    average_length: f64,
+) -> f64 {
+    let (saturation, length_weight) = (1.5, 0.75);
+    let frequency = frequency as f64;
+    let normalization =
+        saturation * (1.0 - length_weight + length_weight * length as f64 / average_length);
+    idf * (frequency * (saturation + 1.0)) / (frequency + normalization)
+}
+
 fn bm25_scores(
     doc_tokens: &[Vec<String>],
     query_terms: &[String],
@@ -882,7 +941,6 @@ fn bm25_scores(
         }
     }
 
-    let (k1, b) = (1.5f64, 0.75f64);
     doc_tokens
         .iter()
         .enumerate()
@@ -891,17 +949,13 @@ fn bm25_scores(
             for t in toks {
                 *tf.entry(t.as_str()).or_insert(0) += 1;
             }
-            let dl = toks.len() as f64;
             let mut score = if idx == 0 { lead_boost } else { 0.0 };
             for q in query_terms {
                 let Some(&f_usize) = tf.get(q.as_str()) else {
                     continue;
                 };
-                let f = f_usize as f64;
-                let df_q = *df.get(q.as_str()).unwrap_or(&0) as f64;
-                let idf = ((n_docs as f64 - df_q + 0.5) / (df_q + 0.5) + 1.0).ln();
-                let denom = f + k1 * (1.0 - b + b * dl / avgdl.max(1.0));
-                let mut term_score = idf * (f * (k1 + 1.0)) / denom.max(1e-9);
+                let idf = bm25_idf(n_docs, df.get(q.as_str()).copied().unwrap_or(0));
+                let mut term_score = bm25_term_score(idf, f_usize, toks.len(), avgdl.max(1.0));
                 if heading_boost_sets.is_some_and(|sets| sets[idx].contains(q.as_str())) {
                     term_score *= 1.6;
                 }

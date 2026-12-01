@@ -255,11 +255,13 @@ impl Engine {
             max_body_bytes,
             None,
             disable_redirects,
+            false,
         )
         .await
     }
 
-    pub async fn get_with_redirects_and_pdf_limit(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn get_with_redirects_and_pdf_limit(
         &self,
         url: &str,
         headers: &[(&str, String)],
@@ -267,6 +269,7 @@ impl Engine {
         max_body_bytes: usize,
         pdf_max_body_bytes: Option<usize>,
         disable_redirects: bool,
+        require_public_capture_headers: bool,
     ) -> Result<CronetResponse> {
         let deadline = tokio::time::Instant::now() + timeout;
         let timeout_err = || {
@@ -288,6 +291,8 @@ impl Engine {
                 active_request: Arc::clone(&active_request),
             };
 
+            let public_capture_veto =
+                require_public_capture_headers.then(|| Arc::new(AtomicBool::new(false)));
             self.start_request(
                 url,
                 headers,
@@ -296,6 +301,7 @@ impl Engine {
                     pdf: pdf_max_body_bytes,
                 },
                 disable_redirects,
+                public_capture_veto.clone(),
                 tx,
                 active_request,
             )?;
@@ -304,6 +310,9 @@ impl Engine {
             drop(guard);
             match outcome {
                 Ok(Ok(Ok(resp))) => return Ok(resp),
+                _ if public_capture_veto.is_some_and(|veto| veto.load(Ordering::SeqCst)) => {
+                    return Err(super::public_capture_disallowed().into());
+                }
                 Ok(Ok(Err(err))) => {
                     let remaining_after =
                         deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -335,12 +344,14 @@ impl Engine {
         unreachable!("attempt loop always returns within two attempts")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_request(
         &self,
         url: &str,
         headers: &[(&str, String)],
         limits: super::BodySizeLimits,
         disable_redirects: bool,
+        public_capture_veto: Option<Arc<AtomicBool>>,
         tx: oneshot::Sender<Result<CronetResponse>>,
         active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
     ) -> Result<()> {
@@ -363,6 +374,7 @@ impl Engine {
             limits,
             effective_max_body_bytes: std::sync::atomic::AtomicUsize::new(limits.base),
             disable_redirects,
+            public_capture_veto,
             overflowed: AtomicBool::new(false),
             read_failed: AtomicBool::new(false),
             had_set_cookie_any_hop: AtomicBool::new(false),
@@ -571,6 +583,7 @@ struct RequestState {
     limits: super::BodySizeLimits,
     effective_max_body_bytes: std::sync::atomic::AtomicUsize,
     disable_redirects: bool,
+    public_capture_veto: Option<Arc<AtomicBool>>,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
     had_set_cookie_any_hop: AtomicBool,
@@ -717,6 +730,16 @@ unsafe extern "C" fn executor_execute(
     ffi::Cronet_Runnable_Destroy(command);
 }
 
+fn record_public_capture_veto(state: &RequestState, evidence: &super::HttpCacheEvidence) -> bool {
+    state.public_capture_veto.as_ref().is_some_and(|veto| {
+        let disallowed = crate::policy::page_cache::is_hop_evidence_disqualifying(evidence);
+        if disallowed {
+            veto.store(true, Ordering::SeqCst);
+        }
+        disallowed
+    })
+}
+
 unsafe extern "C" fn on_redirect_received(
     callback: ffi::Cronet_UrlRequestCallbackPtr,
     request: ffi::Cronet_UrlRequestPtr,
@@ -725,6 +748,10 @@ unsafe extern "C" fn on_redirect_received(
 ) {
     with_state(callback, |state| {
         let hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
+        if record_public_capture_veto(state, &hop_headers.cache_evidence) {
+            cancel_state_request(state);
+            return;
+        }
         if hop_headers.cache_evidence.had_set_cookie_any_hop {
             state.had_set_cookie_any_hop.store(true, Ordering::SeqCst);
         }
@@ -798,6 +825,12 @@ unsafe extern "C" fn on_response_started(
             *lock_unpoisoned(&state.final_url) = final_url;
         }
         let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
+        if record_public_capture_veto(state, &parsed_headers.cache_evidence)
+            && !matches!(code, 403 | 503)
+        {
+            cancel_state_request(state);
+            return;
+        }
         let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let eff_limit = super::effective_response_body_limit(
             state.limits,

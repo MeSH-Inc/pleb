@@ -2136,6 +2136,28 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     let context = EvidenceSession::context(&state, false);
     let mut session = EvidenceSession::start(context.clone(), "2025-06-18").await;
 
+    use std::os::fd::AsRawFd;
+    let hidden_lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(state.path().join("evidence/.locks/hidden.lock"))
+        .unwrap();
+    // SAFETY: the open file owns the FD through the exclusive lock.
+    assert_eq!(
+        unsafe { libc::flock(hidden_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let hidden_manifest = state.path().join("evidence/hidden/manifest.json");
+    std::fs::write(hidden_manifest, b"corrupt private manifest").unwrap();
+
+    // Close the private lock from an OS thread if a regression blocks the RPC.
+    let (release, closed) = std::sync::mpsc::channel();
+    let lock_holder = std::thread::spawn(move || {
+        let signaled = closed
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .is_ok();
+        drop(hidden_lock);
+        signaled
+    });
     let result = session.output(json!({"action": "list"})).await;
     let collections = result["structuredContent"]["collections"]
         .as_array()
@@ -2146,6 +2168,11 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
             .map(|summary| summary["collection"].as_str().unwrap())
             .collect::<Vec<_>>(),
         ["reader", "writer"]
+    );
+    release.send(()).unwrap();
+    assert!(
+        lock_holder.join().unwrap(),
+        "MCP list waited for a private collection lock"
     );
     assert!(!result.to_string().contains("hidden"));
 
@@ -2164,6 +2191,44 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     ] {
         session.error(arguments, "evidence_access_denied", 1).await;
     }
+
+    let absent_citation = format!("cite:absent/{}#doc", hidden.snapshot_id);
+    for (hidden_args, absent_args) in [
+        (
+            json!({"action": "list", "collection": "hidden"}),
+            json!({"action": "list", "collection": "absent"}),
+        ),
+        (
+            json!({"action": "read", "citation": hidden.citation}),
+            json!({"action": "read", "citation": absent_citation}),
+        ),
+        (
+            json!({"action": "search", "collection": "hidden", "query": "latency"}),
+            json!({"action": "search", "collection": "absent", "query": "latency"}),
+        ),
+        (
+            json!({"action": "diff", "left": hidden.citation, "right": reader.citation}),
+            json!({"action": "diff", "left": absent_citation, "right": reader.citation}),
+        ),
+        (
+            json!({"action": "diff", "left": reader.citation, "right": hidden.citation}),
+            json!({"action": "diff", "left": reader.citation, "right": absent_citation}),
+        ),
+        (
+            json!({"action": "delete", "collection": "hidden", "snapshot_id": hidden.snapshot_id}),
+            json!({"action": "delete", "collection": "absent", "snapshot_id": hidden.snapshot_id}),
+        ),
+        (
+            json!({"action": "capture", "collection": "hidden", "url": local_url}),
+            json!({"action": "capture", "collection": "absent", "url": local_url}),
+        ),
+    ] {
+        assert_eq!(
+            session.call(hidden_args).await,
+            session.call(absent_args).await
+        );
+    }
+    assert!(!state.path().join("evidence/.locks/absent.lock").exists());
 
     assert_eq!(
         session
@@ -2229,35 +2294,45 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
     let state = TempStateDir::new();
     let origin = spawn_mcp_test_origin().await;
     let url = format!("{origin}/doc");
-    ops::init_collection(
-        state.path(),
-        &"writer".parse().unwrap(),
-        1_000_000,
-        4,
-        McpAccess::ReadWrite,
-    )
-    .unwrap();
+    for name in ["writer", "secondary"] {
+        ops::init_collection(
+            state.path(),
+            &name.parse().unwrap(),
+            1_000_000,
+            4,
+            McpAccess::ReadWrite,
+        )
+        .unwrap();
+    }
     let mut session =
         EvidenceSession::start(EvidenceSession::context(&state, true), "2025-06-18").await;
     session.error(json!({"action": "capture", "collection": "writer", "url": url, "max_collection_bytes": 900_000}), "invalid_input", 1).await;
-    session.error(json!({"action": "capture", "collection": "rejected", "url": url, "expected_sha256": "0".repeat(64)}), "digest_mismatch", 1).await;
-    assert!(!state.path().join("evidence/rejected").exists());
+    session.error(json!({"action": "capture", "collection": "writer", "url": url, "expected_sha256": "0".repeat(64)}), "digest_mismatch", 1).await;
+    session
+        .error(
+            json!({"action": "capture", "collection": "uncreated", "url": url}),
+            "evidence_access_denied",
+            1,
+        )
+        .await;
+    assert!(!state.path().join("evidence/uncreated").exists());
+    assert!(!state.path().join("evidence/.locks/uncreated.lock").exists());
 
     let capture = |collection| json!({"action": "capture", "collection": collection, "url": url});
     let first = session.output(capture("writer")).await;
     let second = session.output(capture("writer")).await;
-    let automatic = session.output(capture("automatic")).await;
+    let secondary = session.output(capture("secondary")).await;
     let first = &first["structuredContent"];
     let second = &second["structuredContent"];
-    let automatic = &automatic["structuredContent"];
+    let secondary = &secondary["structuredContent"];
 
     let output = session
-        .output(json!({"action": "list", "collection": "automatic"}))
+        .output(json!({"action": "list", "collection": "secondary"}))
         .await;
     assert_eq!(output["structuredContent"]["mcp_access"], "read_write");
     assert_eq!(
         output["structuredContent"]["snapshots"][0]["snapshot_id"],
-        automatic["snapshot_id"]
+        secondary["snapshot_id"]
     );
     let result = session
         .output(json!({"action": "search", "collection": "writer", "query": "guide"}))
@@ -2295,7 +2370,7 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
         assert_eq!(output["passage_changed"], false);
         assert!(output.get(details).is_some());
     }
-    for (collection, snapshot, remaining) in [("writer", first, 1), ("automatic", automatic, 0)] {
+    for (collection, snapshot, remaining) in [("writer", first, 1), ("secondary", secondary, 0)] {
         let result = session.output(json!({"action": "delete", "collection": collection, "snapshot_id": snapshot["snapshot_id"]})).await;
         let output = &result["structuredContent"];
         assert_eq!(output["deleted_all"], false);

@@ -317,7 +317,10 @@ fn manifest_budgets_and_deduplicated_blob_garbage_collection() {
                 .sum::<u64>()
     );
     assert_eq!(fs::read_dir(path.join("blobs")).unwrap().count(), 1);
-    assert_eq!(store.list_collections().unwrap(), vec![manifest.clone()]);
+    assert_eq!(
+        store.list_collections().unwrap(),
+        vec![super::ops::CollectionSummary::from(&manifest)]
+    );
     assert_eq!(
         store
             .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 2, McpAccess::None)
@@ -352,7 +355,7 @@ fn manifest_budgets_and_deduplicated_blob_garbage_collection() {
         store
             .read_citation(&handle(&name, &first), true)
             .unwrap()
-            .passage,
+            .passage(),
         projection.document.content
     );
     store.delete_snapshot(&name, &first.snapshot_id).unwrap();
@@ -366,7 +369,7 @@ fn manifest_budgets_and_deduplicated_blob_garbage_collection() {
         store
             .read_citation(&handle(&name, &second), true)
             .unwrap()
-            .passage,
+            .passage(),
         projection.document.content
     );
     store.delete_snapshot(&name, &second.snapshot_id).unwrap();
@@ -612,4 +615,118 @@ fn recovery_verifies_all_members_before_collecting_orphans() {
     assert!(orphans.iter().all(|entry| !entry.exists()));
     assert_eq!(repaired.total_bytes, original_total);
     assert!(store.read_citation(&handle(&name, &record), true).is_ok());
+}
+
+#[test]
+fn long_markdown_headings_produce_bounded_readable_citation_metadata() {
+    let state = StateDirectory::new();
+    let (store, collection, _) = initialize(&state, 2);
+    let mut markdown = format!("# {}\n", "é".repeat(32 * 1024));
+    for index in 0..1_000 {
+        use std::fmt::Write;
+        writeln!(markdown, "## Section {index}\n\nContents.\n").unwrap();
+    }
+    let projection = document(&markdown);
+    let record = store
+        .commit_snapshot(
+            &collection,
+            local_snapshot(markdown.as_bytes(), &projection),
+        )
+        .unwrap();
+    assert_eq!(record.units.len(), 1_001);
+    assert_eq!(
+        record.projected_sha256,
+        crate::fetch::sha256_hex(markdown.as_bytes())
+    );
+    for unit in &record.units {
+        assert!(unit.heading.len() <= 256);
+        assert!(unit.heading_path.len() <= 16);
+        assert!(
+            unit.heading.len()
+                + unit.heading_path.iter().map(String::len).sum::<usize>()
+                + unit.alignment_key.len()
+                <= 2_048
+        );
+        assert_eq!(
+            unit.unit_sha256,
+            crate::fetch::sha256_hex(&markdown.as_bytes()[unit.byte_start..unit.byte_end])
+        );
+    }
+
+    for locator in [CitationLocator::Section(0), CitationLocator::Section(1_000)] {
+        let citation = CitationHandle {
+            collection: collection.clone(),
+            snapshot_id: record.snapshot_id.clone(),
+            locator,
+            slice: None,
+        };
+        let read = ops::read_evidence_citation(state.path(), &citation, 0, Some(32), true).unwrap();
+        let result = crate::mcp::fit_structured_evidence_read_for_test(read).unwrap();
+        let metadata = &result["structuredContent"];
+        assert_eq!(metadata["citation"], citation.to_string());
+        assert!(serde_json::to_vec(metadata).unwrap().len() <= 65_536);
+    }
+}
+
+#[test]
+fn index_preserves_setext_boundaries_and_empty_atx_headings() {
+    let markdown =
+        "# First\nSetext\ncontinuation\n======\n#\n\n    # Code\n\n```\n## Fenced\n```\n";
+    let units = index_projection(markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(
+        units
+            .iter()
+            .map(|unit| unit.heading.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Setext continuation", ""]
+    );
+    assert_eq!(
+        &markdown[units[1].byte_start..units[1].byte_end],
+        "Setext\ncontinuation\n======\n"
+    );
+    assert!(markdown[units[2].byte_start..].starts_with("#\n"));
+}
+
+#[test]
+fn retry_finishes_retired_collection_delete_and_hides_its_exposure() {
+    let state = StateDirectory::new();
+    let store = EvidenceStore::new(state.path()).unwrap();
+    let name = CollectionName::parse("retired").unwrap();
+    store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 4, McpAccess::ReadWrite)
+        .unwrap();
+    let evidence = state.path().join("evidence");
+    let retired = evidence.join(".tmp-delete-retired");
+    fs::rename(evidence.join("retired"), &retired).unwrap();
+    assert!(matches!(
+        ops::list_evidence_with_access(state.path(), None, McpAccess::ReadOnly).unwrap(),
+        ops::ListOutput::Collections { collections } if collections.is_empty()
+    ));
+    store.delete_collection(&name).unwrap();
+    assert!(!retired.exists());
+    assert_eq!(
+        fs::read(evidence.join(".locks/_mcp_exposed.json")).unwrap(),
+        b"{}"
+    );
+    assert!(evidence.join(".locks/retired.lock").exists());
+}
+
+#[test]
+fn commit_rejects_a_record_that_exceeds_the_cumulative_json_limit() {
+    let state = StateDirectory::new();
+    let (store, collection, _) = initialize(&state, 2);
+    let markdown = format!("# {}\ncontent\n", "\x01".repeat(256)).repeat(1_500);
+    let projection = document(&markdown);
+    let error = store
+        .commit_snapshot(
+            &collection,
+            local_snapshot(markdown.as_bytes(), &projection),
+        )
+        .unwrap_err();
+    assert!(matches!(error, EvidenceError::BudgetExceeded(_)));
+    assert!(store
+        .list_snapshots(&collection)
+        .unwrap()
+        .snapshots
+        .is_empty());
 }

@@ -284,6 +284,26 @@ A regular Markdown document on stdin.
         "incomplete_document",
     );
 
+    let mapping =
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapType 2 def\n\
+        1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+        1 beginbfchar\n<58> <2066>\nendbfchar\nendcmap\n\
+        CMapName currentdict /CMap defineresource pop\nend\nend\n";
+    let concealed_pdf = common::build_text_pdf(&["X"], Some(mapping));
+    let path = write_input(state, "concealed.pdf", &concealed_pdf);
+    error(
+        import_file(state, "rejected", &path, &[]),
+        1,
+        "incomplete_document",
+    );
+
+    let mixed_pdf = common::build_text_pdf(&["X", "Visible second page"], Some(mapping));
+    let path = write_input(state, "mixed.pdf", &mixed_pdf);
+    let mixed = success(import_file(state, "imports", &path, &[]));
+    let projected = success(evidence(state, &["read", string(&mixed, "citation")]));
+    assert!(!string(&projected, "content").contains("## Page 1"));
+    assert!(string(&projected, "content").contains("## Page 2"));
+
     for (collection, access) in [("shared-read", "read-only"), ("shared-write", "read-write")] {
         success(evidence(
             state,
@@ -588,6 +608,7 @@ async fn offline_reextract_reproduces_html_mirror_forge_openapi_and_pdf() {
         (
             OPEN_API,
             ProjectionRecipe::StructuredData {
+                base_url: None,
                 content_type: Some("application/json".into()),
             },
             "application/json",
@@ -679,6 +700,7 @@ struct Origin {
     requests: Arc<Mutex<Vec<(String, String)>>>,
     routes: Arc<Mutex<BTreeMap<String, Response>>>,
     paused_replies: Arc<Mutex<BTreeMap<String, PausedReply>>>,
+    first_replies: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -689,6 +711,8 @@ impl Origin {
         let routes = Arc::new(Mutex::new(BTreeMap::<String, Response>::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let paused_replies = Arc::new(Mutex::new(BTreeMap::<String, PausedReply>::new()));
+        let first_replies = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let server_first_replies = Arc::clone(&first_replies);
         let server_paused_replies = Arc::clone(&paused_replies);
         let server_routes = Arc::clone(&routes);
         let server_requests = Arc::clone(&requests);
@@ -697,6 +721,7 @@ impl Origin {
                 let routes = Arc::clone(&server_routes);
                 let requests = Arc::clone(&server_requests);
                 let paused_replies = Arc::clone(&server_paused_replies);
+                let first_replies = Arc::clone(&server_first_replies);
                 tokio::spawn(async move {
                     let mut socket = BufReader::new(socket);
                     let mut request = String::new();
@@ -711,6 +736,11 @@ impl Origin {
                     }
                     let path = request.split_whitespace().nth(1).unwrap().to_owned();
                     requests.lock().unwrap().push((path.clone(), request));
+                    let first = first_replies.lock().unwrap().remove(&path);
+                    if let Some(first) = first {
+                        socket.write_all(&first).await.unwrap();
+                        return;
+                    }
                     let paused = paused_replies.lock().unwrap().remove(&path);
                     if let Some(paused) = paused {
                         let _ = paused.requested.send(());
@@ -753,6 +783,7 @@ impl Origin {
             requests,
             routes,
             paused_replies,
+            first_replies,
             task,
         }
     }
@@ -892,6 +923,91 @@ async fn localhost_golden_replay_survives_session_clear_and_origin_shutdown() {
         read["integrity"],
         json!({"record_verified":true, "projection_verified":true, "unit_verified":true, "blob_verified":true})
     );
+}
+
+#[tokio::test]
+async fn localhost_capture_never_retries_disallowed_headers_after_a_short_body() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    let collection = "audit".parse().unwrap();
+    for status in ["200 OK", "503 Service Unavailable"] {
+        let path = format!("/short-{}", &status[..3]);
+        origin.serve(&path, Response::html(HTML, ""));
+        origin.first_replies.lock().unwrap().insert(
+            path.clone(),
+            format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nSet-Cookie: sid=1\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort").into_bytes(),
+        );
+        let error = capture_public_snapshot(
+            &context,
+            &collection,
+            &origin.url(&path),
+            None,
+            None,
+            McpAccess::None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), "invalid_input", "{error}");
+        assert_eq!(
+            error.to_string(),
+            "response hop lacks complete anonymous public cache evidence",
+        );
+        assert_eq!(
+            origin
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(requested, _)| requested == &path)
+                .count(),
+            1,
+        );
+        assert!(!state.path().join("evidence").exists());
+    }
+}
+
+#[test]
+fn offline_evidence_read_reports_invalid_citation_in_json() {
+    let state = TempStateDir::new();
+    error(
+        evidence(
+            state.path(),
+            &["read", "cite:audit/ev_0123456789abcdef#doc@2..1"],
+        ),
+        1,
+        "invalid_citation",
+    );
+}
+
+#[test]
+fn offline_import_refuses_symlinked_parent_and_late_binary_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let state = TempStateDir::new();
+    let real = state.path().canonicalize().unwrap();
+    let path = write_input(&real, "manual.md", b"# Manual\n\nImported text.");
+    let parent_alias = real.join("alias");
+    symlink(&real, &parent_alias).unwrap();
+    error(
+        command(state.path())
+            .args(["evidence", "import", "audit"])
+            .arg(parent_alias.join(path.file_name().unwrap()))
+            .output()
+            .unwrap(),
+        1,
+        "invalid_input",
+    );
+
+    let mut late_binary = vec![b'a'; 9000];
+    late_binary.push(0);
+    let path = write_input(&real, "binary.md", &late_binary);
+    error(
+        import_file(state.path(), "audit", &path, &[]),
+        5,
+        "unsupported_content_type",
+    );
+    assert!(!state.path().join("evidence").exists());
 }
 
 #[tokio::test]

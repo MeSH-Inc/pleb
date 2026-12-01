@@ -382,18 +382,27 @@ schema = json.loads(sys.argv[1])
 assert "mcp_structured" in schema["outputs"], schema
 PY
 
+EVIDENCE_SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema evidence)"
+python3 - "$EVIDENCE_SCHEMA_OUT" <<'PYTHON'
+import json, sys
+schema = json.loads(sys.argv[1])
+assert "mcp_structured" in schema["outputs"], schema
+assert "cli_read_json" in schema["outputs"], schema
+PYTHON
+
 MCP_OUT="$(
     printf '%s\n' \
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
+        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"list"}}}' \
     | "$PLEB_BIN" mcp
 )"
 python3 - "$MCP_OUT" "$EXPECTED_VERSION" <<'PY'
 import json, sys
 lines = [json.loads(line) for line in sys.argv[1].splitlines() if line.strip()]
 expected_ver = sys.argv[2]
-assert len(lines) == 3, f"expected 3 JSON-RPC responses, got {len(lines)}: {lines}"
+assert len(lines) == 4, f"expected 4 JSON-RPC responses, got {len(lines)}: {lines}"
 init_res = lines[0]["result"]
 assert init_res["protocolVersion"] == "2025-06-18", init_res
 assert init_res["serverInfo"]["name"] == "pleb", init_res
@@ -406,6 +415,9 @@ assert catalog_bytes < 9216, f"MCP tool catalog is {catalog_bytes} bytes"
 extract = lines[2]["result"]
 assert extract["structuredContent"]["content_outcome"] == "complete", extract
 assert extract["content"][0]["text"].strip(), extract
+evidence = lines[3]["result"]
+assert evidence["isError"] is False, evidence
+assert evidence["structuredContent"] == {"action": "list", "collections": []}, evidence
 PY
 
 echo "PASS: ${ARCHIVE_NAME} passed all release smoke checks."

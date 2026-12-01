@@ -91,7 +91,8 @@ impl EvidenceImportArguments {
 
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EvidenceReadArguments {
-    pub citation: CitationHandle,
+    #[schemars(with = "CitationHandle")]
+    pub citation: String,
     /// Maximum bytes returned from the cited passage.
     #[arg(long)]
     pub max_bytes: Option<ByteCount>,

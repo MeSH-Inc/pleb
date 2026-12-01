@@ -2,6 +2,7 @@ mod directory;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use self::directory::{Directory, Lock};
 use super::citation::valid_digest;
 use super::index::verify_partition;
+use super::ops::CollectionSummary;
 use super::{
     current_extractor_version, index_projection, unit_index_sha256, CanonicalExtractOptions,
     CitationHandle, CollectionName, EvidenceError, IntegrityReport, McpAccess, OriginKind,
@@ -25,9 +27,15 @@ pub const MAX_SNAPSHOTS: usize = 16_384;
 const SCHEMA_VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const REGISTRY_LOCK: &str = "_registry.lock";
-// The serialized entries are smaller than their billed records. Reserve space
-// for the manifest header independently of the collection's data budget.
-const MAX_MANIFEST_BYTES: u64 = MAX_TOTAL_BYTES + 1024;
+const MCP_EXPOSURE_INDEX: &str = "_mcp_exposed.json";
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RECORD_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+type ExposureIndex = BTreeMap<CollectionName, McpAccess>;
+
+pub(super) fn collection_access_denied() -> EvidenceError {
+    EvidenceError::AccessDenied("collection is not accessible over MCP".into())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSnapshotEntry {
@@ -53,16 +61,7 @@ pub struct CollectionManifest {
 
 impl CollectionManifest {
     pub(super) fn require_access(&self, required: McpAccess) -> Result<(), EvidenceError> {
-        let permitted = match required {
-            McpAccess::None => true,
-            McpAccess::ReadOnly => self.mcp_access != McpAccess::None,
-            McpAccess::ReadWrite => self.mcp_access == McpAccess::ReadWrite,
-        };
-        if permitted {
-            Ok(())
-        } else {
-            Err(EvidenceError::AccessDenied(self.collection.to_string()))
-        }
+        require_access(self.mcp_access, required)
     }
 
     pub(super) fn empty(
@@ -88,6 +87,15 @@ impl CollectionManifest {
             snapshots: BTreeMap::new(),
         })
     }
+}
+
+fn require_access(actual: McpAccess, required: McpAccess) -> Result<(), EvidenceError> {
+    let permitted = match required {
+        McpAccess::None => true,
+        McpAccess::ReadOnly => actual != McpAccess::None,
+        McpAccess::ReadWrite => actual == McpAccess::ReadWrite,
+    };
+    permitted.then_some(()).ok_or_else(collection_access_denied)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,24 +138,32 @@ pub struct CommitSnapshot<'input> {
 }
 
 impl<'input> CommitSnapshot<'input> {
-    pub fn public_http(
+    pub(super) fn public_http(
         acquired: &'input AcquiredRepresentation,
         projected: &'input ProjectedRepresentation,
-    ) -> Self {
-        Self {
-            origin_kind: OriginKind::PublicHttp,
-            requested_url: Some(&acquired.requested_url),
-            final_url: Some(&acquired.final_url),
-            representation_url: acquired.representation_url.as_deref(),
-            status_code: Some(acquired.status_code),
-            content_type: acquired.content_type.as_deref(),
-            strategy: &acquired.strategy,
-            raw_bytes: &acquired.raw_bytes,
-            recipe: &acquired.recipe,
-            projected,
-        }
+    ) -> (Self, &'input str) {
+        (
+            Self {
+                origin_kind: OriginKind::PublicHttp,
+                requested_url: Some(&acquired.requested_url),
+                final_url: Some(&acquired.final_url),
+                representation_url: acquired.representation_url.as_deref(),
+                status_code: Some(acquired.status_code),
+                content_type: acquired.content_type.as_deref(),
+                strategy: &acquired.strategy,
+                raw_bytes: &acquired.raw_bytes,
+                recipe: &acquired.recipe,
+                projected,
+            },
+            &acquired.acquired_sha256,
+        )
     }
-    fn record(&self, name: &CollectionName) -> Result<SnapshotRecord, EvidenceError> {
+
+    fn record(
+        &self,
+        name: &CollectionName,
+        admitted_digest: Option<&str>,
+    ) -> Result<SnapshotRecord, EvidenceError> {
         let params = self;
         if params.projected.content_outcome != ContentOutcome::Complete {
             return Err(EvidenceError::IncompleteDocument(
@@ -161,6 +177,19 @@ impl<'input> CommitSnapshot<'input> {
         }
         let projection = &params.projected.document.content;
         let units = index_projection(projection, &params.projected.units_hint)?;
+        // Count escaped JSON bytes from borrowed fields and the bounded index
+        // before allocating owned provenance or a serialized record buffer.
+        validate_record_size(&(
+            params.requested_url,
+            params.final_url,
+            params.representation_url,
+            params.content_type,
+            params.strategy,
+            &params.projected.document.title,
+            &params.projected.document.warning,
+            params.recipe,
+            &units,
+        ))?;
         Ok(SnapshotRecord {
             snapshot_id: SnapshotId::derive(b""),
             collection: name.clone(),
@@ -177,7 +206,8 @@ impl<'input> CommitSnapshot<'input> {
             strategy: params.strategy.to_owned(),
             content_outcome: params.projected.content_outcome,
             warning: params.projected.document.warning.clone(),
-            acquired_sha256: sha256_hex(params.raw_bytes),
+            acquired_sha256: admitted_digest
+                .map_or_else(|| sha256_hex(params.raw_bytes), str::to_owned),
             source_bytes: params.raw_bytes.len() as u64,
             projected_sha256: sha256_hex(projection.as_bytes()),
             projected_bytes: projection.len() as u64,
@@ -201,10 +231,16 @@ pub struct SnapshotRead {
 #[derive(Debug)]
 pub struct CitationRead {
     pub record: SnapshotRecord,
-    pub passage: String,
+    projection: String,
     pub unit: Option<PassageUnit>,
     pub byte_range: std::ops::Range<usize>,
     pub integrity: IntegrityReport,
+}
+
+impl CitationRead {
+    pub fn passage(&self) -> &str {
+        &self.projection[self.byte_range.clone()]
+    }
 }
 
 pub struct EvidenceStore {
@@ -226,11 +262,36 @@ impl EvidenceStore {
         let state = Directory::open_state(state_dir)?;
         let directory = state.open_or_create("evidence")?;
         let locks = directory.open_or_create(".locks")?;
-        Ok(Self { directory, locks })
+        let store = Self { directory, locks };
+        let _registry = store.locks.create_lock(REGISTRY_LOCK)?;
+        store.ensure_exposure_index()?;
+        Ok(store)
+    }
+
+    fn ensure_exposure_index(&self) -> Result<(), EvidenceError> {
+        if self.read_exposure_index()?.is_none() {
+            let mut exposed = ExposureIndex::new();
+            for name in collection_names(&self.directory)? {
+                let collection = self.lock_collection(&name)?;
+                let access = collection.manifest.mcp_access;
+                if access != McpAccess::None {
+                    exposed.insert(name, access);
+                }
+            }
+            self.write_exposure_index(&exposed)?;
+        }
+        Ok(())
     }
 
     /// Open only an already initialized store, without creating directories or lock files.
     pub fn open_existing(state_dir: &Path) -> Result<Option<Self>, EvidenceError> {
+        Self::open_existing_with_access(state_dir, McpAccess::None)
+    }
+
+    pub(super) fn open_existing_with_access(
+        state_dir: &Path,
+        required: McpAccess,
+    ) -> Result<Option<Self>, EvidenceError> {
         let state = match Directory::open_state(state_dir) {
             Ok(state) => state,
             Err(EvidenceError::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -243,10 +304,79 @@ impl EvidenceStore {
         };
         let locks = match directory.open_optional(".locks")? {
             Some(locks) => locks,
+            None if required != McpAccess::None => return Ok(None),
             None if collection_names(&directory)?.is_empty() => return Ok(None),
-            None => directory.open_required(".locks")?,
+            None => return Err(integrity(".locks")),
         };
         Ok(Some(Self { directory, locks }))
+    }
+
+    fn read_exposure_index(&self) -> Result<Option<ExposureIndex>, EvidenceError> {
+        let Some(bytes) = self
+            .locks
+            .read_optional(MCP_EXPOSURE_INDEX, MAX_MANIFEST_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let exposed: ExposureIndex = decode_json(&bytes, MCP_EXPOSURE_INDEX)?;
+        if exposed.values().any(|access| *access == McpAccess::None) {
+            return Err(integrity(MCP_EXPOSURE_INDEX));
+        }
+        Ok(Some(exposed))
+    }
+
+    fn write_exposure_index(&self, index: &ExposureIndex) -> Result<(), EvidenceError> {
+        let encoded = json_bytes(index)?;
+        if encoded.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(EvidenceError::BudgetExceeded(
+                "MCP exposure index byte limit".into(),
+            ));
+        }
+        self.locks.replace(MCP_EXPOSURE_INDEX, &encoded)
+    }
+
+    // The caller holds the exclusive registry lock.
+    fn set_exposure(&self, name: &CollectionName, access: McpAccess) -> Result<(), EvidenceError> {
+        let mut index = self
+            .read_exposure_index()?
+            .ok_or_else(|| integrity(MCP_EXPOSURE_INDEX))?;
+        let previous = if access == McpAccess::None {
+            index.remove(name)
+        } else {
+            index.insert(name.clone(), access)
+        };
+        if previous.unwrap_or_default() != access {
+            self.write_exposure_index(&index)?;
+        }
+        Ok(())
+    }
+
+    fn authorize_collections(
+        &self,
+        names: &[&CollectionName],
+        required: McpAccess,
+    ) -> Result<Option<Lock>, EvidenceError> {
+        if required == McpAccess::None {
+            return Ok(None);
+        }
+        let registry = self
+            .locks
+            .lock_optional(REGISTRY_LOCK, false)?
+            .ok_or_else(collection_access_denied)?;
+        let index = self
+            .read_exposure_index()?
+            .ok_or_else(collection_access_denied)?;
+        for name in names {
+            require_access(index.get(*name).copied().unwrap_or_default(), required)?;
+        }
+        // A crash between registry replacement and publication, or after a
+        // delete rename, can leave a registry entry without a collection.
+        for name in names {
+            if !self.directory.exists(name.as_str())? {
+                return Err(collection_access_denied());
+            }
+        }
+        Ok(Some(registry))
     }
 
     pub fn init_collection(
@@ -269,8 +399,8 @@ impl EvidenceStore {
     ) -> Result<(CollectionManifest, bool), EvidenceError> {
         let manifest = CollectionManifest::empty(name, max_total_bytes, max_snapshots, mcp_access)?;
         let _registry = self.locks.lock(REGISTRY_LOCK, true)?;
-        let lock = self.collection_lock(name, true)?;
         if let Some(directory) = self.directory.open_optional(name.as_str())? {
+            let lock = self.collection_lock(name, true)?;
             let mut collection = LockedCollection::open(directory, name, lock)?;
             if collection.manifest.max_total_bytes != max_total_bytes
                 || collection.manifest.max_snapshots != max_snapshots
@@ -288,9 +418,10 @@ impl EvidenceStore {
             }
             return Ok((collection.manifest, false));
         }
+        let _lock = self.create_collection_lock(name)?;
         let (directory, _, _) = self.prepare_collection(name)?;
-        directory.replace(MANIFEST, &json_bytes(&manifest)?)?;
-        self.publish_collection(name)?;
+        directory.replace(MANIFEST, &encode_manifest(&manifest)?)?;
+        self.publish_collection(&manifest)?;
         Ok((manifest, true))
     }
 
@@ -306,7 +437,11 @@ impl EvidenceStore {
         Ok((directory, blobs, snapshots))
     }
 
-    fn publish_collection(&self, name: &CollectionName) -> Result<(), EvidenceError> {
+    fn publish_collection(&self, manifest: &CollectionManifest) -> Result<(), EvidenceError> {
+        let name = &manifest.collection;
+        // Record exposure before publishing the directory. The registry lock
+        // covers both steps; readers ignore interrupted publications.
+        self.set_exposure(name, manifest.mcp_access)?;
         self.directory
             .rename(&retired_name(name, "init"), name.as_str())
     }
@@ -316,6 +451,32 @@ impl EvidenceStore {
         name: &CollectionName,
     ) -> Result<LockedCollection, EvidenceError> {
         self.open_collection(name, false)
+    }
+
+    pub(super) fn lock_collection_with_access(
+        &self,
+        name: &CollectionName,
+        required: McpAccess,
+    ) -> Result<LockedCollection, EvidenceError> {
+        let _registry = self.authorize_collections(&[name], required)?;
+        let collection = self.lock_collection(name)?;
+        collection.manifest.require_access(required)?;
+        Ok(collection)
+    }
+
+    pub(super) fn lock_two_collections_with_access(
+        &self,
+        first: &CollectionName,
+        second: &CollectionName,
+        required: McpAccess,
+    ) -> Result<(LockedCollection, Option<LockedCollection>), EvidenceError> {
+        let _registry = self.authorize_collections(&[first, second], required)?;
+        let (earlier, later) = self.lock_two_collections(first, second)?;
+        earlier.manifest.require_access(required)?;
+        if let Some(later) = &later {
+            later.manifest.require_access(required)?;
+        }
+        Ok((earlier, later))
     }
 
     /// Return the collections in lexicographic order. Equal names share one guard.
@@ -341,13 +502,16 @@ impl EvidenceStore {
         name: &CollectionName,
         params: CommitSnapshot<'_>,
     ) -> Result<SnapshotRecord, EvidenceError> {
-        let record = params.record(name)?;
-        self.commit(params, record, None, |_| Ok(()))
+        let record = params.record(name, None)?;
+        self.commit(params, record, None, McpAccess::None, |_| Ok(()))
     }
 
     pub(super) fn open_writable(state_dir: &Path) -> Result<Self, EvidenceError> {
-        crate::context::ensure_private_dir(state_dir)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        match std::fs::DirBuilder::new().mode(0o700).create(state_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
         Self::new(state_dir)
     }
 
@@ -355,16 +519,23 @@ impl EvidenceStore {
         state_dir: &Path,
         initial: CollectionManifest,
         params: CommitSnapshot<'_>,
+        admitted_digest: Option<&str>,
+        required_access: McpAccess,
         check_existing: impl FnOnce(&CollectionManifest) -> Result<(), EvidenceError>,
         preflight: impl FnOnce(&SnapshotRecord) -> Result<(), EvidenceError>,
     ) -> Result<SnapshotRecord, EvidenceError> {
-        let record = params.record(&initial.collection)?;
+        let record = params.record(&initial.collection, admitted_digest)?;
         // The provisional ID and every committed ID have identical wire lengths.
         preflight(&record)?;
+        if required_access != McpAccess::None {
+            return Self::open_existing_with_access(state_dir, required_access)?
+                .ok_or_else(collection_access_denied)?
+                .commit(params, record, None, required_access, check_existing);
+        }
         // A rejected first write must not leave a registry or collection lock file.
         // The provisional ID has the same encoded length as every committed ID.
         let initial_bytes =
-            record.source_bytes + record.projected_bytes + json_bytes(&record)?.len() as u64;
+            record.source_bytes + record.projected_bytes + encode_record(&record)?.len() as u64;
         if initial_bytes > initial.max_total_bytes {
             let existing = Self::open_existing(state_dir)?;
             let present = match &existing {
@@ -381,7 +552,13 @@ impl EvidenceStore {
                 ));
             }
         }
-        Self::open_writable(state_dir)?.commit(params, record, Some(initial), check_existing)
+        Self::open_writable(state_dir)?.commit(
+            params,
+            record,
+            Some(initial),
+            required_access,
+            check_existing,
+        )
     }
 
     fn commit(
@@ -389,6 +566,7 @@ impl EvidenceStore {
         params: CommitSnapshot<'_>,
         record: SnapshotRecord,
         initial: Option<CollectionManifest>,
+        required_access: McpAccess,
         check_existing: impl FnOnce(&CollectionManifest) -> Result<(), EvidenceError>,
     ) -> Result<SnapshotRecord, EvidenceError> {
         let name = &record.collection;
@@ -396,10 +574,25 @@ impl EvidenceStore {
             .as_ref()
             .map(|_| self.locks.lock(REGISTRY_LOCK, true))
             .transpose()?;
-        let lock = self.collection_lock(name, true)?;
-        if let Some(directory) = self.directory.open_optional(name.as_str())? {
+        let access = self.authorize_collections(&[name], required_access)?;
+        let directory = if initial.is_some() {
+            self.directory.open_optional(name.as_str())?
+        } else {
+            None
+        };
+        let mut existing = match directory {
+            Some(directory) => Some(LockedCollection::open(
+                directory,
+                name,
+                self.collection_lock(name, true)?,
+            )?),
+            None if initial.is_none() => Some(self.open_collection(name, true)?),
+            None => None,
+        };
+        drop(access);
+        if let Some(collection) = &mut existing {
             drop(registry);
-            let mut collection = LockedCollection::open(directory, name, lock)?;
+            collection.manifest.require_access(required_access)?;
             check_existing(&collection.manifest)?;
             let verified = collection.verify_membership()?;
             let directories = (
@@ -415,7 +608,8 @@ impl EvidenceStore {
                 record,
             )
         } else {
-            let mut manifest = initial.ok_or_else(|| EvidenceError::NotFound(name.to_string()))?;
+            let mut manifest = initial.expect("a new collection has an initial manifest");
+            let _lock = self.create_collection_lock(name)?;
             self.commit_to(
                 &mut manifest,
                 VerifiedMembership::default(),
@@ -478,7 +672,7 @@ impl EvidenceStore {
                 break;
             }
         }
-        let encoded = json_bytes(&record)?;
+        let encoded = encode_record(&record)?;
         let blob_is_new = !verified.blob_sizes.contains_key(&record.acquired_sha256);
         let bytes_on_disk = encoded.len() as u64 + record.projected_bytes;
         let total_bytes = verified
@@ -531,7 +725,7 @@ impl EvidenceStore {
         snapshots.sync()?;
         directory.replace(MANIFEST, &encoded_manifest)?;
         if directories.is_none() {
-            self.publish_collection(name)?;
+            self.publish_collection(manifest)?;
         }
         Ok(record)
     }
@@ -563,19 +757,37 @@ impl EvidenceStore {
         self.lock_collection(name)?.read_verified_blob(digest)
     }
 
-    pub fn list_collections(&self) -> Result<Vec<CollectionManifest>, EvidenceError> {
-        let _registry = match self.locks.lock_optional(REGISTRY_LOCK, false)? {
-            Some(lock) => lock,
-            None if collection_names(&self.directory)?.is_empty() => return Ok(Vec::new()),
-            None => self.locks.lock(REGISTRY_LOCK, false)?,
+    pub fn list_collections(&self) -> Result<Vec<CollectionSummary>, EvidenceError> {
+        self.list_collections_with_access(McpAccess::None)
+    }
+
+    pub(super) fn list_collections_with_access(
+        &self,
+        required: McpAccess,
+    ) -> Result<Vec<CollectionSummary>, EvidenceError> {
+        let registry = self.locks.lock_optional(REGISTRY_LOCK, false)?;
+        let names = if required == McpAccess::None {
+            collection_names(&self.directory)?
+        } else if registry.is_some() {
+            self.read_exposure_index()?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, access)| require_access(*access, required).is_ok())
+                .map(|(name, _)| name)
+                .collect()
+        } else {
+            Vec::new()
         };
-        collection_names(&self.directory)?
-            .iter()
-            .map(|name| {
-                self.lock_collection(name)
-                    .map(|collection| collection.manifest)
-            })
-            .collect()
+        let mut summaries = Vec::with_capacity(names.len());
+        for name in names {
+            if required != McpAccess::None && !self.directory.exists(name.as_str())? {
+                continue;
+            }
+            let collection = self.lock_collection(&name)?;
+            collection.manifest.require_access(required)?;
+            summaries.push(CollectionSummary::from(&collection.manifest));
+        }
+        Ok(summaries)
     }
 
     pub fn list_snapshots(
@@ -599,7 +811,9 @@ impl EvidenceStore {
         snapshot_id: &SnapshotId,
         required_access: McpAccess,
     ) -> Result<CollectionManifest, EvidenceError> {
+        let registry = self.authorize_collections(&[name], required_access)?;
         let mut collection = self.open_collection(name, true)?;
+        drop(registry);
         collection.manifest.require_access(required_access)?;
         let verified = collection.verify_membership()?;
         collection.collect_orphans(&verified.blob_sizes)?;
@@ -633,13 +847,26 @@ impl EvidenceStore {
     }
 
     pub fn delete_collection(&self, name: &CollectionName) -> Result<(), EvidenceError> {
+        // Initialize the exposure index before mutating an older store.
         let _registry = self.locks.lock(REGISTRY_LOCK, true)?;
-        let collection = self.open_collection(name, true)?;
+        self.ensure_exposure_index()?;
+        let collection = match self.open_collection(name, true) {
+            Ok(collection) => collection,
+            Err(EvidenceError::NotFound(_))
+                if self.directory.exists(&retired_name(name, "delete"))? =>
+            {
+                let _lock = self.collection_lock(name, true)?;
+                self.set_exposure(name, McpAccess::None)?;
+                return self.clear_retired_collection(name, "delete");
+            }
+            Err(error) => return Err(error),
+        };
         let verified = collection.verify_membership()?;
         collection.collect_orphans(&verified.blob_sizes)?;
         self.clear_retired_collection(name, "delete")?;
         self.directory
             .rename(name.as_str(), &retired_name(name, "delete"))?;
+        self.set_exposure(name, McpAccess::None)?;
         self.clear_retired_collection(name, "delete")
     }
 
@@ -651,19 +878,19 @@ impl EvidenceStore {
         self.locks.lock(&format!("{name}.lock"), exclusive)
     }
 
+    fn create_collection_lock(&self, name: &CollectionName) -> Result<Lock, EvidenceError> {
+        self.locks.create_lock(&format!("{name}.lock"))
+    }
+
     fn open_collection(
         &self,
         name: &CollectionName,
         exclusive: bool,
     ) -> Result<LockedCollection, EvidenceError> {
-        let lock_name = format!("{name}.lock");
-        let lock = match self.locks.lock_optional(&lock_name, exclusive)? {
-            Some(lock) => lock,
-            None if !self.directory.exists(name.as_str())? => {
-                return Err(EvidenceError::NotFound(name.to_string()));
-            }
-            None => self.locks.lock(&lock_name, exclusive)?,
-        };
+        if !self.directory.exists(name.as_str())? {
+            return Err(EvidenceError::NotFound(name.to_string()));
+        }
+        let lock = self.collection_lock(name, exclusive)?;
         let directory = self
             .directory
             .open_optional(name.as_str())?
@@ -762,7 +989,7 @@ impl LockedCollection {
         let (range, unit) = handle.resolve_range(&read.projection, &read.record.units)?;
         Ok(CitationRead {
             unit: unit.cloned(),
-            passage: read.projection[range.clone()].to_owned(),
+            projection: read.projection,
             byte_range: range,
             record: read.record,
             integrity: read.integrity,
@@ -816,9 +1043,10 @@ impl LockedCollection {
         entry: &ManifestSnapshotEntry,
     ) -> Result<SnapshotRecord, EvidenceError> {
         let record_name = record_filename(snapshot_id);
-        let encoded = self
-            .snapshots
-            .read_required(&record_name, entry.bytes_on_disk)?;
+        let encoded = self.snapshots.read_required(
+            &record_name,
+            entry.bytes_on_disk.min(MAX_RECORD_JSON_BYTES as u64),
+        )?;
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
         }
@@ -868,11 +1096,24 @@ impl LockedCollection {
         Ok(bytes)
     }
 
-    fn verify_blob(&self, digest: &str, size: u64) -> Result<(), EvidenceError> {
-        if self.read_blob(digest, size)?.len() as u64 != size {
-            return Err(integrity(&blob_filename(digest)));
+    pub(super) fn read_snapshot_blob(
+        &self,
+        record: &SnapshotRecord,
+    ) -> Result<Vec<u8>, EvidenceError> {
+        self.read_exact_blob(&record.acquired_sha256, record.source_bytes)
+    }
+
+    fn read_exact_blob(&self, digest: &str, size: u64) -> Result<Vec<u8>, EvidenceError> {
+        let filename = blob_filename(digest);
+        let bytes = self.blobs.read_exact(&filename, size)?;
+        if sha256_hex(&bytes) != digest {
+            return Err(integrity(&filename));
         }
-        Ok(())
+        Ok(bytes)
+    }
+
+    fn verify_blob(&self, digest: &str, size: u64) -> Result<(), EvidenceError> {
+        self.read_exact_blob(digest, size).map(drop)
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {
@@ -943,6 +1184,55 @@ fn collect_orphans(
                 .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains_key(digest))
     })?;
     directory.remove_matching(|name| name.starts_with(".tmp-"))
+}
+
+fn record_size_error(error: serde_json::Error) -> EvidenceError {
+    if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+        EvidenceError::BudgetExceeded("snapshot record byte limit".into())
+    } else {
+        io::Error::other(error).into()
+    }
+}
+
+struct RecordWriter {
+    remaining: usize,
+    bytes: Option<Vec<u8>>,
+}
+
+impl io::Write for RecordWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::FileTooLarge, "snapshot record byte limit")
+        })?;
+        if let Some(output) = &mut self.bytes {
+            output.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_record_size(variable_fields: &impl Serialize) -> Result<(), EvidenceError> {
+    // Reserve room for the field names, fixed-size identifiers, digests,
+    // timestamps, byte counts, and canonical extraction options.
+    const RECORD_OVERHEAD: usize = 2_048;
+    let mut writer = RecordWriter {
+        remaining: MAX_RECORD_JSON_BYTES - RECORD_OVERHEAD,
+        bytes: None,
+    };
+    serde_json::to_writer(&mut writer, variable_fields).map_err(record_size_error)
+}
+
+fn encode_record(record: &SnapshotRecord) -> Result<Vec<u8>, EvidenceError> {
+    let mut writer = RecordWriter {
+        remaining: MAX_RECORD_JSON_BYTES,
+        bytes: Some(Vec::new()),
+    };
+    serde_json::to_writer(&mut writer, record).map_err(record_size_error)?;
+    Ok(writer.bytes.expect("record encoder collects bytes"))
 }
 
 fn encode_manifest(manifest: &CollectionManifest) -> Result<Vec<u8>, EvidenceError> {

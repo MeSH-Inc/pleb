@@ -478,6 +478,7 @@ async fn handle_connection(
                 stateless_anonymous,
                 public_only: false,
                 pdf_max_body_bytes,
+                ..Default::default()
             };
             let get_fut =
                 slot.client

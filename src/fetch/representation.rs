@@ -34,6 +34,8 @@ pub enum ProjectionRecipe {
     Pdf,
     StructuredData {
         content_type: Option<String>,
+        #[serde(default)]
+        base_url: Option<String>,
     },
     PlainText {
         content_type: Option<String>,
@@ -50,6 +52,7 @@ pub struct AcquiredRepresentation {
     pub status_code: u16,
     pub content_type: Option<String>,
     pub strategy: String,
+    pub content_outcome: ContentOutcome,
     pub cache_evidence: HttpCacheEvidence,
     pub recipe: ProjectionRecipe,
     pub navigational_links: super::NavigationLinks,
@@ -81,7 +84,7 @@ pub struct ProjectedRepresentation {
 pub(super) fn require_public_hop(evidence: &HttpCacheEvidence) -> Result<(), FetchError> {
     if crate::policy::page_cache::is_hop_evidence_disqualifying(evidence) {
         return Err(FetchError::InvalidInput(
-            "response hop lacks complete anonymous public cache evidence".into(),
+            crate::transport::PUBLIC_CAPTURE_DISALLOWED.into(),
         ));
     }
     Ok(())
@@ -257,10 +260,8 @@ pub async fn project_representation_offline(
             let mime = if extract::is_html_content_type(content_type) {
                 content_type
             } else {
-                inferred = content_type
-                    .and_then(|mime| mime.split_once(';'))
-                    .map(|(_, parameters)| format!("text/html;{parameters}"));
-                Some(inferred.as_deref().unwrap_or("text/html"))
+                inferred = extract::html_content_type(content_type);
+                Some(inferred.as_str())
             };
             extract::extract_document_bytes_draft(
                 raw_bytes,
@@ -280,8 +281,16 @@ pub async fn project_representation_offline(
             let url = base(base_url.as_deref())?;
             markdown_draft(raw_bytes, content_type, &url, &url, options)?
         }
-        ProjectionRecipe::StructuredData { content_type: mime }
-        | ProjectionRecipe::PlainText { content_type: mime } => {
+        ProjectionRecipe::StructuredData {
+            content_type: mime,
+            base_url,
+        } => extract::extract_document_bytes_draft(
+            raw_bytes,
+            &base(base_url.as_deref())?,
+            mime.as_deref().or(content_type).or(Some("text/plain")),
+            options,
+        )?,
+        ProjectionRecipe::PlainText { content_type: mime } => {
             extract::extract_document_bytes_draft(
                 raw_bytes,
                 &base(None)?,
@@ -374,7 +383,7 @@ pub(super) fn network_recipe(
     strategy: &str,
     content_type: Option<&str>,
 ) -> ProjectionRecipe {
-    if strategy == "markdown_mirror" {
+    if strategy == "markdown_mirror" && !extract::has_positive_html_prefix(body) {
         return ProjectionRecipe::MarkdownMirror {
             html_final_url: final_url.to_string(),
             mirror_url: representation_url.unwrap_or(final_url.as_str()).to_owned(),
@@ -392,11 +401,11 @@ pub(crate) fn document_recipe(
     let mime = extract::extract_mime(content_type);
     if extract::is_verified_pdf_payload(content_type, format_url.path(), body) {
         ProjectionRecipe::Pdf
-    } else if crate::policy::is_markdown_content_type(content_type) {
-        ProjectionRecipe::NegotiatedMarkdown { base_url }
-    } else if extract::is_html_content_type(content_type) || extract::has_positive_html_prefix(body)
+    } else if extract::has_positive_html_prefix(body) || extract::is_html_content_type(content_type)
     {
         ProjectionRecipe::Html { base_url }
+    } else if crate::policy::is_markdown_content_type(content_type) {
+        ProjectionRecipe::NegotiatedMarkdown { base_url }
     } else {
         let data = extract::effective_data_format(mime.as_deref(), format_url);
         let inferred_mime = match (mime.as_deref(), data) {
@@ -427,7 +436,10 @@ pub(crate) fn document_recipe(
                 )
             )
         {
-            ProjectionRecipe::StructuredData { content_type }
+            ProjectionRecipe::StructuredData {
+                content_type,
+                base_url,
+            }
         } else {
             ProjectionRecipe::PlainText { content_type }
         }
@@ -649,7 +661,7 @@ mod tests {
             }, Some("text/plain"), "https://example.net/mirror/part.md"),
             (markdown.as_bytes(), ProjectionRecipe::NegotiatedMarkdown { base_url: Some(url.into()) },
                 Some("text/markdown"), "https://example.com/folder/part.md"),
-            (schema, ProjectionRecipe::StructuredData { content_type: Some("application/json".into()) },
+            (schema, ProjectionRecipe::StructuredData { content_type: Some("application/json".into()), base_url: Some(url.into()) },
                 Some("application/json"), "GET /pets"),
             (b"\xef\xbb\xbfcaf\xc3\xa9", ProjectionRecipe::PlainText { content_type: Some("text/plain".into()) },
                 Some("text/plain"), "café"),
@@ -728,7 +740,8 @@ mod tests {
                         "index",
                         "unresolved_paths",
                         "op:GET /pets",
-                        "schemas"
+                        "schemas",
+                        "schema:Pet"
                     ]
                 );
                 assert!(units.iter().all(|unit| unit.kind == UnitKind::OpenApiUnit));
@@ -739,6 +752,22 @@ mod tests {
                 );
             }
         }
+        let feed = br#"<rss version="2.0"><channel><title>Manual</title>
+            <item><title>Chapter</title><link>chapter.html</link><description>Read this.</description></item>
+            </channel></rss>"#;
+        let base = super::super::parse_http_url(url).unwrap();
+        let mime = Some("application/rss+xml");
+        let recipe = document_recipe(feed, &base, Some(url.into()), mime);
+        let serialized = serde_json::to_string(&recipe).unwrap();
+        let recorded = serde_json::from_str::<ProjectionRecipe>(&serialized).unwrap();
+        let projected = project_representation(&ctx, feed, &recorded, mime, &options)
+            .await
+            .unwrap();
+        assert!(projected
+            .document
+            .content
+            .contains("https://example.com/folder/chapter.html"));
+
         let shell = project_representation(
             &ctx,
             b"<html><body><div id='root'></div><script src='/app.js'></script></body></html>",
