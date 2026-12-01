@@ -1185,7 +1185,7 @@ async fn fetch_navigated_with_links(
         options.source
     };
 
-    if options.applies_rewrites() && effective_source_mode != SourceMode::Literal {
+    if effective_source_mode != SourceMode::Literal {
         if let Some(candidate) = resolve_raw_source_candidate(&effective) {
             let mut discovered_links_with_titles = Vec::new();
             if let Some(output) = try_fetch_raw_source(
