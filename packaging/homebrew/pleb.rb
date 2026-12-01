@@ -5,28 +5,28 @@
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
-  version "0.7.0"
+  version "0.7.1"
   license "MIT"
   head "https://github.com/MeSH-Inc/pleb.git", branch: "main"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v0.7.0/pleb-v0.7.0-aarch64-apple-darwin.tar.gz"
-      sha256 "61f67ec4b68dc7d30270ba4755ee11dd0939f0ff8dc6f5e11f8fd03cee705560"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v0.7.1/pleb-v0.7.1-aarch64-apple-darwin.tar.gz"
+      sha256 "e15ddf68aaa1e8b275e3c385693a906d49267f543365b366ab90633d82314e87"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.7.0.tar.gz"
-      sha256 "b69e948cbe7e5d0774b14a8592c5dfbac9bad58cdb8f03973ef7b13fa3f294a0"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.7.1.tar.gz"
+      sha256 "4d2a97d2c6687ab7d4c3329461a166904b96fc2914f9666b6c758226d8bc2a0c"
       depends_on "rust" => :build
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/MeSH-Inc/pleb/releases/download/v0.7.0/pleb-v0.7.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "2371c0d9bf0840c78ffa6746d679d60488ece994bd123f92aceac26099d51926"
+      url "https://github.com/MeSH-Inc/pleb/releases/download/v0.7.1/pleb-v0.7.1-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "6140ff26684936151553945a11de7f82a891cf5b425bec243b53a3f287af4dd7"
     else
-      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.7.0.tar.gz"
-      sha256 "b69e948cbe7e5d0774b14a8592c5dfbac9bad58cdb8f03973ef7b13fa3f294a0"
+      url "https://github.com/MeSH-Inc/pleb/archive/refs/tags/v0.7.1.tar.gz"
+      sha256 "4d2a97d2c6687ab7d4c3329461a166904b96fc2914f9666b6c758226d8bc2a0c"
       depends_on "rust" => :build
     end
   end
