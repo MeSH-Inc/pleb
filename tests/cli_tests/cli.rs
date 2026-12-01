@@ -1071,7 +1071,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "page-cache/",
         "image_only_document",
         "pleb_extract",
-        "max_chars_per_url",
+        "max_bytes",
         "NDJSON",
     ] {
         assert!(
@@ -1128,7 +1128,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "page_cache",
         "image_only_document",
         "pleb_extract",
-        "max_chars_per_url",
+        "max_bytes",
         "NDJSON",
     ] {
         assert!(
@@ -1137,6 +1137,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         );
     }
     let retired_docs_and_skill = [
+        "max_chars_per_url",
         "--meta-only",
         "--no-cef-daemon",
         "--cef-idle-timeout",
@@ -1261,7 +1262,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
         "page-cache/",
         "image_only_document",
         "pleb_extract",
-        "max_chars_per_url",
+        "max_bytes",
         "NDJSON",
     ] {
         assert!(

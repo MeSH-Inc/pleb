@@ -546,7 +546,6 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
     for (key, value) in [
         ("url", json!(url)),
         ("urls", json!([url])),
-        ("no_navigate", json!(false)),
         ("offset", json!(0)),
         ("section", json!("A")),
         ("sections", json!(["A"])),

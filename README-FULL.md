@@ -691,7 +691,7 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 ```bash
 pleb setup                  # Register `pleb mcp`, Claude Code WebFetch hook (--hooks redirect|fallback|none, default redirect), and skill (--target, --scope, --skip-skill, --remove, --dry-run)
 pleb hook claude-webfetch  # Claude Code WebFetch hook adapter (--mode redirect|fallback)
-pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls or requests + max_chars_per_url + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_status; recoverable >4 MiB frames)
+pleb mcp                    # Run stdio JSON-RPC 2.0 MCP server (pleb_fetch [single/no_navigate/batch urls or requests + per-item max_bytes + no_cache], pleb_search, pleb_crawl, pleb_map, pleb_extract [inline content or confined artifact_path], pleb_status; recoverable >4 MiB frames)
 pleb status                 # Binary, Cronet, CEF, daemon, page cache, state dir, search providers (--json supported)
 pleb daemon status          # Transport daemon status (--json supported)
 pleb daemon stop            # Stop the running transport daemon (--json supported)
@@ -707,7 +707,7 @@ MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on 
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
 ---
 

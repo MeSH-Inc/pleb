@@ -12,7 +12,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::arguments::extract::ExtractArguments;
-use crate::arguments::fetch::{BatchItemArguments, FetchArguments, FetchPlan};
+use crate::arguments::fetch::{
+    public_batch_exclusions, BatchItemArguments, FetchArguments, FetchPlan,
+};
 use crate::arguments::{
     parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString, Surface, ValidationContext,
 };
@@ -29,15 +31,17 @@ use crate::fetch::{
 use crate::policy::{ResourcePolicy, RobotsPolicy};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
-    BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
-    MAX_MCP_INLINE_EXTRACT_BYTES, REQUESTS_EXCLUDED_OPTIONS,
+    MAX_MCP_BATCH_URLS, MAX_MCP_INLINE_EXTRACT_BYTES,
 };
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider, MAX_SEARCH_LIMIT};
 use crate::transport::cef;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
-const DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL: usize = 12_000;
+/// Content byte budget of a public batch item without `max_bytes`.
+const DEFAULT_MCP_BATCH_ITEM_BYTES: usize = 12_000;
+/// Content bytes a public batch delivers across all items.
+const MAX_MCP_BATCH_CONTENT_BYTES: usize = 120_000;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;
@@ -484,6 +488,13 @@ fn invalid_arguments(surface: Surface) -> impl Fn(ArgumentError) -> RpcError {
     move |error| RpcError::invalid_params(error.render(surface))
 }
 
+/// Content byte budget of one of `item_count` public batch items.
+fn batch_item_max_bytes(requested: Option<usize>, item_count: usize) -> usize {
+    requested
+        .unwrap_or(DEFAULT_MCP_BATCH_ITEM_BYTES)
+        .min(MAX_MCP_BATCH_CONTENT_BYTES / item_count)
+}
+
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
     budget: WireBudget<'_>,
@@ -493,7 +504,6 @@ async fn call_fetch(
     let target: FetchTargetArguments = parse_group(args).map_err(&invalid)?;
     let arguments = FetchArguments::from_map(args).map_err(&invalid)?;
     let context = ValidationContext::new(&ctx.config);
-    let max_chars_per_url = opt_positive_usize(args, "max_chars_per_url")?;
 
     let batch_parameter = match (target.urls.is_empty(), target.requests.is_empty()) {
         (true, true) => None,
@@ -521,21 +531,30 @@ async fn call_fetch(
                 "'{batch_parameter}' accepts at most {MAX_MCP_BATCH_URLS} items"
             )));
         }
-        for key in BATCH_FORBIDDEN_OPTIONS {
-            if args.contains_key(*key) {
-                return Err(RpcError::invalid_params(format!(
-                    "MCP public batch forbids '{key}'"
-                )));
-            }
+        if let Some(key) = public_batch_exclusions()
+            .into_iter()
+            .find(|key| args.contains_key(key))
+        {
+            return Err(RpcError::invalid_params(format!(
+                "MCP public batch forbids '{key}'"
+            )));
         }
         let format = arguments.document.format;
+        let item_count = target.urls.len().max(target.requests.len());
+        let budgeted = |mut plan: FetchPlan| {
+            plan.options.extract.max_bytes = Some(batch_item_max_bytes(
+                plan.options.extract.max_bytes,
+                item_count,
+            ));
+            plan
+        };
         let requests = if target.requests.is_empty() {
             if args.contains_key("expected_sha256") {
                 return Err(RpcError::invalid_params(
                     "'expected_sha256' cannot be combined with 'urls'; use 'requests' for per-item digests",
                 ));
             }
-            let plan = arguments.validate(&context).map_err(&invalid)?;
+            let plan = budgeted(arguments.validate(&context).map_err(&invalid)?);
             target
                 .urls
                 .iter()
@@ -551,12 +570,15 @@ async fn call_fetch(
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            for key in REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS) {
-                if args.contains_key(*key) {
-                    return Err(RpcError::invalid_params(format!(
-                        "'requests' cannot be combined with top-level '{key}'"
-                    )));
-                }
+            // A shared offset would slice items whose own selection forbids it.
+            if let Some(key) = BatchItemArguments::override_names()
+                .into_iter()
+                .chain(["offset".to_owned()])
+                .find(|key| args.contains_key(key))
+            {
+                return Err(RpcError::invalid_params(format!(
+                    "'requests' cannot be combined with top-level '{key}'"
+                )));
             }
             target
                 .requests
@@ -564,10 +586,13 @@ async fn call_fetch(
                 .enumerate()
                 .map(|(index, item)| {
                     let item = BatchItemArguments::from_value(index, item).map_err(&invalid)?;
-                    let plan = item
-                        .fetch_arguments(&arguments)
-                        .validate(&context)
-                        .map_err(|error| invalid(error.within(&format!("requests[{index}]"))))?;
+                    let plan = budgeted(
+                        item.fetch_arguments(&arguments)
+                            .validate(&context)
+                            .map_err(|error| {
+                                invalid(error.within(&format!("requests[{index}]")))
+                            })?,
+                    );
                     Ok(PublicFetchRequest::with_url_parameter(
                         ctx,
                         item.target.url.as_str(),
@@ -579,12 +604,7 @@ async fn call_fetch(
                 .collect::<std::result::Result<Vec<_>, RpcError>>()?
         };
 
-        let item_count = requests.len();
         preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
-
-        let per_url_char_cap = max_chars_per_url
-            .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
-            .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
 
         let ceilings: Vec<_> = requests.iter().map(PublicFetchRequest::max_bytes).collect();
         let mut results = fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
@@ -593,12 +613,7 @@ async fn call_fetch(
             .into_iter()
             .map(|(index, item)| (item, ceilings[index]))
             .collect();
-        return format_mcp_batch_output(
-            budget,
-            ordered,
-            per_url_char_cap,
-            format == OutputFormat::Markdown,
-        );
+        return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
     }
 
     if target.url.is_none() && !arguments.document.no_navigate {
@@ -723,16 +738,6 @@ fn append_discovery_cues(
         .into_iter()
         .flatten(),
     );
-}
-
-/// Return `(end_byte, char_truncated)` for the prefix of `s` up to `max_chars` Unicode scalars.
-fn char_limit_byte_end(s: &str, max_chars: usize) -> (usize, bool) {
-    for (idx, (byte_pos, _)) in s.char_indices().enumerate() {
-        if idx == max_chars {
-            return (byte_pos, true);
-        }
-    }
-    (s.len(), false)
 }
 
 fn clamp_meta_field(raw: &str, max_chars: usize) -> String {
@@ -1002,17 +1007,16 @@ fn preflight_mcp_batch<'a>(
             )
         })
         .collect();
-    fit_mcp_batch_output(budget, &items, 0, false, true).map(|_| ())
+    fit_mcp_batch_output(budget, &items, false, true).map(|_| ())
 }
 
 fn format_mcp_batch_output(
     budget: WireBudget<'_>,
     mut items: Vec<(BatchItemResult, Option<usize>)>,
-    max_chars_per_url: usize,
     markdown: bool,
 ) -> Result<Value, RpcError> {
     loop {
-        let result = fit_mcp_batch_output(budget, &items, max_chars_per_url, markdown, false);
+        let result = fit_mcp_batch_output(budget, &items, markdown, false);
         if result.is_ok() {
             return result;
         }
@@ -1047,7 +1051,6 @@ fn format_mcp_batch_output(
 fn fit_mcp_batch_output(
     budget: WireBudget<'_>,
     items: &[(BatchItemResult, Option<usize>)],
-    max_chars_per_url: usize,
     markdown: bool,
     minimum_only: bool,
 ) -> Result<Value, RpcError> {
@@ -1055,10 +1058,7 @@ fn fit_mcp_batch_output(
     let bodies: Vec<_> = items
         .iter()
         .map(|(item, _)| match item {
-            BatchItemResult::Success(item) => item.content.as_deref().map(|raw| {
-                let (end, truncated) = char_limit_byte_end(raw, max_chars_per_url);
-                (raw, end, truncated)
-            }),
+            BatchItemResult::Success(item) => item.content.as_deref(),
             BatchItemResult::Failure(_) => None,
         })
         .collect();
@@ -1091,7 +1091,6 @@ fn fit_mcp_batch_output(
         .iter()
         .filter(|(item, _)| matches!(item, BatchItemResult::Success(_)))
         .count();
-    let char_notice = format!("\n\n[... truncated to {max_chars_per_url} chars]");
     let assemble = |cap: usize, mut discoveries: usize, headers: bool| {
         use std::fmt::Write as _;
         let mut text = format!("Batch Results: {total} URL(s)");
@@ -1102,19 +1101,15 @@ fn fit_mcp_batch_output(
             let mut machine = metadata.get(index).cloned();
             match item {
                 BatchItemResult::Success(item) => {
-                    let cut = body.map(|(raw, end, char_truncated)| {
+                    let cut = body.map(|raw| {
                         cut_body(
                             raw,
-                            end.min(cap),
+                            cap,
                             *item_max_bytes,
                             item.slice_origin,
                             item.next_offset,
                             markdown,
-                            if char_truncated && end <= cap {
-                                &char_notice
-                            } else {
-                                "\n\n[... truncated for batch wire limit]"
-                            },
+                            "\n\n[... truncated for batch wire limit]",
                         )
                     });
                     let bytes = cut
@@ -1211,7 +1206,7 @@ fn fit_mcp_batch_output(
     let maximum = bodies
         .iter()
         .flatten()
-        .map(|(_, end, _)| *end)
+        .map(|raw| raw.len())
         .max()
         .unwrap_or(0);
     if let Some(full) = budget.fitting(assemble(maximum, discoveries, true)) {
@@ -2511,7 +2506,7 @@ mod wire_tests {
         success.final_url = format!("{second_url}/redirected");
         let result = emitted_result(
             &id,
-            format_mcp_batch_output(budget, vec![(first, None), (second, None)], 12000, true),
+            format_mcp_batch_output(budget, vec![(first, None), (second, None)], true),
         )
         .await;
         let metadata = &result["structuredContent"];
@@ -2544,13 +2539,12 @@ mod wire_tests {
             structured: true,
         };
         let url = "https://example.com/body";
-        for (raw, ceiling, chars, expected, next_offset) in [
-            ("abcdefgh", 8, 3, "abc", 3),
-            ("```\nééabcd", 12, 7, "```\néé\n```", 8),
+        for (raw, ceiling, expected, next_offset) in [
+            ("abcdefgh", 3, "abc", 3),
+            ("```\nééabcd", 12, "```\néé\n```", 8),
         ] {
             let items = vec![(batch_item(url, raw, false), Some(ceiling))];
-            let result =
-                emitted_result(&id, format_mcp_batch_output(budget, items, chars, true)).await;
+            let result = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
             let (_, body) = result["content"][0]["text"]
                 .as_str()
                 .unwrap()
@@ -2601,7 +2595,7 @@ mod wire_tests {
         let sections = json!(success.sections);
         let result = emitted_result(
             &id,
-            format_mcp_batch_output(budget, vec![(item, None)], 3, true),
+            format_mcp_batch_output(budget, vec![(item, None)], true),
         )
         .await;
         let item = &result["structuredContent"]["items"][0];
@@ -2668,7 +2662,7 @@ mod wire_tests {
             .iter()
             .map(|url| (batch_item(url, &body, false), None))
             .collect();
-        let batch = emitted_result(&id, format_mcp_batch_output(budget, items, 12000, true)).await;
+        let batch = emitted_result(&id, format_mcp_batch_output(budget, items, true)).await;
         let text = batch["content"][0]["text"].as_str().unwrap();
         let items = batch["structuredContent"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 10);

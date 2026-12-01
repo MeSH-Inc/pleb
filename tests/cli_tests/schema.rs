@@ -318,7 +318,8 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"render": "cdp", "no_navigate": true}),
             json!({"render": "cdp", "no_navigate": true, "url": URL}),
             json!({"url": URL, "format": "axtree", "render": "cdp"}),
-            json!({"urls": [URL, FINAL_URL], "resources": "manifest", "max_chars_per_url": 12000}),
+            json!({"urls": [URL, FINAL_URL], "resources": "manifest", "max_bytes": 12000}),
+            json!({"requests": [{"url": URL}], "no_navigate": false}),
             json!({"url": URL, "max_bytes": 500_000, "outline": false, "focus": "query", "offset": 0}),
             json!({"url": URL, "sections": ["Intro", "Install"], "resource_kinds": ["image"], "expected_sha256": "A".repeat(64)}),
             json!({"resources": "manifest", "requests": [
@@ -350,7 +351,6 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"requests": [{"url": URL, "focus": "query"}], "format": "html"}),
             json!({"requests": [{"url": URL, "outline": true}], "format": "text"}),
             json!({"requests": [{"url": URL}], "offset": 0}),
-            json!({"requests": [{"url": URL}], "no_navigate": false}),
             json!({"requests": [{"url": URL}], "sections": ["Intro"]}),
             json!({"requests": [{"url": URL}], "render": "cef"}),
             json!({"requests": [{"url": URL}], "render": "cdp"}),

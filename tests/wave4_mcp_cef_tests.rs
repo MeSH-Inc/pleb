@@ -123,7 +123,7 @@ async fn mcp_pleb_fetch_batch_preflight_validation_rejects_local_userinfo_and_am
         json!({ "urls": ["http://169.254.169.254/latest/meta-data/"] }),
         json!({ "urls": ["https://user:pass@example.com/doc"] }),
         // Disallowed amplification flags in batch mode
-        json!({ "urls": ["https://example.com/a"], "stage_resources": "r_12345678" }),
+        json!({ "urls": ["https://example.com/a"], "stage_resources": ["r_12345678"] }),
         json!({ "urls": ["https://example.com/a"], "scroll": 2 }),
         json!({ "urls": ["https://example.com/a"], "render": "cdp" }),
         json!({ "urls": ["https://example.com/a"], "format": "axtree" }),
@@ -238,7 +238,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
                         format!("{base}/err-3")
                     ],
                     "render": "cronet",
-                    "max_chars_per_url": 24
+                    "max_bytes": 48
                 }
             }
         }),
@@ -251,7 +251,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
     let idx3 = text.find("## [3/3]").expect("item 3 header");
     assert!(idx1 < idx2 && idx2 < idx3, "items must stay in input order");
     assert!(text.contains("日本語"));
-    assert!(text.contains("truncated to 24 chars"));
+    assert!(text.contains("Truncated: true"));
     assert!(text.contains("Error: HTTP 404"));
 
     assert!(text.contains("Next-Offset: "), "{text}");
@@ -264,7 +264,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
         let mut arguments = json!({
             "urls": [format!("{base}/fast-2")],
             "render": "cronet",
-            "max_chars_per_url": 8
+            "max_bytes": 8
         });
         arguments
             .as_object_mut()
@@ -283,7 +283,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
         .await;
         assert_eq!(response["result"]["isError"], false, "{response}");
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("truncated to 8 chars"), "{text}");
+        assert!(text.contains("Truncated: true"), "{text}");
         assert!(!text.contains("Next-Offset:"), "{text}");
     }
 
@@ -304,7 +304,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
                         format!("{base}/huge-6")
                     ],
                     "render": "cronet",
-                    "max_chars_per_url": 120000
+                    "max_bytes": 120000
                 }
             }
         }),
@@ -415,13 +415,13 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
         &mut writer, &mut reader,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "pleb_fetch", "arguments": {
-                "no_cache": true, "max_chars_per_url": 100,
+                "no_cache": true,
                 "requests": [
-                    {"url": format!("{url}?outline"), "outline": true},
-                    {"url": format!("{url}?sections"), "sections": ["A", "B"], "expected_sha256": digest},
+                    {"url": format!("{url}?outline"), "outline": true, "max_bytes": 100},
+                    {"url": format!("{url}?sections"), "sections": ["A", "B"], "expected_sha256": digest, "max_bytes": 100},
                     {"url": format!("{url}?metadata"), "metadata_only": true, "sections": ["A", "B"]},
                     {"url": format!("{url}?mismatch"), "expected_sha256": "0".repeat(64)},
-                    {"url": format!("{url}?body")},
+                    {"url": format!("{url}?body"), "max_bytes": 100},
                     {"url": format!("{url}?unmatched"), "sections": ["Missing"]},
                     {"url": format!("{url}?focus"), "focus": "Unselected"}
                 ]
@@ -441,10 +441,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
     );
     assert!(!items[1].contains("Unselected body words"), "{result}");
     for index in [0, 1] {
-        assert!(
-            items[index].contains("[... truncated to 100 chars]"),
-            "{result}"
-        );
+        assert!(items[index].contains("Truncated: true"), "{result}");
     }
     assert!(
         items[2].contains("Status: 200") && !items[2].contains("A selected."),
@@ -916,7 +913,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         assert!(header.contains(&format!("## [{}/10]", index + 1)));
         assert!(header.contains(&format!("Bytes: {} |", body.len())));
         assert!(header.contains("Truncated: true"));
-        assert!(body.contains("truncated for batch wire limit"));
+        assert!(body.contains("[... truncated"), "{body}");
         assert_eq!(item["index"], index);
         assert_eq!(item["content_bytes"], body.len());
         assert_eq!(item["truncated"], true);
@@ -1003,7 +1000,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
                     "urls": [format!("http://127.0.0.1:{}/esc-1", addr.port())],
                     "render": "cronet",
                     "offset": 500,
-                    "max_chars_per_url": 100
+                    "max_bytes": 100
                 }
             }
         }),
@@ -1071,7 +1068,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
                         format!("http://127.0.0.1:{}/esc-2", addr.port())
                     ],
                     "render": "cronet",
-                    "max_chars_per_url": 60
+                    "max_bytes": 60
                 }
             }
         }),

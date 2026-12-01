@@ -4,6 +4,7 @@ use clap::ValueEnum;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::crawl::{MAX_CRAWL_DEPTH, MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS};
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
 use crate::fetch::MAX_SCROLL_STEPS;
@@ -15,23 +16,7 @@ const DEFINITION_PREFIX: &str = "#/$defs/";
 const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
 
 pub const MAX_MCP_BATCH_URLS: usize = 10;
-pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
-
-pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
-    "sections",
-    "outline",
-    "focus",
-    "max_bytes",
-    "metadata_only",
-    "expected_sha256",
-    "resource_kinds",
-];
-
-pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] =
-    &["wait_for_selector", "scroll", "stage_resources", "proxy"];
-
-pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navigate", "offset"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SchemaOperation {
@@ -238,8 +223,8 @@ fn canonical_input(operation: SchemaOperation) -> Value {
         SchemaOperation::Fetch => {
             input["properties"]["requests"]["items"]["properties"]["url"] =
                 input["properties"]["urls"]["items"].clone();
-            for &key in BATCH_ITEM_OPTIONS {
-                let property = input["properties"][key].clone();
+            for key in BatchItemArguments::override_names() {
+                let property = input["properties"][&key].clone();
                 input["properties"]["requests"]["items"]["properties"][key] = property;
             }
             input["properties"]["requests"]["items"]["allOf"] = json!(projection_constraints());
@@ -261,8 +246,14 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                         "stage_resources": {"maxItems": 0}
                     }
                 },
-                public_batch_input("urls", ["url", "requests", "expected_sha256"].into_iter()),
-                public_batch_input("requests", REQUESTS_EXCLUDED_OPTIONS.iter().chain(BATCH_ITEM_OPTIONS).copied())
+                public_batch_input("urls", ["url", "requests", "expected_sha256"].map(String::from)),
+                public_batch_input(
+                    "requests",
+                    ["url", "urls", "offset"]
+                        .map(String::from)
+                        .into_iter()
+                        .chain(BatchItemArguments::override_names())
+                )
             ]);
             let mut rules = projection_constraints();
             rules.extend([
@@ -296,12 +287,11 @@ fn canonical_input(operation: SchemaOperation) -> Value {
     input
 }
 
-fn public_batch_input<'a>(name: &str, exclusions: impl Iterator<Item = &'a str>) -> Value {
-    let forbidden: Vec<_> = BATCH_FORBIDDEN_OPTIONS
-        .iter()
-        .copied()
+fn public_batch_input(name: &str, exclusions: impl IntoIterator<Item = String>) -> Value {
+    let forbidden: Vec<_> = public_batch_exclusions()
+        .into_iter()
         .chain(exclusions)
-        .map(required)
+        .map(|name| required(&name))
         .collect();
     json!({
         "required": [name],
@@ -392,12 +382,6 @@ fn fetch_input() -> Value {
                 "maxItems": MAX_MCP_BATCH_URLS,
                 "description": "Public URL list"
             },
-            "max_chars_per_url": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_MCP_BATCH_TOTAL_CHARS,
-                "description": "12000 chars/URL default, 120000 total"
-            },
             "format": {
                 "type": "string",
                 "enum": ["markdown", "html", "text", "axtree"],
@@ -467,21 +451,21 @@ fn fetch_input() -> Value {
         }
     });
     let properties = &input["properties"];
-    let item_properties: Map<_, _> = std::iter::once(("url", &properties["urls"]["items"]))
-        .chain(
-            BATCH_ITEM_OPTIONS
-                .iter()
-                .map(|&key| (key, &properties[key])),
-        )
-        .map(|(key, schema)| {
-            let mut property = schema
-                .as_object()
-                .expect("property schema is an object")
-                .clone();
-            property.remove("description");
-            (key.into(), Value::Object(property))
-        })
-        .collect();
+    let item_properties: Map<_, _> =
+        std::iter::once(("url".to_owned(), &properties["urls"]["items"]))
+            .chain(BatchItemArguments::override_names().into_iter().map(|key| {
+                let schema = &properties[&key];
+                (key, schema)
+            }))
+            .map(|(key, schema)| {
+                let mut property = schema
+                    .as_object()
+                    .expect("property schema is an object")
+                    .clone();
+                property.remove("description");
+                (key, Value::Object(property))
+            })
+            .collect();
     input["properties"]["requests"] = json!({
         "type": "array", "minItems": 1, "maxItems": MAX_MCP_BATCH_URLS,
         "description": "Public per-URL batch",

@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use super::document::{SelectionArguments, TextArguments};
 use super::{
-    parse_group, reject_unknown, remove_absent, ArgumentError, ByteOffset, CdpEndpoint, HttpUrl,
-    NonblankString, Parameter, ScrollSteps, Sha256Digest, ValidationContext,
+    parse_group, property_names, reject_unknown, remove_absent, ArgumentError, ByteOffset,
+    CdpEndpoint, HttpUrl, NonblankString, Parameter, ScrollSteps, Sha256Digest, ValidationContext,
 };
 use crate::extract::OutputFormat;
 use crate::fetch::FetchOptions;
@@ -84,6 +84,14 @@ pub struct BrowserActionArguments {
     /// CSS selector to await.
     #[arg(long, value_name = "SELECTOR")]
     pub wait_for_selector: Option<NonblankString>,
+}
+
+/// Parameters a public batch forbids: every browser action, and resource staging.
+pub fn public_batch_exclusions() -> Vec<String> {
+    property_names::<BrowserActionArguments>()
+        .into_iter()
+        .chain(["stage_resources".to_owned()])
+        .collect()
 }
 
 /// Options shared by CLI `pleb fetch` and MCP `pleb_fetch`.
@@ -294,6 +302,14 @@ impl BatchItemArguments {
             })
         };
         parse().map_err(|error: ArgumentError| error.within(&path))
+    }
+
+    /// Parameters a `requests` item overrides, which therefore cannot appear at top level.
+    pub fn override_names() -> Vec<String> {
+        property_names::<Self>()
+            .into_iter()
+            .filter(|name| name != "url")
+            .collect()
     }
 
     /// The fetch arguments of this item: `shared` with the item's selection and digest.
