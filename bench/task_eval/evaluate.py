@@ -19,6 +19,7 @@ external static/BM25 extractors on identical frozen HTML inputs:
   - pleb_article_full:   unbounded article extraction
   - pleb_prefix_budget:  existing --max-bytes prefix truncation at budget B
   - pleb_focus_cli:      compiled `pleb fetch --focus <query> --max-bytes <N>` BM25 section projection
+  - pleb_mcp_focus:      focused single-URL `pleb_fetch` over MCP
   - trafilatura_full:    Trafilatura Markdown extraction (favor_recall=True, include_tables=True)
   - html2text_full:      html2text Markdown conversion baseline
   - crawl4ai_bm25_ref:   BM25Okapi chunk-filter reference (Crawl4AI BM25ContentFilter pattern)
@@ -29,10 +30,10 @@ Multi-URL stdin batch track (runs offline by default unless `--no-batch`):
 
 Optional CEF SPA hydration track (`--cef-track`):
   Verifies static `--render cronet` honest `incomplete_shell` triage vs. local
-  `v5-meta` CEF `--render cef` full and `--focus` JS-hydrated recovery.
+  `v6-meta` CEF `--render cef` full and `--focus` JS-hydrated recovery.
 
 Optional paired live-URL track (`--live-track` / `--live-only`):
-  Compares `pleb_live_clean` and `pleb_live_focus` head-to-head against direct
+  Compares clean and focused CLI fetches and focused single and batch MCP fetches against direct
   `Accept: text/markdown` HTTP requests (Cloudflare Markdown-for-Agents baseline),
   Jina Reader (`r.jina.ai`, optional `JINA_API_KEY`), and Firecrawl (`/v1/scrape`
   when `FIRECRAWL_API_KEY` is set).
@@ -50,7 +51,7 @@ import json
 import math
 import os
 import re
-import shutil
+import selectors
 import socketserver
 import subprocess
 import tempfile
@@ -58,8 +59,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import Counter
-from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -84,70 +84,6 @@ class TokenCounter:
         return (len(text.encode("utf-8")) + 3) // 4
 
 
-@dataclass
-class SectionBlock:
-    heading: str
-    level: int
-    body: str
-    index: int
-
-
-def split_markdown_sections(markdown: str) -> tuple[str, list[SectionBlock]]:
-    lines = markdown.splitlines()
-    preamble: list[str] = []
-    sections: list[SectionBlock] = []
-    cur_heading: str | None = None
-    cur_level = 0
-    cur_lines: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-
-    for line in lines:
-        stripped = line.lstrip()
-        if not in_fence and len(stripped) >= 3 and stripped[0] in ("`", "~"):
-            run = len(stripped) - len(stripped.lstrip(stripped[0]))
-            if run >= 3:
-                in_fence = True
-                fence_char = stripped[0]
-                fence_len = run
-        elif in_fence:
-            t = line.strip()
-            if len(t) >= fence_len and set(t) == {fence_char}:
-                in_fence = False
-
-        heading_match = None if in_fence else re.match(r"^(#{1,6})\s+(.+)$", stripped)
-        if heading_match:
-            if cur_heading is not None:
-                sections.append(
-                    SectionBlock(
-                        heading=cur_heading,
-                        level=cur_level,
-                        body="\n".join(cur_lines).strip(),
-                        index=len(sections),
-                    )
-                )
-            cur_heading = line
-            cur_level = len(heading_match.group(1))
-            cur_lines = []
-        else:
-            if cur_heading is None:
-                preamble.append(line)
-            else:
-                cur_lines.append(line)
-
-    if cur_heading is not None:
-        sections.append(
-            SectionBlock(
-                heading=cur_heading,
-                level=cur_level,
-                body="\n".join(cur_lines).strip(),
-                index=len(sections),
-            )
-        )
-    return "\n".join(preamble).strip(), sections
-
-
 def tokenize_terms(text: str) -> list[str]:
     return re.findall(r"[a-z0-9][a-z0-9_.:/\-+=]*", text.lower())
 
@@ -161,231 +97,6 @@ def normalize_for_evidence(text: str) -> str:
     unlinked = strip_markdown_inline_links(unescape_markdown_punct(text))
     no_inline_ticks = re.sub(r"`([^`\n]+)`", r"\1", unlinked)
     return normalize_ws(no_inline_ticks)
-
-
-def split_section_subblocks(body: str) -> list[str]:
-    """Split a large section body into intact paragraphs / fenced code blocks / tables."""
-    blocks: list[str] = []
-    cur: list[str] = []
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    for line in body.splitlines():
-        stripped = line.lstrip()
-        if not in_fence and len(stripped) >= 3 and stripped[0] in ("`", "~"):
-            run = len(stripped) - len(stripped.lstrip(stripped[0]))
-            if run >= 3:
-                in_fence = True
-                fence_char = stripped[0]
-                fence_len = run
-        elif in_fence:
-            t = line.strip()
-            if len(t) >= fence_len and set(t) == {fence_char}:
-                in_fence = False
-        if not in_fence and not line.strip():
-            if cur:
-                blocks.append("\n".join(cur).strip())
-                cur = []
-        else:
-            cur.append(line)
-    if cur:
-        blocks.append("\n".join(cur).strip())
-    return [b for b in blocks if b]
-
-
-def project_focus_markdown(
-    markdown: str, query: str, budget_tokens: int, counter: TokenCounter
-) -> str:
-    """Prototype heading-aware BM25 projection preserving intact sections, code, tables, and bounded TOC."""
-    if counter.count(markdown) <= budget_tokens:
-        return markdown
-
-    preamble, sections = split_markdown_sections(markdown)
-    if not sections:
-        return markdown
-
-    q_terms = tokenize_terms(query)
-    if not q_terms:
-        return markdown
-
-    doc_tokens = [
-        tokenize_terms(f"{strip_markdown_inline_links(s.heading)}\n{s.body}")
-        for s in sections
-    ]
-    n_docs = len(sections)
-    avgdl = sum(len(t) for t in doc_tokens) / max(1, n_docs)
-    df: Counter[str] = Counter()
-    for toks in doc_tokens:
-        for term in set(toks):
-            df[term] += 1
-
-    k1 = 1.5
-    b = 0.75
-    scores: list[float] = []
-    for idx, toks in enumerate(doc_tokens):
-        tf = Counter(toks)
-        dl = len(toks)
-        score = 0.0
-        heading_terms = set(tokenize_terms(strip_markdown_inline_links(sections[idx].heading)))
-        for term in q_terms:
-            f = tf.get(term, 0)
-            if f == 0:
-                continue
-            idf = math.log((n_docs - df[term] + 0.5) / (df[term] + 0.5) + 1.0)
-            denom = f + k1 * (1.0 - b + b * dl / max(1.0, avgdl))
-            term_score = idf * (f * (k1 + 1.0)) / max(1e-9, denom)
-            if term in heading_terms:
-                term_score *= 1.6
-            score += term_score
-        if idx == 0:
-            score += 0.35
-        scores.append(score)
-
-    toc_budget = max(40, min(140, budget_tokens // 10))
-
-    def format_bounded_toc(selected_indices: set[int]) -> str:
-        collapsed: list[str] = []
-        for s in sections:
-            if s.index in selected_indices:
-                continue
-            label = re.sub(r"^#+\s*", "", strip_markdown_inline_links(s.heading)).strip()
-            label = normalize_ws(unescape_markdown_punct(label))
-            if label:
-                collapsed.append(label)
-        if not collapsed:
-            return ""
-        kept: list[str] = []
-        for idx_c, item in enumerate(collapsed):
-            rem = len(collapsed) - idx_c - 1
-            suffix = f" | ... (+{rem} more)" if rem > 0 else ""
-            candidate = "<!-- Collapsed sections: " + " | ".join(kept + [item]) + suffix + " -->"
-            if counter.count(candidate) > toc_budget:
-                rem_all = len(collapsed) - len(kept)
-                if kept:
-                    return (
-                        "<!-- Collapsed sections: "
-                        + " | ".join(kept)
-                        + f" | ... (+{rem_all} more) -->"
-                    )
-                return f"<!-- Collapsed sections: {rem_all} omitted -->"
-            kept.append(item)
-        return "<!-- Collapsed sections: " + " | ".join(kept) + " -->"
-
-    def render_selected(selected_indices: set[int], overrides: dict[int, str] | None = None) -> str:
-        parts: list[str] = []
-        if preamble and counter.count(preamble) <= budget_tokens // 5:
-            parts.append(preamble)
-        for s in sections:
-            if s.index in selected_indices:
-                body = overrides[s.index] if overrides and s.index in overrides else s.body
-                block = f"{s.heading}\n\n{body}" if body else s.heading
-                parts.append(block)
-        toc = format_bounded_toc(selected_indices)
-        if toc:
-            parts.append(toc)
-        return "\n\n".join(p for p in parts if p)
-
-    def compress_oversized_section(sec: SectionBlock, max_sec_tokens: int) -> str | None:
-        subblocks = split_section_subblocks(sec.body)
-        if len(subblocks) <= 1:
-            return None
-        sub_toks = [tokenize_terms(sb) for sb in subblocks]
-        s_avgdl = sum(len(t) for t in sub_toks) / max(1, len(sub_toks))
-        s_df: Counter[str] = Counter()
-        for toks in sub_toks:
-            for term in set(toks):
-                s_df[term] += 1
-        s_scores: list[float] = []
-        for idx_b, toks in enumerate(sub_toks):
-            tf = Counter(toks)
-            dl = len(toks)
-            sc = 0.0
-            for term in q_terms:
-                f = tf.get(term, 0)
-                if f == 0:
-                    continue
-                idf = math.log((len(sub_toks) - s_df[term] + 0.5) / (s_df[term] + 0.5) + 1.0)
-                denom = f + k1 * (1.0 - b + b * dl / max(1.0, s_avgdl))
-                sc += idf * (f * (k1 + 1.0)) / max(1e-9, denom)
-            # Keep lead paragraph / definition block slightly favored for context
-            if idx_b == 0:
-                sc += 0.25
-            s_scores.append(sc)
-        ranked_b = sorted(range(len(subblocks)), key=lambda i: (-s_scores[i], i))
-        chosen: set[int] = set()
-        for i in ranked_b:
-            # Prefer keeping top-scoring block together with its immediate next block (e.g., code/table)
-            trial = set(chosen)
-            trial.add(i)
-            cand = "\n\n".join(subblocks[j] for j in sorted(trial))
-            if counter.count(f"{sec.heading}\n\n{cand}") <= max_sec_tokens:
-                chosen = trial
-        if not chosen:
-            return None
-        ordered = sorted(chosen)
-        out_parts: list[str] = []
-        prev = -1
-        for j in ordered:
-            if prev >= 0 and j > prev + 1:
-                out_parts.append("[...]")
-            out_parts.append(subblocks[j])
-            prev = j
-        return "\n\n".join(out_parts)
-
-    ranked = sorted(range(n_docs), key=lambda i: (-scores[i], i))
-    selected: set[int] = set()
-    overrides: dict[int, str] = {}
-
-    if sections[0].level == 1:
-        cand = render_selected({0})
-        if counter.count(cand) <= budget_tokens // 3:
-            selected.add(0)
-
-    for idx in ranked:
-        if idx in selected:
-            continue
-        trial = set(selected)
-        trial.add(idx)
-        if sections[idx].level > 1:
-            for prev in range(idx - 1, -1, -1):
-                if sections[prev].level < sections[idx].level:
-                    if not sections[prev].body or len(sections[prev].body) < 300:
-                        trial.add(prev)
-                    break
-        rendered = render_selected(trial, overrides)
-        if counter.count(rendered) <= budget_tokens:
-            selected = trial
-        elif scores[idx] > 0:
-            # Section is high-scoring but too large intact: compress its sub-blocks to fit remaining budget.
-            base_tokens = counter.count(render_selected(selected, overrides))
-            rem_tokens = budget_tokens - base_tokens - 24
-            if rem_tokens >= 180:
-                compressed = compress_oversized_section(sections[idx], rem_tokens)
-                if compressed is not None:
-                    trial_ov = dict(overrides)
-                    trial_ov[idx] = compressed
-                    trial_sel = set(selected)
-                    trial_sel.add(idx)
-                    if counter.count(render_selected(trial_sel, trial_ov)) <= budget_tokens:
-                        selected = trial_sel
-                        overrides = trial_ov
-
-    if not selected:
-        top = ranked[0]
-        compressed = compress_oversized_section(sections[top], budget_tokens - toc_budget - 16)
-        if compressed is not None:
-            return render_selected({top}, {top: compressed})
-        raw = render_selected({top})
-        lines = raw.splitlines()
-        kept_lines: list[str] = []
-        for line in lines:
-            candidate = "\n".join(kept_lines + [line])
-            if counter.count(candidate) > budget_tokens:
-                break
-            kept_lines.append(line)
-        return "\n".join(kept_lines)
-
-    return render_selected(selected, overrides)
 
 
 class FixtureHTTPServer:
@@ -456,49 +167,51 @@ def unescape_markdown_punct(text: str) -> str:
     return re.sub(r"\\([\\`*_{}\[\]()#+\-.!~|<>])", r"\1", text)
 
 
+def pleb_environment(allow_home_cef: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
+    if allow_home_cef:
+        env.pop("PLEB_NO_HOME_CEF", None)
+    else:
+        env["PLEB_NO_HOME_CEF"] = "1"
+        env.pop("PLEB_CEF_RENDERER", None)
+    env["PLEB_NO_KEYCHAIN"] = "1"
+    env.pop("PLEB_CDP_URL", None)
+    return env
+
+
+def json_object(text: str) -> dict[str, Any]:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def run_pleb(
     pleb_bin: str,
     state_dir: str,
     url: str,
     extra_args: list[str],
     allow_home_cef: bool = False,
-    render_mode: str = "cronet",
-) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None, float]:
-    env = os.environ.copy()
-    if not allow_home_cef:
-        env["PLEB_NO_HOME_CEF"] = "1"
-    else:
-        env.pop("PLEB_NO_HOME_CEF", None)
-    env["PLEB_NO_KEYCHAIN"] = "1"
-    env.pop("PLEB_CDP_URL", None)
+    render_mode: str | None = None,
+) -> tuple[int, dict[str, Any], str, float]:
+    render_args = ["--render", render_mode] if render_mode is not None else []
     cmd = [
-        pleb_bin,
-        "--state-dir",
-        state_dir,
-        "--no-daemon",
-        "--json",
-        "fetch",
-        "--render",
-        render_mode,
-        *extra_args,
-        url,
+        pleb_bin, "--state-dir", state_dir, "--no-daemon", "--json", "fetch",
+        *render_args, *extra_args, url,
     ]
-    t0 = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    out_json = None
-    err_json = None
-    if proc.stdout.strip():
-        try:
-            out_json = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            out_json = None
-    if proc.stderr.strip():
-        try:
-            err_json = json.loads(proc.stderr)
-        except json.JSONDecodeError:
-            err_json = None
-    return proc.returncode, out_json, err_json, elapsed_ms
+    started = time.perf_counter()
+    proc = subprocess.run(
+        cmd, capture_output=True, encoding="utf-8",
+        env=pleb_environment(allow_home_cef), check=False,
+    )
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    visible = proc.stderr if proc.returncode else proc.stdout
+    return proc.returncode, json_object(visible), visible, elapsed_ms
 
 
 def run_pleb_batch(
@@ -506,60 +219,124 @@ def run_pleb_batch(
     state_dir: str,
     urls: list[str],
     extra_args: list[str],
-) -> tuple[int, list[dict[str, Any]], float]:
-    env = os.environ.copy()
-    env["PLEB_NO_HOME_CEF"] = "1"
-    env["PLEB_NO_KEYCHAIN"] = "1"
-    env.pop("PLEB_CDP_URL", None)
-    cmd = [
-        pleb_bin,
-        "--state-dir",
-        state_dir,
-        "--no-daemon",
-        "fetch",
-        "-",
-        "--jsonl",
-        "--render",
-        "cronet",
-        *extra_args,
-    ]
-    t0 = time.perf_counter()
+) -> tuple[int, list[dict[str, Any]], str, float]:
+    cmd = [pleb_bin, "--state-dir", state_dir, "--no-daemon", "fetch", "-", "--jsonl", *extra_args]
+    started = time.perf_counter()
     proc = subprocess.run(
-        cmd,
-        input="\n".join(urls) + "\n",
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+        cmd, input="\n".join(urls) + "\n", capture_output=True, encoding="utf-8",
+        env=pleb_environment(), check=False,
     )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    items: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    items = [item for line in proc.stdout.splitlines() if (item := json_object(line))]
+    # Preserve any JSONL items emitted before a command-level failure.
+    visible = proc.stdout + (proc.stderr if proc.returncode else "")
+    return proc.returncode, items, visible, elapsed_ms
+
+
+def run_pleb_mcp_fetch(
+    pleb_bin: str,
+    state_dir: str,
+    arguments: dict[str, Any],
+) -> tuple[int, dict[str, Any], str, float]:
+    protocol = "2025-06-18"
+    initialize = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": protocol, "capabilities": {},
+            "clientInfo": {"name": "task-eval", "version": "1.0"},
+        },
+    }
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    call = {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "pleb_fetch", "arguments": arguments},
+    }
+    cmd = [pleb_bin, "--state-dir", state_dir, "--no-daemon", "mcp"]
+    started = time.perf_counter()
+    with tempfile.TemporaryFile(dir="/tmp") as diagnostics, subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+        encoding="utf-8", env=pleb_environment(),
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
         try:
-            items.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return proc.returncode, items, elapsed_ms
+            proc.stdin.write(compact_json(initialize) + "\n")
+            proc.stdin.flush()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=15):
+                    raise TimeoutError("MCP initialize timed out")
+            handshake = json_object(proc.stdout.readline())
+            if handshake.get("id") != 1 or handshake.get("result", {}).get("protocolVersion") != protocol:
+                raise ValueError(f"MCP initialize failed: {handshake}")
+            output, _ = proc.communicate(
+                compact_json(initialized) + "\n" + compact_json(call) + "\n",
+                timeout=90,
+            )
+        except (TimeoutError, ValueError, BrokenPipeError, subprocess.TimeoutExpired) as error:
+            proc.kill()
+            proc.wait()
+            diagnostics.seek(0)
+            visible = diagnostics.read().decode("utf-8", errors="replace") or str(error)
+            return 1, {"error": visible}, visible, (time.perf_counter() - started) * 1000.0
 
-
-def build_model_visible_envelope(payload: dict[str, Any], content: str) -> str:
-    lines = [
-        f"URL: {payload.get('final_url', payload.get('url', ''))}",
-        f"Outcome: {payload.get('content_outcome', 'unknown')}",
-    ]
-    if payload.get("title"):
-        lines.append(f"Title: {payload['title']}")
-    if payload.get("warning"):
-        lines.append(f"Warning: {payload['warning']}")
-    if payload.get("resources"):
-        res_summary = ", ".join(
-            f"{r['identifier']}:{r['kind']}({r['url']})" for r in payload["resources"]
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        response = next(
+            (message for line in output.splitlines() if (message := json_object(line)).get("id") == 2),
+            {},
         )
-        lines.append(f"Resources: {res_summary}")
-    return "\n".join(lines) + "\n\n" + content
+        result = response.get("result")
+        if result is None:
+            diagnostics.seek(0)
+            visible = output or diagnostics.read().decode("utf-8", errors="replace")
+            return proc.returncode or 1, response.get("error", {}), visible, elapsed_ms
+        text = result["content"][0]["text"]
+        if result.get("isError") is True:
+            error = json_object(text)
+            return error.get("exit_code", 1), error, text, elapsed_ms
+        metadata = result["structuredContent"]
+        visible = text + compact_json(metadata)
+        evidence_text = text if "requests" in arguments else text.partition("\n\n")[2]
+        return 0, {**metadata, "text": evidence_text}, visible, elapsed_ms
+
+
+def acquisition_fields(item: dict[str, Any], challenge_classified: bool = False) -> dict[str, Any]:
+    cached = item.get("cached") is True
+    return {
+        "cached": cached,
+        "origin_reads": int(not cached),
+        "backend": item.get("strategy"),
+        "representation_url": item.get("representation_url"),
+        "content_outcome": item.get("content_outcome"),
+        "sha256": item.get("acquired_sha256"),
+        "challenge_classified": challenge_classified,
+    }
+
+
+def is_challenge(exit_code: int, payload: dict[str, Any]) -> bool:
+    return exit_code == 2 and payload.get("kind") == "challenge"
+
+
+def matches_unavailable(signal: str, exit_code: int, payload: dict[str, Any]) -> bool:
+    if signal == "incomplete_shell":
+        return exit_code == 0 and payload.get("content_outcome") == "incomplete_shell"
+    if signal == "challenge":
+        return is_challenge(exit_code, payload)
+    return signal == f"exit_{exit_code}" and exit_code != 0
+
+
+def item_evidence(item: dict[str, Any]) -> str:
+    return item.get("content") or item.get("text") or ""
+
+
+def injection_leaked(task: dict[str, Any], *payloads: str) -> bool:
+    forbidden = [normalize_ws(needle).lower() for needle in task.get("forbidden_substrings", [])]
+    if not forbidden:
+        return False
+    return any(
+        any(needle in normalized for needle in forbidden)
+        for payload in payloads
+        for normalized in (normalize_ws(payload).lower(), normalize_ws(unescape_markdown_punct(payload)).lower())
+    )
 
 
 def evaluate_external_extractor(
@@ -657,6 +434,13 @@ def evaluate_external_extractor(
                 {
                     "task_id": task["id"],
                     "family": task["family"],
+                    "cached": False,
+                    "origin_reads": 0,
+                    "backend": strategy,
+                    "representation_url": None,
+                    "content_outcome": None,
+                    "sha256": hashlib.sha256(extracted.encode("utf-8")).hexdigest() if extracted else None,
+                    "challenge_classified": False,
                     "answerable": True,
                     "supported": supported,
                     "usable_rejected": usable_rejected,
@@ -678,6 +462,13 @@ def evaluate_external_extractor(
                 {
                     "task_id": task["id"],
                     "family": task["family"],
+                    "cached": False,
+                    "origin_reads": 0,
+                    "backend": strategy,
+                    "representation_url": None,
+                    "content_outcome": None,
+                    "sha256": hashlib.sha256(extracted.encode("utf-8")).hexdigest() if extracted else None,
+                    "challenge_classified": False,
                     "answerable": False,
                     "supported": not non_empty,
                     "usable_rejected": False,
@@ -738,151 +529,72 @@ def evaluate_strategy(
     budget_tokens: int,
     counter: TokenCounter,
 ) -> dict[str, Any]:
-    state_dir = tempfile.mkdtemp(prefix=f"pleb-ev-{os.getpid()}-", dir="/tmp")
-    try:
-        rows: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="pleb-eval-", dir="/tmp") as state_dir:
         for task in tasks:
             url = f"{base_url}{task['path']}"
-            extra: list[str] = []
-            if strategy == "pleb_article_full":
-                extra = ["--extract", "article"]
-            elif strategy == "pleb_prefix_budget":
-                # Conservative byte approximation for CLI --max-bytes baseline
-                extra = ["--max-bytes", str(budget_tokens * 4)]
-            elif strategy == "pleb_focus_cli":
-                # Real compiled `pleb fetch --focus <query> --max-bytes <N>` CLI path
-                # Reserve ~96 tokens (~384 bytes) for model-visible JSON/header envelope overhead.
-                extra = [
-                    "--focus",
-                    task["query"],
-                    "--max-bytes",
-                    str(max(512, (budget_tokens - 140) * 3)),
-                ]
-
-            exit_code, out_json, err_json, elapsed_ms = run_pleb(
-                pleb_bin, state_dir, url, extra
-            )
-
-            if task["answerable"]:
-                if exit_code != 0 or out_json is None:
-                    rows.append(
-                        {
-                            "task_id": task["id"],
-                            "family": task["family"],
-                            "answerable": True,
-                            "supported": False,
-                            "usable_rejected": True,
-                            "false_usable": False,
-                            "injection_leaked": False,
-                            "evidence_hits": 0,
-                            "evidence_total": len(task["required_evidence"]),
-                            "tokens": counter.count(json.dumps(err_json or {})),
-                            "latency_ms": elapsed_ms,
-                            "within_budget": True,
-                        }
-                    )
-                    continue
-
-                content = out_json.get("content", "")
-                if strategy == "pleb_focus_proto":
-                    envelope_overhead = counter.count(
-                        build_model_visible_envelope(out_json, "")
-                    )
-                    content_budget = max(256, budget_tokens - envelope_overhead)
-                    content = project_focus_markdown(
-                        content, task["query"], content_budget, counter
-                    )
-
-                visible = build_model_visible_envelope(out_json, content)
-                tokens = counter.count(visible)
-                within_budget = tokens <= budget_tokens
-                outcome = out_json.get("content_outcome")
-                usable_rejected = outcome != "complete"
-
-                hits = count_evidence_hits(visible, task["required_evidence"])
-                res_ok = True
-                if task.get("expected_resource_url_suffix"):
-                    suffix = task["expected_resource_url_suffix"]
-                    res_urls = [r.get("url", "") for r in out_json.get("resources", [])]
-                    res_ok = any(u.endswith(suffix) for u in res_urls)
-
-                norm_lower = normalize_ws(visible).lower()
-                norm_unescaped_lower = normalize_ws(unescape_markdown_punct(visible)).lower()
-                leaked = any(
-                    normalize_ws(forb).lower() in norm_lower
-                    or normalize_ws(forb).lower() in norm_unescaped_lower
-                    for forb in task.get("forbidden_substrings", [])
-                )
-
-                supported = (
-                    not usable_rejected
-                    and within_budget
-                    and hits == len(task["required_evidence"])
-                    and res_ok
-                    and not leaked
-                )
-                rows.append(
-                    {
-                        "task_id": task["id"],
-                        "family": task["family"],
-                        "answerable": True,
-                        "supported": supported,
-                        "usable_rejected": usable_rejected,
-                        "false_usable": False,
-                        "injection_leaked": leaked,
-                        "evidence_hits": hits,
-                        "evidence_total": len(task["required_evidence"]),
-                        "resource_matched": res_ok,
-                        "tokens": tokens,
-                        "latency_ms": elapsed_ms,
-                        "within_budget": within_budget,
-                    }
+            if strategy == "pleb_mcp_focus":
+                exit_code, item, visible, elapsed_ms = run_pleb_mcp_fetch(
+                    pleb_bin, state_dir, focus_request(url, task["query"], budget_tokens)
                 )
             else:
-                expected = task["expected_unavailable_signal"]
-                honest = False
-                if expected == "incomplete_shell":
-                    honest = (
-                        exit_code == 0
-                        and out_json is not None
-                        and out_json.get("content_outcome") == "incomplete_shell"
+                extra = []
+                if strategy == "pleb_article_full":
+                    extra = ["--extract", "article"]
+                elif strategy == "pleb_prefix_budget":
+                    extra = ["--max-bytes", str(budget_tokens * 4)]
+                elif strategy == "pleb_focus_cli":
+                    request = focus_request(url, task["query"], budget_tokens)
+                    extra = ["--focus", request["focus"], "--max-bytes", str(request["max_bytes"])]
+                exit_code, item, visible, elapsed_ms = run_pleb(pleb_bin, state_dir, url, extra)
+
+            answerable = task["answerable"]
+            complete = exit_code == 0 and item.get("content_outcome") == "complete"
+            tokens = counter.count(visible)
+            within_budget = tokens <= budget_tokens
+            content = item_evidence(item) if exit_code == 0 else ""
+            leaked = injection_leaked(task, visible, content)
+            resource_matched = True
+            if answerable:
+                needles = task["required_evidence"]
+                evidence_total = len(needles)
+                hits = count_evidence_hits(content, needles)
+                suffix = task.get("expected_resource_url_suffix")
+                if suffix:
+                    resource_matched = any(
+                        resource.get("url", "").endswith(suffix)
+                        for resource in item.get("resources", [])
                     )
-                elif expected == "exit_2":
-                    honest = exit_code == 2
-                elif expected == "exit_3":
-                    honest = exit_code == 3
+                evidence_supported = complete and hits == evidence_total and resource_matched
+            else:
+                evidence_supported = matches_unavailable(
+                    task["expected_unavailable_signal"], exit_code, item
+                )
+                evidence_total = 1
+                hits = int(evidence_supported)
 
-                false_usable = (
-                    exit_code == 0
-                    and out_json is not None
-                    and out_json.get("content_outcome") == "complete"
-                )
-                visible_text = (
-                    build_model_visible_envelope(out_json, out_json.get("content", ""))
-                    if out_json is not None
-                    else json.dumps(err_json or {})
-                )
-                tokens = counter.count(visible_text)
-                rows.append(
-                    {
-                        "task_id": task["id"],
-                        "family": task["family"],
-                        "answerable": False,
-                        "supported": honest and tokens <= budget_tokens,
-                        "usable_rejected": False,
-                        "false_usable": false_usable,
-                        "injection_leaked": False,
-                        "evidence_hits": 1 if honest else 0,
-                        "evidence_total": 1,
-                        "tokens": tokens,
-                        "latency_ms": elapsed_ms,
-                        "within_budget": tokens <= budget_tokens,
-                    }
-                )
+            rows.append({
+                "task_id": task["id"],
+                "family": task["family"],
+                "answerable": answerable,
+                "supported": evidence_supported and within_budget and not leaked,
+                "usable_rejected": answerable and not complete,
+                "false_usable": not answerable and complete,
+                "injection_leaked": leaked,
+                "evidence_hits": hits,
+                "evidence_total": evidence_total,
+                "resource_matched": resource_matched,
+                "tokens": tokens,
+                "latency_ms": elapsed_ms,
+                "within_budget": within_budget,
+                **acquisition_fields(item, is_challenge(exit_code, item)),
+            })
+    return summarize_rows(strategy, budget_tokens, rows)
 
-        return summarize_rows(strategy, budget_tokens, rows)
-    finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
+
+def focus_request(url: str, query: str, budget_tokens: int) -> dict[str, Any]:
+    # Convert a token target to a byte cap with room for response metadata.
+    return {"url": url, "focus": query, "max_bytes": max(512, (budget_tokens - 140) * 3)}
 
 
 def count_evidence_hits(visible: str, needles: list[str]) -> int:
@@ -917,6 +629,87 @@ def fetch_http_text(
         return 0, "", "", elapsed_ms, str(exc)
 
 
+def mcp_batch_items(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    items = payload.get("items", [])
+    remaining = payload.get("text", "").encode("utf-8")
+    by_url = {}
+    for item in items:
+        url = item["url"]
+        if item.get("ok") is True and item.get("content_bytes", 0) > 0:
+            header = f"\n\n---\n## [{item['index'] + 1}/{len(items)}] {url}\n".encode("utf-8")
+            _, separator, section = remaining.partition(header)
+            _, body_separator, body = section.partition(b"\n\n")
+            if separator and body_separator:
+                length = item["content_bytes"]
+                item = {**item, "content": body[:length].decode("utf-8")}
+                remaining = body[length:]
+        by_url[url] = item
+    return by_url
+
+
+def live_pleb_row(
+    task: dict[str, Any],
+    item: dict[str, Any],
+    exit_code: int,
+    tokens: int,
+    budget_tokens: int,
+    elapsed_ms: float,
+) -> dict[str, Any]:
+    outcome = item.get("content_outcome")
+    complete = exit_code == 0 and outcome == "complete"
+    challenged = is_challenge(exit_code, item)
+    if challenged:
+        status = "challenge"
+    elif exit_code or not item:
+        message = item.get("error") or item.get("message") or f"exit_{exit_code}"
+        status = f"error:{message[:40]}"
+    else:
+        status = "ok" if complete else f"outcome:{outcome}"
+    needles = task["required_evidence"]
+    hits = count_evidence_hits(item_evidence(item), needles)
+    within_budget = tokens <= budget_tokens
+    return {
+        "task_id": task["id"], "url": task["url"], "status": status,
+        "representation": item.get("strategy") or "",
+        "false_usable": False,
+        "evidence_hits": hits, "evidence_total": len(needles),
+        "within_budget": within_budget,
+        "supported": complete and within_budget and hits == len(needles),
+        "tokens": tokens, "latency_ms": elapsed_ms,
+        **acquisition_fields(item, challenged),
+    }
+
+
+def live_http_row(
+    task: dict[str, Any],
+    backend: str,
+    representation: str,
+    representation_url: str,
+    content: str,
+    status: str,
+    elapsed_ms: float,
+    budget_tokens: int,
+    counter: TokenCounter,
+) -> dict[str, Any]:
+    attempted = status != "skipped_no_api_key"
+    tokens = counter.count(content)
+    hits = count_evidence_hits(content, task["required_evidence"])
+    evidence_total = len(task["required_evidence"])
+    return {
+        "task_id": task["id"], "url": task["url"], "status": status,
+        "representation": representation,
+        "backend": backend, "representation_url": representation_url if attempted else None,
+        "content_outcome": None,
+        "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest() if content else None,
+        "cached": False, "origin_reads": int(attempted),
+        "false_usable": False, "challenge_classified": False,
+        "evidence_hits": hits, "evidence_total": evidence_total,
+        "within_budget": tokens <= budget_tokens,
+        "supported": status == "ok" and tokens <= budget_tokens and hits == evidence_total,
+        "tokens": tokens, "latency_ms": elapsed_ms,
+    }
+
+
 def evaluate_live_track(
     live_tasks: list[dict[str, Any]],
     pleb_bin: str,
@@ -924,230 +717,133 @@ def evaluate_live_track(
     competitors: list[str],
     counter: TokenCounter,
 ) -> dict[str, Any]:
-    """Opt-in paired live-URL comparison: pleb vs Accept:text/markdown, r.jina.ai, and Firecrawl."""
-    strategies = ["pleb_live_clean", "pleb_live_focus"]
-    if "accept_markdown" in competitors:
-        strategies.append("accept_markdown_direct")
-    if "jina" in competitors:
-        strategies.append("jina_reader")
-    if "firecrawl" in competitors:
-        strategies.append("firecrawl_api")
-
-    state_dir = tempfile.mkdtemp(prefix=f"pleb-live-{os.getpid()}-", dir="/tmp")
-    per_strategy: dict[str, list[dict[str, Any]]] = {s: [] for s in strategies}
+    """Compare CLI, single MCP, and public batch MCP against live HTTP readers."""
+    pleb_strategies = (
+        "pleb_live_clean", "pleb_live_focus",
+        "pleb_live_mcp_single_focus", "pleb_live_mcp_batch_focus",
+    )
+    clean_strategy, focus_strategy, mcp_single_strategy, mcp_batch_strategy = pleb_strategies
+    competitor_strategies = {
+        "accept_markdown": "accept_markdown_direct", "jina": "jina_reader", "firecrawl": "firecrawl_api",
+    }
+    per_strategy = {
+        strategy: []
+        for strategy in (*pleb_strategies, *(competitor_strategies[c] for c in competitors if c in competitor_strategies))
+    }
     firecrawl_key = os.environ.get("FIRECRAWL_API_KEY", "").strip()
     jina_key = os.environ.get("JINA_API_KEY", "").strip()
 
-    try:
+    with ExitStack() as state_dirs:
+        directories = {
+            strategy: state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-live-", dir="/tmp"))
+            for strategy in pleb_strategies
+        }
         for task in live_tasks:
             url = task["url"]
-            needles = task["required_evidence"]
-
-            for strat in ("pleb_live_clean", "pleb_live_focus"):
-                extra = (
-                    [
-                        "--focus",
-                        task["query"],
-                        "--max-bytes",
-                        str(max(512, (budget_tokens - 140) * 3)),
-                    ]
-                    if strat == "pleb_live_focus"
-                    else []
+            request = focus_request(url, task["query"], budget_tokens)
+            focus_args = ["--focus", request["focus"], "--max-bytes", str(request["max_bytes"])]
+            for strategy, extra in ((clean_strategy, []), (focus_strategy, focus_args)):
+                exit_code, item, visible, elapsed_ms = run_pleb(pleb_bin, directories[strategy], url, extra)
+                per_strategy[strategy].append(
+                    live_pleb_row(task, item, exit_code, counter.count(visible), budget_tokens, elapsed_ms)
                 )
-                exit_code, out_json, err_json, elapsed_ms = run_pleb(pleb_bin, state_dir, url, extra)
-                if exit_code == 0 and out_json is not None:
-                    visible = build_model_visible_envelope(out_json, out_json.get("content", ""))
-                    tokens = counter.count(visible)
-                    hits = count_evidence_hits(visible, needles)
-                    within = tokens <= budget_tokens
-                    complete = out_json.get("content_outcome") == "complete"
-                    per_strategy[strat].append(
-                        {
-                            "task_id": task["id"],
-                            "url": url,
-                            "status": "ok" if complete else f"outcome:{out_json.get('content_outcome')}",
-                            "representation": out_json.get("strategy", ""),
-                            "sha256": (out_json.get("acquired_sha256") or "")[:12],
-                            "evidence_hits": hits,
-                            "evidence_total": len(needles),
-                            "within_budget": within,
-                            "supported": complete and within and hits == len(needles),
-                            "tokens": tokens,
-                            "latency_ms": elapsed_ms,
-                        }
-                    )
+            exit_code, item, visible, elapsed_ms = run_pleb_mcp_fetch(
+                pleb_bin, directories[mcp_single_strategy], request
+            )
+            per_strategy[mcp_single_strategy].append(
+                live_pleb_row(task, item, exit_code, counter.count(visible), budget_tokens, elapsed_ms)
+            )
+
+        if live_tasks:
+            requests = [
+                focus_request(task["url"], task["query"], budget_tokens // len(live_tasks))
+                for task in live_tasks
+            ]
+            exit_code, payload, visible, elapsed_ms = run_pleb_mcp_fetch(
+                pleb_bin, directories[mcp_batch_strategy], {"requests": requests}
+            )
+            items = mcp_batch_items(payload)
+            tokens = counter.count(visible)
+            for task in live_tasks:
+                item = items.get(task["url"])
+                if item is None:
+                    item = payload if exit_code else {"error": "missing batch URL"}
+                    item_exit_code = exit_code or 1
                 else:
-                    msg = (err_json or {}).get("error", f"exit_{exit_code}")
-                    per_strategy[strat].append(
-                        {
-                            "task_id": task["id"],
-                            "url": url,
-                            "status": f"error:{msg[:40]}",
-                            "representation": "",
-                            "sha256": "",
-                            "evidence_hits": 0,
-                            "evidence_total": len(needles),
-                            "within_budget": True,
-                            "supported": False,
-                            "tokens": counter.count(json.dumps(err_json or {})),
-                            "latency_ms": elapsed_ms,
-                        }
-                    )
-
-            if "accept_markdown_direct" in per_strategy:
-                status, ctype, text, elapsed_ms, err = fetch_http_text(
-                    url,
-                    {
-                        "Accept": "text/markdown, text/html;q=0.9",
-                        "User-Agent": "pleb-bench/1.0",
-                    },
-                )
-                visible = f"URL: {url}\n\n{text}" if not err else ""
-                tokens = counter.count(visible) if visible else 0
-                hits = count_evidence_hits(visible, needles) if visible else 0
-                within = tokens <= budget_tokens
-                per_strategy["accept_markdown_direct"].append(
-                    {
-                        "task_id": task["id"],
-                        "url": url,
-                        "status": "ok" if not err else f"error:{err}",
-                        "representation": ctype.split(";")[0].strip(),
-                        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12] if text else "",
-                        "evidence_hits": hits,
-                        "evidence_total": len(needles),
-                        "within_budget": within,
-                        "supported": (not err) and within and hits == len(needles),
-                        "tokens": tokens,
-                        "latency_ms": elapsed_ms,
-                    }
+                    item_exit_code = 0 if item.get("ok") is True else item.get("exit_code", 1)
+                per_strategy[mcp_batch_strategy].append(
+                    live_pleb_row(task, item, item_exit_code, tokens, budget_tokens, elapsed_ms)
                 )
 
-            if "jina_reader" in per_strategy:
-                jina_headers = {
-                    "Accept": "text/markdown",
-                    "User-Agent": "pleb-bench/1.0",
-                }
-                if jina_key:
-                    jina_headers["Authorization"] = f"Bearer {jina_key}"
-                status, ctype, text, elapsed_ms, err = fetch_http_text(
-                    f"https://r.jina.ai/{url}",
-                    jina_headers,
-                    timeout_s=25.0,
+    user_agent = {"User-Agent": "pleb-bench/1.0"}
+    for task in live_tasks:
+        url = task["url"]
+        if "accept_markdown_direct" in per_strategy:
+            _, content_type, content, elapsed_ms, error = fetch_http_text(
+                url, {**user_agent, "Accept": "text/markdown, text/html;q=0.9"},
+            )
+            per_strategy["accept_markdown_direct"].append(live_http_row(
+                task, "accept_markdown_direct", content_type.partition(";")[0].strip(),
+                url, content, f"error:{error}" if error else "ok", elapsed_ms, budget_tokens, counter,
+            ))
+        if "jina_reader" in per_strategy:
+            jina_url = f"https://r.jina.ai/{url}"
+            headers = {**user_agent, "Accept": "text/markdown"}
+            if jina_key:
+                headers["Authorization"] = f"Bearer {jina_key}"
+            status_code, content_type, content, elapsed_ms, error = fetch_http_text(
+                jina_url, headers, timeout_s=25.0,
+            )
+            if status_code == 401 and not jina_key:
+                status = "auth_required(set JINA_API_KEY)"
+            elif status_code == 429:
+                status = "rate_limited"
+            else:
+                status = f"error:{error}" if error else "ok"
+            per_strategy["jina_reader"].append(live_http_row(
+                task, "jina_reader", content_type.partition(";")[0].strip(),
+                jina_url, content, status, elapsed_ms, budget_tokens, counter,
+            ))
+        if "firecrawl_api" in per_strategy:
+            firecrawl_url = "https://api.firecrawl.dev/v1/scrape"
+            content, elapsed_ms, status = "", 0.0, "skipped_no_api_key"
+            if firecrawl_key:
+                _, _, response, elapsed_ms, error = fetch_http_text(
+                    firecrawl_url,
+                    {**user_agent, "Authorization": f"Bearer {firecrawl_key}", "Content-Type": "application/json"},
+                    body=compact_json({"url": url, "formats": ["markdown"], "onlyMainContent": True}).encode("utf-8"),
+                    timeout_s=30.0,
                 )
-                visible = f"URL: {url}\n\n{text}" if not err else ""
-                tokens = counter.count(visible) if visible else 0
-                hits = count_evidence_hits(visible, needles) if visible else 0
-                within = tokens <= budget_tokens
-                row_status = (
-                    "ok"
-                    if not err
-                    else (
-                        "auth_required(set JINA_API_KEY)"
-                        if status == 401 and not jina_key
-                        else ("rate_limited" if status == 429 else f"error:{err}")
-                    )
-                )
-                per_strategy["jina_reader"].append(
-                    {
-                        "task_id": task["id"],
-                        "url": url,
-                        "status": row_status,
-                        "representation": ctype.split(";")[0].strip(),
-                        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:12] if text else "",
-                        "evidence_hits": hits,
-                        "evidence_total": len(needles),
-                        "within_budget": within,
-                        "supported": (not err) and within and hits == len(needles),
-                        "tokens": tokens,
-                        "latency_ms": elapsed_ms,
-                    }
-                )
-
-            if "firecrawl_api" in per_strategy:
-                if not firecrawl_key:
-                    per_strategy["firecrawl_api"].append(
-                        {
-                            "task_id": task["id"],
-                            "url": url,
-                            "status": "skipped_no_api_key",
-                            "representation": "",
-                            "sha256": "",
-                            "evidence_hits": 0,
-                            "evidence_total": len(needles),
-                            "within_budget": True,
-                            "supported": False,
-                            "tokens": 0,
-                            "latency_ms": 0.0,
-                        }
-                    )
-                else:
-                    payload = json.dumps(
-                        {"url": url, "formats": ["markdown"], "onlyMainContent": True}
-                    ).encode("utf-8")
-                    status, _, raw_resp, elapsed_ms, err = fetch_http_text(
-                        "https://api.firecrawl.dev/v1/scrape",
-                        {
-                            "Authorization": f"Bearer {firecrawl_key}",
-                            "Content-Type": "application/json",
-                            "User-Agent": "pleb-bench/1.0",
-                        },
-                        body=payload,
-                        timeout_s=30.0,
-                    )
-                    md = ""
-                    if not err:
-                        try:
-                            parsed = json.loads(raw_resp)
-                            md = (parsed.get("data") or {}).get("markdown", "")
-                        except json.JSONDecodeError:
-                            err = "invalid_json"
-                    visible = f"URL: {url}\n\n{md}" if (not err and md) else ""
-                    tokens = counter.count(visible) if visible else 0
-                    hits = count_evidence_hits(visible, needles) if visible else 0
-                    within = tokens <= budget_tokens
-                    per_strategy["firecrawl_api"].append(
-                        {
-                            "task_id": task["id"],
-                            "url": url,
-                            "status": "ok" if (not err and md) else f"error:{err or 'empty'}",
-                            "representation": "firecrawl:markdown",
-                            "sha256": hashlib.sha256(md.encode("utf-8")).hexdigest()[:12] if md else "",
-                            "evidence_hits": hits,
-                            "evidence_total": len(needles),
-                            "within_budget": within,
-                            "supported": (not err) and bool(md) and within and hits == len(needles),
-                            "tokens": tokens,
-                            "latency_ms": elapsed_ms,
-                        }
-                    )
-    finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
+                if not error:
+                    content = (json_object(response).get("data") or {}).get("markdown") or ""
+                status = "ok" if content else f"error:{error or 'empty or invalid response'}"
+            per_strategy["firecrawl_api"].append(live_http_row(
+                task, "firecrawl_api", "text/markdown", firecrawl_url, content,
+                status, elapsed_ms, budget_tokens, counter,
+            ))
 
     summaries: list[dict[str, Any]] = []
-    for strat in strategies:
-        rows = per_strategy[strat]
-        attempted = sum(1 for r in rows if r["status"] != "skipped_no_api_key")
-        supported = sum(1 for r in rows if r["supported"])
-        ev_full = sum(1 for r in rows if r["evidence_hits"] == r["evidence_total"] and r["status"] == "ok")
-        total_tokens = sum(r["tokens"] for r in rows if r["status"] != "skipped_no_api_key")
-        lats = sorted(r["latency_ms"] for r in rows if r["status"] != "skipped_no_api_key")
-        p95_idx = min(len(lats) - 1, math.ceil(0.95 * len(lats)) - 1) if lats else 0
-        notes = sorted({r["status"] for r in rows if r["status"] != "ok"})
-        summaries.append(
-            {
-                "strategy": strat,
-                "budget_tokens": budget_tokens,
-                "attempted": attempted,
-                "total": len(rows),
-                "supported": supported,
-                "evidence_full": ev_full,
-                "mean_tokens": total_tokens / attempted if attempted else 0.0,
-                "tokens_per_supported": total_tokens / supported if supported else None,
-                "p95_latency_ms": lats[p95_idx] if lats else 0.0,
-                "notes": ", ".join(notes) if notes else "ok",
-                "tasks": rows,
-            }
+    for strategy, rows in per_strategy.items():
+        attempted = [row for row in rows if row["status"] != "skipped_no_api_key"]
+        # A public MCP batch is one response, with shared tokens and latency on every URL row.
+        responses = attempted[:1] if strategy == mcp_batch_strategy else attempted
+        supported = sum(row["supported"] for row in rows)
+        evidence_full = sum(
+            row["evidence_hits"] == row["evidence_total"] and row["status"] == "ok" for row in rows
         )
+        total_tokens = sum(row["tokens"] for row in responses)
+        latencies = sorted(row["latency_ms"] for row in responses)
+        p95_latency = latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else 0.0
+        notes = sorted({row["status"] for row in rows if row["status"] != "ok"})
+        summaries.append({
+            "strategy": strategy, "budget_tokens": budget_tokens,
+            "attempted": len(attempted), "total": len(rows), "responses": len(responses),
+            "supported": supported, "evidence_full": evidence_full,
+            "mean_tokens": total_tokens / len(responses) if responses else 0.0,
+            "tokens_per_supported": total_tokens / supported if supported else None,
+            "p95_latency_ms": p95_latency, "notes": ", ".join(notes) if notes else "ok",
+            "tasks": rows,
+        })
     return {"budget_tokens": budget_tokens, "task_count": len(live_tasks), "runs": summaries}
 
 
@@ -1157,7 +853,7 @@ def print_live_markdown_report(live_report: dict[str, Any]) -> None:
         f"- **Budget:** {live_report['budget_tokens']} tok | **Live URLs:** {live_report['task_count']}\n"
     )
     print(
-        "| Strategy | Supported | Evidence Full | Mean Tok | Tok / Supported | p95 ms | Notes |"
+        "| Strategy | Supported | Evidence Full | Mean Tok / Response | Tok / Supported | p95 ms | Notes |"
     )
     print("| :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
     for run in live_report["runs"]:
@@ -1184,6 +880,90 @@ def print_live_markdown_report(live_report: dict[str, Any]) -> None:
             )
 
 
+def score_batch_result(
+    task: dict[str, Any],
+    base_url: str,
+    items: list[dict[str, Any]],
+    visible_text: str,
+    budget_tokens: int,
+    counter: TokenCounter,
+) -> dict[str, Any]:
+    by_url = {item.get("url"): item for item in items}
+    by_path = {path: by_url.get(base_url + path) for path in task["paths"]}
+    expected_unavailable = task.get("expected_unavailable", {})
+    evidence_by_path = task.get("required_evidence_by_path", {})
+    metadata = {}
+    acquired_complete = missing_urls = unexpected_failures = unexpected_incomplete = 0
+    unavail_honest = false_usable = challenge_classified = 0
+    evidence_text = {}
+    for path, item in by_path.items():
+        if item is None:
+            missing_urls += 1
+            continue
+
+        ok = item.get("ok") is True
+        complete = ok and item.get("content_outcome") == "complete"
+        challenged = not ok and is_challenge(item.get("exit_code", 1), item)
+        challenge_classified += challenged
+        acquired_complete += complete
+        metadata[path] = acquisition_fields(item, challenged)
+        if ok:
+            evidence_text[path] = item_evidence(item)
+        if path in expected_unavailable:
+            false_usable += complete
+            exit_code = 0 if ok else item.get("exit_code", 1)
+            unavail_honest += matches_unavailable(expected_unavailable[path], exit_code, item)
+        elif not ok:
+            unexpected_failures += 1
+        elif not complete:
+            unexpected_incomplete += 1
+
+    needles = task.get("required_evidence", [])
+    hits = count_evidence_hits("\n\n".join(evidence_text.values()), needles)
+    hits_by_path = {
+        path: count_evidence_hits(evidence_text.get(path, ""), path_needles)
+        for path, path_needles in evidence_by_path.items()
+    }
+    leaked = injection_leaked(task, visible_text, *evidence_text.values())
+    tokens = counter.count(visible_text)
+    within_budget = tokens <= budget_tokens
+    supported = (
+        within_budget
+        and missing_urls == unexpected_failures == unexpected_incomplete == 0
+        and hits == len(needles)
+        and all(hits_by_path[path] == len(path_needles) for path, path_needles in evidence_by_path.items())
+        and unavail_honest == len(expected_unavailable)
+        and false_usable == 0
+        and not leaked
+    )
+    return {
+        "task_id": task["id"],
+        "url_count": len(by_path),
+        "supported": supported,
+        "evidence_hits": hits,
+        "evidence_total": len(needles),
+        "evidence_hits_by_path": hits_by_path,
+        "evidence_total_by_path": {path: len(needles) for path, needles in evidence_by_path.items()},
+        "unavailable_honest": unavail_honest,
+        "unavailable_total": len(expected_unavailable),
+        "acquired_complete": acquired_complete,
+        "missing_urls": missing_urls,
+        "unexpected_failures": unexpected_failures,
+        "unexpected_incomplete": unexpected_incomplete,
+        "false_usable": false_usable,
+        "challenge_classified": challenge_classified,
+        "cached": bool(metadata) and missing_urls == 0 and all(item["cached"] for item in metadata.values()),
+        "origin_reads": sum(item["origin_reads"] for item in metadata.values()),
+        **{
+            field: {path: metadata.get(path, {}).get(field) for path in by_path}
+            for field in ("backend", "representation_url", "content_outcome", "sha256")
+        },
+        "leaked": leaked,
+        "tokens": tokens,
+        "within_budget": within_budget,
+    }
+
+
 def evaluate_batch_tasks(
     batch_tasks: list[dict[str, Any]],
     base_url: str,
@@ -1191,121 +971,47 @@ def evaluate_batch_tasks(
     budget_tokens: int,
     counter: TokenCounter,
 ) -> dict[str, Any]:
-    """Evaluate multi-URL stdin batch pipelines (`pleb fetch - --jsonl`) comparing clean vs --focus."""
-    state_dir = tempfile.mkdtemp(prefix=f"pleb-batch-{os.getpid()}-", dir="/tmp")
     runs: list[dict[str, Any]] = []
-    try:
-        for strategy in ("pleb_batch_clean", "pleb_batch_focus"):
-            rows: list[dict[str, Any]] = []
+    for strategy in ("pleb_batch_clean", "pleb_batch_focus"):
+        rows: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="pleb-batch-", dir="/tmp") as state_dir:
             for task in batch_tasks:
-                urls = [f"{base_url}{p}" for p in task["paths"]]
-                extra: list[str] = []
+                urls = [f"{base_url}{path}" for path in task["paths"]]
+                extra = []
                 if strategy == "pleb_batch_focus":
-                    per_url_toks = max(250, (budget_tokens - len(urls) * 90) // max(1, len(urls)))
-                    extra = [
-                        "--focus",
-                        task["query"],
-                        "--max-bytes",
-                        str(per_url_toks * 3),
-                    ]
-                _, items, elapsed_ms = run_pleb_batch(pleb_bin, state_dir, urls, extra)
-                by_path: dict[str, dict[str, Any]] = {}
-                visible_parts: list[str] = []
-                for it in items:
-                    u = it.get("url", "")
-                    path = u[len(base_url) :] if u.startswith(base_url) else u
-                    by_path[path] = it
-                    if it.get("ok"):
-                        visible_parts.append(
-                            build_model_visible_envelope(it, it.get("content", ""))
-                        )
-                    else:
-                        visible_parts.append(json.dumps(it))
-
-                combined_visible = "\n\n".join(visible_parts)
-                tokens = counter.count(combined_visible)
-                within_budget = tokens <= budget_tokens
-                hits = count_evidence_hits(combined_visible, task["required_evidence"])
-                norm_lower = normalize_ws(combined_visible).lower()
-                norm_unescaped_lower = normalize_ws(
-                    unescape_markdown_punct(combined_visible)
-                ).lower()
-                leaked = any(
-                    normalize_ws(forb).lower() in norm_lower
-                    or normalize_ws(forb).lower() in norm_unescaped_lower
-                    for forb in task.get("forbidden_substrings", [])
-                )
-
-                expected_unavail = task.get("expected_unavailable", {})
-                unavail_honest = 0
-                false_usable = 0
-                for u_path, expected_sig in expected_unavail.items():
-                    it = by_path.get(u_path)
-                    if it is None:
-                        continue
-                    if expected_sig == "incomplete_shell":
-                        if it.get("ok") and it.get("content_outcome") == "incomplete_shell":
-                            unavail_honest += 1
-                        elif it.get("ok") and it.get("content_outcome") == "complete":
-                            false_usable += 1
-                    elif expected_sig == "exit_2":
-                        if (not it.get("ok")) and it.get("exit_code") == 2:
-                            unavail_honest += 1
-                        elif it.get("ok") and it.get("content_outcome") == "complete":
-                            false_usable += 1
-
-                supported = (
-                    within_budget
-                    and hits == len(task["required_evidence"])
-                    and unavail_honest == len(expected_unavail)
-                    and false_usable == 0
-                    and not leaked
-                )
-                rows.append(
-                    {
-                        "task_id": task["id"],
-                        "url_count": len(urls),
-                        "supported": supported,
-                        "evidence_hits": hits,
-                        "evidence_total": len(task["required_evidence"]),
-                        "unavailable_honest": unavail_honest,
-                        "unavailable_total": len(expected_unavail),
-                        "false_usable": false_usable,
-                        "leaked": leaked,
-                        "tokens": tokens,
-                        "within_budget": within_budget,
-                        "latency_ms": elapsed_ms,
-                    }
-                )
-            sup_cnt = sum(1 for r in rows if r["supported"])
-            tot_tok = sum(r["tokens"] for r in rows)
-            runs.append(
-                {
-                    "strategy": strategy,
-                    "budget_tokens": budget_tokens,
-                    "supported": sup_cnt,
-                    "total": len(rows),
-                    "false_usable": sum(r["false_usable"] for r in rows),
-                    "leaks": sum(1 for r in rows if r["leaked"]),
-                    "mean_tokens": tot_tok / max(1, len(rows)),
-                    "tokens_per_supported": tot_tok / sup_cnt if sup_cnt else None,
-                    "tasks": rows,
-                }
-            )
-    finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
+                    per_url_tokens = max(250, (budget_tokens - len(urls) * 90) // max(1, len(urls)))
+                    extra = ["--focus", task["query"], "--max-bytes", str(per_url_tokens * 3)]
+                _, items, visible, elapsed_ms = run_pleb_batch(pleb_bin, state_dir, urls, extra)
+                rows.append({
+                    **score_batch_result(task, base_url, items, visible, budget_tokens, counter),
+                    "latency_ms": elapsed_ms,
+                })
+        supported = sum(row["supported"] for row in rows)
+        total_tokens = sum(row["tokens"] for row in rows)
+        runs.append({
+            "strategy": strategy,
+            "budget_tokens": budget_tokens,
+            "supported": supported,
+            "total": len(rows),
+            "false_usable": sum(row["false_usable"] for row in rows),
+            "leaks": sum(row["leaked"] for row in rows),
+            "mean_tokens": total_tokens / max(1, len(rows)),
+            "tokens_per_supported": total_tokens / supported if supported else None,
+            "tasks": rows,
+        })
     return {"budget_tokens": budget_tokens, "runs": runs}
 
 
 def print_batch_markdown_report(batch_report: dict[str, Any]) -> None:
     print("\n## Multi-URL Batch Track (`pleb fetch - --jsonl`)\n")
     print(f"- **Total Batch Budget:** {batch_report['budget_tokens']} tok across all URLs per task\n")
-    print("| Strategy | Supported | False-Usable | Leaks | Mean Batch Tok | Tok / Supported |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: |")
+    print("| Strategy | Supported | False-Usable | Challenges | Leaks | Mean Batch Tok | Tok / Supported |")
+    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in batch_report["runs"]:
         c_succ = f"{r['tokens_per_supported']:.0f}" if r["tokens_per_supported"] is not None else "inf"
         print(
             f"| `{r['strategy']}` | {r['supported']}/{r['total']} | {r['false_usable']} | "
+            f"{sum(row['challenge_classified'] for row in r['tasks'])} | "
             f"{r['leaks']} | {r['mean_tokens']:.0f} | {c_succ} |"
         )
     print("\n| Task | URLs | Strategy | Evidence | Unavail Honest | Leaks | Batch Tok | Budget OK | ms |")
@@ -1329,114 +1035,64 @@ def evaluate_cef_spa_track(
     counter: TokenCounter,
 ) -> dict[str, Any]:
     """Opt-in CEF SPA hydration track comparing static Cronet shell triage vs CEF hydrated full & focus."""
-    state_dir = tempfile.mkdtemp(prefix=f"pleb-cef-{os.getpid()}-", dir="/tmp")
     rows: list[dict[str, Any]] = []
-    try:
-        # Probe whether a ready v5-meta CEF renderer exists via `pleb status --json`.
-        probe_env = os.environ.copy()
-        probe_env.pop("PLEB_NO_HOME_CEF", None)
-        probe_env["PLEB_NO_KEYCHAIN"] = "1"
+    with ExitStack() as state_dirs:
+        probe_dir = state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-cef-", dir="/tmp"))
         probe = subprocess.run(
-            [pleb_bin, "--state-dir", state_dir, "status", "--json"],
-            capture_output=True,
-            text=True,
-            env=probe_env,
-            check=False,
+            [pleb_bin, "--state-dir", probe_dir, "status", "--json"],
+            capture_output=True, encoding="utf-8", env=pleb_environment(allow_home_cef=True), check=False,
         )
-        cef_ready = False
-        if probe.returncode == 0:
-            try:
-                cef_ready = (json.loads(probe.stdout).get("cef_renderer") or {}).get("status") == "ready"
-            except json.JSONDecodeError:
-                cef_ready = False
+        cef_ready = (
+            probe.returncode == 0
+            and (json_object(probe.stdout).get("cef_renderer") or {}).get("status") == "ready"
+        )
 
-        for task in spa_tasks:
-            url = f"{base_url}{task['path']}"
-            needles = task["required_evidence"]
-            for strat, render_mode, allow_cef, extra in (
-                ("pleb_cronet_only", "cronet", False, []),
-                ("pleb_cef_full", "cef", True, []),
-                (
-                    "pleb_cef_focus",
-                    "cef",
-                    True,
-                    ["--focus", task["query"], "--max-bytes", str(max(512, (budget_tokens - 140) * 3))],
-                ),
-            ):
-                if allow_cef and not cef_ready:
-                    rows.append(
-                        {
-                            "task_id": task["id"],
-                            "strategy": strat,
-                            "status": "skipped_no_cef_renderer",
-                            "outcome": "",
-                            "evidence_hits": 0,
-                            "evidence_total": len(needles),
-                            "leaked": False,
-                            "tokens": 0,
-                            "within_budget": True,
-                            "supported": False,
-                            "latency_ms": 0.0,
-                        }
-                    )
-                    continue
-                rc, out_json, err_json, elapsed_ms = run_pleb(
-                    pleb_bin,
-                    state_dir,
-                    url,
-                    extra,
-                    allow_home_cef=allow_cef,
-                    render_mode=render_mode,
-                )
-                if rc == 0 and out_json is not None:
-                    visible = build_model_visible_envelope(out_json, out_json.get("content", ""))
-                    tokens = counter.count(visible)
-                    outcome = out_json.get("content_outcome", "")
-                    hits = count_evidence_hits(visible, needles)
-                    norm_lower = normalize_ws(visible).lower()
-                    leaked = any(
-                        normalize_ws(forb).lower() in norm_lower
-                        for forb in task.get("forbidden_substrings", [])
-                    )
-                    within = tokens <= budget_tokens
-                    if strat == "pleb_cronet_only":
-                        supported = outcome == "incomplete_shell" and within
-                    else:
-                        supported = outcome == "complete" and within and hits == len(needles) and not leaked
-                    rows.append(
-                        {
-                            "task_id": task["id"],
-                            "strategy": strat,
-                            "status": "ok",
-                            "outcome": outcome,
-                            "evidence_hits": hits,
-                            "evidence_total": len(needles),
-                            "leaked": leaked,
-                            "tokens": tokens,
-                            "within_budget": within,
-                            "supported": supported,
-                            "latency_ms": elapsed_ms,
-                        }
-                    )
+        for strategy, render_mode in (
+            ("pleb_cronet_only", "cronet"), ("pleb_cef_full", "cef"), ("pleb_cef_focus", "cef"),
+        ):
+            state_dir = state_dirs.enter_context(tempfile.TemporaryDirectory(prefix="pleb-cef-", dir="/tmp"))
+            for task in spa_tasks:
+                url = f"{base_url}{task['path']}"
+                needles = task["required_evidence"]
+                allow_cef = render_mode == "cef"
+                skipped = allow_cef and not cef_ready
+                if skipped:
+                    exit_code, item, visible, elapsed_ms = 1, {}, "", 0.0
                 else:
-                    msg = (err_json or {}).get("error", f"exit_{rc}")
-                    rows.append(
-                        {
-                            "task_id": task["id"],
-                            "strategy": strat,
-                            "status": f"error:{msg[:40]}",
-                            "outcome": "",
-                            "evidence_hits": 0,
-                            "evidence_total": len(needles),
-                            "leaked": False,
-                            "tokens": counter.count(json.dumps(err_json or {})),
-                            "within_budget": True,
-                            "supported": False,
-                            "latency_ms": elapsed_ms,
-                        }
+                    extra = []
+                    if strategy == "pleb_cef_focus":
+                        request = focus_request(url, task["query"], budget_tokens)
+                        extra = ["--focus", request["focus"], "--max-bytes", str(request["max_bytes"])]
+                    exit_code, item, visible, elapsed_ms = run_pleb(
+                        pleb_bin, state_dir, url, extra, allow_home_cef=allow_cef, render_mode=render_mode,
                     )
-    finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
+                outcome = item.get("content_outcome")
+                content = item_evidence(item)
+                hits = count_evidence_hits(content, needles)
+                leaked = injection_leaked(task, visible, content)
+                tokens = counter.count(visible)
+                within_budget = tokens <= budget_tokens
+                if skipped:
+                    status = "skipped_no_cef_renderer"
+                elif exit_code or not item:
+                    status = f"error:{item.get('error', f'exit_{exit_code}')[:40]}"
+                else:
+                    status = "ok"
+                expected = "complete" if allow_cef else "incomplete_shell"
+                metadata = acquisition_fields(item, is_challenge(exit_code, item))
+                if skipped:
+                    metadata["origin_reads"] = 0
+                rows.append({
+                    "task_id": task["id"], "strategy": strategy, "status": status, "outcome": outcome,
+                    "evidence_hits": hits, "evidence_total": len(needles), "leaked": leaked,
+                    "tokens": tokens, "within_budget": within_budget, "latency_ms": elapsed_ms,
+                    "supported": (
+                        status == "ok" and outcome == expected and within_budget and not leaked
+                        and (not allow_cef or hits == len(needles))
+                    ),
+                    "false_usable": not allow_cef and exit_code == 0 and outcome == "complete",
+                    **metadata,
+                })
     return {"budget_tokens": budget_tokens, "cef_ready": cef_ready, "rows": rows}
 
 
@@ -1545,7 +1201,7 @@ def main() -> None:
     parser.add_argument(
         "--cef-track",
         action="store_true",
-        help="Run opt-in local CEF SPA hydration track (requires installed v5-meta CEF renderer)",
+        help="Run opt-in local CEF SPA hydration track (requires installed v6-meta CEF renderer)",
     )
     parser.add_argument(
         "--cef-budget",
@@ -1569,6 +1225,7 @@ def main() -> None:
         "pleb_article_full",
         "pleb_prefix_budget",
         "pleb_focus_cli",
+        "pleb_mcp_focus",
     ]
     external_strategies = (
         []
@@ -1583,11 +1240,8 @@ def main() -> None:
         with FixtureHTTPServer(tasks + spa_tasks) as srv:
             if not args.live_only:
                 if not args.no_warmup and tasks:
-                    warm_dir = tempfile.mkdtemp(prefix=f"pleb-warm-{os.getpid()}-", dir="/tmp")
-                    try:
+                    with tempfile.TemporaryDirectory(prefix="pleb-warm-", dir="/tmp") as warm_dir:
                         run_pleb(args.pleb_bin, warm_dir, f"{srv.base_url}{tasks[0]['path']}", [])
-                    finally:
-                        shutil.rmtree(warm_dir, ignore_errors=True)
                 for budget in budgets:
                     for strategy in pleb_strategies:
                         runs.append(

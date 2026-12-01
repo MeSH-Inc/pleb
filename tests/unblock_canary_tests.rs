@@ -1,27 +1,29 @@
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::fetch::{
-    fetch_batch, fetch_document, BatchFetchOptions, BatchItemResult, FetchError, FetchOptions,
+    fetch_batch, fetch_document, BatchFetchOptions, BatchItemResult, ContentOutcome, FetchError,
+    FetchOptions, FetchOutput,
 };
 use pleb::policy::{BlockReason, RenderMode, SourceMode};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
-static CANARY_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+static STATE_DIRECTORY_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
-fn hermetic_state_dir(tag: &str) -> std::path::PathBuf {
-    let seq = CANARY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{tag}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn hermetic_state_dir() -> std::path::PathBuf {
+    let sequence = STATE_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(&dir).unwrap();
     dir
 }
 
@@ -147,7 +149,7 @@ async fn spawn_diagnostic_origin() -> String {
 #[tokio::test]
 async fn hermetic_403_block_diagnostics_and_challenge_headers() {
     let base = spawn_diagnostic_origin().await;
-    let state_dir = hermetic_state_dir("diag");
+    let state_dir = hermetic_state_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -295,10 +297,184 @@ async fn hermetic_403_block_diagnostics_and_challenge_headers() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
+struct CanaryTarget {
+    url: &'static str,
+    min_bytes: usize,
+    required_markers: &'static [&'static str],
+    allow_challenge: bool,
+}
+
+const CANARY_TARGETS: &[CanaryTarget] = &[
+    CanaryTarget {
+        url: "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
+        min_bytes: 512,
+        required_markers: &["markdown", "accept"],
+        allow_challenge: false,
+    },
+    CanaryTarget {
+        url: "https://www.reddit.com/r/rust/",
+        min_bytes: 512,
+        required_markers: &["rust"],
+        allow_challenge: true,
+    },
+    CanaryTarget {
+        url: "https://github.com/rust-lang/rust/blob/master/README.md",
+        min_bytes: 512,
+        required_markers: &["rust", "install"],
+        allow_challenge: false,
+    },
+    CanaryTarget {
+        url: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        min_bytes: 512,
+        required_markers: &["rust", "programming language"],
+        allow_challenge: false,
+    },
+    CanaryTarget {
+        url: "https://sqlite.org/wal.html",
+        min_bytes: 512,
+        required_markers: &["write-ahead", "wal"],
+        allow_challenge: false,
+    },
+    CanaryTarget {
+        url: "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
+        min_bytes: 512,
+        required_markers: &["mutex", "lock"],
+        allow_challenge: false,
+    },
+];
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanaryOutcome {
+    CompleteVerified,
+    IncompleteShell,
+    MissingEvidence,
+    ChallengeClassified,
+    BlockedOther,
+    Error,
+}
+
+fn evaluate_canary_result(
+    target: &CanaryTarget,
+    result: &Result<FetchOutput, FetchError>,
+) -> CanaryOutcome {
+    match result {
+        Ok(out) if out.content_outcome != ContentOutcome::Complete => {
+            CanaryOutcome::IncompleteShell
+        }
+        Ok(out) => {
+            let content = out.content.to_lowercase();
+            if out.content.len() >= target.min_bytes
+                && target
+                    .required_markers
+                    .iter()
+                    .all(|marker| content.contains(&marker.to_lowercase()))
+            {
+                CanaryOutcome::CompleteVerified
+            } else {
+                CanaryOutcome::MissingEvidence
+            }
+        }
+        Err(FetchError::Challenge { .. }) => CanaryOutcome::ChallengeClassified,
+        Err(FetchError::Blocked { .. }) => CanaryOutcome::BlockedOther,
+        Err(_) => CanaryOutcome::Error,
+    }
+}
+
+#[test]
+fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
+    let target = CanaryTarget {
+        url: "https://example.test/",
+        min_bytes: 10,
+        required_markers: &["Mutex", "lock"],
+        allow_challenge: true,
+    };
+    let output = |content_outcome, content: &str| FetchOutput {
+        url: target.url.into(),
+        final_url: target.url.into(),
+        representation_url: None,
+        status_code: 200,
+        content_type: None,
+        title: None,
+        content: content.into(),
+        content_bytes: content.len(),
+        strategy: "cronet".into(),
+        content_outcome,
+        acquired_sha256: String::new(),
+        escalated: false,
+        cached: false,
+        truncated: false,
+        next_offset: None,
+        slice_origin: Default::default(),
+        pre_slice_sections: None,
+        timing_ms: 0,
+        warning: None,
+        resources: Vec::new(),
+        sections: Vec::new(),
+        tools: Vec::new(),
+        ui_gates: Vec::new(),
+    };
+    let cases = [
+        (
+            Ok(output(ContentOutcome::Complete, "MUTEX LOCK acquired")),
+            CanaryOutcome::CompleteVerified,
+        ),
+        (
+            Ok(output(
+                ContentOutcome::IncompleteShell,
+                "MUTEX LOCK acquired",
+            )),
+            CanaryOutcome::IncompleteShell,
+        ),
+        (
+            Ok(output(
+                ContentOutcome::ImageOnlyDocument,
+                "MUTEX LOCK acquired",
+            )),
+            CanaryOutcome::IncompleteShell,
+        ),
+        (
+            Ok(output(ContentOutcome::Complete, "Mutex documentation")),
+            CanaryOutcome::MissingEvidence,
+        ),
+        (
+            Ok(output(ContentOutcome::Complete, "Mutexlock")),
+            CanaryOutcome::MissingEvidence,
+        ),
+        (
+            Err(FetchError::Challenge {
+                url: target.url.into(),
+                status: 403,
+                reason: "challenge".into(),
+            }),
+            CanaryOutcome::ChallengeClassified,
+        ),
+        (
+            Err(FetchError::Blocked {
+                url: target.url.into(),
+                status: 403,
+                reason: BlockReason::EdgeWafBlock,
+                detail: "access denied".into(),
+            }),
+            CanaryOutcome::BlockedOther,
+        ),
+        (
+            Err(FetchError::HttpError {
+                url: target.url.into(),
+                status: 404,
+            }),
+            CanaryOutcome::Error,
+        ),
+    ];
+    for (result, expected) in cases {
+        assert_eq!(evaluate_canary_result(&target, &result), expected);
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn live_harness_403_unblock_canary() {
-    let state_dir = hermetic_state_dir("live-canary");
+    let state_dir = hermetic_state_dir();
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
 
     let ctx = RuntimeContext::new(RuntimeConfig {
@@ -307,51 +483,65 @@ async fn live_harness_403_unblock_canary() {
         cef_timeout: Duration::from_secs(30),
         use_daemon: false,
         no_web_bot_auth: true,
+        cef_renderer_executable: Some(state_dir.join("missing-cef")),
         ..Default::default()
     })
     .unwrap();
 
-    let urls = [
-        "https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/",
-        "https://www.reddit.com/r/rust/",
-        "https://github.com/rust-lang/rust/blob/master/README.md",
-        "https://en.wikipedia.org/wiki/Rust_(programming_language)",
-        "https://sqlite.org/wal.html",
-        "https://doc.rust-lang.org/std/sync/struct.Mutex.html",
-    ];
-
-    let mut passes = 0usize;
-    eprintln!("url | outcome | status | strategy | escalated | timing_ms | block_reason");
-    for url in urls {
-        match fetch_document(&ctx, url, &FetchOptions::default()).await {
-            Ok(out) => {
-                let non_empty = !out.content.trim().is_empty();
-                if non_empty {
-                    passes += 1;
-                }
-                eprintln!(
-                    "{url} | {} | {} | {} | {} | {}ms | -",
-                    if non_empty { "ok" } else { "empty" },
-                    out.status_code,
-                    out.strategy,
-                    out.escalated,
-                    out.timing_ms
-                );
-            }
+    let mut counts = BTreeMap::new();
+    let mut failed = Vec::new();
+    eprintln!(
+        "url | outcome | content_outcome | status | strategy | repr | escalated | cached | bytes | timing_ms | block_reason"
+    );
+    for target in CANARY_TARGETS {
+        let url = target.url;
+        let started = Instant::now();
+        let result = fetch_document(&ctx, url, &FetchOptions::default()).await;
+        let outcome = evaluate_canary_result(target, &result);
+        *counts.entry(outcome).or_insert(0usize) += 1;
+        if outcome != CanaryOutcome::CompleteVerified
+            && !(target.allow_challenge && outcome == CanaryOutcome::ChallengeClassified)
+        {
+            failed.push((url, outcome));
+        }
+        match result {
+            Ok(out) => eprintln!(
+                "{url} | {outcome:?} | {} | {} | {} | {} | {} | {} | {} | {} | -",
+                out.content_outcome.as_str(),
+                out.status_code,
+                out.strategy,
+                out.representation_url.as_deref().unwrap_or(&out.final_url),
+                out.escalated,
+                out.cached,
+                out.content.len(),
+                out.timing_ms
+            ),
             Err(err) => {
+                let status = match &err {
+                    FetchError::Challenge { status, .. }
+                    | FetchError::Blocked { status, .. }
+                    | FetchError::HttpError { status, .. } => status.to_string(),
+                    _ => "-".into(),
+                };
+                let timing_ms = started.elapsed().as_millis();
                 eprintln!(
-                    "{url} | err ({}) | - | - | - | - | {:?}",
-                    err.kind(),
+                    "{url} | {outcome:?} | - | {status} | - | - | - | - | 0 | {timing_ms} | {:?}",
                     err.block_reason()
                 );
             }
         }
     }
 
-    let _ = std::fs::remove_dir_all(&state_dir);
-    assert!(
-        passes >= 5,
-        "live harness 403 canary passed only {passes}/{} URLs",
-        urls.len()
+    let count = |outcome| counts.get(&outcome).copied().unwrap_or(0);
+    eprintln!(
+        "complete_verified={} challenge_classified={} incomplete_shell={} missing_evidence={} blocked_other={} errors={}",
+        count(CanaryOutcome::CompleteVerified),
+        count(CanaryOutcome::ChallengeClassified),
+        count(CanaryOutcome::IncompleteShell),
+        count(CanaryOutcome::MissingEvidence),
+        count(CanaryOutcome::BlockedOther),
+        count(CanaryOutcome::Error),
     );
+    let _ = std::fs::remove_dir_all(&state_dir);
+    assert!(failed.is_empty(), "live canary failed: {failed:?}");
 }
