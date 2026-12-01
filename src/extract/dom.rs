@@ -122,6 +122,9 @@ static CHECKBOX_POPUP_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("input[type=\"checkbox\"][aria-haspopup=\"true\"]").unwrap());
 pub(crate) static WEBMCP_FORM_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("form[toolname][tooldescription]").unwrap());
+static FORM_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("form").unwrap());
+static HIDDEN_INPUT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("input[type=\"hidden\"][name]").unwrap());
 
 /// Unified structural visibility classification shared across pruning, disclosure rescue,
 /// UI-gate indexing, and WebMCP discovery.
@@ -265,6 +268,59 @@ impl ParsedHtml {
         *self
             .text_metrics_cache
             .get_or_init(|| self.compute_text_metrics())
+    }
+
+    /// Detects an active hidden JavaScript/proof-of-work challenge form paired with scripts.
+    ///
+    /// Inspects parsed DOM `<form>` and `<input type="hidden" name="...">` elements so escaped
+    /// code examples inside `<pre>`/`<code>` never trigger false positives.
+    pub fn has_hidden_js_challenge_form(&self) -> bool {
+        if self.text_metrics().script_count == 0 {
+            return false;
+        }
+        const CHALLENGE_INPUT_NAMES: &[&str] = &[
+            "js_challenge",
+            "jsc_token",
+            "jschl_vc",
+            "jschl_answer",
+            "pow_solution",
+            "challenge_solution",
+            "challenge_token",
+        ];
+        for form in self.doc.select(&FORM_SEL) {
+            let form_hidden = form.value().attr("hidden").is_some()
+                || form.value().attr("style").is_some_and(|style| {
+                    let compact: String = style
+                        .chars()
+                        .filter(|ch| !ch.is_ascii_whitespace())
+                        .collect();
+                    compact.to_ascii_lowercase().contains("display:none")
+                });
+            let mut hidden_input_count = 0usize;
+            let mut has_solution_input = false;
+            for input in form.select(&HIDDEN_INPUT_SEL) {
+                let Some(name) = input.value().attr("name").map(str::trim) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                hidden_input_count += 1;
+                if CHALLENGE_INPUT_NAMES
+                    .iter()
+                    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                {
+                    return true;
+                }
+                if name.eq_ignore_ascii_case("solution") {
+                    has_solution_input = true;
+                }
+            }
+            if form_hidden && has_solution_input && hidden_input_count >= 2 {
+                return true;
+            }
+        }
+        false
     }
 
     fn compute_text_metrics(&self) -> DomTextMetrics {

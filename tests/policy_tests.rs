@@ -827,3 +827,43 @@ fn classify_response_with_headers_maps_403_login_redirect_to_login_wall_with_inv
         }
     );
 }
+
+#[test]
+fn hidden_js_challenge_form_classifies_only_low_prose_active_forms() {
+    let active_interstitial = r#"<!DOCTYPE html>
+<html>
+  <head>
+    <title>Forum</title>
+    <script>document.forms[0].elements.namedItem("solution").value="ok";document.forms[0].requestSubmit();</script>
+  </head>
+  <body>
+    <main><div class="logo"></div></main>
+    <form hidden method="GET" action="/r/rust/">
+      <input type="hidden" name="solution" />
+      <input type="hidden" name="js_challenge" value="1" />
+      <input type="hidden" name="jsc_token" value="deadbeef" />
+    </form>
+  </body>
+</html>"#;
+    assert!(matches!(
+        classify_response(200, true, active_interstitial),
+        ResponseClassification::Challenge { status: 200, .. }
+    ));
+
+    // Inverse false-positive 1: technical article quoting the challenge form in prose/code stays Ok.
+    let quoted_in_article = format!(
+        r#"<!DOCTYPE html><html><head><title>Bot Interstitials</title><script>console.log("ok");</script></head><body><article><h1>Analyzing JS Challenge Forms</h1><p>{}</p><pre><code>&lt;form hidden&gt;&lt;input type="hidden" name="js_challenge" value="1"&gt;&lt;input type="hidden" name="solution"&gt;&lt;/form&gt;</code></pre></article></body></html>"#,
+        "Detailed explanation of HTTP 200 proof-of-work interstitial mechanics. ".repeat(15)
+    );
+    assert_eq!(
+        classify_response(200, true, &quoted_in_article),
+        ResponseClassification::Ok
+    );
+
+    // Inverse false-positive 2: short page with an ordinary CSRF hidden form is NOT a challenge.
+    let csrf_form = r#"<!DOCTYPE html><html><head><title>Newsletter</title><script>window.ok=1;</script></head><body><form method="POST" action="/subscribe"><input type="hidden" name="csrf_token" value="abc123" /><input type="email" name="email" /><button type="submit">Subscribe</button></form></body></html>"#;
+    assert_eq!(
+        classify_response(200, true, csrf_form),
+        ResponseClassification::Ok
+    );
+}

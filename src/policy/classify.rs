@@ -148,6 +148,15 @@ pub fn classify_response_with_headers(
         if let Some(reason) = detect_challenge_lower(&lower) {
             return ResponseClassification::Challenge { status, reason };
         }
+        if is_html && lower.contains("<form") {
+            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+            if doc.text_metrics().prose_bytes < 600 && doc.has_hidden_js_challenge_form() {
+                return ResponseClassification::Challenge {
+                    status,
+                    reason: "JavaScript challenge form interstitial".to_string(),
+                };
+            }
+        }
         let reason = if status == 403 && is_login_redirect(requested_url, final_url) {
             BlockReason::LoginWall
         } else if headers.is_edge_waf() {
@@ -199,6 +208,15 @@ pub fn classify_response_with_headers(
         let lower = body.to_ascii_lowercase();
         if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len(), true) {
             return ResponseClassification::Challenge { status, reason };
+        }
+        if lower.contains("<form") {
+            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+            if doc.has_hidden_js_challenge_form() {
+                return ResponseClassification::Challenge {
+                    status,
+                    reason: "JavaScript challenge form interstitial".to_string(),
+                };
+            }
         }
         if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed) {
             return ResponseClassification::JavaScriptShell { reason };
@@ -309,10 +327,16 @@ pub fn detect_interstitial_challenge(body: &str) -> Option<String> {
     if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len(), false) {
         return Some(reason);
     }
-    if body.len() >= 50_000 && body.len() <= 2_000_000 {
-        let small_prose = dom::ParsedHtml::parse(body).text_metrics().prose_bytes < 600;
+    if body.len() <= 2_000_000 && (body.len() >= 50_000 || lower.contains("<form")) {
+        let doc = dom::ParsedHtml::parse(body);
+        let small_prose = doc.text_metrics().prose_bytes < 600;
         if small_prose {
-            return detect_interstitial_challenge_lower(&lower, body.len(), true);
+            if let Some(reason) = detect_interstitial_challenge_lower(&lower, body.len(), true) {
+                return Some(reason);
+            }
+            if lower.contains("<form") && doc.has_hidden_js_challenge_form() {
+                return Some("JavaScript challenge form interstitial".to_string());
+            }
         }
     }
     None
