@@ -1,3 +1,5 @@
+use crate::common::{initialize_params, initialize_request, send_rpc, TempStateDir};
+
 use pleb::crawl::{
     CrawlFailure, CrawlPage, CrawlResult, DiscoveredDocumentLeaf, DocumentLeafKind, MapResult,
     TraversalStopReason,
@@ -12,39 +14,14 @@ use pleb::search::{SearchResponse, SearchResult};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const OPERATIONS: [&str; 6] = ["fetch", "extract", "search", "crawl", "map", "status"];
 const UNWRITABLE: &str = "/dev/null/unwritable";
 const URL: &str = "https://example.com/manual";
 const FINAL_URL: &str = "https://example.com/manual/";
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
-
-struct StateDirectory(PathBuf);
-
-impl StateDirectory {
-    fn new() -> Self {
-        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
-        let mut directory = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
-        }
-        directory.create(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for StateDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn pleb(home: impl AsRef<Path>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
@@ -109,8 +86,8 @@ fn schema_cli_is_offline_and_deterministic() {
         }
     }
     assert!(!Path::new(UNWRITABLE).exists());
-    let state = StateDirectory::new();
-    let unused_home = state.0.join("unused");
+    let state = TempStateDir::new();
+    let unused_home = state.path().join("unused");
     success(
         pleb(&unused_home)
             .args(["schema", "status"])
@@ -517,7 +494,7 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
     mcp_exchange(
         state,
         [
-            (0, "initialize", valid_initialize()),
+            (0, "initialize", initialize_params("2025-06-18")),
             (1, "tools/list", json!({})),
             (
                 2,
@@ -543,11 +520,6 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
     .into_iter()
     .skip(1)
     .collect()
-}
-
-fn valid_initialize() -> Value {
-    json!({"protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "test", "version": "1.0"}})
 }
 
 fn mcp_exchange(
@@ -583,10 +555,10 @@ fn mcp_exchange(
 
 #[test]
 fn malformed_initialize_keeps_structured_content_disabled() {
-    let state = StateDirectory::new();
+    let state = TempStateDir::new();
     let mut malformed = vec![Value::Null, json!([])];
     for field in ["protocolVersion", "capabilities", "clientInfo"] {
-        let mut params = valid_initialize();
+        let mut params = initialize_params("2025-06-18");
         params.as_object_mut().unwrap().remove(field);
         malformed.push(params);
     }
@@ -597,12 +569,12 @@ fn malformed_initialize_keeps_structured_content_disabled() {
         ("clientInfo", json!({"name": "  ", "version": "1.0"})),
         ("clientInfo", json!({"name": "test", "version": 1})),
     ] {
-        let mut params = valid_initialize();
+        let mut params = initialize_params("2025-06-18");
         params[field] = value;
         malformed.push(params);
     }
     let responses = mcp_exchange(
-        &state.0,
+        state.path(),
         malformed.into_iter().enumerate().flat_map(|(i, params)| {
             [
                 (2 * i, "initialize", params),
@@ -627,7 +599,7 @@ fn malformed_initialize_keeps_structured_content_disabled() {
 
 #[test]
 fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
-    let state = StateDirectory::new();
+    let state = TempStateDir::new();
     let unknown = [
         (
             "pleb_extract",
@@ -640,7 +612,7 @@ fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
         ("pleb_crawl", "unexpected", json!({"url": "invalid"})),
         ("pleb_map", "unexpected", json!({"url": "invalid"})),
     ];
-    let responses = mcp_exchange(&state.0, unknown.iter().enumerate().map(|(id, (name, key, args))| {
+    let responses = mcp_exchange(state.path(), unknown.iter().enumerate().map(|(id, (name, key, args))| {
         let mut args = args.clone();
         args[*key] = json!("0".repeat(64));
         (id, "tools/call", json!({"name": name, "arguments": args}))
@@ -663,12 +635,12 @@ fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
 
 #[test]
 fn negotiated_extract_uses_bounded_title_in_text_and_metadata() {
-    let state = StateDirectory::new();
+    let state = TempStateDir::new();
     let title = "T".repeat(70 * 1024);
     let responses = mcp_exchange(
-        &state.0,
+        state.path(),
         [
-            (0, "initialize", valid_initialize()),
+            (0, "initialize", initialize_params("2025-06-18")),
             (
                 1,
                 "tools/call",
@@ -778,11 +750,11 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         &[without(&stage, "staged_path")],
     );
 
-    let state = StateDirectory::new();
-    let input = state.0.join("manual.html");
+    let state = TempStateDir::new();
+    let input = state.path().join("manual.html");
     std::fs::write(&input, "<html><head><title>Manual</title></head><body><main><p>Manual content.</p></main></body></html>").unwrap();
     let extract = |args: &[&str]| {
-        let result = pleb(&state.0)
+        let result = pleb(state.path())
             .args(["extract", "--json"])
             .arg(&input)
             .args(args)
@@ -914,8 +886,13 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         &[without(&map, "from_sitemap")],
     );
 
-    let status = self::success(pleb(&state.0).args(["status", "--json"]).output().unwrap());
-    let responses = mcp_responses(&state.0);
+    let status = self::success(
+        pleb(state.path())
+            .args(["status", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let responses = mcp_responses(state.path());
     let status_result = &responses[1]["result"];
     let error_result = &responses[2]["result"];
     assert_eq!(status_result["isError"], false);
@@ -997,8 +974,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
 #[test]
 fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
-    let state = StateDirectory::new();
-    let responses = mcp_responses(&state.0);
+    let state = TempStateDir::new();
+    let responses = mcp_responses(state.path());
     let catalog_json = serde_json::to_string(&responses[0]["result"]["tools"]).unwrap();
     let catalog_bytes = catalog_json.len();
     assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
@@ -1103,10 +1080,10 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
 
 #[tokio::test]
 async fn negotiated_network_tools_match_their_standalone_schemas() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
     let catalog = schema_catalog();
     let operations = &catalog["operations"];
-    let state = StateDirectory::new();
+    let state = TempStateDir::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let body = r#"<main><h1>Manual</h1><h2>A</h2><p>First section.</p>
@@ -1139,7 +1116,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
 
     let ctx = std::sync::Arc::new(
         pleb::context::RuntimeContext::new(pleb::context::RuntimeConfig {
-            state_dir: state.0.clone(),
+            state_dir: state.path().to_path_buf(),
             use_daemon: false,
             no_web_bot_auth: true,
             allow_local_mcp_batch_for_tests: true,
@@ -1156,17 +1133,9 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
     ));
     let mut reader = BufReader::new(client_in);
     let url = format!("{origin}/manual");
-    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}});
-    writer
-        .write_all(format!("{initialize}\n").as_bytes())
-        .await
-        .unwrap();
-    let mut line = String::new();
-    reader.read_line(&mut line).await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&line).unwrap()["result"]["protocolVersion"],
-        "2025-06-18"
-    );
+    let initialize = initialize_request(0, "2025-06-18");
+    let initialized = send_rpc(&mut writer, &mut reader, &initialize).await;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
     let mut fetch_instances = Vec::new();
     let mut invalid_fetch = Vec::new();
     for (name, args, missing) in [
@@ -1196,13 +1165,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
     ] {
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": format!("pleb_{name}"), "arguments": args}});
-        writer
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
+        let response = send_rpc(&mut writer, &mut reader, &request).await;
         assert_eq!(response["result"]["isError"], false, "{response}");
         let structured = &response["result"]["structuredContent"];
         let invalid = without(structured, missing);
@@ -1241,7 +1204,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
     drop(writer);
     mcp.await.unwrap().unwrap();
 
-    let mut command = pleb(&state.0);
+    let mut command = pleb(state.path());
     command
         .args(["--no-daemon", "mcp"])
         .env("SEARXNG_URL", &origin)

@@ -1,47 +1,10 @@
+use crate::common::TempStateDir;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-        fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<std::ffi::OsStr> for TempDir {
-    fn as_ref(&self) -> &std::ffi::OsStr {
-        self.0.as_os_str()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_dir() -> TempDir {
-    TempDir::new()
-}
 
 async fn spawn_cli_test_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -108,8 +71,8 @@ async fn spawn_cli_test_server() -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
     let base = spawn_cli_test_server().await;
-    let state_dir = temp_dir();
-    let out_dir = temp_dir();
+    let state_dir = TempStateDir::new();
+    let out_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. status --json emits structured JSON.
@@ -310,7 +273,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
     use tokio::io::AsyncWriteExt as _;
 
     let base = spawn_cli_test_server().await;
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Multi-URL --json returns ordered JSON array.
@@ -499,7 +462,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .await;
 }
 
-fn wave14_batch_stdin_command(state: &TempDir) -> Command {
+fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
     use std::process::Stdio;
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
@@ -531,7 +494,7 @@ async fn wave14_cli_jsonl_stream_flushes_before_eof_and_stops_on_broken_pipe() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let base = spawn_cli_test_server().await;
-    let state = temp_dir();
+    let state = TempStateDir::new();
     let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -625,7 +588,7 @@ async fn wave14_cli_jsonl_stdin_validates_empty_and_bounded_input_offline() {
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let state = temp_dir();
+    let state = TempStateDir::new();
     for break_pipe in [false, true] {
         let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -719,7 +682,7 @@ async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
     use std::time::Duration;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let state = temp_dir();
+    let state = TempStateDir::new();
     let storage = state.path().join("storage.json");
     fs::write(&storage, br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#).unwrap();
     fs::set_permissions(&storage, fs::Permissions::from_mode(0o600)).unwrap();
@@ -760,7 +723,7 @@ async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
 #[tokio::test]
 async fn adversarial_status_json_defaults_and_readme_contract_parity() {
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir = TempDir::new();
+    let state_dir = TempStateDir::new();
 
     // `pleb status --json` must emit clean default daemon fields when no daemon is running.
     let out = Command::new(pleb_bin)
@@ -1307,7 +1270,7 @@ async fn adversarial_status_json_defaults_and_readme_contract_parity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts() {
     let base = spawn_cli_test_server().await;
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Direct --stage with --referer stages PNG and prints local path on stdout.
@@ -1462,7 +1425,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt as _;
 
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Help parity for `pleb search --help`, `pleb auth --help`, and `pleb auth set --help`.
@@ -1734,7 +1697,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
 #[tokio::test]
 async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
 
     // 1. status --json redacts query tokens from --cdp-url and reports prefer_cdp.
     let status_out = Command::new(pleb_bin)
@@ -1857,7 +1820,7 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
 
 #[tokio::test]
 async fn boolean_env_flags_accept_documented_numeric_values() {
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let status = |value: &'static str| {
         Command::new(env!("CARGO_BIN_EXE_pleb"))
             .env("PLEB_NO_KEYCHAIN", "1")
@@ -1997,7 +1960,7 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
     });
 
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let ws_url = format!("ws://127.0.0.1:{}/devtools/browser", addr.port());
 
     let out = Command::new(pleb_bin)
@@ -2034,7 +1997,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
     use tokio::io::AsyncWriteExt;
 
     let base = spawn_cli_test_server().await;
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Unknown CLI flags without --json exit 1 (never colliding with exit 2); --help/--version exit 0.
@@ -2287,9 +2250,9 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
 
 #[tokio::test]
 async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() {
-    let state_dir = temp_dir();
-    let skill_root = temp_dir();
-    let home_root = temp_dir();
+    let state_dir = TempStateDir::new();
+    let skill_root = TempStateDir::new();
+    let home_root = TempStateDir::new();
     let skill_command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
         command
@@ -2380,7 +2343,9 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
     // Exercise the actual prior release, whose installer wrote no checksum sidecar.
     let mut prior_skill = Vec::new();
     std::io::Read::read_to_end(
-        &mut flate2::read::GzDecoder::new(&include_bytes!("fixtures/pleb-skill-v0.4.1.md.gz")[..]),
+        &mut flate2::read::GzDecoder::new(
+            &include_bytes!("../fixtures/pleb-skill-v0.4.1.md.gz")[..],
+        ),
         &mut prior_skill,
     )
     .unwrap();
@@ -2464,9 +2429,9 @@ async fn cli_skill_install_updates_bundled_skills_and_protects_customizations() 
 #[tokio::test]
 async fn cli_skill_install_and_status_resolve_codex_home() {
     for use_codex_home in [true, false] {
-        let state_dir = temp_dir();
-        let home = temp_dir();
-        let codex_home = temp_dir();
+        let state_dir = TempStateDir::new();
+        let home = TempStateDir::new();
+        let codex_home = TempStateDir::new();
         let skill_command = || {
             let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
             command
@@ -2527,9 +2492,9 @@ async fn install_skill_script_preserves_legacy_claude_directory_and_links_five_t
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = repository.join("skills/pleb").canonicalize().unwrap();
     for use_codex_home in [true, false] {
-        let state_dir = temp_dir();
-        let home = temp_dir();
-        let codex_home = temp_dir();
+        let state_dir = TempStateDir::new();
+        let home = TempStateDir::new();
+        let codex_home = TempStateDir::new();
         let legacy_claude_skill = home.path().join(".claude/skills/wick");
         fs::create_dir_all(&legacy_claude_skill).unwrap();
         let preserved_file = legacy_claude_skill.join("keep.txt");
@@ -2628,7 +2593,7 @@ async fn cli_stage_resources_with_max_bytes_prints_staged_paths_on_stderr() {
     });
 
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let diagram_id = pleb::extract::resource_identifier(&format!("{base}/arch.png"));
 
     let out = Command::new(pleb_bin)
@@ -2715,16 +2680,7 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     });
 
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir =
-        std::path::PathBuf::from(format!("/tmp/pleb-t-{}-cli-slice", std::process::id()));
-    let _ = fs::remove_dir_all(&state_dir);
-    fs::create_dir_all(&state_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
+    let state_dir = TempStateDir::new();
     for bad_args in [
         vec![
             "fetch",
@@ -2916,13 +2872,11 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
     assert!(combined.contains("alpha line"));
     assert!(combined.contains("delta line"));
     assert!(combined.contains("Extra trailing appendix notes."));
-
-    let _ = fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     for bad_args in [
@@ -3034,7 +2988,7 @@ async fn cli_map_seed_challenge_exits_before_sitemap_discovery() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
         .arg("--state-dir")
         .arg(dir.path())
@@ -3115,7 +3069,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
         }
     });
 
-    let state_dir = temp_dir();
+    let state_dir = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. Large fetch emits `Sections (...)` cue on stderr before full body.
@@ -3252,7 +3206,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
 
 #[tokio::test]
 async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
-    let state = temp_dir();
+    let state = TempStateDir::new();
     let digest = "0".repeat(64);
     let url = "http://127.0.0.1:1/unreachable";
     for arguments in [
@@ -3283,7 +3237,7 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
 #[tokio::test]
 async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
     let base = spawn_cli_test_server().await;
-    let state = temp_dir();
+    let state = TempStateDir::new();
     let output_path = state.path().join("existing.txt");
     fs::write(&output_path, "keep this").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));

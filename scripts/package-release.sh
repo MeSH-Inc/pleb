@@ -247,6 +247,7 @@ fi
 cp -R "$REPO_ROOT/cef/." "${PKG_ROOT}/share/pleb/cef/"
 install -m 0755 "$REPO_ROOT/scripts/install-cef-mac.sh" "${PKG_ROOT}/share/pleb/scripts/install-cef-mac.sh"
 install -m 0755 "$REPO_ROOT/scripts/install-cef-linux.sh" "${PKG_ROOT}/share/pleb/scripts/install-cef-linux.sh"
+install -m 0755 "$REPO_ROOT/scripts/generate-reveal-header.py" "${PKG_ROOT}/share/pleb/scripts/generate-reveal-header.py"
 install -m 0755 "$REPO_ROOT/scripts/install-skill.sh" "${PKG_ROOT}/share/pleb/scripts/install-skill.sh"
 install -m 0644 "$REPO_ROOT/skills/pleb/SKILL.md" "${PKG_ROOT}/share/pleb/skills/pleb/SKILL.md"
 install -m 0644 "$REPO_ROOT/LICENSE" "${PKG_ROOT}/LICENSE"

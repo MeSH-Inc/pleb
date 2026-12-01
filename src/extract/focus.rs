@@ -201,10 +201,6 @@ pub(super) fn format_byte_size(bytes: usize) -> String {
 
 /// Extract exact Markdown section(s) matching `selector` (exact -> prefix -> substring,
 /// case-insensitive after link/backslash/whitespace normalization), including nested subsections.
-pub fn extract_section(markdown: &str, selector: &str) -> SectionExtractResult {
-    extract_section_with_redaction(markdown, selector, false)
-}
-
 pub(super) fn extract_section_with_redaction(
     markdown: &str,
     selector: &str,

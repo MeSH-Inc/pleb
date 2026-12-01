@@ -179,7 +179,7 @@ pub enum Refresh304Outcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct PageCacheStoreInput {
+pub struct PageCacheStoreInput<'a> {
     pub request_url: String,
     pub final_url: String,
     pub extract_base_url: Option<String>,
@@ -188,7 +188,7 @@ pub struct PageCacheStoreInput {
     pub content_type: Option<String>,
     pub strategy: String,
     pub content_outcome: ContentOutcome,
-    pub body: Vec<u8>,
+    pub body: &'a [u8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,7 +635,7 @@ impl PageCache {
         expected_gen: u64,
         expected_revision: Option<u64>,
         key_hex: &str,
-        input: &PageCacheStoreInput,
+        input: &PageCacheStoreInput<'_>,
         evidence: &HttpCacheEvidence,
         now_unix: u64,
     ) -> Result<bool> {
@@ -650,13 +650,47 @@ impl PageCache {
         )
     }
 
+    /// Replace the stale revision only when it belongs to the actual admission key.
+    /// If admission fails, evict only the stale revision observed by acquisition.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_with_digest(
+    pub(crate) fn commit_or_evict(
+        &self,
+        generation: u64,
+        key: &str,
+        stale: Option<(&str, u64)>,
+        input: PageCacheStoreInput<'_>,
+        evidence: &HttpCacheEvidence,
+        now: u64,
+        digest: &str,
+    ) {
+        let expected_revision = stale
+            .filter(|(stale_key, _)| *stale_key == key)
+            .map(|(_, revision)| revision);
+        let stored = self
+            .store_with_digest(
+                generation,
+                expected_revision,
+                key,
+                &input,
+                evidence,
+                now,
+                Some(digest),
+            )
+            .unwrap_or(false);
+        if !stored {
+            if let Some((stale_key, revision)) = stale {
+                let _ = self.evict_if_matches(generation, stale_key, revision);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_with_digest(
         &self,
         expected_gen: u64,
         expected_revision: Option<u64>,
         key_hex: &str,
-        input: &PageCacheStoreInput,
+        input: &PageCacheStoreInput<'_>,
         evidence: &HttpCacheEvidence,
         now_unix: u64,
         body_sha256: Option<&str>,
@@ -697,9 +731,9 @@ impl PageCache {
             stored_at_unix: now_unix,
             expires_at_unix,
             body_len: input.body.len(),
-            body_sha256: body_sha256.map_or_else(|| sha256_hex(&input.body), str::to_owned),
+            body_sha256: body_sha256.map_or_else(|| sha256_hex(input.body), str::to_owned),
         };
-        let encoded = encode_record(&header, &input.body)?;
+        let encoded = encode_record(&header, input.body)?;
         if encoded.len() as u64 > self.max_total_bytes {
             return Ok(false);
         }
@@ -1544,7 +1578,7 @@ mod tests {
             content_type: Some("text/html".to_string()),
             strategy: "cronet".to_string(),
             content_outcome: ContentOutcome::Complete,
-            body: b"<html>hello</html>".to_vec(),
+            body: b"<html>hello</html>",
         };
 
         let gen0 = cache.current_generation();

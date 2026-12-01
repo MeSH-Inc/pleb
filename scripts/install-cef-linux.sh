@@ -128,6 +128,7 @@ if [[ "$FORCE" -eq 0 \
     exit 0
 fi
 
+GEN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pleb-cef-build.XXXXXX")"
 TMP_TAR=""
 LOCK_HELD_DIR=0
 
@@ -139,12 +140,16 @@ release_sdk_lock() {
 }
 
 cleanup() {
+    rm -rf "$GEN_DIR"
     if [[ -n "$TMP_TAR" ]]; then
         rm -f "$TMP_TAR"
     fi
     release_sdk_lock
 }
 trap cleanup EXIT
+
+python3 "$SCRIPT_DIR/generate-reveal-header.py" \
+    "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
 
 verify_sha1() {
     local file="$1"
@@ -217,6 +222,7 @@ echo "Compiling pleb-renderer and pleb-helper (${RENDERER_PROTOCOL})..."
 gcc -o pleb-renderer "$RENDERER_SRC/renderer_linux.c" \
     -DCEF_API_VERSION="${CEF_API_VERSION}" \
     -I"$SDK_DIR" \
+    -I "$GEN_DIR" \
     -I"$RENDERER_SRC" \
     -L. -lcef \
     -Wl,-rpath,'$ORIGIN' \
@@ -225,6 +231,7 @@ gcc -o pleb-renderer "$RENDERER_SRC/renderer_linux.c" \
 gcc -o pleb-helper "$RENDERER_SRC/helper_linux.c" \
     -DCEF_API_VERSION="${CEF_API_VERSION}" \
     -I"$SDK_DIR" \
+    -I "$GEN_DIR" \
     -I"$RENDERER_SRC" \
     -L. -lcef \
     -Wl,-rpath,'$ORIGIN' \

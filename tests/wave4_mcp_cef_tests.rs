@@ -1,10 +1,11 @@
 mod common;
 
-use common::build_minimal_text_pdf;
+use common::{
+    build_minimal_text_pdf, initialize_request, send_rpc, send_rpc_with_wire_size, TempStateDir,
+};
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,52 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use pleb::context::{RuntimeConfig, RuntimeContext};
-use pleb::mcp::{serve_io, MAX_MCP_BATCH_RESPONSE_BYTES, MAX_MCP_INLINE_EXTRACT_BYTES};
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct HermeticStateDir(PathBuf);
-
-impl HermeticStateDir {
-    fn new() -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for HermeticStateDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-async fn send_rpc<W, R>(writer: &mut W, reader: &mut BufReader<R>, msg: &Value) -> Value
-where
-    W: AsyncWriteExt + Unpin,
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut line = serde_json::to_string(msg).unwrap();
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await.unwrap();
-    writer.flush().await.unwrap();
-
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await.unwrap();
-    assert!(n > 0, "expected JSON-RPC response line");
-    serde_json::from_str(resp_line.trim()).unwrap()
-}
+use pleb::mcp::{serve_io, MAX_MCP_BATCH_RESPONSE_BYTES};
+use pleb::schema::MAX_MCP_INLINE_EXTRACT_BYTES;
 
 fn spawn_mcp(
     ctx: Arc<RuntimeContext>,
@@ -143,7 +100,7 @@ fn assemble_pdf(objects: &[String]) -> Vec<u8> {
 async fn mcp_pleb_fetch_batch_preflight_validation_rejects_local_userinfo_and_amplification_flags()
 {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
@@ -253,7 +210,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
     });
 
     let base = format!("http://{addr}");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
@@ -374,7 +331,7 @@ async fn mcp_pleb_fetch_batch_orders_results_slices_unicode_and_bounds_256kib_en
 async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
@@ -536,7 +493,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
 #[tokio::test]
 async fn mcp_pleb_extract_inline_confined_artifacts_and_security_rejections() {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let artifacts_dir = dir.path().join("artifacts");
     std::fs::create_dir_all(&artifacts_dir).unwrap();
     #[cfg(unix)]
@@ -704,7 +661,7 @@ async fn mcp_pleb_extract_inline_confined_artifacts_and_security_rejections() {
 #[tokio::test]
 async fn mcp_serve_io_recovers_from_oversized_frame_and_continues_serving_ping() {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().to_path_buf(),
@@ -787,7 +744,7 @@ fn linux_cef_parity_contracts_in_renderer_c_and_installer_script() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifact() {
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
@@ -926,7 +883,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     )
     .await;
     assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
-    let (wire_bytes, batch_resp) = send_rpc_raw(
+    let (wire_bytes, batch_resp) = send_rpc_with_wire_size(
         &mut writer,
         &mut reader,
         &json!({
@@ -971,7 +928,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         assert_eq!(item["next_offset"], offset.parse::<usize>().unwrap());
     }
 
-    let (wire_bytes, inventory_response) = send_rpc_raw(
+    let (wire_bytes, inventory_response) = send_rpc_with_wire_size(
         &mut writer,
         &mut reader,
         &json!({
@@ -1141,27 +1098,6 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
     let _ = handle.await;
 }
 
-async fn send_rpc_raw<W, R>(
-    writer: &mut W,
-    reader: &mut BufReader<R>,
-    msg: &Value,
-) -> (usize, Value)
-where
-    W: AsyncWriteExt + Unpin,
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut line = serde_json::to_string(msg).unwrap();
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await.unwrap();
-    writer.flush().await.unwrap();
-
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await.unwrap();
-    assert!(n > 0, "expected JSON-RPC response line");
-    let parsed = serde_json::from_str(resp_line.trim()).unwrap();
-    (resp_line.len(), parsed)
-}
-
 #[tokio::test]
 async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     let mut long_guide = String::from(
@@ -1242,7 +1178,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
         }
     });
 
-    let cli_state = HermeticStateDir::new();
+    let cli_state = TempStateDir::new();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     // 1. CLI `--json crawl` with Wave 4 flags (--focus, --max-attempts, --max-output-bytes, --include-leaves).
@@ -1346,7 +1282,7 @@ async fn wave4_cli_mcp_crawl_map_parity_and_focused_4k_budget_recovery() {
     assert_eq!(cli_map_json["document_leaves"].as_array().unwrap().len(), 2);
 
     // 3. MCP `pleb_crawl` and `pleb_map` parity + honest unavailable-evidence focus query.
-    let mcp_state = HermeticStateDir::new();
+    let mcp_state = TempStateDir::new();
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
@@ -1574,7 +1510,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         }
     });
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
@@ -1629,14 +1565,13 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         "pleb_extract missing outline"
     );
 
-    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}});
+    let initialize = initialize_request(0, "2025-06-18");
     let init = send_rpc(&mut writer, &mut reader, &initialize).await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
     // 3. `pleb_crawl` under heavy escaping + Unicode + near-ceiling caller ID stays strictly <= 256 KiB on the wire.
     let large_id = r#""\id"#.repeat(160);
-    let (crawl_wire_len, crawl_resp) = send_rpc_raw(
+    let (crawl_wire_len, crawl_resp) = send_rpc_with_wire_size(
         &mut writer,
         &mut reader,
         &json!({
@@ -1786,7 +1721,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
             json!({"url": format!("{base}/heavy-hub"), "extract": long_value}),
         ),
     ] {
-        let (wire_bytes, response) = send_rpc_raw(
+        let (wire_bytes, response) = send_rpc_with_wire_size(
             &mut writer,
             &mut reader,
             &json!({
@@ -1816,7 +1751,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     }
 
     // 4. `pleb_map` over 5,000 long URLs + large caller ID stays strictly <= 256 KiB on the wire.
-    let (map_wire_len, map_resp) = send_rpc_raw(
+    let (map_wire_len, map_resp) = send_rpc_with_wire_size(
         &mut writer,
         &mut reader,
         &json!({
@@ -1936,7 +1871,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
 async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     use pleb::mcp::{MAX_MCP_DOCUMENT_OUTPUT_BYTES, MAX_MCP_SINGLE_STRUCTURED_BYTES};
 
-    let dir = HermeticStateDir::new();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.path().into(),
@@ -1950,10 +1885,7 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
     send_rpc(
         &mut writer,
         &mut reader,
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}
-        }),
+        &initialize_request(1, "2025-06-18"),
     )
     .await;
 

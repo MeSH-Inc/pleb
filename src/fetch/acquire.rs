@@ -548,31 +548,27 @@ pub(super) async fn try_fetch_raw_source(
     let digest = acquired_digest(&resp.body, options.expected_sha256.as_deref())?;
     if can_store && !skip_cache_admit {
         if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
-            let stored = ctx
-                .page_cache
-                .store_with_digest(
-                    gen,
-                    stale_entry.as_ref().map(|e| e.revision),
-                    key_hex,
-                    &crate::policy::PageCacheStoreInput {
-                        request_url: candidate.raw_url.to_string(),
-                        final_url: resp.final_url.clone(),
-                        extract_base_url: None,
-                        navigational_links: None,
-                        status_code: resp.status,
-                        content_type: resp.content_type.clone(),
-                        strategy: "raw_source".to_string(),
-                        content_outcome: ContentOutcome::Complete,
-                        body: resp.body.clone(),
-                    },
-                    &resp.cache_evidence,
-                    now,
-                    Some(&digest),
-                )
-                .unwrap_or(false);
-            if !stored {
-                evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
-            }
+            ctx.page_cache.commit_or_evict(
+                gen,
+                key_hex,
+                stale_entry
+                    .as_ref()
+                    .map(|entry| (key_hex.as_str(), entry.revision)),
+                crate::policy::PageCacheStoreInput {
+                    request_url: candidate.raw_url.to_string(),
+                    final_url: resp.final_url.clone(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: resp.status,
+                    content_type: resp.content_type.clone(),
+                    strategy: "raw_source".to_string(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: &resp.body,
+                },
+                &resp.cache_evidence,
+                now,
+                &digest,
+            );
         }
     }
 
@@ -658,31 +654,21 @@ async fn raw_source_output(
         &mut extracted.warning,
         super::missing_resources_warning(&missing_resources, ctx.is_authenticated()),
     );
-    Ok(FetchOutput {
-        url: original_url.to_string(),
-        final_url: effective_url.to_string(),
-        representation_url: Some(final_url),
+    extracted.title = extracted.title.or_else(|| Some(candidate.filename.clone()));
+    Ok(FetchOutput::from_document(
+        original_url,
+        effective_url.to_string(),
+        Some(final_url),
         status_code,
         content_type,
-        title: extracted.title.or_else(|| Some(candidate.filename.clone())),
-        content_bytes: extracted.content.len(),
-        content: extracted.content,
-        strategy: "raw_source".to_string(),
-        content_outcome: ContentOutcome::Complete,
+        "raw_source".to_string(),
+        ContentOutcome::Complete,
         acquired_sha256,
-        escalated: false,
+        false,
         cached,
-        truncated: extracted.truncated,
-        next_offset: extracted.next_offset,
-        slice_origin: extracted.slice_origin,
-        pre_slice_sections: extracted.pre_slice_sections,
-        timing_ms: start.elapsed().as_millis() as u64,
-        warning: extracted.warning,
-        resources: extracted.resources,
-        sections: extracted.section_matches,
-        tools: extracted.tools,
-        ui_gates: extracted.ui_gates,
-    })
+        start,
+        extracted,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1696,40 +1682,33 @@ pub(super) async fn acquire_page(
         let acquired_sha256 = acquired_digest(&body, expected_sha256)?;
         if can_store && !skip_cache_admit {
             if let (Some(key_hex), Some(gen)) = (actual_admit_key.as_ref(), cache_gen) {
-                let expected_revision = stale_entry
-                    .as_ref()
-                    .filter(|_| actual_admit_key == cache_key)
-                    .map(|entry| entry.revision);
-                let stored = ctx
-                    .page_cache
-                    .store_with_digest(
-                        gen,
-                        expected_revision,
-                        key_hex,
-                        &crate::policy::PageCacheStoreInput {
-                            request_url: url_str.to_string(),
-                            final_url: final_url.clone(),
-                            extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
-                            navigational_links: (strategy == "markdown_mirror").then(|| {
-                                navigational_links
-                                    .iter()
-                                    .map(|(url, title)| (url.to_string(), title.clone()))
-                                    .collect()
-                            }),
-                            status_code: status,
-                            content_type: content_type.clone(),
-                            strategy: strategy.to_string(),
-                            content_outcome: ContentOutcome::Complete,
-                            body: body.clone(),
-                        },
-                        admit_evidence,
-                        now,
-                        Some(&acquired_sha256),
-                    )
-                    .unwrap_or(false);
-                if !stored {
-                    evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
-                }
+                let stale = cache_key
+                    .as_deref()
+                    .zip(stale_entry.as_ref().map(|entry| entry.revision));
+                ctx.page_cache.commit_or_evict(
+                    gen,
+                    key_hex,
+                    stale,
+                    crate::policy::PageCacheStoreInput {
+                        request_url: url_str.to_string(),
+                        final_url: final_url.clone(),
+                        extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
+                        navigational_links: (strategy == "markdown_mirror").then(|| {
+                            navigational_links
+                                .iter()
+                                .map(|(url, title)| (url.to_string(), title.clone()))
+                                .collect()
+                        }),
+                        status_code: status,
+                        content_type: content_type.clone(),
+                        strategy: strategy.to_string(),
+                        content_outcome: ContentOutcome::Complete,
+                        body: &body,
+                    },
+                    admit_evidence,
+                    now,
+                    &acquired_sha256,
+                );
             }
         }
         ctx.site_cache

@@ -4,23 +4,40 @@ use clap::ValueEnum;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+use crate::crawl::{MAX_CRAWL_DEPTH, MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS};
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
-use crate::mcp::{
-    BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
-    REQUESTS_EXCLUDED_OPTIONS,
-};
-use crate::transport::reveal::MAX_SCROLL_STEPS;
+use crate::fetch::MAX_SCROLL_STEPS;
+use crate::search::MAX_SEARCH_LIMIT;
 
 pub const CONTRACT_VERSION: u32 = 1;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 const DEFINITION_PREFIX: &str = "#/$defs/";
 const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
 
-pub(crate) const SEARCH_LIMIT: u32 = 20;
-pub(crate) const CRAWL_DEPTH_LIMIT: u32 = 5;
-pub(crate) const CRAWL_PAGE_LIMIT: u32 = 50;
-pub(crate) const TRAVERSAL_ATTEMPT_LIMIT: u32 = 200;
-pub(crate) const MAP_URL_LIMIT: u32 = 5000;
+pub const MAX_MCP_BATCH_URLS: usize = 10;
+pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
+pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
+
+pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
+    "section",
+    "sections",
+    "outline",
+    "focus",
+    "max_bytes",
+    "metadata_only",
+    "expected_sha256",
+    "resource_kinds",
+];
+
+pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] = &[
+    "wait_for_selector",
+    "reveal",
+    "scroll",
+    "stage_resources",
+    "proxy",
+];
+
+pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navigate", "offset"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum SchemaOperation {
@@ -501,7 +518,7 @@ fn search_input() -> Value {
         "type": "object",
         "properties": {
             "query": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Search query" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT, "description": "Default 8" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT, "description": "Default 8" },
             "provider": { "type": "string", "enum": ["auto", "brave", "tavily", "serper", "exa", "searxng", "duckduckgo", "federated"], "description": "Default auto" },
             "mode": { "type": "string", "enum": ["auto", "exact", "semantic"], "description": "Default auto" },
             "freshness": { "type": "string", "enum": ["day", "week", "month", "year"], "description": "Recency" },
@@ -518,12 +535,12 @@ fn crawl_input() -> Value {
         "type": "object",
         "properties": {
             "url": http_url("Public HTTP(S), no userinfo"),
-            "depth": { "type": "integer", "minimum": 0, "maximum": CRAWL_DEPTH_LIMIT, "description": "Default 2" },
-            "max_pages": { "type": "integer", "minimum": 1, "maximum": CRAWL_PAGE_LIMIT, "description": "Default 10" },
+            "depth": { "type": "integer", "minimum": 0, "maximum": MAX_CRAWL_DEPTH, "description": "Default 2" },
+            "max_pages": { "type": "integer", "minimum": 1, "maximum": MAX_CRAWL_PAGES, "description": "Default 10" },
             "extract": { "type": "string", "enum": ["clean", "article", "full"], "description": "Default clean" },
             "path_filter": { "type": "string", "description": "Path prefix" },
             "focus": { "type": "string", "description": "Page query" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Seed and skips count" },
+            "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Seed and skips count" },
             "max_output_bytes": { "type": "integer", "minimum": 1, "description": "Total body bytes" },
             "no_cache": { "type": "boolean", "description": "Default false" },
             "include_leaves": { "type": "boolean", "description": "False inventories leaves" },
@@ -538,10 +555,10 @@ fn map_input() -> Value {
         "type": "object",
         "properties": {
             "url": http_url("Public HTTP(S), no userinfo"),
-            "limit": { "type": "integer", "minimum": 1, "maximum": MAP_URL_LIMIT, "description": "Default 100" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MAP_URLS, "description": "Default 100" },
             "use_sitemap": { "type": "boolean", "description": "Default true" },
             "path_filter": { "type": "string", "description": "Path prefix" },
-            "max_attempts": { "type": "integer", "minimum": 1, "maximum": TRAVERSAL_ATTEMPT_LIMIT, "description": "Default 20" },
+            "max_attempts": { "type": "integer", "minimum": 1, "maximum": MAX_TRAVERSAL_ATTEMPTS, "description": "Default 20" },
             "no_cache": { "type": "boolean", "description": "Default false" },
             "respect_robots": { "type": "boolean", "description": "Default true" }
         },
@@ -553,7 +570,7 @@ fn extract_input() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "content": { "type": "string", "description": "Text or artifact_path (1.5 MiB UTF-8 byte ceiling)" },
+            "content": { "type": "string", "description": format!("Text or artifact_path ({} MiB UTF-8 byte ceiling)", MAX_MCP_INLINE_EXTRACT_BYTES as f64 / (1024.0 * 1024.0)) },
             "artifact_path": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Within state_dir/artifacts" },
             "url": http_url("Offline base without userinfo"),
             "content_type": { "type": "string", "description": "MIME hint" },

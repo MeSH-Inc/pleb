@@ -107,6 +107,8 @@ for required in \
     "${ROOT_NAME}/THIRD_PARTY_NOTICES.md" \
     "${ROOT_NAME}/share/pleb/skills/pleb/SKILL.md" \
     "${ROOT_NAME}/share/pleb/cef/protocol.h" \
+    "${ROOT_NAME}/share/pleb/cef/reveal_script.js" \
+    "${ROOT_NAME}/share/pleb/scripts/generate-reveal-header.py" \
     "${ROOT_NAME}/share/pleb/scripts/install-cef-mac.sh" \
     "${ROOT_NAME}/share/pleb/scripts/install-cef-linux.sh" \
     "${ROOT_NAME}/share/pleb/scripts/install-skill.sh"
@@ -270,11 +272,10 @@ for skill in "${PREFIX}/share/pleb/skills/pleb/SKILL.md" "${SKILL_OUT}/SKILL.md"
     fi
 done
 
-# Verify packaged CEF script sees its sibling ../cef/protocol.h.
-if [[ ! -f "${PREFIX}/share/pleb/scripts/../cef/protocol.h" ]]; then
-    echo "Error: packaged scripts/../cef/protocol.h resolution failed" >&2
-    exit 1
-fi
+# Exercise the packaged generator against its sibling CEF sources.
+python3 "${PREFIX}/share/pleb/scripts/generate-reveal-header.py" \
+    "${PREFIX}/share/pleb/cef/reveal_script.js" "${WORK_DIR}/reveal_script.h"
+test -s "${WORK_DIR}/reveal_script.h"
 
 echo "[5/6] Running local HTTP HTML + env-scrubbed PDF worker + daemon smoke..."
 PORT_FILE="${WORK_DIR}/http.port"

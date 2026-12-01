@@ -1,3 +1,7 @@
+mod common;
+
+use common::TempStateDir;
+
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::fetch::{fetch_document, FetchError, FetchOptions};
 use pleb::policy::RenderMode;
@@ -8,46 +12,12 @@ use pleb::transport::cef::{
 use pleb::transport::{TransportError, TransportErrorKind};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempStateDir(PathBuf);
-
-impl TempStateDir {
-    fn new() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn with_cef_dir() -> Self {
-        let dir = Self::new();
-        fs::create_dir_all(dir.0.join("cef")).unwrap();
-        dir
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn to_path_buf(&self) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-impl Drop for TempStateDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn state_dir_with_cef() -> TempStateDir {
+    let dir = TempStateDir::new();
+    fs::create_dir(dir.path().join("cef")).unwrap();
+    dir
 }
 
 #[cfg(unix)]
@@ -60,7 +30,7 @@ fn write_executable(path: &std::path::Path, content: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn v4_meta_mock_renderer_handles_metadata_selectors_and_errors() {
-    let state_dir = TempStateDir::with_cef_dir();
+    let state_dir = state_dir_with_cef();
     let custom_cache = state_dir.path().join("custom-cache");
     let renderer_bin = state_dir.path().join("cef").join("pleb-renderer");
     let log_file = state_dir.path().join("requests.log");
@@ -130,7 +100,7 @@ for raw in sys.stdin:
     );
 
     // Verify direct CefRenderer passes --cache-dir and preserves process across logical errors.
-    let renderer = CefRenderer::new_direct(state_dir.to_path_buf(), None, false)
+    let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false)
         .with_cache_dir(custom_cache.clone());
     let opts = CefRenderOptions {
         wait_for_selector: Some("[data-testid='tweet']".to_string()),
@@ -198,7 +168,7 @@ for raw in sys.stdin:
 
     // Verify fetch_document propagates real 404 from CEF and does not blindly double-render <2KB pages.
     let ctx = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.to_path_buf(),
+        state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
         cef_timeout: Duration::from_secs(5),
         use_daemon: false,
@@ -247,7 +217,7 @@ for raw in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn outdated_v3_renderer_fails_loudly_with_rebuild_hint() {
-    let state_dir = TempStateDir::with_cef_dir();
+    let state_dir = state_dir_with_cef();
     let renderer_bin = state_dir.path().join("cef").join("pleb-renderer");
     write_executable(
         &renderer_bin,
@@ -263,7 +233,7 @@ async fn outdated_v3_renderer_fails_loudly_with_rebuild_hint() {
         }
     );
 
-    let renderer = CefRenderer::new_direct(state_dir.to_path_buf(), None, false);
+    let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false);
     let err = renderer
         .render(
             "https://example.com",
@@ -298,7 +268,7 @@ fn renderer_override_and_no_home_cef_isolation() {
         "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\nexit 0\n",
     );
 
-    let renderer = CefRenderer::new_direct(empty_state.to_path_buf(), None, false)
+    let renderer = CefRenderer::new_direct(empty_state.path().to_path_buf(), None, false)
         .with_renderer_executable(Some(custom_bin.clone()));
     assert_eq!(renderer.renderer_path(), Some(custom_bin.clone()));
     assert_eq!(renderer.probe(), RendererProbe::Ready(custom_bin));
@@ -392,12 +362,16 @@ int main(void) {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cef_inc = manifest_dir.join("cef");
+    generate_reveal_header(dir.path());
     let status = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Werror")
-        .arg(format!("-I{}", cef_inc.display()))
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(cef_inc)
         .arg(&src)
         .arg("-o")
         .arg(&bin)
@@ -474,13 +448,17 @@ int main(void) {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cef_inc = manifest_dir.join("cef");
+    generate_reveal_header(dir.path());
     let compile = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Wno-unused-function")
         .arg("-Werror")
-        .arg(format!("-I{}", cef_inc.display()))
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(cef_inc)
         .arg(&src)
         .arg("-o")
         .arg(&bin)
@@ -799,7 +777,7 @@ async fn live_cef_renderer_cold_start_static_and_spa_hydration() {
     let cache_dir = state_dir.path().join("cef-cache");
     fs::create_dir_all(&cache_dir).unwrap();
 
-    let renderer = CefRenderer::new_direct(state_dir.to_path_buf(), None, false)
+    let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false)
         .with_cache_dir(cache_dir)
         .with_renderer_executable(Some(renderer_path));
 
@@ -893,13 +871,17 @@ int main(void) {
     let bin = dir.path().join("test_v6_meta");
     fs::write(&src, c_harness).unwrap();
     let cef_inc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cef");
+    generate_reveal_header(dir.path());
     let compile = std::process::Command::new("cc")
         .arg("-std=c99")
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Wno-unused-function")
         .arg("-Werror")
-        .arg(format!("-I{}", cef_inc.display()))
+        .arg("-I")
+        .arg(dir.path())
+        .arg("-I")
+        .arg(cef_inc)
         .arg(&src)
         .arg("-o")
         .arg(&bin)
@@ -918,30 +900,36 @@ int main(void) {
     );
 }
 
+fn generate_reveal_header(directory: &Path) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let header = directory.join("reveal_script.h");
+    let status = std::process::Command::new("python3")
+        .arg(root.join("scripts/generate-reveal-header.py"))
+        .arg(root.join("cef/reveal_script.js"))
+        .arg(&header)
+        .status()
+        .expect("Python 3 must be available");
+    assert!(status.success(), "reveal header generation failed");
+    header
+}
+
 #[test]
 fn reveal_script_js_and_header_stay_in_exact_parity() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let raw_js = fs::read_to_string(root.join("cef/reveal_script.js")).unwrap();
-    let header = fs::read_to_string(root.join("cef/reveal_script.h")).unwrap();
-    let mut reconstructed = String::new();
-    let mut in_array = false;
-    for line in header.lines() {
-        let trimmed = line.trim();
-        if trimmed == "static const char PLEB_REVEAL_SCRIPT_JS[] =" {
-            in_array = true;
-            continue;
-        }
-        if in_array {
-            if trimmed == ";" {
-                break;
-            }
-            let decoded: String = serde_json::from_str(trimmed).expect("valid JSON string literal");
-            reconstructed.push_str(&decoded);
-        }
-    }
+    let dir = TempStateDir::new();
+    let header = fs::read_to_string(generate_reveal_header(dir.path())).unwrap();
+    let literals = header
+        .strip_prefix("#pragma once\n\nstatic const char PLEB_REVEAL_SCRIPT_JS[] =\n")
+        .and_then(|array| array.strip_suffix(";\n"))
+        .expect("generated C array");
+    let reconstructed: String = literals
+        .lines()
+        .map(|line| serde_json::from_str::<String>(line).expect("valid JSON string literal"))
+        .collect();
     assert_eq!(
         reconstructed, raw_js,
-        "cef/reveal_script.h must match cef/reveal_script.js byte-for-byte"
+        "generated header must match cef/reveal_script.js byte-for-byte"
     );
 }
 

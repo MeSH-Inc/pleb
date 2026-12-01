@@ -9,7 +9,10 @@ use std::time::Instant;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::context::RuntimeContext;
-use crate::crawl::{self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest};
+use crate::crawl::{
+    self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest, MAX_CRAWL_DEPTH,
+    MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS,
+};
 use crate::extract::{
     ExtractMode, ExtractOptions, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
@@ -20,18 +23,16 @@ use crate::fetch::{
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::schema::{
     mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
-    CRAWL_DEPTH_LIMIT, CRAWL_PAGE_LIMIT, MAP_URL_LIMIT, SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
+    BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
+    MAX_MCP_INLINE_EXTRACT_BYTES, REQUESTS_EXCLUDED_OPTIONS,
 };
-use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider};
+use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider, MAX_SEARCH_LIMIT};
 use crate::transport::cef;
 use crate::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_MCP_BATCH_URLS: usize = 10;
-pub const MAX_MCP_BATCH_TOTAL_CHARS: usize = 120_000;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL: usize = 12_000;
-pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;
@@ -456,27 +457,6 @@ async fn call_tool(
         All => unreachable!("all is a catalog selector"),
     }
 }
-
-pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
-    "section",
-    "sections",
-    "outline",
-    "focus",
-    "max_bytes",
-    "metadata_only",
-    "expected_sha256",
-    "resource_kinds",
-];
-
-pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] = &[
-    "wait_for_selector",
-    "reveal",
-    "scroll",
-    "stage_resources",
-    "proxy",
-];
-
-pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navigate", "offset"];
 
 async fn call_fetch(
     ctx: &Arc<RuntimeContext>,
@@ -1963,7 +1943,7 @@ async fn call_search(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let query = required_str(args, "query")?;
-    let limit = opt_u32_range(args, "limit", 1, SEARCH_LIMIT)?.unwrap_or(8) as usize;
+    let limit = opt_u32_range(args, "limit", 1, MAX_SEARCH_LIMIT as u32)?.unwrap_or(8) as usize;
     let provider =
         parse_opt_enum::<SearchProvider>(args, "provider")?.unwrap_or(SearchProvider::Auto);
     let mode = parse_opt_enum::<SearchMode>(args, "mode")?.unwrap_or(SearchMode::Auto);
@@ -2455,13 +2435,13 @@ async fn call_crawl(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let raw_url = required_str(args, "url")?;
-    let max_depth = opt_u32_range(args, "depth", 0, CRAWL_DEPTH_LIMIT)?.unwrap_or(2);
-    let max_pages = opt_u32_range(args, "max_pages", 1, CRAWL_PAGE_LIMIT)?.unwrap_or(10);
+    let max_depth = opt_u32_range(args, "depth", 0, MAX_CRAWL_DEPTH)?.unwrap_or(2);
+    let max_pages = opt_u32_range(args, "max_pages", 1, MAX_CRAWL_PAGES)?.unwrap_or(10);
     let extract_mode =
         parse_opt_enum::<ExtractMode>(args, "extract")?.unwrap_or(ExtractMode::Clean);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
     let focus = opt_nonempty_str(args, "focus")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, TRAVERSAL_ATTEMPT_LIMIT)?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
     let max_output_bytes = opt_positive_usize(args, "max_output_bytes")?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let include_document_leaves = opt_bool(args, "include_leaves")?.unwrap_or(false);
@@ -2503,10 +2483,10 @@ async fn call_map(
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
     let raw_url = required_str(args, "url")?;
-    let limit = opt_u32_range(args, "limit", 1, MAP_URL_LIMIT)?.unwrap_or(100);
+    let limit = opt_u32_range(args, "limit", 1, MAX_MAP_URLS)?.unwrap_or(100);
     let use_sitemap = opt_bool(args, "use_sitemap")?.unwrap_or(true);
     let path_filter = opt_nonempty_str(args, "path_filter")?;
-    let max_attempts = opt_u32_range(args, "max_attempts", 1, TRAVERSAL_ATTEMPT_LIMIT)?;
+    let max_attempts = opt_u32_range(args, "max_attempts", 1, MAX_TRAVERSAL_ATTEMPTS)?;
     let no_cache = opt_bool(args, "no_cache")?.unwrap_or(false);
     let respect_robots = opt_bool(args, "respect_robots")?.unwrap_or(true);
 

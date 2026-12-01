@@ -1,36 +1,8 @@
+use crate::common::TempStateDir;
+
 use std::fs;
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct ShortTempDir(PathBuf);
-
-impl ShortTempDir {
-    fn new() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ShortTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn pleb_extract_cmd(pleb_home: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
@@ -77,7 +49,7 @@ const TABBED_HTML: &str = concat!(
 
 #[test]
 fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
-    let dir = ShortTempDir::new();
+    let dir = TempStateDir::new();
     let html_file = dir.path().join("snapshot.html");
     fs::write(&html_file, TABBED_HTML).unwrap();
 
@@ -191,7 +163,7 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
 
 #[test]
 fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error() {
-    let dir = ShortTempDir::new();
+    let dir = TempStateDir::new();
     let out_path = dir.path().join("result.json");
     let unwritable_home = "/dev/null/pleb-extract-nope";
 
@@ -350,7 +322,7 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
 #[test]
 fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
     let unwritable_home = "/dev/null/pleb-extract-nope";
-    let dir = ShortTempDir::new();
+    let dir = TempStateDir::new();
     let blocked_out = dir.path().join("must-not-exist.json");
 
     // 1. Flag validation conflicts and unsupported options exit 1.
@@ -554,7 +526,7 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
 
 #[test]
 fn extract_without_url_keeps_relative_links_and_omits_url_metadata() {
-    let home = ShortTempDir::new();
+    let home = TempStateDir::new();
     let home = home.path().to_str().unwrap();
     let html = b"<html><body><main><h1>Guide</h1><p>See the <a href=\"/ref\">reference</a> page.</p></main></body></html>";
 
@@ -581,7 +553,7 @@ fn extract_without_url_keeps_relative_links_and_omits_url_metadata() {
 
 #[test]
 fn extract_repeatable_section_and_resource_kind_flags() {
-    let home = ShortTempDir::new();
+    let home = TempStateDir::new();
     let home = home.path().to_str().unwrap();
     let output = run_with_stdin(
         &[

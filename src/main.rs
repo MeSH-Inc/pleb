@@ -1769,7 +1769,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let response = search::search(&ctx, &query, &opts)
                 .await
                 .map_err(|e| CliError::runtime("search_error", e))?;
-            let effective_limit = limit.clamp(1, 20);
+            let effective_limit = limit.clamp(1, search::MAX_SEARCH_LIMIT);
             if urls_only {
                 if !quiet {
                     eprintln!(
@@ -1965,13 +1965,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?
             };
             let options = crawl::CrawlOptions {
-                max_depth: depth.min(5),
-                max_pages: max_pages.min(50),
+                max_depth: depth.min(crawl::MAX_CRAWL_DEPTH),
+                max_pages: max_pages.min(crawl::MAX_CRAWL_PAGES),
                 format: OutputFormat::Markdown,
                 extract_mode: extract,
                 respect_robots: !no_robots,
                 path_filter,
-                max_attempts: max_attempts.map(|n| n.min(200)),
+                max_attempts: max_attempts.map(|n| n.min(crawl::MAX_TRAVERSAL_ATTEMPTS)),
                 max_output_bytes,
                 focus,
                 no_cache,
@@ -2020,11 +2020,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
             let options = crawl::MapOptions {
-                limit: limit.min(5000),
+                limit: limit.min(crawl::MAX_MAP_URLS),
                 use_sitemap: !no_sitemap,
                 respect_robots: !no_robots,
                 path_filter,
-                max_attempts: max_attempts.map(|n| n.min(200)),
+                max_attempts: max_attempts.map(|n| n.min(crawl::MAX_TRAVERSAL_ATTEMPTS)),
                 no_cache,
                 ..Default::default()
             };

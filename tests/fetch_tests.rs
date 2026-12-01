@@ -1,3 +1,7 @@
+mod common;
+
+use common::TempStateDir;
+
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -18,38 +22,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_state_dir() -> TempDir {
-    TempDir::new()
-}
 
 async fn spawn_mock_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -153,7 +125,7 @@ fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn fetch_pipeline_end_to_end_against_local_server() {
     let base = spawn_mock_server().await;
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -272,7 +244,7 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
 #[tokio::test]
 async fn fetch_concurrent_requests_and_clean_teardown() {
     let base = spawn_mock_server().await;
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -310,7 +282,7 @@ async fn fetch_concurrent_requests_and_clean_teardown() {
 #[tokio::test]
 async fn fetch_enforces_max_response_bytes() {
     let base = spawn_mock_server().await;
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -369,7 +341,7 @@ async fn fetch_batch_enforces_concurrency_and_exit_codes() {
     );
 
     let base = spawn_mock_server().await;
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.path().to_path_buf(),
@@ -503,7 +475,7 @@ async fn crawl_updates_origin_after_seed_redirect() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -597,7 +569,7 @@ async fn crawl_enforces_max_pages_and_deterministic_order_under_concurrency() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -674,7 +646,7 @@ async fn crawl_propagates_seed_error_and_skips_broken_child_links() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -754,7 +726,7 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.path().to_path_buf(),
@@ -917,7 +889,7 @@ async fn map_resolves_recursive_sitemapindex_guards_and_gzip_sitemaps() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1005,7 +977,7 @@ async fn adversarial_corrupt_gzip_sitemap_is_skipped_without_breaking_valid_site
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1047,7 +1019,7 @@ async fn adversarial_fetch_document_decodes_windows1252_over_http() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1101,7 +1073,7 @@ async fn assert_cef_challenge_is_terminal(render: RenderMode) {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let cef_dir = state_dir.path().join("cef");
     std::fs::create_dir_all(&cef_dir).unwrap();
     let renderer_bin = cef_dir.join("pleb-renderer");
@@ -1200,7 +1172,7 @@ async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
 
     let origin = spawn_escalation_origin_server().await;
     for path in ["/js-shell", "/blocked-page"] {
-        let state_dir = temp_state_dir();
+        let state_dir = TempStateDir::new();
         let cef_dir = state_dir.path().join("cef");
         std::fs::create_dir_all(&cef_dir).unwrap();
         let renderer_bin = cef_dir.join("pleb-renderer");
@@ -1267,7 +1239,7 @@ async fn auto_mode_fails_fast_on_cronet_challenge_without_escalating_to_cef() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let cef_dir = state_dir.path().join("cef");
     std::fs::create_dir_all(&cef_dir).unwrap();
     let renderer_bin = cef_dir.join("pleb-renderer");
@@ -1324,7 +1296,7 @@ sys.stdout.flush()
 async fn adversarial_cef_transient_empty_render_retries_once_and_succeeds() {
     use std::os::unix::fs::PermissionsExt;
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let cef_dir = state_dir.path().join("cef");
     std::fs::create_dir_all(&cef_dir).unwrap();
     let renderer_bin = cef_dir.join("pleb-renderer");
@@ -1479,7 +1451,7 @@ async fn source_negotiation_dot_md_probe_and_bypass_modes() {
     .unwrap();
     assert_eq!(parsed_link.as_str(), "https://docs.example.com/guide.md");
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1627,7 +1599,7 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1825,7 +1797,7 @@ async fn adversarial_source_mirror_404_binary_fallback_ssrf_and_forge_binary_ski
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1901,7 +1873,7 @@ async fn fetch_staged_asset_and_session_clear_artifact_lifecycle() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -1967,7 +1939,7 @@ fn adversarial_artifact_staging_traversal_bom_html_magic_mismatch_and_perms() {
     use pleb::artifacts::stage_artifact;
     use pleb::extract::ResourceKind;
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
 
     // 1. Path traversal + oversized stem stays confined inside `<state_dir>/artifacts/` with <= 40-char stem and 0o600 perms.
@@ -2241,7 +2213,7 @@ async fn spawn_escalation_origin_server() -> String {
 
 #[tokio::test]
 async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let origin = spawn_escalation_origin_server().await;
     let cdp_ws = spawn_fetch_mock_cdp_server(
         "<html><head><title>CDP Rendered</title></head><body><main><h1>CDP Content</h1><p>Hydrated article body with substantial text.</p></main></body></html>",
@@ -2308,7 +2280,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         .unwrap()
     };
 
-    let blocked_dir = temp_state_dir();
+    let blocked_dir = TempStateDir::new();
     let blocked_ctx = make_cold_ctx(blocked_dir.path());
     let blocked_esc = fetch_document(
         &blocked_ctx,
@@ -2320,7 +2292,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     assert_eq!(blocked_esc.strategy, "cdp");
     assert!(blocked_esc.escalated);
 
-    let js_dir = temp_state_dir();
+    let js_dir = TempStateDir::new();
     let js_ctx = make_cold_ctx(js_dir.path());
     let js_esc = fetch_document(
         &js_ctx,
@@ -2333,7 +2305,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     assert!(js_esc.escalated);
 
     // 3. Challenge fast-fail exits with FetchError::Challenge without bypassing via CDP.
-    let chal_dir = temp_state_dir();
+    let chal_dir = TempStateDir::new();
     let chal_ctx = make_cold_ctx(chal_dir.path());
     let challenge_err = fetch_document(
         &chal_ctx,
@@ -2351,7 +2323,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         (RenderMode::Cef, Some(cdp_ws.clone())),
         (RenderMode::Auto, None),
     ] {
-        let state_sub = temp_state_dir();
+        let state_sub = TempStateDir::new();
         let sub_ctx = RuntimeContext::new(RuntimeConfig {
             state_dir: state_sub.path().to_path_buf(),
             cef_renderer_executable: Some(state_sub.path().join("no-cef-renderer")),
@@ -2378,7 +2350,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
     }
 
     // 5. Proxy blocks CDP explicitly and suppresses CDP in Auto.
-    let proxy_state = temp_state_dir();
+    let proxy_state = TempStateDir::new();
     let proxy_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: proxy_state.path().to_path_buf(),
         cef_renderer_executable: Some(proxy_state.path().join("no-cef-renderer")),
@@ -2744,7 +2716,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
 
     let cdp_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/browser");
     let origin = format!("http://127.0.0.1:{http_port}");
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
 
     // Configure WBA credentials (file-backed, no global env mutation) and keep signing enabled.
     set_credential(
@@ -2857,7 +2829,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
     assert_eq!(capped_manifest.tools.len(), 2);
 
     // B. Cold RenderMode::Auto + --format axtree promotes directly to CDP, promotes children across generic, omits ignored, escapes controls, and bounds --max-bytes.
-    let ax_cold_dir = temp_state_dir();
+    let ax_cold_dir = TempStateDir::new();
     let ax_cold_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: ax_cold_dir.path().to_path_buf(),
         cef_renderer_executable: Some(ax_cold_dir.path().join("no-cef-renderer")),
@@ -2945,7 +2917,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
     }
 
     // D. Escalation CDP timeout persists "cdp_timeout" into site_cache.
-    let timeout_dir = temp_state_dir();
+    let timeout_dir = TempStateDir::new();
     let timeout_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: timeout_dir.path().to_path_buf(),
         cef_renderer_executable: Some(timeout_dir.path().join("no-cef-renderer")),
@@ -3161,7 +3133,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     });
 
     // A. Post-render unhydrated JavaScript shell must surface IncompleteShell + warning and NOT cache "cdp".
-    let cdp_dir = temp_state_dir();
+    let cdp_dir = TempStateDir::new();
     let cdp_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: cdp_dir.path().to_path_buf(),
         cef_renderer_executable: Some(cdp_dir.path().join("no-cef")),
@@ -3200,7 +3172,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     );
 
     // B. Network-only unrendered shell must surface IncompleteShell and NOT poison site_cache.
-    let net_dir = temp_state_dir();
+    let net_dir = TempStateDir::new();
     let net_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: net_dir.path().to_path_buf(),
         cef_renderer_executable: Some(net_dir.path().join("no-cef")),
@@ -3526,7 +3498,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         }
     });
 
-    let cronet_dir = temp_state_dir();
+    let cronet_dir = TempStateDir::new();
     let cronet_ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: cronet_dir.path().to_path_buf(),
         cef_renderer_executable: Some(cronet_dir.path().join("no-cef")),
@@ -3599,7 +3571,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
 
-    let auto_dir_refused = temp_state_dir();
+    let auto_dir_refused = TempStateDir::new();
     let auto_ctx_refused = RuntimeContext::new(RuntimeConfig {
         state_dir: auto_dir_refused.path().to_path_buf(),
         cef_renderer_executable: Some(auto_dir_refused.path().join("no-cef")),
@@ -3625,7 +3597,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     );
 
     // 5. RenderMode::Auto escalates to browser when primary resets and h1 gets Akamai 403.
-    let auto_dir_akamai = temp_state_dir();
+    let auto_dir_akamai = TempStateDir::new();
     let auto_ctx_akamai = RuntimeContext::new(RuntimeConfig {
         state_dir: auto_dir_akamai.path().to_path_buf(),
         cef_renderer_executable: Some(auto_dir_akamai.path().join("no-cef")),
@@ -3655,7 +3627,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     assert_eq!(cdp_hits.load(Ordering::SeqCst), 1);
 
     // 6. RenderMode::Auto escalates to browser when both primary and HTTP/1.1 fallback drop.
-    let auto_dir_drop = temp_state_dir();
+    let auto_dir_drop = TempStateDir::new();
     let auto_ctx_drop = RuntimeContext::new(RuntimeConfig {
         state_dir: auto_dir_drop.path().to_path_buf(),
         cef_renderer_executable: Some(auto_dir_drop.path().join("no-cef")),
@@ -3890,7 +3862,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         let seed_url = fixture.seed_url.clone();
         let completed_aliases = Arc::clone(&fixture.completed_aliases);
         async move {
-            let state_dir = temp_state_dir();
+            let state_dir = TempStateDir::new();
             let ctx = RuntimeContext::new(RuntimeConfig {
                 state_dir: state_dir.path().to_path_buf(),
                 timeout: Duration::from_secs(5),
@@ -4148,7 +4120,7 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state_dir.path().to_path_buf(),
         timeout: Duration::from_secs(5),
@@ -4367,7 +4339,7 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
         }
     });
 
-    let state_dir = temp_state_dir();
+    let state_dir = TempStateDir::new();
     let pin = pleb::auth::storage_state::CookieDomainPin::parse("localhost").unwrap();
     let jar = pleb::auth::storage_state::PinnedCookieJar::from_json_bytes(
         br#"{"cookies":[{"name":"sid","value":"secret-tok","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
@@ -4477,7 +4449,7 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
             });
         }
     });
-    let dir = temp_state_dir();
+    let dir = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: dir.path().to_path_buf(),
         use_daemon: false,
@@ -4621,7 +4593,7 @@ async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize
     (base, total, assets, conditional)
 }
 
-fn projection_context(state: &TempDir) -> RuntimeContext {
+fn projection_context(state: &TempStateDir) -> RuntimeContext {
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     RuntimeContext::new(RuntimeConfig {
         state_dir: state.path().to_path_buf(),
@@ -4639,7 +4611,7 @@ async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() 
     use pleb::extract::{ResourceKind, Surface};
     use pleb::policy::ResourcePolicy;
     let (base, _, assets, _) = spawn_projection_server().await;
-    let state = temp_state_dir();
+    let state = TempStateDir::new();
     let ctx = projection_context(&state);
     let url = format!("{base}/document");
     let options = FetchOptions {
@@ -4701,7 +4673,7 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
     use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
     use pleb::fetch::FetchMetadataOutput;
     let (base, _, _, _) = spawn_projection_server().await;
-    let state = temp_state_dir();
+    let state = TempStateDir::new();
     let jar = PinnedCookieJar::from_json_bytes(
         br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
         CookieDomainPin::parse("localhost").unwrap(),
@@ -4786,7 +4758,7 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
     use pleb::fetch::sha256_hex;
     use pleb::policy::{page_cache::page_cache_stats, ResourcePolicy};
     let (base, total, assets, conditional) = spawn_projection_server().await;
-    let state = temp_state_dir();
+    let state = TempStateDir::new();
     let ctx = projection_context(&state);
     let selected = |value: String| FetchOptions {
         render: RenderMode::Cronet,
@@ -4945,7 +4917,7 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
 
     std::env::set_var("PLEB_NO_HOME_CEF", "1");
     std::env::set_var("PLEB_NO_KEYCHAIN", "1");
-    let state = temp_state_dir();
+    let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state.path().to_path_buf(),
         use_daemon: false,

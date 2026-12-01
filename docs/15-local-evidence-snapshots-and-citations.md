@@ -274,7 +274,7 @@ Adds `SchemaOperation::Evidence` to `src/schema.rs`, exporting self-contained Dr
    - Cross-collection MCP `diff` checks `mcp_access != "none"` on **both** operand collections.
 2. **Explicit 7-tool `tools/list` ceiling (`< 9,216` bytes):**
    - Measured baseline: the 6 existing tools serialize to `8,186` bytes (`< 8,192`); copy-only trimming while preserving nonblank descriptions, property parity, and pinned wording reaches `8,117` bytes (`74` usable bytes).
-   - **Decision:** Raise the 7-tool `tools/list` ceiling from `8,192` to **`9,216` bytes** (`9 KiB`) in Wave 3 when registering the single multiplexed `pleb_evidence` tool (`action: "capture" | "read" | "search" | "diff" | "list" | "delete"`), keeping its serialized descriptor `<= 950` bytes with zero `#/properties/` references. Update `tests/schema_tests.rs`, `tests/mcp_and_setup_tests.rs`, and `scripts/test-release.sh` in lockstep.
+   - **Decision:** Raise the 7-tool `tools/list` ceiling from `8,192` to **`9,216` bytes** (`9 KiB`) in Wave 3 when registering the single multiplexed `pleb_evidence` tool (`action: "capture" | "read" | "search" | "diff" | "list" | "delete"`), keeping its serialized descriptor `<= 950` bytes with zero `#/properties/` references. Update `tests/cli_tests/schema.rs`, `tests/cli_tests/mcp_and_setup.rs`, and `scripts/test-release.sh` in lockstep.
 3. **Wire fitting & errors:**
    - Every `pleb_evidence` response fits strictly inside `262,144` bytes (including JSON escaping, actual request ID, and newline); `capture` and `read` structured metadata caps at `65,536` bytes.
    - Exact cited text appears once in `content[0].text` (single-copy design consistent with Milestone 14); `read` supports UTF-8-safe continuation (`next_offset`); `search`/`list`/`diff` report `omitted_*` counts when wire-trimmed; `capture`/`delete` preflight a bounded receipt before mutating disk; legacy non-`2025-06-18` sessions receive deterministic text-only output.
@@ -284,12 +284,15 @@ Adds `SchemaOperation::Evidence` to `src/schema.rs`, exporting self-contained Dr
 
 ## 8. Implementation Waves (Dependency Order)
 
-Follow `AGENTS.md` Tier 3 Wave protocol on linear `main`:
+Follow `AGENTS.md` Tier 3 Wave protocol on linear `main`.
+
+> [!IMPORTANT]
+> **Sequencing with Milestone 16 ([16-typed-option-contract.md](16-typed-option-contract.md)):** Wave 0 (structural slimming and test consolidation) lands first. **Waves 1–4 are explicitly held until Milestone 16 Waves 1–2 land**, so `SnapshotRecord` persists the final Milestone 16 `ExtractOptions` field names (`scope`, `reveal`) and `pleb_evidence` is declared using Milestone 16's typed `src/arguments/` machinery rather than hand-written schema builders.
 
 ### Wave 0 — Structural Slimming and Test Consolidation (`0.8.0` Prerequisite)
 - Add `tests/common/mod.rs` (create-at-`0o700` temp-dir allocator + shared JSON-line RPC framing) and consolidate compatible CLI/MCP/schema integration targets (`cli_tests`, `extract_cli_tests`, `mcp_and_setup_tests`, `schema_tests`) into one target (`20 → 17` targets, removing 3 static `libcronet.a` links while preserving `--test cli_tests`, `corpus_evaluation`, `unblock_canary_tests`, and `cef_protocol_tests`).
 - Unify page-cache commit/evict onto one zero-clone owner borrowing `&[u8]`, unify `FetchOutput` assembly, and retire unused `FetchedNavigationDocument.discovered_links` and uncalled `extract::focus::extract_section`.
-- Generate `cef/reveal_script.h` from canonical `src/transport/reveal.js` in `scripts/install-cef-mac.sh` and `scripts/install-cef-linux.sh` (removing `730` tracked duplicate lines), preserving byte-parity testing in `tests/cef_protocol_tests.rs`.
+- Generate `reveal_script.h` from canonical `cef/reveal_script.js` in `scripts/install-cef-mac.sh` and `scripts/install-cef-linux.sh` (removing `730` tracked duplicate lines), preserving byte-parity testing in `tests/cef_protocol_tests.rs`.
 - Move search/traversal limits onto their domain modules and batch-option lists onto `src/schema.rs` to eliminate circular `schema.rs` ↔ `mcp.rs` imports.
 
 ### Wave 1 — Unified Representation Handoff & Core Evidence Store
@@ -306,7 +309,7 @@ Follow `AGENTS.md` Tier 3 Wave protocol on linear `main`:
 - Integration tests in `tests/evidence_tests.rs` pinning the golden end-to-end flow, `pleb session clear` survival, warm-cache-then-newly-private origin + configured Web Bot Auth signer rejection, and every negative custody/budget/privacy gate.
 
 ### Wave 3 — Machine Contracts, `pleb_evidence` MCP Tool, and Parity
-- Add `SchemaOperation::Evidence` to `src/schema.rs`, register `pleb_evidence` in `src/mcp.rs` with `mcp_access` enforcement and negotiated `2025-06-18` `structuredContent` wire fitting, raise the 7-tool `tools/list` ceiling to `< 9,216` bytes, and update `tests/schema_tests.rs`, `tests/mcp_and_setup_tests.rs`, `tests/cli_tests.rs`, and `scripts/test-release.sh` in lockstep.
+- Add `SchemaOperation::Evidence` to `src/schema.rs`, register `pleb_evidence` in `src/mcp.rs` with `mcp_access` enforcement and negotiated `2025-06-18` `structuredContent` wire fitting, raise the 7-tool `tools/list` ceiling to `< 9,216` bytes, and update `tests/cli_tests/schema.rs`, `tests/cli_tests/mcp_and_setup.rs`, `tests/cli_tests/cli.rs`, and `scripts/test-release.sh` in lockstep.
 
 ### Wave 4 — Documentation, Skill Sync, and Subtraction Pass
 - Update `README.md`, `README-FULL.md`, `llms.txt`, `llms-full.txt`, and `skills/pleb/SKILL.md`.

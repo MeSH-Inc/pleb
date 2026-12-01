@@ -1,3 +1,88 @@
+// Each integration target uses a subset of these helpers.
+#![allow(dead_code)]
+
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+pub struct TempStateDir(PathBuf);
+
+impl TempStateDir {
+    pub fn new() -> Self {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/pleb-t-{}-{sequence}", std::process::id()));
+        let mut directory = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<OsStr> for TempStateDir {
+    fn as_ref(&self) -> &OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempStateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn initialize_params(protocol: &str) -> Value {
+    json!({
+        "protocolVersion": protocol,
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1.0"}
+    })
+}
+
+pub fn initialize_request(id: u32, protocol: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": initialize_params(protocol)
+    })
+}
+
+pub async fn send_rpc(
+    writer: &mut (impl AsyncWrite + Unpin),
+    reader: &mut (impl AsyncBufRead + Unpin),
+    request: &Value,
+) -> Value {
+    send_rpc_with_wire_size(writer, reader, request).await.1
+}
+
+pub async fn send_rpc_with_wire_size(
+    writer: &mut (impl AsyncWrite + Unpin),
+    reader: &mut (impl AsyncBufRead + Unpin),
+    request: &Value,
+) -> (usize, Value) {
+    let mut line = serde_json::to_string(request).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let mut response = String::new();
+    let bytes = reader.read_line(&mut response).await.unwrap();
+    assert!(bytes > 0, "expected JSON-RPC response line");
+    (bytes, serde_json::from_str(response.trim()).unwrap())
+}
+
 /// Build a minimal, spec-valid PDF 1.4 containing one page per entry in `pages`.
 pub fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
     build_text_pdf(pages, None)

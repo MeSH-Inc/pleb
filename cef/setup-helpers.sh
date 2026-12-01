@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEST="${1:-$SCRIPT_DIR/Frameworks}"
 CEF_DIR="${2:-$(ls -d "$SCRIPT_DIR"/cef_binary_* 2>/dev/null | head -1 || true)}"
 CEF_API_VERSION="${3:-15400}"
+GEN_DIR="${4:?expected generated CEF header directory}"
 
 if [ -z "$CEF_DIR" ] || [ ! -d "$CEF_DIR" ]; then
     echo "Error: CEF distribution not found (checked '$CEF_DIR')" >&2
@@ -27,6 +28,7 @@ echo "Compiling pleb Helper..."
 clang -DCEF_API_VERSION="${CEF_API_VERSION}" \
     -o "$TMP_HELPER" \
     "$SCRIPT_DIR/helper.m" \
+    -I "$GEN_DIR" \
     -I"$SCRIPT_DIR" \
     -I"$CEF_DIR" \
     -F"$CEF_DIR/Release" \

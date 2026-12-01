@@ -252,7 +252,7 @@ CLI / Library Call
 | `src/artifacts.rs` | Content-addressed `<state_dir>/artifacts/` store, magic-byte validation, disguised-HTML rejection, and `256 MiB` LRU eviction |
 | `src/search/` | Multi-provider search dispatch, intent routing, Reciprocal Rank Fusion (`mod.rs`), provider HTTP adapters (`providers.rs`), and locked health/cooldown/pacing state (`state.rs`) |
 | `src/auth.rs` | 3-tier credential resolution (`env` -> AES-256-GCM `credentials.enc` vault wrapped by macOS Keychain `vault-key` -> `credentials.json`), secret zeroization, and status reporting |
-| `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js`, `reveal_script.h`, `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
+| `cef/` | C/Objective-C/JS sources for the `v6-meta` offscreen CEF renderer and helper (`protocol.h`, `browser_environment.h`, `reveal_script.js` (compiled into a generated header by Python 3), `renderer_core.h`, `helper_core.h`, macOS `.m` and Linux `.c` entrypoints) |
 | `data/site-rules.json` | Bundled structural host rewrite and mandatory CEF overrides |
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
 | `llms.txt`, `llms-full.txt` | Machine-readable LLM discovery index and single-file technical reference |

@@ -110,7 +110,8 @@ if [[ "$FORCE" -eq 0 && -f "$RENDERER_BIN" ]] && \
     exit 0
 fi
 
-TMP_BUILD_BIN="$(mktemp "${TMPDIR:-/tmp}/pleb-renderer.XXXXXX")"
+GEN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pleb-cef-build.XXXXXX")"
+TMP_BUILD_BIN="$GEN_DIR/pleb-renderer"
 TMP_TAR=""
 LOCK_HELD_DIR=0
 
@@ -122,13 +123,16 @@ release_sdk_lock() {
 }
 
 cleanup() {
-    rm -f "$TMP_BUILD_BIN"
+    rm -rf "$GEN_DIR"
     if [[ -n "$TMP_TAR" ]]; then
         rm -f "$TMP_TAR"
     fi
     release_sdk_lock
 }
 trap cleanup EXIT
+
+python3 "$SCRIPT_DIR/generate-reveal-header.py" \
+    "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
 
 verify_sha1() {
     local file="$1"
@@ -181,6 +185,7 @@ fi
 echo "Compiling pleb-renderer (${RENDERER_PROTOCOL})..."
 clang -o "$TMP_BUILD_BIN" "$RENDERER_SRC/renderer.m" \
     -DCEF_API_VERSION="${CEF_API_VERSION}" \
+    -I "$GEN_DIR" \
     -I"$RENDERER_SRC" \
     -I"$SDK_DIR" \
     -F"$SDK_DIR/Release" \
@@ -227,7 +232,7 @@ cp -R "$SDK_DIR/Release/Chromium Embedded Framework.framework" \
     "$APP_DIR/Contents/Frameworks/"
 
 echo "Building CEF helper bundles..."
-bash "$RENDERER_SRC/setup-helpers.sh" "$APP_DIR/Contents/Frameworks" "$SDK_DIR" "$CEF_API_VERSION"
+bash "$RENDERER_SRC/setup-helpers.sh" "$APP_DIR/Contents/Frameworks" "$SDK_DIR" "$CEF_API_VERSION" "$GEN_DIR"
 
 # Each helper .app looks in its own Contents/Frameworks via @executable_path/../Frameworks.
 for helper in "$APP_DIR/Contents/Frameworks"/pleb\ Helper*.app; do

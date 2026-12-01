@@ -28,6 +28,7 @@ use crate::policy::{
     SourceMode, ToolPolicy,
 };
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderer};
+pub(crate) use crate::transport::reveal::MAX_SCROLL_STEPS;
 use crate::transport::{
     transport_error_kind, HttpResponse, RequestHeaderOptions, TransportClient, TransportErrorKind,
     DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES, DEFAULT_RAW_MAX_RESPONSE_BYTES,
@@ -473,6 +474,50 @@ pub struct FetchOutput {
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
 }
 
+impl FetchOutput {
+    #[allow(clippy::too_many_arguments)]
+    fn from_document(
+        url: &str,
+        final_url: String,
+        representation_url: Option<String>,
+        status_code: u16,
+        content_type: Option<String>,
+        strategy: String,
+        content_outcome: ContentOutcome,
+        acquired_sha256: String,
+        escalated: bool,
+        cached: bool,
+        start: Instant,
+        document: extract::ExtractedDocument,
+    ) -> Self {
+        Self {
+            url: url.to_string(),
+            final_url,
+            representation_url,
+            status_code,
+            content_type,
+            title: document.title,
+            content_bytes: document.content.len(),
+            content: document.content,
+            strategy,
+            content_outcome,
+            acquired_sha256,
+            escalated,
+            cached,
+            truncated: document.truncated,
+            next_offset: document.next_offset,
+            slice_origin: document.slice_origin,
+            pre_slice_sections: document.pre_slice_sections,
+            timing_ms: start.elapsed().as_millis() as u64,
+            warning: document.warning,
+            resources: document.resources,
+            sections: document.section_matches,
+            tools: document.tools,
+            ui_gates: document.ui_gates,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct FetchMetadataOutput<'a> {
     url: &'a str,
@@ -538,7 +583,6 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
 #[derive(Debug, Clone)]
 pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
-    pub discovered_links: Vec<url::Url>,
     pub discovered_links_with_titles: Vec<(url::Url, Option<String>)>,
 }
 
@@ -618,6 +662,32 @@ struct AcquiredPage {
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
     pub(super) navigational_links: Vec<(url::Url, Option<String>)>,
+}
+
+impl AcquiredPage {
+    fn into_output(
+        self,
+        url: &str,
+        representation_url: Option<String>,
+        acquired_sha256: String,
+        start: Instant,
+        document: extract::ExtractedDocument,
+    ) -> FetchOutput {
+        FetchOutput::from_document(
+            url,
+            self.final_url,
+            representation_url,
+            self.status_code,
+            self.content_type,
+            self.strategy,
+            self.content_outcome,
+            acquired_sha256,
+            self.escalated,
+            self.cached,
+            start,
+            document,
+        )
+    }
 }
 
 /// Target for `fetch_target`: either a normal URL navigation or a passive loopback CDP attach.
@@ -983,10 +1053,10 @@ async fn fetch_navigated_with_links(
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     let has_browser_actions =
         options.reveal != crate::transport::RevealPolicy::None || options.scroll_steps > 0;
-    if options.scroll_steps > crate::transport::reveal::MAX_SCROLL_STEPS {
+    if options.scroll_steps > MAX_SCROLL_STEPS {
         return Err(FetchError::Transport(anyhow::anyhow!(
             "--scroll exceeds maximum {} steps",
-            crate::transport::reveal::MAX_SCROLL_STEPS
+            MAX_SCROLL_STEPS
         )));
     }
     if ctx.is_authenticated() {
@@ -1078,13 +1148,8 @@ async fn fetch_navigated_with_links(
             )
             .await?
             {
-                let discovered_links = discovered_links_with_titles
-                    .iter()
-                    .map(|(u, _)| u.clone())
-                    .collect();
                 return Ok(FetchedNavigationDocument {
                     output,
-                    discovered_links,
                     discovered_links_with_titles,
                 });
             }
@@ -1152,7 +1217,7 @@ async fn extract_and_finalize_page_with_links(
             &page.body,
         )
     {
-        let pdf_res = match extract::pdf::extract_pdf_for_document(
+        let mut pdf_res = match extract::pdf::extract_pdf_for_document(
             &page.body,
             &options.extract,
             ctx.config.pdf_worker_executable.as_deref(),
@@ -1180,79 +1245,48 @@ async fn extract_and_finalize_page_with_links(
             }
         };
         if let Some(ref commit) = page.pending_pdf_cache {
-            let stored = if pdf_res.content_outcome == ContentOutcome::Complete {
-                ctx.page_cache
-                    .store_with_digest(
-                        commit.cache_gen,
-                        commit.stale_revision,
-                        &commit.key_hex,
-                        &crate::policy::PageCacheStoreInput {
-                            request_url: commit.request_url.clone(),
-                            final_url: page.final_url.clone(),
-                            extract_base_url: None,
-                            navigational_links: None,
-                            status_code: page.status_code,
-                            content_type: Some("application/pdf".to_string()),
-                            strategy: page.strategy.clone(),
-                            content_outcome: pdf_res.content_outcome,
-                            body: page.body.clone(),
-                        },
-                        &commit.evidence,
-                        crate::policy::page_cache::now_unix_secs(),
-                        Some(&acquired_sha256),
-                    )
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-            if !stored {
-                if let Some(stale_rev) = commit.stale_revision {
-                    let _ = ctx.page_cache.evict_if_matches(
-                        commit.cache_gen,
-                        &commit.key_hex,
-                        stale_rev,
-                    );
-                }
-            }
+            ctx.page_cache.commit_or_evict(
+                commit.cache_gen,
+                &commit.key_hex,
+                commit
+                    .stale_revision
+                    .map(|revision| (commit.key_hex.as_str(), revision)),
+                crate::policy::PageCacheStoreInput {
+                    request_url: commit.request_url.clone(),
+                    final_url: page.final_url.clone(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: page.status_code,
+                    content_type: Some("application/pdf".to_string()),
+                    strategy: page.strategy.clone(),
+                    content_outcome: pdf_res.content_outcome,
+                    body: &page.body,
+                },
+                &commit.evidence,
+                crate::policy::page_cache::now_unix_secs(),
+                &acquired_sha256,
+            );
         }
         let had_page_warning = page.warning.is_some();
         let mut warning = if ctx.is_authenticated() {
             None
         } else {
-            page.warning
+            page.warning.take()
         };
-        merge_warning(&mut warning, pdf_res.document.warning);
+        merge_warning(&mut warning, pdf_res.document.warning.take());
         if ctx.is_authenticated() && warning.is_none() && had_page_warning {
             warning = Some("authenticated page returned with advisory warning".to_string());
         }
-        let content_bytes = pdf_res.document.content.len();
+        pdf_res.document.warning = warning;
+        page.content_outcome = pdf_res.content_outcome;
         return Ok(FetchedNavigationDocument {
-            output: FetchOutput {
-                url: url.to_string(),
-                final_url: page.final_url,
+            output: page.into_output(
+                url,
                 representation_url,
-                status_code: page.status_code,
-                content_type: page.content_type,
-                title: pdf_res.document.title,
-                content: pdf_res.document.content,
-                content_bytes,
-                strategy: page.strategy,
-                content_outcome: pdf_res.content_outcome,
                 acquired_sha256,
-                escalated: page.escalated,
-                cached: page.cached,
-                truncated: pdf_res.document.truncated,
-                next_offset: pdf_res.document.next_offset,
-                slice_origin: pdf_res.document.slice_origin,
-                pre_slice_sections: pdf_res.document.pre_slice_sections,
-                timing_ms: start.elapsed().as_millis() as u64,
-                warning,
-                resources: Vec::new(),
-                sections: pdf_res.document.section_matches,
-                tools: Vec::new(),
-                ui_gates: Vec::new(),
-            },
-            discovered_links: Vec::new(),
+                start,
+                pdf_res.document,
+            ),
             discovered_links_with_titles: Vec::new(),
         });
     }
@@ -1286,10 +1320,6 @@ async fn extract_and_finalize_page_with_links(
     } else {
         Vec::new()
     };
-    let discovered_links: Vec<url::Url> = discovered_links_with_titles
-        .iter()
-        .map(|(u, _)| u.clone())
-        .collect();
 
     let needs_enrichment = options.resources != ResourcePolicy::None
         || !options.stage_resources.is_empty()
@@ -1312,7 +1342,7 @@ async fn extract_and_finalize_page_with_links(
         });
         extract::extract_document_parsed_draft(
             &body_text,
-            page.parsed,
+            page.parsed.take(),
             extract_url,
             page.content_type.as_deref(),
             &initial_extract_opts,
@@ -1328,7 +1358,7 @@ async fn extract_and_finalize_page_with_links(
     let extracted = &mut draft.document;
 
     if is_axtree {
-        extracted.content = page.axtree_text.ok_or_else(|| {
+        extracted.content = page.axtree_text.take().ok_or_else(|| {
             FetchError::CdpUnavailable("CDP render did not capture accessibility tree".to_string())
         })?;
         extracted.truncated = false;
@@ -1362,8 +1392,7 @@ async fn extract_and_finalize_page_with_links(
     }
 
     if !page.imperative_tools.is_empty() {
-        let imperative: Vec<_> = page
-            .imperative_tools
+        let imperative: Vec<_> = std::mem::take(&mut page.imperative_tools)
             .into_iter()
             .filter(|t| t.source == extract::WebMcpToolSource::Imperative)
             .collect();
@@ -1373,9 +1402,10 @@ async fn extract_and_finalize_page_with_links(
 
     let mut warning = if ctx.is_authenticated() {
         page.warning
+            .take()
             .map(|_| "authenticated page returned with advisory warning".to_string())
     } else {
-        page.warning
+        page.warning.take()
     };
     if ctx.is_authenticated() {
         if page.capture_meta.reveal_warning.is_some() {
@@ -1385,7 +1415,7 @@ async fn extract_and_finalize_page_with_links(
             );
         }
     } else {
-        merge_warning(&mut warning, page.capture_meta.reveal_warning);
+        merge_warning(&mut warning, page.capture_meta.reveal_warning.take());
     }
     if needs_enrichment {
         let missing_resources = enrich_document_resources(
@@ -1414,34 +1444,9 @@ async fn extract_and_finalize_page_with_links(
     );
     merge_warning(&mut warning, extracted.warning.take());
 
-    let content_bytes = extracted.content.len();
+    extracted.warning = warning;
     Ok(FetchedNavigationDocument {
-        output: FetchOutput {
-            url: url.to_string(),
-            final_url: page.final_url,
-            representation_url,
-            status_code: page.status_code,
-            content_type: page.content_type,
-            title: extracted.title,
-            content: extracted.content,
-            content_bytes,
-            strategy: page.strategy,
-            content_outcome: page.content_outcome,
-            acquired_sha256,
-            escalated: page.escalated,
-            cached: page.cached,
-            truncated: extracted.truncated,
-            next_offset: extracted.next_offset,
-            slice_origin: extracted.slice_origin,
-            pre_slice_sections: extracted.pre_slice_sections,
-            timing_ms: start.elapsed().as_millis() as u64,
-            warning,
-            resources: extracted.resources,
-            sections: extracted.section_matches,
-            tools: extracted.tools,
-            ui_gates: extracted.ui_gates,
-        },
-        discovered_links,
+        output: page.into_output(url, representation_url, acquired_sha256, start, extracted),
         discovered_links_with_titles,
     })
 }

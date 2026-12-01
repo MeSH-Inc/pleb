@@ -1,3 +1,7 @@
+mod common;
+
+use common::TempStateDir;
+
 use futures_util::{SinkExt, StreamExt};
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -10,7 +14,6 @@ use pleb::transport::cdp::{
 use pleb::transport::{transport_error_kind, ResponseTooLargeError, TransportErrorKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,34 +21,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Debug, Clone)]
 struct RecordedRpc {
@@ -301,7 +276,7 @@ fn basic_handler(html: String) -> RpcHandler {
 
 #[tokio::test]
 async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let html =
         "<html><head><title>Kitesurf</title></head><body><main>Rendered</main></body></html>"
             .to_string();
@@ -377,7 +352,7 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
 
 #[tokio::test]
 async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let page_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| {
         match method {
             "Kitesurf.setLayoutMode"
@@ -465,7 +440,7 @@ async fn cdp_page_endpoint_preserves_tab_and_uses_set_layout_mode() {
 
 #[tokio::test]
 async fn cdp_navigate_error_text_fails_fast_and_still_closes_owned_target() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let fail_handler: RpcHandler = Arc::new(|id, method, session_id, _params, _log| match method {
         "Target.createTarget" => {
             vec![rpc_ok(id, session_id, json!({ "targetId": "tgt-fail" }))]
@@ -519,7 +494,7 @@ async fn cdp_navigate_error_text_fails_fast_and_still_closes_owned_target() {
 
 #[tokio::test]
 async fn cdp_wait_for_selector_polling_and_error_classification() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let polls = Arc::new(AtomicU64::new(0));
     let doc_id = Arc::new(AtomicU64::new(99));
     let selector_handler: RpcHandler = Arc::new(move |id, method, session_id, params, _log| {
@@ -690,7 +665,7 @@ async fn cdp_wait_for_selector_polling_and_error_classification() {
 
 #[tokio::test]
 async fn cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let ssrf_url = Arc::new(Mutex::new(
         "http://169.254.169.254/latest/meta-data".to_string(),
     ));
@@ -826,7 +801,7 @@ async fn cdp_fetch_interception_blocks_ssrf_and_self_ssrf_and_wss_local_targets(
 
 #[tokio::test]
 async fn cdp_webmcp_enable_supported_and_unsupported_edge_cases() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let webmcp_supported = Arc::new(Mutex::new(true));
     let webmcp_flag = Arc::clone(&webmcp_supported);
 
@@ -967,7 +942,7 @@ async fn cdp_webmcp_enable_supported_and_unsupported_edge_cases() {
 
 #[tokio::test]
 async fn cdp_dom_get_outer_html_retry_max_bytes_axtree_and_flood_guard() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let html_attempts = Arc::new(AtomicU64::new(0));
     let html_payload = Arc::new(Mutex::new(
         "<html><body><main>Recovered</main></body></html>".to_string(),
@@ -1172,7 +1147,7 @@ async fn cdp_dom_get_outer_html_retry_max_bytes_axtree_and_flood_guard() {
 
 #[tokio::test]
 async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
 
     // 1. Proxy configured refuses CDP before connecting.
     let proxy_renderer = CdpRenderer::new(
@@ -1289,7 +1264,7 @@ async fn cdp_proxy_non_101_sanitization_access_credentials_and_url_validation() 
 
 #[tokio::test]
 async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_events() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let html = concat!(
         "<!doctype html><html><head><title>Attached Doc</title></head>",
         "<body><main><h1>Attached</h1><p>Logged in dashboard content.</p>",
@@ -1445,7 +1420,7 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
 
 #[tokio::test]
 async fn passive_attach_aborts_on_all_three_toctou_document_swaps() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
 
     // Case A: `Page.frameNavigated` arrives during `--wait-for-selector` polling.
     let selector_polls = Arc::new(AtomicU64::new(0));
@@ -1652,7 +1627,7 @@ fn tree_calls_c_step(counter: &Arc<AtomicU64>) -> u64 {
 
 #[tokio::test]
 async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_webmcp() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
 
     // 1. Endpoint URL validations reject non-page/remote/ambiguous CDP endpoints.
     for bad in [
@@ -1878,7 +1853,7 @@ async fn passive_attach_guards_endpoints_frame_binding_axtree_size_and_child_web
 
 #[tokio::test]
 async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() {
-    let dir = TempDir::new();
+    let dir = TempStateDir::new();
     let site_cache_path = dir.path().join("site-cache.json");
     let initial_cache_bytes =
         br#"{"https://portal.example.com":{"prefer_cef":true,"updated_at_epoch_s":1700000000}}"#;
@@ -2034,7 +2009,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
     // 4. Selector timeout and origin mismatch both leave site-cache untouched.
     *mode.lock().unwrap() = "ok";
     *frame_url.lock().unwrap() = "https://portal.example.com/dashboard";
-    let timeout_dir = TempDir::new();
+    let timeout_dir = TempStateDir::new();
     let timeout_cache_path = timeout_dir.path().join("site-cache.json");
     std::fs::write(&timeout_cache_path, initial_cache_bytes).unwrap();
     let timeout_ctx = RuntimeContext::new(RuntimeConfig {
@@ -2428,7 +2403,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         }
     });
     let (ws_url, _p, log1) = spawn_mock_cdp_server(h1).await;
-    let dir1 = TempDir::new();
+    let dir1 = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: dir1.path().to_path_buf(),
         cdp_url: Some(format!("{ws_url}/devtools/browser")),
@@ -2513,7 +2488,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         }
     });
     let (ws_ch, _p, _) = spawn_mock_cdp_server(h2).await;
-    let dir2 = TempDir::new();
+    let dir2 = TempStateDir::new();
     let ctx_ch = RuntimeContext::new(RuntimeConfig {
         state_dir: dir2.path().to_path_buf(),
         cdp_url: Some(format!("{ws_ch}/devtools/browser")),
@@ -2594,7 +2569,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         }
     });
     let (ws_nav, _p, _) = spawn_mock_cdp_server(h3).await;
-    let dir3 = TempDir::new();
+    let dir3 = TempStateDir::new();
     let ctx_nav = RuntimeContext::new(RuntimeConfig {
         state_dir: dir3.path().to_path_buf(),
         cdp_url: Some(format!("{ws_nav}/devtools/browser")),
@@ -2668,7 +2643,7 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         }
     });
     let (ws_4, _p, _) = spawn_mock_cdp_server(h4).await;
-    let dir4 = TempDir::new();
+    let dir4 = TempStateDir::new();
     let ctx_4 = RuntimeContext::new(RuntimeConfig {
         state_dir: dir4.path().to_path_buf(),
         cdp_url: Some(format!("{ws_4}/devtools/browser")),
@@ -2738,7 +2713,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
             }
         ]
     });
-    let mk_ctx = |cdp_url: String, dir: &TempDir| {
+    let mk_ctx = |cdp_url: String, dir: &TempStateDir| {
         let pin = CookieDomainPin::parse("app.example.com").unwrap();
         let jar = PinnedCookieJar::from_json_bytes(&serde_json::to_vec(&state_json).unwrap(), pin)
             .unwrap();
@@ -2757,7 +2732,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
     };
 
     // 1. Page-level /devtools/page/<id> endpoint is rejected before connecting.
-    let dir_page = TempDir::new();
+    let dir_page = TempStateDir::new();
     let ctx_page = mk_ctx(
         "ws://127.0.0.1:9222/devtools/page/abc".to_string(),
         &dir_page,
@@ -2936,7 +2911,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         }
     });
     let (ws_ok, _p, log_ok) = spawn_mock_cdp_server(h_ok).await;
-    let dir_ok = TempDir::new();
+    let dir_ok = TempStateDir::new();
     let ctx_ok = mk_ctx(format!("{ws_ok}/devtools/browser"), &dir_ok);
     let out = fetch_target(
         &ctx_ok,
@@ -3055,7 +3030,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         _ => vec![rpc_ok(id, session_id, json!({}))],
     });
     let (ws_mm, _p, log_mm) = spawn_mock_cdp_server(h_mismatch).await;
-    let dir_mm = TempDir::new();
+    let dir_mm = TempStateDir::new();
     let ctx_mm = mk_ctx(format!("{ws_mm}/devtools/browser"), &dir_mm);
     let err_mm = fetch_target(
         &ctx_mm,
@@ -3113,7 +3088,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         _ => vec![rpc_ok(id, session_id, json!({}))],
     });
     let (ws_nf, _p, log_nf) = spawn_mock_cdp_server(h_no_fetch).await;
-    let dir_nf = TempDir::new();
+    let dir_nf = TempStateDir::new();
     let ctx_nf = mk_ctx(format!("{ws_nf}/devtools/browser"), &dir_nf);
     let err_nf = fetch_target(
         &ctx_nf,
@@ -3187,7 +3162,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         }
     });
     let (ws_cf, _p, log_cf) = spawn_mock_cdp_server(h_close_fail).await;
-    let dir_cf = TempDir::new();
+    let dir_cf = TempStateDir::new();
     let ctx_cf = mk_ctx(format!("{ws_cf}/devtools/browser"), &dir_cf);
     let err_cf = fetch_target(
         &ctx_cf,
@@ -3276,7 +3251,7 @@ async fn cdp_authenticated_disposable_browser_context_seeding_child_blocking_and
         }
     });
     let (ws_df, _p, log_df) = spawn_mock_cdp_server(h_dispose_fail).await;
-    let dir_df = TempDir::new();
+    let dir_df = TempStateDir::new();
     let ctx_df = mk_ctx(format!("{ws_df}/devtools/browser"), &dir_df);
     let err_df = fetch_target(
         &ctx_df,

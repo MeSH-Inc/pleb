@@ -790,7 +790,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
                 content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"OLD_V1".to_vec(),
+                body: b"OLD_V1",
             },
             &ev_old,
             1_000,
@@ -822,7 +822,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
                 content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"NEW_V2".to_vec(),
+                body: b"NEW_V2",
             },
             &ev_new,
             1_002,
@@ -868,7 +868,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                     content_type: Some("text/html".to_string()),
                     strategy: "reqwest".to_string(),
                     content_outcome: pleb::fetch::ContentOutcome::Complete,
-                    body: b"ZOMBIE_200".to_vec(),
+                    body: b"ZOMBIE_200",
                 },
                 &ev_new,
                 1_005,
@@ -926,7 +926,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
                 content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"HEADER_LIGHT".to_vec(),
+                body: b"HEADER_LIGHT",
             },
             &ev_60,
             2_000,
@@ -981,7 +981,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
                 content_type: Some("text/html".to_string()),
                 strategy: "reqwest".to_string(),
                 content_outcome: pleb::fetch::ContentOutcome::Complete,
-                body: b"CAP_7200".to_vec(),
+                body: b"CAP_7200",
             },
             &ev_7200,
             3_000,
@@ -1610,7 +1610,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
         content_type: Some("text/markdown".into()),
         strategy: "reqwest".into(),
         content_outcome: ContentOutcome::Complete,
-        body: b"old body".to_vec(),
+        body: b"old body",
     };
     let original = HttpCacheEvidence {
         etag: Some("\"original\"".into()),
@@ -1643,7 +1643,7 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
         matches!(cache.lookup(&key, 2), PageCacheLookup::Stale(entry) if entry.revision == old.revision)
     );
 
-    input.body = b"new body".to_vec();
+    input.body = b"new body";
     assert!(cache
         .store(generation, Some(old.revision), &key, &input, &original, 2)
         .unwrap());

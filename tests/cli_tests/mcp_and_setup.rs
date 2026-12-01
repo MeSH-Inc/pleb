@@ -1,27 +1,13 @@
+use crate::common::{initialize_request, send_rpc, TempStateDir};
+
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::mcp::serve_io;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-fn hermetic_dir() -> std::path::PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    dir
-}
 
 async fn spawn_mcp_test_origin() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -110,34 +96,18 @@ async fn spawn_mcp_test_origin() -> String {
     format!("http://{addr}")
 }
 
-async fn send_rpc<W: AsyncWriteExt + Unpin, R: tokio::io::AsyncBufRead + Unpin>(
-    writer: &mut W,
-    reader: &mut R,
-    req: &Value,
-) -> Value {
-    let mut line = serde_json::to_string(req).unwrap();
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await.unwrap();
-    writer.flush().await.unwrap();
-
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).await.unwrap();
-    assert!(n > 0, "unexpected EOF waiting for JSON-RPC response");
-    serde_json::from_str(resp_line.trim()).unwrap()
-}
-
 #[tokio::test]
 async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let base = spawn_mcp_test_origin().await;
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.path().to_path_buf(),
             timeout: Duration::from_secs(5),
             cef_timeout: Duration::from_secs(5),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -161,16 +131,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let init_resp = send_rpc(
         &mut writer,
         &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "test", "version": "1.0" }
-            }
-        }),
+        &initialize_request(1, "2025-03-26"),
     )
     .await;
     assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
@@ -478,12 +439,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let sub_init = send_rpc(
         &mut sub_in,
         &mut sub_out,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
-        }),
+        &initialize_request(10, "2025-06-18"),
     )
     .await;
     assert_eq!(sub_init["result"]["protocolVersion"], "2025-06-18");
@@ -511,19 +467,17 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     drop(sub_in);
     let out = child.wait_with_output().await.unwrap();
     assert!(out.status.success());
-
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
-    let dir = hermetic_dir();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.clone(),
+            state_dir: dir.path().to_path_buf(),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(dir.join("missing-cef")),
+            cef_renderer_executable: Some(dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -670,19 +624,18 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
 
     drop(writer);
     server.await.unwrap().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
-    let dir = hermetic_dir();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.clone(),
+            state_dir: dir.path().to_path_buf(),
             use_daemon: false,
             no_web_bot_auth: true,
             daemon_executable: Some(env!("CARGO_BIN_EXE_pleb").into()),
-            cef_renderer_executable: Some(dir.join("missing-cef")),
+            cef_renderer_executable: Some(dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -775,21 +728,20 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
 
     drop(writer);
     server_task.await.unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_single_fetch_defaults_to_document_byte_budget() {
     let base = spawn_mcp_test_origin().await;
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.path().to_path_buf(),
             timeout: Duration::from_secs(5),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -833,22 +785,21 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
 
     drop(writer);
     server_task.await.unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     use std::os::unix::fs::PermissionsExt;
 
-    let work = hermetic_dir();
-    let fake_home = work.join("home");
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
-    let state_dir = work.join("state");
+    let state_dir = work.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let log_file = work.join("invocations.log");
+    let log_file = work.path().join("invocations.log");
 
     let write_mock = |name: &str| {
-        let path = work.join(format!("mock-{name}.sh"));
+        let path = work.path().join(format!("mock-{name}.sh"));
         let script = format!(
             "#!/bin/sh\necho \"{name}:$*\" >> \"{}\"\nexit 0\n",
             log_file.display()
@@ -996,8 +947,8 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PATH", "")
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", work.join("no-claude"))
-        .env("PLEB_CODEX_BIN", work.join("no-codex"))
+        .env("PLEB_CLAUDE_BIN", work.path().join("no-claude"))
+        .env("PLEB_CODEX_BIN", work.path().join("no-codex"))
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
         .arg(&state_dir)
@@ -1015,7 +966,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
         .env("PATH", "")
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .env("PLEB_CLAUDE_BIN", work.join("no-claude"))
+        .env("PLEB_CLAUDE_BIN", work.path().join("no-claude"))
         .env("PLEB_SETUP_BINARY", fake_pleb_bin)
         .args(["--state-dir"])
         .arg(&state_dir)
@@ -1026,18 +977,16 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     assert_eq!(missing_explicit.status.code(), Some(1));
     let missing_err: Value = serde_json::from_slice(&missing_explicit.stderr).unwrap();
     assert_eq!(missing_err["kind"], "setup_error");
-
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn setup_installs_codex_skill_under_codex_home() {
     for target in ["codex", "all"] {
-        let work = hermetic_dir();
-        let home = work.join("home");
+        let work = TempStateDir::new();
+        let home = work.path().join("home");
         std::fs::create_dir(&home).unwrap();
-        let codex_home = work.join("codex");
+        let codex_home = work.path().join("codex");
         let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
             .env("HOME", &home)
             .env("CODEX_HOME", &codex_home)
@@ -1057,7 +1006,6 @@ async fn setup_installs_codex_skill_under_codex_home() {
         );
         assert!(codex_home.join("skills/pleb/SKILL.md").is_file());
         assert!(!home.join(".codex/skills").exists());
-        std::fs::remove_dir_all(work).unwrap();
     }
 }
 
@@ -1068,14 +1016,14 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let work = hermetic_dir();
-    let fake_home = work.join("home");
+    let work = TempStateDir::new();
+    let fake_home = work.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
-    let state_dir = work.join("state");
+    let state_dir = work.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-    let settings_path = work.join("claude/settings.json");
+    let settings_path = work.path().join("claude/settings.json");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-    let mock_claude = work.join("mock-claude.sh");
+    let mock_claude = work.path().join("mock-claude.sh");
     std::fs::write(&mock_claude, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
@@ -1312,7 +1260,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert!(!String::from_utf8_lossy(&wba_out.stdout).contains("\"d\""));
 
     // 7. Bare `--hooks --dry-run` plans redirect hook without creating settings.json.
-    let dry_settings_path = work.join("nonexistent-claude/settings.json");
+    let dry_settings_path = work.path().join("nonexistent-claude/settings.json");
     let dry_hooks = Command::new(pleb_bin)
         .env("HOME", &fake_home)
         .env("PLEB_NO_HOME_CEF", "1")
@@ -1345,8 +1293,6 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     let dry_hooks_json: Value = serde_json::from_slice(&dry_hooks.stdout).unwrap();
     assert_eq!(dry_hooks_json["hook"]["status"], "planned");
     assert_eq!(dry_hooks_json["hook"]["mode"], "redirect");
-
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
@@ -1387,15 +1333,15 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
         }
     });
 
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.path().to_path_buf(),
             timeout: Duration::from_secs(5),
             cef_timeout: Duration::from_secs(5),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -1416,12 +1362,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
     let _ = send_rpc(
         &mut writer,
         &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
-        }),
+        &initialize_request(1, "2025-03-26"),
     )
     .await;
 
@@ -1578,7 +1519,6 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
 
     drop(writer);
     server_task.await.unwrap();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
@@ -1658,16 +1598,16 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         }
     });
 
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.path().to_path_buf(),
             cdp_url: Some(format!("ws://127.0.0.1:{ws_port}/devtools/page/mcp-1")),
             timeout: Duration::from_secs(5),
             cef_timeout: Duration::from_secs(5),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -1687,12 +1627,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
     let _ = send_rpc(
         &mut writer,
         &mut reader,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
-        }),
+        &initialize_request(1, "2025-03-26"),
     )
     .await;
 
@@ -1740,16 +1675,16 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
     }
 
     // 3. Also reject non-page browser CDP URL when no_navigate is true.
-    let bad_cdp_dir = hermetic_dir();
+    let bad_cdp_dir = TempStateDir::new();
     let bad_ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: bad_cdp_dir.clone(),
+            state_dir: bad_cdp_dir.path().to_path_buf(),
             cdp_url: Some(format!("ws://127.0.0.1:{ws_port}/devtools/browser")),
             timeout: Duration::from_secs(5),
             cef_timeout: Duration::from_secs(5),
             use_daemon: false,
             no_web_bot_auth: true,
-            cef_renderer_executable: Some(bad_cdp_dir.join("missing-cef")),
+            cef_renderer_executable: Some(bad_cdp_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -1764,12 +1699,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         });
         let mut bw = c_out;
         let mut br = BufReader::new(c_in);
-        let _ = send_rpc(
-            &mut bw,
-            &mut br,
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} } }),
-        )
-        .await;
+        let _ = send_rpc(&mut bw, &mut br, &initialize_request(1, "2025-03-26")).await;
         let browser_err = send_rpc(
             &mut bw,
             &mut br,
@@ -1787,7 +1717,6 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         assert_eq!(browser_err["error"]["code"], -32602, "got {browser_err:?}");
         drop(bw);
         t.await.unwrap();
-        let _ = std::fs::remove_dir_all(&bad_cdp_dir);
     }
 
     // 4. Successful passive no_navigate attach (no url) emits UI-Gated header.
@@ -1869,15 +1798,14 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
 
     drop(writer);
     server_task.await.unwrap();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
-    let dir = hermetic_dir();
+    let dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: dir.clone(),
+            state_dir: dir.path().to_path_buf(),
             cdp_url: Some("ws://127.0.0.1:9222/devtools/page/abc".to_string()),
             use_daemon: false,
             no_web_bot_auth: true,
@@ -1960,18 +1888,17 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
 
     drop(writer);
     server_task.await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     for allow_local in [false, true] {
         let context = Arc::new(
             RuntimeContext::new(RuntimeConfig {
-                state_dir: state_dir.clone(),
+                state_dir: state_dir.path().to_path_buf(),
                 use_daemon: false,
                 allow_local_mcp_batch_for_tests: allow_local,
                 no_web_bot_auth: true,
@@ -1992,13 +1919,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
             for url in urls {
                 let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                     "params":{"name":tool,"arguments":{"url":url}}});
-                client_out
-                    .write_all(format!("{request}\n").as_bytes())
-                    .await
-                    .unwrap();
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let response: Value = serde_json::from_str(&line).unwrap();
+                let response = send_rpc(&mut client_out, &mut reader, &request).await;
                 assert_eq!(response["error"]["code"], -32602);
             }
         }
@@ -2006,7 +1927,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
         task.await.unwrap().unwrap();
     }
     let context = RuntimeContext::new(RuntimeConfig {
-        state_dir: state_dir.clone(),
+        state_dir: state_dir.path().to_path_buf(),
         use_daemon: false,
         no_web_bot_auth: true,
         ..Default::default()
@@ -2031,17 +1952,16 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
             .await
             .is_err()
     );
-    std::fs::remove_dir_all(state_dir).unwrap();
 }
 
 #[tokio::test]
 async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
-    let state_dir = hermetic_dir();
+    let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.clone(),
+            state_dir: state_dir.path().to_path_buf(),
             use_daemon: false,
-            cef_renderer_executable: Some(state_dir.join("missing-cef")),
+            cef_renderer_executable: Some(state_dir.path().join("missing-cef")),
             ..Default::default()
         })
         .unwrap(),
@@ -2059,15 +1979,8 @@ async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
         let server = tokio::spawn(serve_io(ctx.clone(), BufReader::new(server_in), server_out));
         let mut reader = BufReader::new(client_in);
         if let Some(requested) = requested {
-            let response = send_rpc(
-                &mut writer,
-                &mut reader,
-                &json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"protocolVersion": requested, "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
-                }),
-            )
-            .await;
+            let response =
+                send_rpc(&mut writer, &mut reader, &initialize_request(1, requested)).await;
             assert_eq!(response["result"]["protocolVersion"], expected.unwrap());
         }
         for (name, arguments, error) in [
@@ -2112,5 +2025,4 @@ async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
         drop(writer);
         server.await.unwrap().unwrap();
     }
-    std::fs::remove_dir_all(state_dir).unwrap();
 }
