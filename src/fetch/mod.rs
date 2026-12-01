@@ -202,7 +202,6 @@ pub struct FetchOptions {
     pub referer: Option<String>,
     pub wait_for_selector: Option<String>,
     pub respect_robots: bool,
-    pub reveal: crate::transport::RevealPolicy,
     pub scroll_steps: usize,
     pub no_cache: bool,
     pub public_only: bool,
@@ -221,7 +220,6 @@ impl Default for FetchOptions {
             referer: None,
             wait_for_selector: None,
             respect_robots: false,
-            reveal: crate::transport::RevealPolicy::None,
             scroll_steps: 0,
             no_cache: false,
             public_only: false,
@@ -475,6 +473,11 @@ pub struct FetchOutput {
 }
 
 impl FetchOutput {
+    /// Whether a browser (CEF or CDP) produced the delivered document.
+    pub fn is_browser_rendered(&self) -> bool {
+        matches!(self.strategy.as_str(), "cef" | "cdp" | "cdp_attach")
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_document(
         url: &str,
@@ -959,9 +962,9 @@ async fn fetch_attached_cdp(
     is_axtree: bool,
     start: Instant,
 ) -> std::result::Result<FetchOutput, FetchError> {
-    if options.reveal != crate::transport::RevealPolicy::None || options.scroll_steps > 0 {
+    if options.scroll_steps > 0 {
         return Err(FetchError::CdpUnavailable(
-            "--no-navigate is passive and cannot be combined with --reveal or --scroll".to_string(),
+            "--no-navigate is passive and cannot be combined with --scroll".to_string(),
         ));
     }
     if options.render != RenderMode::Cdp {
@@ -1041,8 +1044,10 @@ async fn fetch_navigated_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    let has_browser_actions =
-        options.reveal != crate::transport::RevealPolicy::None || options.scroll_steps > 0;
+    // Reveal clicks controls only under a browser render; `--render cronet` rescues statically.
+    let has_browser_actions = options.scroll_steps > 0
+        || (options.extract.reveal != crate::extract::RevealPolicy::None
+            && options.render != RenderMode::Cronet);
     if options.scroll_steps > MAX_SCROLL_STEPS {
         return Err(FetchError::Transport(anyhow::anyhow!(
             "--scroll exceeds maximum {} steps",
@@ -1076,8 +1081,7 @@ async fn fetch_navigated_with_links(
         match options.render {
             RenderMode::Cronet => {
                 return Err(FetchError::CefUnavailable(
-                    "--reveal and --scroll require a browser renderer (--render cef, cdp, or auto)"
-                        .to_string(),
+                    "--scroll requires a browser renderer (--render cef, cdp, or auto)".to_string(),
                 ));
             }
             RenderMode::Auto => {
@@ -1110,8 +1114,12 @@ async fn fetch_navigated_with_links(
     .await?;
     let authorized_origin = validate_authenticated_origin(ctx, &effective)?;
 
+    let browser_reveal = if matches!(effective_render, RenderMode::Cef | RenderMode::Cdp) {
+        options.extract.reveal
+    } else {
+        crate::extract::RevealPolicy::None
+    };
     let effective_source_mode = if options.source == SourceMode::Literal
-        || has_browser_actions
         || matches!(
             options.extract.format,
             OutputFormat::Html | OutputFormat::Axtree
@@ -1154,7 +1162,7 @@ async fn fetch_navigated_with_links(
         options.wait_for_selector.as_deref(),
         options.respect_robots,
         is_axtree,
-        options.reveal,
+        browser_reveal,
         options.scroll_steps,
         options.no_cache,
         options.applies_rewrites() && !ctx.is_authenticated(),
@@ -1316,14 +1324,12 @@ async fn extract_and_finalize_page_with_links(
         || options.tools == ToolPolicy::Manifest;
     let has_revealed_panels =
         !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
-    let effective_expand = options.reveal.implies_expand(options.extract.expand);
     let initial_extract_opts = ExtractOptions {
         format: if is_axtree {
             OutputFormat::Html
         } else {
             options.extract.format
         },
-        expand: effective_expand,
         ..options.extract.clone()
     };
     let mut draft = if page.parsed.is_some() {
@@ -1353,16 +1359,12 @@ async fn extract_and_finalize_page_with_links(
         })?;
         extracted.truncated = false;
     } else if has_revealed_panels {
-        let panel_opts = ExtractOptions {
-            expand: effective_expand,
-            ..options.extract.clone()
-        };
         extract::merge_revealed_panels(
             extracted,
             &page.capture_meta.revealed_panels,
             page.capture_meta.reveal_capped,
             extract_url,
-            &panel_opts,
+            &options.extract,
         );
     }
 

@@ -8,8 +8,9 @@ use session::{
     WebMcpToolsRemovedParams,
 };
 
+use crate::extract::RevealPolicy;
 use crate::policy::{is_local_or_private_host, is_loopback_host};
-use crate::transport::reveal::{BrowserCaptureMetadata, RevealPolicy};
+use crate::transport::reveal::BrowserCaptureMetadata;
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;

@@ -7,7 +7,7 @@ use url::Url;
 use super::resources::{index_resources_in_subtree, ResourceDescriptor};
 use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, UiGateDescriptor};
 use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
-use super::{ExpandPolicy, ExtractionScope, OutputFormat};
+use super::{ExtractionScope, OutputFormat, RevealPolicy};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DomTextMetrics {
@@ -341,7 +341,7 @@ impl ParsedHtml {
     fn prune_and_render_with_gates(
         mut self,
         mode: ExtractionScope,
-        expand: ExpandPolicy,
+        reveal: RevealPolicy,
         format: OutputFormat,
         resources_base: Option<&Url>,
         render: impl FnOnce(
@@ -351,7 +351,7 @@ impl ParsedHtml {
             &mut String,
         ),
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        let mut plan = plan_disclosures_and_gates(&self.doc, mode, expand, format);
+        let mut plan = plan_disclosures_and_gates(&self.doc, mode, reveal, format);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
         let mut math_only_nodes = HashSet::new();
         let metrics = prune_dom(&mut self.doc, mode, &rescued_ids, &mut math_only_nodes);
@@ -393,19 +393,19 @@ impl ParsedHtml {
     }
 
     pub fn into_pruned_html(self, mode: ExtractionScope) -> String {
-        self.into_pruned_html_with_gates(mode, ExpandPolicy::None, None)
+        self.into_pruned_html_with_gates(mode, RevealPolicy::None, None)
             .0
     }
 
     pub(crate) fn into_pruned_html_with_gates(
         self,
         mode: ExtractionScope,
-        expand: ExpandPolicy,
+        reveal: RevealPolicy,
         base_url: Option<&Url>,
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         self.prune_and_render_with_gates(
             mode,
-            expand,
+            reveal,
             OutputFormat::Markdown,
             base_url,
             |r, rescued, math_only, o| {
@@ -415,19 +415,19 @@ impl ParsedHtml {
     }
 
     pub fn into_plain_text(self, mode: ExtractionScope) -> String {
-        self.into_plain_text_with_gates(mode, ExpandPolicy::None, None)
+        self.into_plain_text_with_gates(mode, RevealPolicy::None, None)
             .0
     }
 
     pub(crate) fn into_plain_text_with_gates(
         self,
         mode: ExtractionScope,
-        expand: ExpandPolicy,
+        reveal: RevealPolicy,
         base_url: Option<&Url>,
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         let (raw, resources, ui_gates) = self.prune_and_render_with_gates(
             mode,
-            expand,
+            reveal,
             OutputFormat::Text,
             base_url,
             |r, rescued, math_only, o| collect_plain_text(r, false, false, rescued, math_only, o),
@@ -443,7 +443,7 @@ impl ParsedHtml {
     ) -> (Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         let (_, resources, ui_gates) = self.prune_and_render_with_gates(
             mode,
-            ExpandPolicy::None,
+            RevealPolicy::None,
             format,
             Some(base_url),
             |_, _, _, _| {},

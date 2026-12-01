@@ -28,7 +28,7 @@ pub use resources::{
 };
 pub use ui_gates::{
     format_ui_gates_cue, format_ui_gates_cue_with_details, reconcile_revealed_gates,
-    ui_gate_identifier, UiGateDescriptor, UiGateKind, UiGatePresence,
+    ui_gate_identifier, InDomRescue, UiGateDescriptor, UiGateKind, UiGatePresence,
 };
 pub use webmcp::{
     format_webmcp_cue, format_webmcp_cue_with_details, format_webmcp_manifest_markdown,
@@ -116,23 +116,62 @@ pub enum ExtractionScope {
     Full,
 }
 
-/// Policy for rescuing paired in-landmark ARIA disclosures already present in the DOM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum ExpandPolicy {
-    /// Preserve existing pruning of all hidden/collapsed panels (default).
+/// Hidden-panel reveal policy.
+///
+/// Browser renders click matching controls before capture; every path then rescues
+/// matching panels already present in the captured DOM without clicking.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RevealPolicy {
+    /// Keep hidden and collapsed panels pruned.
     #[default]
     None,
-    /// Rescue uniquely paired in-landmark ARIA `[role="tabpanel"]` elements under `Tab: <label>` headings.
+    /// In-landmark `[role="tabpanel"]` tabs.
     Tabs,
-    /// Rescue paired tabpanels plus uniquely paired in-landmark `[aria-expanded="false"][aria-controls]` disclosures.
+    /// Collapsed in-landmark `[aria-expanded="false"][aria-controls]` disclosures.
+    Disclosures,
+    /// Tabs and disclosures.
     All,
+}
+
+impl RevealPolicy {
+    /// Canonical lowercase token shared with CEF `v6-meta` and the CLI and MCP contracts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tabs => "tabs",
+            Self::Disclosures => "disclosures",
+            Self::All => "all",
+        }
+    }
+
+    /// Whether paired in-landmark tabpanels are revealed.
+    pub const fn reveals_tabs(self) -> bool {
+        matches!(self, Self::Tabs | Self::All)
+    }
+
+    /// Whether paired in-landmark disclosures are revealed.
+    pub const fn reveals_disclosures(self) -> bool {
+        matches!(self, Self::Disclosures | Self::All)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
     pub format: OutputFormat,
     pub scope: ExtractionScope,
-    pub expand: ExpandPolicy,
+    pub reveal: RevealPolicy,
     pub include_images: bool,
     pub include_links: bool,
     pub max_bytes: Option<usize>,
@@ -148,7 +187,7 @@ impl Default for ExtractOptions {
         Self {
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
-            expand: ExpandPolicy::None,
+            reveal: RevealPolicy::None,
             include_images: true,
             include_links: true,
             max_bytes: None,
@@ -663,12 +702,12 @@ fn extract_document_parsed_inner(
             (body.to_string(), resources, ui_gates)
         }
         OutputFormat::Text => {
-            doc.into_plain_text_with_gates(options.scope, options.expand, Some(&effective_base))
+            doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
         }
         OutputFormat::Markdown => {
             let (pruned, resources, ui_gates) = doc.into_pruned_html_with_gates(
                 options.scope,
-                options.expand,
+                options.reveal,
                 Some(&effective_base),
             );
             let md = markdown::html_to_compact_markdown(
@@ -722,7 +761,7 @@ pub fn merge_revealed_panels(
     let panel_opts = ExtractOptions {
         format,
         scope: ExtractionScope::Clean,
-        expand: ExpandPolicy::None,
+        reveal: RevealPolicy::None,
         include_images: extract_opts.include_images,
         include_links: extract_opts.include_links,
         ..ExtractOptions::default()
@@ -799,7 +838,7 @@ pub fn merge_revealed_panels(
             OutputFormat::Html => {
                 let (pruned, _, _) = dom::ParsedHtml::parse(&wrapped).into_pruned_html_with_gates(
                     ExtractionScope::Clean,
-                    ExpandPolicy::None,
+                    RevealPolicy::None,
                     Some(base_url),
                 );
                 let escaped_h = heading

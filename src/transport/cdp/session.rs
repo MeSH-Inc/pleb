@@ -20,6 +20,7 @@ use super::{
 };
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::auth::SecretString;
+use crate::extract::RevealPolicy;
 use crate::extract::{is_html_content_type, WebMcpToolDescriptor, WebMcpToolSource};
 use crate::policy::{
     classify_response_with_headers, detect_interstitial_challenge, is_local_or_private_host,
@@ -27,7 +28,7 @@ use crate::policy::{
 };
 use crate::transport::reveal::{
     build_cdp_reveal_eval_js, is_indexable_json_mime, BrowserCaptureMetadata, CapturedDataset,
-    RevealPolicy, RevealedPanelSnapshot, MAX_RAW_CAPTURED_DATASETS,
+    RevealedPanelSnapshot, MAX_RAW_CAPTURED_DATASETS,
 };
 use crate::transport::{
     DiagnosticHeaders, ResponseTooLargeError, TransportError, TransportErrorKind,

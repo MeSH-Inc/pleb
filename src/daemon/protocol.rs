@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::extract::RevealPolicy;
 use crate::transport::{
-    DiagnosticHeaders, HttpCacheEvidence, RevealPolicy, SubresourceDest, TransportErrorKind,
-    WebBotAuthHeaders,
+    DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportErrorKind, WebBotAuthHeaders,
 };
 
 pub const PROTOCOL_VERSION: u32 = 6;

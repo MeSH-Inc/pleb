@@ -9,7 +9,6 @@ use super::{
 use crate::context::RuntimeContext;
 use crate::extract::OutputFormat;
 use crate::policy::{is_local_or_private_host, RenderMode, ResourcePolicy};
-use crate::transport::reveal::RevealPolicy;
 
 #[derive(Debug, Error)]
 pub enum PublicRequestError {
@@ -142,10 +141,7 @@ impl PublicFetchRequest {
         if matches!(options.render, RenderMode::Cef | RenderMode::Cdp) {
             return Err(PublicRequestError::RenderMode);
         }
-        if options.reveal != RevealPolicy::None
-            || options.scroll_steps > 0
-            || options.wait_for_selector.is_some()
-        {
+        if options.scroll_steps > 0 || options.wait_for_selector.is_some() {
             return Err(PublicRequestError::BrowserAction);
         }
         if !matches!(
@@ -389,10 +385,6 @@ mod tests {
             PublicRequestError::OutputFormat,
         );
         for options in [
-            FetchOptions {
-                reveal: RevealPolicy::Tabs,
-                ..Default::default()
-            },
             FetchOptions {
                 scroll_steps: 1,
                 ..Default::default()

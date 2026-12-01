@@ -124,7 +124,6 @@ async fn mcp_pleb_fetch_batch_preflight_validation_rejects_local_userinfo_and_am
         json!({ "urls": ["https://user:pass@example.com/doc"] }),
         // Disallowed amplification flags in batch mode
         json!({ "urls": ["https://example.com/a"], "stage_resources": "r_12345678" }),
-        json!({ "urls": ["https://example.com/a"], "reveal": "tabs" }),
         json!({ "urls": ["https://example.com/a"], "scroll": 2 }),
         json!({ "urls": ["https://example.com/a"], "render": "cdp" }),
         json!({ "urls": ["https://example.com/a"], "format": "axtree" }),
@@ -1952,4 +1951,92 @@ fn large_discovery_document() -> String {
     }
     document.push_str("</main>");
     document
+}
+
+#[tokio::test]
+async fn mcp_reveal_rescues_in_dom_panels_without_a_browser() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let html = concat!(
+            "<!doctype html><html><head><title>Install</title></head><body><main>",
+            "<h1>Install</h1><h2>Examples</h2>",
+            "<div role=\"tablist\">",
+            "<button role=\"tab\" aria-selected=\"true\" aria-controls=\"python\">Python</button>",
+            "<button role=\"tab\" aria-selected=\"false\" aria-controls=\"rust\">Rust</button>",
+            "</div>",
+            "<div role=\"tabpanel\" id=\"python\">Run pip install sdk.</div>",
+            "<div role=\"tabpanel\" id=\"rust\" hidden>Run cargo add sdk.</div>",
+            "</main></body></html>"
+        );
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                if socket.read(&mut buffer).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let dir = TempStateDir::new();
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            allow_local_mcp_batch_for_tests: true,
+            cef_renderer_executable: Some(dir.path().join("missing-cef")),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, mut reader, handle) = spawn_mcp(ctx);
+    let url = format!("{base}/install");
+    let cases = [
+        (
+            json!({"url": url, "render": "cronet", "no_cache": true}),
+            false,
+        ),
+        (
+            json!({"url": url, "render": "cronet", "reveal": "disclosures", "no_cache": true}),
+            false,
+        ),
+        (
+            json!({"url": url, "render": "cronet", "reveal": "tabs", "no_cache": true}),
+            true,
+        ),
+        (
+            json!({"urls": [url], "reveal": "all", "no_cache": true}),
+            true,
+        ),
+    ];
+    for (id, (arguments, rescued)) in cases.into_iter().enumerate() {
+        let response = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": arguments}}),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Run pip install sdk."), "{arguments}: {text}");
+        assert_eq!(
+            text.contains("Run cargo add sdk."),
+            rescued,
+            "{arguments}: {text}"
+        );
+        if !rescued {
+            assert!(
+                text.contains("UI-Gated: 1 tab in DOM (pass render=\"cronet\" reveal=\"tabs\")"),
+                "{arguments}: {text}"
+            );
+        }
+    }
+    handle.abort();
 }

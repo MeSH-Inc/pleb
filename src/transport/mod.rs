@@ -8,7 +8,7 @@ pub mod reveal;
 pub mod web_bot_auth;
 
 pub use reveal::{
-    BrowserCaptureMetadata, CapturedDataset, RevealPolicy, RevealedPanelKind, RevealedPanelSnapshot,
+    BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
 };
 
 use anyhow::Result;

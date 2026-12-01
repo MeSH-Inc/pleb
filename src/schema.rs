@@ -28,13 +28,8 @@ pub(crate) const BATCH_ITEM_OPTIONS: &[&str] = &[
     "resource_kinds",
 ];
 
-pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] = &[
-    "wait_for_selector",
-    "reveal",
-    "scroll",
-    "stage_resources",
-    "proxy",
-];
+pub(crate) const BATCH_FORBIDDEN_OPTIONS: &[&str] =
+    &["wait_for_selector", "scroll", "stage_resources", "proxy"];
 
 pub(crate) const REQUESTS_EXCLUDED_OPTIONS: &[&str] = &["url", "urls", "no_navigate", "offset"];
 
@@ -259,9 +254,8 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                     "properties": {
                         "no_navigate": {"const": true},
                         "render": {"const": "cdp"},
-                        "reveal": {"const": "none"},
                         "scroll": {"const": 0},
-                        "source": {"enum": ["auto", "none"]},
+                        "source": {"enum": ["auto", "literal"]},
                         "robots": {"const": "ignore"},
                         "resources": {"enum": ["none", "manifest"]},
                         "stage_resources": {"maxItems": 0}
@@ -284,14 +278,11 @@ fn canonical_input(operation: SchemaOperation) -> Value {
                 }),
                 json!({
                     "if": when("render", json!({"const": "cronet"})),
-                    "then": {"properties": {"scroll": {"const": 0}, "reveal": {"const": "none"}}}
+                    "then": {"properties": {"scroll": {"const": 0}}}
                 }),
                 json!({
                     "if": when("format", json!({"const": "axtree"})),
-                    "then": {"properties": {
-                        "expand": {"const": "none"},
-                        "render": {"enum": ["auto", "cdp"]}
-                    }}
+                    "then": {"properties": {"render": {"enum": ["auto", "cdp"]}}}
                 }),
             ]);
             input["allOf"] = json!(rules);
@@ -416,11 +407,6 @@ fn fetch_input() -> Value {
                 "type": "string",
                 "enum": ["clean", "article", "full"],
                 "description": "Default clean"
-            },
-            "expand": {
-                "type": "string",
-                "enum": ["none", "tabs", "all"],
-                "description": "ARIA (default none)"
             },
             "reveal": {
                 "type": "string",
@@ -580,10 +566,10 @@ fn extract_input() -> Value {
                 "enum": ["clean", "article", "full"],
                 "description": "Default clean"
             },
-            "expand": {
+            "reveal": {
                 "type": "string",
-                "enum": ["none", "tabs", "all"],
-                "description": "ARIA (default none)"
+                "enum": ["none", "tabs", "disclosures", "all"],
+                "description": "Reveal (default none)"
             },
             "resources": {
                 "type": "string",

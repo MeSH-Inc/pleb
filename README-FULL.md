@@ -568,7 +568,7 @@ Fetch one or more `http`/`https` URLs, or pass `-` to read newline-separated URL
 
 ```bash
 pleb fetch https://example.com
-pleb fetch --scope article --expand tabs --no-images https://example.com/post
+pleb fetch --scope article --reveal tabs --no-images https://example.com/post
 pleb fetch --render cef --wait-for-selector "article" https://x.com/user
 pleb fetch --render cdp --cdp-url ws://127.0.0.1:9222/devtools/page/<id> --no-navigate
 pleb fetch --format text https://news.ycombinator.com
@@ -584,8 +584,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--format <FMT>` | `markdown` *(default)*, `html`, `text`, `axtree` | `axtree` requires CDP (`--cdp-url`). |
 | `--raw` | flag | Write the response bytes without extraction (network transport, no rewrites). Rejects `--format`, `--scope`, `--json`, `--jsonl`, `--metadata-only`, `--stage`, `--focus`, `--section`, `--outline`, `--offset`, `--no-navigate`, batch mode, and writing to a TTY without `-o`. |
 | `--scope <SCOPE>` | `clean` *(default)*, `article`, `full` | Extraction scope for HTML, Markdown, feeds, and transcripts. |
-| `--expand <POLICY>` | `none` *(default)*, `tabs`, `all` | In-landmark ARIA disclosure rescue (`tabs` recovers hidden `[role="tabpanel"]` panels; `all` adds uniquely paired `[aria-expanded="false"][aria-controls]` disclosures; up to 32 panels). |
-| `--reveal <POLICY>` | `none` *(default)*, `tabs`, `disclosures`, `all` | Declarative pre-capture DOM reveal inside `<main>`/`[role="main"]` for unmounted tabs/disclosures over CEF `v6-meta` or navigated CDP (implies matching `--expand`; skips nav/forms/auth/destructive labels; aborts cleanly on navigation; rejects `--no-navigate`, `--render cronet`, `--stage`, and `--raw`). |
+| `--reveal <POLICY>` | `none` *(default)*, `tabs`, `disclosures`, `all` | Hidden in-landmark panels to reveal: `tabs` (`[role="tabpanel"]`), `disclosures` (paired `[aria-expanded="false"][aria-controls]`), or both, up to 32 panels. Browser renders (`--render auto`, `cef`, `cdp`) click controls inside `<main>`/`[role="main"]` before capture, skipping nav/forms/auth/destructive labels and aborting cleanly on navigation; `--render cronet`, `--no-navigate`, and `pleb extract` rescue only panels already in the DOM. Rejects `--stage` and `--raw`. |
 | `--scroll <N>` | `0..=20` *(default `0`)* | Progressive downward viewport scroll steps over CEF `v6-meta` or navigated CDP with quiet-window waits and stagnation early exit (rejects `--no-navigate`, `--render cronet`, `--stage`, and `--raw`). |
 | `--render <MODE>` | `auto` *(default)*, `cef`, `cdp`, `cronet` | `cef`: local Chromium; `cdp`: remote or local WebSocket CDP; `cronet`: network-only. |
 | `--no-navigate` | flag | Document-bound passive snapshot of an already-loaded loopback `ws://127.0.0.1\|localhost\|[::1]/.../devtools/page/<id>` tab (`--render cdp` required; optional positional `[URL]` asserts expected origin; emits `strategy: "cdp_attach"` and `status_code: 0`; never mutates layout, writes `site-cache.json`, or runs `Fetch.enable`/`Page.navigate`). |
@@ -624,21 +623,21 @@ On non-JSON fetches, `pleb` prints `Sections (...): ...` on `stderr` for large M
 | :--- | :--- |
 | `exit 2` with `block_reason` in `["cloudflare_challenge", "bot_challenge"]` | Stop retrying in `pleb` (zero evasion scripts). Hand off to a **human** in a visible browser pane. |
 | `exit 2` with `block_reason` in `["login_wall", "cookie_wall"]` | Stop retrying in `pleb`; escalate to an interactive browser session (Playwright / browser subagent). |
-| `UI-Gated: ... in DOM (pass --expand tabs\|all)` | Stay in `pleb`: re-run with `--expand tabs` (or `--expand all`) plus `--focus` or `--section`. |
+| `UI-Gated: ... in DOM (pass --render cronet --reveal tabs)` | Stay in `pleb`: re-run with the suggested `--reveal` value (`tabs`, `disclosures`, or `all`) plus `--focus` or `--section`. |
 | `UI-Gated: ... unmounted` or `visual canvas` / `modal` | Re-run with `--reveal tabs\|disclosures\|all` / `--scroll <0..=20>` inside `pleb` for unmounted tabs/disclosures or lazy lists; use Playwright / interactive browser subagent for `visual canvas`, `modal`, or login flows. |
-| Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --expand tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate --focus "<query>"`. |
+| Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --reveal tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate --focus "<query>"`. |
 
 ### `pleb extract`
 
 Extract clean Markdown, plain text, or sanitized HTML offline from `stdin` (`-`, default) or a local file (`<INPUT>`)—supporting HTML, PDF, JSON/NDJSON, CSV/TSV, Markdown, feeds, and transcripts—without initializing `~/.pleb`, touching Keychain, or spawning `daemon.sock`.
 
 ```bash
-node dump-page.mjs | pleb extract --url https://docs.example.com/api --expand tabs --focus "rate limits"
+node dump-page.mjs | pleb extract --url https://docs.example.com/api --reveal tabs --focus "rate limits"
 pleb extract ./snapshot.html --url https://docs.example.com/api --json
 pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 ```
 
-Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--expand <none|tabs|all>`, `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
+Accepts `--url <URL>` (optional credential-free `http://`/`https://` origin metadata, never fetched; relative links stay unexpanded when omitted), `--content-type <MIME>` (default `"text/html; charset=utf-8"`), `--format <markdown|text|html>`, `--scope <clean|article|full>`, `--reveal <none|tabs|disclosures|all>` (static rescue only), `--resources <none|manifest>`, `--tools <none|manifest>`, `--no-images`, `--no-links`, `--focus <QUERY>`, repeatable `--section <SELECTOR>` and `--resource-kind <KIND>`, `--outline`, `--offset <BYTES>`, `--max-bytes <N>`, `--max-input-bytes <N>` (default `16 MiB`; `--max-response-bytes` is rejected), `--metadata-only` (requires `--json`), and `-o`/`--output <PATH>` (atomic write only after success). Rejects unsupported binary inputs and corrupt/encrypted PDFs with exit `5` (`unsupported_content_type`) while allowing valid UTF-16 BOM / UTF-16 HTML and valid PDFs.
 
 ### `pleb search`
 
@@ -708,7 +707,7 @@ MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on 
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, reveal, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
 
 ---
 

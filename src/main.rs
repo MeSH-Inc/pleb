@@ -8,7 +8,8 @@ use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeCo
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
-use pleb::extract::{format_page_section, ExpandPolicy, ExtractionScope, OutputFormat, Surface};
+use pleb::extract::RevealPolicy;
+use pleb::extract::{format_page_section, InDomRescue, OutputFormat, Surface};
 use pleb::fetch::{
     self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput, FetchOptions,
 };
@@ -18,7 +19,7 @@ use pleb::search::{self, SearchOptions, SearchProviderStatus};
 use pleb::setup;
 use pleb::transport::cdp;
 use pleb::transport::cef::{self, RendererProbe};
-use pleb::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
+use pleb::transport::reveal::MAX_SCROLL_STEPS;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -545,7 +546,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ProjectionArguments {
                     format,
                     scope,
-                    expand,
+                    reveal,
                     resources,
                     tools,
                     no_images,
@@ -559,7 +560,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     metadata_only,
                     output,
                 },
-            reveal,
             scroll,
             render,
             source,
@@ -674,18 +674,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--scroll exceeds maximum {MAX_SCROLL_STEPS} steps"
                 )));
             }
-            let has_browser_actions = reveal != RevealPolicy::None || scroll > 0;
-            if has_browser_actions && no_navigate {
+            if scroll > 0 && no_navigate {
                 return Err(CliError::invalid_input(
-                    "--no-navigate is passive and cannot be combined with --reveal or --scroll",
+                    "--no-navigate is passive and cannot be combined with --scroll",
                 ));
             }
-            if has_browser_actions && render == RenderMode::Cronet {
+            if scroll > 0 && render == RenderMode::Cronet {
                 return Err(CliError::invalid_input(
-                    "--reveal and --scroll require a browser renderer (--render cef, cdp, or auto)",
+                    "--scroll requires a browser renderer (--render cef, cdp, or auto)",
                 ));
             }
-            if has_browser_actions && (stage || raw) {
+            if (reveal != RevealPolicy::None || scroll > 0) && (stage || raw) {
                 return Err(CliError::invalid_input(
                     "--reveal and --scroll cannot be combined with --stage or --raw",
                 ));
@@ -703,11 +702,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             if tools == ToolPolicy::Manifest && (stage || raw) {
                 return Err(CliError::invalid_input(
                     "--tools manifest cannot be combined with --stage or --raw",
-                ));
-            }
-            if expand != ExpandPolicy::None && (stage || raw || format == OutputFormat::Axtree) {
-                return Err(CliError::invalid_input(
-                    "--expand cannot be combined with --stage, --raw, or --format axtree",
                 ));
             }
             if format == OutputFormat::Axtree {
@@ -776,7 +770,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         "--storage-state cannot combine --render cdp with --raw or --stage",
                     ));
                 }
-                let requires_cdp = has_browser_actions
+                let requires_cdp = scroll > 0
+                    || (reveal != RevealPolicy::None && render != RenderMode::Cronet)
                     || wait_for_selector.is_some()
                     || format == OutputFormat::Axtree;
                 if requires_cdp && render != RenderMode::Cdp {
@@ -879,7 +874,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 extract: pleb::extract::ExtractOptions {
                     format,
                     scope,
-                    expand,
+                    reveal,
                     include_images: !no_images,
                     include_links: !no_links,
                     max_bytes,
@@ -890,7 +885,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     offset,
                 },
                 render,
-                reveal,
                 scroll_steps: scroll,
                 source,
                 resources,
@@ -1081,7 +1075,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ProjectionArguments {
                     format,
                     scope,
-                    expand,
+                    reveal,
                     resources,
                     tools,
                     no_images,
@@ -1160,7 +1154,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let extract_opts = pleb::extract::ExtractOptions {
                 format,
                 scope,
-                expand,
+                reveal,
                 include_images: !no_images,
                 include_links: !no_links,
                 max_bytes,
@@ -1251,12 +1245,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             eprintln!("{cue}");
                         }
                     }
-                    let allow_expand_hint =
-                        matches!(scope, ExtractionScope::Clean | ExtractionScope::Article)
-                            && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
                     if let Some(cue) = pleb::extract::format_ui_gates_cue(
                         &doc.ui_gates,
-                        allow_expand_hint,
+                        InDomRescue::for_document(format, scope, false),
                         Surface::CliExtract,
                     ) {
                         eprintln!("{cue}");
@@ -2565,16 +2556,13 @@ fn fetch_stderr_cues(
             !authenticated,
         ));
     }
-    let allow_expand_hint = matches!(
-        options.extract.scope,
-        ExtractionScope::Clean | ExtractionScope::Article
-    ) && matches!(
-        options.extract.format,
-        OutputFormat::Markdown | OutputFormat::Text
-    );
     cues.extend(pleb::extract::format_ui_gates_cue_with_details(
         &res.ui_gates,
-        allow_expand_hint,
+        InDomRescue::for_document(
+            options.extract.format,
+            options.extract.scope,
+            !res.is_browser_rendered(),
+        ),
         surface,
         !authenticated,
     ));
@@ -2665,7 +2653,7 @@ mod tests {
             [
                 "Resources: 1 diagram — pass --resources manifest or --stage-resources <ids>",
                 "Tools: 1 WebMCP tool — pass --tools manifest or --json",
-                "UI-Gated: 1 tab in DOM (pass --expand tabs)",
+                "UI-Gated: 1 tab in DOM (pass --render cronet --reveal tabs)",
                 "Staged: 1 resource",
             ]
         );

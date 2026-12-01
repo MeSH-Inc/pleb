@@ -7,8 +7,8 @@ use pleb::extract::webmcp::{
 };
 use pleb::extract::{
     decode_text_bytes, detect_binary_content, extract_document_bytes, extract_document_parsed,
-    format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExpandPolicy,
-    ExtractOptions, ExtractionScope, OutputFormat, ParsedHtml, ResourceKind,
+    format_resource_manifest_markdown, format_ui_gates_cue, is_html_content_type, ExtractOptions,
+    ExtractionScope, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
 };
 use pleb::fetch::ContentOutcome;
 use pleb::policy::{classify_response_with_context, is_safe_redirect_url, ResponseClassification};
@@ -474,16 +474,17 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             "full" => ExtractionScope::Full,
             _ => ExtractionScope::Clean,
         };
-        let expand = match v.expand.as_deref().unwrap_or("none") {
-            "none" => ExpandPolicy::None,
-            "tabs" => ExpandPolicy::Tabs,
-            "all" => ExpandPolicy::All,
-            other => panic!("unknown expand policy in {}: {other}", path.display()),
+        let reveal = match v.expand.as_deref().unwrap_or("none") {
+            "none" => RevealPolicy::None,
+            "tabs" => RevealPolicy::Tabs,
+            "disclosures" => RevealPolicy::Disclosures,
+            "all" => RevealPolicy::All,
+            other => panic!("unknown reveal policy in {}: {other}", path.display()),
         };
         let opts = ExtractOptions {
             format,
             scope,
-            expand,
+            reveal,
             include_images: v.include_images,
             include_links: v.include_links,
             max_bytes: v.max_bytes,
@@ -613,9 +614,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         }
 
         if !v.forbidden_all_outputs_substrings.is_empty() {
-            let allow_expand_hint =
-                matches!(scope, ExtractionScope::Clean | ExtractionScope::Article)
-                    && matches!(format, OutputFormat::Markdown | OutputFormat::Text);
+            let in_dom_rescue = InDomRescue::for_document(format, scope, true);
             let combined_outputs = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 doc.content,
@@ -627,7 +626,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
                 format_webmcp_manifest_markdown(&doc.tools),
                 format_ui_gates_cue(
                     &doc.ui_gates,
-                    allow_expand_hint,
+                    in_dom_rescue,
                     pleb::extract::Surface::CliFetch
                 )
                 .unwrap_or_default(),

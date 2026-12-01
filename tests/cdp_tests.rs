@@ -2221,7 +2221,7 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
 #[tokio::test]
 async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
     use pleb::extract::ResourceKind;
-    use pleb::transport::reveal::RevealPolicy;
+    use pleb::extract::RevealPolicy;
 
     let base_html = r#"<!doctype html><html><head><title>App</title></head><body><main><h1>App</h1><p>Initial body copy.</p></main></body></html>"#;
     let scrolled_html = r#"<!doctype html><html><head><title>App</title></head><body><main><h1>App</h1><p>Initial body copy.</p><p>Lazy scrolled content loaded.</p></main></body></html>"#;
@@ -2418,7 +2418,10 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         FetchTarget::Navigate("https://app.example.com/dash".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            reveal: RevealPolicy::All,
+            extract: pleb::extract::ExtractOptions {
+                reveal: RevealPolicy::All,
+                ..Default::default()
+            },
             scroll_steps: 3,
             ..Default::default()
         },
@@ -2503,7 +2506,10 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         FetchTarget::Navigate("https://cf.example.com/".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            reveal: RevealPolicy::All,
+            extract: pleb::extract::ExtractOptions {
+                reveal: RevealPolicy::All,
+                ..Default::default()
+            },
             scroll_steps: 2,
             ..Default::default()
         },
@@ -2584,7 +2590,10 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         FetchTarget::Navigate("https://app.example.com/docs".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            reveal: RevealPolicy::Tabs,
+            extract: pleb::extract::ExtractOptions {
+                reveal: RevealPolicy::Tabs,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -2658,7 +2667,10 @@ async fn cdp_reveal_scroll_xhr_datasets_and_fail_safe_guards() {
         FetchTarget::Navigate("https://app.example.com/no-rt".to_string()),
         &FetchOptions {
             render: RenderMode::Cdp,
-            reveal: RevealPolicy::Tabs,
+            extract: pleb::extract::ExtractOptions {
+                reveal: RevealPolicy::Tabs,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )

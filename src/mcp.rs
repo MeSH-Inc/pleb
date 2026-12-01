@@ -13,6 +13,7 @@ use crate::crawl::{
     self, CrawlOptions, MapOptions, PublicCrawlRequest, PublicMapRequest, MAX_CRAWL_DEPTH,
     MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS,
 };
+use crate::extract::RevealPolicy;
 use crate::extract::{
     ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
@@ -28,7 +29,7 @@ use crate::schema::{
 };
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider, MAX_SEARCH_LIMIT};
 use crate::transport::cef;
-use crate::transport::reveal::{RevealPolicy, MAX_SCROLL_STEPS};
+use crate::transport::reveal::MAX_SCROLL_STEPS;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 256 * 1024;
@@ -551,8 +552,6 @@ async fn call_fetch(
 
     let format = parse_opt_enum::<OutputFormat>(args, "format")?.unwrap_or(OutputFormat::Markdown);
     let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
-    let expand =
-        parse_opt_enum::<crate::extract::ExpandPolicy>(args, "expand")?.unwrap_or_default();
     let reveal = parse_opt_enum::<RevealPolicy>(args, "reveal")?.unwrap_or_default();
     let scroll = opt_nonneg_usize(args, "scroll")?.unwrap_or(0);
     let render = parse_opt_enum::<RenderMode>(args, "render")?.unwrap_or(RenderMode::Auto);
@@ -574,13 +573,12 @@ async fn call_fetch(
         extract: ExtractOptions {
             format,
             scope,
-            expand,
+            reveal,
             include_images: !no_images,
             include_links: !no_links,
             ..Default::default()
         },
         render,
-        reveal,
         scroll_steps: scroll,
         source,
         resources,
@@ -660,20 +658,14 @@ async fn call_fetch(
             "'scroll' must be between 0 and {MAX_SCROLL_STEPS}"
         )));
     }
-    let has_browser_actions = reveal != RevealPolicy::None || scroll > 0;
-    if has_browser_actions && no_navigate {
+    if scroll > 0 && no_navigate {
         return Err(RpcError::invalid_params(
-            "'no_navigate' is passive and cannot be combined with 'reveal' or 'scroll'",
+            "'no_navigate' is passive and cannot be combined with 'scroll'",
         ));
     }
-    if has_browser_actions && render == RenderMode::Cronet {
+    if scroll > 0 && render == RenderMode::Cronet {
         return Err(RpcError::invalid_params(
-            "'reveal' and 'scroll' require a browser renderer (render='cef', 'cdp', or 'auto')",
-        ));
-    }
-    if expand != crate::extract::ExpandPolicy::None && format == OutputFormat::Axtree {
-        return Err(RpcError::invalid_params(
-            "'expand' cannot be combined with format 'axtree'",
+            "'scroll' requires a browser renderer (render='cef', 'cdp', or 'auto')",
         ));
     }
     fetch::validate_fetch_options(&opts)
@@ -757,7 +749,11 @@ async fn call_fetch(
             }
             append_discovery_cues(
                 &mut lines,
-                &opts.extract,
+                crate::extract::InDomRescue::for_document(
+                    opts.extract.format,
+                    opts.extract.scope,
+                    !res.is_browser_rendered(),
+                ),
                 if resources == ResourcePolicy::None && !has_stage_request {
                     &res.resources
                 } else {
@@ -903,21 +899,17 @@ fn parse_resource_kinds(
 
 fn append_discovery_cues(
     lines: &mut Vec<String>,
-    options: &ExtractOptions,
+    in_dom_rescue: crate::extract::InDomRescue,
     resources: &[crate::extract::ResourceDescriptor],
     tools: &[crate::extract::WebMcpToolDescriptor],
     ui_gates: &[crate::extract::UiGateDescriptor],
     surface: Surface,
 ) {
-    let allow_expand = matches!(
-        options.scope,
-        ExtractionScope::Clean | ExtractionScope::Article
-    ) && matches!(options.format, OutputFormat::Markdown | OutputFormat::Text);
     lines.extend(
         [
             fetch::format_resource_cue(resources, surface),
             crate::extract::format_webmcp_cue(tools, surface),
-            crate::extract::format_ui_gates_cue(ui_gates, allow_expand, surface),
+            crate::extract::format_ui_gates_cue(ui_gates, in_dom_rescue, surface),
         ]
         .into_iter()
         .flatten(),
@@ -1456,8 +1448,7 @@ async fn call_extract(
         ));
     }
     let scope = parse_opt_enum::<ExtractionScope>(args, "scope")?.unwrap_or(ExtractionScope::Clean);
-    let expand =
-        parse_opt_enum::<crate::extract::ExpandPolicy>(args, "expand")?.unwrap_or_default();
+    let reveal = parse_opt_enum::<RevealPolicy>(args, "reveal")?.unwrap_or_default();
     let resources = parse_opt_enum::<ResourcePolicy>(args, "resources")?.unwrap_or_default();
     if !matches!(resources, ResourcePolicy::None | ResourcePolicy::Manifest) {
         return Err(RpcError::invalid_params(
@@ -1526,7 +1517,7 @@ async fn call_extract(
     let extract_opts = ExtractOptions {
         format,
         scope,
-        expand,
+        reveal,
         include_images: !no_images,
         include_links: !no_links,
         max_bytes,
@@ -1615,7 +1606,7 @@ async fn call_extract(
     }
     append_discovery_cues(
         &mut lines,
-        &extract_opts,
+        crate::extract::InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
         if resources == ResourcePolicy::None {
             &doc.resources
         } else {

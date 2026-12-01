@@ -91,15 +91,11 @@ fn page_cache_phase_a_eligible(
     render_mode: RenderMode,
     no_cache: bool,
     capture_axtree: bool,
-    reveal: crate::transport::RevealPolicy,
-    scroll_steps: usize,
 ) -> std::result::Result<bool, FetchError> {
     if ctx.is_authenticated()
         || no_cache
         || !matches!(render_mode, RenderMode::Auto | RenderMode::Cronet)
         || capture_axtree
-        || reveal != crate::transport::RevealPolicy::None
-        || scroll_steps > 0
         || ctx.config.proxy.is_some()
         || !page_cache_url_allowed(ctx, parsed)
     {
@@ -299,8 +295,6 @@ pub(super) async fn try_fetch_raw_source(
         options.render,
         options.no_cache,
         false,
-        options.reveal,
-        options.scroll_steps,
     )?;
     if options.public_only {
         ensure_public_only_url(&candidate.raw_url)?;
@@ -896,7 +890,7 @@ pub(super) async fn acquire_page(
     wait_for_selector: Option<&str>,
     respect_robots: bool,
     capture_axtree: bool,
-    reveal: crate::transport::RevealPolicy,
+    reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     no_cache: bool,
     apply_rewrites: bool,
@@ -1046,15 +1040,8 @@ pub(super) async fn acquire_page(
     );
     let mut effective_accept_markdown = source_mode == SourceMode::Negotiate
         || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
-    let cache_eligible = page_cache_phase_a_eligible(
-        ctx,
-        parsed,
-        render_mode,
-        no_cache,
-        capture_axtree,
-        reveal,
-        scroll_steps,
-    )?;
+    let cache_eligible =
+        page_cache_phase_a_eligible(ctx, parsed, render_mode, no_cache, capture_axtree)?;
     let (accept_hdr, primary_accept_enc) =
         page_cache_accept_and_encoding(ctx, effective_accept_markdown);
     let effective_accept_enc = if public_only {
@@ -2069,7 +2056,7 @@ async fn try_cef_escalation(
         &ctx.cef,
         url,
         wait_for_selector,
-        crate::transport::RevealPolicy::None,
+        crate::extract::RevealPolicy::None,
         0,
         ctx.config.cef_timeout,
     )
@@ -2100,7 +2087,7 @@ async fn try_cdp_escalation(
         url,
         wait_for_selector,
         capture_axtree,
-        crate::transport::RevealPolicy::None,
+        crate::extract::RevealPolicy::None,
         0,
         start,
         true,
@@ -2127,7 +2114,7 @@ async fn acquire_via_cdp(
     url: &str,
     wait_for_selector: Option<&str>,
     capture_axtree: bool,
-    reveal: crate::transport::RevealPolicy,
+    reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     start: Instant,
     escalated: bool,
@@ -2514,7 +2501,7 @@ async fn render_cef_checked(
     cef: &CefRenderer,
     url: &str,
     wait_for_selector: Option<&str>,
-    reveal: crate::transport::RevealPolicy,
+    reveal: crate::extract::RevealPolicy,
     scroll_steps: usize,
     timeout: Duration,
 ) -> std::result::Result<CefRenderResult, FetchError> {

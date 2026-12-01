@@ -559,7 +559,6 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
         ("render", json!("cef")),
         ("render", json!("cdp")),
         ("wait_for_selector", json!("main")),
-        ("reveal", json!("tabs")),
         ("scroll", json!(1)),
         ("stage_resources", json!(["r_12345678"])),
         ("proxy", json!("http://127.0.0.1:8080")),
@@ -696,10 +695,10 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         let (header, body) = text.split_once("\n\n").unwrap();
         assert!(body.len() <= 2000 && !body.contains("## Architecture"));
         assert!(header.contains("Architecture | Examples"), "{header}");
-        assert!(header.contains("section=\"<heading>\""), "{header}");
+        assert!(header.contains("sections=[\"<heading>\"]"), "{header}");
 
         assert!(
-            header.contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\")"),
+            header.contains("UI-Gated: 1 tab in DOM (pass reveal=\"tabs\")"),
             "{header}"
         );
         assert!(!header.contains("--"));
@@ -1638,8 +1637,8 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
     .await;
     let fetch_schema = &list_resp["result"]["tools"][0]["inputSchema"];
     assert_eq!(
-        fetch_schema["properties"]["expand"]["enum"],
-        json!(["none", "tabs", "all"])
+        fetch_schema["properties"]["reveal"]["enum"],
+        json!(["none", "tabs", "disclosures", "all"])
     );
     assert_eq!(fetch_schema["properties"]["no_navigate"]["type"], "boolean");
     let req = fetch_schema["required"].as_array().unwrap();
@@ -1738,14 +1737,14 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         .unwrap();
     assert!(
         attach_text
-            .contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\") | untrusted labels: \"Rust\""),
+            .contains("UI-Gated: 1 tab in DOM (pass reveal=\"tabs\") | untrusted labels: \"Rust\""),
         "text={attach_text}"
     );
     assert!(attach_text.contains("npm install sdk"));
     assert!(!attach_text.contains("cargo add sdk"));
     assert!(!attach_text.contains("LEAK_MCP_HIDDEN"));
 
-    // 5. expand="tabs" recovers hidden Rust tabpanel while suppressing concealed LEAK_MCP_HIDDEN.
+    // 5. reveal="tabs" recovers hidden Rust tabpanel while suppressing concealed LEAK_MCP_HIDDEN.
     let attach_tabs = send_rpc(
         &mut writer,
         &mut reader,
@@ -1755,7 +1754,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
             "method": "tools/call",
             "params": {
                 "name": "pleb_fetch",
-                "arguments": { "no_navigate": true, "render": "cdp", "expand": "tabs" }
+                "arguments": { "no_navigate": true, "render": "cdp", "reveal": "tabs" }
             }
         }),
     )
@@ -1787,7 +1786,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         .unwrap();
     assert!(
         meta_text
-            .contains("UI-Gated: 1 tab in DOM (pass expand=\"tabs\") | untrusted labels: \"Rust\""),
+            .contains("UI-Gated: 1 tab in DOM (pass reveal=\"tabs\") | untrusted labels: \"Rust\""),
         "meta={meta_text}"
     );
     assert!(!meta_text.contains("npm install sdk"));
@@ -1841,19 +1840,9 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
             "between 0 and 20",
         ),
         (
-            3,
-            json!({ "no_navigate": true, "render": "cdp", "reveal": "tabs" }),
-            "no_navigate",
-        ),
-        (
             4,
             json!({ "url": "https://example.com", "render": "cdp", "no_navigate": true, "scroll": 1 }),
             "no_navigate",
-        ),
-        (
-            5,
-            json!({ "url": "https://example.com", "render": "cronet", "reveal": "all" }),
-            "browser renderer",
         ),
         (
             6,

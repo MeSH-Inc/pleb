@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::auth::{CredentialProvider, CredentialStorage};
-use crate::extract::{ExpandPolicy, ExtractionScope, OutputFormat};
+use crate::extract::RevealPolicy;
+use crate::extract::{ExtractionScope, OutputFormat};
 use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode, ToolPolicy};
 use crate::schema::SchemaOperation;
 use crate::search::{Freshness, SearchMode, SearchProvider};
 use crate::setup;
-use crate::transport::reveal::RevealPolicy;
 
 #[derive(Parser)]
 #[command(
@@ -133,9 +133,9 @@ pub struct ProjectionArguments {
     /// Content extraction scope
     #[arg(long, value_enum, default_value_t = ExtractionScope::Clean)]
     pub scope: ExtractionScope,
-    /// In-landmark ARIA disclosure rescue policy
-    #[arg(long, value_enum, default_value_t = ExpandPolicy::None)]
-    pub expand: ExpandPolicy,
+    /// Hidden tabs and disclosures to reveal; browser renders click before capture, other paths rescue panels already in the DOM
+    #[arg(long, value_enum, default_value_t = RevealPolicy::None)]
+    pub reveal: RevealPolicy,
     /// Linked resource policy
     #[arg(long, value_enum, default_value_t = ResourcePolicy::None)]
     pub resources: ResourcePolicy,
@@ -190,9 +190,6 @@ pub enum Command {
         no_navigate: bool,
         #[command(flatten)]
         projection: ProjectionArguments,
-        /// Pre-capture DOM reveal policy for unmounted tabs and disclosures
-        #[arg(long, value_enum, default_value_t = RevealPolicy::None)]
-        reveal: RevealPolicy,
         /// Progressive viewport scroll steps before DOM capture (0-20)
         #[arg(long, default_value_t = 0)]
         scroll: usize,

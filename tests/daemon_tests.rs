@@ -1421,8 +1421,8 @@ async fn daemon_v4_round_trips_web_bot_auth_and_disable_redirects() {
 #[tokio::test]
 async fn daemon_cef_render_roundtrips_reveal_and_capture_metadata() {
     use pleb::daemon::daemon_cef_render;
+    use pleb::extract::RevealPolicy;
     use pleb::transport::cef::CefRenderOptions;
-    use pleb::transport::reveal::RevealPolicy;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempStateDir::new();

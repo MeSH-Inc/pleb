@@ -72,12 +72,12 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
     assert!(!out_none.contains("cargo add sdk"), "stdout={out_none}");
     assert!(
         err_none
-            .contains("UI-Gated: 1 tab in DOM (pass --expand tabs) | untrusted labels: \"Rust\""),
+            .contains("UI-Gated: 1 tab in DOM (pass --reveal tabs) | untrusted labels: \"Rust\""),
         "stderr={err_none}"
     );
     assert!(!dir.path().join("daemon.sock").exists());
 
-    // 2. File input with `--expand tabs --section "Tab: Rust"` recovers Rust panel, then `--offset` continues cleanly.
+    // 2. File input with `--reveal tabs --section "Tab: Rust"` recovers Rust panel, then `--offset` continues cleanly.
     let sec_full = pleb_extract_cmd(unwritable_home)
         .args([
             "--json",
@@ -85,7 +85,7 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
             html_file.to_str().unwrap(),
             "--url",
             "https://docs.example.com/api",
-            "--expand",
+            "--reveal",
             "tabs",
             "--section",
             "Tab: Rust",
@@ -117,7 +117,7 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
             html_file.to_str().unwrap(),
             "--url",
             "https://docs.example.com/api",
-            "--expand",
+            "--reveal",
             "tabs",
             "--section",
             "Tab: Rust",
@@ -139,7 +139,7 @@ fn extract_stdin_file_expand_section_offset_and_zero_home_touch() {
             html_file.to_str().unwrap(),
             "--url",
             "https://docs.example.com/api",
-            "--expand",
+            "--reveal",
             "tabs",
             "--section",
             "Tab: Rust",

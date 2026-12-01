@@ -1,5 +1,6 @@
+use crate::extract::RevealPolicy;
 use crate::transport::reveal::{
-    BrowserCaptureMetadata, RevealPolicy, MAX_SCROLL_STEPS, MAX_TOTAL_REVEAL_META_BYTES,
+    BrowserCaptureMetadata, MAX_SCROLL_STEPS, MAX_TOTAL_REVEAL_META_BYTES,
 };
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};

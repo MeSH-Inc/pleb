@@ -2720,14 +2720,18 @@ fn concealed_channel_stripping_preserves_benign_styles_webmcp_and_full_mode() {
 #[test]
 fn ui_gate_cues_name_parameters_of_the_reading_surface() {
     use pleb::extract::{
-        format_ui_gates_cue, Surface, UiGateDescriptor, UiGateKind, UiGatePresence,
+        format_ui_gates_cue, InDomRescue, Surface, UiGateDescriptor, UiGateKind, UiGatePresence,
     };
     let gate = |kind, presence| UiGateDescriptor {
         identifier: "g_00000000".to_string(),
         kind,
         presence,
         section_heading: None,
-        in_dom_labels: Vec::new(),
+        in_dom_labels: if presence == UiGatePresence::InDom {
+            vec!["First".to_string(), "Second".to_string()]
+        } else {
+            Vec::new()
+        },
         unmounted_labels: Vec::new(),
         gated_count: 2,
         capped: false,
@@ -2735,42 +2739,65 @@ fn ui_gate_cues_name_parameters_of_the_reading_surface() {
         untrusted_content: true,
     };
     let in_dom = [gate(UiGateKind::Tablist, UiGatePresence::InDom)];
+    let in_dom_disclosures = [gate(UiGateKind::Disclosure, UiGatePresence::InDom)];
+    let in_dom_mixed = [
+        gate(UiGateKind::Tablist, UiGatePresence::InDom),
+        gate(UiGateKind::Disclosure, UiGatePresence::InDom),
+    ];
     let unmounted = [gate(UiGateKind::Tablist, UiGatePresence::Unmounted)];
     let modal = [gate(UiGateKind::ModalOverlay, UiGatePresence::Opaque)];
-    let cue = |gates: &[UiGateDescriptor], expand: bool, surface| {
-        format_ui_gates_cue(gates, expand, surface).unwrap()
+    let cue = |gates: &[UiGateDescriptor], rescue, surface| {
+        let cue = format_ui_gates_cue(gates, rescue, surface).unwrap();
+        cue.split(" | untrusted labels").next().unwrap().to_string()
     };
+    let network = InDomRescue::NetworkReveal;
 
     assert_eq!(
-        cue(&in_dom, true, Surface::CliFetch),
-        "UI-Gated: 2 tabs in DOM (pass --expand tabs)"
+        cue(&in_dom, network, Surface::CliFetch),
+        "UI-Gated: 2 tabs in DOM (pass --render cronet --reveal tabs)"
     );
     assert_eq!(
-        cue(&in_dom, true, Surface::McpFetch),
-        "UI-Gated: 2 tabs in DOM (pass expand=\"tabs\")"
+        cue(&in_dom, network, Surface::McpFetch),
+        "UI-Gated: 2 tabs in DOM (pass render=\"cronet\" reveal=\"tabs\")"
     );
     assert_eq!(
-        cue(&in_dom, false, Surface::CliFetch),
+        cue(&in_dom, InDomRescue::Reveal, Surface::CliExtract),
+        "UI-Gated: 2 tabs in DOM (pass --reveal tabs)"
+    );
+    assert_eq!(
+        cue(
+            &in_dom_disclosures,
+            InDomRescue::Reveal,
+            Surface::McpExtract
+        ),
+        "UI-Gated: 2 disclosures in DOM (pass reveal=\"disclosures\")"
+    );
+    assert_eq!(
+        cue(&in_dom_mixed, InDomRescue::Reveal, Surface::CliFetch),
+        "UI-Gated: 2 tabs in DOM, 2 disclosures in DOM (pass --reveal all)"
+    );
+    assert_eq!(
+        cue(&in_dom, InDomRescue::Unavailable, Surface::CliFetch),
         "UI-Gated: 2 tabs in DOM (pass --json for gate details)"
     );
     assert_eq!(
-        cue(&in_dom, false, Surface::McpFetch),
+        cue(&in_dom, InDomRescue::Unavailable, Surface::McpFetch),
         "UI-Gated: 2 tabs in DOM"
     );
     assert_eq!(
-        cue(&unmounted, true, Surface::CliFetch),
+        cue(&unmounted, network, Surface::CliFetch),
         "UI-Gated: 2 unmounted tabs (pass --reveal tabs)"
     );
     assert_eq!(
-        cue(&unmounted, true, Surface::McpFetch),
+        cue(&unmounted, network, Surface::McpFetch),
         "UI-Gated: 2 unmounted tabs (pass reveal=\"tabs\")"
     );
     assert_eq!(
-        cue(&unmounted, true, Surface::CliExtract),
+        cue(&unmounted, InDomRescue::Reveal, Surface::CliExtract),
         "UI-Gated: 2 unmounted tabs (re-fetch with pleb fetch --reveal tabs)"
     );
     assert_eq!(
-        cue(&modal, true, Surface::McpFetch),
+        cue(&modal, network, Surface::McpFetch),
         "UI-Gated: 2 modal overlays (escalate to browser or attach via no_navigate=true)"
     );
 }
@@ -4407,7 +4434,7 @@ fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_d
     assert!(cli_cue.contains("--section <heading>, --focus <query>, or --outline"));
 
     let mcp_cue = format_sections_cue(&md, md.len(), Surface::McpFetch).unwrap();
-    assert!(mcp_cue.contains("section=\"<heading>\", focus=\"<query>\", or outline=true"));
+    assert!(mcp_cue.contains("sections=[\"<heading>\"], focus=\"<query>\", or outline=true"));
 
     // Document with no headings -> explicit comment + warning, no sections cue
     let bare = "Just plain prose without headings.\n".repeat(400);

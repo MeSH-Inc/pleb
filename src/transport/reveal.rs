@@ -6,7 +6,7 @@ use crate::extract::dom::collapse_non_empty;
 use crate::extract::resources::sanitize_dataset_stem;
 use crate::extract::url::{resolve_and_clean_url, ResolvedUrl};
 use crate::extract::{
-    resource_identifier, ExpandPolicy, ResourceDescriptor, ResourceKind, ResourceSalience,
+    resource_identifier, ResourceDescriptor, ResourceKind, ResourceSalience, RevealPolicy,
 };
 use crate::policy::is_safe_subresource_url;
 use crate::policy::source::canonical_url_host;
@@ -58,56 +58,6 @@ const NOISE_DATASET_SEGMENTS: &[&str] = &[
     "health",
     "oembed",
 ];
-
-/// Declarative bounded pre-capture DOM disclosure reveal policy for browser renderers.
-#[derive(
-    clap::ValueEnum,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RevealPolicy {
-    /// Do not click any controls prior to DOM capture.
-    #[default]
-    None,
-    /// Snapshot active/inactive in-landmark `[role="tabpanel"]` tabs requiring interaction.
-    Tabs,
-    /// Snapshot collapsed in-landmark ARIA disclosures (`[aria-expanded="false"]`) requiring interaction.
-    Disclosures,
-    /// Reveal both unmounted tabs and collapsed disclosures inside the main landmark.
-    All,
-}
-
-impl RevealPolicy {
-    /// Canonical lowercase serialization token shared with CEF `v6-meta` and CLI/MCP contracts.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Tabs => "tabs",
-            Self::Disclosures => "disclosures",
-            Self::All => "all",
-        }
-    }
-
-    /// Upgrade static `--expand` so in-DOM hidden panels are rescued in Rust without clicks.
-    pub fn implies_expand(self, current: ExpandPolicy) -> ExpandPolicy {
-        match self {
-            Self::None => current,
-            Self::Tabs => match current {
-                ExpandPolicy::All => ExpandPolicy::All,
-                _ => ExpandPolicy::Tabs,
-            },
-            Self::Disclosures | Self::All => ExpandPolicy::All,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,30 +277,6 @@ pub fn build_cdp_reveal_eval_js(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reveal_policy_implies_expand_matrix() {
-        assert_eq!(
-            RevealPolicy::None.implies_expand(ExpandPolicy::None),
-            ExpandPolicy::None
-        );
-        assert_eq!(
-            RevealPolicy::Tabs.implies_expand(ExpandPolicy::None),
-            ExpandPolicy::Tabs
-        );
-        assert_eq!(
-            RevealPolicy::Tabs.implies_expand(ExpandPolicy::All),
-            ExpandPolicy::All
-        );
-        assert_eq!(
-            RevealPolicy::Disclosures.implies_expand(ExpandPolicy::Tabs),
-            ExpandPolicy::All
-        );
-        assert_eq!(
-            RevealPolicy::All.implies_expand(ExpandPolicy::None),
-            ExpandPolicy::All
-        );
-    }
 
     #[test]
     fn indexable_json_mime_and_xhr_dataset_filtering() {

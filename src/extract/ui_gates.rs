@@ -10,7 +10,7 @@ use super::dom::{
     is_inert_tag, is_landmark_element, is_protected_container, parse_html_dimension,
     select_root_id, ElementVisibility, NodeMetrics, RescuedPanelKind, RescuedPanelMeta,
 };
-use super::{floor_char_boundary, ExpandPolicy, ExtractionScope, OutputFormat};
+use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
 pub const MAX_UI_GATES: usize = 16;
 pub const MAX_UI_GATE_LABELS: usize = 16;
@@ -48,7 +48,7 @@ impl UiGateKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiGatePresence {
-    /// All gated items in this descriptor are eligible in-DOM disclosures recoverable via `--expand`.
+    /// All gated items in this descriptor are eligible in-DOM disclosures recoverable via `reveal`.
     InDom,
     /// One or more gated controls have missing, ambiguous, positional-only, or empty panels.
     Unmounted,
@@ -177,19 +177,61 @@ fn collect_cue_labels(visible_labels: &mut Vec<String>, gate: &UiGateDescriptor)
     );
 }
 
-/// Format a concise single-line `UI-Gated:` cue separating the action summary from untrusted labels.
+/// How a caller can rescue gated panels that are already in the DOM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InDomRescue {
+    /// Static rescue does not apply (format `html` or `axtree`, or scope `full`).
+    Unavailable,
+    /// Pass `reveal` on the same acquisition path.
+    Reveal,
+    /// Re-fetch over the network with `reveal`, rescuing panels without a browser.
+    NetworkReveal,
+}
+
+impl InDomRescue {
+    /// Rescue for a delivered document: unavailable unless the format and scope prune hidden panels.
+    pub fn for_document(
+        format: OutputFormat,
+        scope: ExtractionScope,
+        network_acquired: bool,
+    ) -> Self {
+        if !matches!(format, OutputFormat::Markdown | OutputFormat::Text)
+            || scope == ExtractionScope::Full
+        {
+            Self::Unavailable
+        } else if network_acquired {
+            Self::NetworkReveal
+        } else {
+            Self::Reveal
+        }
+    }
+
+    fn action(self, surface: super::Surface, reveal: &str) -> Option<String> {
+        match self {
+            Self::Unavailable => None,
+            Self::Reveal => Some(format!("pass {}", surface.param("reveal", reveal))),
+            Self::NetworkReveal => Some(format!(
+                "pass {} {}",
+                surface.param("render", "cronet"),
+                surface.param("reveal", reveal)
+            )),
+        }
+    }
+}
+
 /// Formats the `UI-Gated:` cue line with an action spelled for `surface`.
 pub fn format_ui_gates_cue(
     gates: &[UiGateDescriptor],
-    allow_expand_hint: bool,
+    in_dom_rescue: InDomRescue,
     surface: super::Surface,
 ) -> Option<String> {
-    format_ui_gates_cue_with_details(gates, allow_expand_hint, surface, true)
+    format_ui_gates_cue_with_details(gates, in_dom_rescue, surface, true)
 }
 
+/// Formats the `UI-Gated:` cue line, omitting untrusted labels unless `include_details`.
 pub fn format_ui_gates_cue_with_details(
     gates: &[UiGateDescriptor],
-    allow_expand_hint: bool,
+    in_dom_rescue: InDomRescue,
     surface: super::Surface,
     include_details: bool,
 ) -> Option<String> {
@@ -294,9 +336,13 @@ pub fn format_ui_gates_cue_with_details(
             "UI-Gated: {} additional in-DOM panels omitted by {MAX_EXPANDED_PANELS}-panel cap",
             in_dom_total
         ));
-    } else if !has_non_in_dom && allow_expand_hint {
-        let mode = if has_in_dom_disclosure { "all" } else { "tabs" };
-        Some(format!("pass {}", surface.param("expand", mode)))
+    } else if !has_non_in_dom && in_dom_rescue != InDomRescue::Unavailable {
+        let reveal = match (in_dom_tabs > 0, has_in_dom_disclosure) {
+            (true, true) => "all",
+            (false, true) => "disclosures",
+            _ => "tabs",
+        };
+        in_dom_rescue.action(surface, reveal)
     } else if has_non_in_dom {
         Some(match (unmounted_tabs > 0, unmounted_disclosures > 0) {
             (true, true) => surface.fetch_action("reveal", "all"),
@@ -461,7 +507,7 @@ struct WalkContext {
 pub(crate) fn plan_disclosures_and_gates(
     doc: &Html,
     mode: ExtractionScope,
-    expand: ExpandPolicy,
+    reveal: RevealPolicy,
     format: OutputFormat,
 ) -> DisclosurePlan {
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
@@ -472,9 +518,9 @@ pub(crate) fn plan_disclosures_and_gates(
         };
     }
 
-    let effective_expand = match format {
-        OutputFormat::Markdown | OutputFormat::Text => expand,
-        OutputFormat::Html | OutputFormat::Axtree => ExpandPolicy::None,
+    let effective_reveal = match format {
+        OutputFormat::Markdown | OutputFormat::Text => reveal,
+        OutputFormat::Html | OutputFormat::Axtree => RevealPolicy::None,
     };
 
     let mut state = AnalyzerState {
@@ -657,9 +703,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 continue;
             }
 
-            if matches!(effective_expand, ExpandPolicy::Tabs | ExpandPolicy::All)
-                && rescued_hidden_count < MAX_EXPANDED_PANELS
-            {
+            if effective_reveal.reveals_tabs() && rescued_hidden_count < MAX_EXPANDED_PANELS {
                 rescued_hidden_count += 1;
                 expanded_any_hidden_in_group = true;
                 claimed_panels.insert(p_id);
@@ -677,7 +721,7 @@ pub(crate) fn plan_disclosures_and_gates(
                     label: label.clone(),
                 });
             } else {
-                if matches!(effective_expand, ExpandPolicy::Tabs | ExpandPolicy::All) {
+                if effective_reveal.reveals_tabs() {
                     group_capped = true;
                 }
                 items.push(PendingGateItem::InDom {
@@ -785,7 +829,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 });
 
                 if all_eligible {
-                    if effective_expand == ExpandPolicy::All
+                    if effective_reveal.reveals_disclosures()
                         && rescued_hidden_count + panel_ids.len() <= MAX_EXPANDED_PANELS
                     {
                         let lvl = (disc.heading_level + 1).clamp(2, 6);
@@ -811,7 +855,7 @@ pub(crate) fn plan_disclosures_and_gates(
                             .items
                             .push(PendingGateItem::Expanded { panel_ids, label });
                     } else {
-                        if effective_expand == ExpandPolicy::All {
+                        if effective_reveal.reveals_disclosures() {
                             group.capped = true;
                         }
                         group.items.push(PendingGateItem::InDom { label });
@@ -1648,7 +1692,7 @@ mod tests {
         let opts = ExtractOptions {
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
-            expand: ExpandPolicy::None,
+            reveal: RevealPolicy::None,
             ..Default::default()
         };
         let doc = extract_document_parsed(html, None, &url, Some("text/html"), &opts).unwrap();
