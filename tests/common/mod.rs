@@ -149,3 +149,143 @@ pub fn build_text_pdf(pages: &[&str], mapping: Option<&str>) -> Vec<u8> {
     );
     pdf
 }
+
+// Evaluates the Draft 2020-12 keywords used by the catalog. Object expectations
+// are ignored for non-objects unless a type assertion also applies.
+pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
+    if let Some(result) = schema.as_bool() {
+        return result;
+    }
+    let check = |subschema: &Value| schema_accepts(root, subschema, value);
+    if let Some(reference) = schema["$ref"].as_str() {
+        let path = reference.strip_prefix('#').unwrap();
+        if !check(root.pointer(path).expect("reference must resolve")) {
+            return false;
+        }
+    }
+    let kinds = match &schema["type"] {
+        Value::String(kind) => vec![kind.as_str()],
+        Value::Array(kinds) => kinds.iter().map(|kind| kind.as_str().unwrap()).collect(),
+        _ => Vec::new(),
+    };
+    if !kinds.is_empty()
+        && !kinds.iter().any(|kind| match *kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            other => panic!("unimplemented type {other}"),
+        })
+    {
+        return false;
+    }
+    if schema
+        .get("const")
+        .is_some_and(|expected| expected != value)
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|items| !items.contains(value))
+        || schema["oneOf"]
+            .as_array()
+            .is_some_and(|cases| cases.iter().filter(|case| check(case)).count() != 1)
+        || schema["anyOf"]
+            .as_array()
+            .is_some_and(|cases| !cases.iter().any(check))
+        || schema["allOf"]
+            .as_array()
+            .is_some_and(|cases| !cases.iter().all(check))
+        || schema.get("not").is_some_and(check)
+        || (schema.get("if").is_some_and(check)
+            && schema.get("then").is_some_and(|then| !check(then)))
+    {
+        return false;
+    }
+    if let Some(map) = value.as_object() {
+        if schema["required"].as_array().is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| !map.contains_key(name.as_str().unwrap()))
+        }) {
+            return false;
+        }
+        for (key, field) in map {
+            if let Some(property) = schema["properties"]
+                .get(key)
+                .or_else(|| schema.get("additionalProperties"))
+            {
+                if !schema_accepts(root, property, field) {
+                    return false;
+                }
+            }
+        }
+    }
+    let within = |number, min: &str, max: &str| {
+        schema[min].as_f64().is_none_or(|bound| number >= bound)
+            && schema[max].as_f64().is_none_or(|bound| number <= bound)
+    };
+    if let Some(items) = value.as_array() {
+        if !within(items.len() as f64, "minItems", "maxItems")
+            || schema
+                .get("items")
+                .is_some_and(|item| !items.iter().all(|value| schema_accepts(root, item, value)))
+        {
+            return false;
+        }
+    }
+    if let Some(string) = value.as_str() {
+        if !within(string.chars().count() as f64, "minLength", "maxLength") {
+            return false;
+        }
+        if let Some(pattern) = schema["pattern"].as_str() {
+            let matches = match pattern {
+                r"\S" => string.chars().any(|c| !c.is_whitespace()),
+                r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S" => string
+                    .trim_start()
+                    .split_once(':')
+                    .is_some_and(|(scheme, target)| {
+                        (scheme.eq_ignore_ascii_case("http")
+                            || scheme.eq_ignore_ascii_case("https"))
+                            && !target.trim_start().is_empty()
+                    }),
+                "^[0-9a-fA-F]{64}$" => {
+                    string.len() == 64 && string.bytes().all(|b| b.is_ascii_hexdigit())
+                }
+                "^[0-9a-f]{64}$" => {
+                    string.len() == 64
+                        && string
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }
+                "^cite:" => string.starts_with("cite:"),
+                "^[a-z0-9][a-z0-9_-]{0,63}$" => {
+                    string.parse::<pleb::evidence::CollectionName>().is_ok()
+                }
+                "^ev_[0-9a-f]{16}$" => string.parse::<pleb::evidence::SnapshotId>().is_ok(),
+                "^[a-z0-9][a-z0-9_-]{0,63}/ev_[0-9a-f]{16}$" => {
+                    matches!(
+                        string.parse::<pleb::evidence::diff::DiffReference>(),
+                        Ok(pleb::evidence::diff::DiffReference::Snapshot { .. })
+                    )
+                }
+                citation
+                    if citation
+                        == pleb::arguments::catalog_input_schema::<
+                            pleb::evidence::CitationHandle,
+                        >()["pattern"] =>
+                {
+                    string.parse::<pleb::evidence::CitationHandle>().is_ok()
+                }
+                other => panic!("unimplemented pattern {other}"),
+            };
+            if !matches {
+                return false;
+            }
+        }
+    }
+    value
+        .as_f64()
+        .is_none_or(|n| within(n, "minimum", "maximum"))
+}
