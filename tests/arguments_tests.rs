@@ -27,7 +27,20 @@ fn arguments(fields: &[(&str, Option<Value>)]) -> Map<String, Value> {
         .collect()
 }
 
-/// Cases on which the canonical schema of `operation` and the MCP parser of `tool` disagree.
+/// Whether `value` contains `null` or an empty array, which the MCP parser treats as absent
+/// and the canonical schema, describing canonical input, may reject.
+fn has_absent_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty() || items.iter().any(has_absent_value),
+        Value::Object(object) => object.values().any(has_absent_value),
+        _ => false,
+    }
+}
+
+/// Cases on which the canonical schema of `operation` and the MCP parser of `tool` disagree:
+/// over canonical input they accept the same cases, and with absent-valued parameters the
+/// schema accepts nothing the parser rejects.
 fn disagreements(
     tool: &str,
     operation: SchemaOperation,
@@ -41,7 +54,12 @@ fn disagreements(
             let instance = Value::Object(case.clone());
             let schema_accepted = schema_accepts(schema, schema, &instance);
             let parsed = plan_tool_call(tool, case, &context());
-            (schema_accepted != parsed.is_ok()).then(|| {
+            let agrees = if has_absent_value(&instance) {
+                !schema_accepted || parsed.is_ok()
+            } else {
+                schema_accepted == parsed.is_ok()
+            };
+            (!agrees).then(|| {
                 format!(
                     "{instance}: schema {}, parser {}",
                     if schema_accepted {
@@ -67,20 +85,32 @@ fn assert_agreement(family: &str, problems: Vec<String>) {
     );
 }
 
-/// Every combination of the projection dimensions, as `(name, value)` fields.
+/// Every combination of the projection dimensions, as `(name, value)` fields. `null` and
+/// `[]` stand for absent values, as on the MCP surface.
 fn projection_cases(formats: &[&str]) -> Vec<Vec<(&'static str, Option<Value>)>> {
     let mut cases = Vec::new();
+    let formats = formats
+        .iter()
+        .map(|format| Some(json!(format)))
+        .chain([None, Some(Value::Null)]);
     for format in formats {
-        for focus in [None, Some(json!("rate limits"))] {
+        for focus in [None, Some(Value::Null), Some(json!("rate limits"))] {
             for sections in [
                 None,
+                Some(Value::Null),
+                Some(json!([])),
                 Some(json!(["Intro"])),
                 Some(json!(["Intro", "Usage"])),
             ] {
-                for outline in [None, Some(json!(false)), Some(json!(true))] {
-                    for offset in [None, Some(json!(0)), Some(json!(1))] {
+                for outline in [
+                    None,
+                    Some(Value::Null),
+                    Some(json!(false)),
+                    Some(json!(true)),
+                ] {
+                    for offset in [None, Some(Value::Null), Some(json!(0)), Some(json!(1))] {
                         cases.push(vec![
-                            ("format", Some(json!(format))),
+                            ("format", format.clone()),
                             ("focus", focus.clone()),
                             ("sections", sections.clone()),
                             ("outline", outline.clone()),
@@ -105,11 +135,22 @@ fn projection_schema_agrees_with_validation() {
             arguments(&fields)
         })
         .collect();
+    let inputs = [
+        vec![("content", Some(json!("# Intro\n\nText\n\n# Usage\n\nMore")))],
+        vec![
+            ("content", Some(Value::Null)),
+            ("artifact_path", Some(json!("manual.pdf"))),
+        ],
+        vec![("content", Some(Value::Null))],
+    ];
     let extract: Vec<_> = projection_cases(&["markdown", "html", "text"])
         .into_iter()
-        .map(|mut fields| {
-            fields.push(("content", Some(json!("# Intro\n\nText\n\n# Usage\n\nMore"))));
-            arguments(&fields)
+        .flat_map(|fields| {
+            inputs.iter().map(move |input| {
+                let mut fields = fields.clone();
+                fields.extend(input.iter().cloned());
+                arguments(&fields)
+            })
         })
         .collect();
     let requests: Vec<_> = projection_cases(&["markdown", "html", "text"])
@@ -118,6 +159,9 @@ fn projection_schema_agrees_with_validation() {
             fields
                 .iter()
                 .any(|(name, value)| *name == "offset" && value.is_none())
+                && fields.iter().any(|(name, value)| {
+                    *name == "format" && value.as_ref().is_none_or(|value| !value.is_null())
+                })
         })
         .map(|fields| {
             let (format, item): (Vec<_>, Vec<_>) =
@@ -129,7 +173,10 @@ fn projection_schema_agrees_with_validation() {
             case
         })
         .collect();
-    assert_eq!(fetch.len() + extract.len() + requests.len(), 216 + 162 + 54);
+    assert_eq!(
+        fetch.len() + extract.len() + requests.len(),
+        6 * 240 + 3 * 5 * 240 + 4 * 60
+    );
     let mut problems = disagreements("pleb_fetch", SchemaOperation::Fetch, &fetch);
     problems.extend(disagreements(
         "pleb_extract",
@@ -145,24 +192,49 @@ fn projection_schema_agrees_with_validation() {
 }
 
 /// Gate 3, acquisition family: target mode × `format` × `render` × `reveal` × `scroll` ×
-/// `resources` × `stage_resources` × `source` × `robots`.
+/// `resources` × `stage_resources` × `source` × `robots`. `reveal` takes part in no rule, and
+/// `transcripts` and `diagrams` follow every rule `all` follows, so each has two
+/// representatives; `null` and `[]` stand for absent values.
 #[test]
 fn acquisition_schema_agrees_with_validation() {
     let targets = [
         vec![("url", json!(URL))],
+        vec![
+            ("url", json!(URL)),
+            ("urls", Value::Null),
+            ("requests", json!([])),
+        ],
         vec![("no_navigate", json!(true))],
         vec![("no_navigate", json!(true)), ("url", json!(URL))],
+        vec![("no_navigate", json!(true)), ("url", Value::Null)],
+        vec![("url", Value::Null)],
         vec![("urls", json!([URL]))],
-        vec![("requests", json!([{"url": URL}]))],
+        vec![
+            ("urls", json!([URL])),
+            ("url", Value::Null),
+            ("expected_sha256", Value::Null),
+        ],
+        vec![("requests", json!([{"url": URL, "sections": null}]))],
     ];
     let mut cases = Vec::new();
     for target in &targets {
         for format in ["markdown", "html", "text", "axtree"] {
-            for render in ["auto", "cef", "cdp", "cronet"] {
-                for reveal in ["none", "tabs", "disclosures", "all"] {
-                    for scroll in [None, Some(json!(0)), Some(json!(1))] {
-                        for resources in ["none", "manifest", "transcripts", "diagrams", "all"] {
-                            for stage_resources in [None, Some(json!(["r_01234567"]))] {
+            for render in [
+                json!("auto"),
+                json!("cef"),
+                json!("cdp"),
+                json!("cronet"),
+                Value::Null,
+            ] {
+                for reveal in ["none", "all"] {
+                    for scroll in [None, Some(Value::Null), Some(json!(0)), Some(json!(1))] {
+                        for resources in ["none", "manifest", "all"] {
+                            for stage_resources in [
+                                None,
+                                Some(Value::Null),
+                                Some(json!([])),
+                                Some(json!(["r_01234567"])),
+                            ] {
                                 for source in ["auto", "negotiate", "literal"] {
                                     for robots in ["ignore", "respect"] {
                                         let mut fields: Vec<_> = target
@@ -171,7 +243,7 @@ fn acquisition_schema_agrees_with_validation() {
                                             .collect();
                                         fields.extend([
                                             ("format", Some(json!(format))),
-                                            ("render", Some(json!(render))),
+                                            ("render", Some(render.clone())),
                                             ("reveal", Some(json!(reveal))),
                                             ("scroll", scroll.clone()),
                                             ("resources", Some(json!(resources))),
@@ -189,7 +261,7 @@ fn acquisition_schema_agrees_with_validation() {
             }
         }
     }
-    assert_eq!(cases.len(), 5 * 4 * 4 * 4 * 3 * 5 * 2 * 3 * 2);
+    assert_eq!(cases.len(), 9 * 4 * 5 * 2 * 4 * 3 * 4 * 3 * 2);
     let accepted = cases
         .iter()
         .filter(|case| plan_tool_call("pleb_fetch", case, &context()).is_ok())
