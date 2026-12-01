@@ -92,6 +92,23 @@ impl std::fmt::Debug for RuntimeConfig {
     }
 }
 
+impl RuntimeConfig {
+    /// Resolve the configured CDP endpoint, falling back to PLEB_CDP_URL.
+    pub fn resolve_cdp_url(&self) -> Option<String> {
+        self.cdp_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("PLEB_CDP_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
@@ -446,18 +463,7 @@ impl RuntimeContext {
     }
 
     pub fn configured_cdp_url(&self) -> Option<String> {
-        self.config
-            .cdp_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("PLEB_CDP_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
+        self.config.resolve_cdp_url()
     }
 
     pub fn cdp_renderer(&self) -> Option<Arc<CdpRenderer>> {

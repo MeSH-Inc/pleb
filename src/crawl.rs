@@ -881,7 +881,7 @@ fn enqueue_discovered_links(
 ) {
     let child_depth = parent_depth.saturating_add(1);
     for (link, title) in links {
-        match policy.classify_candidate(&link) {
+        let norm = match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
             CandidateKind::DocumentLeaf(norm, kind) => {
                 leaves.record(
@@ -894,33 +894,25 @@ fn enqueue_discovered_links(
                         depth: child_depth,
                     },
                 );
-                if include_document_leaves && enqueue_pages && !visited.contains(&norm) {
-                    if *urls_discovered >= max_discovered_urls {
-                        *hit_discovery_limit = true;
-                        continue;
-                    }
-                    visited.insert(norm);
-                    *urls_discovered += 1;
-                    let seq = *next_discovery_seq;
-                    *next_discovery_seq += 1;
-                    queue.push_back((link.to_string(), seq));
-                }
-            }
-            CandidateKind::Page(norm) => {
-                if !enqueue_pages || visited.contains(&norm) {
+                if !include_document_leaves {
                     continue;
                 }
-                if *urls_discovered >= max_discovered_urls {
-                    *hit_discovery_limit = true;
-                    continue;
-                }
-                visited.insert(norm);
-                *urls_discovered += 1;
-                let seq = *next_discovery_seq;
-                *next_discovery_seq += 1;
-                queue.push_back((link.to_string(), seq));
+                norm
             }
+            CandidateKind::Page(norm) => norm,
+        };
+        if !enqueue_pages || visited.contains(&norm) {
+            continue;
         }
+        if *urls_discovered >= max_discovered_urls {
+            *hit_discovery_limit = true;
+            continue;
+        }
+        visited.insert(norm);
+        *urls_discovered += 1;
+        let seq = *next_discovery_seq;
+        *next_discovery_seq += 1;
+        queue.push_back((link.to_string(), seq));
     }
 }
 

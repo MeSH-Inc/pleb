@@ -221,7 +221,20 @@ mkdir -p \
     "${PKG_ROOT}/share/pleb/scripts" \
     "${PKG_ROOT}/share/pleb/skills/pleb"
 
-install -m 0755 "$BIN_PATH" "${PKG_ROOT}/bin/pleb"
+STAGED_BIN="${PKG_ROOT}/bin/pleb"
+install -m 0755 "$BIN_PATH" "$STAGED_BIN"
+PRE_STRIP_BYTES="$(wc -c < "$STAGED_BIN" | tr -d '[:space:]')"
+case "$(uname -s)" in
+    Darwin)
+        strip "$STAGED_BIN"
+        codesign --force --sign - "$STAGED_BIN"
+        ;;
+    Linux)
+        strip --strip-all "$STAGED_BIN"
+        ;;
+esac
+POST_STRIP_BYTES="$(wc -c < "$STAGED_BIN" | tr -d '[:space:]')"
+echo "Stripped pleb: ${PRE_STRIP_BYTES} -> ${POST_STRIP_BYTES} bytes"
 
 if [[ -n "$LINUX_LIB_PATH" ]]; then
     if [[ ! -f "$LINUX_LIB_PATH" ]]; then

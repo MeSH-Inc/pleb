@@ -159,6 +159,24 @@ pub(crate) fn sanitize_cue_label(raw: &str) -> Option<String> {
     (!label.is_empty()).then_some(label)
 }
 
+fn collect_cue_labels(visible_labels: &mut Vec<String>, gate: &UiGateDescriptor) {
+    let in_dom_labels = match gate.kind {
+        UiGateKind::Tablist | UiGateKind::Disclosure => gate.in_dom_labels.as_slice(),
+        UiGateKind::Pagination => &[],
+        // Omit aria-label-only opaque widget names from the cue.
+        UiGateKind::ModalOverlay | UiGateKind::VisualCanvas => return,
+    };
+    let remaining = MAX_CUE_LABELS.saturating_sub(visible_labels.len());
+    visible_labels.extend(
+        in_dom_labels
+            .iter()
+            .chain(&gate.unmounted_labels)
+            .filter_map(|label| sanitize_cue_label(label))
+            .take(remaining)
+            .map(|clean| format!("\"{clean}\"")),
+    );
+}
+
 /// Format a concise single-line `UI-Gated:` cue separating the action summary from untrusted labels.
 /// Formats the `UI-Gated:` cue line with an action spelled for `surface`.
 pub fn format_ui_gates_cue(
@@ -192,30 +210,20 @@ pub fn format_ui_gates_cue_with_details(
 
     for gate in gates {
         any_capped |= gate.capped;
+        if include_details {
+            collect_cue_labels(&mut visible_labels, gate);
+        }
         match gate.kind {
-            UiGateKind::Tablist => {
-                match gate.presence {
-                    UiGatePresence::InDom => in_dom_tabs += gate.gated_count,
-                    UiGatePresence::Unmounted | UiGatePresence::Opaque => {
-                        unmounted_tabs += gate.gated_count;
-                    }
-                    UiGatePresence::Mixed => {
-                        in_dom_tabs += gate.in_dom_labels.len();
-                        unmounted_tabs += gate.gated_count.saturating_sub(gate.in_dom_labels.len());
-                    }
+            UiGateKind::Tablist => match gate.presence {
+                UiGatePresence::InDom => in_dom_tabs += gate.gated_count,
+                UiGatePresence::Unmounted | UiGatePresence::Opaque => {
+                    unmounted_tabs += gate.gated_count;
                 }
-                for label in gate
-                    .in_dom_labels
-                    .iter()
-                    .chain(gate.unmounted_labels.iter())
-                {
-                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
-                        if let Some(clean) = sanitize_cue_label(label) {
-                            visible_labels.push(format!("\"{clean}\""));
-                        }
-                    }
+                UiGatePresence::Mixed => {
+                    in_dom_tabs += gate.in_dom_labels.len();
+                    unmounted_tabs += gate.gated_count.saturating_sub(gate.in_dom_labels.len());
                 }
-            }
+            },
             UiGateKind::Disclosure => {
                 if !gate.in_dom_labels.is_empty() {
                     has_in_dom_disclosure = true;
@@ -231,29 +239,10 @@ pub fn format_ui_gates_cue_with_details(
                             gate.gated_count.saturating_sub(gate.in_dom_labels.len());
                     }
                 }
-                for label in gate
-                    .in_dom_labels
-                    .iter()
-                    .chain(gate.unmounted_labels.iter())
-                {
-                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
-                        if let Some(clean) = sanitize_cue_label(label) {
-                            visible_labels.push(format!("\"{clean}\""));
-                        }
-                    }
-                }
             }
             UiGateKind::Pagination => {
                 pagination_count += gate.gated_count;
-                for label in &gate.unmounted_labels {
-                    if include_details && visible_labels.len() < MAX_CUE_LABELS {
-                        if let Some(clean) = sanitize_cue_label(label) {
-                            visible_labels.push(format!("\"{clean}\""));
-                        }
-                    }
-                }
             }
-            // Omit `aria-label`-only opaque widget names from the instruction cue.
             UiGateKind::ModalOverlay => modal_count += gate.gated_count,
             UiGateKind::VisualCanvas => canvas_count += gate.gated_count,
         }

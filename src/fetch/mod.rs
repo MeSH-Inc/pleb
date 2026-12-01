@@ -1465,9 +1465,7 @@ fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> Naviga
             return;
         };
         if matches!(url.scheme(), "http" | "https") && seen.insert(normalize_crawl_url(&url)) {
-            let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = (!label.is_empty()).then(|| label.chars().take(120).collect());
-            links.push((url, title));
+            links.push((url, crate::extract::normalize_navigation_title(label)));
         }
     });
     links

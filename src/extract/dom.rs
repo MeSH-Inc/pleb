@@ -316,18 +316,18 @@ impl ParsedHtml {
                     let norm = normalize_crawl_url(&resolved);
                     if seen.insert(norm) {
                         let raw_label = element.text().collect::<String>();
-                        let label = Self::clean_anchor_title(&raw_label)
+                        let label = super::normalize_navigation_title(&raw_label)
                             .or_else(|| {
                                 element
                                     .value()
                                     .attr("title")
-                                    .and_then(Self::clean_anchor_title)
+                                    .and_then(super::normalize_navigation_title)
                             })
                             .or_else(|| {
                                 element
                                     .value()
                                     .attr("aria-label")
-                                    .and_then(Self::clean_anchor_title)
+                                    .and_then(super::normalize_navigation_title)
                             });
                         links.push((resolved, label));
                     }
@@ -336,18 +336,6 @@ impl ParsedHtml {
         }
 
         links
-    }
-
-    fn clean_anchor_title(raw: &str) -> Option<String> {
-        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            return None;
-        }
-        let mut out = String::new();
-        for ch in collapsed.chars().take(120) {
-            out.push(ch);
-        }
-        Some(out)
     }
 
     fn prune_and_render_with_gates(

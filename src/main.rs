@@ -137,6 +137,55 @@ fn parse_flag_arg(value: &str) -> Result<bool, String> {
         .ok_or_else(|| "expected 1, true, yes, on, 0, false, no, or off".to_string())
 }
 
+#[derive(clap::Args)]
+struct ProjectionArgs {
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Markdown, ignore_case = true)]
+    format: OutputFormat,
+    /// Content extraction scope
+    #[arg(long, value_enum, default_value_t = ExtractMode::Clean, ignore_case = true)]
+    extract: ExtractMode,
+    /// In-landmark ARIA disclosure rescue policy
+    #[arg(long, value_enum, default_value_t = ExpandPolicy::None, ignore_case = true)]
+    expand: ExpandPolicy,
+    /// Linked resource policy
+    #[arg(long, value_enum, default_value_t = ResourcePolicy::None, ignore_case = true)]
+    resources: ResourcePolicy,
+    /// WebMCP tool indexing policy
+    #[arg(long, value_enum, default_value_t = ToolPolicy::None, ignore_case = true)]
+    tools: ToolPolicy,
+    /// Strip image references from markdown output
+    #[arg(long)]
+    no_images: bool,
+    /// Unwrap hyperlink URLs in markdown output
+    #[arg(long)]
+    no_links: bool,
+    /// Truncate extracted content to at most N bytes
+    #[arg(long)]
+    max_bytes: Option<usize>,
+    /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
+    #[arg(long)]
+    focus: Option<String>,
+    /// Select Markdown sections by heading, including subsections (repeatable)
+    #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
+    sections: Vec<String>,
+    /// Include only resource descriptors of these kinds (repeatable)
+    #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
+    resource_kinds: Vec<pleb::extract::ResourceKind>,
+    /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
+    #[arg(long)]
+    outline: bool,
+    /// Start byte offset within the extracted content for fence-safe sequential continuation
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Omit the content field from JSON output and emit metadata only
+    #[arg(long)]
+    metadata_only: bool,
+    /// Write output to file path instead of stdout after success
+    #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+    output: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print the offline JSON Schema contract catalog
@@ -151,15 +200,8 @@ enum Command {
         /// Attach read-only to an already-loaded loopback /devtools/page/<id> tab without navigating
         #[arg(long)]
         no_navigate: bool,
-        /// Output format
-        #[arg(long, value_enum, default_value_t = OutputFormat::Markdown, ignore_case = true)]
-        format: OutputFormat,
-        /// Content extraction scope
-        #[arg(long, value_enum, default_value_t = ExtractMode::Clean, ignore_case = true)]
-        extract: ExtractMode,
-        /// In-landmark ARIA disclosure rescue policy
-        #[arg(long, value_enum, default_value_t = ExpandPolicy::None, ignore_case = true)]
-        expand: ExpandPolicy,
+        #[command(flatten)]
+        projection: ProjectionArgs,
         /// Pre-capture DOM reveal policy for unmounted tabs and disclosures
         #[arg(long, value_enum, default_value_t = RevealPolicy::None, ignore_case = true)]
         reveal: RevealPolicy,
@@ -172,12 +214,6 @@ enum Command {
         /// Structured source negotiation mode
         #[arg(long, value_enum, default_value_t = SourceMode::Auto, ignore_case = true)]
         source: SourceMode,
-        /// Linked resource indexing and staging policy
-        #[arg(long, value_enum, default_value_t = ResourcePolicy::None, ignore_case = true)]
-        resources: ResourcePolicy,
-        /// WebMCP tool indexing policy
-        #[arg(long, value_enum, default_value_t = ToolPolicy::None, ignore_case = true)]
-        tools: ToolPolicy,
         /// Stage or inline resource IDs from the current page (e.g. r_01ab23cd,r_45ef6789)
         #[arg(long, value_delimiter = ',')]
         stage_resources: Vec<String>,
@@ -199,30 +235,6 @@ enum Command {
         /// Bypass the local unauthenticated HTTP pagination cache (no reads, no writes)
         #[arg(long)]
         no_cache: bool,
-        /// Strip image references from markdown output
-        #[arg(long)]
-        no_images: bool,
-        /// Unwrap hyperlink URLs in markdown output
-        #[arg(long)]
-        no_links: bool,
-        /// Truncate extracted content to at most N bytes
-        #[arg(long)]
-        max_bytes: Option<usize>,
-        /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
-        #[arg(long)]
-        focus: Option<String>,
-        /// Select Markdown sections by heading, including subsections (repeatable)
-        #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
-        sections: Vec<String>,
-        /// Include only resource descriptors of these kinds (repeatable)
-        #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
-        resource_kinds: Vec<pleb::extract::ResourceKind>,
-        /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
-        #[arg(long)]
-        outline: bool,
-        /// Start byte offset within the extracted content for fence-safe sequential continuation (requires --format md, text, html, or axtree)
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
         /// Require the acquired representation to match this SHA-256 digest
         #[arg(long = "expect-sha256", value_name = "SHA256")]
         expected_sha256: Option<String>,
@@ -232,12 +244,6 @@ enum Command {
         /// Stream one JSON object per completed URL in batch mode
         #[arg(long, conflicts_with = "json")]
         jsonl: bool,
-        /// With --json or --jsonl, omit the content field and emit metadata only
-        #[arg(long)]
-        metadata_only: bool,
-        /// Write output to file path instead of stdout (created only after fetch succeeds)
-        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
-        output: Option<PathBuf>,
         /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
         #[arg(long, value_name = "PATH|-")]
         storage_state: Option<PathBuf>,
@@ -259,54 +265,11 @@ enum Command {
         /// MIME Content-Type of the input payload (inferred from file/URL extension when omitted; defaults to text/html)
         #[arg(long)]
         content_type: Option<String>,
-        /// Output format (markdown, text, or html)
-        #[arg(long, value_enum, default_value_t = OutputFormat::Markdown, ignore_case = true)]
-        format: OutputFormat,
-        /// Content extraction scope
-        #[arg(long, value_enum, default_value_t = ExtractMode::Clean, ignore_case = true)]
-        extract: ExtractMode,
-        /// In-landmark ARIA disclosure rescue policy
-        #[arg(long, value_enum, default_value_t = ExpandPolicy::None, ignore_case = true)]
-        expand: ExpandPolicy,
-        /// Linked resource indexing policy (none or manifest)
-        #[arg(long, value_enum, default_value_t = ResourcePolicy::None, ignore_case = true)]
-        resources: ResourcePolicy,
-        /// WebMCP tool indexing policy
-        #[arg(long, value_enum, default_value_t = ToolPolicy::None, ignore_case = true)]
-        tools: ToolPolicy,
-        /// Strip image references from markdown output
-        #[arg(long)]
-        no_images: bool,
-        /// Unwrap hyperlink URLs in markdown output
-        #[arg(long)]
-        no_links: bool,
-        /// Truncate extracted content to at most N bytes
-        #[arg(long)]
-        max_bytes: Option<usize>,
-        /// Project long markdown/text output onto query-relevant sections (BM25 + bounded collapsed-section map; default 16000-byte budget or --max-bytes)
-        #[arg(long)]
-        focus: Option<String>,
-        /// Select Markdown sections by heading, including subsections (repeatable)
-        #[arg(long = "section", action = clap::ArgAction::Append, value_name = "SELECTOR")]
-        sections: Vec<String>,
-        /// Include only resource descriptors of these kinds (repeatable)
-        #[arg(long = "resource-kind", action = clap::ArgAction::Append, value_name = "KIND")]
-        resource_kinds: Vec<pleb::extract::ResourceKind>,
-        /// Return a compact indented Markdown heading outline with subtree sizes instead of full body
-        #[arg(long)]
-        outline: bool,
-        /// Start byte offset within the extracted content for fence-safe sequential continuation
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
+        #[command(flatten)]
+        projection: ProjectionArgs,
         /// Maximum raw input bytes to read before rejecting (default: 16 MiB)
         #[arg(long, default_value_t = pleb::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)]
         max_input_bytes: usize,
-        /// With --json, omit the content field and emit metadata only
-        #[arg(long)]
-        metadata_only: bool,
-        /// Write output to file path instead of stdout (atomically written only after extraction succeeds)
-        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
-        output: Option<PathBuf>,
     },
     /// Search the web and print results
     Search {
@@ -1052,15 +1015,28 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Fetch {
             urls,
             no_navigate,
-            format,
-            extract,
-            expand,
+            projection:
+                ProjectionArgs {
+                    format,
+                    extract,
+                    expand,
+                    resources,
+                    tools,
+                    no_images,
+                    no_links,
+                    max_bytes,
+                    focus,
+                    sections,
+                    resource_kinds,
+                    outline,
+                    offset,
+                    metadata_only,
+                    output,
+                },
             reveal,
             scroll,
             render,
             source,
-            resources,
-            tools,
             stage_resources,
             referer,
             stage,
@@ -1068,19 +1044,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             respect_robots,
             no_rewrite,
             no_cache,
-            no_images,
-            no_links,
-            max_bytes,
-            focus,
-            sections,
-            resource_kinds,
-            outline,
-            offset,
             concurrency,
             expected_sha256,
             jsonl,
-            metadata_only,
-            output,
             storage_state,
             cookie_domain,
             output_dir,
@@ -1285,7 +1251,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     ));
                 }
                 if render == RenderMode::Cdp {
-                    let effective_cdp = effective_cdp_url_for_config(&config).ok_or_else(|| {
+                    let effective_cdp = config.resolve_cdp_url().ok_or_else(|| {
                         CliError::invalid_input(
                             "authenticated --render cdp requires --cdp-url or PLEB_CDP_URL pointing to a /devtools/browser endpoint",
                         )
@@ -1578,22 +1544,25 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             input,
             url,
             content_type,
-            format,
-            extract,
-            expand,
-            resources,
-            tools,
-            no_images,
-            no_links,
-            max_bytes,
-            focus,
-            sections,
-            resource_kinds,
-            outline,
-            offset,
+            projection:
+                ProjectionArgs {
+                    format,
+                    extract,
+                    expand,
+                    resources,
+                    tools,
+                    no_images,
+                    no_links,
+                    max_bytes,
+                    focus,
+                    sections,
+                    resource_kinds,
+                    outline,
+                    offset,
+                    metadata_only,
+                    output,
+                },
             max_input_bytes,
-            metadata_only,
-            output,
         } => {
             if config.max_response_bytes.is_some() {
                 return Err(CliError::invalid_input(
@@ -2876,21 +2845,6 @@ fn install_bundled_skill_targets(
         });
     }
     Ok(entries)
-}
-
-fn effective_cdp_url_for_config(config: &RuntimeConfig) -> Option<String> {
-    config
-        .cdp_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("PLEB_CDP_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
 }
 
 fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {

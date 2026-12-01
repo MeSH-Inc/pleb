@@ -781,114 +781,45 @@ When an error is a block or challenge, `"block_reason"` is included on `stderr` 
 
 `pleb schema [operation]` prints the contract catalog without initializing runtime state. Use `all` (the default), `fetch`, `extract`, `search`, `crawl`, `map`, or `status`. Each MCP input, output, and error entry is a standalone Draft 2020-12 JSON Schema. For MCP tool errors, validate the JSON decoded from `content[0].text` when `isError` is true.
 
-All `--json` and `--jsonl` payloads serialize directly from `pleb`'s Rust output structs (`src/fetch/`, `src/extract/resources.rs`, `src/search/mod.rs`, `src/crawl.rs`, and `src/main.rs`).
+For example, run `pleb schema fetch` for the single-fetch, metadata, batch, and staged-asset contracts. In document results, sizes and continuation offsets are in bytes, and `timing_ms` is in milliseconds.
 
 ### `FetchOutput` and `FetchMetadataOutput` (`pleb fetch --json`)
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `url` | `string` | Requested URL |
-| `final_url` | `string` | Post-rewrite / post-redirect final URL |
-| `representation_url` | `string` | Exact representation URL when distinct from `final_url` (e.g., an advertised Markdown mirror; **omitted** when identical) |
-| `status_code` | `number` | Observed HTTP status code (`u16`; `0` on `cdp_attach` where `pleb` attached to an already-loaded tab) |
-| `content_type` | `string \| null` | Response `Content-Type` header if present |
-| `title` | `string \| null` | Extracted document title if present |
-| `content` | `string` | Extracted Markdown, text, HTML, or accessibility tree (`axtree`) (**omitted** with `--metadata-only`) |
-| `content_bytes` | `number` | Byte length of `content` (still populated with `--metadata-only`) |
-| `strategy` | `string` | Acquisition strategy (`cronet`, `reqwest`, `cef`, `cdp`, `cdp_attach`, `raw_source`, `markdown_mirror`, `markdown_negotiated`) |
-| `content_outcome` | `string` | Machine-readable completeness classification (`complete`, `incomplete_shell`, or `image_only_document`) |
-| `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of the acquired raw source bytes prior to decoding/extraction/truncation |
-| `sections` | `SectionMatch[]` | Per-selector `selector`, `matched`, `content_bytes`, `truncated`, and optional `warning` when multiple sections were requested. Also available in metadata-only, batch, and offline extraction output. |
-| `escalated` | `boolean` | `true` when transport fell back to HTTP/1.1 or escalated from primary HTTP to CEF or CDP |
-| `truncated` | `boolean` | `true` when `--max-bytes` truncated output |
-| `next_offset` | `number` | Next continuation byte offset for `--offset` when `--max-bytes` stops before the end of the extracted document (**omitted** when complete or absent) |
-| `timing_ms` | `number` | End-to-end fetch duration in milliseconds |
-| `warning` | `string` | Advisory warning when an unrendered or post-render `JavaScriptShell` returns partial HTML, a requested `--stage-resources` selector is absent, or a requested `--section` / `--offset` does not match (**omitted** when absent) |
-| `resources` | `ResourceDescriptor[]` | Indexed linked resources (**omitted** when empty) |
-| `tools` | `WebMcpToolDescriptor[]` | Indexed WebMCP page tools (**omitted** when empty; `untrusted_content: true`) |
-| `ui_gates` | `UiGateDescriptor[]` | Detected baseline UI-gated controls (**omitted** when empty; `untrusted_content: true`) |
+`final_url` identifies the page after rewrites and redirects. `representation_url` appears when the acquired source differs, such as for a Markdown mirror. Passive `cdp_attach` uses status code `0`. The `acquired_sha256` digest covers the acquired bytes before decoding and projection. Check `content_outcome` and optional `warning` for partial or image-only results.
+
+`--metadata-only` omits `content` and retains `content_bytes`. Pass a returned `next_offset` to `--offset` to continue a byte slice. Multiple section selectors can report per-selector matches in `sections`. Empty `resources`, `tools`, and `ui_gates` arrays are omitted.
 
 ### `BatchItemResult` (`pleb fetch --jsonl` and multi-URL `pleb fetch --json`)
 
-Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimited stream (`--jsonl`) of untagged `BatchItemResult` objects discriminated by `ok`:
-
-- **Success (`ok: true`)**: `url`, `ok`, `final_url`, `representation_url` (omitted when identical to `final_url`), `status_code`, `content_type`, `title`, `strategy`, `content_outcome`, `acquired_sha256`, `escalated`, `truncated`, `timing_ms`, `content_bytes`, plus `next_offset` (omitted when absent), `warning` (omitted when absent), `content` (omitted with `--metadata-only`), `resources` (omitted when empty), `tools` (omitted when empty), and `ui_gates` (omitted when empty).
-- **Failure (`ok: false`)**: `url`, `ok`, `error`, `kind`, `block_reason` (optional `BlockReason`), `exit_code`.
+Batch fetch returns an array with `--json` or one object per line with `--jsonl`. Use `ok` to distinguish fetch results from failures, which carry `kind` and `exit_code` and may include `block_reason`.
 
 ### `ExtractOutput` (`pleb extract --json`)
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `url?` | `string` | Validated origin URL metadata, emitted when `--url` is supplied |
-| `content_type` | `string` | Resolved input MIME type |
-| `title` | `string \| null` | Extracted document title if present |
-| `content` | `string` | Extracted content (**omitted** with `--metadata-only`) |
-| `content_bytes` | `number` | Byte length of `content` |
-| `content_outcome` | `string` | Machine-readable completeness classification (`complete`, `incomplete_shell`, or `image_only_document`) |
-| `acquired_sha256` | `string` | Lowercase SHA-256 hex digest of raw input bytes prior to charset decode |
-| `truncated`, `next_offset?`, `timing_ms`, `warning?` | — | Same truncation/projection semantics as `FetchOutput` |
-| `resources`, `tools`, `ui_gates` | arrays | Indexed resources, declarative WebMCP tools, and UI gates (**omitted** when empty) |
+Offline extraction follows the same projection and omission rules. It includes origin metadata when `--url` is supplied and hashes the raw input before charset decoding. An absent title is represented by `null`.
 
 ### `UiGateDescriptor` (entries in `ui_gates`)
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `identifier` | `string` | Deterministic SHA-256 ID (`g_<8hex>`) |
-| `kind` | `string` | `tablist`, `disclosure`, `pagination`, `modal_overlay`, or `visual_canvas` |
-| `presence` | `string` | `in_dom`, `unmounted`, `mixed`, or `opaque` |
-| `section_heading` | `string` | Nearest ancestor/preceding heading (**omitted** when absent) |
-| `in_dom_labels`, `unmounted_labels` | `string[]` | Capped (`16`) preview labels for in-DOM vs unmounted controls (**omitted** when empty) |
-| `gated_count`, `capped?`, `active_label?` | — | Total gated items represented, 32-panel expansion cap indicator, and active tab label |
-| `untrusted_content` | `boolean` | Always `true` (page-authored labels/headings are untrusted data) |
+A gate ID such as `g_01ab23cd` identifies a detected control. Each descriptor reports the gate kind, DOM presence, and gated item count. Labels and headings are optional, and `untrusted_content` is always true.
 
 ### `StagedAssetOutput` (`pleb fetch --stage --json`)
 
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `url`, `final_url` | `string` | Requested and final asset URLs |
-| `status_code` | `number` | HTTP status code |
-| `content_type` | `string \| null` | Resolved MIME type (magic-byte verified) |
-| `byte_count` | `number` | Staged file size in bytes |
-| `staged_path` | `string` | Absolute path under `<state_dir>/artifacts/` |
-| `timing_ms` | `number` | Fetch and stage duration in milliseconds |
+A staged result includes the absolute `staged_path`, the file size in bytes, the resolved MIME type when available, and fetch-and-stage timing.
 
 ### `ResourceDescriptor` (entries in `resources`)
 
-| Field | Type | Notes |
-| :--- | :--- | :--- |
-| `identifier` | `string` | Stable per-page resource ID (e.g., `r_01ab23cd`, `r_45ef6789`) |
-| `kind` | `string` | `diagram`, `image`, `transcript`, `document`, `dataset`, or `schema` |
-| `url` | `string` | Resolved resource URL |
-| `salience` | `string` | `high` or `medium` |
-| `mime_hint`, `section_heading`, `label` | `string` | Optional context metadata (omitted when absent) |
-| `dimensions` | `[number, number]` | Optional `[width, height]` pixels (omitted when absent) |
-| `staged_path`, `byte_count`, `content_type` | `string` / `number` | Populated after staging (omitted when not staged) |
+Use a resource identifier such as `r_01ab23cd` with `--stage-resources`. Dimensions, when available, are `[width, height]` in pixels. Staging fields appear after staging. The `tools` manifest uses `WebMcpToolDescriptor` entries for page-authored WebMCP tools.
 
 ### `SearchResponse` and `SearchResult` (`pleb search --json`)
 
-- **`SearchResponse`**: `provider` (`string`), `providers_used` (`string[]`, omitted when empty), `results` (`SearchResult[]`), `timing_ms` (`number`, omitted when `0`), `paced_ms` (`number`, omitted when `0`), `collapsed_duplicates` (`number`, omitted when `0`), `fallback_from` (`string[]`, omitted when empty).
-- **`SearchResult`**: `title` (`string`), `url` (`string`), `snippet` (`string`), `extra_snippets` (`string[]`, omitted when empty), `alternate_urls` (`string[]`, omitted when empty).
+Search returns ranked results and provider information. Optional fields record provider fallback, alternate URLs, and extra snippets. Zero-valued timing, pacing, and duplicate counts are omitted.
 
 ### `StatusJson`, `DaemonStatusJson`, and `SearchProviderStatus`
 
-- **`pleb status --json`** (`StatusJson`): `version` (`string`), `cronet_enabled` (`boolean`), `cef_renderer` (`{ status, path, found_protocol, expected_protocol }`), `cdp_renderer` (`{ configured, url, prefer_cdp, proxy_blocked, access, status_error }`), `daemon` (`DaemonStatusJson`), `state_dir` (`string`), `page_cache` (`{ entries, bytes }`), `search_providers` (map of provider name to `SearchProviderStatus`), `agent_identity` (`AgentIdentityStatus`).
-- **`pleb daemon status --json`** (`DaemonStatusJson`): `supported` (`boolean`), `running` (`boolean`), `pid` (`number | null`), `protocol_version` (`number | null`), `build_id` (`string | null`), `active_requests` (`number`), `cronet_slots` (`number`), `cef_renderers_alive` (`number`).
-- **`pleb auth status --json`** (`AuthStatusJson`): flattened top-level search provider keys (`brave`, `tavily`, `serper`, `exa`, `searxng` -> `SearchProviderStatus`), plus `agent_identity` (`web_bot_auth_enabled`, `jwk_configured`, `jwk_source`, `agent_configured`, `agent_source`, `keyid`, `status_error`) and `cdp_access` (`configured`, `client_id_configured`, `client_id_source`, `client_secret_configured`, `client_secret_source`, `host_configured`, `host_source`, `access_host`, `status_error`).
+`pleb status --json` reports the local transport, renderer, daemon, `page_cache`, and credential status. The daemon and auth status commands expose their respective status details. Provider cooldowns are in seconds.
 
 ### `CrawlResult`, `MapResult`, and Control Commands
 
-| Command (`--json`) | Schema Fields |
-| :--- | :--- |
-| `pleb crawl` (`CrawlResult`) | `pages` (`[{ url, title, content, depth, status_code, strategy, content_outcome, truncated, acquired_sha256, warning? }]`), `failed_pages` (`[{ url, depth, error, kind }]`, omitted when empty), `urls_discovered`, `timing_ms` |
-| `pleb map` (`MapResult`) | `urls` (`string[]`), `timing_ms`, `from_sitemap` |
-| `pleb auth set` | `provider`, `stored`, `source` |
-| `pleb auth init-web-bot-auth` | `keyid`, `agent_url`, `directory_url`, `jwk_source`, `agent_source`, `public_jwk`, `directory_json` |
-| `pleb auth remove` | `provider`, `removed`, `removed_from`, `env_var_still_set` |
-| `pleb daemon stop` | `stopped` |
-| `pleb session clear` | `cleared`, `state_dir` |
-| `pleb skill print` | `name`, `version`, `content` |
-| `pleb skill install` | `name`, `version`, `installed` (`[{ path, status }]`) |
-| `pleb setup` (`SetupReport`) | `pleb_binary`, `dry_run`, `remove`, `results` (`[{ target, status, binary, command, detail? }]`), `hook` (`{ target, mode, status, settings_path, detail? }`, omitted when skipped), `skills` (`[{ path, status }]`, omitted when empty) |
+Crawl returns pages and map returns discovered URLs. Both can report document leaves, traversal limits, and `failed_pages` when failures occur. See `pleb schema crawl` and `pleb schema map` for their exact shapes. Control commands such as `pleb setup --json` report the outcome of the requested action.
 
 ---
 

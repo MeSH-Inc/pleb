@@ -2,6 +2,7 @@
 
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
 
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
 use crate::mcp::{
@@ -195,13 +196,28 @@ pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
     }
 }
 
-pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> Vec<String> {
-    mcp_input_schema(operation)["properties"]
-        .as_object()
-        .expect("MCP tool input declares properties")
-        .keys()
-        .cloned()
-        .collect()
+pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> &'static [String] {
+    let index = SchemaOperation::OPERATIONS
+        .iter()
+        .position(|candidate| *candidate == operation)
+        .expect("MCP tool operation");
+    &mcp_input_property_key_table()[index]
+}
+
+pub(crate) fn mcp_input_property_key_table(
+) -> &'static [Vec<String>; SchemaOperation::OPERATIONS.len()] {
+    static PROPERTY_KEYS: OnceLock<[Vec<String>; SchemaOperation::OPERATIONS.len()]> =
+        OnceLock::new();
+    PROPERTY_KEYS.get_or_init(|| {
+        SchemaOperation::OPERATIONS.map(|operation| {
+            mcp_input_schema(operation)["properties"]
+                .as_object()
+                .expect("MCP tool input declares properties")
+                .keys()
+                .cloned()
+                .collect()
+        })
+    })
 }
 
 fn canonical_input(operation: SchemaOperation) -> Value {

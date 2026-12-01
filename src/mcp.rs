@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -18,8 +19,8 @@ use crate::fetch::{
 };
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::schema::{
-    mcp_input_property_keys, mcp_input_schema, SchemaOperation, CRAWL_DEPTH_LIMIT,
-    CRAWL_PAGE_LIMIT, MAP_URL_LIMIT, SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
+    mcp_input_property_key_table, mcp_input_property_keys, mcp_input_schema, SchemaOperation,
+    CRAWL_DEPTH_LIMIT, CRAWL_PAGE_LIMIT, MAP_URL_LIMIT, SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
 };
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider};
 use crate::transport::cef;
@@ -103,6 +104,7 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    mcp_input_property_key_table();
     let mut negotiated_protocol = None;
     loop {
         let line = match read_mcp_line_recoverable(&mut reader, MAX_MCP_LINE_BYTES).await? {
@@ -362,9 +364,10 @@ async fn dispatch_method(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| RpcError::invalid_params("missing tool name"))?;
+            let empty_args = serde_json::Map::new();
             let args = match params_obj.get("arguments") {
-                None => serde_json::Map::new(),
-                Some(Value::Object(map)) => map.clone(),
+                None => &empty_args,
+                Some(Value::Object(map)) => map,
                 Some(_) => {
                     return Err(RpcError::invalid_params(
                         "tool arguments must be a JSON object",
@@ -378,7 +381,7 @@ async fn dispatch_method(
                     structured: emits_structured_content(*negotiated_protocol),
                 },
                 name,
-                &args,
+                args,
             )
             .await
         }
@@ -1456,7 +1459,7 @@ async fn call_extract(
 ) -> std::result::Result<Value, RpcError> {
     let inline_content = match args.get("content") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
             return Err(RpcError::invalid_params("'content' must be a string"));
         }
@@ -1502,17 +1505,14 @@ async fn call_extract(
 
     validate_extract_projection_params(format, focus.is_some(), &sections, outline, offset)?;
 
-    let (raw_bytes, initial_content_type): (Vec<u8>, String) = if let Some(text) = inline_content {
+    let (raw_bytes, initial_content_type) = if let Some(text) = inline_content {
         if text.len() > MAX_MCP_INLINE_EXTRACT_BYTES {
             return Err(RpcError::invalid_params(format!(
                 "'content' exceeded {MAX_MCP_INLINE_EXTRACT_BYTES} byte inline limit; stage large inputs and pass 'artifact_path'"
             )));
         }
-        let bytes = text.into_bytes();
-        let ct = explicit_ct.clone().unwrap_or_else(|| {
-            fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
-        });
-        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let bytes = text.as_bytes();
+        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let trimmed_inline = without_bom
             .iter()
             .position(|b| !b.is_ascii_whitespace())
@@ -1520,7 +1520,7 @@ async fn call_extract(
             .unwrap_or(&[]);
         let starts_with_pdf = trimmed_inline.starts_with(b"%PDF-");
         let is_textual_with_embedded_marker = !starts_with_pdf
-            && (crate::extract::has_positive_html_prefix(&bytes)
+            && (crate::extract::has_positive_html_prefix(bytes)
                 || explicit_ct
                     .as_deref()
                     .and_then(|raw| crate::extract::extract_mime(Some(raw)))
@@ -1529,22 +1529,26 @@ async fn call_extract(
                     })
                 || trimmed_inline.starts_with(b"{")
                 || trimmed_inline.starts_with(b"["));
-        if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(&bytes) {
+        if !is_textual_with_embedded_marker && crate::artifacts::has_pdf_magic(bytes) {
             return Err(RpcError::invalid_params(
                 "binary PDFs cannot be passed as inline 'content'; pass a staged 'artifact_path'",
             ));
         }
-        (bytes, ct)
+        let ct = explicit_ct.unwrap_or_else(|| {
+            fetch::infer_offline_content_type(None, parsed_url.path()).to_string()
+        });
+        (Cow::Borrowed(bytes), ct)
     } else {
         let raw_ref = artifact_ref.expect("checked XOR above");
         let (basename, ext) = resolve_confined_artifact_basename(&ctx.config.state_dir, &raw_ref)?;
-        read_confined_artifact_bytes_and_type(
+        let (bytes, ct) = read_confined_artifact_bytes_and_type(
             &ctx.config.state_dir,
             &basename,
             ext.as_deref(),
             explicit_ct.as_deref(),
             parsed_url.path(),
-        )?
+        )?;
+        (Cow::Owned(bytes), ct)
     };
     let extract_opts = ExtractOptions {
         format,

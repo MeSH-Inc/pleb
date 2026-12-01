@@ -1321,6 +1321,18 @@ fn heading_matches_title(heading: &str, title: &str) -> bool {
     false
 }
 
+pub(crate) fn normalize_navigation_title(raw: &str) -> Option<String> {
+    let mut words = raw.split_whitespace();
+    let first = words.next()?;
+    Some(
+        first
+            .chars()
+            .chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+            .take(120)
+            .collect(),
+    )
+}
+
 pub(crate) fn starts_with_title_heading(md: &str, title: &str) -> bool {
     let mut fence = markdown::FenceTracker::default();
     let mut checked = 0usize;
