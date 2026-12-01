@@ -343,7 +343,7 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
         ..loopback
     };
     let browser = ValidationContext {
-        cdp_endpoint: Some(CdpEndpoint::Browser),
+        cdp_endpoint: Some(CdpEndpoint::Other),
         proxy: false,
     };
     let unconfigured = ValidationContext::default();

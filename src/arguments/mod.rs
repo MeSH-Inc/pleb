@@ -284,9 +284,7 @@ fn join_path(prefix: &str, path: &str) -> String {
 pub enum CdpEndpoint {
     /// A loopback `ws://<host>/devtools/page/<id>` tab, the only target of passive attach.
     LoopbackPage,
-    /// A browser-level `/devtools/browser` endpoint.
-    Browser,
-    /// Any other endpoint.
+    /// Any other endpoint, such as a browser-level `/devtools/browser` endpoint.
     Other,
 }
 
@@ -294,8 +292,6 @@ impl CdpEndpoint {
     fn classify(url: &str) -> Self {
         if crate::transport::cdp::validate_loopback_page_cdp_url(url).is_ok() {
             Self::LoopbackPage
-        } else if crate::transport::cdp::validate_browser_cdp_url(url).is_ok() {
-            Self::Browser
         } else {
             Self::Other
         }
