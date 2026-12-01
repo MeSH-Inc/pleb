@@ -6,7 +6,10 @@ use pleb::arguments::search::SearchPlan;
 use pleb::arguments::traversal::{CrawlPlan, MapPlan};
 use pleb::arguments::{ArgumentError, Surface, ValidationContext};
 use pleb::auth::{self, CredentialProvider, CredentialSource, SecretString};
-use pleb::cli::{AuthAction, Cli, Command, DaemonAction, HookAction, SessionAction, SkillAction};
+use pleb::cli::{
+    AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
+    HookAction, SessionAction, SkillAction, StorageStateArguments,
+};
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
 #[cfg(unix)]
@@ -215,15 +218,31 @@ fn main() -> ExitCode {
     let is_auth_cmd = matches!(
         &cli.command,
         Command::Fetch {
-            storage_state: Some(_),
+            command_line: FetchCommandLine {
+                storage: StorageStateArguments {
+                    storage_state: Some(_),
+                    ..
+                },
+                ..
+            },
             ..
         } | Command::Crawl {
-            storage_state: Some(_),
+            storage: StorageStateArguments {
+                storage_state: Some(_),
+                ..
+            },
             ..
         }
     );
-    init_tracing(cli.verbose, is_auth_cmd);
-    let json_error_mode = cli.json || matches!(&cli.command, Command::Fetch { jsonl: true, .. });
+    init_tracing(cli.global.verbose, is_auth_cmd);
+    let json_error_mode = cli.global.json
+        || matches!(
+            &cli.command,
+            Command::Fetch {
+                command_line: FetchCommandLine { jsonl: true, .. },
+                ..
+            }
+        );
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -248,15 +267,19 @@ fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, CliError> {
-    let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
-    let json = cli.json;
-    let quiet = cli.quiet;
+    let GlobalArguments {
+        state_dir,
+        verbose,
+        quiet,
+        json,
+    } = cli.global;
+    let state_dir = state_dir.unwrap_or_else(default_state_dir);
 
     let config = match cli.command.network() {
-        Some(network) => network.runtime_config(state_dir, cli.verbose),
+        Some(network) => network.runtime_config(state_dir, verbose),
         None => RuntimeConfig {
             state_dir,
-            verbose: cli.verbose,
+            verbose,
             ..RuntimeConfig::default()
         },
     };
@@ -539,17 +562,23 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
         },
         Command::Fetch {
-            urls,
+            command_line:
+                FetchCommandLine {
+                    urls,
+                    referer,
+                    raw,
+                    stage,
+                    output,
+                    concurrency,
+                    jsonl,
+                    storage:
+                        StorageStateArguments {
+                            storage_state,
+                            cookie_domain,
+                        },
+                    output_dir,
+                },
             arguments,
-            referer,
-            raw,
-            stage,
-            output,
-            concurrency,
-            jsonl,
-            storage_state,
-            cookie_domain,
-            output_dir,
             ..
         } => {
             let validation = ValidationContext::new(&config);
@@ -927,10 +956,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::from(exit_code))
         }
         Command::Extract {
-            input,
+            command_line:
+                ExtractCommandLine {
+                    input,
+                    output,
+                    max_input_bytes,
+                },
             arguments,
-            output,
-            max_input_bytes,
         } => {
             let plan = arguments
                 .validate()
@@ -938,13 +970,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             if plan.metadata_only && !json {
                 return Err(CliError::invalid_input("--metadata-only requires --json"));
             }
-            if max_input_bytes == 0 || max_input_bytes.checked_add(1).is_none() {
-                return Err(CliError::invalid_input(
-                    "--max-input-bytes must be a positive integer below usize::MAX",
-                ));
-            }
+            let max_input_bytes = max_input_bytes.as_usize();
             let parsed_url = plan.base_url();
-            let read_limit = max_input_bytes.checked_add(1).expect("checked above");
+            // One byte past the limit detects oversized input.
+            let read_limit = max_input_bytes.saturating_add(1);
             let raw_bytes = match input.as_deref() {
                 None => read_bounded_stdin(read_limit)?,
                 Some(p) if p == std::path::Path::new("-") => read_bounded_stdin(read_limit)?,
@@ -1259,8 +1288,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         },
         Command::Crawl {
             arguments,
-            storage_state,
-            cookie_domain,
+            storage:
+                StorageStateArguments {
+                    storage_state,
+                    cookie_domain,
+                },
             ..
         } => {
             if storage_state.is_some() != cookie_domain.is_some() {

@@ -33,7 +33,7 @@ pub struct FetchDocumentArguments {
     /// Never navigates or mutates the page. Requires `render` `cdp` and a
     /// `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected
     /// origin.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "storage_state")]
     pub no_navigate: bool,
 }
 

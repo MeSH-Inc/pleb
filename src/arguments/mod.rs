@@ -9,6 +9,7 @@ pub mod document;
 pub mod evidence;
 pub mod extract;
 pub mod fetch;
+pub mod reference;
 pub mod search;
 pub mod traversal;
 
@@ -22,6 +23,8 @@ use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
+
+pub use reference::{reference_table, ReferenceTable};
 
 /// Pattern accepted for HTTP(S) URL parameters before full URL parsing.
 pub const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";

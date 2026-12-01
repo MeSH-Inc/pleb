@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use schemars::JsonSchema;
 
 use crate::arguments::evidence::{
     EvidenceCaptureArguments, EvidenceDeleteArguments, EvidenceDiffArguments,
@@ -30,7 +31,17 @@ use crate::setup;
     about = "Local browser-grade web fetch (CLI + MCP) that resolves agent 403 blocks and empty shells"
 )]
 pub struct Cli {
-    /// Directory for local cache and session state
+    #[command(flatten)]
+    pub global: GlobalArguments,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Options every subcommand accepts, before or after its name.
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalArguments {
+    /// Directory for local cache and session state; defaults to `~/.pleb`.
     #[arg(
         long,
         global = true,
@@ -39,74 +50,73 @@ pub struct Cli {
     )]
     pub state_dir: Option<PathBuf>,
 
-    /// Enable verbose diagnostic logging to stderr
+    /// Enable verbose diagnostic logging to stderr.
     #[arg(short, long, global = true, help_heading = "Global Options")]
     pub verbose: bool,
 
-    /// Suppress non-error status metadata lines on stderr
+    /// Suppress non-error status lines on stderr.
     #[arg(short, long, global = true, help_heading = "Global Options")]
     pub quiet: bool,
 
-    /// Emit structured JSON output on stdout and JSON error envelopes on stderr
+    /// Emit JSON output on stdout and JSON error envelopes on stderr.
     #[arg(long, global = true, help_heading = "Global Options")]
     pub json: bool,
-
-    #[command(subcommand)]
-    pub command: Command,
 }
 
 /// Whole seconds of at least one, defaulting to `DEFAULT`.
 pub type Seconds<const DEFAULT: u64> = Bounded<1, { u64::MAX }, DEFAULT>;
 
 /// Request signing, shared by the network commands and `auth status`.
-#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigningArguments {
-    /// Disable RFC 9421 Web Bot Auth request signing
+    /// Disable RFC 9421 Web Bot Auth request signing.
     #[arg(long, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
     pub no_web_bot_auth: bool,
 }
 
 /// Transport options of the commands that build a network runtime: `fetch`, `search`,
 /// `crawl`, `map`, `mcp`, `daemon run` and `status`.
-#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[command(next_help_heading = "Network Options")]
 pub struct NetworkArguments {
-    /// SOCKS5/HTTP proxy URL (e.g., socks5://localhost:1080)
+    /// SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`.
     #[arg(long, env = "PLEB_PROXY")]
     pub proxy: Option<String>,
 
-    /// Network request timeout in seconds
+    /// Network request timeout in seconds.
     #[arg(long, default_value_t)]
     pub timeout: Seconds<30>,
 
-    /// Maximum HTTP response body bytes to read (defaults: 16 MiB document, 128 MiB raw)
+    /// Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB
+    /// for raw output.
     #[arg(long)]
     pub max_response_bytes: Option<ByteCount>,
 
-    /// CEF render timeout in seconds
+    /// CEF render timeout in seconds.
     #[arg(long, default_value_t)]
     pub cef_timeout: Seconds<60>,
 
     #[command(flatten)]
+    #[schemars(flatten)]
     pub signing: SigningArguments,
 
-    /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
+    /// WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`.
     #[arg(long, env = "PLEB_CDP_URL")]
     pub cdp_url: Option<String>,
 
-    /// CDP render timeout in seconds
+    /// CDP render timeout in seconds.
     #[arg(long, env = "PLEB_CDP_TIMEOUT", default_value_t)]
     pub cdp_timeout: Seconds<60>,
 
-    /// Prefer CDP over local CEF during --render auto escalation
+    /// Prefer CDP over local CEF during `--render auto` escalation.
     #[arg(long, env = "PLEB_PREFER_CDP", value_parser = parse_flag_argument)]
     pub prefer_cdp: bool,
 
-    /// Disable persistent background daemon sharing for this command
+    /// Run transport in-process instead of through the background daemon.
     #[arg(long, env = "PLEB_NO_DAEMON", value_parser = parse_flag_argument)]
     pub no_daemon: bool,
 
-    /// Idle timeout in seconds for the auto-spawned background daemon
+    /// Idle timeout in seconds of the auto-started background daemon.
     #[arg(long, env = "PLEB_DAEMON_IDLE_SECONDS", default_value_t)]
     pub daemon_idle_timeout: Seconds<300>,
 }
@@ -177,59 +187,19 @@ pub enum Command {
     },
     /// Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
     Fetch {
-        /// Target URL(s) (http/https), or '-' to read URLs from stdin (optional with --no-navigate as origin assertion)
-        urls: Vec<String>,
+        #[command(flatten)]
+        command_line: FetchCommandLine,
         #[command(flatten)]
         arguments: FetchArguments,
         #[command(flatten)]
         network: NetworkArguments,
-        /// Optional parent page URL used to compute Referer and Sec-Fetch-* headers
-        #[arg(long)]
-        referer: Option<String>,
-        /// Write the raw response bytes, without extraction, to stdout or --output
-        #[arg(long, conflicts_with_all = [
-            "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
-            "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
-        ])]
-        raw: bool,
-        /// Stage a single fetched asset into <state_dir>/artifacts/ and print its local path
-        #[arg(long, conflicts_with_all = [
-            "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
-            "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
-        ])]
-        stage: bool,
-        /// Write output to file path instead of stdout after success
-        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
-        output: Option<PathBuf>,
-        /// Maximum concurrent requests in batch mode
-        #[arg(long, default_value_t)]
-        concurrency: BatchConcurrency,
-        /// Stream one JSON object per completed URL in batch mode
-        #[arg(long, conflicts_with = "json")]
-        jsonl: bool,
-        /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
-        #[arg(long, value_name = "PATH|-", conflicts_with = "no_navigate")]
-        storage_state: Option<PathBuf>,
-        /// Bare DNS hostname pinning cookie eligibility when --storage-state is provided
-        #[arg(long, value_name = "HOST")]
-        cookie_domain: Option<String>,
-        /// Private (0700) output directory required for authenticated --stage, --stage-resources, or --resources diagrams|all
-        #[arg(long, value_name = "DIR")]
-        output_dir: Option<PathBuf>,
     },
     /// Extract clean Markdown, text, or HTML offline from stdin or a local file
     Extract {
-        /// Input file path, or '-' to read from stdin
-        #[arg(value_name = "INPUT")]
-        input: Option<PathBuf>,
+        #[command(flatten)]
+        command_line: ExtractCommandLine,
         #[command(flatten)]
         arguments: ExtractArguments,
-        /// Write output to file path instead of stdout after success
-        #[arg(short = 'o', long, conflicts_with = "metadata_only")]
-        output: Option<PathBuf>,
-        /// Maximum raw input bytes to read before rejecting (default: 16 MiB)
-        #[arg(long, default_value_t = crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)]
-        max_input_bytes: usize,
     },
     /// Search the web and print results
     Search {
@@ -249,12 +219,8 @@ pub enum Command {
         arguments: CrawlArguments,
         #[command(flatten)]
         network: NetworkArguments,
-        /// Path to a 0600 Playwright storageState.json file, or '-' to read from stdin (requires --cookie-domain)
-        #[arg(long, value_name = "PATH|-")]
-        storage_state: Option<PathBuf>,
-        /// Bare DNS hostname pinning cookie eligibility when --storage-state is provided
-        #[arg(long, value_name = "HOST")]
-        cookie_domain: Option<String>,
+        #[command(flatten)]
+        storage: StorageStateArguments,
     },
     /// Discover URLs on a website via sitemap.xml and bounded HTML traversal
     Map {
@@ -324,6 +290,75 @@ pub enum Command {
         action: HookAction,
     },
 }
+
+/// Domain-pinned Playwright session handoff of `pleb fetch` and `pleb crawl`; command-line only.
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageStateArguments {
+    /// Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin;
+    /// requires `--cookie-domain`.
+    #[arg(long, value_name = "PATH|-")]
+    pub storage_state: Option<PathBuf>,
+    /// Bare DNS hostname that pins cookie eligibility for `--storage-state`.
+    #[arg(long, value_name = "HOST")]
+    pub cookie_domain: Option<String>,
+}
+
+/// Command-line-only arguments of `pleb fetch`.
+#[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchCommandLine {
+    /// HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an
+    /// optional expected origin.
+    pub urls: Vec<String>,
+    /// Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers.
+    #[arg(long)]
+    pub referer: Option<String>,
+    /// Write the raw response bytes, without extraction, to stdout or `--output`.
+    #[arg(long, conflicts_with_all = [
+        "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
+        "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+    ])]
+    pub raw: bool,
+    /// Stage one fetched asset into `<state_dir>/artifacts/` and print its local path.
+    #[arg(long, conflicts_with_all = [
+        "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
+        "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+    ])]
+    pub stage: bool,
+    /// Write output to this file instead of stdout, only after success.
+    #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+    pub output: Option<PathBuf>,
+    /// Concurrent requests in batch mode.
+    #[arg(long, default_value_t)]
+    pub concurrency: BatchConcurrency,
+    /// Stream one JSON object per completed URL in batch mode.
+    #[arg(long, conflicts_with = "json")]
+    pub jsonl: bool,
+    #[command(flatten)]
+    #[schemars(flatten)]
+    pub storage: StorageStateArguments,
+    /// Private (`0700`) directory that receives staged files of an authenticated `--stage`,
+    /// `--stage-resources` or `--resources diagrams|all`.
+    #[arg(long, value_name = "DIR")]
+    pub output_dir: Option<PathBuf>,
+}
+
+/// Command-line-only arguments of `pleb extract`.
+#[derive(clap::Args, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct ExtractCommandLine {
+    /// Input file path, or `-` to read stdin.
+    #[arg(value_name = "INPUT")]
+    pub input: Option<PathBuf>,
+    /// Write output to this file instead of stdout, only after success.
+    #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+    pub output: Option<PathBuf>,
+    /// Maximum raw input bytes to read before rejecting the input.
+    #[arg(long, default_value_t)]
+    pub max_input_bytes: InputByteCount,
+}
+
+/// Raw input bytes `pleb extract` reads, defaulting to the document response limit.
+pub type InputByteCount =
+    Bounded<1, { u64::MAX }, { crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES as u64 }>;
 
 #[derive(Subcommand)]
 pub enum EvidenceAction {
