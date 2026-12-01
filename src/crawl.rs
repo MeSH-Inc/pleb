@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use url::Url;
 
-use crate::arguments::{MapAttempts, MapUrlCount};
+use crate::arguments::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract::{
@@ -119,8 +119,8 @@ pub struct CrawlOptions {
 impl Default for CrawlOptions {
     fn default() -> Self {
         Self {
-            max_depth: 1,
-            max_pages: 10,
+            max_depth: CrawlDepth::DEFAULT as u32,
+            max_pages: CrawlPageCount::DEFAULT as u32,
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
             respect_robots: true,

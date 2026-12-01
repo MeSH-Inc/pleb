@@ -1191,14 +1191,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            AuthAction::Status => {
+            AuthAction::Status { signing } => {
                 let all_creds = auth::resolve_all_provider_results(&config.state_dir)
                     .map_err(|e| CliError::runtime("auth_error", e))?;
                 let search_providers =
                     search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
                         .map_err(|e| CliError::runtime("auth_error", e))?;
                 let agent_identity =
-                    auth::agent_identity_status_from_results(&all_creds, config.no_web_bot_auth);
+                    auth::agent_identity_status_from_results(&all_creds, signing.no_web_bot_auth);
                 let cdp_access = auth::cdp_access_status_from_results(&all_creds);
                 let payload = AuthStatusJson {
                     search_providers,

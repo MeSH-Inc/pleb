@@ -53,6 +53,14 @@ pub struct Cli {
 /// Whole seconds of at least one, defaulting to `DEFAULT`.
 pub type Seconds<const DEFAULT: u64> = Bounded<1, { u64::MAX }, DEFAULT>;
 
+/// Request signing, shared by the network commands and `auth status`.
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SigningArguments {
+    /// Disable RFC 9421 Web Bot Auth request signing
+    #[arg(long, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
+    pub no_web_bot_auth: bool,
+}
+
 /// Transport options of the commands that build a network runtime: `fetch`, `search`,
 /// `crawl`, `map`, `mcp`, `daemon run` and `status`.
 #[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
@@ -74,9 +82,8 @@ pub struct NetworkArguments {
     #[arg(long, default_value_t)]
     pub cef_timeout: Seconds<60>,
 
-    /// Disable RFC 9421 Web Bot Auth request signing
-    #[arg(long, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
-    pub no_web_bot_auth: bool,
+    #[command(flatten)]
+    pub signing: SigningArguments,
 
     /// WebSocket CDP / Kitesurf endpoint URL (ws:// loopback or wss:// remote)
     #[arg(long, env = "PLEB_CDP_URL")]
@@ -118,7 +125,7 @@ impl NetworkArguments {
             cef_timeout: Duration::from_secs(self.cef_timeout.get()),
             daemon_idle_timeout: Duration::from_secs(self.daemon_idle_timeout.get()),
             use_daemon: !self.no_daemon,
-            no_web_bot_auth: self.no_web_bot_auth,
+            no_web_bot_auth: self.signing.no_web_bot_auth,
             cdp_url: nonblank(&self.cdp_url),
             cdp_timeout: Duration::from_secs(self.cdp_timeout.get()),
             prefer_cdp: self.prefer_cdp,
@@ -342,7 +349,10 @@ pub enum AuthAction {
         storage: CredentialStorage,
     },
     /// Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
-    Status,
+    Status {
+        #[command(flatten)]
+        signing: SigningArguments,
+    },
     /// Generate an Ed25519 Web Bot Auth keypair and print its public directory JSON
     InitWebBotAuth {
         /// HTTPS signature-agent URL for your crawler/agent identity
