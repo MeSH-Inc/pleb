@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use pleb::auth::{self, CredentialProvider, CredentialSource, CredentialStorage, SecretString};
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
@@ -178,7 +178,7 @@ enum Command {
         /// WebMCP tool indexing policy
         #[arg(long, value_enum, default_value_t = ToolPolicy::None, ignore_case = true)]
         tools: ToolPolicy,
-        /// Selectively stage or inline specific resource IDs (comma-separated, e.g. r1,r3)
+        /// Stage or inline resource IDs from the current page (e.g. r_01ab23cd,r_45ef6789)
         #[arg(long, value_delimiter = ',')]
         stage_resources: Vec<String>,
         /// Optional parent page URL used to compute Referer and Sec-Fetch-* headers
@@ -657,6 +657,30 @@ struct AuthStatusJson {
     cdp_access: auth::CdpAccessStatus,
 }
 
+fn invokes_schema() -> bool {
+    let command = Cli::command();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if !arg.as_encoded_bytes().starts_with(b"-") || arg == "-" {
+            return arg == "schema";
+        }
+        if let Some(flag) = arg.to_str().and_then(|arg| arg.strip_prefix("--")) {
+            if command.get_arguments().any(|arg| {
+                arg.is_global_set()
+                    && arg.get_long() == Some(flag)
+                    && arg.get_action().takes_values()
+            }) && args.next().is_some_and(|value| value == "--")
+            {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn main() -> ExitCode {
     if std::env::args_os()
         .nth(1)
@@ -669,7 +693,8 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(err) => {
             if err.use_stderr() {
-                if std::env::args_os().any(|a| a == "--json" || a == "--jsonl") {
+                if invokes_schema() || std::env::args_os().any(|a| a == "--json" || a == "--jsonl")
+                {
                     let cli_err = CliError::invalid_input(err.to_string().trim_end());
                     emit_cli_error(&cli_err, true);
                 } else {
@@ -686,7 +711,7 @@ fn main() -> ExitCode {
         return match write_contract_catalog(std::io::stdout().lock(), operation) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                emit_cli_error(&err, cli.json);
+                emit_cli_error(&err, true);
                 ExitCode::from(err.exit_code)
             }
         };

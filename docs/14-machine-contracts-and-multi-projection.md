@@ -173,13 +173,15 @@ Successful `--metadata-only` discovery arrays (`resources`, `tools`, and `ui_gat
 - Bump `DEFAULT_PROTOCOL` to `"2025-06-18"` (`SUPPORTED_PROTOCOLS = &["2025-06-18", "2025-03-26", "2024-11-05"]`).
 - Track `negotiated_protocol: Option<&'static str>` per `serve_io` session:
   - `None` before `initialize` (preserving legacy text-only responses for uninitialized direct test/script callers).
-  - Updated on `initialize` to the echoed supported version (or `DEFAULT_PROTOCOL` when unsupported).
+  - A valid `initialize` updates the session to the requested version if supported and to `DEFAULT_PROTOCOL` otherwise. Invalid parameters leave the session unchanged.
 - Emit `"structuredContent"` **only** when `negotiated_protocol == Some("2025-06-18")` and `isError == false`. Legacy sessions (`2025-03-26`, `2024-11-05`, or uninitialized) and all `isError: true` responses keep the exact `v0.6.0` `{ content, isError }` shape.
 - Omit `outputSchema` from `tools/list` (optional under MCP `2025-06-18`); full standalone input/output schemas live in `pleb schema [operation]`.
 
 ### 4.2 Single-Copy Wire Budgeting & Unified Final Cut
 
-Every `2025-06-18` `tools/call` success budgets the **actual compact serialized JSON-RPC line** (including request `id`, JSON string escaping, `content`, `structuredContent`, and trailing `\n`), keeping large bodies and large machine lists in **one** place rather than duplicating them:
+Wire budgeting counts the compact JSON-RPC line, including the request `id`, JSON escaping, `content`, `structuredContent`, and the trailing newline.
+
+The MCP specification recommends repeating serialized structured JSON in a text block for older clients (SHOULD). pleb negotiates structured output and deliberately keeps large machine lists and document bodies in a single place on the wire. Older sessions still receive text responses. [MCP 2025-06-18 tool results](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#structured-content)
 
 - **Wire-budget rule:** Batch `pleb_fetch`, `pleb_crawl`, `pleb_map`, `pleb_search`, and `pleb_status` enforce `wire_line_bytes <= 256 KiB` (`MAX_MCP_BATCH_RESPONSE_BYTES`). Single-document `pleb_fetch` and `pleb_extract` enforce `max_bytes <= 262,144` on extracted content AND enforce a bounded `structuredContent` metadata/discovery envelope (`<= 64 KiB`, trimming optional `resources`/`tools`/`ui_gates` tails with explicit `omitted_resources`/`omitted_tools`/`omitted_ui_gates` counts if needed, so 32 × 16 KiB WebMCP schemas or huge DOM resource tables cannot blow up the response).
 - **One final cut:** Text bodies, delivered `content_bytes`, `truncated`, `sections` byte counts, and `next_offset` are derived together from ONE final cut. Never emit `next_offset` unless the result is a linear resumable slice with positive source byte progress (`delivered_source_bytes > 0`). Never truncate an actionable URL string into a broken prefix; omit whole overlong optional records/URLs with explicit omission counts.

@@ -21,7 +21,7 @@ struct HermeticStateDir(PathBuf);
 impl HermeticStateDir {
     fn new() -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-w4-{seq}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         #[cfg(unix)]
@@ -412,9 +412,13 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
             .is_err()
     );
 
+    let section_a = "## A\n\nA selected.";
+    let section_b = format!(
+        "## B\n\nB selected. {}",
+        "B body words. ".repeat(20).trim_end()
+    );
     let body = format!(
-        "# Guide\n\n## A\n\nA selected.\n\n## B\n\nB selected. {}\n\n## C\n\n{}\n\n## {}\n",
-        "B body words. ".repeat(20),
+        "# Guide\n\n{section_a}\n\n{section_b}\n\n## C\n\n{}\n\n## {}\n",
         "Unselected body words. ".repeat(100),
         "Long outline heading ".repeat(8)
     );
@@ -445,7 +449,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
         &mut reader,
         &json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"},
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
         }),
     )
     .await;
@@ -459,7 +463,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
                 "requests": [
                     {"url": format!("{url}?outline"), "outline": true},
                     {"url": format!("{url}?sections"), "sections": ["A", "B"], "expected_sha256": digest},
-                    {"url": format!("{url}?metadata"), "metadata_only": true},
+                    {"url": format!("{url}?metadata"), "metadata_only": true, "sections": ["A", "B"]},
                     {"url": format!("{url}?mismatch"), "expected_sha256": "0".repeat(64)},
                     {"url": format!("{url}?body")},
                     {"url": format!("{url}?unmatched"), "section": "Missing"},
@@ -501,6 +505,17 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
     let structured = response["result"]["structuredContent"]["items"]
         .as_array()
         .unwrap();
+    let projected_bytes = section_a.len() + "\n\n".len() + section_b.len();
+    assert_eq!(structured[2]["content_bytes"], projected_bytes);
+    assert_eq!(
+        structured[2]["sections"],
+        json!([{
+            "selector": "A", "matched": true, "content_bytes": section_a.len(), "truncated": false,
+        }, {
+            "selector": "B", "matched": true, "content_bytes": section_b.len(), "truncated": false,
+        }])
+    );
+    assert!(items[2].contains(&format!(" | Bytes: {projected_bytes} | ")));
     for index in [0, 1, 2, 3, 5, 6] {
         assert!(!items[index].contains("Next-Offset:"), "{result}");
         assert!(structured[index].get("next_offset").is_none(), "{response}");
@@ -906,7 +921,7 @@ async fn hardening_mcp_wire_budget_inline_pdf_mention_base_href_and_exec_artifac
         &mut reader,
         &json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"},
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
         }),
     )
     .await;
@@ -1615,7 +1630,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     );
 
     let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18"}});
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}});
     let init = send_rpc(&mut writer, &mut reader, &initialize).await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
@@ -1715,10 +1730,19 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
     );
 
     for tool in ["pleb_crawl", "pleb_map"] {
-        let identities = send_rpc(&mut writer, &mut reader, &json!({
-            "jsonrpc": "2.0", "id": 506, "method": "tools/call",
-            "params": {"name": tool, "arguments": {"url": format!("{base}/identity-hub"), "use_sitemap": false}}
-        })).await;
+        let mut arguments = json!({"url": format!("{base}/identity-hub")});
+        if tool == "pleb_map" {
+            arguments["use_sitemap"] = json!(false);
+        }
+        let identities = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0", "id": 506, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            }),
+        )
+        .await;
         let text = identities["result"]["content"][0]["text"].as_str().unwrap();
         for part in ["one", "two"] {
             let url = format!("{base}/dataset?key={common_query}&part={part}");
@@ -1841,7 +1865,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         &mut reader,
         &json!({
             "jsonrpc": "2.0", "id": 510, "method": "initialize",
-            "params": {"protocolVersion": "2025-03-26"},
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
         }),
     )
     .await;
@@ -1928,7 +1952,7 @@ async fn negotiated_extract_bounds_large_resource_and_tool_metadata() {
         &mut reader,
         &json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18"}
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}
         }),
     )
     .await;

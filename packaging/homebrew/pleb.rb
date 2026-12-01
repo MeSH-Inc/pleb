@@ -66,33 +66,37 @@ class Pleb < Formula
   end
 
   def caveats
-    cef_script = OS.mac? ? "install-cef-mac.sh" : "install-cef-linux.sh"
-    if prebuilt_cronet?
-      <<~EOS
-        This formula installs prebuilt pleb with Chromium 154 Cronet TLS/HTTP2/QUIC support.
-        To register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook, run:
-          #{bin}/pleb setup
-        Or install/refresh only the bundled agent skill:
-          #{bin}/pleb skill install
-        To install the optional CEF v6-meta renderer, run:
-          bash #{pkgshare}/scripts/#{cef_script} --force
-      EOS
+    transport = if prebuilt_cronet?
+      "This formula installs prebuilt pleb with Chromium 154 Cronet TLS/HTTP2/QUIC support."
     else
-      <<~EOS
-        This formula built pleb from source with the pure-Rust reqwest (rustls) transport.
-        To register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook, run:
-          #{bin}/pleb setup
-        Or install/refresh only the bundled agent skill:
-          #{bin}/pleb skill install
-        To install the optional CEF v6-meta renderer, run:
-          bash #{pkgshare}/scripts/#{cef_script} --force
-      EOS
+      "This formula built pleb from source with the pure-Rust reqwest (rustls) transport."
     end
+    cef_script = if OS.mac? && Hardware::CPU.arm?
+      "install-cef-mac.sh"
+    elsif OS.linux?
+      "install-cef-linux.sh"
+    end
+    renderer = if cef_script
+      "To install the optional CEF v6-meta renderer, run:\n  bash #{pkgshare}/scripts/#{cef_script} --force"
+    else
+      "CEF requires Apple Silicon macOS or Linux. Use --cdp-url for browser rendering on Intel macOS."
+    end
+    <<~EOS
+      #{transport}
+      To register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook, run:
+        #{bin}/pleb setup
+      Or install/refresh only the bundled agent skill:
+        #{bin}/pleb skill install
+      #{renderer}
+    EOS
   end
 
   test do
     assert_match "pleb #{version}", shell_output("#{bin}/pleb --version")
     assert_match "name: pleb", shell_output("#{bin}/pleb skill print")
+    schema = shell_output("PLEB_HOME=#{testpath}/no-such-dir/state PLEB_NO_HOME_CEF=1 " \
+                          "PLEB_NO_KEYCHAIN=1 #{bin}/pleb schema fetch")
+    assert_match '"mcp_structured"', schema
     status = shell_output(
       "PLEB_HOME=#{testpath}/state PLEB_NO_HOME_CEF=1 PLEB_NO_KEYCHAIN=1 #{bin}/pleb status --json",
     )

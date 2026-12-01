@@ -12,11 +12,14 @@ use crate::crawl::{self, CrawlOptions, MapOptions};
 use crate::extract::{
     ExtractMode, ExtractOptions, OutputFormat, ResourceKind, Surface, MAX_SECTION_SELECTORS,
 };
-use crate::fetch::{self, BatchItemResult, BatchRequest, ContentOutcome, FetchError, FetchOptions};
+use crate::fetch::{
+    self, BatchItemFailure, BatchItemResult, BatchItemSuccess, BatchRequest, ContentOutcome,
+    FetchError, FetchOptions,
+};
 use crate::policy::{RenderMode, ResourcePolicy, SourceMode};
 use crate::schema::{
-    mcp_input_schema, SchemaOperation, CRAWL_DEPTH_LIMIT, CRAWL_PAGE_LIMIT, MAP_URL_LIMIT,
-    SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
+    mcp_input_property_keys, mcp_input_schema, SchemaOperation, CRAWL_DEPTH_LIMIT,
+    CRAWL_PAGE_LIMIT, MAP_URL_LIMIT, SEARCH_LIMIT, TRAVERSAL_ATTEMPT_LIMIT,
 };
 use crate::search::{self, Freshness, SearchMode, SearchOptions, SearchProvider};
 use crate::transport::cef;
@@ -191,6 +194,7 @@ where
     Ok(())
 }
 
+#[derive(Debug)]
 struct RpcError {
     code: i64,
     message: String,
@@ -290,13 +294,41 @@ async fn dispatch_method(
 ) -> std::result::Result<Value, RpcError> {
     match method {
         "initialize" => {
+            let params = params
+                .and_then(Value::as_object)
+                .ok_or_else(|| RpcError::invalid_params("initialize requires object params"))?;
             let requested = params
-                .and_then(|p| p.get("protocolVersion"))
-                .and_then(Value::as_str);
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|version| !version.trim().is_empty())
+                .ok_or_else(|| {
+                    RpcError::invalid_params("protocolVersion must be a non-empty string")
+                })?;
+            if !params.get("capabilities").is_some_and(Value::is_object) {
+                return Err(RpcError::invalid_params("capabilities must be an object"));
+            }
+            let client = params
+                .get("clientInfo")
+                .and_then(Value::as_object)
+                .ok_or_else(|| RpcError::invalid_params("clientInfo must be an object"))?;
+            if !client
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                return Err(RpcError::invalid_params(
+                    "clientInfo.name must be a non-empty string",
+                ));
+            }
+            if !client.get("version").is_some_and(Value::is_string) {
+                return Err(RpcError::invalid_params(
+                    "clientInfo.version must be a string",
+                ));
+            }
             let negotiated = SUPPORTED_PROTOCOLS
                 .iter()
                 .copied()
-                .find(|version| Some(*version) == requested)
+                .find(|version| *version == requested)
                 .unwrap_or(DEFAULT_PROTOCOL);
             *negotiated_protocol = Some(negotiated);
             Ok(json!({
@@ -352,7 +384,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "pleb_fetch",
-            "description": "Fetch public URLs.",
+            "description": "Fetch URLs (single local/public, batch public).",
             "inputSchema": mcp_input_schema(SchemaOperation::Fetch)
         },
         {
@@ -389,14 +421,30 @@ async fn call_tool(
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    match name {
-        "pleb_fetch" => call_fetch(ctx, budget, args).await,
-        "pleb_extract" => call_extract(ctx, budget.structured, args).await,
-        "pleb_search" => call_search(ctx, budget, args).await,
-        "pleb_crawl" => call_crawl(ctx, budget, args).await,
-        "pleb_map" => call_map(ctx, budget, args).await,
-        "pleb_status" => format_mcp_status(budget, build_mcp_status(ctx)),
-        _ => Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
+    use SchemaOperation::*;
+    let operation = match name {
+        "pleb_fetch" => Fetch,
+        "pleb_extract" => Extract,
+        "pleb_search" => Search,
+        "pleb_crawl" => Crawl,
+        "pleb_map" => Map,
+        "pleb_status" => Status,
+        _ => return Err(RpcError::invalid_params(format!("unknown tool: {name}"))),
+    };
+    let allowed = mcp_input_property_keys(operation);
+    if let Some(key) = args.keys().find(|key| !allowed.contains(*key)) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown argument '{key}' for {name}"
+        )));
+    }
+    match operation {
+        Fetch => call_fetch(ctx, budget, args).await,
+        Extract => call_extract(ctx, budget.structured, args).await,
+        Search => call_search(ctx, budget, args).await,
+        Crawl => call_crawl(ctx, budget, args).await,
+        Map => call_map(ctx, budget, args).await,
+        Status => format_mcp_status(budget, build_mcp_status(ctx)),
+        All => unreachable!("all is a catalog selector"),
     }
 }
 
@@ -633,30 +681,26 @@ async fn call_fetch(
         };
 
         let item_count = requests.len();
-        // Each requested URL must fit whole in the mandatory text header and,
-        // during negotiation, in the machine item identity.
-        let identities = requests.iter().map(|item| &item.url).collect::<Vec<_>>();
-        let candidate = budget.success(
-            identities
-                .iter()
-                .map(|url| url.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            || json!({"items": identities}),
-        );
-        budget.require_fit(candidate)?;
+        preflight_mcp_batch(budget, requests.iter().map(|request| request.url.as_str()))?;
 
         let per_url_char_cap = max_chars_per_url
             .unwrap_or(DEFAULT_MCP_BATCH_MAX_CHARS_PER_URL)
             .min((MAX_MCP_BATCH_TOTAL_CHARS / item_count).max(1));
 
+        let ceilings: Vec<_> = requests
+            .iter()
+            .map(|request| request.fetch.extract.max_bytes)
+            .collect();
         let mut results =
             fetch::fetch_batch_requests(Arc::clone(ctx), requests, 4, |_, _| {}).await;
         results.sort_by_key(|(idx, _)| *idx);
-        let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
+        let ordered = results
+            .into_iter()
+            .map(|(index, item)| (item, ceilings[index]))
+            .collect();
         return format_mcp_batch_output(
             budget,
-            &ordered,
+            ordered,
             per_url_char_cap,
             format == OutputFormat::Markdown,
         );
@@ -705,8 +749,21 @@ async fn call_fetch(
 
     match fetch::fetch_target(ctx, target, &opts).await {
         Ok(res) => {
+            let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
+            let bounded = if budget.structured {
+                let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
+                    .expect("fetch metadata is serializable");
+                metadata["cached"] = json!(res.cached);
+                set_optional(&mut metadata, "next_offset", next_offset);
+                Some(bound_document_metadata(metadata)?)
+            } else {
+                None
+            };
             let mut lines = Vec::new();
-            if let Some(ref title) = res.title {
+            if let Some(title) = bounded
+                .as_ref()
+                .map_or(res.title.as_deref(), |metadata| metadata["title"].as_str())
+            {
                 lines.push(format!("Title: {title}"));
             }
             lines.push(format!("URL: {}", res.final_url));
@@ -744,10 +801,11 @@ async fn call_fetch(
             if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
                 lines.push(staged);
             }
-            if let Some(ref warning) = res.warning {
+            if let Some(warning) = bounded.as_ref().map_or(res.warning.as_deref(), |metadata| {
+                metadata["warning"].as_str()
+            }) {
                 lines.push(format!("Warning: {warning}"));
             }
-            let next_offset = visible_offset(res.next_offset, res.slice_origin, metadata_only);
             if let Some(next_offset) = next_offset {
                 lines.push(format!(
                     "Next-Offset: {next_offset} (pass offset={next_offset} to pleb_fetch for continuation)"
@@ -758,14 +816,7 @@ async fn call_fetch(
             } else {
                 format!("{}\n\n{}", lines.join("\n"), res.content)
             };
-            if !budget.structured {
-                return Ok(tool_ok(text));
-            }
-            let mut metadata = serde_json::to_value(fetch::FetchMetadataOutput::from(&res))
-                .expect("fetch metadata is serializable");
-            metadata["cached"] = json!(res.cached);
-            set_optional(&mut metadata, "next_offset", next_offset);
-            Ok(tool_success(text, Some(bound_document_metadata(metadata)?)))
+            Ok(tool_success(text, bounded))
         }
         Err(err) => Ok(tool_error_from_fetch(&err)),
     }
@@ -1097,19 +1148,40 @@ struct BodyCut {
 fn cut_body(
     raw: &str,
     byte_cap: usize,
+    item_max_bytes: Option<usize>,
     origin: crate::extract::SliceOrigin,
     next_offset: Option<usize>,
     markdown: bool,
     notice: &str,
 ) -> BodyCut {
-    let shortened = byte_cap < raw.len();
+    let ceiling = item_max_bytes.unwrap_or(usize::MAX);
+    let byte_cap = byte_cap.min(ceiling);
     let source_limit = origin.prefix_bytes.saturating_add(origin.source_bytes);
-    let end = if shortened && origin.source_bytes > 0 {
+    let end = if byte_cap < raw.len() && origin.source_bytes > 0 {
         byte_cap.min(source_limit)
     } else {
         byte_cap.min(raw.len())
     };
-    let source_end = crate::extract::floor_char_boundary(raw, end);
+    let mut source_end = crate::extract::floor_char_boundary(raw, end);
+    let closure = loop {
+        let closure = if markdown {
+            crate::extract::markdown::fence_closure(&raw[..source_end])
+        } else {
+            String::new()
+        };
+        if closure.len() <= ceiling - source_end {
+            break closure;
+        }
+        // Reserve the closure before retrying, since cutting the prefix can change the fence.
+        let end = ceiling.saturating_sub(closure.len());
+        let end = if origin.source_bytes > 0 {
+            end.min(source_limit)
+        } else {
+            end
+        };
+        source_end = crate::extract::floor_char_boundary(raw, end);
+    };
+    let shortened = source_end < raw.len();
     let progress = source_end
         .saturating_sub(origin.prefix_bytes)
         .min(origin.source_bytes);
@@ -1119,10 +1191,8 @@ fn cut_body(
         visible_offset(next_offset, origin, false)
     };
     let mut text = raw[..source_end].to_owned();
-    if markdown {
-        text.push_str(&crate::extract::markdown::fence_closure(&text));
-    }
-    if shortened && source_end > 0 {
+    text.push_str(&closure);
+    if shortened && source_end > 0 && notice.len() <= ceiling - text.len() {
         text.push_str(notice);
     }
     BodyCut {
@@ -1133,16 +1203,97 @@ fn cut_body(
     }
 }
 
+fn preflight_mcp_batch<'a>(
+    budget: WireBudget<'_>,
+    urls: impl Iterator<Item = &'a str>,
+) -> Result<(), RpcError> {
+    // Serialize the same mandatory fields as a bodyless response. A success carries
+    // the identity in the text header, requested URL, and final URL.
+    let items: Vec<_> = urls
+        .map(|url| {
+            (
+                BatchItemResult::Success(Box::new(BatchItemSuccess {
+                    url: url.into(),
+                    ok: true,
+                    final_url: url.into(),
+                    representation_url: None,
+                    status_code: 200,
+                    content_type: None,
+                    title: None,
+                    strategy: "network".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    acquired_sha256: "0".repeat(64),
+                    escalated: false,
+                    cached: false,
+                    truncated: true,
+                    next_offset: None,
+                    slice_origin: Default::default(),
+                    timing_ms: 0,
+                    content_bytes: 0,
+                    warning: None,
+                    content: None,
+                    resources: Vec::new(),
+                    sections: Vec::new(),
+                    tools: Vec::new(),
+                    ui_gates: Vec::new(),
+                })),
+                None,
+            )
+        })
+        .collect();
+    fit_mcp_batch_output(budget, &items, 0, false, true).map(|_| ())
+}
+
 fn format_mcp_batch_output(
     budget: WireBudget<'_>,
-    items: &[BatchItemResult],
+    mut items: Vec<(BatchItemResult, Option<usize>)>,
     max_chars_per_url: usize,
     markdown: bool,
+) -> Result<Value, RpcError> {
+    loop {
+        let result = fit_mcp_batch_output(budget, &items, max_chars_per_url, markdown, false);
+        if result.is_ok() {
+            return result;
+        }
+        let redirect = items
+            .iter_mut()
+            .filter_map(|(item, _)| match item {
+                BatchItemResult::Success(success)
+                    if success.final_url.len() > success.url.len() =>
+                {
+                    Some((success.final_url.len() - success.url.len(), item))
+                }
+                _ => None,
+            })
+            .max_by_key(|(growth, _)| *growth);
+        let Some((_, item)) = redirect else {
+            return result;
+        };
+        let BatchItemResult::Success(success) = item else {
+            unreachable!()
+        };
+        *item = BatchItemResult::Failure(BatchItemFailure {
+            url: std::mem::take(&mut success.url),
+            ok: false,
+            kind: "wire_limit".into(),
+            exit_code: 1,
+            error: "final redirect URL exceeded MCP wire envelope budget".into(),
+            block_reason: None,
+        });
+    }
+}
+
+fn fit_mcp_batch_output(
+    budget: WireBudget<'_>,
+    items: &[(BatchItemResult, Option<usize>)],
+    max_chars_per_url: usize,
+    markdown: bool,
+    minimum_only: bool,
 ) -> Result<Value, RpcError> {
     let total = items.len();
     let bodies: Vec<_> = items
         .iter()
-        .map(|item| match item {
+        .map(|(item, _)| match item {
             BatchItemResult::Success(item) => item.content.as_deref().map(|raw| {
                 let (end, truncated) = char_limit_byte_end(raw, max_chars_per_url);
                 (raw, end, truncated)
@@ -1151,7 +1302,7 @@ fn format_mcp_batch_output(
         })
         .collect();
     let metadata: Vec<_> = if budget.structured {
-        items.iter().enumerate().map(|(index, item)| match item {
+        items.iter().enumerate().map(|(index, (item, _))| match item {
             BatchItemResult::Success(item) => {
                 let mut metadata = json!({
                     "index": index, "url": item.url, "ok": true,
@@ -1177,7 +1328,7 @@ fn format_mcp_batch_output(
     let discoveries = metadata.iter().map(discovery_count).sum::<usize>();
     let succeeded = items
         .iter()
-        .filter(|item| matches!(item, BatchItemResult::Success(_)))
+        .filter(|(item, _)| matches!(item, BatchItemResult::Success(_)))
         .count();
     let char_notice = format!("\n\n[... truncated to {max_chars_per_url} chars]");
     let assemble = |cap: usize, mut discoveries: usize, headers: bool| {
@@ -1185,7 +1336,7 @@ fn format_mcp_batch_output(
         let mut text = format!("Batch Results: {total} URL(s)");
         let mut retained = Vec::with_capacity(metadata.len());
         let mut truncated = false;
-        for (index, (item, body)) in items.iter().zip(&bodies).enumerate() {
+        for (index, ((item, item_max_bytes), body)) in items.iter().zip(&bodies).enumerate() {
             let ordinal = index + 1;
             let mut machine = metadata.get(index).cloned();
             match item {
@@ -1194,6 +1345,7 @@ fn format_mcp_batch_output(
                         cut_body(
                             raw,
                             end.min(cap),
+                            *item_max_bytes,
                             item.slice_origin,
                             item.next_offset,
                             markdown,
@@ -1204,7 +1356,9 @@ fn format_mcp_batch_output(
                             },
                         )
                     });
-                    let bytes = cut.as_ref().map_or(0, |cut| cut.text.len());
+                    let bytes = cut
+                        .as_ref()
+                        .map_or(item.content_bytes, |cut| cut.text.len());
                     let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
                     let item_truncated =
                         item.truncated || cut.as_ref().is_some_and(|cut| cut.shortened);
@@ -1233,10 +1387,9 @@ fn format_mcp_batch_output(
                         set_optional(machine, "next_offset", next_offset);
                         if !item.sections.is_empty() {
                             let mut sections = item.sections.clone();
-                            if cut.as_ref().is_none_or(|cut| cut.shortened) {
-                                let end = cut.as_ref().map_or(0, |cut| cut.source_end);
+                            if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
                                 for section in &mut sections {
-                                    section.retain_prefix(end);
+                                    section.retain_prefix(cut.source_end);
                                 }
                             }
                             machine["sections"] = json!(sections);
@@ -1291,6 +1444,9 @@ fn format_mcp_batch_output(
             "truncated": truncated, "items": retained,
         }))
     };
+    if minimum_only {
+        return budget.require_fit(assemble(0, 0, false));
+    }
     let maximum = bodies
         .iter()
         .flatten()
@@ -1454,8 +1610,30 @@ async fn call_extract(
         acquired_sha256,
     } = offline;
 
+    let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
+    let bounded = if structured {
+        let mut metadata = json!({
+            "content_type": content_type, "title": doc.title,
+            "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
+            "truncated": doc.truncated, "timing_ms": start.elapsed().as_millis() as u64,
+            "content_bytes": doc.content.len(), "resources": doc.resources,
+            "tools": doc.tools, "ui_gates": doc.ui_gates,
+        });
+        set_optional(&mut metadata, "next_offset", next_offset);
+        set_optional(&mut metadata, "url", url);
+        set_optional(&mut metadata, "warning", doc.warning.as_ref());
+        if !doc.section_matches.is_empty() {
+            metadata["sections"] = json!(doc.section_matches);
+        }
+        Some(bound_document_metadata(metadata)?)
+    } else {
+        None
+    };
     let mut lines = Vec::new();
-    if let Some(ref title) = doc.title {
+    if let Some(title) = bounded
+        .as_ref()
+        .map_or(doc.title.as_deref(), |metadata| metadata["title"].as_str())
+    {
         lines.push(format!("Title: {title}"));
     }
     lines.push(format!(
@@ -1490,10 +1668,11 @@ async fn call_extract(
         &doc.ui_gates,
         Surface::McpExtract,
     );
-    if let Some(ref warning) = doc.warning {
+    if let Some(warning) = bounded.as_ref().map_or(doc.warning.as_deref(), |metadata| {
+        metadata["warning"].as_str()
+    }) {
         lines.push(format!("Warning: {warning}"));
     }
-    let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     if let Some(next_offset) = next_offset {
         lines.push(format!("Next-Offset: {next_offset}"));
     }
@@ -1502,23 +1681,7 @@ async fn call_extract(
     } else {
         format!("{}\n\n{}", lines.join("\n"), doc.content)
     };
-    if !structured {
-        return Ok(tool_ok(text));
-    }
-    let mut metadata = json!({
-        "content_type": content_type, "title": doc.title,
-        "content_outcome": content_outcome, "acquired_sha256": acquired_sha256,
-        "truncated": doc.truncated, "timing_ms": start.elapsed().as_millis() as u64,
-        "content_bytes": doc.content.len(), "resources": doc.resources,
-        "tools": doc.tools, "ui_gates": doc.ui_gates,
-    });
-    set_optional(&mut metadata, "next_offset", next_offset);
-    set_optional(&mut metadata, "url", url);
-    set_optional(&mut metadata, "warning", doc.warning);
-    if !doc.section_matches.is_empty() {
-        metadata["sections"] = json!(doc.section_matches);
-    }
-    Ok(tool_success(text, Some(bound_document_metadata(metadata)?)))
+    Ok(tool_success(text, bounded))
 }
 
 /// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
@@ -1983,6 +2146,7 @@ fn format_mcp_crawl_output(
                 cut_body(
                     &page.content,
                     cap,
+                    None,
                     page.slice_origin,
                     page.next_offset,
                     true,
@@ -2504,6 +2668,15 @@ fn opt_bool(
     }
 }
 
+fn json_as_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let float = value.as_f64()?;
+        // u64::MAX rounds up to 2^64 as f64, which is outside the integer range.
+        (float.is_finite() && float >= 0.0 && float.fract() == 0.0 && float < u64::MAX as f64)
+            .then_some(float as u64)
+    })
+}
+
 fn opt_nonneg_usize(
     args: &serde_json::Map<String, Value>,
     key: &str,
@@ -2511,7 +2684,7 @@ fn opt_nonneg_usize(
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
+            let n = json_as_u64(v).ok_or_else(|| {
                 RpcError::invalid_params(format!("'{key}' must be an integer >= 0"))
             })?;
             Ok(Some(n.min(usize::MAX as u64) as usize))
@@ -2526,7 +2699,7 @@ fn opt_positive_usize(
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
+            let n = json_as_u64(v).ok_or_else(|| {
                 RpcError::invalid_params(format!("'{key}' must be an integer >= 1"))
             })?;
             if n == 0 {
@@ -2546,8 +2719,7 @@ fn opt_u32_range(
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            let n = v
-                .as_u64()
+            let n = json_as_u64(v)
                 .ok_or_else(|| RpcError::invalid_params(format!("'{key}' must be an integer")))?;
             if n < u64::from(min) || n > u64::from(max) {
                 return Err(RpcError::invalid_params(format!(
@@ -2608,6 +2780,202 @@ mod wire_tests {
     use super::*;
     use crate::extract::SliceOrigin;
 
+    fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
+        BatchItemResult::from_result(
+            url,
+            Ok(fetch::FetchOutput {
+                url: url.into(),
+                final_url: url.into(),
+                status_code: 200,
+                content_type: Some("text/markdown".into()),
+                title: None,
+                strategy: "cronet".into(),
+                content_bytes: body.len(),
+                content: body.into(),
+                content_outcome: ContentOutcome::Complete,
+                acquired_sha256: fetch::sha256_hex(body.as_bytes()),
+                escalated: false,
+                cached: false,
+                truncated: false,
+                next_offset: None,
+                slice_origin: SliceOrigin {
+                    source_bytes: body.len(),
+                    ..Default::default()
+                },
+                timing_ms: 1,
+                warning: None,
+                representation_url: None,
+                pre_slice_sections: None,
+                resources: Vec::new(),
+                sections: Vec::new(),
+                tools: Vec::new(),
+                ui_gates: Vec::new(),
+            }),
+            metadata_only,
+        )
+    }
+
+    #[test]
+    fn batch_preflight_accounts_for_each_copy_of_the_url() {
+        let id = json!(4);
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let urls: Vec<_> = (0..MAX_MCP_BATCH_URLS)
+            .map(|index| format!("https://example.com/{index}/{}", "x".repeat(8700)))
+            .collect();
+        assert!(budget.fits(&budget.success(urls.join("\n"), || json!({"items": urls}))));
+        let error = preflight_mcp_batch(budget, urls.iter().map(String::as_str)).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(preflight_mcp_batch(budget, urls[..9].iter().map(String::as_str)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn batch_redirect_overflow_preserves_sibling_success() {
+        let id = json!(5);
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let first_url = "https://example.com/redirect";
+        let second_url = "https://example.com/second";
+        preflight_mcp_batch(budget, [first_url, second_url].into_iter()).unwrap();
+        let mut first = batch_item(first_url, "Redirected body", false);
+        let BatchItemResult::Success(success) = &mut first else {
+            panic!("expected success")
+        };
+        success.final_url = format!("{first_url}/{}", "a".repeat(MAX_MCP_BATCH_RESPONSE_BYTES));
+        let mut second = batch_item(second_url, "Sibling body", false);
+        let BatchItemResult::Success(success) = &mut second else {
+            panic!("expected success")
+        };
+        success.final_url = format!("{second_url}/redirected");
+        let result = emitted_result(
+            &id,
+            format_mcp_batch_output(budget, vec![(first, None), (second, None)], 12000, true),
+        )
+        .await;
+        let metadata = &result["structuredContent"];
+        assert_eq!(metadata["succeeded"], 1);
+        assert_eq!(metadata["failed"], 1);
+        assert_eq!(
+            metadata["items"][0],
+            json!({
+                "index": 0, "url": first_url, "ok": false, "kind": "wire_limit", "exit_code": 1,
+                "error": "final redirect URL exceeded MCP wire envelope budget",
+            })
+        );
+        assert_eq!(metadata["items"][1]["ok"], true);
+        assert_eq!(metadata["items"][1]["url"], second_url);
+        assert_eq!(
+            metadata["items"][1]["final_url"],
+            format!("{second_url}/redirected")
+        );
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Sibling body"));
+    }
+
+    #[tokio::test]
+    async fn batch_body_ceiling_includes_notice_and_markdown_closure() {
+        let id = json!(6);
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let url = "https://example.com/body";
+        for (raw, ceiling, chars, expected, next_offset) in [
+            ("abcdefgh", 8, 3, "abc", 3),
+            ("```\nééabcd", 12, 7, "```\néé\n```", 8),
+        ] {
+            let items = vec![(batch_item(url, raw, false), Some(ceiling))];
+            let result =
+                emitted_result(&id, format_mcp_batch_output(budget, items, chars, true)).await;
+            let (_, body) = result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .rsplit_once("\n\n")
+                .unwrap();
+            assert_eq!(body, expected);
+            assert!(body.len() <= ceiling);
+            let item = &result["structuredContent"]["items"][0];
+            assert_eq!(item["content_bytes"], expected.len());
+            assert_eq!(item["truncated"], true);
+            assert_eq!(item["next_offset"], next_offset);
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_only_batch_preserves_projected_sections() {
+        let id = json!(7);
+        let budget = WireBudget {
+            id: &id,
+            structured: true,
+        };
+        let url = "https://example.com/sections";
+        let body = "## A\n\nSelected.\n\n## B\n\nAlso selected.";
+        let mut item = batch_item(url, body, true);
+        let BatchItemResult::Success(success) = &mut item else {
+            panic!("expected success")
+        };
+        let (first, second) = body.split_once("\n\n## B").unwrap();
+        let second_start = first.len() + 2;
+        success.sections = [
+            ("A", 0..first.len()),
+            (
+                "B",
+                second_start..second_start + "## B".len() + second.len(),
+            ),
+        ]
+        .into_iter()
+        .map(|(selector, range)| crate::extract::SectionMatch {
+            selector: selector.into(),
+            matched: true,
+            content_bytes: range.len(),
+            truncated: false,
+            delivered_ranges: std::iter::once(range).collect(),
+            warning: None,
+        })
+        .collect();
+        success.next_offset = Some(body.len());
+        let sections = json!(success.sections);
+        let result = emitted_result(
+            &id,
+            format_mcp_batch_output(budget, vec![(item, None)], 3, true),
+        )
+        .await;
+        let item = &result["structuredContent"]["items"][0];
+        assert_eq!(item["content_bytes"], body.len());
+        assert_eq!(item["sections"], sections);
+        assert!(item.get("next_offset").is_none());
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!(" | Bytes: {} | ", body.len())));
+        assert!(!text.contains("Next-Offset:"));
+        assert!(!text.contains("Selected."));
+    }
+
+    #[test]
+    fn integer_arguments_accept_exact_json_numbers() {
+        let args = json!({"limit": 2.0});
+        assert_eq!(
+            opt_u32_range(args.as_object().unwrap(), "limit", 1, 10).unwrap(),
+            Some(2)
+        );
+        assert_eq!(json_as_u64(&json!(u64::MAX)), Some(u64::MAX));
+        for value in [
+            json!(1.5),
+            json!(-1.0),
+            json!("2"),
+            json!(true),
+            json!(f64::NAN),
+            json!(2.0_f64.powi(64)),
+        ] {
+            assert_eq!(json_as_u64(&value), None, "{value}");
+        }
+    }
+
     async fn emitted_result(id: &Value, result: Result<Value, RpcError>) -> Value {
         let result = result.unwrap_or_else(|error| panic!("{}", error.message));
         let mut line = Vec::new();
@@ -2638,41 +3006,11 @@ mod wire_tests {
             .map(|index| format!("https://example.com/{index}/{}", "segment".repeat(30)))
             .collect();
         let digest = fetch::sha256_hex(body.as_bytes());
-        let items: Vec<_> = urls[..10]
+        let items = urls[..10]
             .iter()
-            .map(|url| {
-                BatchItemResult::from_result(
-                    url,
-                    Ok(fetch::FetchOutput {
-                        url: url.clone(),
-                        final_url: url.clone(),
-                        status_code: 200,
-                        content_type: Some("text/markdown".into()),
-                        title: None,
-                        strategy: "cronet".into(),
-                        content_bytes: body.len(),
-                        content: body.clone(),
-                        content_outcome: ContentOutcome::Complete,
-                        acquired_sha256: digest.clone(),
-                        escalated: false,
-                        cached: false,
-                        truncated: false,
-                        next_offset: None,
-                        slice_origin: origin,
-                        timing_ms: 1,
-                        warning: None,
-                        representation_url: None,
-                        pre_slice_sections: None,
-                        resources: Vec::new(),
-                        sections: Vec::new(),
-                        tools: Vec::new(),
-                        ui_gates: Vec::new(),
-                    }),
-                    false,
-                )
-            })
+            .map(|url| (batch_item(url, &body, false), None))
             .collect();
-        let batch = emitted_result(&id, format_mcp_batch_output(budget, &items, 12000, true)).await;
+        let batch = emitted_result(&id, format_mcp_batch_output(budget, items, 12000, true)).await;
         let text = batch["content"][0]["text"].as_str().unwrap();
         let items = batch["structuredContent"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 10);

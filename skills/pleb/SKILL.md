@@ -78,12 +78,12 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
 `pleb fetch` indexes high-salience page resources (`diagram`, `image`, `transcript`, `document`, `dataset`, `schema`) during its single `O(N)` DOM pass with zero extra network requests, rescues inline `<svg>` `<text>` labels directly into Markdown (`[Diagram: <label> — ...]`), and during rendered CEF/CDP captures passively indexes same-origin `GET` `2xx` JSON `XHR`/`Fetch` responses into `ResourceKind::Dataset` (`"Network XHR"`, up to `12` per page).
 
 1. **Read prose first and check resource cues:**
-   - Default non-JSON fetches print a one-line `stderr` cue whenever high-salience resources exist (`Resources: 2 diagrams (r1, r2), 1 transcript (r3) ...`).
+   - Default non-JSON fetches print a one-line `stderr` cue whenever high-salience resources exist (`Resources: 2 diagrams (r_01ab23cd, r_45ef6789), 1 transcript (r_89ab0123) ...`).
    - `--json` / `--jsonl` / `--metadata-only` include the full `resources` array (`identifier`, `kind`, `url`, `section_heading`, `label`, `dimensions`, `salience`).
    - If the prose and rescued `<svg>` labels answer the task, stop — zero extra requests or vision tokens spent.
 2. **Pull only the resources that enrich context:**
    - Inspect full resource table on `stdout`: `pleb fetch --resources manifest <url>`
-   - Pull specific resource IDs from the page: `pleb fetch --stage-resources r1,r3 <url> --json`
+   - Copy resource IDs from the current page’s manifest or cue and pass them to `pleb fetch --stage-resources r_01ab23cd,r_45ef6789 <url> --json`.
    - Inline video/audio captions (`.vtt`/`.srt` or YouTube captions): `pleb fetch --resources transcripts <url>`
    - Stage high-salience diagrams (or all high-salience assets): `pleb fetch --resources diagrams <url>` / `--resources all`
    - Stage a direct binary/image/PDF URL with parent `Referer` and Chrome subresource headers (`Sec-Fetch-Dest`, `strict-origin-when-cross-origin`):

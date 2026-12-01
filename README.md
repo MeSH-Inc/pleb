@@ -61,7 +61,9 @@ See [Command Reference](README-FULL.md#command-reference) for global flags, `ple
 
 ## Benchmarks and Boundaries
 
-Across all `43` extractable fixtures in [examples/corpus_benchmark.rs](examples/corpus_benchmark.rs) (`cargo run --release --example corpus_benchmark`, `49` benchmarked / `52` total contracts in [tests/corpus_evaluation.rs](tests/corpus_evaluation.rs)), `pleb` reduces payload size by `70.2%` (`48,578` -> `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`), and classifies `6/6` challenge/login/JS-shell gates. Active CAPTCHA/bot challenges fail fast (`exit 2`, typed `block_reason`) with zero evasion scripts; see [Benchmarks](README-FULL.md#benchmarks) and [Comparison with Alternatives](README-FULL.md#comparison-with-alternatives) for methodology and trade-offs.
+The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
+
+The full corpus evaluation covers `81` contracts (`74` on-disk fixtures and `7` inline scorecard cases). Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 

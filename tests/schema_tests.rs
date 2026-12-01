@@ -121,15 +121,21 @@ fn schema_cli_is_offline_and_deterministic() {
 }
 
 fn invalid_operation() -> Value {
-    let output = pleb(UNWRITABLE)
-        .args(["schema", "invalid_op", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(error["kind"], "invalid_input");
-    assert_eq!(error["exit_code"], 1);
+    let catalog = schema_catalog();
+    let mut error = Value::Null;
+    for args in [
+        vec!["schema", "bad"],
+        vec!["--state-dir", UNWRITABLE, "--timeout=5", "schema", "bad"],
+    ] {
+        let output = pleb(UNWRITABLE).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        error = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["kind"], "invalid_input");
+        assert_eq!(error["exit_code"], 1);
+        let schema = &catalog["errors"]["cli_error_envelope"];
+        assert!(accepts(schema, schema, &error));
+    }
     error
 }
 
@@ -139,7 +145,7 @@ fn schema_stdout_failure_emits_json_error() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = pleb(UNWRITABLE)
-        .args(["schema", "--json"])
+        .arg("schema")
         .stdout(writer)
         .stderr(Stdio::piped())
         .output()
@@ -508,17 +514,10 @@ fn fetch_output() -> FetchOutput {
 }
 
 fn mcp_responses(state: &Path) -> Vec<Value> {
-    let mut child = pleb(state)
-        .args(["--no-daemon", "mcp"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for (id, method, params) in [
-            (0, "initialize", json!({"protocolVersion": "2025-06-18"})),
+    mcp_exchange(
+        state,
+        [
+            (0, "initialize", valid_initialize()),
             (1, "tools/list", json!({})),
             (
                 2,
@@ -539,7 +538,32 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
                     "content": "# Manual", "content_type": "text/markdown"
                 }}),
             ),
-        ] {
+        ],
+    )
+    .into_iter()
+    .skip(1)
+    .collect()
+}
+
+fn valid_initialize() -> Value {
+    json!({"protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1.0"}})
+}
+
+fn mcp_exchange(
+    state: &Path,
+    requests: impl IntoIterator<Item = (usize, &'static str, Value)>,
+) -> Vec<Value> {
+    let mut child = pleb(state)
+        .args(["--no-daemon", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for (id, method, params) in requests {
             writeln!(
                 stdin,
                 "{}",
@@ -554,8 +578,119 @@ fn mcp_responses(state: &Path) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .skip(1)
         .collect()
+}
+
+#[test]
+fn malformed_initialize_keeps_structured_content_disabled() {
+    let state = StateDirectory::new();
+    let mut malformed = vec![Value::Null, json!([])];
+    for field in ["protocolVersion", "capabilities", "clientInfo"] {
+        let mut params = valid_initialize();
+        params.as_object_mut().unwrap().remove(field);
+        malformed.push(params);
+    }
+    for (field, value) in [
+        ("protocolVersion", json!(12)),
+        ("protocolVersion", json!("  ")),
+        ("capabilities", json!([])),
+        ("clientInfo", json!({"name": "  ", "version": "1.0"})),
+        ("clientInfo", json!({"name": "test", "version": 1})),
+    ] {
+        let mut params = valid_initialize();
+        params[field] = value;
+        malformed.push(params);
+    }
+    let responses = mcp_exchange(
+        &state.0,
+        malformed.into_iter().enumerate().flat_map(|(i, params)| {
+            [
+                (2 * i, "initialize", params),
+                (
+                    2 * i + 1,
+                    "tools/call",
+                    json!({"name": "pleb_extract", "arguments": {
+                        "content": "# Manual", "content_type": "text/markdown"
+                    }}),
+                ),
+            ]
+        }),
+    );
+    let (pairs, remainder) = responses.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for [initialize, extract] in pairs {
+        assert_eq!(initialize["error"]["code"], -32602, "{initialize}");
+        assert_eq!(extract["result"]["isError"], false);
+        assert!(extract["result"].get("structuredContent").is_none());
+    }
+}
+
+#[test]
+fn tools_reject_unknown_arguments_and_accept_integral_numbers() {
+    let state = StateDirectory::new();
+    let unknown = [
+        (
+            "pleb_extract",
+            "expected_sha256",
+            json!({"content": "body"}),
+        ),
+        ("pleb_fetch", "unexpected", json!({"url": "invalid"})),
+        ("pleb_search", "unexpected", json!({"query": "test"})),
+        ("pleb_status", "unexpected", json!({})),
+        ("pleb_crawl", "unexpected", json!({"url": "invalid"})),
+        ("pleb_map", "unexpected", json!({"url": "invalid"})),
+    ];
+    let responses = mcp_exchange(&state.0, unknown.iter().enumerate().map(|(id, (name, key, args))| {
+        let mut args = args.clone();
+        args[*key] = json!("0".repeat(64));
+        (id, "tools/call", json!({"name": name, "arguments": args}))
+    }).chain([100.0, 1.5].into_iter().enumerate().map(|(i, max_bytes)| {
+        (unknown.len() + i, "tools/call", json!({"name": "pleb_extract", "arguments": {
+            "content": "# Manual", "content_type": "text/markdown", "max_bytes": max_bytes,
+            "offset": 0.0
+        }}))
+    })));
+    for (response, (name, key, _)) in responses.iter().zip(&unknown) {
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(
+            response["error"]["message"],
+            format!("unknown argument '{key}' for {name}")
+        );
+    }
+    assert_eq!(responses[unknown.len()]["result"]["isError"], false);
+    assert_eq!(responses[unknown.len() + 1]["error"]["code"], -32602);
+}
+
+#[test]
+fn negotiated_extract_uses_bounded_title_in_text_and_metadata() {
+    let state = StateDirectory::new();
+    let title = "T".repeat(70 * 1024);
+    let responses = mcp_exchange(
+        &state.0,
+        [
+            (0, "initialize", valid_initialize()),
+            (
+                1,
+                "tools/call",
+                json!({"name": "pleb_extract", "arguments": {
+                    "content_type": "text/html", "metadata_only": true,
+                    "content": format!("<html><head><title>{title}</title></head><body><p>Manual.</p></body></html>")
+                }}),
+            ),
+        ],
+    );
+    let result = &responses[1]["result"];
+    assert_eq!(result["isError"], false);
+    assert!(result["structuredContent"]["title"].is_null());
+    assert!(
+        result["structuredContent"]["omitted_headers"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("Title:"));
+    assert!(!text.contains(&title));
 }
 
 #[test]
@@ -864,10 +999,10 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
     let state = StateDirectory::new();
     let responses = mcp_responses(&state.0);
-    let catalog_bytes = serde_json::to_string(&responses[0]["result"]["tools"])
-        .unwrap()
-        .len();
+    let catalog_json = serde_json::to_string(&responses[0]["result"]["tools"]).unwrap();
+    let catalog_bytes = catalog_json.len();
     assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
+    assert!(!catalog_json.contains("#/properties/"));
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
     for name in OPERATIONS {
@@ -880,20 +1015,55 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         assert!(tool.get("outputSchema").is_none(), "{name}");
         let listed = &tool["inputSchema"];
         let mut properties = listed["properties"].clone();
+        if name == "extract" {
+            assert!(properties["content"].get("maxLength").is_none());
+            assert_eq!(
+                properties["content"]["description"],
+                "Text or artifact_path (1.5 MiB UTF-8 byte ceiling)"
+            );
+        }
         if name == "fetch" {
             let items = &mut properties["requests"]["items"];
             assert_eq!(items["additionalProperties"], false);
-            for schema in items["properties"].as_object_mut().unwrap().values_mut() {
-                let path = schema["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
-                *schema = listed.pointer(path).unwrap().clone();
-            }
             let canonical = &input["properties"]["requests"]["items"];
-            assert_eq!(items["properties"], canonical["properties"]);
+            for (key, schema) in items["properties"].as_object_mut().unwrap() {
+                let mut canonical = canonical["properties"][key].clone();
+                let description = canonical.as_object_mut().unwrap().remove("description");
+                assert_eq!(*schema, canonical, "{key}");
+                if let Some(description) = description {
+                    schema["description"] = description;
+                }
+            }
             items["allOf"] = canonical["allOf"].clone();
-            let valid = json!({"requests": [{"url": URL, "max_bytes": 1}]});
-            let invalid = json!({"requests": [{"url": URL, "max_bytes": 0}]});
-            assert!(accepts(listed, listed, &valid));
-            assert!(!accepts(listed, listed, &invalid));
+            for request in [
+                json!({"url": URL, "max_bytes": 1, "sections": ["Manual"],
+                    "metadata_only": true, "expected_sha256": "0".repeat(64), "resource_kinds": ["diagram"]}),
+                json!({"url": URL, "section": "Manual"}),
+                json!({"url": URL, "focus": "search"}),
+                json!({"url": URL, "outline": true}),
+            ] {
+                let valid = json!({"requests": [request]});
+                assert!(accepts(listed, listed, &valid));
+                assert!(accepts(input, input, &valid));
+            }
+            for (key, value) in [
+                ("url", json!("file:///tmp/manual")),
+                ("max_bytes", json!(0)),
+                ("sections", json!([" "])),
+                ("section", json!(" ")),
+                ("metadata_only", json!("true")),
+                ("expected_sha256", json!("not a digest")),
+                ("resource_kinds", json!(["unknown"])),
+                ("focus", json!(5)),
+                ("outline", json!("true")),
+                ("proxy", json!("http://example.com")),
+            ] {
+                let mut request = json!({"url": URL});
+                request[key] = value;
+                let invalid = json!({"requests": [request]});
+                assert!(!accepts(listed, listed, &invalid), "{key}");
+                assert!(!accepts(input, input, &invalid), "{key}");
+            }
         }
         assert_eq!(properties, input["properties"], "{name}");
         for (parameter, schema) in properties.as_object().unwrap() {
@@ -986,7 +1156,7 @@ async fn negotiated_network_tools_match_their_standalone_schemas() {
     ));
     let mut reader = BufReader::new(client_in);
     let url = format!("{origin}/manual");
-    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}});
     writer
         .write_all(format!("{initialize}\n").as_bytes())
         .await

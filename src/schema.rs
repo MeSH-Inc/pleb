@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
 use crate::mcp::{
     BATCH_FORBIDDEN_OPTIONS, BATCH_ITEM_OPTIONS, MAX_MCP_BATCH_TOTAL_CHARS, MAX_MCP_BATCH_URLS,
-    MAX_MCP_INLINE_EXTRACT_BYTES, REQUESTS_EXCLUDED_OPTIONS,
+    REQUESTS_EXCLUDED_OPTIONS,
 };
 use crate::transport::reveal::MAX_SCROLL_STEPS;
 
@@ -195,6 +195,15 @@ pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
     }
 }
 
+pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> Vec<String> {
+    mcp_input_schema(operation)["properties"]
+        .as_object()
+        .expect("MCP tool input declares properties")
+        .keys()
+        .cloned()
+        .collect()
+}
+
 fn canonical_input(operation: SchemaOperation) -> Value {
     let mut input = mcp_input_schema(operation);
     input["additionalProperties"] = json!(false);
@@ -365,7 +374,7 @@ fn fetch_input() -> Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_MCP_BATCH_TOTAL_CHARS,
-                "description": "Chars/URL (12000 default, 120000 total)"
+                "description": "12000 chars/URL default, 120000 total"
             },
             "format": {
                 "type": "string",
@@ -427,12 +436,12 @@ fn fetch_input() -> Value {
             },
             "outline": { "type": "boolean", "description": "Markdown outline" },
             "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "Bytes (262144 max/default, focus 16000)" },
+            "max_bytes": { "type": "integer", "minimum": 1, "description": "262144 bytes, focus 16000" },
             "no_images": { "type": "boolean", "description": "Default false" },
             "no_links": { "type": "boolean", "description": "Default false" },
             "no_rewrite": { "type": "boolean", "description": "Default false" },
             "no_cache": { "type": "boolean", "description": "Default false" },
-            "metadata_only": { "type": "boolean", "description": "Body omitted if true" },
+            "metadata_only": { "type": "boolean", "description": "Omit body" },
             "tools": {
                 "type": "string",
                 "enum": ["none", "manifest"],
@@ -442,11 +451,22 @@ fn fetch_input() -> Value {
             "respect_robots": { "type": "boolean", "description": "False for single URL" }
         }
     });
-    let mut item_properties = Map::new();
-    item_properties.insert("url".into(), json!({"$ref": "#/properties/urls/items"}));
-    for &key in BATCH_ITEM_OPTIONS {
-        item_properties.insert(key.into(), json!({"$ref": format!("#/properties/{key}")}));
-    }
+    let properties = &input["properties"];
+    let item_properties: Map<_, _> = std::iter::once(("url", &properties["urls"]["items"]))
+        .chain(
+            BATCH_ITEM_OPTIONS
+                .iter()
+                .map(|&key| (key, &properties[key])),
+        )
+        .map(|(key, schema)| {
+            let mut property = schema
+                .as_object()
+                .expect("property schema is an object")
+                .clone();
+            property.remove("description");
+            (key.into(), Value::Object(property))
+        })
+        .collect();
     input["properties"]["requests"] = json!({
         "type": "array", "minItems": 1, "maxItems": MAX_MCP_BATCH_URLS,
         "description": "Public per-URL batch",
@@ -517,7 +537,7 @@ fn extract_input() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "content": { "type": "string", "maxLength": MAX_MCP_INLINE_EXTRACT_BYTES, "description": "Text or artifact_path (1.5 MiB)" },
+            "content": { "type": "string", "description": "Text or artifact_path (1.5 MiB UTF-8 byte ceiling)" },
             "artifact_path": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Within state_dir/artifacts" },
             "url": http_url("Offline base without userinfo"),
             "content_type": { "type": "string", "description": "MIME hint" },
@@ -552,10 +572,10 @@ fn extract_input() -> Value {
             "resource_kinds": resource_kinds_schema(),
             "outline": { "type": "boolean", "description": "Markdown outline" },
             "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "Bytes (262144 max/default, focus 16000)" },
+            "max_bytes": { "type": "integer", "minimum": 1, "description": "262144 bytes, focus 16000" },
             "no_images": { "type": "boolean", "description": "Default false" },
             "no_links": { "type": "boolean", "description": "Default false" },
-            "metadata_only": { "type": "boolean", "description": "Body omitted if true" }
+            "metadata_only": { "type": "boolean", "description": "Omit body" }
         }
     })
 }

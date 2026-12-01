@@ -8,7 +8,7 @@
 # clears LD_LIBRARY_PATH / DYLD_* variables, audits binary linkage/rpath (and optional
 # Linux GLIBC symbol ceiling), verifies `cronet_enabled: true`, exercises local HTTP HTML +
 # env-scrubbed PDF worker extraction (both direct and daemon-backed), verifies
-# `pleb skill install`, and checks `pleb mcp`.
+# `pleb skill install`, and checks offline `pleb schema` and negotiated `pleb mcp` results.
 
 set -euo pipefail
 
@@ -372,24 +372,39 @@ assert "RELEASE-SMOKE-HTML-PASSAGE-OK" in doc.get("content", ""), f"missing daem
 PY
 "$PLEB_BIN" daemon stop >/dev/null
 
-echo "[6/6] Verifying pleb mcp JSON-RPC initialize + tools/list..."
+echo "[6/6] Verifying offline schema and negotiated MCP results..."
+touch "$WORK_DIR/blocker"
+SCHEMA_OUT="$(PLEB_HOME="$WORK_DIR/blocker/state" "$PLEB_BIN" schema fetch)"
+python3 - "$SCHEMA_OUT" <<'PY'
+import json, sys
+schema = json.loads(sys.argv[1])
+assert "mcp_structured" in schema["outputs"], schema
+PY
+
 MCP_OUT="$(
-    printf '%s\n%s\n' \
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
+    printf '%s\n' \
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
     | "$PLEB_BIN" mcp
 )"
 python3 - "$MCP_OUT" "$EXPECTED_VERSION" <<'PY'
 import json, sys
 lines = [json.loads(line) for line in sys.argv[1].splitlines() if line.strip()]
 expected_ver = sys.argv[2]
-assert len(lines) == 2, f"expected 2 JSON-RPC responses, got {len(lines)}: {lines}"
+assert len(lines) == 3, f"expected 3 JSON-RPC responses, got {len(lines)}: {lines}"
 init_res = lines[0]["result"]
+assert init_res["protocolVersion"] == "2025-06-18", init_res
 assert init_res["serverInfo"]["name"] == "pleb", init_res
 assert init_res["serverInfo"]["version"] == expected_ver, init_res
-tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
-for required in ("pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_status"):
-    assert required in tool_names, f"missing MCP tool {required} in {tool_names}"
+tools = lines[1]["result"]["tools"]
+tool_names = {tool["name"] for tool in tools}
+assert tool_names == {"pleb_fetch", "pleb_search", "pleb_crawl", "pleb_map", "pleb_extract", "pleb_status"}, tool_names
+catalog_bytes = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+assert catalog_bytes < 8192, f"MCP tool catalog is {catalog_bytes} bytes"
+extract = lines[2]["result"]
+assert extract["structuredContent"]["content_outcome"] == "complete", extract
+assert extract["content"][0]["text"].strip(), extract
 PY
 
 echo "PASS: ${ARCHIVE_NAME} passed all release smoke checks."

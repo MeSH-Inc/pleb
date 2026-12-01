@@ -472,7 +472,7 @@ During its single `O(N)` DOM pass, `pleb fetch` indexes linked non-prose resourc
 
 ### Selective and Direct Staging
 
-- `--stage-resources <IDS>`: Comma-separated deterministic resource IDs (for example `r_a1b2c3d4,r_5e6f7a8b`) or exact resource URLs from a page's indexed resources to selectively stage or inline.
+- For `--stage-resources <IDS>`, copy resource IDs from the current page’s manifest or cue and pass them as a comma-separated list (for example `r_01ab23cd,r_45ef6789`). Exact resource URLs are also accepted.
 - `--stage`: Directly downloads and stages a single binary/document URL into `<state_dir>/artifacts/`, printing its local path (or JSON metadata with `--json`). Conflicts with `--output`, `--metadata-only`, `--jsonl`, `--format raw`, and batch mode.
 - `--referer <URL>`: Supplies a parent page URL to compute `strict-origin-when-cross-origin` `Referer` and `Sec-Fetch-Site` (`same-origin`, `same-site`, `cross-site`) headers on direct asset fetches.
 
@@ -856,7 +856,7 @@ Multi-URL and `stdin` (`-`) fetches emit an array (`--json`) or newline-delimite
 
 | Field | Type | Notes |
 | :--- | :--- | :--- |
-| `identifier` | `string` | Stable per-page resource ID (e.g., `r1`, `r2`) |
+| `identifier` | `string` | Stable per-page resource ID (e.g., `r_01ab23cd`, `r_45ef6789`) |
 | `kind` | `string` | `diagram`, `image`, `transcript`, `document`, `dataset`, or `schema` |
 | `url` | `string` | Resolved resource URL |
 | `salience` | `string` | `high` or `medium` |

@@ -10,9 +10,9 @@ use tokio::process::Command;
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-fn hermetic_dir(tag: &str) -> std::path::PathBuf {
+fn hermetic_dir() -> std::path::PathBuf {
     let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{tag}-{seq}", std::process::id()));
+    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
@@ -129,7 +129,7 @@ async fn send_rpc<W: AsyncWriteExt + Unpin, R: tokio::io::AsyncBufRead + Unpin>(
 #[tokio::test]
 async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     let base = spawn_mcp_test_origin().await;
-    let state_dir = hermetic_dir("mcp-io");
+    let state_dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -482,7 +482,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
             "jsonrpc": "2.0",
             "id": 10,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18" }
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
         }),
     )
     .await;
@@ -517,7 +517,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
 
 #[tokio::test]
 async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
-    let dir = hermetic_dir("mcp-wave14");
+    let dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.clone(),
@@ -675,7 +675,7 @@ async fn wave14_mcp_batch_preflight_and_offline_multi_projection() {
 
 #[tokio::test]
 async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
-    let dir = hermetic_dir("mcp-extract-cues");
+    let dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.clone(),
@@ -782,7 +782,7 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
 #[tokio::test]
 async fn mcp_single_fetch_defaults_to_document_byte_budget() {
     let base = spawn_mcp_test_origin().await;
-    let state_dir = hermetic_dir("mcp-budget");
+    let state_dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -840,7 +840,7 @@ async fn mcp_single_fetch_defaults_to_document_byte_budget() {
 async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     use std::os::unix::fs::PermissionsExt;
 
-    let work = hermetic_dir("setup");
+    let work = hermetic_dir();
     let fake_home = work.join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
     let state_dir = work.join("state");
@@ -1034,7 +1034,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
 #[tokio::test]
 async fn setup_installs_codex_skill_under_codex_home() {
     for target in ["codex", "all"] {
-        let work = hermetic_dir("setup-codex");
+        let work = hermetic_dir();
         let home = work.join("home");
         std::fs::create_dir(&home).unwrap();
         let codex_home = work.join("codex");
@@ -1068,7 +1068,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let work = hermetic_dir("hooks");
+    let work = hermetic_dir();
     let fake_home = work.join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
     let state_dir = work.join("state");
@@ -1387,7 +1387,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
         }
     });
 
-    let state_dir = hermetic_dir("mcp-parity");
+    let state_dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -1420,7 +1420,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26" }
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
         }),
     )
     .await;
@@ -1658,7 +1658,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         }
     });
 
-    let state_dir = hermetic_dir("mcp-m7");
+    let state_dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -1691,7 +1691,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26" }
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} }
         }),
     )
     .await;
@@ -1740,7 +1740,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
     }
 
     // 3. Also reject non-page browser CDP URL when no_navigate is true.
-    let bad_cdp_dir = hermetic_dir("mcp-bad-cdp");
+    let bad_cdp_dir = hermetic_dir();
     let bad_ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: bad_cdp_dir.clone(),
@@ -1767,7 +1767,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         let _ = send_rpc(
             &mut bw,
             &mut br,
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }),
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"} } }),
         )
         .await;
         let browser_err = send_rpc(
@@ -1874,7 +1874,7 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
 
 #[tokio::test]
 async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
-    let dir = hermetic_dir("mcp_m8_val");
+    let dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: dir.clone(),
@@ -1967,7 +1967,7 @@ async fn mcp_pleb_fetch_exposes_reveal_and_scroll_and_enforces_validation() {
 async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let state_dir = hermetic_dir("mcp-exploration");
+    let state_dir = hermetic_dir();
     for allow_local in [false, true] {
         let context = Arc::new(
             RuntimeContext::new(RuntimeConfig {
@@ -2036,7 +2036,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
 
 #[tokio::test]
 async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
-    let state_dir = hermetic_dir("mcp-protocol");
+    let state_dir = hermetic_dir();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
             state_dir: state_dir.clone(),
@@ -2064,7 +2064,7 @@ async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
                 &mut reader,
                 &json!({
                     "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"protocolVersion": requested},
+                    "params": {"protocolVersion": requested, "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
                 }),
             )
             .await;
