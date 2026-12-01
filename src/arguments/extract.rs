@@ -16,13 +16,13 @@ pub struct ExtractDocumentArguments {
     /// Delivered format.
     #[arg(long, value_enum, default_value_t)]
     pub format: DocumentFormat,
-    /// Resource descriptor listing.
+    /// Resource listing.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourceListing,
-    /// Start byte, from `Next-Offset`.
+    /// Start byte from `Next-Offset`.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
-    /// Origin URL for links; never fetched.
+    /// Base URL; never fetched.
     ///
     /// Resolves relative links and supplies the base href fallback and metadata; relative
     /// links stay unexpanded without it.

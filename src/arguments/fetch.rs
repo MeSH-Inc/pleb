@@ -17,19 +17,22 @@ use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct FetchDocumentArguments {
-    /// Delivered format; `axtree` requires CDP.
+    /// Output format.
+    ///
+    /// `axtree` returns the accessibility tree and requires CDP.
     #[arg(long, value_enum, default_value_t)]
     pub format: OutputFormat,
-    /// Linked resource policy.
+    /// Resource policy.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourcePolicy,
-    /// Start byte, from `Next-Offset`.
+    /// Start byte from `Next-Offset`.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
-    /// Read the loaded loopback CDP tab without navigating.
+    /// Read the CDP tab in place.
     ///
-    /// Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL
-    /// only asserts the expected origin.
+    /// Never navigates or mutates the page. Requires `render` `cdp` and a
+    /// `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected
+    /// origin.
     #[arg(long)]
     pub no_navigate: bool,
 }
@@ -41,7 +44,7 @@ pub struct AcquisitionArguments {
     /// Transport.
     #[arg(long, value_enum, default_value_t)]
     pub render: RenderMode,
-    /// Representation selection.
+    /// Source selection.
     ///
     /// `negotiate` requests structured sources; `literal` disables host rewrites, forge
     /// raw-source rewrites and negotiation.
@@ -50,13 +53,17 @@ pub struct AcquisitionArguments {
     /// robots.txt policy.
     #[arg(long, value_enum, default_value_t = AcquisitionArguments::default().robots)]
     pub robots: RobotsPolicy,
-    /// Bypass the page cache.
+    /// Skip the page cache.
     #[arg(long)]
     pub no_cache: bool,
-    /// Required SHA-256 of the acquired bytes.
+    /// Expected SHA-256.
+    ///
+    /// A different digest of the acquired representation fails with `digest_mismatch`.
     #[arg(long = "expect-sha256", value_name = "SHA256")]
     pub expected_sha256: Option<Sha256Digest>,
-    /// Resource IDs or URLs to stage or inline.
+    /// Resources to stage.
+    ///
+    /// Copy IDs from the page's resource manifest or cue; small text resources are inlined.
     #[arg(long, value_delimiter = ',', value_name = "ID")]
     pub stage_resources: Vec<NonblankString>,
 }
@@ -78,7 +85,7 @@ impl Default for AcquisitionArguments {
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct BrowserActionArguments {
-    /// Viewport scroll steps.
+    /// Scroll steps.
     #[arg(long, default_value_t)]
     pub scroll: ScrollSteps,
     /// CSS selector to await.
@@ -266,9 +273,9 @@ impl FetchArguments {
 /// Target and digest of one MCP `requests` item.
 #[derive(Deserialize, JsonSchema, Clone, Debug, PartialEq, Eq)]
 pub struct BatchItemTarget {
-    /// Public HTTP(S) URL without userinfo.
+    /// Public HTTP(S) URL.
     pub url: HttpUrl,
-    /// Required SHA-256 of the acquired bytes.
+    /// Expected SHA-256.
     #[serde(default)]
     pub expected_sha256: Option<Sha256Digest>,
 }

@@ -648,9 +648,13 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
     )
     .await;
     let tool_list = response["result"]["tools"].as_array().unwrap();
-    for name in ["pleb_fetch", "pleb_extract"] {
-        let tool = tool_list.iter().find(|tool| tool["name"] == name).unwrap();
-        let description = tool["inputSchema"]["properties"]["max_bytes"]["description"]
+    for (name, operation) in [
+        ("pleb_fetch", pleb::schema::SchemaOperation::Fetch),
+        ("pleb_extract", pleb::schema::SchemaOperation::Extract),
+    ] {
+        assert!(tool_list.iter().any(|tool| tool["name"] == name));
+        let catalog = pleb::schema::contract_catalog(operation);
+        let description = catalog["mcp_input"]["properties"]["max_bytes"]["description"]
             .as_str()
             .unwrap();
         assert!(
@@ -1640,10 +1644,11 @@ async fn mcp_fetch_supports_expand_no_navigate_optional_url_and_ui_gated_headers
         json!(["none", "tabs", "disclosures", "all"])
     );
     assert_eq!(fetch_schema["properties"]["no_navigate"]["type"], "boolean");
-    let req = fetch_schema["required"].as_array().unwrap();
     assert!(
-        !req.iter().any(|v| v == "url"),
-        "url should be optional in pleb_fetch schema, got {req:?}"
+        fetch_schema
+            .get("required")
+            .is_none_or(|required| !required.as_array().unwrap().contains(&json!("url"))),
+        "url should be optional in pleb_fetch schema, got {fetch_schema}"
     );
 
     // 2. Rejections returning JSON-RPC -32602.

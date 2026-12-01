@@ -5,15 +5,15 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
+use crate::arguments::{catalog_input_schema, tool_input_schema, HTTP_URL_PATTERN};
 use crate::crawl::{MAX_CRAWL_DEPTH, MAX_CRAWL_PAGES, MAX_MAP_URLS, MAX_TRAVERSAL_ATTEMPTS};
 use crate::extract::{ResourceKind, MAX_SECTION_SELECTORS};
-use crate::fetch::MAX_SCROLL_STEPS;
+use crate::mcp::{ExtractToolArguments, FetchToolArguments};
 use crate::search::MAX_SEARCH_LIMIT;
 
 pub const CONTRACT_VERSION: u32 = 1;
 const DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 const DEFINITION_PREFIX: &str = "#/$defs/";
-const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
 
 pub const MAX_MCP_BATCH_URLS: usize = 10;
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
@@ -182,8 +182,8 @@ fn standalone_schema(mut body: Value, all_defs: &Value) -> Value {
 /// Shared property schemas for the MCP tool list and the standalone catalog.
 pub(crate) fn mcp_input_schema(operation: SchemaOperation) -> Value {
     match operation {
-        SchemaOperation::Fetch => fetch_input(),
-        SchemaOperation::Extract => extract_input(),
+        SchemaOperation::Fetch => tool_input_schema::<FetchToolArguments>(),
+        SchemaOperation::Extract => tool_input_schema::<ExtractToolArguments>(),
         SchemaOperation::Search => search_input(),
         SchemaOperation::Crawl => crawl_input(),
         SchemaOperation::Map => map_input(),
@@ -216,17 +216,17 @@ pub(crate) fn mcp_input_property_key_table(
     })
 }
 
+/// Catalog input of `operation`: generated properties plus the cross-field conditionals
+/// that `validate()` enforces.
 fn canonical_input(operation: SchemaOperation) -> Value {
-    let mut input = mcp_input_schema(operation);
+    let mut input = match operation {
+        SchemaOperation::Fetch => catalog_input_schema::<FetchToolArguments>(),
+        SchemaOperation::Extract => catalog_input_schema::<ExtractToolArguments>(),
+        _ => mcp_input_schema(operation),
+    };
     input["additionalProperties"] = json!(false);
     match operation {
         SchemaOperation::Fetch => {
-            input["properties"]["requests"]["items"]["properties"]["url"] =
-                input["properties"]["urls"]["items"].clone();
-            for key in BatchItemArguments::override_names() {
-                let property = input["properties"][&key].clone();
-                input["properties"]["requests"]["items"]["properties"][key] = property;
-            }
             input["properties"]["requests"]["items"]["allOf"] = json!(projection_constraints());
             input["oneOf"] = json!([
                 {
@@ -313,6 +313,10 @@ fn when(name: &str, test: Value) -> Value {
     json!({"required": [name], "properties": {name: test}})
 }
 
+fn resource_kind_schema() -> Value {
+    json!({"enum": ResourceKind::value_variants().iter().map(|kind| kind.as_str()).collect::<Vec<_>>()})
+}
+
 fn nonblank_string() -> Value {
     json!({"type": "string", "minLength": 1, "pattern": r"\S"})
 }
@@ -347,136 +351,6 @@ fn projection_constraints() -> Vec<Value> {
             "then": {"properties": {"format": {"const": "markdown"}}}
         }),
     ]
-}
-
-fn resource_kind_schema() -> Value {
-    json!({"enum": ResourceKind::value_variants().iter().map(|kind| kind.as_str()).collect::<Vec<_>>()})
-}
-
-fn resource_kinds_schema() -> Value {
-    json!({
-        "type": "array", "minItems": 1, "maxItems": ResourceKind::value_variants().len(),
-        "items": resource_kind_schema(),
-        "description": "Kind filter"
-    })
-}
-
-fn sections_schema() -> Value {
-    json!({
-        "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
-        "items": nonblank_string(),
-        "description": "Union (2+ bars offset)"
-    })
-}
-
-fn fetch_input() -> Value {
-    let mut input = json!({
-        "type": "object",
-        "required": [],
-        "properties": {
-            "url": http_url("HTTP(S) URL"),
-            "urls": {
-                "type": "array",
-                "items": http_url("Public HTTP(S), no userinfo"),
-                "minItems": 1,
-                "maxItems": MAX_MCP_BATCH_URLS,
-                "description": "Public URL list"
-            },
-            "format": {
-                "type": "string",
-                "enum": ["markdown", "html", "text", "axtree"],
-                "description": "Markdown default (CDP axtree)"
-            },
-            "scope": {
-                "type": "string",
-                "enum": ["clean", "article", "full"],
-                "description": "Default clean"
-            },
-            "reveal": {
-                "type": "string",
-                "enum": ["none", "tabs", "disclosures", "all"],
-                "description": "Reveal (default none)"
-            },
-            "scroll": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": MAX_SCROLL_STEPS,
-                "description": "Steps (default 0)"
-            },
-            "render": {
-                "type": "string",
-                "enum": ["auto", "cef", "cdp", "cronet"],
-                "description": "Default auto"
-            },
-            "no_navigate": {
-                "type": "boolean",
-                "description": "Read-only loopback CDP"
-            },
-            "source": {
-                "type": "string",
-                "enum": ["auto", "negotiate", "none"],
-                "description": "Default auto"
-            },
-            "resources": {
-                "type": "string",
-                "enum": ["none", "manifest", "transcripts", "diagrams", "all"],
-                "description": "Default none"
-            },
-            "stage_resources": {
-                "type": "array",
-                "items": nonblank_string(),
-                "description": "IDs or URLs"
-            },
-            "focus": { "type": "string", "description": "BM25 query" },
-            "sections": sections_schema(),
-            "resource_kinds": resource_kinds_schema(),
-            "expected_sha256": {
-                "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$",
-                "description": "Source SHA-256"
-            },
-            "outline": { "type": "boolean", "description": "Markdown outline" },
-            "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "262144 bytes, focus 16000" },
-            "no_images": { "type": "boolean", "description": "Default false" },
-            "no_links": { "type": "boolean", "description": "Default false" },
-            "no_cache": { "type": "boolean", "description": "Default false" },
-            "metadata_only": { "type": "boolean", "description": "Omit body" },
-            "tools": {
-                "type": "string",
-                "enum": ["none", "manifest"],
-                "description": "WebMCP (none default)"
-            },
-            "wait_for_selector": { "type": "string", "description": "CSS selector" },
-            "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default ignore" }
-        }
-    });
-    let properties = &input["properties"];
-    let item_properties: Map<_, _> =
-        std::iter::once(("url".to_owned(), &properties["urls"]["items"]))
-            .chain(BatchItemArguments::override_names().into_iter().map(|key| {
-                let schema = &properties[&key];
-                (key, schema)
-            }))
-            .map(|(key, schema)| {
-                let mut property = schema
-                    .as_object()
-                    .expect("property schema is an object")
-                    .clone();
-                property.remove("description");
-                (key, Value::Object(property))
-            })
-            .collect();
-    input["properties"]["requests"] = json!({
-        "type": "array", "minItems": 1, "maxItems": MAX_MCP_BATCH_URLS,
-        "description": "Public per-URL batch",
-        "items": {
-            "type": "object",
-            "required": ["url"],
-            "additionalProperties": false,
-            "properties": item_properties,
-        }
-    });
-    input
 }
 
 fn search_input() -> Value {
@@ -529,52 +403,6 @@ fn map_input() -> Value {
             "robots": { "type": "string", "enum": ["respect", "ignore"], "description": "Default respect" }
         },
         "required": ["url"]
-    })
-}
-
-fn extract_input() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "content": { "type": "string", "description": format!("Text or artifact_path ({} MiB UTF-8 byte ceiling)", MAX_MCP_INLINE_EXTRACT_BYTES as f64 / (1024.0 * 1024.0)) },
-            "artifact_path": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Within state_dir/artifacts" },
-            "url": http_url("Offline base without userinfo"),
-            "content_type": { "type": "string", "description": "MIME hint" },
-            "format": {
-                "type": "string",
-                "enum": ["markdown", "text", "html"],
-                "description": "Default markdown"
-            },
-            "scope": {
-                "type": "string",
-                "enum": ["clean", "article", "full"],
-                "description": "Default clean"
-            },
-            "reveal": {
-                "type": "string",
-                "enum": ["none", "tabs", "disclosures", "all"],
-                "description": "Reveal (default none)"
-            },
-            "resources": {
-                "type": "string",
-                "enum": ["none", "manifest"],
-                "description": "Default none"
-            },
-            "tools": {
-                "type": "string",
-                "enum": ["none", "manifest"],
-                "description": "WebMCP (none default)"
-            },
-            "focus": { "type": "string", "description": "BM25 query" },
-            "sections": sections_schema(),
-            "resource_kinds": resource_kinds_schema(),
-            "outline": { "type": "boolean", "description": "Markdown outline" },
-            "offset": { "type": "integer", "minimum": 0, "description": "Next-Offset" },
-            "max_bytes": { "type": "integer", "minimum": 1, "description": "262144 bytes, focus 16000" },
-            "no_images": { "type": "boolean", "description": "Default false" },
-            "no_links": { "type": "boolean", "description": "Default false" },
-            "metadata_only": { "type": "boolean", "description": "Omit body" }
-        }
     })
 }
 

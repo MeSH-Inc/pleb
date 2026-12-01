@@ -202,8 +202,13 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
             return false;
         }
     }
-    if let Some(kind) = schema["type"].as_str() {
-        let matches = match kind {
+    let kinds = match &schema["type"] {
+        Value::String(kind) => vec![kind.as_str()],
+        Value::Array(kinds) => kinds.iter().map(|kind| kind.as_str().unwrap()).collect(),
+        _ => Vec::new(),
+    };
+    if !kinds.is_empty()
+        && !kinds.iter().any(|kind| match *kind {
             "object" => value.is_object(),
             "array" => value.is_array(),
             "string" => value.is_string(),
@@ -211,10 +216,9 @@ fn accepts(root: &Value, schema: &Value, value: &Value) -> bool {
             "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
             "null" => value.is_null(),
             other => panic!("unimplemented type {other}"),
-        };
-        if !matches {
-            return false;
-        }
+        })
+    {
+        return false;
     }
     if schema
         .get("const")
@@ -322,6 +326,7 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"requests": [{"url": URL}], "no_navigate": false}),
             json!({"url": URL, "max_bytes": 500_000, "outline": false, "focus": "query", "offset": 0}),
             json!({"url": URL, "sections": ["Intro", "Install"], "resource_kinds": ["image"], "expected_sha256": "A".repeat(64)}),
+            json!({"url": URL, "sections": []}),
             json!({"resources": "manifest", "requests": [
                 {"url": URL, "outline": true},
                 {"url": FINAL_URL, "sections": ["Intro", "Install"], "metadata_only": true, "resource_kinds": ["diagram"], "expected_sha256": "a".repeat(64)}
@@ -359,7 +364,6 @@ fn every_mcp_input_entry_accepts_and_rejects_canonical_arguments() {
             json!({"requests": [{"url": URL, "resource_kinds": ["video"]}]}),
             json!({"url": URL, "format": "html", "sections": [" "]}),
             json!({"url": URL, "sections": "Intro"}),
-            json!({"url": URL, "sections": []}),
             json!({"url": URL, "sections": vec!["Intro"; 17]}),
             json!({"url": URL, "section": "Install"}),
             json!({"url": URL, "sections": ["Intro", "Install"], "offset": 1}),
@@ -1032,6 +1036,77 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     }
 }
 
+/// Asserts that `listed` is `catalog` with only unconstraining members removed: descriptions
+/// cut to their first paragraph and kept on top-level parameters only, `null`/`false`/empty
+/// defaults, integer `format` annotations, the `null` member of optional types, `oneOf`
+/// string constants spelled as a plain `enum`, and the catalog-only `allOf` conditionals.
+fn assert_compacted(listed: &Value, catalog: &Value, top_level: bool, path: &str) {
+    match (listed, catalog) {
+        (Value::Object(listed), Value::Object(catalog)) => {
+            let variants = catalog
+                .get("oneOf")
+                .and_then(Value::as_array)
+                .map(|variants| {
+                    variants
+                        .iter()
+                        .map(|variant| variant["const"].clone())
+                        .collect::<Vec<_>>()
+                });
+            for (key, value) in listed {
+                match key.as_str() {
+                    "description" => {
+                        assert!(top_level, "{path}: nested description");
+                        let full = catalog[key].as_str().unwrap();
+                        assert_eq!(
+                            value.as_str().unwrap(),
+                            full.split("\n\n").next().unwrap(),
+                            "{path}"
+                        );
+                    }
+                    "type" if catalog.get("type") != Some(value) => {
+                        let nullable = json!([value, "null"]);
+                        assert!(
+                            catalog.get("type") == Some(&nullable)
+                                || (variants.is_some() && value == "string"),
+                            "{path}: type"
+                        );
+                    }
+                    "enum" if catalog.get("enum").is_none() => {
+                        assert_eq!(Some(value.as_array().unwrap()), variants.as_ref(), "{path}");
+                    }
+                    _ => assert_compacted(
+                        value,
+                        catalog.get(key).unwrap_or(&Value::Null),
+                        false,
+                        &format!("{path}.{key}"),
+                    ),
+                }
+            }
+            for (key, value) in catalog {
+                if listed.contains_key(key) {
+                    continue;
+                }
+                let removable = match key.as_str() {
+                    "description" => !top_level,
+                    "default" => value.is_null() || *value == json!(false) || *value == json!([]),
+                    "format" => value.as_str().is_some_and(|format| format.contains("int")),
+                    "oneOf" => listed.contains_key("enum"),
+                    "allOf" => true,
+                    _ => false,
+                };
+                assert!(removable, "{path}: listed schema drops '{key}'");
+            }
+        }
+        (Value::Array(listed), Value::Array(catalog)) => {
+            assert_eq!(listed.len(), catalog.len(), "{path}");
+            for (index, (listed, catalog)) in listed.iter().zip(catalog).enumerate() {
+                assert_compacted(listed, catalog, false, &format!("{path}[{index}]"));
+            }
+        }
+        _ => assert_eq!(listed, catalog, "{path}"),
+    }
+}
+
 #[test]
 fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let catalog = schema_catalog();
@@ -1039,7 +1114,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let responses = mcp_responses(state.path());
     let catalog_json = serde_json::to_string(&responses[0]["result"]["tools"]).unwrap();
     let catalog_bytes = catalog_json.len();
-    assert!(catalog_bytes < 8192, "catalog is {catalog_bytes} bytes");
+    assert!(catalog_bytes <= 8186, "catalog is {catalog_bytes} bytes");
     assert!(!catalog_json.contains("#/properties/"));
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), OPERATIONS.len());
@@ -1052,27 +1127,36 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             .unwrap();
         assert!(tool.get("outputSchema").is_none(), "{name}");
         let listed = &tool["inputSchema"];
-        let mut properties = listed["properties"].clone();
+        let properties = &listed["properties"];
         if name == "extract" {
             assert!(properties["content"].get("maxLength").is_none());
             assert_eq!(
                 properties["content"]["description"],
-                "Text or artifact_path (1.5 MiB UTF-8 byte ceiling)"
+                "Inline text, at most 1.5 MiB."
+            );
+        }
+        let canonical_properties = &input["properties"];
+        assert!(
+            properties
+                .as_object()
+                .unwrap()
+                .keys()
+                .eq(canonical_properties.as_object().unwrap().keys()),
+            "{name}"
+        );
+        for (key, schema) in properties.as_object().unwrap() {
+            assert_compacted(
+                schema,
+                &canonical_properties[key],
+                true,
+                &format!("{name}.{key}"),
             );
         }
         if name == "fetch" {
-            let items = &mut properties["requests"]["items"];
-            assert_eq!(items["additionalProperties"], false);
-            let canonical = &input["properties"]["requests"]["items"];
-            for (key, schema) in items["properties"].as_object_mut().unwrap() {
-                let mut canonical = canonical["properties"][key].clone();
-                let description = canonical.as_object_mut().unwrap().remove("description");
-                assert_eq!(*schema, canonical, "{key}");
-                if let Some(description) = description {
-                    schema["description"] = description;
-                }
-            }
-            items["allOf"] = canonical["allOf"].clone();
+            assert_eq!(
+                properties["requests"]["items"]["additionalProperties"],
+                false
+            );
             for request in [
                 json!({"url": URL, "max_bytes": 1, "sections": ["Manual"],
                     "metadata_only": true, "expected_sha256": "0".repeat(64), "resource_kinds": ["diagram"]}),
@@ -1102,7 +1186,6 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 assert!(!accepts(input, input, &invalid), "{key}");
             }
         }
-        assert_eq!(properties, input["properties"], "{name}");
         for (parameter, schema) in properties.as_object().unwrap() {
             assert!(
                 schema["description"]

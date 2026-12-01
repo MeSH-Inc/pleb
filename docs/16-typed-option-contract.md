@@ -342,7 +342,7 @@ Leaf groups, composites, `ValidationContext` and the `validate()` bodies land wi
 - **Parsing.** CLI `fetch`/`extract` and MCP `pleb_fetch`/`pleb_extract` parse into composites. `FetchArguments::validate` and `ExtractArguments::validate` own all shared rules, and the imperative duplicates in `main.rs` and `mcp.rs` are deleted.
 - **Batch.** `BatchItemArguments` replaces `parse_batch_request` and `apply_fetch_projection`. The batch-option lists are derived from groups. With `requests`, top-level `offset` stays excluded too, because a shared offset could break an item's own selection rules. `max_chars_per_url` is deleted and per-item `max_bytes` budgets apply. MCP `stage_resources` accepts arrays only.
 - **Reveal.** Replaces `ExtractOptions.expand` with `reveal: RevealPolicy`, deletes `--expand` and `ExpandPolicy`, and implements the reveal mechanism (Section 4.6): static `disclosures` rescue, public-batch static `reveal`, passive-attach static `reveal`, and cronet static `reveal`. Updates the UI-gate cue wording.
-- **Schemas.** `tools/list` and `pleb schema` inputs for `pleb_fetch` and `pleb_extract` become generated. `canonical_input` conditionals are rewritten for fetch and extract.
+- **Schemas.** `tools/list` and `pleb schema` inputs for `pleb_fetch` and `pleb_extract` become generated. `canonical_input` conditionals are rewritten for fetch and extract. To fit the `8,186`-byte gate, compaction also drops descriptions below top-level parameters (array items and `requests` item properties) and spells documented enum variants as a plain `enum`.
 
 ### Wave 3 — Search, Crawl, Map, and Network Scoping
 

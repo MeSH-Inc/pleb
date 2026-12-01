@@ -352,7 +352,8 @@ pub fn catalog_input_schema<T: JsonSchema>() -> Value {
     schema
 }
 
-/// Compact input schema for `tools/list`.
+/// Compact input schema for `tools/list`: first-paragraph descriptions on top-level
+/// parameters only, and no members that leave input unconstrained.
 pub fn tool_input_schema<T: JsonSchema>() -> Value {
     let mut schema = catalog_input_schema::<T>();
     schema
@@ -360,7 +361,29 @@ pub fn tool_input_schema<T: JsonSchema>() -> Value {
         .expect("input schema is an object")
         .remove("description");
     compact_schema(&mut schema);
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        for property in properties.values_mut() {
+            for (key, member) in property.as_object_mut().into_iter().flatten() {
+                if key != "description" {
+                    remove_descriptions(member);
+                }
+            }
+        }
+    }
     schema
+}
+
+/// Removes descriptions below a parameter, such as those of array items and of `requests`
+/// item properties, which restate top-level parameters.
+fn remove_descriptions(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            object.remove("description");
+            object.values_mut().for_each(remove_descriptions);
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_descriptions),
+        _ => {}
+    }
 }
 
 /// Drops members that cost catalog bytes without constraining input: integer `format`

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{ArgumentError, ByteCount, NonblankString, Parameter};
 use crate::extract::{
     ExtractOptions, ExtractionScope, OutputFormat, ResourceKind, RevealPolicy,
-    MAX_SECTION_SELECTORS,
+    MAX_SECTION_SELECTORS, RESOURCE_KIND_COUNT,
 };
 use crate::policy::ToolPolicy;
 
@@ -17,19 +17,19 @@ pub struct TextArguments {
     /// Extraction scope.
     #[arg(long, value_enum, default_value_t)]
     pub scope: ExtractionScope,
-    /// Hidden panels to reveal.
+    /// Panels to reveal.
     ///
     /// Browser renders click matching controls before capture; every path then rescues
     /// matching panels already present in the DOM.
     #[arg(long, value_enum, default_value_t)]
     pub reveal: RevealPolicy,
-    /// WebMCP tool manifest.
+    /// WebMCP manifest.
     #[arg(long, value_enum, default_value_t)]
     pub tools: ToolPolicy,
-    /// Strip images from Markdown.
+    /// Drop Markdown images.
     #[arg(long)]
     pub no_images: bool,
-    /// Unwrap links in Markdown.
+    /// Unwrap Markdown links.
     #[arg(long)]
     pub no_links: bool,
 }
@@ -44,26 +44,27 @@ pub struct SelectionArguments {
     /// `max_bytes` or a 16,000-byte budget.
     #[arg(long)]
     pub focus: Option<NonblankString>,
-    /// Markdown sections by heading.
+    /// Sections by heading.
     ///
     /// Each selector includes its subsections; several selectors return their union and
     /// exclude `offset`.
     #[arg(long = "section", value_name = "SELECTOR")]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,
-    /// Heading outline instead of the body.
+    /// Heading outline only.
     ///
-    /// Lists each heading with the size of its subtree.
+    /// Lists each heading with the size of its subtree instead of the body.
     #[arg(long)]
     pub outline: bool,
-    /// Content byte budget.
+    /// Byte budget.
     ///
-    /// MCP caps single documents at 262,144 bytes. MCP batch items default to 12,000 bytes
-    /// and share at most 120,000 bytes.
+    /// MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP
+    /// batch items default to 12000 bytes and share at most 120000 bytes.
     #[arg(long)]
     pub max_bytes: Option<ByteCount>,
     /// Resource kinds to keep.
     #[arg(long = "resource-kind", value_name = "KIND", value_enum)]
+    #[schemars(length(max = RESOURCE_KIND_COUNT))]
     pub resource_kinds: Vec<ResourceKind>,
     /// Omit the body.
     #[arg(long)]
@@ -73,6 +74,16 @@ pub struct SelectionArguments {
 impl SelectionArguments {
     /// Checks the projection rules against the delivered `format` and the start `offset`.
     pub(crate) fn validate(&self, format: OutputFormat, offset: u64) -> Result<(), ArgumentError> {
+        debug_assert_eq!(
+            <ResourceKind as clap::ValueEnum>::value_variants().len(),
+            RESOURCE_KIND_COUNT
+        );
+        if self.resource_kinds.len() > RESOURCE_KIND_COUNT {
+            return Err(ArgumentError::rule(
+                "{0} accepts at most 6 kinds",
+                [Parameter::named("resource_kinds")],
+            ));
+        }
         check_projection(
             format,
             self.focus.is_some(),
@@ -113,6 +124,7 @@ const _: () = assert!(
     MAX_SECTION_SELECTORS == 16,
     "update the selector-count message"
 );
+const _: () = assert!(RESOURCE_KIND_COUNT == 6, "update the kind-count message");
 
 /// Projection and slicing rules shared by every operation that delivers a document.
 pub(crate) fn check_projection(

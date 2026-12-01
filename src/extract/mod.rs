@@ -24,7 +24,7 @@ pub use focus::{
 pub use markdown::truncate_markdown;
 pub use resources::{
     format_resource_manifest_markdown, resource_identifier, ResourceDescriptor, ResourceKind,
-    ResourceSalience,
+    ResourceSalience, RESOURCE_KIND_COUNT,
 };
 pub use ui_gates::{
     format_ui_gates_cue, format_ui_gates_cue_with_details, reconcile_revealed_gates,

@@ -16,7 +16,8 @@ use crate::arguments::fetch::{
     public_batch_exclusions, BatchItemArguments, FetchArguments, FetchPlan,
 };
 use crate::arguments::{
-    parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString, Surface, ValidationContext,
+    catalog_input_schema, parse_group, remove_absent, ArgumentError, HttpUrl, NonblankString,
+    Surface, ValidationContext,
 };
 use crate::context::RuntimeContext;
 use crate::crawl::{
@@ -403,7 +404,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "pleb_fetch",
-            "description": "Fetch URLs (single local/public, batch public).",
+            "description": tool_description::<FetchToolArguments>(),
             "inputSchema": mcp_input_schema(SchemaOperation::Fetch)
         },
         {
@@ -423,7 +424,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "pleb_extract",
-            "description": "Extract inline text or staged PDFs offline.",
+            "description": tool_description::<ExtractToolArguments>(),
             "inputSchema": mcp_input_schema(SchemaOperation::Extract)
         },
         {
@@ -432,6 +433,18 @@ fn tool_definitions() -> Value {
             "inputSchema": mcp_input_schema(SchemaOperation::Status)
         }
     ])
+}
+
+/// First paragraph of the doc comment on a tool's argument type.
+fn tool_description<T: JsonSchema>() -> String {
+    let schema = catalog_input_schema::<T>();
+    let description = schema["description"]
+        .as_str()
+        .expect("tool argument types carry a doc comment");
+    description
+        .split_once("\n\n")
+        .map_or(description, |(summary, _)| summary)
+        .to_owned()
 }
 
 async fn call_tool(
@@ -470,16 +483,38 @@ async fn call_tool(
     }
 }
 
+/// Fetch URLs (single local/public, batch public).
+///
+/// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
+#[derive(JsonSchema)]
+pub struct FetchToolArguments {
+    #[schemars(flatten)]
+    pub target: FetchTargetArguments,
+    #[schemars(flatten)]
+    pub fetch: FetchArguments,
+}
+
+/// Extract inline text or staged PDFs offline.
+///
+/// Pass exactly one of `content` or `artifact_path`.
+#[derive(JsonSchema)]
+pub struct ExtractToolArguments {
+    #[schemars(flatten)]
+    pub input: ExtractInputArguments,
+    #[schemars(flatten)]
+    pub extract: ExtractArguments,
+}
+
 /// Target parameters of MCP `pleb_fetch`; exactly one is given unless `no_navigate` is set.
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default)]
 pub struct FetchTargetArguments {
     /// HTTP(S) URL.
     pub url: Option<HttpUrl>,
-    /// Public HTTP(S) URLs fetched as one batch.
+    /// Public URL batch.
     #[schemars(length(min = 1, max = MAX_MCP_BATCH_URLS))]
     pub urls: Vec<HttpUrl>,
-    /// Public URLs with per-item selection.
+    /// Per-URL public batch.
     #[schemars(with = "Vec<BatchItemArguments>", length(min = 1, max = MAX_MCP_BATCH_URLS))]
     pub requests: Vec<Value>,
 }
@@ -1225,9 +1260,9 @@ fn fit_mcp_batch_output(
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default)]
 pub struct ExtractInputArguments {
-    /// Inline text (1.5 MiB UTF-8 byte ceiling).
+    /// Inline text, at most 1.5 MiB.
     pub content: Option<String>,
-    /// Staged file within `<state_dir>/artifacts`.
+    /// File in `<state_dir>/artifacts`.
     pub artifact_path: Option<NonblankString>,
 }
 

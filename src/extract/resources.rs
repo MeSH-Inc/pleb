@@ -11,6 +11,9 @@ use super::dom::{
 };
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 
+/// Number of `ResourceKind` variants, the most a kind filter can list.
+pub const RESOURCE_KIND_COUNT: usize = 6;
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, schemars::JsonSchema,
 )]
