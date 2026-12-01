@@ -45,9 +45,9 @@ struct VariantSpec {
     name: String,
     #[serde(default = "default_format")]
     format: String,
-    #[serde(default = "default_mode")]
-    mode: String,
-    expand: Option<String>,
+    #[serde(default = "default_scope")]
+    scope: String,
+    reveal: Option<String>,
     section: Option<String>,
     focus: Option<String>,
     #[serde(default = "default_true")]
@@ -145,7 +145,7 @@ fn default_status() -> u16 {
 fn default_format() -> String {
     "markdown".to_string()
 }
-fn default_mode() -> String {
+fn default_scope() -> String {
     "clean".to_string()
 }
 fn default_true() -> bool {
@@ -469,12 +469,12 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             "html" => OutputFormat::Html,
             _ => OutputFormat::Markdown,
         };
-        let scope = match v.mode.as_str() {
+        let scope = match v.scope.as_str() {
             "article" => ExtractionScope::Article,
             "full" => ExtractionScope::Full,
             _ => ExtractionScope::Clean,
         };
-        let reveal = match v.expand.as_deref().unwrap_or("none") {
+        let reveal = match v.reveal.as_deref().unwrap_or("none") {
             "none" => RevealPolicy::None,
             "tabs" => RevealPolicy::Tabs,
             "disclosures" => RevealPolicy::Disclosures,
