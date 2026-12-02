@@ -456,26 +456,16 @@ pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+            let segments = v6.segments();
+            if segments[0] & 0xe000 != 0x2000 {
                 return true;
             }
-            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                return is_private_v4(v4);
-            }
-            match v6.segments() {
-                [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
-                    let octets = v6.octets();
-                    is_private_v4([octets[12], octets[13], octets[14], octets[15]].into())
-                }
+            match segments {
                 [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
                 | [0x2001, 3, ..]
                 | [0x2001, 4, 0x112, ..]
-                | [0x2001, 0x20..=0x3f, ..] => false,
-                [0x2001, 0..=0x1ff | 0xdb8, ..]
-                | [0x2002 | 0x5f00 | 0xfc00..=0xfdff | 0xfe80..=0xfeff, ..]
-                | [0x3fff, 0..=0x0fff, ..]
-                | [0x100, 0, 0, 0 | 1, ..]
-                | [0x64, 0xff9b, ..] => true,
+                | [0x2001, 0x30..=0x3f, ..] => false,
+                [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..] => true,
                 _ => false,
             }
         }

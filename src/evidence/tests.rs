@@ -1575,7 +1575,7 @@ fn evidence_search_replays_exact_unicode_match_ranges() {
 
     let state = StateDirectory::new();
     let (store, collection, _) = initialize(&state, 1);
-    let content = "# Manual\n\n東京都の資料\n\nİ: Straße, groẞ; CAFÉ; МОСКВА; api東京Client.\n";
+    let content = "# Manual\n\n東京都の資料\n\nİ: Straße, groẞ; CAFÉ; МОСКВА; api東京Client.\n\n## Isolated\n\n東";
     let mut spans = Vec::new();
     crate::extract::focus::for_each_term_span(content, |start, end, term| {
         if matches!(term.as_str(), "東京" | "i\u{307}" | "groß") {
@@ -1605,7 +1605,21 @@ fn evidence_search_replays_exact_unicode_match_ranges() {
     .unwrap();
     assert!(output.matches.is_empty());
 
+    let long_query = "東京湾の水";
+    assert_eq!(
+        crate::extract::focus::tokenize_query_terms(long_query),
+        ["東京", "京湾", "湾の", "の水"]
+    );
+    let output = search_snapshots(locked.manifest(), long_query, 5, None, &mut |id| {
+        locked.read_snapshot_and_projection(id, false)
+    })
+    .unwrap();
+    assert_eq!(output.matches.len(), 1);
+    assert!(output.matches[0].snippet.contains("東京"));
+
     for (query, expected) in [
+        ("api", "api"),
+        ("client", "Client"),
         ("東京", "東京"),
         ("東京都の", "東京都の"),
         ("İ", "İ"),

@@ -1,5 +1,7 @@
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use unicase::UniCase;
 use url::Url;
 
 use super::focus::{heading_boundaries, MarkdownBlocks, MarkdownLine};
@@ -226,25 +228,18 @@ fn first_markdown_h1(md: &str) -> Option<String> {
     let mut blocks = MarkdownBlocks::default();
     for line in before_title.lines() {
         let visible = match blocks.step(line) {
-            MarkdownLine::Text | MarkdownLine::HtmlStart => line,
-            MarkdownLine::Comment(comment) => {
-                let Some((false, before)) = comment.fragments().next() else {
-                    continue;
-                };
-                before
-            }
-            MarkdownLine::Html | MarkdownLine::Code => continue,
+            MarkdownLine::Text | MarkdownLine::Html => Cow::Borrowed(line),
+            MarkdownLine::Comment(comment) => Cow::Owned(comment.visible()),
+            MarkdownLine::RawHtml | MarkdownLine::Code => continue,
         };
-        let visible = inline_comment_start(visible).map_or(visible, |start| &visible[..start]);
-        if let Some(title) = extract_inline_html_h1(visible) {
+        if let Some(title) = extract_inline_html_h1(&visible) {
             return Some(title);
         }
     }
     markdown_title.map(|heading| {
         heading
             .label
-            .lines()
-            .map(str::trim)
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     })
@@ -333,7 +328,6 @@ fn rewrite_markdown_links(
                 normalize_ref_label(definition.label),
                 raw_line,
                 newline,
-                definition.bare_destination,
             ));
             continue;
         }
@@ -346,7 +340,7 @@ fn rewrite_markdown_links(
     }
     let mut content = String::with_capacity(md.len());
     let mut start = 0;
-    for (end, label, raw_line, newline, bare_destination) in deferred {
+    for (end, label, raw_line, newline) in deferred {
         match uses.get_mut(&label) {
             Some(survives) if *survives => {
                 if let Some(definition) = definitions[&label].as_deref() {
@@ -357,9 +351,11 @@ fn rewrite_markdown_links(
                 }
                 *survives = false;
             }
-            // A bare word can be either a relative destination or a prose value,
-            // as in "[Status]: OK". Resolve that ambiguity using the actual uses.
-            None if bare_destination => {
+            remaining
+                if definitions[&label].is_some()
+                    && (include_links && include_images
+                        || remaining.is_none() && (include_links || include_images)) =>
+            {
                 content.push_str(&out[start..end]);
                 content.push_str(raw_line);
                 start = end;
@@ -446,11 +442,7 @@ fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
 }
 
 fn normalize_ref_label(label: &str) -> String {
-    label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    UniCase::new(label.split_whitespace().collect::<Vec<_>>().join(" ")).to_folded_case()
 }
 
 fn reference_definitions(
@@ -661,12 +653,6 @@ fn rewrite_inline_segment(
                             out.push_str(&display);
                         }
                     }
-                    i = end;
-                    continue;
-                }
-                // An unresolved full or collapsed reference has no independent second label.
-                if end > bracket_end + 1 {
-                    out.push_str(&s[i..end]);
                     i = end;
                     continue;
                 }
@@ -1210,16 +1196,13 @@ fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut Stri
                         i = parsed.close_paren + 1;
                         continue;
                     }
-                } else if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'[' {
-                    if let Some(ref_end) = find_matching_bracket(s, bracket_end + 1) {
+                } else {
+                    let (reference, end) = reference_label(s, label, bracket_end + 1);
+                    if defined_refs.contains(&normalize_ref_label(reference)) {
                         strip_inline_markdown(label, defined_refs, out);
-                        i = ref_end + 1;
+                        i = end;
                         continue;
                     }
-                } else if defined_refs.contains(&normalize_ref_label(label)) {
-                    strip_inline_markdown(label, defined_refs, out);
-                    i = bracket_end + 1;
-                    continue;
                 }
             }
         }

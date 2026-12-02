@@ -144,6 +144,17 @@ pub struct DaemonResponseHeader {
 }
 
 impl DaemonResponseHeader {
+    pub(crate) fn challenge(error: &crate::transport::ChallengeTransportError) -> Self {
+        let mut header = Self::err(
+            error.reason.clone(),
+            Some(TransportErrorKind::ChallengeBlocked),
+            None,
+        );
+        header.status_code = Some(error.status);
+        header.final_url = Some(error.url.clone());
+        header
+    }
+
     pub fn ok_empty() -> Self {
         Self {
             ok: true,

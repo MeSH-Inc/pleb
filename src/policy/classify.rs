@@ -109,19 +109,19 @@ pub(crate) fn classify_definitive_challenge_headers(
     status: u16,
     headers: &DiagnosticHeaders,
 ) -> Option<DefinitiveChallenge> {
-    if !matches!(status, 403 | 503) {
-        return None;
-    }
-    if headers
-        .cf_mitigated
-        .as_deref()
-        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+    if matches!(status, 403 | 503)
+        && headers
+            .cf_mitigated
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
     {
         return Some(DefinitiveChallenge::Cloudflare);
     }
     if headers.waf_action.as_deref().is_some_and(|value| {
-        let lower = value.to_ascii_lowercase();
-        lower.starts_with("aws-waf:") && (lower.contains("challenge") || lower.contains("captcha"))
+        matches!(
+            (status, value.to_ascii_lowercase().as_str()),
+            (202 | 403 | 503, "aws-waf:challenge") | (405 | 403 | 503, "aws-waf:captcha")
+        )
     }) {
         return Some(DefinitiveChallenge::AwsWaf);
     }

@@ -841,24 +841,22 @@ unsafe extern "C" fn on_response_started(
         }
         let final_url_now = lock_unpoisoned(&state.final_url).clone();
         let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
-        if state.require_public_capture_headers {
-            let status = code as u16;
-            if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
-                status,
-                &parsed_headers.diagnostics,
-            ) {
-                complete(
-                    state,
-                    Err(ChallengeTransportError {
-                        url: final_url_now,
-                        status,
-                        reason,
-                    }
-                    .into()),
-                );
-                cancel_state_request(state);
-                return;
-            }
+        let status = code as u16;
+        if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
+            status,
+            &parsed_headers.diagnostics,
+        ) {
+            complete(
+                state,
+                Err(ChallengeTransportError {
+                    url: final_url_now,
+                    status,
+                    reason: reason.to_string(),
+                }
+                .into()),
+            );
+            cancel_state_request(state);
+            return;
         }
         if record_hop_refusal(state, &parsed_headers.cache_evidence) && !matches!(code, 403 | 503) {
             cancel_state_request(state);

@@ -1663,6 +1663,85 @@ async fn search_rejects_oversized_plain_and_gzip_provider_responses() {
 }
 
 #[tokio::test]
+async fn localhost_search_preserves_error_status_with_oversized_content_length_and_caps_ddg() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "oversize-test-key")]);
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let (origin, _, server) = spawn_mock_server(|request, _| {
+        let large_body = "a".repeat(LIMIT + 1);
+        if request.target.starts_with("/rate?") {
+            MockHttpResponse::json(429, large_body).with_header("Retry-After", "45")
+        } else if request.target.starts_with("/auth?") {
+            MockHttpResponse::json(401, large_body)
+        } else if request.target.starts_with("/blocked?") {
+            MockHttpResponse::html(403, large_body)
+        } else {
+            MockHttpResponse::html(200, large_body)
+        }
+    })
+    .await;
+    for (path, provider, message, cooldown) in [
+        (
+            "/rate",
+            SearchProvider::Brave,
+            "rate-limited (HTTP 429)",
+            45,
+        ),
+        (
+            "/auth",
+            SearchProvider::Brave,
+            "authentication/quota failed (HTTP 401)",
+            86_400,
+        ),
+        (
+            "/blocked",
+            SearchProvider::Brave,
+            "blocked by WAF (HTTP 403)",
+            300,
+        ),
+        (
+            "/ddg",
+            SearchProvider::DuckDuckGo,
+            "response body exceeded 4194304 byte limit",
+            60,
+        ),
+    ] {
+        let dir = TempStateDir::new();
+        let result = search_with_endpoints(
+            &test_ctx(dir.path().to_path_buf()),
+            "rust",
+            &SearchOptions {
+                provider,
+                ..SearchOptions::default()
+            },
+            &ProviderEndpoints {
+                brave_url: format!("{origin}{path}"),
+                ddg_url: format!("{origin}{path}"),
+                ..ProviderEndpoints::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(result.to_string().contains(message), "{result}");
+        if provider == SearchProvider::Brave {
+            let statuses = search_provider_statuses(dir.path()).unwrap();
+            assert!((cooldown - 5..=cooldown).contains(&statuses["brave"].cooldown_remaining_secs));
+        } else {
+            let summary = provider_health_summary(dir.path()).unwrap();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let remaining = summary["duckduckgo"]
+                .cooldown_until_epoch_secs
+                .saturating_sub(now);
+            assert!((cooldown - 5..=cooldown).contains(&remaining));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_and_dedup() {
     let _env_lock = ENV_LOCK.lock().await;
     let state_dir_guard = TempStateDir::new();

@@ -227,11 +227,17 @@ pub(crate) async fn diff_evidence_with_access(
         )
     } else {
         (
-            left.comparison_citation(&left_handle, &left.stored_projection, left.comparison().0),
+            left.comparison_citation(
+                &left_handle,
+                &left.stored_projection,
+                left.comparison().0,
+                "doc",
+            ),
             right.comparison_citation(
                 &right_handle,
                 &right.stored_projection,
                 right.comparison().0,
+                "doc",
             ),
             projected_text_changed,
             align_snapshots(&left, &right, &mut budget),
@@ -360,6 +366,8 @@ struct DiffSnapshot {
 struct ReextractedPartition {
     projection: String,
     units: Vec<PassageUnit>,
+    archived_units_by_digest: HashMap<String, Vec<usize>>,
+    unchanged_projection: bool,
 }
 
 struct StagedSnapshot {
@@ -405,7 +413,19 @@ impl StagedSnapshot {
             }
             let projection = projected.document.content;
             let units = index_projection(&projection, &projected.units_hint)?;
-            Some(ReextractedPartition { projection, units })
+            let mut archived_units_by_digest = HashMap::<_, Vec<_>>::new();
+            for (index, unit) in self.record.units.iter().enumerate() {
+                archived_units_by_digest
+                    .entry(unit.unit_sha256.clone())
+                    .or_default()
+                    .push(index);
+            }
+            Some(ReextractedPartition {
+                unchanged_projection: projection == self.stored_projection,
+                projection,
+                units,
+                archived_units_by_digest,
+            })
         } else {
             None
         };
@@ -425,11 +445,17 @@ impl DiffSnapshot {
         }
     }
 
-    fn comparison_citation(&self, handle: &CitationHandle, stored: &str, compared: &str) -> String {
+    fn comparison_citation(
+        &self,
+        handle: &CitationHandle,
+        stored: &str,
+        compared: &str,
+        compared_locator: &str,
+    ) -> String {
         if stored == compared {
             handle.to_string()
         } else {
-            self.reextracted_label(&handle.locator.to_string())
+            self.reextracted_label(compared_locator)
         }
     }
 
@@ -450,39 +476,40 @@ impl DiffSnapshot {
             return summary;
         };
         let range = unit.byte_start..unit.byte_end;
-        if self.stored_projection.get(range.clone()) != Some(&partition.projection[range.clone()]) {
-            summary.citation = self.reextracted_label(&unit.locator);
-            return summary;
-        }
-        // The archived partition may have different boundaries even when the
-        // projection is byte-for-byte identical. In that case cite the span
-        // directly in the archived document.
-        if let Ok(index) = self
-            .record
-            .units
-            .binary_search_by_key(&range.start, |stored| stored.byte_start)
+        let text = &partition.projection[range.clone()];
+        let archived = partition
+            .archived_units_by_digest
+            .get(&unit.unit_sha256)
+            .into_iter()
+            .flatten()
+            .map(|&index| &self.record.units[index])
+            .filter(|stored| {
+                alignment_group(stored) == alignment_group(unit)
+                    && self.stored_projection[stored.byte_start..stored.byte_end] == *text
+                    && (stored.locator != "doc" || text.len() == self.stored_projection.len())
+            });
+        if let Some(stored) = unique_match(archived) {
+            summary.citation = format!(
+                "cite:{}/{}#{}",
+                self.record.collection, self.record.snapshot_id, stored.locator
+            );
+        } else if partition.unchanged_projection
+            && (!range.is_empty() || self.stored_projection.is_empty())
         {
-            let stored = &self.record.units[index];
-            if stored.byte_end == range.end
-                && (stored.locator != "doc" || range.len() == self.stored_projection.len())
-            {
-                summary.citation = format!(
-                    "cite:{}/{}#{}",
-                    self.record.collection, self.record.snapshot_id, stored.locator
-                );
-                return summary;
+            // A changed partition can expose a new span of identical archived bytes.
+            summary.citation = CitationHandle {
+                collection: self.record.collection.clone(),
+                snapshot_id: self.record.snapshot_id.clone(),
+                locator: CitationLocator::Doc,
+                slice: (!range.is_empty()).then_some(ByteSlice {
+                    start: range.start,
+                    end: range.end,
+                }),
             }
+            .to_string();
+        } else {
+            summary.citation = self.reextracted_label(&unit.locator);
         }
-        summary.citation = CitationHandle {
-            collection: self.record.collection.clone(),
-            snapshot_id: self.record.snapshot_id.clone(),
-            locator: CitationLocator::Doc,
-            slice: (!range.is_empty()).then_some(ByteSlice {
-                start: range.start,
-                end: range.end,
-            }),
-        }
-        .to_string();
         summary
     }
 }
@@ -501,33 +528,27 @@ fn resolve_slice<'a>(
             "cannot preserve citation identity across re-extraction for {handle}: {reason}"
         ))
     };
-    let text = if handle.locator == CitationLocator::Doc {
-        partition.projection.as_str()
+    let (text, compared_locator) = if handle.locator == CitationLocator::Doc {
+        (partition.projection.as_str(), "doc")
     } else {
         let stored = unit.expect("non-document citations resolve to a unit");
-        let mut matching_keys = partition
-            .units
-            .iter()
-            .filter(|unit| unit.alignment_key == stored.alignment_key);
-        let mapped = match (matching_keys.next(), matching_keys.next()) {
-            (Some(unit), None) => unit,
-            _ => {
-                let stored_text = &read.stored_projection[stored.byte_start..stored.byte_end];
-                let mut matching_text = partition.units.iter().filter(|unit| {
-                    partition.projection[unit.byte_start..unit.byte_end]
-                        .split_whitespace()
-                        .eq(stored_text.split_whitespace())
-                });
-                match (matching_text.next(), matching_text.next()) {
-                    (Some(unit), None) => unit,
-                    _ => return Err(identity_error("no unique matching passage unit")),
-                }
-            }
-        };
-        &partition.projection[mapped.byte_start..mapped.byte_end]
+        let mapped = map_stored_unit_to_reextracted(
+            stored,
+            &read.record.units,
+            &read.stored_projection,
+            partition,
+        )
+        .ok_or_else(|| identity_error("no unique matching passage unit"))?;
+        (
+            &partition.projection[mapped.byte_start..mapped.byte_end],
+            mapped.locator.as_str(),
+        )
     };
     let Some(slice) = handle.slice else {
-        return Ok((text, read.comparison_citation(handle, stored_slice, text)));
+        return Ok((
+            text,
+            read.comparison_citation(handle, stored_slice, text, compared_locator),
+        ));
     };
     if text.get(slice.start..slice.end) == Some(stored_slice) {
         return Ok((&text[slice.start..slice.end], handle.to_string()));
@@ -540,6 +561,61 @@ fn resolve_slice<'a>(
     Err(identity_error(
         "no unique occurrence of the stored byte slice",
     ))
+}
+
+fn unique_match<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn map_stored_unit_to_reextracted<'a>(
+    stored: &PassageUnit,
+    stored_units: &[PassageUnit],
+    stored_projection: &str,
+    partition: &'a ReextractedPartition,
+) -> Option<&'a PassageUnit> {
+    let group = alignment_group(stored);
+    let candidates = partition
+        .units
+        .iter()
+        .filter(|unit| alignment_group(unit) == group);
+    let archived_group = stored_units
+        .iter()
+        .filter(|unit| alignment_group(unit) == group);
+    if archived_group.clone().nth(1).is_none() {
+        if let Some(unit) = unique_match(candidates.clone()) {
+            if unit.alignment_key == stored.alignment_key {
+                return Some(unit);
+            }
+        }
+    }
+
+    let stored_text = &stored_projection[stored.byte_start..stored.byte_end];
+    let normalized_matches = |unit: &&PassageUnit| {
+        partition.projection[unit.byte_start..unit.byte_end]
+            .split_whitespace()
+            .eq(stored_text.split_whitespace())
+    };
+    // Legacy locators without a heading group can only be recovered by unique text.
+    if !group.starts_with("h:") && candidates.clone().next().is_none() {
+        return unique_match(partition.units.iter().filter(normalized_matches));
+    }
+    let exact = candidates
+        .clone()
+        .filter(|unit| partition.projection[unit.byte_start..unit.byte_end] == *stored_text);
+    if exact.clone().next().is_some() {
+        unique_match(
+            archived_group
+                .filter(|unit| stored_projection[unit.byte_start..unit.byte_end] == *stored_text),
+        )?;
+        return unique_match(exact);
+    }
+    unique_match(archived_group.filter(|unit| {
+        stored_projection[unit.byte_start..unit.byte_end]
+            .split_whitespace()
+            .eq(stored_text.split_whitespace())
+    }))?;
+    unique_match(candidates.filter(normalized_matches))
 }
 
 fn alignment_group(unit: &PassageUnit) -> &str {

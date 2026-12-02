@@ -1842,7 +1842,7 @@ mod tests {
         let error = anyhow::Error::new(ChallengeTransportError {
             url: challenged_url.into(),
             status: 403,
-            reason,
+            reason: reason.to_string(),
         });
         assert_eq!(
             transport_error_kind(&error),
@@ -1930,7 +1930,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn try_fetch_raw_source_handles_markdown_code_404_and_binary_fallback() {
+    async fn localhost_raw_source_handles_markdown_code_404_binary_and_challenged_revalidation() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -1954,6 +1954,19 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if path == "/challenge.md" {
+                        let conditional = req
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
+                        let response = if conditional {
+                            "HTTP/1.1 202 Accepted\r\nX-Amzn-Waf-Action: challenge\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort".to_owned()
+                        } else {
+                            let body = "# Cached forge content";
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nCache-Control: no-cache\r\nETag: \"raw-challenge\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        };
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     if path == "/replacement.md" {
                         let conditional = req
                             .lines()
@@ -2126,6 +2139,39 @@ mod tests {
         assert!(matches!(
             fetch_replacement().await,
             Err(FetchError::DigestMismatch { actual, .. }) if actual == sha256_hex(b"# Replacement forge content")
+        ));
+        assert_eq!(
+            crate::policy::page_cache::page_cache_stats(&state_dir).entries,
+            entries_before
+        );
+
+        let challenge_candidate = RawSourceCandidate {
+            raw_url: url::Url::parse(&format!("{base}/challenge.md")).unwrap(),
+            filename: "challenge.md".to_owned(),
+            kind: RawSourceKind::Markdown,
+        };
+        let fetch_challenged_source = || {
+            try_fetch_raw_source(
+                &ctx,
+                effective.as_str(),
+                &effective,
+                &challenge_candidate,
+                &opts,
+                None,
+                Instant::now(),
+                None,
+            )
+        };
+        fetch_challenged_source().await.unwrap().unwrap();
+        assert_eq!(
+            crate::policy::page_cache::page_cache_stats(&state_dir).entries,
+            entries_before + 1
+        );
+        let challenge = fetch_challenged_source().await.unwrap_err();
+        assert_eq!(challenge.exit_code(), 2);
+        assert!(matches!(
+            challenge,
+            FetchError::Challenge { status: 202, .. }
         ));
         assert_eq!(
             crate::policy::page_cache::page_cache_stats(&state_dir).entries,

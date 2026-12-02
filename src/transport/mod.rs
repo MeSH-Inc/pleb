@@ -66,7 +66,7 @@ fn sanitize_header_value(raw: &str) -> Option<String> {
 }
 
 fn sanitize_bounded_cache_header(raw: &str, max_bytes: usize) -> Option<String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_matches([' ', '\t']);
     if trimmed.is_empty()
         || trimmed.len() > max_bytes
         || trimmed.bytes().any(|b| b.is_ascii_control())
@@ -411,7 +411,7 @@ impl TransportError {
 pub(crate) struct ChallengeTransportError {
     pub(crate) url: String,
     pub(crate) status: u16,
-    pub(crate) reason: crate::policy::classify::DefinitiveChallenge,
+    pub(crate) reason: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1324,17 +1324,15 @@ async fn execute_reqwest_get(
             cache_evidence.cache_evidence_complete = false;
         }
     }
-    if policy.require_public_capture_headers {
-        if let Some(reason) =
-            crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
-        {
-            return Err(ChallengeTransportError {
-                url: final_url,
-                status,
-                reason,
-            }
-            .into());
+    if let Some(reason) =
+        crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
+    {
+        return Err(ChallengeTransportError {
+            url: final_url,
+            status,
+            reason: reason.to_string(),
         }
+        .into());
     }
     let refusal = if policy.require_public_capture_headers {
         classify_hop_evidence_refusal(&cache_evidence)
@@ -1374,6 +1372,12 @@ async fn execute_reqwest_get(
         cache_evidence,
         body,
     })
+}
+
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 async fn execute_reqwest_stateless_get(
@@ -1503,7 +1507,7 @@ async fn execute_public_only_get(
                 format!("blocked unsafe public-only URL: {current_url}"),
             )));
         }
-        let Some(host) = parsed.host_str() else {
+        let Some(host) = parsed.host_str().map(unbracket_host) else {
             return Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::RedirectBlocked,
                 format!("blocked hostless public-only URL: {current_url}"),
@@ -1689,6 +1693,38 @@ fn map_reqwest_send_error(err: reqwest::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_ipv6_url_literal_resolves_as_a_socket_address() {
+        let url = url::Url::parse("https://[2606:4700:4700::1111]:8443/").unwrap();
+        let host = unbracket_host(url.host_str().unwrap());
+        let resolved: Vec<_> = tokio::net::lookup_host((host, url.port().unwrap()))
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(resolved, ["[2606:4700:4700::1111]:8443".parse().unwrap()]);
+        assert!(crate::policy::source::resolved_addresses_are_public(
+            &resolved
+        ));
+        assert_eq!(unbracket_host("example.com"), "example.com");
+    }
+
+    #[test]
+    fn cache_control_header_capture_trims_only_http_ows() {
+        use crate::policy::page_cache::{classify_single_hop_refusal, PublicCaptureRefusal};
+
+        let mut evidence = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        evidence.capture_header("Cache-Control", " \tpublic, max-age=300, hint=value\t ");
+        assert_eq!(classify_single_hop_refusal(&evidence), None);
+        evidence.capture_header("Cache-Control", "hint=value\u{a0}");
+        assert_eq!(
+            classify_single_hop_refusal(&evidence),
+            Some(PublicCaptureRefusal::InvalidCacheControl)
+        );
+    }
 
     #[cfg(not(feature = "cronet"))]
     #[tokio::test]

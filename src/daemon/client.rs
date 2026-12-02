@@ -16,8 +16,8 @@ use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::context::ensure_private_dir;
 use crate::transport::cef::{CefProtocolError, CefRenderOptions, CefRenderResult, CefTimeoutError};
 use crate::transport::{
-    BrowserCaptureMetadata, HttpResponse, RequestHeaderOptions, ResponseTooLargeError,
-    TransportError, TransportErrorKind,
+    BrowserCaptureMetadata, ChallengeTransportError, HttpResponse, RequestHeaderOptions,
+    ResponseTooLargeError, TransportError, TransportErrorKind,
 };
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
@@ -283,6 +283,19 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str) -> anyhow::Er
         Some(TransportErrorKind::ResponseTooLarge) => anyhow::Error::new(ResponseTooLargeError {
             limit_bytes: hdr.limit_bytes.unwrap_or(0),
         }),
+        Some(TransportErrorKind::ChallengeBlocked) => match (&hdr.final_url, hdr.status_code) {
+            (Some(url), Some(status)) => ChallengeTransportError {
+                url: url.clone(),
+                status,
+                reason: msg,
+            }
+            .into(),
+            _ => TransportError::new(
+                TransportErrorKind::ProtocolMismatch,
+                "daemon challenge reply omitted its URL or status",
+            )
+            .into(),
+        },
         Some(kind) => {
             anyhow::Error::new(TransportError::new(kind, msg).with_retryable(hdr.error_retryable))
         }
@@ -486,4 +499,25 @@ fn is_retryable_pre_response_error(err: &anyhow::Error) -> bool {
                 | std::io::ErrorKind::BrokenPipe
         )
     })
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_challenge_error_preserves_status_reason_and_final_url() {
+        let challenge = ChallengeTransportError {
+            url: "https://example.com/redirect-target".into(),
+            status: 202,
+            reason: "AWS WAF challenge (x-amzn-waf-action)".into(),
+        };
+        let frame = serde_json::to_vec(&DaemonResponseHeader::challenge(&challenge)).unwrap();
+        let header = serde_json::from_slice(&frame).unwrap();
+        let error = map_daemon_error(&header, "daemon HTTP request failed");
+        let decoded = error.downcast_ref::<ChallengeTransportError>().unwrap();
+        assert_eq!(decoded.url, challenge.url);
+        assert_eq!(decoded.status, challenge.status);
+        assert_eq!(decoded.reason, challenge.reason);
+    }
 }

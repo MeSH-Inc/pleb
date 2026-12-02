@@ -434,11 +434,8 @@ pub fn focus_document(
     let scores = bm25_scores(&doc_tokens, &query_terms, Some(&heading_sets), 0.35);
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
-    let preamble = if preamble.len() <= max_bytes / 5 {
-        preamble.as_str()
-    } else {
-        ""
-    };
+    let omitted_preamble = preamble.len() > max_bytes / 5;
+    let preamble = if omitted_preamble { "" } else { &preamble };
     let ranked = rank_indices(&scores);
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
@@ -485,7 +482,8 @@ pub fn focus_document(
     }
 
     let rendered = selection.render(preamble, &sections, &overrides);
-    let was_collapsed = selection.selected_count < sections.len() || !overrides.is_empty();
+    let was_collapsed =
+        omitted_preamble || selection.selected_count < sections.len() || !overrides.is_empty();
     if fits_safely(&rendered, max_bytes, is_markdown) {
         return (rendered, was_collapsed);
     }
@@ -818,7 +816,7 @@ fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
                 .join(" ");
             Cow::Owned(format!("{} {label}", "#".repeat(heading.level.into())))
         } else {
-            Cow::Borrowed(heading.source)
+            heading.source
         };
         sections.push(SectionBlock {
             heading: display,
@@ -861,14 +859,15 @@ fn section_text(text: &str, comment_open: bool) -> String {
 pub(super) struct MarkdownBlocks {
     fence: FenceTracker,
     comment: bool,
-    html: Option<HtmlBlock>,
+    html: bool,
+    raw_html_end: Option<&'static str>,
 }
 
 pub(super) enum MarkdownLine<'a> {
     Text,
     Code,
-    HtmlStart,
     Html,
+    RawHtml,
     Comment(CommentLine<'a>),
 }
 
@@ -878,6 +877,12 @@ pub(super) struct CommentLine<'a> {
 }
 
 impl<'a> CommentLine<'a> {
+    pub(super) fn visible(&self) -> String {
+        self.fragments()
+            .filter_map(|(hidden, fragment)| (!hidden).then_some(fragment))
+            .collect()
+    }
+
     pub(super) fn fragments(&self) -> impl Iterator<Item = (bool, &'a str)> {
         let mut rest = self.line;
         let mut hidden = self.starts_inside;
@@ -913,44 +918,46 @@ enum HtmlBlock {
     Until(&'static str),
 }
 
-impl HtmlBlock {
-    fn continues(self, line: &str) -> bool {
-        match self {
-            Self::UntilBlank => !line.trim().is_empty(),
-            Self::Until(close) => !line
-                .as_bytes()
-                .windows(close.len())
-                .any(|window| window.eq_ignore_ascii_case(close.as_bytes())),
-        }
-    }
+fn raw_html_continues(line: &str, close: &str) -> bool {
+    !line
+        .as_bytes()
+        .windows(close.len())
+        .any(|window| window.eq_ignore_ascii_case(close.as_bytes()))
 }
 
 impl MarkdownBlocks {
     pub(super) fn step<'a>(&mut self, line: &'a str) -> MarkdownLine<'a> {
         let block = block_line_start(line);
         if !self.comment {
-            if let Some(html @ HtmlBlock::Until(_)) = self.html {
-                self.html = html.continues(line).then_some(html);
-                return MarkdownLine::Html;
+            if let Some(close) = self.raw_html_end {
+                self.raw_html_end = raw_html_continues(line, close).then_some(close);
+                return MarkdownLine::RawHtml;
             }
-            if self.html.is_some() && line.trim().is_empty() {
-                self.html = None;
+            if self.html && line.trim().is_empty() {
+                self.html = false;
             }
-            if self.html.is_none()
-                && self.fence.step(block.unwrap_or_default()) != FenceLine::Outside
-            {
+            if !self.html && self.fence.step(block.unwrap_or_default()) != FenceLine::Outside {
                 return MarkdownLine::Code;
             }
-            if let Some(html @ HtmlBlock::Until(_)) = block
+            let html_start = if self.html {
+                Some(line.trim_start_matches([' ', '\t']))
+            } else {
+                block
+            };
+            match html_start
                 .filter(|line| !line.starts_with("<!--"))
                 .and_then(html_block_start)
             {
-                self.html = html.continues(line).then_some(html);
-                return MarkdownLine::Html;
+                Some(HtmlBlock::Until(close)) => {
+                    self.raw_html_end = raw_html_continues(line, close).then_some(close);
+                    return MarkdownLine::RawHtml;
+                }
+                Some(HtmlBlock::UntilBlank) => self.html = true,
+                None => {}
             }
         }
 
-        if self.comment || block.is_some_and(|_| inline_comment_start(line).is_some()) {
+        if self.comment || (self.html || block.is_some()) && inline_comment_start(line).is_some() {
             let comment = CommentLine {
                 line,
                 starts_inside: self.comment,
@@ -962,12 +969,8 @@ impl MarkdownBlocks {
             return MarkdownLine::Comment(comment);
         }
 
-        if self.html.is_some() {
+        if self.html {
             return MarkdownLine::Html;
-        }
-        if let Some(html) = block.and_then(html_block_start) {
-            self.html = Some(html);
-            return MarkdownLine::HtmlStart;
         }
         if block.is_none() {
             MarkdownLine::Code
@@ -981,8 +984,8 @@ pub(crate) struct HeadingBoundary<'a> {
     pub start: usize,
     end: usize,
     pub level: u8,
-    pub label: &'a str,
-    source: &'a str,
+    pub label: Cow<'a, str>,
+    source: Cow<'a, str>,
     setext: bool,
     comment_open: bool,
 }
@@ -999,63 +1002,79 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
             offset += raw.len();
             let line = raw.trim_end_matches(['\r', '\n']);
             let (visible, contains_comment) = match blocks.step(line) {
-                MarkdownLine::Text => (line, false),
-                MarkdownLine::Comment(comment) if !comment.starts_inside => {
-                    let before = comment.fragments().next().unwrap().1;
-                    (before, true)
+                MarkdownLine::Text => (Cow::Borrowed(line), false),
+                MarkdownLine::Comment(comment) if !comment.starts_inside && !blocks.html => {
+                    (Cow::Owned(comment.visible()), true)
                 }
                 _ => {
                     paragraph = None;
                     return None;
                 }
             };
-            let Some(block) = block_line_start(visible) else {
+            let Some(block) = block_line_start(&visible) else {
                 paragraph = None;
                 return None;
             };
-            let atx = split_atx_heading(block)
-                .map(|(level, _, label)| (level, label))
-                .or_else(|| {
-                    is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
-                });
-            if let Some((level, label)) = atx {
+            let atx = match &visible {
+                Cow::Borrowed(line) => {
+                    let source = block_line_start(line).unwrap();
+                    atx_heading_label(source)
+                        .map(|(level, label)| (level, Cow::Borrowed(label), Cow::Borrowed(source)))
+                }
+                Cow::Owned(_) => atx_heading_label(block).map(|(level, label)| {
+                    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let source = format!("{} {label}", "#".repeat(level.into()));
+                    (level, Cow::Owned(label), Cow::Owned(source))
+                }),
+            };
+            if let Some((level, label, source)) = atx {
                 paragraph = None;
-                let prefix = label.trim_end_matches('#');
-                let label = if prefix.is_empty() || prefix.ends_with([' ', '\t']) {
-                    prefix.trim_end()
-                } else {
-                    label
-                };
                 return Some(HeadingBoundary {
                     start,
                     end: offset,
                     level,
                     label,
-                    source: if contains_comment {
-                        block.trim_end()
-                    } else {
-                        block
-                    },
+                    source,
                     setext: false,
                     comment_open: blocks.comment,
                 });
             }
             if !contains_comment {
-                if let Some((level, paragraph_start)) = setext_level(block).zip(paragraph) {
+                if let Some((level, (paragraph_start, has_comment))) =
+                    setext_level(block).zip(paragraph)
+                {
                     paragraph = None;
+                    let raw_label = markdown[paragraph_start..start].trim();
+                    let label = if has_comment {
+                        let visible = raw_label
+                            .lines()
+                            .map(|line| {
+                                CommentLine {
+                                    line,
+                                    starts_inside: false,
+                                }
+                                .visible()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        Cow::Owned(visible.split_whitespace().collect::<Vec<_>>().join(" "))
+                    } else {
+                        Cow::Borrowed(raw_label)
+                    };
                     return Some(HeadingBoundary {
                         start: paragraph_start,
                         end: offset,
                         level,
-                        label: markdown[paragraph_start..start].trim(),
-                        source: "",
+                        label,
+                        source: Cow::Borrowed(""),
                         setext: true,
                         comment_open: false,
                     });
                 }
             }
-            if !contains_comment && is_setext_heading_text(block) {
-                paragraph.get_or_insert(start);
+            if !blocks.comment && is_setext_heading_text(block) {
+                let (_, has_comment) = paragraph.get_or_insert((start, false));
+                *has_comment |= contains_comment;
             } else {
                 paragraph = None;
             }
@@ -1066,6 +1085,20 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
 fn block_line_start(line: &str) -> Option<&str> {
     let start = line.trim_start_matches(' ');
     (line.len() - start.len() <= 3 && !start.starts_with('\t')).then_some(start)
+}
+
+fn atx_heading_label(block: &str) -> Option<(u8, &str)> {
+    if let Some((level, _, label)) = split_atx_heading(block) {
+        let prefix = label.trim_end_matches('#');
+        let label = if prefix.is_empty() || prefix.ends_with([' ', '\t']) {
+            prefix.trim_end()
+        } else {
+            label
+        };
+        Some((level, label))
+    } else {
+        is_empty_atx_heading(block).then(|| (block.trim_end().len() as u8, ""))
+    }
 }
 
 fn setext_level(line: &str) -> Option<u8> {
@@ -1200,21 +1233,7 @@ const MAX_UNSEGMENTED_TERM_CHARS: usize = 4;
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    for field in text.split_whitespace() {
-        let unsegmented = field.trim_matches(|ch: char| !ch.is_alphanumeric());
-        // Use the entire short phrase as the query so a shared character alone
-        // does not count as a match for a multi-character search.
-        if !unsegmented.is_empty()
-            && unsegmented
-                .chars()
-                .all(|ch| ch.is_alphanumeric() && is_unsegmented_script(ch))
-            && unsegmented.chars().count() <= MAX_UNSEGMENTED_TERM_CHARS
-        {
-            terms.push(unsegmented.to_owned());
-        } else {
-            terms.extend(tokenize_terms(field));
-        }
-    }
+    scan_term_spans(text, true, |_, _, term| terms.push(term));
     terms
 }
 
@@ -1224,33 +1243,47 @@ pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     terms
 }
 
-pub(crate) fn for_each_term_span(text: &str, mut emit: impl FnMut(usize, usize, String)) {
+pub(crate) fn for_each_term_span(text: &str, emit: impl FnMut(usize, usize, String)) {
+    scan_term_spans(text, false, emit);
+}
+
+fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, String)) {
     let mut start = None;
     for (index, ch) in text.char_indices() {
         if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
             start.get_or_insert(index);
         } else if let Some(begin) = start.take() {
-            emit_identifier_tokens(&text[begin..index], begin, &mut emit);
+            emit_identifier_tokens(&text[begin..index], begin, query, &mut emit);
         }
     }
     if let Some(begin) = start {
-        emit_identifier_tokens(&text[begin..], begin, &mut emit);
+        emit_identifier_tokens(&text[begin..], begin, query, &mut emit);
     }
 }
 
-fn emit_identifier_tokens(raw: &str, offset: usize, emit: &mut impl FnMut(usize, usize, String)) {
+fn emit_identifier_tokens(
+    raw: &str,
+    offset: usize,
+    query: bool,
+    emit: &mut impl FnMut(usize, usize, String),
+) {
     let leading = raw.trim_start_matches(|ch: char| !ch.is_alphanumeric());
     let identifier = leading.trim_end_matches(|ch: char| !ch.is_alphanumeric());
     if identifier.is_empty() {
         return;
     }
     let offset = offset + raw.len() - leading.len();
-    emit(offset, offset + identifier.len(), identifier.to_lowercase());
+    if !query || !identifier.chars().all(is_unsegmented_script) {
+        emit(offset, offset + identifier.len(), identifier.to_lowercase());
+    }
 
     // Every connector is one ASCII byte. Emit the original range before normalizing.
     let mut segment_start = offset;
     for segment in identifier.split(|ch: char| !ch.is_alphanumeric()) {
-        if segment.len() >= 2 && segment.len() < identifier.len() {
+        if segment.len() >= 2
+            && segment.len() < identifier.len()
+            && (!query || !segment.chars().all(is_unsegmented_script))
+        {
             emit(
                 segment_start,
                 segment_start + segment.len(),
@@ -1261,12 +1294,12 @@ fn emit_identifier_tokens(raw: &str, offset: usize, emit: &mut impl FnMut(usize,
         let mut previous = None;
         for (index, ch) in segment.char_indices() {
             if ch.is_uppercase() && previous.is_some_and(char::is_lowercase) {
-                emit_word_part(segment, start, index, segment_start, emit);
+                emit_word_part(segment, start, index, segment_start, query, emit);
                 start = index;
             }
             previous = Some(ch);
         }
-        emit_word_part(segment, start, segment.len(), segment_start, emit);
+        emit_word_part(segment, start, segment.len(), segment_start, query, emit);
         segment_start += segment.len() + 1;
     }
 }
@@ -1276,10 +1309,14 @@ fn emit_word_part(
     start: usize,
     end: usize,
     offset: usize,
+    query: bool,
     emit: &mut impl FnMut(usize, usize, String),
 ) {
     let part = &segment[start..end];
-    if part.len() >= 2 && part.len() < segment.len() {
+    if part.len() >= 2
+        && part.len() < segment.len()
+        && (!query || !part.chars().all(is_unsegmented_script))
+    {
         emit(offset + start, offset + end, part.to_lowercase());
     }
 
@@ -1288,18 +1325,42 @@ fn emit_word_part(
     }
     let mut chars = part.char_indices().peekable();
     while let Some((run_start, ch)) = chars.next() {
-        if !is_unsegmented_script(ch) {
-            continue;
-        }
+        let unsegmented = is_unsegmented_script(ch);
         while chars
             .peek()
-            .is_some_and(|&(_, next)| is_unsegmented_script(next))
+            .is_some_and(|&(_, next)| is_unsegmented_script(next) == unsegmented)
         {
             chars.next();
         }
         let run_end = chars.peek().map_or(part.len(), |&(index, _)| index);
         let run = &part[run_start..run_end];
         let run_offset = offset + start + run_start;
+        if !unsegmented {
+            if run.len() != part.len() {
+                emit(run_offset, run_offset + run.len(), run.to_lowercase());
+            }
+            continue;
+        }
+        if query {
+            if run.chars().take(MAX_UNSEGMENTED_TERM_CHARS + 1).count()
+                <= MAX_UNSEGMENTED_TERM_CHARS
+            {
+                emit(run_offset, run_offset + run.len(), run.to_owned());
+            } else {
+                let mut indices = run.char_indices();
+                let mut previous = indices.next().unwrap().0;
+                for (index, ch) in indices {
+                    let end = index + ch.len_utf8();
+                    emit(
+                        run_offset + previous,
+                        run_offset + end,
+                        run[previous..end].to_owned(),
+                    );
+                    previous = index;
+                }
+            }
+            continue;
+        }
         if run.len() != part.len() {
             emit(run_offset, run_offset + run.len(), run.to_owned());
         }

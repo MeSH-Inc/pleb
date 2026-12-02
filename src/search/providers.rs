@@ -70,16 +70,15 @@ pub(crate) async fn execute_provider_request(
             ),
         )
     };
-    if resp
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
-    {
-        return Err(oversized());
-    }
-
     if status.is_success() {
+        if resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
+        {
+            return Err(oversized());
+        }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             ProviderFailure::new(
@@ -527,9 +526,18 @@ pub(crate) async fn search_ddg(
         search_url.push_str("&df=");
         search_url.push_str(f.ddg_param());
     }
-    let resp = ctx.client.get(&search_url).await.map_err(|err| {
-        ProviderFailure::new(None, 60, format!("duckduckgo search request failed: {err}"))
-    })?;
+    let resp = ctx
+        .client
+        .get_with_options(
+            &search_url,
+            ctx.client.default_timeout(),
+            MAX_SEARCH_RESPONSE_BYTES,
+            false,
+        )
+        .await
+        .map_err(|err| {
+            ProviderFailure::new(None, 60, format!("duckduckgo search request failed: {err}"))
+        })?;
 
     if resp.status == 202 || resp.status == 429 {
         return Err(ProviderFailure::new(

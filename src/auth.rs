@@ -911,31 +911,6 @@ fn read_vault_map_locked(
     open_vault_map(vault_path, &raw_bytes.0, &key.0).map(Some)
 }
 
-fn vault_set_many_with_store(
-    state_dir: &Path,
-    credentials: &[(CredentialProvider, &SecretString)],
-    store: &dyn VaultKeyStore,
-) -> Result<()> {
-    ensure_private_dir(state_dir)?;
-    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
-    let vault_path = state_dir.join(VAULT_FILE_NAME);
-    let (key, mut map) = match read_private_file_bytes_locked(&vault_path)? {
-        Some(raw_bytes) => {
-            let key = require_vault_key(&vault_path, store)?;
-            let map = open_vault_map(&vault_path, &raw_bytes.0, &key.0)?;
-            (key, map)
-        }
-        None => (
-            store.get_or_create_key()?,
-            ZeroizingCredentialMap(BTreeMap::new()),
-        ),
-    };
-    map.set_many(credentials);
-    let sealed = seal_vault_map(&map.0, &key.0)?;
-    write_private_file_atomic(&vault_path, &sealed.0)?;
-    Ok(())
-}
-
 fn vault_delete_with_store(
     state_dir: &Path,
     provider: CredentialProvider,
@@ -966,18 +941,6 @@ fn vault_delete_with_store(
         write_private_file_atomic(&vault_path, &sealed.0)?;
     }
     Ok(true)
-}
-
-fn file_set_many(
-    state_dir: &Path,
-    credentials: &[(CredentialProvider, &SecretString)],
-) -> Result<()> {
-    ensure_private_dir(state_dir)?;
-    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
-    let creds_path = state_dir.join(CREDENTIALS_FILE_NAME);
-    let (mut map, _) = read_credentials_map_locked(&creds_path)?;
-    map.set_many(credentials);
-    write_credentials_map_locked(&creds_path, &map.0)
 }
 
 fn file_delete(state_dir: &Path, provider: CredentialProvider) -> Result<bool> {
@@ -1121,20 +1084,6 @@ pub fn init_web_bot_auth(
     force: bool,
 ) -> Result<WebBotAuthInitResult> {
     let validated_agent = validate_credential(CredentialProvider::WebBotAuthAgent, agent_url)?;
-    if storage == CredentialStorage::Keychain {
-        require_keychain_available()?;
-    }
-
-    let existing = resolve_credentials(
-        state_dir,
-        &[
-            CredentialProvider::WebBotAuthJwk,
-            CredentialProvider::WebBotAuthAgent,
-        ],
-    )?;
-    if !force && !existing.is_empty() {
-        bail!("Web Bot Auth credentials already configured; pass --force to rotate");
-    }
 
     let mut dir_parsed = url::Url::parse(validated_agent.as_str())?;
     dir_parsed.set_path("/.well-known/http-message-signatures-directory");
@@ -1170,6 +1119,7 @@ pub fn init_web_bot_auth(
             (CredentialProvider::WebBotAuthAgent, &validated_agent),
         ],
         storage,
+        CredentialWrite::Initialize { force },
     )?;
 
     let public_jwk = serde_json::json!({
@@ -1222,29 +1172,111 @@ pub fn set_credential(
     storage: CredentialStorage,
 ) -> Result<CredentialSource> {
     let validated = validate_credential(provider, secret)?;
-    set_credentials_atomic(state_dir, &[(provider, &validated)], storage)
+    set_credentials_atomic(
+        state_dir,
+        &[(provider, &validated)],
+        storage,
+        CredentialWrite::Replace,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CredentialWrite {
+    Replace,
+    Initialize { force: bool },
 }
 
 fn set_credentials_atomic(
     state_dir: &Path,
     credentials: &[(CredentialProvider, &SecretString)],
     storage: CredentialStorage,
+    write: CredentialWrite,
 ) -> Result<CredentialSource> {
-    match storage {
-        CredentialStorage::Keychain => {
-            require_keychain_available()?;
-            vault_set_many_with_store(state_dir, credentials, &SystemKeychainStore)?;
-            Ok(CredentialSource::Keychain)
-        }
-        CredentialStorage::Auto if keychain_enabled() => {
-            vault_set_many_with_store(state_dir, credentials, &SystemKeychainStore)?;
-            Ok(CredentialSource::Keychain)
-        }
-        CredentialStorage::File | CredentialStorage::Auto => {
-            file_set_many(state_dir, credentials)?;
-            Ok(CredentialSource::File)
+    let store: Option<&dyn VaultKeyStore> = if storage == CredentialStorage::Keychain {
+        require_keychain_available()?;
+        Some(&SystemKeychainStore)
+    } else {
+        keychain_enabled().then_some(&SystemKeychainStore)
+    };
+    set_credentials_with_store(state_dir, credentials, storage, write, store)
+}
+
+fn set_credentials_with_store(
+    state_dir: &Path,
+    credentials: &[(CredentialProvider, &SecretString)],
+    storage: CredentialStorage,
+    write: CredentialWrite,
+    store: Option<&dyn VaultKeyStore>,
+) -> Result<CredentialSource> {
+    ensure_private_dir(state_dir)?;
+    let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
+    let file_path = state_dir.join(CREDENTIALS_FILE_NAME);
+    let vault_path = state_dir.join(VAULT_FILE_NAME);
+    let require_absent = matches!(write, CredentialWrite::Initialize { force: false });
+    let contains_credentials = |map: &ZeroizingCredentialMap| {
+        credentials
+            .iter()
+            .any(|(provider, _)| map.0.contains_key(provider.as_str()))
+    };
+    let already_configured =
+        || anyhow::anyhow!("Web Bot Auth credentials already configured; pass --force to rotate");
+    if require_absent {
+        for (provider, _) in credentials {
+            if let Some(existing) = resolve_env_provider(*provider) {
+                existing?;
+                return Err(already_configured());
+            }
         }
     }
+
+    if let Some(store) = store.filter(|_| storage != CredentialStorage::File) {
+        let existing = read_private_file_bytes_locked(&vault_path)?;
+        let (key, mut map) = if let Some(raw) = existing {
+            let key = require_vault_key(&vault_path, store)?;
+            let map = open_vault_map(&vault_path, &raw.0, &key.0)?;
+            (Some(key), map)
+        } else {
+            (None, ZeroizingCredentialMap(BTreeMap::new()))
+        };
+        if require_absent
+            && (contains_credentials(&map)
+                || contains_credentials(&read_credentials_map_locked(&file_path)?.0))
+        {
+            return Err(already_configured());
+        }
+        let key = match key {
+            Some(key) => key,
+            None => store.get_or_create_key()?,
+        };
+        map.set_many(credentials);
+        let sealed = seal_vault_map(&map.0, &key.0)?;
+        write_private_file_atomic(&vault_path, &sealed.0)?;
+        return Ok(CredentialSource::Keychain);
+    }
+
+    if let Some(store) = store {
+        let writes_web_bot_auth = credentials.iter().any(|(provider, _)| {
+            matches!(
+                provider,
+                CredentialProvider::WebBotAuthJwk | CredentialProvider::WebBotAuthAgent
+            )
+        });
+        if storage == CredentialStorage::File
+            && writes_web_bot_auth
+            && read_vault_map_locked(&vault_path, store)?
+                .as_ref()
+                .is_some_and(contains_credentials)
+        {
+            bail!("Web Bot Auth credentials already exist in Keychain; remove the Keychain credential first or omit --storage file");
+        }
+    }
+    let (mut map, _) = read_credentials_map_locked(&file_path)?;
+    if require_absent && contains_credentials(&map) {
+        return Err(already_configured());
+    }
+    map.set_many(credentials);
+    write_credentials_map_locked(&file_path, &map.0)?;
+    Ok(CredentialSource::File)
 }
 
 pub fn remove_credential(
@@ -1600,6 +1632,116 @@ mod vault_tests {
             let key = guard.get_or_insert_with(|| candidate.try_into().unwrap());
             Ok(ZeroizingBytes(key.to_vec()))
         }
+    }
+
+    fn vault_set_many_with_store(
+        dir: &Path,
+        credentials: &[(CredentialProvider, &SecretString)],
+        store: &dyn VaultKeyStore,
+    ) -> Result<()> {
+        set_credentials_with_store(
+            dir,
+            credentials,
+            CredentialStorage::Keychain,
+            CredentialWrite::Replace,
+            Some(store),
+        )
+        .map(|_| ())
+    }
+
+    fn file_set_many(
+        dir: &Path,
+        credentials: &[(CredentialProvider, &SecretString)],
+    ) -> Result<()> {
+        set_credentials_with_store(
+            dir,
+            credentials,
+            CredentialStorage::File,
+            CredentialWrite::Replace,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn concurrent_web_bot_auth_initialization_writes_a_single_identity() {
+        let _env = ClearEnvGuard::clear_all_providers(&[]);
+        let dir = TempVaultDir::new();
+        let barrier = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let init = |agent| {
+                barrier.wait();
+                init_web_bot_auth(&dir.0, agent, CredentialStorage::File, false)
+            };
+            let first = scope.spawn(move || init("https://first.example/"));
+            let second = scope.spawn(move || init("https://second.example/"));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let (winner, loser) = match (first, second) {
+            (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+            results => panic!("expected exactly one successful initialization: {results:?}"),
+        };
+        assert!(loser.to_string().contains("already configured"));
+        let (file, _) = read_credentials_map_locked(&dir.0.join(CREDENTIALS_FILE_NAME)).unwrap();
+        assert_eq!(
+            file.0.get(CredentialProvider::WebBotAuthAgent.as_str()),
+            Some(&winner.agent_url)
+        );
+        let jwk: serde_json::Value =
+            serde_json::from_str(&file.0[CredentialProvider::WebBotAuthJwk.as_str()]).unwrap();
+        assert_eq!(jwk["x"], winner.public_jwk["x"]);
+    }
+
+    #[test]
+    fn forced_file_identity_initialization_rejects_either_shadowing_vault_entry() {
+        for provider in [
+            CredentialProvider::WebBotAuthJwk,
+            CredentialProvider::WebBotAuthAgent,
+        ] {
+            let dir = TempVaultDir::new();
+            let store = MockVaultKeyStore::new();
+            let existing = SecretString::new("existing");
+            vault_set_many_with_store(&dir.0, &[(provider, &existing)], &store).unwrap();
+
+            let jwk = SecretString::new("new-key");
+            let agent = SecretString::new("https://agent.example/");
+            let credentials = [
+                (CredentialProvider::WebBotAuthJwk, &jwk),
+                (CredentialProvider::WebBotAuthAgent, &agent),
+            ];
+            let error = set_credentials_with_store(
+                &dir.0,
+                &credentials,
+                CredentialStorage::File,
+                CredentialWrite::Initialize { force: true },
+                Some(&store),
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("remove the Keychain credential first or omit --storage file"));
+            assert!(!dir.0.join(CREDENTIALS_FILE_NAME).exists());
+        }
+    }
+
+    #[test]
+    fn non_force_vault_identity_initialization_checks_existing_file() {
+        let _env = ClearEnvGuard::clear_all_providers(&[]);
+        let dir = TempVaultDir::new();
+        let store = MockVaultKeyStore::new();
+        let agent = SecretString::new("https://agent.example/");
+        let credentials = [(CredentialProvider::WebBotAuthAgent, &agent)];
+        file_set_many(&dir.0, &credentials).unwrap();
+        let error = set_credentials_with_store(
+            &dir.0,
+            &credentials,
+            CredentialStorage::Keychain,
+            CredentialWrite::Initialize { force: false },
+            Some(&store),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("already configured"));
+        assert_eq!(store.call_count(), 0);
     }
 
     #[test]

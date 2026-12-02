@@ -150,7 +150,7 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
     for boundary in heading_boundaries(markdown) {
         let line_start = boundary.start;
         let level = boundary.level;
-        let heading = heading_label(boundary.label);
+        let heading = heading_label(&boundary.label);
         let normalized = heading
             .split_whitespace()
             .collect::<Vec<_>>()

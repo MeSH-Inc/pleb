@@ -5281,7 +5281,7 @@ fn markdown_comment_and_raw_html_headings_stay_out_of_projections() {
         "<!-- # Hidden inline heading -->\n",
         "<!--\n# Hidden title\nHidden Setext\n===\n<h1>Hidden HTML title</h1>\n-->\n",
         "<script>\n# Hidden script heading\n\nFake Setext\n===\n</script>\n",
-        "<div>\n# Hidden div heading\n</div>\n\n",
+        "<div><!-- note -->\n# Hidden div heading\n</div>\n\n",
         "# Manual\n\n",
         "```html\n<!--\n# Literal fenced heading\n```\n\n",
         "## Startup <!--\n# Hidden after heading text\n-->\n\nStart here.\n\n",
@@ -5368,7 +5368,10 @@ fn markdown_reference_flags_keep_only_definitions_with_surviving_uses() {
             content.contains("[Shared Label]: https://"),
             include_links || include_images
         );
-        assert!(!content.contains("unused.md"));
+        assert_eq!(
+            content.contains("unused.md"),
+            include_links || include_images
+        );
         assert!(content.contains("[undefined][missing]"));
         assert!(content.contains("[comment-only] and [fence-only]"));
         if !include_links {
@@ -5376,6 +5379,92 @@ fn markdown_reference_flags_keep_only_definitions_with_surviving_uses() {
             assert!(content.contains("Guide page and Index."));
         }
     }
+}
+
+#[test]
+fn markdown_titles_and_headings_keep_visible_text_around_inline_comments() {
+    let markdown = concat!(
+        "<div align=\"center\"><!-- note -->\n",
+        "    <!-- <h1>Hidden title</h1> -->\n",
+        "    <script>\n    <h1>Script title</h1>\n    </script>\n",
+        "## Bogus heading\n",
+        "<h1>Visible title</h1>\n",
+        "</div>\n\n",
+        "## A <!-- note --> B\n\nATX body.\n\n",
+        "C <!-- note --> D\n---\n\nSetext body.\n"
+    );
+    let url = Url::parse("https://example.com/README.md").unwrap();
+    let document = extract_document(
+        markdown,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(document.title.as_deref(), Some("Visible title"));
+    let outline = pleb::extract::extract_outline(&document.content);
+    assert_eq!(outline.content.lines().count(), 2, "{}", outline.content);
+    for label in ["## A B", "## C D"] {
+        assert!(outline.content.contains(label), "{}", outline.content);
+    }
+}
+
+#[test]
+fn markdown_reference_lookahead_preserves_definitions_and_rewrites_independent_links() {
+    let markdown = concat!(
+        "- First item\n\n",
+        "    [Indented][deep]\n\n",
+        "[ordinary][text](/there) [![Sample][img]][unknown] [STRASSE]\n\n",
+        "[deep]: destination\n",
+        "[unused]: destination\n",
+        "[img]: ./sample.png\n",
+        "[Straße]: ./guide.md\n",
+    );
+    let url = Url::parse("https://example.com/README.md").unwrap();
+    let extract = |include_links, include_images| {
+        extract_document(
+            markdown,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links,
+                include_images,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .content
+    };
+    let all = extract(true, true);
+    assert!(all.contains("[deep]: destination"), "{all}");
+    assert!(all.contains("[unused]: destination"), "{all}");
+    assert!(
+        all.contains("[ordinary][text](https://example.com/there)"),
+        "{all}"
+    );
+    assert!(
+        all.contains("[Straße]: https://example.com/guide.md"),
+        "{all}"
+    );
+    let links = extract(true, false);
+    assert!(!links.contains("![Sample]"), "{links}");
+    assert!(!links.contains("[img]:"), "{links}");
+    let neither = extract(false, false);
+    assert!(!neither.contains("[unused]:"), "{neither}");
+    assert!(neither.contains("[ordinary]text"), "{neither}");
+    assert!(neither.contains("STRASSE"), "{neither}");
+}
+
+#[test]
+fn focus_reports_truncation_when_only_the_preamble_is_discarded() {
+    let markdown = format!(
+        "{}\n\n## Protocol\n\nRecovery instructions.",
+        "Introduction. ".repeat(24)
+    );
+    let (focused, truncated) =
+        pleb::extract::focus::focus_document(&markdown, "recovery", 200, true);
+    assert_eq!(focused, "## Protocol\n\nRecovery instructions.");
+    assert!(truncated);
 }
 
 #[test]

@@ -18,8 +18,8 @@ use super::protocol::{
 use crate::context::ensure_private_dir;
 use crate::transport::cef::{CefRenderOptions, CefRenderer};
 use crate::transport::{
-    is_retryable_network_error, transport_error_kind, RequestHeaderOptions, ResponseTooLargeError,
-    TransportClient, TransportErrorKind,
+    is_retryable_network_error, transport_error_kind, ChallengeTransportError,
+    RequestHeaderOptions, ResponseTooLargeError, TransportClient, TransportErrorKind,
 };
 
 const MAX_PROXY_SLOTS: usize = 4;
@@ -509,6 +509,8 @@ async fn handle_connection(
                                     Some(TransportErrorKind::ResponseTooLarge),
                                     Some(too_large.limit_bytes),
                                 )
+                            } else if let Some(challenge) = err.downcast_ref::<ChallengeTransportError>() {
+                                DaemonResponseHeader::challenge(challenge)
                             } else {
                                 let kind =
                                     transport_error_kind(&err).unwrap_or(TransportErrorKind::Network);

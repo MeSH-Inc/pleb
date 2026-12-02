@@ -871,6 +871,130 @@ async fn offline_reextracted_diff_citations_reopen_archived_setext_bytes() {
     }
 }
 
+#[test]
+fn offline_reextracted_diff_resolves_renumbered_headings_and_shifted_archived_spans() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let collection = "audit".parse().unwrap();
+    success(evidence(state, &["init", "audit"]));
+    let store = EvidenceStore::open_existing(state).unwrap().unwrap();
+    let recipe = ProjectionRecipe::PlainText { content_type: None };
+    let archived_lead = "# Parent\n\nShort.\n\n<!--\n";
+    let removed = "## Status\n\nHidden.\n-->\n\n";
+    let visible = "## Status\n\nVisible.\n\n";
+    let old_tail = "## Before\n\nOld.";
+    let new_tail = "## Before\n\nRe-extracted.";
+    let archived = format!("{archived_lead}{removed}{visible}{old_tail}");
+    let raw =
+        format!("# Parent\n\nA longer opening paragraph.\n\n<!--\n{removed}{visible}{new_tail}");
+    let save = |raw: &str, text: &str, units_hint| {
+        store
+            .commit_snapshot(
+                &collection,
+                CommitSnapshot {
+                    origin_kind: OriginKind::LocalImport,
+                    requested_url: None,
+                    final_url: None,
+                    representation_url: None,
+                    status_code: None,
+                    content_type: None,
+                    strategy: "local_import",
+                    raw_bytes: raw.as_bytes(),
+                    recipe: &recipe,
+                    projected: &pleb::fetch::ProjectedRepresentation {
+                        document: pleb::extract::ExtractedDocument {
+                            content: text.into(),
+                            ..Default::default()
+                        },
+                        content_outcome: pleb::fetch::ContentOutcome::Complete,
+                        units_hint,
+                    },
+                },
+            )
+            .unwrap()
+    };
+    let left = save(
+        &raw,
+        &archived,
+        ProjectionUnitsHint::OpenApi {
+            spans: [
+                (0, "Parent", "h:parent#0"),
+                (archived_lead.len(), "Status", "h:parent/status#0"),
+                (
+                    archived_lead.len() + removed.len(),
+                    "Status",
+                    "h:parent/status#1",
+                ),
+                (
+                    archived_lead.len() + removed.len() + visible.len(),
+                    "Before",
+                    "h:parent/before#0",
+                ),
+            ]
+            .into_iter()
+            .map(|(byte_start, heading, alignment_key)| ProjectionUnitStart {
+                byte_start,
+                heading: heading.into(),
+                alignment_key: alignment_key.into(),
+            })
+            .collect(),
+        },
+    );
+    let right_raw = "# Parent\n\n## Status\n\nCurrent.\n\n## Before\n\nCurrent.";
+    let right = save(right_raw, right_raw, ProjectionUnitsHint::Markdown);
+    let left_ref = format!("audit/{}", left.snapshot_id);
+    let right_ref = format!("audit/{}", right.snapshot_id);
+    let hidden = format!("cite:{left_ref}#sec:1");
+    let original = format!("cite:{left_ref}#sec:2");
+    let current = format!("cite:{right_ref}#sec:1");
+    error(
+        evidence(state, &["diff", &hidden, &current, "--reextract"]),
+        1,
+        "invalid_citation",
+    );
+    let passage = success(evidence(
+        state,
+        &["diff", &original, &current, "--reextract"],
+    ));
+    assert_eq!(passage["left_citation"], original);
+    assert_eq!(passage["left_slice_sha256"], sha256_hex(visible.as_bytes()));
+
+    let snapshot = success(evidence(
+        state,
+        &["diff", &left_ref, &right_ref, "--reextract"],
+    ));
+    let changed = snapshot["changed_units"].as_array().unwrap();
+    let left_unit = |heading: &str| {
+        &changed
+            .iter()
+            .find(|unit| unit["left"]["heading"] == heading)
+            .unwrap()["left"]
+    };
+    assert_eq!(left_unit("Status")["citation"], original);
+    assert_eq!(left_unit("Status")["locator"], "sec:1");
+    let read = success(evidence(
+        state,
+        &["read", string(left_unit("Status"), "citation")],
+    ));
+    assert_eq!(read["content"], visible);
+    let archived_tail = format!("cite:{left_ref}#sec:3");
+    let current_tail = format!("cite:{right_ref}#sec:2");
+    let changed_passage = success(evidence(
+        state,
+        &["diff", &archived_tail, &current_tail, "--reextract"],
+    ));
+    assert_eq!(
+        changed_passage["left_citation"],
+        left_unit("Before")["citation"]
+    );
+    assert_eq!(
+        changed_passage["left_citation"],
+        format!("{left_ref}#sec:2 (re-extracted only)")
+    );
+    assert!(string(left_unit("Before"), "citation").ends_with("(re-extracted only)"));
+    assert!(string(&snapshot, "left_citation").ends_with("(re-extracted only)"));
+}
+
 #[tokio::test]
 async fn offline_reextract_reproduces_html_mirror_forge_openapi_and_pdf() {
     let directory = TempStateDir::new();
@@ -1651,6 +1775,48 @@ async fn localhost_capture_prefers_a_body_confirmed_challenge_to_a_refusal() {
         );
     }
     assert!(!state.path().join("evidence").exists());
+}
+
+#[tokio::test]
+async fn localhost_ordinary_transports_report_challenges_before_reading_failed_or_oversized_bodies()
+{
+    use pleb::transport::{transport_error_kind, TransportClient, TransportErrorKind};
+
+    let state = TempStateDir::new();
+    let config = real_runtime(state.path());
+    let origin = Origin::start().await;
+    let clients = [
+        TransportClient::new_http1(None, config.timeout).unwrap(),
+        RuntimeContext::new(config).unwrap().client,
+    ];
+    for (index, client) in clients.iter().enumerate() {
+        for (status, action, body, limit) in [
+            ("202 Accepted", "challenge", "short", 4096),
+            ("405 Method Not Allowed", "captcha", "body over the cap", 1),
+        ] {
+            let path = format!("/challenge-{index}-{action}");
+            let response = format!(
+                "HTTP/1.1 {status}\r\nX-Amzn-Waf-Action: {action}\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{body}"
+            );
+            origin
+                .first_replies
+                .lock()
+                .unwrap()
+                .insert(path.clone(), response.into_bytes());
+            let error = match client
+                .get_with_options(&origin.url(&path), client.default_timeout(), limit, false)
+                .await
+            {
+                Ok(_) => panic!("expected a challenge from {}", client.transport_name()),
+                Err(error) => error,
+            };
+            assert_eq!(
+                transport_error_kind(&error),
+                Some(TransportErrorKind::ChallengeBlocked)
+            );
+        }
+    }
+    assert_eq!(origin.requests.lock().unwrap().len(), 4);
 }
 
 #[cfg(feature = "cronet")]

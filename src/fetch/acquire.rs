@@ -177,6 +177,16 @@ pub(super) async fn check_capture_robots(
 }
 
 fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(), FetchError> {
+    if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
+        response.status,
+        &response.diagnostics,
+    ) {
+        return Err(FetchError::Challenge {
+            url: response.final_url.clone(),
+            status: response.status,
+            reason: reason.to_string(),
+        });
+    }
     let html = response.is_html()
         || extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
     if html || matches!(response.status, 403 | 429 | 503) {
@@ -626,6 +636,15 @@ pub(super) async fn acquire_raw_source(
         .as_ref()
         .map(|e| e.representation_url())
         .unwrap_or(raw_str);
+    let evict_raw_stale =
+        || evict_stale(ctx, cache_gen, cache_key.as_deref(), stale_entry.as_ref());
+    let map_raw_error = |err| {
+        let error = map_acquisition_error(raw_str, err, max_bytes);
+        if matches!(error, FetchError::Challenge { .. }) {
+            evict_raw_stale();
+        }
+        error
+    };
     let mut resp = match execute_acquisition_get(
         ctx,
         client,
@@ -641,7 +660,7 @@ pub(super) async fn acquire_raw_source(
         Ok(resp) => resp,
         Err(err) => {
             if is_terminal_acquisition_error(&err, evidence_capture) {
-                return Err(map_acquisition_error(raw_str, err, max_bytes));
+                return Err(map_raw_error(err));
             }
             if (ctx.is_authenticated() || options.public_only)
                 && matches!(
@@ -724,13 +743,14 @@ pub(super) async fn acquire_raw_source(
                 r
             }
             Err(err) if is_terminal_acquisition_error(&err, evidence_capture) => {
-                return Err(map_acquisition_error(raw_str, err, max_bytes));
+                return Err(map_raw_error(err));
             }
             Err(_) => return Ok(None),
         };
     }
 
-    let binary_or_html = probe_is_binary_or_html(&resp, evidence_capture)?;
+    let binary_or_html =
+        probe_is_binary_or_html(&resp, evidence_capture).inspect_err(|_| evict_raw_stale())?;
     if !evidence_capture
         && options.respect_robots
         && resp.final_url != raw_str
@@ -2960,7 +2980,7 @@ pub(super) fn map_transport_error(
         return FetchError::Challenge {
             url: challenge.url.clone(),
             status: challenge.status,
-            reason: challenge.reason.to_string(),
+            reason: challenge.reason.clone(),
         };
     }
     if let Some(refusal) = err.downcast_ref::<PublicCaptureDisallowedError>() {
@@ -2990,8 +3010,47 @@ mod evidence_tests {
     use super::*;
 
     #[test]
+    fn aws_waf_status_pairs_are_terminal_in_ordinary_and_public_acquisition() {
+        use crate::policy::classify::classify_definitive_challenge_headers;
+        use crate::transport::{ChallengeTransportError, DiagnosticHeaders};
+
+        for (status, action) in [
+            (202, "challenge"),
+            (405, "CaPtChA"),
+            (403, "captcha"),
+            (503, "challenge"),
+        ] {
+            let mut headers = DiagnosticHeaders::default();
+            headers.capture_header("x-amzn-waf-action", action);
+            let reason = classify_definitive_challenge_headers(status, &headers).unwrap();
+            let error: anyhow::Error = ChallengeTransportError {
+                url: "https://example.com/README.md".into(),
+                status,
+                reason: reason.to_string(),
+            }
+            .into();
+            assert!(is_terminal_acquisition_error(&error, false));
+            assert!(is_terminal_acquisition_error(&error, true));
+            assert!(
+                matches!(map_acquisition_error("https://example.com", error, 1),
+                FetchError::Challenge { status: mapped, .. } if mapped == status)
+            );
+        }
+        for (status, action) in [
+            (200, "challenge"),
+            (202, "captcha"),
+            (405, "challenge"),
+            (403, "notcaptcha"),
+        ] {
+            let mut headers = DiagnosticHeaders::default();
+            headers.capture_header("x-amzn-waf-action", action);
+            assert!(classify_definitive_challenge_headers(status, &headers).is_none());
+        }
+    }
+
+    #[test]
     fn raw_and_mirror_probes_preserve_confirmed_challenges_in_both_modes() {
-        let response = crate::transport::HttpResponse {
+        let mut response = crate::transport::HttpResponse {
             status: 503,
             final_url: "https://example.com/README.md".into(),
             content_type: Some("text/markdown".into()),
@@ -3009,6 +3068,17 @@ mod evidence_tests {
                 error,
                 FetchError::Challenge { status: 503, url, .. } if url == response.final_url
             ));
+        }
+
+        response.status = 202;
+        response.body.clear();
+        response
+            .diagnostics
+            .capture_header("x-amzn-waf-action", "challenge");
+        for evidence_capture in [false, true] {
+            let error = probe_is_binary_or_html(&response, evidence_capture).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(matches!(error, FetchError::Challenge { status: 202, .. }));
         }
     }
 
