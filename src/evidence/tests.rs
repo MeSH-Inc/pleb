@@ -1327,3 +1327,41 @@ fn evidence_search_matches_reference_bm25_with_one_read_per_snapshot_at_the_inli
 fn evidence_search_matches_reference_bm25_and_rereads_only_distinct_winning_snapshots() {
     verify_search_ranking_and_reads(15, 10);
 }
+
+#[test]
+fn streaming_snippet_selector_handles_large_repetitive_passage_with_bounded_window() {
+    use super::search::search_snapshots;
+
+    let state = StateDirectory::new();
+    let (store, collection, _) = initialize(&state, 1);
+    let mut content = String::from("# Repetitive\n\n");
+    for _ in 0..262_144 {
+        content.push_str("aa ");
+    }
+    content.push_str("tail aa bb end\n");
+    store
+        .commit_snapshot(
+            &collection,
+            local_snapshot(content.as_bytes(), &document(&content)),
+        )
+        .unwrap();
+
+    let locked = store.lock_collection(&collection).unwrap();
+    let output = search_snapshots(locked.manifest(), "aa bb", 5, Some(24), &mut |id| {
+        locked.read_snapshot_and_projection(id, false)
+    })
+    .unwrap();
+    assert_eq!(output.matches.len(), 1);
+    let hit = &output.matches[0];
+    assert!(hit.snippet.contains("aa bb"), "{:?}", hit.snippet);
+    assert!(hit.snippet.len() <= 24);
+    let snippet_citation = hit.snippet_citation.as_ref().unwrap();
+    let read = locked
+        .read_snapshot_and_projection(&hit.snapshot_id, false)
+        .unwrap();
+    let (range, _) = snippet_citation
+        .as_handle()
+        .resolve_range(&read.projection, &read.record.units)
+        .unwrap();
+    assert_eq!(&read.projection[range], hit.snippet);
+}

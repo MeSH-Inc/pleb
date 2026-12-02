@@ -252,7 +252,17 @@ struct CacheControlDirectives {
     saw_private: bool,
     saw_invalid: bool,
     must_revalidate_immediately: bool,
+    max_age_canonical: Option<String>,
     max_age_secs: Option<u64>,
+}
+
+fn canonical_decimal_digits(digits: &str) -> &str {
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0"
+    } else {
+        trimmed
+    }
 }
 
 impl CacheControlDirectives {
@@ -292,8 +302,14 @@ impl CacheControlDirectives {
                     self.saw_invalid = true;
                     continue;
                 };
-                let seconds = value.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS);
-                self.saw_invalid |= *self.max_age_secs.get_or_insert(seconds) != seconds;
+                let canonical = canonical_decimal_digits(&value);
+                if let Some(existing) = &self.max_age_canonical {
+                    self.saw_invalid |= existing != canonical;
+                } else {
+                    self.max_age_canonical = Some(canonical.to_owned());
+                    self.max_age_secs =
+                        Some(canonical.parse::<u64>().unwrap_or(PAGE_CACHE_MAX_TTL_SECS));
+                }
             }
         }
     }
@@ -1497,8 +1513,18 @@ mod tests {
                 true,
             ),
             (vec!["max-age=60", "max-age=60, no-cache"], Some(60), true),
+            (vec!["max-age=0060", "max-age=60"], Some(60), false),
+            (vec!["max-age=000", "max-age=0"], Some(0), false),
             (
                 vec!["max-age=18446744073709551616"],
+                Some(PAGE_CACHE_MAX_TTL_SECS),
+                false,
+            ),
+            (
+                vec![
+                    "max-age=18446744073709551616",
+                    "max-age=0018446744073709551616",
+                ],
                 Some(PAGE_CACHE_MAX_TTL_SECS),
                 false,
             ),
@@ -1516,6 +1542,28 @@ mod tests {
                     refusal: None,
                 },
                 "{fields:?}"
+            );
+        }
+
+        // Distinct max-age values must conflict before u64 overflow clamping.
+        for conflicting in [
+            vec!["max-age=18446744073709551616, max-age=3600"],
+            vec!["max-age=3600", "max-age=18446744073709551616"],
+            vec!["max-age=18446744073709551616, max-age=18446744073709551617"],
+        ] {
+            let headers = conflicting
+                .iter()
+                .map(|field| (*field).to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                evaluate_cache_control(&headers),
+                CacheDirectiveEval {
+                    cacheable: false,
+                    must_revalidate_immediately: false,
+                    max_age_secs: None,
+                    refusal: Some(PublicCaptureRefusal::InvalidCacheControl),
+                },
+                "{conflicting:?}"
             );
         }
     }

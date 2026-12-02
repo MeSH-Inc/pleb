@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, Once};
 
-use common::{build_minimal_text_pdf, TempStateDir};
+use common::{build_minimal_text_pdf, build_outlined_text_pdf, TempStateDir};
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::auth::{init_web_bot_auth, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -491,14 +491,22 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
         ),
         (
             "pages.pdf",
-            build_minimal_text_pdf(&["General notes", "A lead-in before pagemarker and its details"]),
+            build_outlined_text_pdf(
+                &[
+                    "General notes",
+                    "A lead-in before pagemarker and its details",
+                ],
+                &["Section overview before tocmarker entry"],
+            ),
             "pagemarker",
             "page:2",
         ),
         ("overflow.md", overflow.into_bytes(), "overflowmarker", "tail"),
         (
             "document.md",
-            "Café 🚀 near documentmarker 船é🚀 and its details.\n".as_bytes().to_vec(),
+            "Café 🚀 near documentmarker 船é🚀 and its details.\n"
+                .as_bytes()
+                .to_vec(),
             "documentmarker",
             "doc",
         ),
@@ -512,8 +520,15 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             &["--allow-mcp-exposure"],
         ));
     }
+    let replay_queries = [
+        ("sectionmarker", "sec:1"),
+        ("tocmarker", "toc"),
+        ("pagemarker", "page:2"),
+        ("overflowmarker", "tail"),
+        ("documentmarker", "doc"),
+    ];
     let mut expected_hits = Vec::new();
-    for (_, _, query, locator) in specimens {
+    for (query, locator) in replay_queries {
         let arguments = ["search", "audit", query, "--max-bytes", "26"];
         let output = success(evidence(state, &arguments));
         assert_eq!(output["total_matches"], 1, "{query}");
@@ -529,7 +544,10 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
         assert_eq!(read["content"], snippet);
         assert_eq!(read["truncated"], false);
         let absolute_start = read["byte_start"].as_u64().unwrap() as usize;
-        assert_eq!(absolute_start == sliced.slice().start, locator == "doc");
+        assert_eq!(
+            absolute_start == sliced.slice().start,
+            matches!(locator, "doc" | "toc")
+        );
 
         let plain = plain_command(state)
             .arg("evidence")
@@ -1184,7 +1202,7 @@ async fn localhost_capture_keeps_a_header_confirmed_challenge_after_a_short_body
                 url: challenged_url,
                 status: challenged_status,
                 ..
-            }) if challenged_url == url && challenged_status == expected_status
+            }) if challenged_url == origin.base && challenged_status == expected_status
         ));
         assert_eq!(
             origin
@@ -1280,7 +1298,7 @@ async fn localhost_capture_reports_the_challenged_redirect_hop() {
             url: challenged_url,
             status: 403,
             ..
-        }) if challenged_url == origin.url("/challenge")
+        }) if challenged_url == origin.base
     ));
     let requests = origin.requests.lock().unwrap();
     for path in ["/start", "/challenge"] {
@@ -2133,4 +2151,200 @@ async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
     assert_eq!(payload["exit_code"], 1);
     assert_eq!(files(&state.join("evidence")), before);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn localhost_capture_redacts_redirect_secrets_headers_and_meta_refresh_credentials() {
+    let state = TempStateDir::new();
+    let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
+    let origin = Origin::start().await;
+    let collection: pleb::evidence::CollectionName = "audit".parse().unwrap();
+
+    // 1. Clean redirect to a signed URL that challenges on 403 must redact query/path
+    //    while preserving origin, HTTP status, typed challenge kind, and exit code 2.
+    origin.serve(
+        "/signed-start",
+        Response {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers: "Location: /secret-challenge?sig=TOP_SECRET_SIG_999\r\nCache-Control: public, max-age=60\r\n",
+            body: Vec::new(),
+        },
+    );
+    origin.serve(
+        "/secret-challenge?sig=TOP_SECRET_SIG_999",
+        Response {
+            status: "403 Forbidden",
+            content_type: "text/html",
+            headers: "CF-Mitigated: challenge\r\nCache-Control: public, max-age=60\r\n",
+            body: b"<html><body>Just a moment...</body></html>".to_vec(),
+        },
+    );
+    let challenge_err = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/signed-start"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(challenge_err.kind(), "challenge");
+    assert_eq!(challenge_err.exit_code(), 2);
+    let challenge_msg = challenge_err.to_string();
+    assert!(challenge_msg.contains(&origin.base), "{challenge_msg}");
+    assert!(
+        !challenge_msg.contains("TOP_SECRET_SIG_999"),
+        "{challenge_msg}"
+    );
+    assert!(
+        !challenge_msg.contains("/secret-challenge"),
+        "{challenge_msg}"
+    );
+
+    // 2. Blocked response carrying WWW-Authenticate header must redact raw header values
+    //    while preserving blocked kind, status, origin, and exit code 2.
+    origin.serve(
+        "/forbidden-auth",
+        Response {
+            status: "403 Forbidden",
+            content_type: "text/plain",
+            headers: "WWW-Authenticate: Bearer realm=\"SECRET_REALM_888\"\r\nServer: SecretEdge/9\r\nCache-Control: public, max-age=60\r\n",
+            body: b"Forbidden".to_vec(),
+        },
+    );
+    let blocked_err = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/forbidden-auth"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blocked_err.kind(), "blocked");
+    assert_eq!(blocked_err.exit_code(), 2);
+    let blocked_msg = blocked_err.to_string();
+    assert!(blocked_msg.contains(&origin.base), "{blocked_msg}");
+    assert!(!blocked_msg.contains("SECRET_REALM_888"), "{blocked_msg}");
+    assert!(!blocked_msg.contains("SecretEdge"), "{blocked_msg}");
+
+    // 3. Meta-refresh carrying userinfo credentials must never echo password or query.
+    let credentialed_refresh = format!(
+        "{}/priv?tok=SECRET_TOK_777",
+        origin
+            .base
+            .replacen("http://", "http://alice:SECRET_PASS_777@", 1)
+    );
+    origin.serve(
+        "/meta-secret",
+        Response::html(
+            &format!(
+                r#"<!doctype html><html><head><meta http-equiv="refresh" content="0;url={credentialed_refresh}"></head><body>Redirecting</body></html>"#
+            ),
+            "Cache-Control: public, max-age=60\r\n",
+        ),
+    );
+    let meta_err = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/meta-secret"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(meta_err.kind(), "invalid_url", "{meta_err}");
+    let meta_msg = meta_err.to_string();
+    assert!(!meta_msg.contains("SECRET_PASS_777"), "{meta_msg}");
+    assert!(!meta_msg.contains("SECRET_TOK_777"), "{meta_msg}");
+    assert!(origin
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(path, _)| !path.starts_with("/priv")));
+    assert!(!state.path().join("evidence").exists());
+}
+
+#[tokio::test]
+async fn strict_public_capture_rejects_incompatible_daemon_and_signed_transport_apis() {
+    use pleb::auth::SecretString;
+    use pleb::transport::web_bot_auth::{execute_signed_get, WebBotAuthSigner};
+    use pleb::transport::{
+        transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,
+    };
+
+    let state = TempStateDir::new();
+    let origin = Origin::start().await;
+    origin.serve(
+        "/ok",
+        Response::html(HTML, "Cache-Control: public, max-age=60\r\n"),
+    );
+    let strict_opts = RequestHeaderOptions {
+        require_public_capture_headers: true,
+        ..Default::default()
+    };
+
+    // Daemon transport omits strict capture checks from v6 wire and must fail closed before IPC.
+    let daemon_client = TransportClient::new_daemon(
+        state.path().to_path_buf(),
+        None,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
+        false,
+    )
+    .with_daemon_executable(Some(state.path().join("must-not-spawn-daemon")));
+    let daemon_err = daemon_client
+        .get_with_request_options(
+            &origin.url("/ok"),
+            std::time::Duration::from_secs(5),
+            4096,
+            &strict_opts,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&daemon_err),
+        Some(TransportErrorKind::PublicCaptureDisallowed)
+    );
+    assert!(
+        daemon_err.to_string().contains("incomplete_headers"),
+        "{daemon_err}"
+    );
+
+    // Signed Web Bot Auth helper must fail closed before signing or network I/O.
+    let jwk = r#"{"crv":"Ed25519","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
+    let signer = WebBotAuthSigner::from_credentials(
+        &SecretString::new(jwk),
+        &SecretString::new("https://web-bot-auth.example.workers.dev"),
+    )
+    .unwrap();
+    let direct_client =
+        TransportClient::new_anonymous_cookieless(None, std::time::Duration::from_secs(5)).unwrap();
+    let signed_err = execute_signed_get(
+        &direct_client,
+        &origin.url("/ok"),
+        std::time::Duration::from_secs(5),
+        4096,
+        &strict_opts,
+        Some(&signer),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&signed_err),
+        Some(TransportErrorKind::PublicCaptureDisallowed)
+    );
+    assert!(
+        signed_err.to_string().contains("authenticated_request"),
+        "{signed_err}"
+    );
+    assert!(
+        origin.requests.lock().unwrap().is_empty(),
+        "incompatible strict transport requests must make zero network calls"
+    );
 }

@@ -90,16 +90,42 @@ pub async fn send_rpc_with_wire_size(
 
 /// Build a minimal, spec-valid PDF 1.4 containing one page per entry in `pages`.
 pub fn build_minimal_text_pdf(pages: &[&str]) -> Vec<u8> {
-    build_text_pdf(pages, None)
+    build_pdf_with_options(pages, None, &[])
 }
 
 /// Build a text PDF whose font optionally declares a ToUnicode CMap.
 pub fn build_text_pdf(pages: &[&str], mapping: Option<&str>) -> Vec<u8> {
+    build_pdf_with_options(pages, mapping, &[])
+}
+
+/// Build a minimal PDF 1.4 with top-level `/Outlines` entries so extraction emits `## Contents`.
+pub fn build_outlined_text_pdf(pages: &[&str], outline_titles: &[&str]) -> Vec<u8> {
+    build_pdf_with_options(pages, None, outline_titles)
+}
+
+fn escape_pdf_literal(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
+
+fn build_pdf_with_options(
+    pages: &[&str],
+    mapping: Option<&str>,
+    outline_titles: &[&str],
+) -> Vec<u8> {
     let mut objects: Vec<String> = Vec::new();
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", 4 + i * 2))
         .collect();
-    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    let outlines_id = (!outline_titles.is_empty())
+        .then_some(4 + pages.len() * 2 + usize::from(mapping.is_some()));
+    let catalog_outlines = outlines_id
+        .map(|id| format!(" /Outlines {id} 0 R"))
+        .unwrap_or_default();
+    objects.push(format!(
+        "<< /Type /Catalog /Pages 2 0 R{catalog_outlines} >>"
+    ));
     objects.push(format!(
         "<< /Type /Pages /Kids [{}] /Count {} >>",
         kids.join(" "),
@@ -116,10 +142,7 @@ pub fn build_text_pdf(pages: &[&str], mapping: Option<&str>) -> Vec<u8> {
         objects.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
         ));
-        let escaped = text
-            .replace('\\', "\\\\")
-            .replace('(', "\\(")
-            .replace(')', "\\)");
+        let escaped = escape_pdf_literal(text);
         let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET");
         objects.push(format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
@@ -131,6 +154,31 @@ pub fn build_text_pdf(pages: &[&str], mapping: Option<&str>) -> Vec<u8> {
             "<< /Length {} >>\nstream\n{mapping}endstream",
             mapping.len()
         ));
+    }
+    if let Some(root_id) = outlines_id {
+        let first_id = root_id + 1;
+        let last_id = root_id + outline_titles.len();
+        objects.push(format!(
+            "<< /Type /Outlines /First {first_id} 0 R /Last {last_id} 0 R /Count {} >>",
+            outline_titles.len()
+        ));
+        for (idx, title) in outline_titles.iter().enumerate() {
+            let item_id = first_id + idx;
+            let prev = if idx > 0 {
+                format!(" /Prev {} 0 R", item_id - 1)
+            } else {
+                String::new()
+            };
+            let next = if idx + 1 < outline_titles.len() {
+                format!(" /Next {} 0 R", item_id + 1)
+            } else {
+                String::new()
+            };
+            objects.push(format!(
+                "<< /Title ({}) /Parent {root_id} 0 R{prev}{next} /Dest [4 0 R /Fit] >>",
+                escape_pdf_literal(title)
+            ));
+        }
     }
     let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
     let mut offsets = Vec::with_capacity(objects.len());

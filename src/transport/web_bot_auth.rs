@@ -301,6 +301,13 @@ pub async fn execute_signed_get(
             .get_with_request_options(url, timeout, max_body_bytes, opts)
             .await;
     };
+    if opts.require_public_capture_headers {
+        return Err(anyhow::Error::new(
+            crate::transport::PublicCaptureDisallowedError {
+                refusal: PublicCaptureRefusal::AuthenticatedRequest,
+            },
+        ));
+    }
 
     let origin_url = Url::parse(url).map_err(|_| {
         anyhow::Error::new(TransportError::new(

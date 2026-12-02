@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use schemars::JsonSchema;
@@ -122,7 +122,7 @@ pub(crate) fn search_snapshots(
     let mut matched_snapshots = Vec::new();
     let mut candidates = Vec::new();
     let mut inline_excerpts = Some(Vec::new());
-    let mut occurrences = Vec::new();
+    let mut selector = SnippetWindowSelector::new(terms.len(), snippet_bytes);
 
     for id in manifest.snapshots.keys() {
         let id = SnapshotId::parse(id)?;
@@ -130,10 +130,14 @@ pub(crate) fn search_snapshots(
         let mut snapshot_idx = None;
         for (unit_index, unit) in read.record.units.into_iter().enumerate() {
             let passage = &read.projection[unit.byte_start..unit.byte_end];
+            let capture_window = inline_excerpts.is_some();
+            if capture_window {
+                selector.reset(snippet_bytes);
+            }
             statistics.measure(
                 passage,
                 &term_indices,
-                inline_excerpts.as_ref().map(|_| &mut occurrences),
+                capture_window.then_some(&mut selector),
             );
             output.searched_units += 1;
             total_length += statistics.length;
@@ -171,14 +175,15 @@ pub(crate) fn search_snapshots(
 
             if candidates.len() == INLINE_SNIPPET_CANDIDATE_CAP {
                 inline_excerpts = None;
-                occurrences = Vec::new();
+                selector.reset(snippet_bytes);
             }
             if let Some(excerpts) = &mut inline_excerpts {
+                let (snippet, snippet_range) = selector.finish(passage);
                 excerpts.push(Some(InlineExcerpt::new(
                     unit,
-                    passage,
-                    &occurrences,
-                    snippet_bytes,
+                    passage.len(),
+                    snippet,
+                    snippet_range,
                 )?));
             }
             candidates.push(MatchedUnitScore {
@@ -245,10 +250,11 @@ pub(crate) fn search_snapshots(
             for (rank, unit_index, score) in winners {
                 let unit = &read.record.units[unit_index];
                 let passage = &read.projection[unit.byte_start..unit.byte_end];
-                occurrences.clear();
-                collect_occurrences(passage, &term_indices, &mut occurrences);
+                selector.reset(snippet_bytes);
+                stream_occurrences(passage, &term_indices, &mut selector);
+                let (snippet, snippet_range) = selector.finish(passage);
                 let excerpt =
-                    InlineExcerpt::new(unit.clone(), passage, &occurrences, snippet_bytes)?;
+                    InlineExcerpt::new(unit.clone(), passage.len(), snippet, snippet_range)?;
                 hits[rank] = Some(excerpt.into_hit(&manifest.collection, snapshot, score)?);
             }
         }
@@ -307,16 +313,15 @@ struct InlineExcerpt {
 impl InlineExcerpt {
     fn new(
         unit: PassageUnit,
-        passage: &str,
-        occurrences: &[Occurrence],
-        maximum: usize,
+        unit_bytes: usize,
+        snippet: String,
+        snippet_range: Option<(usize, usize)>,
     ) -> Result<Self, EvidenceError> {
-        let (snippet, snippet_range) = select_snippet_window(passage, occurrences, maximum);
         Ok(Self {
             locator: CitationLocator::parse(&unit.locator)?,
             heading: unit.heading,
             heading_path: unit.heading_path,
-            unit_bytes: passage.len(),
+            unit_bytes,
             snippet,
             snippet_range,
         })
@@ -359,6 +364,7 @@ impl InlineExcerpt {
     }
 }
 
+#[cfg(test)]
 type Occurrence = (usize, usize, usize);
 
 struct UnitStatistics {
@@ -380,15 +386,12 @@ impl UnitStatistics {
         &mut self,
         passage: &str,
         term_indices: &BTreeMap<&str, usize>,
-        mut occurrences: Option<&mut Vec<Occurrence>>,
+        mut selector: Option<&mut SnippetWindowSelector>,
     ) {
         for index in self.matched_terms.drain(..) {
             self.frequencies[index] = 0;
         }
         self.length = 0;
-        if let Some(occurrences) = &mut occurrences {
-            occurrences.clear();
-        }
         for_each_term(passage, |offset, term| {
             self.length += 1;
             if let Some(&index) = term_indices.get(term.as_str()) {
@@ -396,26 +399,177 @@ impl UnitStatistics {
                     self.matched_terms.push(index);
                 }
                 self.frequencies[index] += 1;
-                if let Some(occurrences) = &mut occurrences {
-                    occurrences.push((offset, offset + term.len(), index));
+                if let Some(selector) = &mut selector {
+                    selector.push(offset, offset + term.len(), index);
                 }
             }
         });
     }
 }
 
-fn collect_occurrences(
+fn stream_occurrences(
     passage: &str,
     term_indices: &BTreeMap<&str, usize>,
-    occurrences: &mut Vec<Occurrence>,
+    selector: &mut SnippetWindowSelector,
 ) {
     for_each_term(passage, |offset, term| {
         if let Some(&index) = term_indices.get(term.as_str()) {
-            occurrences.push((offset, offset + term.len(), index));
+            selector.push(offset, offset + term.len(), index);
         }
     });
 }
 
+/// Streaming, bounded-memory window selector for ordered matched occurrences.
+///
+/// `for_each_term` emits ASCII tokens in non-decreasing start order. Buffering only
+/// active starts within `maximum` bytes and maintaining a monotonic per-term end
+/// deque selects the globally optimal fully-contained-occurrence span in linear
+/// time with `O(maximum)` scratch memory regardless of passage size.
+struct SnippetWindowSelector {
+    maximum: usize,
+    first_start: Option<usize>,
+    starts: VecDeque<usize>,
+    per_term: Vec<VecDeque<(usize, usize)>>,
+    active_terms: Vec<usize>,
+    best: (std::cmp::Reverse<usize>, usize, usize),
+    #[cfg(debug_assertions)]
+    last_start: Option<usize>,
+}
+
+impl SnippetWindowSelector {
+    fn new(term_count: usize, maximum: usize) -> Self {
+        Self {
+            maximum,
+            first_start: None,
+            starts: VecDeque::new(),
+            per_term: vec![VecDeque::new(); term_count],
+            active_terms: Vec::new(),
+            best: (std::cmp::Reverse(0), usize::MAX, usize::MAX),
+            #[cfg(debug_assertions)]
+            last_start: None,
+        }
+    }
+
+    fn reset(&mut self, maximum: usize) {
+        self.maximum = maximum;
+        self.first_start = None;
+        self.starts.clear();
+        for term in self.active_terms.drain(..) {
+            self.per_term[term].clear();
+        }
+        self.best = (std::cmp::Reverse(0), usize::MAX, usize::MAX);
+        #[cfg(debug_assertions)]
+        {
+            self.last_start = None;
+        }
+    }
+
+    fn push(&mut self, start: usize, end: usize, term: usize) {
+        if self.maximum == 0 {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                self.last_start.is_none_or(|prev| start >= prev),
+                "SnippetWindowSelector requires non-decreasing start offsets"
+            );
+            self.last_start = Some(start);
+        }
+        self.first_start.get_or_insert(start);
+        if end - start > self.maximum {
+            return;
+        }
+        while self
+            .starts
+            .front()
+            .is_some_and(|&candidate| candidate.saturating_add(self.maximum) < start)
+        {
+            let candidate = self.starts.pop_front().unwrap();
+            self.evaluate_start(candidate);
+        }
+        if self.starts.back() != Some(&start) {
+            self.starts.push_back(start);
+        }
+        let deque = &mut self.per_term[term];
+        if deque.is_empty() {
+            self.active_terms.push(term);
+        }
+        while deque.back().is_some_and(|&(_, back_end)| back_end >= end) {
+            deque.pop_back();
+        }
+        deque.push_back((start, end));
+    }
+
+    fn evaluate_start(&mut self, start: usize) {
+        let bound = start.saturating_add(self.maximum);
+        let mut distinct = 0usize;
+        let mut tight_end = start;
+        self.active_terms.retain(|&term| {
+            let deque = &mut self.per_term[term];
+            while deque
+                .front()
+                .is_some_and(|&(occ_start, _)| occ_start < start)
+            {
+                deque.pop_front();
+            }
+            let Some(&(_, end)) = deque.front() else {
+                return false;
+            };
+            if end <= bound {
+                distinct += 1;
+                tight_end = tight_end.max(end);
+            }
+            true
+        });
+        if distinct > 0 {
+            self.best = self
+                .best
+                .min((std::cmp::Reverse(distinct), tight_end - start, start));
+        }
+    }
+
+    fn finish(&mut self, passage: &str) -> (String, Option<(usize, usize)>) {
+        while let Some(candidate) = self.starts.pop_front() {
+            self.evaluate_start(candidate);
+        }
+        if self.maximum == 0 {
+            return (String::new(), None);
+        }
+        let Some(first_start) = self.first_start else {
+            return (String::new(), None);
+        };
+        let end_at =
+            |start: usize| floor_char_boundary(passage, start.saturating_add(self.maximum));
+        let (raw_start, raw_end) = if self.best.0 .0 == 0 {
+            (first_start, end_at(first_start))
+        } else {
+            let (_, span_length, span_start) = self.best;
+            let span_end = span_start + span_length;
+            let slack = self.maximum - span_length;
+            let lead = (slack / 4).min(span_start);
+            let start = ceil_char_boundary(passage, span_start - lead);
+            let end = end_at(start);
+            if end < span_end {
+                (span_start, end_at(span_start))
+            } else {
+                (start, end)
+            }
+        };
+
+        let raw = &passage[raw_start..raw_end];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return (String::new(), None);
+        }
+        let leading_ws = raw.len() - raw.trim_start().len();
+        let slice_start = raw_start + leading_ws;
+        let slice_end = slice_start + trimmed.len();
+        (trimmed.to_owned(), Some((slice_start, slice_end)))
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn select_snippet_window(
     passage: &str,
     occurrences: &[Occurrence],
@@ -424,63 +578,12 @@ pub(crate) fn select_snippet_window(
     if maximum == 0 || occurrences.is_empty() {
         return (String::new(), None);
     }
-    let mut fitting = occurrences.to_vec();
-    fitting.sort_unstable();
-    fitting.dedup();
-    let first_start = fitting[0].0;
-    fitting.retain(|&(start, end, _)| end - start <= maximum);
-
-    let end_at = |start: usize| floor_char_boundary(passage, start.saturating_add(maximum));
-    let (raw_start, raw_end) = if fitting.is_empty() {
-        (first_start, end_at(first_start))
-    } else {
-        let mut best = (std::cmp::Reverse(0), usize::MAX, first_start);
-        let mut previous_start = None;
-        let mut right = 0;
-        let mut window = Vec::<&Occurrence>::new();
-        let mut terms = BTreeSet::new();
-        for (left, &(start, _, _)) in fitting.iter().enumerate() {
-            if previous_start == Some(start) {
-                continue;
-            }
-            previous_start = Some(start);
-            let bound = start.saturating_add(maximum);
-            while right < fitting.len() && fitting[right].0 <= bound {
-                right += 1;
-            }
-            window.clear();
-            window.extend(fitting[left..right].iter().filter(|occ| occ.1 <= bound));
-            window.sort_unstable_by_key(|occ| occ.1);
-            terms.clear();
-            let mut tight_end = start;
-            for &&(_, end, term) in &window {
-                if terms.insert(term) {
-                    tight_end = end;
-                }
-            }
-            best = best.min((std::cmp::Reverse(terms.len()), tight_end - start, start));
-        }
-
-        let (_, span_length, span_start) = best;
-        let span_end = span_start + span_length;
-        let slack = maximum - span_length;
-        let lead = (slack / 4).min(span_start);
-        let start = ceil_char_boundary(passage, span_start - lead);
-        let end = end_at(start);
-        if end < span_end {
-            (span_start, end_at(span_start))
-        } else {
-            (start, end)
-        }
-    };
-
-    let raw = &passage[raw_start..raw_end];
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (String::new(), None);
+    let mut ordered = occurrences.to_vec();
+    ordered.sort_unstable();
+    let term_count = ordered.iter().map(|occ| occ.2 + 1).max().unwrap_or(0);
+    let mut selector = SnippetWindowSelector::new(term_count, maximum);
+    for &(start, end, term) in &ordered {
+        selector.push(start, end, term);
     }
-    let leading_ws = raw.len() - raw.trim_start().len();
-    let slice_start = raw_start + leading_ws;
-    let slice_end = slice_start + trimmed.len();
-    (trimmed.to_owned(), Some((slice_start, slice_end)))
+    selector.finish(passage)
 }

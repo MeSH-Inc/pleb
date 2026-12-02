@@ -1896,7 +1896,7 @@ pub(super) async fn acquire_page(
                         return Err(FetchError::Transport(anyhow::Error::new(
                             crate::transport::TransportError::new(
                                 TransportErrorKind::RedirectBlocked,
-                                format!("blocked non-public meta-refresh to {next_url}"),
+                                "blocked non-public meta-refresh redirect",
                             ),
                         )));
                     }

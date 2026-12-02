@@ -811,6 +811,11 @@ impl TransportClient {
         if let Some(ref wba) = opts.web_bot_auth {
             validate_web_bot_auth_headers(wba)?;
         }
+        if opts.require_public_capture_headers && opts.web_bot_auth.is_some() {
+            return Err(anyhow::Error::new(PublicCaptureDisallowedError {
+                refusal: PublicCaptureRefusal::AuthenticatedRequest,
+            }));
+        }
 
         if opts.public_only {
             if self.has_explicit_proxy {
@@ -845,6 +850,11 @@ impl TransportClient {
                 verbose,
                 daemon_executable,
             } => {
+                if opts.require_public_capture_headers {
+                    return Err(anyhow::Error::new(PublicCaptureDisallowedError {
+                        refusal: PublicCaptureRefusal::IncompleteHeaders,
+                    }));
+                }
                 let mut effective_opts = opts.clone();
                 if has_conditional_validators {
                     effective_opts.disable_redirects = true;
@@ -952,6 +962,18 @@ impl TransportClient {
         opts: &RequestHeaderOptions,
         auth_header: Option<&crate::auth::storage_state::EphemeralAuthHeader>,
     ) -> Result<HttpResponse> {
+        if opts.require_public_capture_headers {
+            if auth_header.is_some() {
+                return Err(anyhow::Error::new(PublicCaptureDisallowedError {
+                    refusal: PublicCaptureRefusal::TransportUsedCookies,
+                }));
+            }
+            if opts.web_bot_auth.is_some() {
+                return Err(anyhow::Error::new(PublicCaptureDisallowedError {
+                    refusal: PublicCaptureRefusal::AuthenticatedRequest,
+                }));
+            }
+        }
         match &self.backend {
             #[cfg(unix)]
             TransportBackend::Daemon { .. } => Err(anyhow::Error::new(TransportError::new(

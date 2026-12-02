@@ -844,6 +844,107 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
     }
 }
 
+fn sanitize_capture_origin(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return "redacted-origin".to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "redacted-origin".to_string();
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        "redacted-origin".to_string()
+    } else {
+        origin
+    }
+}
+
+/// Redacts public evidence capture errors so redirected signed URLs, credentials,
+/// and raw response headers (such as `WWW-Authenticate`) never leak into CLI or
+/// MCP diagnostics while preserving origin, HTTP status, typed reason, and exit code.
+pub(crate) fn sanitize_public_capture_error(err: FetchError) -> FetchError {
+    match err {
+        FetchError::InvalidInput(_) | FetchError::DigestMismatch { .. } => err,
+        FetchError::InvalidUrl(_) => {
+            FetchError::InvalidUrl("invalid public capture URL".to_string())
+        }
+        FetchError::RobotsDisallowed { host, url } => FetchError::RobotsDisallowed {
+            host,
+            url: sanitize_capture_origin(&url),
+        },
+        FetchError::Blocked {
+            url,
+            status,
+            reason,
+            ..
+        } => FetchError::Blocked {
+            url: sanitize_capture_origin(&url),
+            status,
+            reason,
+            detail: format!("public capture blocked ({reason})"),
+        },
+        FetchError::Challenge {
+            url,
+            status,
+            reason,
+        } => FetchError::Challenge {
+            url: sanitize_capture_origin(&url),
+            status,
+            reason,
+        },
+        FetchError::HttpError { url, status } => FetchError::HttpError {
+            url: sanitize_capture_origin(&url),
+            status,
+        },
+        FetchError::UnsupportedContentType {
+            url,
+            byte_count,
+            reason,
+            ..
+        } => FetchError::UnsupportedContentType {
+            url: sanitize_capture_origin(&url),
+            content_type: None,
+            byte_count,
+            reason,
+        },
+        FetchError::CefUnavailable(_) => {
+            FetchError::CefUnavailable("CEF renderer is disabled in public capture".to_string())
+        }
+        FetchError::CdpUnavailable(_) => {
+            FetchError::CdpUnavailable("CDP renderer is disabled in public capture".to_string())
+        }
+        FetchError::Timeout { url, .. } => FetchError::Timeout {
+            url: sanitize_capture_origin(&url),
+            detail: "public capture request timed out".to_string(),
+        },
+        FetchError::ResponseTooLarge { url, limit_bytes } => FetchError::ResponseTooLarge {
+            url: sanitize_capture_origin(&url),
+            limit_bytes,
+        },
+        FetchError::Transport(e) => match transport_error_kind(&e) {
+            Some(kind) => {
+                let label = match kind {
+                    TransportErrorKind::Timeout => "timeout",
+                    TransportErrorKind::LoadError => "load_error",
+                    TransportErrorKind::InvalidSelector => "invalid_selector",
+                    TransportErrorKind::ResponseTooLarge => "response_too_large",
+                    TransportErrorKind::Canceled => "canceled",
+                    TransportErrorKind::ProtocolMismatch => "protocol_mismatch",
+                    TransportErrorKind::RedirectBlocked => "redirect_blocked",
+                    TransportErrorKind::PublicCaptureDisallowed => "public_capture_disallowed",
+                    TransportErrorKind::ChallengeBlocked => "challenge",
+                    TransportErrorKind::Network => "network",
+                };
+                FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
+                    kind,
+                    format!("public capture transport error ({label})"),
+                )))
+            }
+            None => FetchError::Transport(anyhow::anyhow!("public capture transport error")),
+        },
+    }
+}
+
 fn validate_authenticated_origin(
     ctx: &RuntimeContext,
     url: &url::Url,

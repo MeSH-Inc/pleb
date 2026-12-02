@@ -108,6 +108,15 @@ pub async fn acquire_public_representation_for_evidence(
     ctx: &RuntimeContext,
     request: &PublicFetchRequest,
 ) -> Result<AcquiredRepresentation, FetchError> {
+    acquire_public_representation_for_evidence_inner(ctx, request)
+        .await
+        .map_err(super::sanitize_public_capture_error)
+}
+
+async fn acquire_public_representation_for_evidence_inner(
+    ctx: &RuntimeContext,
+    request: &PublicFetchRequest,
+) -> Result<AcquiredRepresentation, FetchError> {
     let options = request.options();
     validate_public_runtime(ctx, options.public_only)?;
     if options.extract.reveal != RevealPolicy::None
