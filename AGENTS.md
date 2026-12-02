@@ -30,6 +30,17 @@ pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned
 - **Trigger**: A capability alters transport, policy, extraction, and CLI contracts simultaneously.
 - **Protocol**: Commit a specification in `docs/0N-*.md`, land one compiling **Wave Header Commit** on `main` defining shared types/signatures, execute parallel `share` worktree slices with strict Generator–Verifier separation (authors never edit `tests/corpus/`), and close behind a Wave Barrier Subtraction Pass per `docs/02-swarm-hillclimb-protocol.md`.
 
+## Default Astra/Sol Iterative Loop (Codex Delegation)
+
+When iterating with `codex exec -p audit` (`astra`, read-only) and `codex exec -p implement` (`sol`, `workspace-write`), keep concurrency asymmetric around `pleb`'s single-crate `libcronet.a` build and macOS Seatbelt boundaries:
+
+1. **Stakeout Audit (`astra`)**: **2** parallel read-only audits by default (**1** for single-subsystem work, hard ceiling **3**), partitioned by orthogonal domains (e.g., `transport`/`daemon`/`cef`/`policy` vs. `extract`/`evidence`/`mcp`/`cli`). Parent synthesizes findings into `docs/NN-<slug>.md`.
+2. **Wave Header Commit (parent on `main`)**: Required whenever `sol > 1`. Parent lands shared types, error variants, and cross-seam signatures (`src/transport/mod.rs`, `src/schema.rs`, `src/arguments/`, `src/context.rs`, `src/lib.rs`) in one compiling commit before fanning out.
+3. **Implementation (`sol`)**: **1** `sol` per wave sequentially by default. Scale to **2** `sol` workers (`--worktree`) only when two waves touch strictly disjoint `src/` and `tests/` files—never edit shared hubs (`src/mcp.rs`, `src/main.rs`, `src/schema.rs`, `src/arguments/`, `src/fetch/`, `tests/common/mod.rs`, `tests/cli_tests/`, `README*.md`, `llms-full.txt`, `skills/pleb/SKILL.md`) concurrently. Assign persistent per-slot `CARGO_TARGET_DIR` paths (`/Volumes/rabbitx10/build/pleb-workers/slot-{1,2}`, else `${TMPDIR:-/tmp}/pleb-workers/slot-{1,2}`). Hard ceiling **3** only for Tier 2/3 corpus climbs.
+4. **Verification & Landing (parent on `main`)**: Under Seatbelt `workspace-write`, `sol` cannot bind `127.0.0.1`, run daemon/CEF sockets, or write `.git/index.lock`; scope `sol` checks to `cargo check`, `cargo test --lib`, and offline `corpus_evaluation`. Parent executes all loopback integration tests (`cargo test --features cronet`), `cargo clippy --all-targets --features cronet -- -D warnings`, `cargo fmt --check`, linear `git` commits/rebases, push, and host binary sync.
+5. **Diff Review (`astra`)**: **1** diff-piped `astra` review by default (**2** split-lens reviews only for diffs crossing security, wire-protocol, or C/CEF boundaries).
+6. **Fixup (`sol`)**: **1** targeted `sol` pass (or direct parent edit for small fixes) on deduplicated Stage 5 findings, followed by full parent verification.
+
 ## Standing Non-Regression Gates
 
 - `ratchet == 1.000` across all `tests/corpus/` and binary magic-byte cases in `tests/corpus_evaluation.rs`.
