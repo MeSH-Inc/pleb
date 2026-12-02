@@ -1,3 +1,5 @@
+mod common;
+use common::TempStateDir;
 use pleb::arguments::SearchLimit;
 use pleb::auth::CredentialProvider;
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -12,14 +14,12 @@ use pleb::search::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
 const ALL_CRED_ENV_VARS: &[&str] = &[
@@ -62,19 +62,6 @@ impl Drop for EnvGuard {
             }
         }
     }
-}
-
-fn temp_state_dir() -> PathBuf {
-    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from(format!("/tmp/pleb-t-{}-s{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    dir
 }
 
 fn test_ctx(state_dir: PathBuf) -> RuntimeContext {
@@ -497,7 +484,8 @@ fn strict_lexical_needle_detector_boundaries() {
 #[tokio::test]
 async fn tavily_serper_exa_searxng_protocol_and_mapping() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     let (tavily_base, tavily_reqs, tavily_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
@@ -728,13 +716,13 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
     serper_srv.abort();
     exa_srv.abort();
     searx_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn ddg_202_and_anomaly_challenge_record_15s_cooldown() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
     let _env = EnvGuard::new(&[]);
 
     let (ddg_base, _reqs, ddg_srv) = spawn_mock_server(|_, idx| {
@@ -807,13 +795,13 @@ async fn ddg_202_and_anomaly_challenge_record_15s_cooldown() {
     );
 
     ddg_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     let (brave_base, brave_reqs, brave_srv) = spawn_mock_server(|req, _| {
         let token = req
@@ -1055,13 +1043,13 @@ async fn cooldown_classification_retry_after_and_key_fingerprint_invalidation() 
 
     brave_srv.abort();
     tavily_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn brave_burst_spillover_and_intent_routing() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
@@ -1125,7 +1113,8 @@ async fn brave_burst_spillover_and_intent_routing() {
     assert_eq!(r1.provider, "brave");
 
     // 2. Deterministic Brave burst spillover boundary (1099ms demotes to Tavily; 1100ms stays Brave).
-    let burst_dir = temp_state_dir();
+    let burst_dir_guard = TempStateDir::new();
+    let burst_dir = burst_dir_guard.path().to_path_buf();
     let ordered = [
         pleb::search::ConcreteProvider::Brave,
         pleb::search::ConcreteProvider::Tavily,
@@ -1175,7 +1164,6 @@ async fn brave_burst_spillover_and_intent_routing() {
             ..
         }
     ));
-    let _ = std::fs::remove_dir_all(&burst_dir);
 
     // 3. Lexical needle query -> routes to Serper (Exact order: Searxng -> Serper -> ...)
     let r3 = search_with_endpoints(
@@ -1229,13 +1217,13 @@ async fn brave_burst_spillover_and_intent_routing() {
     tavily_srv.abort();
     serper_srv.abort();
     exa_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degradation() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     // Brave (slot 0): shared at rank 1 (plus intra-provider dup at rank 2), brave-only at rank 3
     let (brave_base, brave_reqs, brave_srv) = spawn_mock_server(|_, _| {
@@ -1398,7 +1386,6 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
     serper_srv.abort();
     exa_srv.abort();
     ddg_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[test]
@@ -1546,7 +1533,8 @@ fn search_deduplication_preserves_reference_siblings_and_primary_evidence() {
 #[tokio::test]
 async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_and_dedup() {
     let _env_lock = ENV_LOCK.lock().await;
-    let state_dir = temp_state_dir();
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
@@ -1621,5 +1609,4 @@ async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_
     );
 
     brave_srv.abort();
-    let _ = std::fs::remove_dir_all(&state_dir);
 }

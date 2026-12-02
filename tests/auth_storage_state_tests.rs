@@ -2,33 +2,19 @@
 //! ephemeral HTTP backends, `Set-Cookie` rotation, anonymous `robots.txt`,
 //! zero `state_dir` touch, private staging, diagnostic redaction, and crawl).
 
+mod common;
+use common::TempStateDir;
 use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, CrawlOptions};
 use pleb::extract::{ExtractionScope, OutputFormat};
 use pleb::fetch::{fetch_document, fetch_raw, fetch_staged_asset, FetchOptions};
 use pleb::transport::{RequestHeaderOptions, TransportClient};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from(format!("/tmp/pleb-t-{}-m9-{tag}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    dir
-}
 
 fn localhost_jar(cookies: serde_json::Value) -> PinnedCookieJar {
     let payload = serde_json::json!({ "cookies": cookies });
@@ -196,7 +182,8 @@ async fn spawn_auth_test_server() -> (u16, RequestLog) {
 #[tokio::test]
 async fn authenticated_runtime_touches_zero_state_dir_and_rotates_cookies_safely() {
     let (port, log) = spawn_auth_test_server().await;
-    let state_dir = temp_dir("state");
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
 
     // Prepopulate site-cache.json with sentinel content AND make it unreadable
     // on Unix so any attempt to read/lock/write it would fail or leave a trace.
@@ -301,15 +288,15 @@ async fn authenticated_runtime_touches_zero_state_dir_and_rotates_cookies_safely
     assert!(!err_str.contains("SENTINEL_SERVER_HDR"));
     assert!(!err_str.contains("/secret/fail"));
     assert!(!err_str.contains("rotated_secret_2"));
-
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
 async fn authenticated_staging_requires_explicit_output_dir_and_never_touches_state_artifacts() {
     let (port, _log) = spawn_auth_test_server().await;
-    let state_dir = temp_dir("stage-state");
-    let out_dir = temp_dir("stage-out");
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
+    let out_dir_guard = TempStateDir::new();
+    let out_dir = out_dir_guard.path().to_path_buf();
 
     let mk_jar = || {
         localhost_jar(serde_json::json!([{
@@ -372,9 +359,6 @@ async fn authenticated_staging_requires_explicit_output_dir_and_never_touches_st
         let mode = std::fs::metadata(&staged.staged_path).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
-
-    let _ = std::fs::remove_dir_all(&state_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
 }
 
 #[tokio::test]
@@ -424,8 +408,10 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
 
     let (port, _log) = spawn_auth_test_server().await;
     let bin = env!("CARGO_BIN_EXE_pleb");
-    let state_dir = temp_dir("cli-state");
-    let out_dir = temp_dir("cli-out");
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
+    let out_dir_guard = TempStateDir::new();
+    let out_dir = out_dir_guard.path().to_path_buf();
 
     let valid_json = serde_json::json!({
         "cookies": [{
@@ -669,9 +655,6 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
     );
     let crawl_json: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
     assert_eq!(crawl_json["pages"].as_array().unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&state_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
 }
 
 #[tokio::test]
@@ -706,7 +689,8 @@ async fn authenticated_http_redirect_blocks_second_origin_with_zero_requests_rec
         }
     });
 
-    let state_dir = temp_dir("cross-origin");
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
     let jar = localhost_jar(serde_json::json!([{
         "name": "sid",
         "value": "CROSS_ORIGIN_SECRET",
@@ -744,8 +728,6 @@ async fn authenticated_http_redirect_blocks_second_origin_with_zero_requests_rec
         0,
         "second-origin listener must receive ZERO requests on cross-origin redirect"
     );
-
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
@@ -778,8 +760,10 @@ async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon(
         }
     });
 
-    let state_dir = temp_dir("referer-daemon");
-    let out_dir = temp_dir("referer-out");
+    let state_dir_guard = TempStateDir::new();
+    let state_dir = state_dir_guard.path().to_path_buf();
+    let out_dir_guard = TempStateDir::new();
+    let out_dir = out_dir_guard.path().to_path_buf();
     let state_file = state_dir.join("state.json");
     let state_json = serde_json::json!({
         "cookies": [
@@ -923,7 +907,4 @@ async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon(
             "authenticated fetch must never write site-cache.json"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&state_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
 }

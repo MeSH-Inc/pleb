@@ -1,3 +1,5 @@
+mod common;
+use common::TempStateDir;
 use pleb::extract::ParsedHtml;
 use pleb::policy::{
     classify_response, classify_response_with_context, classify_response_with_headers,
@@ -5,22 +7,7 @@ use pleb::policy::{
     RenderMode, ResponseClassification, SiteCache, SiteCacheEntry, SiteRule, SiteRules,
 };
 use pleb::transport::DiagnosticHeaders;
-use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(_name: &str) -> std::path::PathBuf {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{}", std::process::id(), seq));
-    std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    dir
-}
 
 #[test]
 fn strategy_router_precedence() {
@@ -155,7 +142,8 @@ fn strategy_router_precedence() {
 
 #[test]
 fn site_cache_atomic_save_and_ttl_expiry() {
-    let dir = temp_dir("site-cache");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
 
     let cache = SiteCache::load(cache_path.clone());
@@ -214,13 +202,12 @@ fn site_cache_atomic_save_and_ttl_expiry() {
             .map(|e| e.strategy),
         Some("cronet".to_string())
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn site_rules_bundled_parent_rewrite_and_local_overlay() {
-    let dir = temp_dir("site-rules");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let overlay = r#"{"rules":{"x.com":{"render":"cronet"},"sub.example.com":{"render":"cef"},"custom.dev":{"render":"cef"},"example.org":{"rewrite_host":"old.example.org"}}}"#;
     std::fs::write(dir.join("site-rules.json"), overlay).unwrap();
 
@@ -249,8 +236,6 @@ fn site_rules_bundled_parent_rewrite_and_local_overlay() {
     assert!(rules.rewrite_url(&rewritten).is_none());
     let reddit = Url::parse("https://www.reddit.com/r/rust/").unwrap();
     assert!(rules.rewrite_url(&reddit).is_none());
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -387,20 +372,20 @@ fn response_classifier_covers_challenges_js_shells_and_normal_pages() {
 fn site_cache_file_has_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = temp_dir("cache-perms");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
     let cache = SiteCache::load(cache_path.clone());
     cache.record_at("example.com", "cronet", 42, 1_000_000);
 
     let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn site_cache_concurrent_multi_writer_merges_without_loss() {
-    let dir = temp_dir("cache-flock");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
 
     let handles: Vec<_> = (0..8)
@@ -432,13 +417,12 @@ fn site_cache_concurrent_multi_writer_merges_without_loss() {
             "missing concurrent writer entry for host-{i}.example"
         );
     }
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn site_cache_recovers_corrupt_json_and_preserves_lock_on_clear() {
-    let dir = temp_dir("cache-corrupt");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
     let lock_path = dir.join("site-cache.lock");
     std::fs::write(&cache_path, "{not valid json").unwrap();
@@ -461,13 +445,12 @@ fn site_cache_recovers_corrupt_json_and_preserves_lock_on_clear() {
         lock_path.exists(),
         "clear must never unlink site-cache.lock"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn site_cache_does_not_overwrite_unreadable_file() {
-    let dir = temp_dir("cache-io-err");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     // Place a directory at the cache path so read_to_string fails with an IO error (IsADirectory).
     let cache_path = dir.join("site-cache.json");
     std::fs::create_dir(&cache_path).unwrap();
@@ -477,7 +460,6 @@ fn site_cache_does_not_overwrite_unreadable_file() {
 
     // Must still be a directory (not overwritten).
     assert!(cache_path.is_dir());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -491,7 +473,8 @@ fn site_cache_subprocess_worker() {
 
 #[test]
 fn site_cache_eight_subprocess_contention_preserves_all_entries() {
-    let dir = temp_dir("cache-subproc");
+    let dir_guard = TempStateDir::new();
+    let dir = dir_guard.path().to_path_buf();
     let cache_path = dir.join("site-cache.json");
     let exe = std::env::current_exe().unwrap();
 
@@ -525,8 +508,6 @@ fn site_cache_eight_subprocess_contention_preserves_all_entries() {
             "missing subprocess entry for {host}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
