@@ -18,6 +18,7 @@ use pleb::evidence::{
 };
 use pleb::fetch::{
     fetch_document, project_representation_offline, sha256_hex, FetchOptions, ProjectionRecipe,
+    ProjectionUnitStart, ProjectionUnitsHint,
 };
 use pleb::policy::{page_cache::page_cache_stats, RenderMode};
 use serde_json::{json, Value};
@@ -743,6 +744,131 @@ fn offline_diff_aligns_shifted_headings_and_bounds_utf8_output() {
         1
     );
     assert_eq!(comparison["changed_units"], json!([]));
+}
+
+#[tokio::test]
+async fn offline_reextracted_diff_citations_reopen_archived_setext_bytes() {
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let collection = "audit".parse().unwrap();
+    success(evidence(state, &["init", "audit"]));
+    let store = EvidenceStore::open_existing(state).unwrap().unwrap();
+    let recipe = ProjectionRecipe::PlainText { content_type: None };
+
+    let lead = "# Lead\n\n";
+    let setext = "Multiline\nSetext title\n======\n\n";
+    let old_beta = "# Beta\n\nOld café.\n\n";
+    let new_beta = "# Beta\n\nNew café.\n\n";
+    let retired = "## Retired\n\nRetired.";
+    let added = "## Added\n\nAdded.";
+    let before = format!("{lead}{setext}{old_beta}{retired}");
+    let after = format!("{lead}{new_beta}{added}");
+    let save = |text: &str, units_hint| {
+        store
+            .commit_snapshot(
+                &collection,
+                CommitSnapshot {
+                    origin_kind: OriginKind::LocalImport,
+                    requested_url: None,
+                    final_url: None,
+                    representation_url: None,
+                    status_code: None,
+                    content_type: None,
+                    strategy: "local_import",
+                    raw_bytes: text.as_bytes(),
+                    recipe: &recipe,
+                    projected: &pleb::fetch::ProjectedRepresentation {
+                        document: pleb::extract::ExtractedDocument {
+                            content: text.into(),
+                            ..Default::default()
+                        },
+                        content_outcome: pleb::fetch::ContentOutcome::Complete,
+                        units_hint,
+                    },
+                },
+            )
+            .unwrap()
+    };
+    // Explicit spans model the archived scanner folding Setext into Lead.
+    let archived = save(
+        &before,
+        ProjectionUnitsHint::OpenApi {
+            spans: [
+                (0, "Lead", "h:lead#0"),
+                (lead.len() + setext.len(), "Beta", "h:beta#0"),
+                (
+                    lead.len() + setext.len() + old_beta.len(),
+                    "Retired",
+                    "h:beta/retired#0",
+                ),
+            ]
+            .into_iter()
+            .map(|(byte_start, heading, alignment_key)| ProjectionUnitStart {
+                byte_start,
+                heading: heading.into(),
+                alignment_key: alignment_key.into(),
+            })
+            .collect(),
+        },
+    );
+    let current = save(&after, ProjectionUnitsHint::Markdown);
+    assert_eq!(archived.units[1].heading, "Beta");
+    let left = format!("audit/{}", archived.snapshot_id);
+    let right = format!("audit/{}", current.snapshot_id);
+    let reopen = |output: &Value, field, expected: &str| {
+        let citation = string(output, field);
+        let read = success(evidence(state, &["read", citation]));
+        assert_eq!(read["content"], expected, "{citation}");
+        assert_eq!(read["slice_sha256"], sha256_hex(expected.as_bytes()));
+    };
+
+    for (suffix, before, after) in [("", old_beta, new_beta), ("@0..6", "# Beta", "# Beta")] {
+        let left_beta = format!("cite:{left}#sec:1{suffix}");
+        let right_beta = format!("cite:{right}#sec:1{suffix}");
+        let diff = success(evidence(
+            state,
+            &["diff", &left_beta, &right_beta, "--reextract"],
+        ));
+        assert_eq!(diff["comparison_mode"], "reextracted");
+        assert_eq!(diff["left_citation"], left_beta);
+        assert_eq!(diff["right_citation"], right_beta);
+        reopen(&diff, "left_citation", before);
+        reopen(&diff, "right_citation", after);
+        assert_eq!(diff["left_slice_sha256"], sha256_hex(before.as_bytes()));
+        assert_eq!(diff["right_slice_sha256"], sha256_hex(after.as_bytes()));
+    }
+
+    let diff = success(evidence(state, &["diff", &left, &right, "--reextract"]));
+    reopen(&diff, "left_citation", &before);
+    reopen(&diff, "right_citation", &after);
+    assert_eq!(diff["changed_units"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["added_units"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["removed_units"].as_array().unwrap().len(), 2);
+    assert_eq!(diff["ambiguous_units"], json!([]));
+    let changed = &diff["changed_units"][0];
+    assert_eq!(changed["left"]["locator"], "sec:2");
+    assert_eq!(changed["left"]["citation"], format!("cite:{left}#sec:1"));
+    reopen(&changed["left"], "citation", old_beta);
+    reopen(&changed["right"], "citation", new_beta);
+    reopen(&diff["added_units"][0], "citation", added);
+    for unit in diff["removed_units"].as_array().unwrap() {
+        let expected = match string(unit, "heading") {
+            "Multiline Setext title" => {
+                assert_eq!(
+                    unit["citation"],
+                    format!(
+                        "cite:{left}#doc@{}..{}",
+                        lead.len(),
+                        lead.len() + setext.len()
+                    )
+                );
+                setext
+            }
+            "Retired" => retired,
+            heading => panic!("unexpected removed heading {heading}"),
+        };
+        reopen(unit, "citation", expected);
+    }
 }
 
 #[tokio::test]

@@ -567,6 +567,209 @@ fn staged_diff_releases_all_collection_locks() {
     }
 }
 
+#[tokio::test]
+async fn reextracted_diff_resolves_the_archived_setext_partition_first() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+    use crate::fetch::ProjectionUnitStart;
+
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 4);
+    let beta = "# Beta\n\nArchived café.";
+    let markdown = format!("# Lead\n\nMultiline\nSetext title\n======\n\n{beta}");
+    let current_units = index_projection(&markdown, &ProjectionUnitsHint::Markdown).unwrap();
+    assert_eq!(current_units[1].heading, "Multiline Setext title");
+    assert_eq!(current_units[2].heading, "Beta");
+
+    for (key, duplicate_beta) in [("h:beta#0", false), ("sec:1", false), ("sec:1", true)] {
+        let mut archived = document(&markdown);
+        // Explicit spans reproduce the archival partition without running the
+        // current Markdown heading scanner when writing the fixture.
+        archived.units_hint = ProjectionUnitsHint::OpenApi {
+            spans: vec![
+                ProjectionUnitStart {
+                    byte_start: 0,
+                    heading: "Lead".into(),
+                    alignment_key: "h:lead#0".into(),
+                },
+                ProjectionUnitStart {
+                    byte_start: markdown.find(beta).unwrap(),
+                    heading: "Beta".into(),
+                    alignment_key: key.into(),
+                },
+            ],
+        };
+        let source = if duplicate_beta {
+            format!("{markdown}\n\n{beta}")
+        } else {
+            markdown.clone()
+        };
+        let record = store
+            .commit_snapshot(&name, local_snapshot(source.as_bytes(), &archived))
+            .unwrap();
+        let head_only = format!("cite:{name}/{}#sec:2", record.snapshot_id);
+        let target = DiffTarget::Pair {
+            left: head_only.parse().unwrap(),
+            right: head_only.parse().unwrap(),
+        };
+        assert!(matches!(
+            diff_evidence(state.path(), None, target, true, None).await,
+            Err(EvidenceError::NotFound(citation)) if citation == head_only
+        ));
+        for (suffix, expected) in [("", beta), ("@8..22", "Archived café")] {
+            let citation = format!("cite:{name}/{}#sec:1{suffix}", record.snapshot_id);
+            let target = DiffTarget::Pair {
+                left: citation.parse().unwrap(),
+                right: citation.parse().unwrap(),
+            };
+            let output = diff_evidence(state.path(), None, target, true, None).await;
+            if duplicate_beta {
+                let error = output.unwrap_err();
+                assert!(matches!(&error, EvidenceError::InvalidCitation(message)
+                    if message.contains("no unique matching passage unit")));
+                continue;
+            }
+            let output = output.unwrap();
+            let DiffDetails::Passage {
+                left_slice_sha256,
+                right_slice_sha256,
+                ..
+            } = output.details
+            else {
+                panic!("expected a passage diff");
+            };
+            let expected_digest = crate::fetch::sha256_hex(expected.as_bytes());
+            for (emitted, digest) in [
+                (output.left_citation, left_slice_sha256),
+                (output.right_citation, right_slice_sha256),
+            ] {
+                assert_eq!(emitted, citation);
+                let read = ops::read_evidence_citation(
+                    state.path(),
+                    &emitted.parse().unwrap(),
+                    0,
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(read.content, expected);
+                assert_eq!(digest, expected_digest);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reextracted_diff_preserves_slice_bytes_at_the_original_or_unique_shifted_offset() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 4);
+    let archived = document("# Beta\n\nana");
+    for (body, maps) in [
+        ("ana banana", true),
+        ("shifted ana", true),
+        ("banana", false),
+        ("missing", false),
+    ] {
+        let source = format!("# Beta\n\n{body}");
+        let record = store
+            .commit_snapshot(&name, local_snapshot(source.as_bytes(), &archived))
+            .unwrap();
+        let citation = format!("cite:{name}/{}#sec:0@8..11", record.snapshot_id);
+        let target = DiffTarget::Pair {
+            left: citation.parse().unwrap(),
+            right: citation.parse().unwrap(),
+        };
+        let output = diff_evidence(state.path(), None, target, true, None).await;
+        if maps {
+            let output = output.unwrap();
+            assert_eq!(output.left_citation, citation);
+            assert!(!output.passage_changed);
+            let DiffDetails::Passage {
+                left_slice_sha256, ..
+            } = output.details
+            else {
+                panic!("expected a passage diff");
+            };
+            assert_eq!(left_slice_sha256, crate::fetch::sha256_hex(b"ana"));
+        } else {
+            assert!(
+                matches!(output, Err(EvidenceError::InvalidCitation(message))
+                if message.contains("no unique occurrence of the stored byte slice"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reextracted_diff_labels_comparison_bytes_absent_from_the_archive() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 2);
+    let archived = document("# Guide\n\nOriginal text.");
+    let replayed = "# Guide\n\nCurrent text.";
+    let left = store
+        .commit_snapshot(&name, local_snapshot(replayed.as_bytes(), &archived))
+        .unwrap();
+    let right = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(archived.document.content.as_bytes(), &archived),
+        )
+        .unwrap();
+    let left = format!("{name}/{}", left.snapshot_id);
+    let right = format!("{name}/{}", right.snapshot_id);
+    let target = |left: &str, right: &str| DiffTarget::Pair {
+        left: left.parse().unwrap(),
+        right: right.parse().unwrap(),
+    };
+
+    let passage = diff_evidence(
+        state.path(),
+        None,
+        target(
+            &format!("cite:{left}#sec:0"),
+            &format!("cite:{right}#sec:0"),
+        ),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        passage.left_citation,
+        format!("{left}#sec:0 (re-extracted only)")
+    );
+    assert_eq!(passage.right_citation, format!("cite:{right}#sec:0"));
+    assert!(passage.passage_changed);
+    let DiffDetails::Passage {
+        left_slice_sha256, ..
+    } = passage.details
+    else {
+        panic!("expected passage diff");
+    };
+    assert_eq!(
+        left_slice_sha256,
+        crate::fetch::sha256_hex(replayed.as_bytes())
+    );
+
+    let snapshot = diff_evidence(state.path(), None, target(&left, &right), true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.left_citation,
+        format!("{left}#doc (re-extracted only)")
+    );
+    assert_eq!(snapshot.right_citation, format!("cite:{right}#doc"));
+    let DiffDetails::Snapshot { changed_units, .. } = snapshot.details else {
+        panic!("expected snapshot diff");
+    };
+    assert_eq!(changed_units.len(), 1);
+    assert_eq!(changed_units[0].left.citation, passage.left_citation);
+    assert_eq!(changed_units[0].right.citation, passage.right_citation);
+}
+
 #[test]
 fn search_snippets_include_tail_identifier_subtokens() {
     let state = StateDirectory::new();

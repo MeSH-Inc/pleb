@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::ops::{existing_store, PassageUnitSummary};
 use super::{
-    index_projection, CitationHandle, CitationLocator, CollectionName, EvidenceError,
+    index_projection, ByteSlice, CitationHandle, CitationLocator, CollectionName, EvidenceError,
     LockedCollection, PassageUnit, SnapshotId, SnapshotRecord,
 };
 use crate::extract::floor_char_boundary;
@@ -206,15 +206,17 @@ pub(crate) async fn diff_evidence_with_access(
     let right = right.project(pdf_worker_executable).await?;
 
     let mut budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
-    let projected_text_changed = left.projection != right.projection;
-    let (passage_changed, details) = if literal {
-        let left_slice = resolve_slice(&left, &left_handle)?;
-        let right_slice = resolve_slice(&right, &right_handle)?;
+    let projected_text_changed = left.comparison().0 != right.comparison().0;
+    let (left_citation, right_citation, passage_changed, details) = if literal {
+        let (left_slice, left_citation) = resolve_slice(&left, &left_handle)?;
+        let (right_slice, right_citation) = resolve_slice(&right, &right_handle)?;
         let left_slice_sha256 = fetch::sha256_hex(left_slice.as_bytes());
         let right_slice_sha256 = fetch::sha256_hex(right_slice.as_bytes());
         let (line_diff, line_diff_truncated) =
             render_line_diff(left_slice, right_slice, &mut budget);
         (
+            left_citation,
+            right_citation,
             left_slice_sha256 != right_slice_sha256,
             DiffDetails::Passage {
                 left_slice_sha256,
@@ -225,6 +227,12 @@ pub(crate) async fn diff_evidence_with_access(
         )
     } else {
         (
+            left.comparison_citation(&left_handle, &left.stored_projection, left.comparison().0),
+            right.comparison_citation(
+                &right_handle,
+                &right.stored_projection,
+                right.comparison().0,
+            ),
             projected_text_changed,
             align_snapshots(&left, &right, &mut budget),
         )
@@ -235,8 +243,8 @@ pub(crate) async fn diff_evidence_with_access(
         } else {
             ComparisonMode::Stored
         },
-        left_citation: left_handle.to_string(),
-        right_citation: right_handle.to_string(),
+        left_citation,
+        right_citation,
         source_bytes_changed: left.record.acquired_sha256 != right.record.acquired_sha256,
         projected_text_changed,
         passage_changed,
@@ -345,15 +353,19 @@ fn latest_for_url(locked: &LockedCollection, url: &str) -> Result<[SnapshotId; 2
 
 struct DiffSnapshot {
     record: SnapshotRecord,
-    projection: String,
+    stored_projection: String,
+    reextracted: Option<ReextractedPartition>,
 }
 
-enum StagedSnapshot {
-    Stored(DiffSnapshot),
-    Reextract {
-        record: SnapshotRecord,
-        blob: Vec<u8>,
-    },
+struct ReextractedPartition {
+    projection: String,
+    units: Vec<PassageUnit>,
+}
+
+struct StagedSnapshot {
+    record: SnapshotRecord,
+    stored_projection: String,
+    blob: Option<Vec<u8>>,
 }
 
 fn stage_snapshot(
@@ -361,22 +373,15 @@ fn stage_snapshot(
     id: &SnapshotId,
     reextract: bool,
 ) -> Result<StagedSnapshot, EvidenceError> {
-    if reextract {
-        let entry = collection
-            .manifest()
-            .snapshots
-            .get(id.as_str())
-            .ok_or_else(|| EvidenceError::NotFound(id.to_string()))?;
-        let record = collection.read_record(id, entry)?;
-        let blob = collection.read_snapshot_blob(&record)?;
-        Ok(StagedSnapshot::Reextract { record, blob })
-    } else {
-        let read = collection.read_snapshot_and_projection(id, false)?;
-        Ok(StagedSnapshot::Stored(DiffSnapshot {
-            record: read.record,
-            projection: read.projection,
-        }))
-    }
+    let read = collection.read_snapshot_and_projection(id, false)?;
+    let blob = reextract
+        .then(|| collection.read_snapshot_blob(&read.record))
+        .transpose()?;
+    Ok(StagedSnapshot {
+        record: read.record,
+        stored_projection: read.projection,
+        blob,
+    })
 }
 
 impl StagedSnapshot {
@@ -384,35 +389,157 @@ impl StagedSnapshot {
         self,
         pdf_worker_executable: Option<&Path>,
     ) -> Result<DiffSnapshot, EvidenceError> {
-        let (mut record, blob) = match self {
-            Self::Stored(snapshot) => return Ok(snapshot),
-            Self::Reextract { record, blob } => (record, blob),
+        let reextracted = if let Some(blob) = self.blob {
+            let projected = fetch::project_representation_offline(
+                pdf_worker_executable,
+                &blob,
+                &self.record.recipe,
+                self.record.content_type.as_deref(),
+                &self.record.extract_options.to_extract_options(),
+            )
+            .await?;
+            if projected.content_outcome != ContentOutcome::Complete {
+                return Err(EvidenceError::IncompleteDocument(
+                    projected.content_outcome.as_str().into(),
+                ));
+            }
+            let projection = projected.document.content;
+            let units = index_projection(&projection, &projected.units_hint)?;
+            Some(ReextractedPartition { projection, units })
+        } else {
+            None
         };
-        let projected = fetch::project_representation_offline(
-            pdf_worker_executable,
-            &blob,
-            &record.recipe,
-            record.content_type.as_deref(),
-            &record.extract_options.to_extract_options(),
-        )
-        .await?;
-        if projected.content_outcome != ContentOutcome::Complete {
-            return Err(EvidenceError::IncompleteDocument(
-                projected.content_outcome.as_str().into(),
-            ));
+        Ok(DiffSnapshot {
+            record: self.record,
+            stored_projection: self.stored_projection,
+            reextracted,
+        })
+    }
+}
+
+impl DiffSnapshot {
+    fn comparison(&self) -> (&str, &[PassageUnit]) {
+        match &self.reextracted {
+            Some(partition) => (&partition.projection, &partition.units),
+            None => (&self.stored_projection, &self.record.units),
         }
-        let projection = projected.document.content;
-        record.units = index_projection(&projection, &projected.units_hint)?;
-        Ok(DiffSnapshot { record, projection })
+    }
+
+    fn comparison_citation(&self, handle: &CitationHandle, stored: &str, compared: &str) -> String {
+        if stored == compared {
+            handle.to_string()
+        } else {
+            self.reextracted_label(&handle.locator.to_string())
+        }
+    }
+
+    fn reextracted_label(&self, locator: &str) -> String {
+        format!(
+            "{}/{}#{locator} (re-extracted only)",
+            self.record.collection, self.record.snapshot_id
+        )
+    }
+
+    fn summarize(&self, unit: &PassageUnit) -> PassageUnitSummary {
+        let mut summary = PassageUnitSummary::new(
+            &self.record.collection,
+            &self.record.snapshot_id,
+            unit.clone(),
+        );
+        let Some(partition) = &self.reextracted else {
+            return summary;
+        };
+        let range = unit.byte_start..unit.byte_end;
+        if self.stored_projection.get(range.clone()) != Some(&partition.projection[range.clone()]) {
+            summary.citation = self.reextracted_label(&unit.locator);
+            return summary;
+        }
+        // The archived partition may have different boundaries even when the
+        // projection is byte-for-byte identical. In that case cite the span
+        // directly in the archived document.
+        if let Ok(index) = self
+            .record
+            .units
+            .binary_search_by_key(&range.start, |stored| stored.byte_start)
+        {
+            let stored = &self.record.units[index];
+            if stored.byte_end == range.end
+                && (stored.locator != "doc" || range.len() == self.stored_projection.len())
+            {
+                summary.citation = format!(
+                    "cite:{}/{}#{}",
+                    self.record.collection, self.record.snapshot_id, stored.locator
+                );
+                return summary;
+            }
+        }
+        summary.citation = CitationHandle {
+            collection: self.record.collection.clone(),
+            snapshot_id: self.record.snapshot_id.clone(),
+            locator: CitationLocator::Doc,
+            slice: (!range.is_empty()).then_some(ByteSlice {
+                start: range.start,
+                end: range.end,
+            }),
+        }
+        .to_string();
+        summary
     }
 }
 
 fn resolve_slice<'a>(
     read: &'a DiffSnapshot,
     handle: &CitationHandle,
-) -> Result<&'a str, EvidenceError> {
-    let (range, _) = handle.resolve_range(&read.projection, &read.record.units)?;
-    Ok(&read.projection[range])
+) -> Result<(&'a str, String), EvidenceError> {
+    let (range, unit) = handle.resolve_range(&read.stored_projection, &read.record.units)?;
+    let stored_slice = &read.stored_projection[range];
+    let Some(partition) = &read.reextracted else {
+        return Ok((stored_slice, handle.to_string()));
+    };
+    let identity_error = |reason: &str| {
+        EvidenceError::InvalidCitation(format!(
+            "cannot preserve citation identity across re-extraction for {handle}: {reason}"
+        ))
+    };
+    let text = if handle.locator == CitationLocator::Doc {
+        partition.projection.as_str()
+    } else {
+        let stored = unit.expect("non-document citations resolve to a unit");
+        let mut matching_keys = partition
+            .units
+            .iter()
+            .filter(|unit| unit.alignment_key == stored.alignment_key);
+        let mapped = match (matching_keys.next(), matching_keys.next()) {
+            (Some(unit), None) => unit,
+            _ => {
+                let stored_text = &read.stored_projection[stored.byte_start..stored.byte_end];
+                let mut matching_text = partition.units.iter().filter(|unit| {
+                    partition.projection[unit.byte_start..unit.byte_end]
+                        .split_whitespace()
+                        .eq(stored_text.split_whitespace())
+                });
+                match (matching_text.next(), matching_text.next()) {
+                    (Some(unit), None) => unit,
+                    _ => return Err(identity_error("no unique matching passage unit")),
+                }
+            }
+        };
+        &partition.projection[mapped.byte_start..mapped.byte_end]
+    };
+    let Some(slice) = handle.slice else {
+        return Ok((text, read.comparison_citation(handle, stored_slice, text)));
+    };
+    if text.get(slice.start..slice.end) == Some(stored_slice) {
+        return Ok((&text[slice.start..slice.end], handle.to_string()));
+    }
+    if let Some(start) = text.find(stored_slice) {
+        if text.rfind(stored_slice) == Some(start) {
+            return Ok((&text[start..start + stored_slice.len()], handle.to_string()));
+        }
+    }
+    Err(identity_error(
+        "no unique occurrence of the stored byte slice",
+    ))
 }
 
 fn alignment_group(unit: &PassageUnit) -> &str {
@@ -428,34 +555,24 @@ type UnitPair<'a> = (Vec<&'a PassageUnit>, Vec<&'a PassageUnit>);
 
 fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize) -> DiffDetails {
     let mut groups = BTreeMap::<&str, UnitPair<'_>>::new();
-    for unit in &left.record.units {
+    let (left_projection, left_units) = left.comparison();
+    let (right_projection, right_units) = right.comparison();
+    for unit in left_units {
         groups
             .entry(alignment_group(unit))
             .or_default()
             .0
             .push(unit);
     }
-    for unit in &right.record.units {
+    for unit in right_units {
         groups
             .entry(alignment_group(unit))
             .or_default()
             .1
             .push(unit);
     }
-    let left_summary = |unit: &PassageUnit| {
-        PassageUnitSummary::new(
-            &left.record.collection,
-            &left.record.snapshot_id,
-            unit.clone(),
-        )
-    };
-    let right_summary = |unit: &PassageUnit| {
-        PassageUnitSummary::new(
-            &right.record.collection,
-            &right.record.snapshot_id,
-            unit.clone(),
-        )
-    };
+    let left_summary = |unit: &PassageUnit| left.summarize(unit);
+    let right_summary = |unit: &PassageUnit| right.summarize(unit);
     let mut changed_units = Vec::new();
     let mut added_units = Vec::new();
     let mut removed_units = Vec::new();
@@ -497,8 +614,8 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
                 (Some(a), Some(b)) if a.unit_sha256 == b.unit_sha256 => unchanged_unit_count += 1,
                 (Some(a), Some(b)) => {
                     let (line_diff, line_diff_truncated) = render_line_diff(
-                        &left.projection[a.byte_start..a.byte_end],
-                        &right.projection[b.byte_start..b.byte_end],
+                        &left_projection[a.byte_start..a.byte_end],
+                        &right_projection[b.byte_start..b.byte_end],
                         budget,
                     );
                     changed_units.push(ChangedUnit {
