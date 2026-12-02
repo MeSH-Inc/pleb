@@ -1,11 +1,11 @@
 use anyhow::Result;
-use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use crate::context::RuntimeContext;
+use crate::context::{RuntimeContext, SearchRedirectError};
 
 use super::state::{exa_start_published_date, now_epoch_secs, parse_retry_after};
 use super::{
@@ -38,25 +38,69 @@ impl std::fmt::Display for ProviderFailure {
 
 impl std::error::Error for ProviderFailure {}
 
+const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) async fn execute_provider_request(
     provider: ConcreteProvider,
     request: reqwest::RequestBuilder,
     now_secs: u64,
 ) -> Result<String, ProviderFailure> {
-    let resp = request.send().await.map_err(|err| {
+    let mut resp = request.send().await.map_err(|err| {
+        let err = anyhow::Error::new(err.without_url());
+        let detail = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<SearchRedirectError>())
+            .map_or_else(|| err.to_string(), ToString::to_string);
         ProviderFailure::new(
             None,
             60,
-            format!(
-                "{} search request failed: {}",
-                provider.as_str(),
-                err.without_url()
-            ),
+            format!("{} search request failed: {detail}", provider.as_str()),
         )
     })?;
 
     let status = resp.status();
     let status_code = status.as_u16();
+    let oversized = || {
+        ProviderFailure::new(
+            Some(status_code),
+            60,
+            format!(
+                "{} search response exceeded {MAX_SEARCH_RESPONSE_BYTES} byte limit",
+                provider.as_str()
+            ),
+        )
+    };
+    if resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
+    {
+        return Err(oversized());
+    }
+
+    if status.is_success() {
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            ProviderFailure::new(
+                Some(status_code),
+                60,
+                format!(
+                    "{} search body read failed: {}",
+                    provider.as_str(),
+                    err.without_url()
+                ),
+            )
+        })? {
+            if chunk.len() > MAX_SEARCH_RESPONSE_BYTES - body.len() {
+                return Err(oversized());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(String::from_utf8(body)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()));
+    }
+
     let retry_after = resp
         .headers()
         .get(RETRY_AFTER)
@@ -67,20 +111,6 @@ pub(crate) async fn execute_provider_request(
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_ascii_lowercase());
-
-    if status.is_success() {
-        return resp.text().await.map_err(|err| {
-            ProviderFailure::new(
-                Some(status_code),
-                60,
-                format!(
-                    "{} search body read failed: {}",
-                    provider.as_str(),
-                    err.without_url()
-                ),
-            )
-        });
-    }
 
     Err(classify_http_failure(
         provider,

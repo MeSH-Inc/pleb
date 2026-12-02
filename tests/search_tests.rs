@@ -1,5 +1,6 @@
 mod common;
 use common::TempStateDir;
+use flate2::{write::GzEncoder, Compression};
 use pleb::arguments::SearchLimit;
 use pleb::auth::CredentialProvider;
 use pleb::context::{RuntimeConfig, RuntimeContext};
@@ -13,6 +14,7 @@ use pleb::search::{
     SearchResult,
 };
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,7 +88,7 @@ struct RecordedRequest {
 struct MockHttpResponse {
     status_line: String,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
 }
 
 impl MockHttpResponse {
@@ -94,7 +96,7 @@ impl MockHttpResponse {
         Self {
             status_line: format!("HTTP/1.1 {status} OK"),
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
-            body: body.into(),
+            body: body.into().into_bytes(),
         }
     }
 
@@ -105,7 +107,7 @@ impl MockHttpResponse {
                 "Content-Type".to_string(),
                 "text/html; charset=utf-8".to_string(),
             )],
-            body: body.into(),
+            body: body.into().into_bytes(),
         }
     }
 
@@ -200,7 +202,7 @@ where
                 }
                 raw.push_str("\r\n");
                 let _ = stream.write_all(raw.as_bytes()).await;
-                let _ = stream.write_all(resp.body.as_bytes()).await;
+                let _ = stream.write_all(&resp.body).await;
                 let _ = stream.shutdown().await;
             });
         }
@@ -1528,6 +1530,136 @@ fn search_deduplication_preserves_reference_siblings_and_primary_evidence() {
     assert_eq!(retained[0].snippet, list.snippet);
     assert_eq!(retained[0].extra_snippets, list.extra_snippets);
     assert_eq!(retained[0].alternate_urls, [alias_url]);
+}
+
+#[tokio::test]
+async fn search_refuses_cross_origin_redirect_before_sending_brave_key() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "redirect-test-key")]);
+    let (destination, destination_requests, destination_server) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, "{}")).await;
+    let (origin, origin_requests, origin_server) = spawn_mock_server(move |_, _| {
+        MockHttpResponse::json(302, "").with_header("Location", format!("{destination}/redirected"))
+    })
+    .await;
+
+    let dir = TempStateDir::new();
+    let err = search_with_endpoints(
+        &test_ctx(dir.path().to_path_buf()),
+        "rust",
+        &SearchOptions {
+            provider: SearchProvider::Brave,
+            ..SearchOptions::default()
+        },
+        &ProviderEndpoints {
+            brave_url: format!("{origin}/web/search"),
+            ..ProviderEndpoints::default()
+        },
+    )
+    .await
+    .unwrap_err();
+
+    origin_server.abort();
+    destination_server.abort();
+    let origin_requests = origin_requests.lock().unwrap();
+    assert_eq!(origin_requests.len(), 1);
+    assert_eq!(
+        origin_requests[0].headers["x-subscription-token"],
+        "redirect-test-key"
+    );
+    assert!(destination_requests.lock().unwrap().is_empty());
+    let message = err.to_string();
+    assert!(
+        message.contains("redirect refused because the origin changed"),
+        "{message}"
+    );
+    assert!(!message.contains("redirect-test-key"));
+}
+
+#[tokio::test]
+async fn search_follows_same_origin_redirect_with_brave_key() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "redirect-test-key")]);
+    let (origin, requests, server) = spawn_mock_server(|_, request_index| {
+        if request_index == 0 {
+            MockHttpResponse::json(302, "").with_header("Location", "/redirected")
+        } else {
+            MockHttpResponse::json(
+                200,
+                r#"{"web":{"results":[{"title":"Rust","url":"https://example.com/rust","description":"Rust documentation"}]}}"#,
+            )
+        }
+    })
+    .await;
+
+    let dir = TempStateDir::new();
+    let response = search_with_endpoints(
+        &test_ctx(dir.path().to_path_buf()),
+        "rust",
+        &SearchOptions {
+            provider: SearchProvider::Brave,
+            ..SearchOptions::default()
+        },
+        &ProviderEndpoints {
+            brave_url: format!("{origin}/web/search"),
+            ..ProviderEndpoints::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    server.abort();
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].url, "https://example.com/rust");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].target, "/redirected");
+    for request in requests.iter() {
+        assert_eq!(request.headers["x-subscription-token"], "redirect-test-key");
+    }
+}
+
+#[tokio::test]
+async fn search_rejects_oversized_plain_and_gzip_provider_responses() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "oversize-test-key")]);
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut body = String::from(r#"{"web":{"results":[]},"padding":""#);
+    body.push_str(&"a".repeat(LIMIT));
+    body.push_str(r#""}"#);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(body.as_bytes()).unwrap();
+    let compressed_body = encoder.finish().unwrap();
+    assert!(compressed_body.len() < LIMIT);
+
+    let mut compressed = MockHttpResponse::json(200, "").with_header("Content-Encoding", "gzip");
+    compressed.body = compressed_body;
+    for mock in [MockHttpResponse::json(200, body), compressed] {
+        let (origin, _, server) = spawn_mock_server(move |_, _| mock.clone()).await;
+        let dir = TempStateDir::new();
+        let err = search_with_endpoints(
+            &test_ctx(dir.path().to_path_buf()),
+            "rust",
+            &SearchOptions {
+                provider: SearchProvider::Brave,
+                ..SearchOptions::default()
+            },
+            &ProviderEndpoints {
+                brave_url: format!("{origin}/web/search"),
+                ..ProviderEndpoints::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        server.abort();
+        assert_eq!(
+            err.to_string(),
+            format!("brave search response exceeded {LIMIT} byte limit")
+        );
+        let statuses = search_provider_statuses(dir.path()).unwrap();
+        assert_eq!(statuses["brave"].last_error_status, Some(200));
+    }
 }
 
 #[tokio::test]

@@ -717,9 +717,17 @@ fn validates_web_bot_auth_agent_and_cdp_access_credentials_and_status() {
 fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signer() {
     let dir = TempStateDir::new();
     let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", None),
         ("PLEB_WEB_BOT_AUTH_JWK", None),
         ("PLEB_WEB_BOT_AUTH_AGENT", None),
     ]);
+    set_credential(
+        dir.path(),
+        CredentialProvider::Brave,
+        "unrelated-search-key",
+        CredentialStorage::File,
+    )
+    .unwrap();
 
     let first = init_web_bot_auth(
         dir.path(),
@@ -779,4 +787,8 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
         rotated_signer.signature_agent(),
         "https://agent2.example.com"
     );
+    let brave = resolve_credential(dir.path(), CredentialProvider::Brave)
+        .unwrap()
+        .unwrap();
+    assert_eq!(brave.value.as_str(), "unrelated-search-key");
 }

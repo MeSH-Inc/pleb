@@ -22,6 +22,8 @@ const KEYCHAIN_SERVICE: &str = "pleb";
 const KEYCHAIN_VAULT_ACCOUNT: &str = "vault-key";
 #[cfg(target_os = "macos")]
 const ERR_SEC_ITEM_NOT_FOUND: i32 = 44;
+#[cfg(target_os = "macos")]
+const ERR_SEC_DUPLICATE_ITEM: i32 = 45;
 
 const CREDENTIALS_FILE_NAME: &str = "credentials.json";
 const VAULT_FILE_NAME: &str = "credentials.enc";
@@ -583,7 +585,7 @@ fn keychain_error(action: &str, account: &str, output: &std::process::Output) ->
 }
 
 #[cfg(target_os = "macos")]
-fn keychain_set_vault_key(key: &[u8]) -> Result<()> {
+fn keychain_set_vault_key(key: &[u8]) -> Result<ZeroizingBytes> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -597,7 +599,7 @@ fn keychain_set_vault_key(key: &[u8]) -> Result<()> {
     drop(key_ascii_hex);
 
     let mut cmd_buf = Vec::with_capacity(64 + cmd_hex.0.len());
-    cmd_buf.extend_from_slice(b"add-generic-password -U -a ");
+    cmd_buf.extend_from_slice(b"add-generic-password -a ");
     cmd_buf.extend_from_slice(KEYCHAIN_VAULT_ACCOUNT.as_bytes());
     cmd_buf.extend_from_slice(b" -s ");
     cmd_buf.extend_from_slice(KEYCHAIN_SERVICE.as_bytes());
@@ -622,10 +624,15 @@ fn keychain_set_vault_key(key: &[u8]) -> Result<()> {
     drop(cmd_buf);
 
     let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(keychain_error("store", KEYCHAIN_VAULT_ACCOUNT, &output));
+    if output.status.success() {
+        return Ok(ZeroizingBytes(key.to_vec()));
     }
-    Ok(())
+    if output.status.code() == Some(ERR_SEC_DUPLICATE_ITEM) {
+        return keychain_get_vault_key()?.ok_or_else(|| {
+            anyhow::anyhow!("macOS Keychain vault key disappeared after concurrent creation")
+        });
+    }
+    Err(keychain_error("store", KEYCHAIN_VAULT_ACCOUNT, &output))
 }
 
 #[cfg(target_os = "macos")]
@@ -662,33 +669,33 @@ fn keychain_get_vault_key() -> Result<Option<ZeroizingBytes>> {
     Err(keychain_error("read", KEYCHAIN_VAULT_ACCOUNT, &output))
 }
 
-#[cfg(target_os = "macos")]
-fn keychain_get_or_create_vault_key() -> Result<ZeroizingBytes> {
-    if let Some(existing) = keychain_get_vault_key()? {
-        return Ok(existing);
-    }
-    let mut key = ZeroizingBytes(vec![0u8; VAULT_KEY_LEN]);
-    SystemRandom::new()
-        .fill(&mut key.0)
-        .map_err(|_| anyhow::anyhow!("failed to generate credentials vault master key"))?;
-    keychain_set_vault_key(&key.0)?;
-    Ok(key)
-}
-
 #[cfg(not(target_os = "macos"))]
 fn keychain_get_vault_key() -> Result<Option<ZeroizingBytes>> {
     Ok(None)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_get_or_create_vault_key() -> Result<ZeroizingBytes> {
+fn keychain_set_vault_key(_key: &[u8]) -> Result<ZeroizingBytes> {
     require_keychain_available()?;
     unreachable!("require_keychain_available always errors off macOS")
 }
 
 trait VaultKeyStore {
     fn get_key(&self) -> Result<Option<ZeroizingBytes>>;
-    fn get_or_create_key(&self) -> Result<ZeroizingBytes>;
+
+    /// Atomically install the candidate if absent and return the stored key.
+    fn create_key_if_absent(&self, candidate: &[u8]) -> Result<ZeroizingBytes>;
+
+    fn get_or_create_key(&self) -> Result<ZeroizingBytes> {
+        if let Some(existing) = self.get_key()? {
+            return Ok(existing);
+        }
+        let mut candidate = ZeroizingBytes(vec![0u8; VAULT_KEY_LEN]);
+        SystemRandom::new()
+            .fill(&mut candidate.0)
+            .map_err(|_| anyhow::anyhow!("failed to generate credentials vault master key"))?;
+        self.create_key_if_absent(&candidate.0)
+    }
 }
 
 struct SystemKeychainStore;
@@ -698,12 +705,25 @@ impl VaultKeyStore for SystemKeychainStore {
         keychain_get_vault_key()
     }
 
-    fn get_or_create_key(&self) -> Result<ZeroizingBytes> {
-        keychain_get_or_create_vault_key()
+    fn create_key_if_absent(&self, candidate: &[u8]) -> Result<ZeroizingBytes> {
+        keychain_set_vault_key(candidate)
     }
 }
 
 struct ZeroizingCredentialMap(BTreeMap<String, String>);
+
+impl ZeroizingCredentialMap {
+    fn set_many(&mut self, credentials: &[(CredentialProvider, &SecretString)]) {
+        for (provider, secret) in credentials {
+            if let Some(previous) = self
+                .0
+                .insert(provider.as_str().to_string(), secret.as_str().to_string())
+            {
+                drop(SecretString::new(previous));
+            }
+        }
+    }
+}
 
 impl Drop for ZeroizingCredentialMap {
     fn drop(&mut self) {
@@ -891,10 +911,9 @@ fn read_vault_map_locked(
     open_vault_map(vault_path, &raw_bytes.0, &key.0).map(Some)
 }
 
-fn vault_set_with_store(
+fn vault_set_many_with_store(
     state_dir: &Path,
-    provider: CredentialProvider,
-    secret: &SecretString,
+    credentials: &[(CredentialProvider, &SecretString)],
     store: &dyn VaultKeyStore,
 ) -> Result<()> {
     ensure_private_dir(state_dir)?;
@@ -911,8 +930,7 @@ fn vault_set_with_store(
             ZeroizingCredentialMap(BTreeMap::new()),
         ),
     };
-    map.0
-        .insert(provider.as_str().to_string(), secret.as_str().to_string());
+    map.set_many(credentials);
     let sealed = seal_vault_map(&map.0, &key.0)?;
     write_private_file_atomic(&vault_path, &sealed.0)?;
     Ok(())
@@ -950,13 +968,15 @@ fn vault_delete_with_store(
     Ok(true)
 }
 
-fn file_set(state_dir: &Path, provider: CredentialProvider, secret: &SecretString) -> Result<()> {
+fn file_set_many(
+    state_dir: &Path,
+    credentials: &[(CredentialProvider, &SecretString)],
+) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
     let creds_path = state_dir.join(CREDENTIALS_FILE_NAME);
     let (mut map, _) = read_credentials_map_locked(&creds_path)?;
-    map.0
-        .insert(provider.as_str().to_string(), secret.as_str().to_string());
+    map.set_many(credentials);
     write_credentials_map_locked(&creds_path, &map.0)
 }
 
@@ -1143,26 +1163,14 @@ pub fn init_web_bot_auth(
     ));
     let keyid = crate::transport::web_bot_auth::ed25519_jwk_thumbprint(&x_bytes);
 
-    let jwk_source = set_credential(
+    let source = set_credentials_atomic(
         state_dir,
-        CredentialProvider::WebBotAuthJwk,
-        private_jwk.as_str(),
+        &[
+            (CredentialProvider::WebBotAuthJwk, &private_jwk),
+            (CredentialProvider::WebBotAuthAgent, &validated_agent),
+        ],
         storage,
     )?;
-    let agent_source = match set_credential(
-        state_dir,
-        CredentialProvider::WebBotAuthAgent,
-        validated_agent.as_str(),
-        storage,
-    ) {
-        Ok(src) => src,
-        Err(err) => {
-            if !existing.contains_key(&CredentialProvider::WebBotAuthJwk) {
-                let _ = remove_credential(state_dir, CredentialProvider::WebBotAuthJwk, storage);
-            }
-            return Err(err);
-        }
-    };
 
     let public_jwk = serde_json::json!({
         "kty": "OKP",
@@ -1180,8 +1188,8 @@ pub fn init_web_bot_auth(
         keyid,
         agent_url: validated_agent.as_str().to_string(),
         directory_url,
-        jwk_source,
-        agent_source,
+        jwk_source: source,
+        agent_source: source,
         public_jwk,
         directory_json,
     })
@@ -1214,24 +1222,27 @@ pub fn set_credential(
     storage: CredentialStorage,
 ) -> Result<CredentialSource> {
     let validated = validate_credential(provider, secret)?;
+    set_credentials_atomic(state_dir, &[(provider, &validated)], storage)
+}
+
+fn set_credentials_atomic(
+    state_dir: &Path,
+    credentials: &[(CredentialProvider, &SecretString)],
+    storage: CredentialStorage,
+) -> Result<CredentialSource> {
     match storage {
         CredentialStorage::Keychain => {
             require_keychain_available()?;
-            vault_set_with_store(state_dir, provider, &validated, &SystemKeychainStore)?;
+            vault_set_many_with_store(state_dir, credentials, &SystemKeychainStore)?;
             Ok(CredentialSource::Keychain)
         }
-        CredentialStorage::File => {
-            file_set(state_dir, provider, &validated)?;
-            Ok(CredentialSource::File)
+        CredentialStorage::Auto if keychain_enabled() => {
+            vault_set_many_with_store(state_dir, credentials, &SystemKeychainStore)?;
+            Ok(CredentialSource::Keychain)
         }
-        CredentialStorage::Auto => {
-            if keychain_enabled() {
-                vault_set_with_store(state_dir, provider, &validated, &SystemKeychainStore)?;
-                Ok(CredentialSource::Keychain)
-            } else {
-                file_set(state_dir, provider, &validated)?;
-                Ok(CredentialSource::File)
-            }
+        CredentialStorage::File | CredentialStorage::Auto => {
+            file_set_many(state_dir, credentials)?;
+            Ok(CredentialSource::File)
         }
     }
 }
@@ -1477,7 +1488,7 @@ pub fn resolve_cdp_access_status(state_dir: &Path) -> CdpAccessStatus {
 mod vault_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Barrier, Mutex, MutexGuard};
 
     static VAULT_ENV_LOCK: Mutex<()> = Mutex::new(());
     static VAULT_DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1519,12 +1530,20 @@ mod vault_tests {
 
     impl TempVaultDir {
         fn new() -> Self {
-            let seq = VAULT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::path::PathBuf::from(format!("/tmp/pleb-v-{}-{}", std::process::id(), seq));
-            let _ = std::fs::remove_dir_all(&dir);
-            ensure_private_dir(&dir).unwrap();
-            Self(dir)
+            use std::os::unix::fs::DirBuilderExt;
+
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            loop {
+                let seq = VAULT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir =
+                    std::path::PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
+                match builder.create(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create test state {}: {err}", dir.display()),
+                }
+            }
         }
     }
 
@@ -1537,6 +1556,7 @@ mod vault_tests {
     struct MockVaultKeyStore {
         key: Mutex<Option<[u8; VAULT_KEY_LEN]>>,
         calls: AtomicUsize,
+        creation_barrier: Option<Barrier>,
     }
 
     impl MockVaultKeyStore {
@@ -1544,6 +1564,7 @@ mod vault_tests {
             Self {
                 key: Mutex::new(None),
                 calls: AtomicUsize::new(0),
+                creation_barrier: None,
             }
         }
 
@@ -1570,16 +1591,48 @@ mod vault_tests {
                 .map(|bytes| ZeroizingBytes(bytes.to_vec())))
         }
 
-        fn get_or_create_key(&self) -> Result<ZeroizingBytes> {
+        fn create_key_if_absent(&self, candidate: &[u8]) -> Result<ZeroizingBytes> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let mut guard = self.key.lock().unwrap();
-            if let Some(existing) = *guard {
-                return Ok(ZeroizingBytes(existing.to_vec()));
+            if let Some(barrier) = &self.creation_barrier {
+                barrier.wait();
             }
-            let mut created = [0u8; VAULT_KEY_LEN];
-            SystemRandom::new().fill(&mut created).unwrap();
-            *guard = Some(created);
-            Ok(ZeroizingBytes(created.to_vec()))
+            let mut guard = self.key.lock().unwrap();
+            let key = guard.get_or_insert_with(|| candidate.try_into().unwrap());
+            Ok(ZeroizingBytes(key.to_vec()))
+        }
+    }
+
+    #[test]
+    fn raced_first_use_encrypts_both_vaults_with_the_winning_key() {
+        let first = TempVaultDir::new();
+        let second = TempVaultDir::new();
+        let store = MockVaultKeyStore {
+            creation_barrier: Some(Barrier::new(2)),
+            ..MockVaultKeyStore::new()
+        };
+        let provider = CredentialProvider::Brave;
+        let entries = [(&first.0, "first-secret"), (&second.0, "second-secret")];
+
+        std::thread::scope(|scope| {
+            let store = &store;
+            for (dir, value) in entries {
+                scope.spawn(move || {
+                    vault_set_many_with_store(dir, &[(provider, &SecretString::new(value))], store)
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            store.call_count(),
+            4,
+            "both writers read and attempted creation"
+        );
+
+        for (dir, expected) in entries {
+            let vault = read_vault_map_locked(&dir.join(VAULT_FILE_NAME), &store)
+                .unwrap()
+                .unwrap();
+            assert_eq!(vault.0.get(provider.as_str()).unwrap(), expected);
         }
     }
 
@@ -1612,7 +1665,12 @@ mod vault_tests {
         // Store Brave and Tavily in the vault, verify ciphertext is non-plaintext & nonce-random.
         let brave_secret = SecretString::new("bsa-vault-secret-12345");
         let tavily_secret = SecretString::new("tvly-vault-secret-67890");
-        vault_set_with_store(&dir.0, CredentialProvider::Brave, &brave_secret, &store).unwrap();
+        vault_set_many_with_store(
+            &dir.0,
+            &[(CredentialProvider::Brave, &brave_secret)],
+            &store,
+        )
+        .unwrap();
         let vault_path = dir.0.join(VAULT_FILE_NAME);
         let first_bytes = std::fs::read(&vault_path).unwrap();
         assert!(first_bytes.starts_with(VAULT_MAGIC));
@@ -1620,7 +1678,12 @@ mod vault_tests {
             .windows(brave_secret.as_str().len())
             .any(|w| w == brave_secret.as_str().as_bytes()));
 
-        vault_set_with_store(&dir.0, CredentialProvider::Tavily, &tavily_secret, &store).unwrap();
+        vault_set_many_with_store(
+            &dir.0,
+            &[(CredentialProvider::Tavily, &tavily_secret)],
+            &store,
+        )
+        .unwrap();
         let second_bytes = std::fs::read(&vault_path).unwrap();
         assert_ne!(
             &first_bytes[VAULT_MAGIC.len()..VAULT_MAGIC.len() + VAULT_NONCE_LEN],
@@ -1687,16 +1750,17 @@ mod vault_tests {
         let vault_path = dir.0.join(VAULT_FILE_NAME);
 
         // Vault takes precedence over file storage when both exist.
-        file_set(
+        file_set_many(
             &dir.0,
-            CredentialProvider::Brave,
-            &SecretString::new("file-secret"),
+            &[(CredentialProvider::Brave, &SecretString::new("file-secret"))],
         )
         .unwrap();
-        vault_set_with_store(
+        vault_set_many_with_store(
             &dir.0,
-            CredentialProvider::Brave,
-            &SecretString::new("vault-secret"),
+            &[(
+                CredentialProvider::Brave,
+                &SecretString::new("vault-secret"),
+            )],
             &store,
         )
         .unwrap();
@@ -1718,7 +1782,8 @@ mod vault_tests {
                 let d = &dir.0;
                 let s = &store;
                 scope.spawn(move || {
-                    vault_set_with_store(d, provider, &SecretString::new(val), s).unwrap();
+                    vault_set_many_with_store(d, &[(provider, &SecretString::new(val))], s)
+                        .unwrap();
                 });
             }
         });
@@ -1755,10 +1820,9 @@ mod vault_tests {
             Some(&store)
         )
         .is_err());
-        assert!(vault_set_with_store(
+        assert!(vault_set_many_with_store(
             &dir.0,
-            CredentialProvider::Brave,
-            &SecretString::new("new"),
+            &[(CredentialProvider::Brave, &SecretString::new("new"))],
             &store
         )
         .is_err());
@@ -1783,10 +1847,12 @@ mod vault_tests {
             resolve_provider_results_with_store(&dir.0, &[CredentialProvider::Brave], Some(&store))
                 .unwrap_err();
         assert!(err.to_string().contains("vault-key"), "err={err}");
-        assert!(vault_set_with_store(
+        assert!(vault_set_many_with_store(
             &dir.0,
-            CredentialProvider::Brave,
-            &SecretString::new("overwrite-attempt"),
+            &[(
+                CredentialProvider::Brave,
+                &SecretString::new("overwrite-attempt")
+            )],
             &store
         )
         .is_err());

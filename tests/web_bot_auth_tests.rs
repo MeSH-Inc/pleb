@@ -70,6 +70,52 @@ const RFC8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 const RFC8037_THUMBPRINT: &str = "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k";
 const AGENT_URL: &str = "https://web-bot-auth.example.workers.dev";
 
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_web_bot_auth_rotation_preserves_the_signing_identity() {
+    use pleb::auth::init_web_bot_auth;
+
+    let _env = EnvGuard::new(&[
+        ("PLEB_WEB_BOT_AUTH_JWK", None),
+        ("PLEB_WEB_BOT_AUTH_AGENT", None),
+    ]);
+    let dir = TempStateDir::new();
+    let original =
+        init_web_bot_auth(dir.path(), AGENT_URL, CredentialStorage::File, false).unwrap();
+    let credentials = dir.path().join("credentials.json");
+    let original_bytes = std::fs::read(&credentials).unwrap();
+
+    // The original file remains readable, but the final rename fails.
+    let set_flags = |flags: &str| {
+        assert!(std::process::Command::new("/usr/bin/chflags")
+            .arg(flags)
+            .arg(&credentials)
+            .status()
+            .unwrap()
+            .success());
+    };
+    set_flags("uchg");
+    let rotation = init_web_bot_auth(
+        dir.path(),
+        "https://replacement.example.com/",
+        CredentialStorage::File,
+        true,
+    );
+    set_flags("nouchg");
+
+    let error = rotation.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(std::fs::read(&credentials).unwrap() == original_bytes);
+    let signer = WebBotAuthSigner::from_state_dir(dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(signer.key_id(), original.keyid);
+    assert_eq!(signer.signature_agent(), original.agent_url);
+}
+
 fn rfc8037_jwk_json() -> String {
     format!(r#"{{"crv":"Ed25519","d":"{RFC8037_D}","kty":"OKP","x":"{RFC8037_X}"}}"#)
 }

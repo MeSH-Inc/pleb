@@ -11,6 +11,18 @@ use crate::transport::{
     cdp::CdpRenderer, cef::CefRenderer, web_bot_auth::WebBotAuthSigner, TransportClient,
 };
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SearchRedirectError {
+    #[error("search redirect refused because the origin changed")]
+    OriginChanged,
+    #[error("search redirect limit reached")]
+    LimitReached,
+}
+
+fn http_origin(url: &url::Url) -> (&str, Option<&str>, Option<u16>) {
+    (url.scheme(), url.host_str(), url.port_or_known_default())
+}
+
 /// Isolated, invocation-owned state for domain-pinned `--storage-state`
 /// authenticated sessions.
 pub struct AuthenticatedSession {
@@ -461,6 +473,7 @@ impl RuntimeContext {
         renderer
     }
 
+    /// Lazily build the shared search-provider client with origin-bound redirects.
     pub fn http_client(&self) -> Result<reqwest::Client> {
         let mut guard = self
             .http_client
@@ -472,6 +485,15 @@ impl RuntimeContext {
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(crate::transport::shared_reqwest_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().first().map(http_origin) != Some(http_origin(attempt.url())) {
+                    return attempt.error(SearchRedirectError::OriginChanged);
+                }
+                if attempt.previous().len() >= 5 {
+                    return attempt.error(SearchRedirectError::LimitReached);
+                }
+                attempt.follow()
+            }))
             .timeout(self.config.timeout);
         if let Some(proxy_url) = self.config.proxy.as_deref() {
             let trimmed = proxy_url.trim();
