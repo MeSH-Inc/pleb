@@ -640,13 +640,31 @@ fn is_local_or_private_host_blocks_hardened_ipv4_and_ipv6_ranges() {
         "100.64.0.1",
         "169.254.169.254",
         "172.16.0.1",
+        "192.0.0.9",
+        "192.0.2.1",
+        "192.88.99.1",
         "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.51.100.1",
+        "203.0.113.1",
         "224.0.0.1",
         "240.0.0.1",
         "::",
         "::1",
         "[::ffff:127.0.0.1]",
+        "::ffff:198.18.0.1",
+        "::192.0.2.1",
         "64:ff9b::1",
+        "64:ff9b:1::1",
+        "100::1",
+        "100:0:0:1::1",
+        "2001::1",
+        "2001:2::1",
+        "2001:db8::1",
+        "2002::1",
+        "3fff::1",
+        "5f00::1",
         "ff02::1",
         "fec0::1",
         "fc00::1",
@@ -661,12 +679,64 @@ fn is_local_or_private_host_blocks_hardened_ipv4_and_ipv6_ranges() {
     for public in [
         "1.1.1.1",
         "93.184.216.34",
+        "198.20.0.1",
+        "::ffff:93.184.216.34",
+        "::93.184.216.34",
+        "64:ff9b::93.184.216.34",
+        "2001:3::1",
+        "2606:2800:220:1:248:1893:25c8:1946",
         "2606:4700:4700::1111",
         "example.com",
     ] {
         assert!(
             !is_local_or_private_host(public),
             "expected public host allowance for {public}"
+        );
+    }
+}
+
+#[test]
+fn public_egress_rejects_mixed_dns_answers() {
+    use pleb::policy::source::resolved_addresses_are_public;
+    use std::net::SocketAddr;
+
+    let public_v4: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let public_v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap();
+    assert!(resolved_addresses_are_public(&[public_v4, public_v6]));
+    assert!(!resolved_addresses_are_public(&[]));
+    for blocked in ["198.19.255.254:443", "[2001:db8::1]:443"] {
+        let blocked = blocked.parse().unwrap();
+        assert!(!resolved_addresses_are_public(&[public_v4, blocked]));
+        assert!(!resolved_addresses_are_public(&[blocked, public_v6]));
+    }
+}
+
+#[test]
+fn cache_control_unquoted_extension_values_require_tokens() {
+    use pleb::policy::page_cache::{classify_single_hop_refusal, PublicCaptureRefusal::*};
+    use pleb::transport::HttpCacheEvidence;
+
+    for (fields, expected) in [
+        (&["ext=a/b"][..], Some(InvalidCacheControl)),
+        (&["ext=a;b"][..], Some(InvalidCacheControl)),
+        (&["ext=a:b"][..], Some(InvalidCacheControl)),
+        (&["ext=a/b, private"][..], Some(Private)),
+        (&["private, ext=a;b", "no-store"][..], Some(NoStore)),
+        (&["ext=a_b+1"][..], None),
+        (&[r#"ext="a/b""#][..], None),
+        (&[r#"ext="a\"b,c", max-age=60"#][..], None),
+    ] {
+        let mut evidence = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            ..Default::default()
+        };
+        for field in fields {
+            evidence.capture_header("Cache-Control", field);
+        }
+        assert_eq!(
+            classify_single_hop_refusal(&evidence),
+            expected,
+            "{fields:?}"
         );
     }
 }

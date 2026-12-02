@@ -1577,6 +1577,16 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
                         "text/markdown; charset=utf-8",
                         b"\x89PNG\r\n\x1a\n\x00\x00binary-disguised-as-markdown",
                     ),
+                    "/challenged-mirror" => http_response(
+                        "200 OK",
+                        "text/html",
+                        b"<html><head><title>Guide</title><link rel='alternate' type='text/markdown' href='/mirrors/challenge.md'></head><body><main><p>Guide fallback.</p></main></body></html>",
+                    ),
+                    "/mirrors/challenge.md" => http_response(
+                        "503 Service Unavailable",
+                        "text/markdown",
+                        b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>",
+                    ),
                     "/negotiable" => {
                         if accepts_markdown {
                             http_response(
@@ -1696,6 +1706,14 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         .await
         .unwrap();
     assert_ne!(bin_fallback.strategy, "markdown_mirror");
+    let challenge = fetch_document(&ctx, &format!("{base}/challenged-mirror"), &auto_opts)
+        .await
+        .unwrap_err();
+    assert_eq!(challenge.exit_code(), 2);
+    assert!(matches!(
+        challenge,
+        FetchError::Challenge { status: 503, url, .. } if url == format!("{base}/mirrors/challenge.md")
+    ));
     assert!(bin_fallback.content.contains("Safe HTML fallback."));
 }
 
@@ -3289,6 +3307,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     let drop_always_hits = Arc::new(AtomicUsize::new(0));
     let akamai_cronet_hits = Arc::new(AtomicUsize::new(0));
     let akamai_auto_hits = Arc::new(AtomicUsize::new(0));
+    let challenge_hits = Arc::new(AtomicUsize::new(0));
     let drop_escalate_hits = Arc::new(AtomicUsize::new(0));
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3298,6 +3317,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
     let drop_always_srv = Arc::clone(&drop_always_hits);
     let akamai_cronet_srv = Arc::clone(&akamai_cronet_hits);
     let akamai_auto_srv = Arc::clone(&akamai_auto_hits);
+    let challenge_srv = Arc::clone(&challenge_hits);
     let drop_escalate_srv = Arc::clone(&drop_escalate_hits);
 
     tokio::spawn(async move {
@@ -3309,6 +3329,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
             let drop_always_c = Arc::clone(&drop_always_srv);
             let akamai_cronet_c = Arc::clone(&akamai_cronet_srv);
             let akamai_auto_c = Arc::clone(&akamai_auto_srv);
+            let challenge_c = Arc::clone(&challenge_srv);
             let drop_escalate_c = Arc::clone(&drop_escalate_srv);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -3371,6 +3392,14 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
                     "/drop-escalate" => {
                         drop_escalate_c.fetch_add(1, Ordering::SeqCst);
                         drop(socket);
+                    }
+                    "/challenge-h1" => {
+                        let hit = challenge_c.fetch_add(1, Ordering::SeqCst);
+                        if hit >= primary_attempts {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
                     }
                     _ => {
                         let _ = socket
@@ -3564,6 +3593,16 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         akamai_cronet_hits.load(Ordering::SeqCst),
         primary_attempts + 1
     );
+
+    let challenge = fetch_document(&cronet_ctx, &format!("{base}/challenge-h1"), &cronet_opts)
+        .await
+        .unwrap_err();
+    assert_eq!(challenge.exit_code(), 2);
+    assert!(matches!(
+        challenge,
+        FetchError::Challenge { status: 403, .. }
+    ));
+    assert_eq!(challenge_hits.load(Ordering::SeqCst), primary_attempts + 1);
 
     // 4. Inverse false-positive guard: non-retryable Network error (connection refused)
     //    must NOT invoke browser escalation.

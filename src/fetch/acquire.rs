@@ -205,23 +205,20 @@ fn probe_is_binary_or_html(
 ) -> Result<bool, FetchError> {
     let content_type = response.content_type.as_deref();
     let body = &response.body;
-    if evidence_capture {
-        reject_probe_challenge(response)?;
-        if extract::has_positive_html_prefix(body, content_type) {
-            return Ok(true);
-        }
+    reject_probe_challenge(response)?;
+    if evidence_capture && extract::has_positive_html_prefix(body, content_type) {
+        return Ok(true);
     }
     Ok(extract::detect_binary_content_full(content_type, body).is_some())
 }
 
-fn is_terminal_capture_error(error: &anyhow::Error) -> bool {
-    error.is::<FetchError>()
-        || matches!(
-            transport_error_kind(error),
-            Some(
-                TransportErrorKind::PublicCaptureDisallowed | TransportErrorKind::ChallengeBlocked
-            )
-        )
+fn is_terminal_acquisition_error(error: &anyhow::Error, evidence_capture: bool) -> bool {
+    let kind = transport_error_kind(error);
+    kind == Some(TransportErrorKind::ChallengeBlocked)
+        || error
+            .downcast_ref::<FetchError>()
+            .is_some_and(|error| evidence_capture || matches!(error, FetchError::Challenge { .. }))
+        || (evidence_capture && kind == Some(TransportErrorKind::PublicCaptureDisallowed))
 }
 
 fn capture_request_headers(options: &RequestHeaderOptions) -> RequestHeaderOptions {
@@ -643,7 +640,7 @@ pub(super) async fn acquire_raw_source(
     {
         Ok(resp) => resp,
         Err(err) => {
-            if evidence_capture && is_terminal_capture_error(&err) {
+            if is_terminal_acquisition_error(&err, evidence_capture) {
                 return Err(map_acquisition_error(raw_str, err, max_bytes));
             }
             if (ctx.is_authenticated() || options.public_only)
@@ -726,10 +723,14 @@ pub(super) async fn acquire_raw_source(
                 combine_evidence(&mut r.cache_evidence, &resp.cache_evidence);
                 r
             }
+            Err(err) if is_terminal_acquisition_error(&err, evidence_capture) => {
+                return Err(map_acquisition_error(raw_str, err, max_bytes));
+            }
             Err(_) => return Ok(None),
         };
     }
 
+    let binary_or_html = probe_is_binary_or_html(&resp, evidence_capture)?;
     if !evidence_capture
         && options.respect_robots
         && resp.final_url != raw_str
@@ -748,7 +749,6 @@ pub(super) async fn acquire_raw_source(
     }
 
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    let binary_or_html = probe_is_binary_or_html(&resp, evidence_capture)?;
     let usable = resp.status < 400 && !resp.is_html() && !binary_or_html;
     let now = now_unix_secs();
     let can_store = cache_eligible
@@ -1017,7 +1017,7 @@ async fn fetch_validated_mirror(
         {
             Ok(r) => r,
             Err(err) => {
-                if evidence_capture && is_terminal_capture_error(&err) {
+                if is_terminal_acquisition_error(&err, evidence_capture) {
                     return Err(map_acquisition_error(
                         current_mirror.as_str(),
                         err,
@@ -1511,7 +1511,7 @@ pub(super) async fn acquire_page(
             let resp = match primary_res {
                 Ok(resp) => resp,
                 Err(primary_err) => {
-                    if evidence_capture && is_terminal_capture_error(&primary_err) {
+                    if is_terminal_acquisition_error(&primary_err, evidence_capture) {
                         return Err(map_acquisition_error(&current_url, primary_err, max_bytes));
                     }
                     let remaining = http_deadline.saturating_duration_since(Instant::now());
@@ -1551,9 +1551,7 @@ pub(super) async fn acquire_page(
                         };
                         match h1_res {
                             Ok((h1_strategy, h1_resp)) => {
-                                if evidence_capture {
-                                    reject_probe_challenge(&h1_resp)?;
-                                }
+                                reject_probe_challenge(&h1_resp)?;
                                 if cfg!(feature = "cronet")
                                     && plan.escalation == EscalationBackend::None
                                     && matches!(h1_resp.status, 403 | 429 | 503)
@@ -1570,7 +1568,7 @@ pub(super) async fn acquire_page(
                                 h1_resp
                             }
                             Err(h1_err) => {
-                                if evidence_capture && is_terminal_capture_error(&h1_err) {
+                                if is_terminal_acquisition_error(&h1_err, evidence_capture) {
                                     return Err(map_acquisition_error(
                                         &current_url,
                                         h1_err,
@@ -2990,6 +2988,29 @@ fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[test]
+    fn raw_and_mirror_probes_preserve_confirmed_challenges_in_both_modes() {
+        let response = crate::transport::HttpResponse {
+            status: 503,
+            final_url: "https://example.com/README.md".into(),
+            content_type: Some("text/markdown".into()),
+            link_header: None,
+            location_header: None,
+            set_cookies: Vec::new(),
+            diagnostics: Default::default(),
+            cache_evidence: Default::default(),
+            body: b"<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing... /cdn-cgi/challenge-platform/</body></html>".to_vec(),
+        };
+        for evidence_capture in [false, true] {
+            let error = probe_is_binary_or_html(&response, evidence_capture).unwrap_err();
+            assert_eq!(error.exit_code(), 2);
+            assert!(matches!(
+                error,
+                FetchError::Challenge { status: 503, url, .. } if url == response.final_url
+            ));
+        }
+    }
 
     #[test]
     fn raw_and_mirror_probes_admit_declared_bomless_utf16_markdown() {

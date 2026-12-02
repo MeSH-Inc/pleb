@@ -414,16 +414,19 @@ fn unquote_param(val: &str) -> &str {
 }
 
 fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || octets[0] == 0
-        || octets[0] >= 224
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+    matches!(
+        v4.octets(),
+        [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+    )
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -459,13 +462,32 @@ pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return is_private_v4(v4);
             }
-            let segs = v6.segments();
-            (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+            match v6.segments() {
+                [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
+                    let octets = v6.octets();
+                    is_private_v4([octets[12], octets[13], octets[14], octets[15]].into())
+                }
+                [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
+                | [0x2001, 3, ..]
+                | [0x2001, 4, 0x112, ..]
+                | [0x2001, 0x20..=0x3f, ..] => false,
+                [0x2001, 0..=0x1ff | 0xdb8, ..]
+                | [0x2002 | 0x5f00 | 0xfc00..=0xfdff | 0xfe80..=0xfeff, ..]
+                | [0x3fff, 0..=0x0fff, ..]
+                | [0x100, 0, 0, 0 | 1, ..]
+                | [0x64, 0xff9b, ..] => true,
+                _ => false,
+            }
         }
     }
+}
+
+/// Public egress requires a nonempty DNS answer set containing only public addresses.
+pub fn resolved_addresses_are_public(addresses: &[std::net::SocketAddr]) -> bool {
+    !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|addr| !is_local_or_private_ip(addr.ip()))
 }
 
 pub fn is_local_or_private_host(host: &str) -> bool {

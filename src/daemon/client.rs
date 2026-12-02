@@ -12,7 +12,7 @@ use super::protocol::{
     lock_path, log_path, read_frame_bounded, socket_path, DaemonRequest, DaemonResponseHeader,
     DaemonStatus, BUILD_ID, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
-use super::server::stop_legacy_cef_daemon;
+use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::context::ensure_private_dir;
 use crate::transport::cef::{CefProtocolError, CefRenderOptions, CefRenderResult, CefTimeoutError};
 use crate::transport::{
@@ -21,6 +21,7 @@ use crate::transport::{
 };
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
+const DAEMON_STOP_TIMEOUT: Duration = DRAIN_TIMEOUT.saturating_add(Duration::from_secs(3));
 const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
 
 pub fn is_daemon_running(state_dir: &Path) -> bool {
@@ -57,21 +58,17 @@ pub async fn daemon_stop(state_dir: &Path) -> Result<bool> {
     let sock = socket_path(state_dir);
     match try_send_once(&sock, &DaemonRequest::Shutdown, Duration::from_secs(3), 0).await {
         Ok((hdr, _)) => {
-            wait_for_daemon_exit(state_dir, &sock, Duration::from_secs(3)).await;
-            if is_daemon_running(state_dir) {
+            if !wait_for_daemon_exit(state_dir, &sock).await {
                 bail!(
-                    "daemon at {} did not release lock after shutdown",
+                    "daemon at {} did not release its lock and remove its socket after shutdown",
                     state_dir.display()
                 );
             }
             Ok(hdr.ok)
         }
         Err(err) if is_retryable_pre_response_error(&err) => {
-            if is_daemon_running(state_dir) {
-                wait_for_daemon_exit(state_dir, &sock, Duration::from_secs(1)).await;
-                if is_daemon_running(state_dir) {
-                    return Err(err);
-                }
+            if is_daemon_running(state_dir) && !wait_for_daemon_exit(state_dir, &sock).await {
+                return Err(err);
             }
             Ok(false)
         }
@@ -420,16 +417,34 @@ fn spawn_detached_daemon(
         cmd.arg("--verbose");
     }
 
-    cmd.spawn()
+    // Start the reaper first so a thread creation failure cannot orphan a child.
+    let (sender, receiver) = std::sync::mpsc::channel::<std::process::Child>();
+    std::thread::Builder::new()
+        .name("pleb-daemon-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+            }
+        })
+        .context("failed to start transport daemon reaper")?;
+    let child = cmd
+        .spawn()
         .context("failed to spawn detached transport daemon")?;
+    sender
+        .send(child)
+        .context("transport daemon reaper exited")?;
     Ok(())
 }
 
-async fn wait_for_daemon_exit(state_dir: &Path, sock_path: &Path, limit: Duration) {
-    let deadline = tokio::time::Instant::now() + limit;
-    while (is_daemon_running(state_dir) || sock_path.exists())
-        && tokio::time::Instant::now() < deadline
-    {
+async fn wait_for_daemon_exit(state_dir: &Path, sock_path: &Path) -> bool {
+    let deadline = tokio::time::Instant::now() + DAEMON_STOP_TIMEOUT;
+    loop {
+        if !is_daemon_running(state_dir) && !sock_path.exists() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

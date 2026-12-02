@@ -9,7 +9,7 @@ use pleb::transport::cef::{
     find_renderer_in, probe_renderer_binary, probe_renderer_in, CefProtocolError, CefRenderOptions,
     CefRenderer, CefTimeoutError, RendererProbe, EXPECTED_PROTOCOL,
 };
-use pleb::transport::{TransportError, TransportErrorKind};
+use pleb::transport::{transport_error_kind, TransportError, TransportErrorKind};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -247,6 +247,53 @@ async fn outdated_v3_renderer_fails_loudly_with_rebuild_hint() {
     assert!(msg.contains("v3-cf-aware"));
     assert!(msg.contains("v6-meta"));
     assert!(msg.contains("install-cef-"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mismatched_ready_banner_preserves_protocol_error_without_relaunch() {
+    let state_dir = state_dir_with_cef();
+    let renderer_bin = state_dir.path().join("cef/pleb-renderer");
+    write_executable(
+        &renderer_bin,
+        r#"#!/bin/sh
+# PLEB_RENDERER_PROTOCOL=v6-meta
+echo launch >> "$PLEB_HOME/renderer-launches"
+echo "renderer startup diagnostic" >&2
+printf '%s\n' '{"ready":true,"protocol":"v3-cf-aware"}'
+"#,
+    );
+
+    let renderer = CefRenderer::new_direct(state_dir.path().to_path_buf(), None, false);
+    let url = "https://mock.example/banner-mismatch";
+    let err = renderer
+        .render(url, &CefRenderOptions::default(), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::ProtocolMismatch)
+    );
+    assert!(err.is::<CefProtocolError>());
+    assert!(err.to_string().contains("v3-cf-aware"));
+
+    let launches = state_dir.path().join("renderer-launches");
+    assert_eq!(fs::read_to_string(&launches).unwrap(), "launch\n");
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        cef_renderer_executable: Some(renderer_bin),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let options = FetchOptions {
+        render: RenderMode::Cef,
+        ..Default::default()
+    };
+    let err = fetch_document(&ctx, url, &options).await.unwrap_err();
+    assert!(matches!(err, FetchError::CefUnavailable(detail) if detail.contains("v3-cf-aware")));
+    assert_eq!(fs::read_to_string(&launches).unwrap(), "launch\nlaunch\n");
 }
 
 #[cfg(unix)]

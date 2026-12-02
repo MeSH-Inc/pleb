@@ -328,11 +328,7 @@ fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
             }
         }
         None
-    } else if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte == b'"')
-    {
+    } else if value.is_empty() || !value.bytes().all(is_tchar) {
         None
     } else {
         Some(value.into())

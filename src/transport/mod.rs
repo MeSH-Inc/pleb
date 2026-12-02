@@ -1541,11 +1541,7 @@ async fn execute_public_only_get(
                     )
                 })?
                 .collect();
-        if resolved.is_empty()
-            || resolved
-                .iter()
-                .any(|addr| crate::policy::is_local_or_private_ip(addr.ip()))
-        {
+        if !crate::policy::source::resolved_addresses_are_public(&resolved) {
             return Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::RedirectBlocked,
                 format!("blocked non-public resolved address for host {host}"),

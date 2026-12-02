@@ -506,10 +506,13 @@ impl CefRenderer {
             }
             Ok(Ok((_, Err(e)))) => {
                 drop(kill_guard);
-                Err(anyhow::anyhow!(append_stderr_tail(
-                    e.to_string(),
-                    &stderr_tail
-                )))
+                match renderer_stderr_tail(&stderr_tail) {
+                    Some(stderr) => {
+                        let message = format!("{e}\nRenderer stderr:\n{stderr}");
+                        Err(e.context(message))
+                    }
+                    None => Err(e),
+                }
             }
             Ok(Err(_)) => {
                 drop(kill_guard);
@@ -714,15 +717,17 @@ fn spawn_stderr_drain(
         });
 }
 
-fn append_stderr_tail(msg: String, tail: &Arc<Mutex<Vec<u8>>>) -> String {
-    let stderr = tail
-        .lock()
+fn renderer_stderr_tail(tail: &Mutex<Vec<u8>>) -> Option<String> {
+    tail.lock()
+        .ok()
         .map(|buf| String::from_utf8_lossy(&buf).trim().to_string())
-        .unwrap_or_default();
-    if stderr.is_empty() {
-        msg
-    } else {
-        format!("{}\nRenderer stderr:\n{}", msg, stderr)
+        .filter(|stderr| !stderr.is_empty())
+}
+
+fn append_stderr_tail(msg: String, tail: &Mutex<Vec<u8>>) -> String {
+    match renderer_stderr_tail(tail) {
+        Some(stderr) => format!("{msg}\nRenderer stderr:\n{stderr}"),
+        None => msg,
     }
 }
 

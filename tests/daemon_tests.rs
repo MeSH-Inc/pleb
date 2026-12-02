@@ -77,8 +77,8 @@ async fn spawn_daemon_test_server() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
                     }
                     "/slow" => {
                         active_slow.fetch_add(1, Ordering::AcqRel);
-                        slow_started.notify_waiters();
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        slow_started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(4)).await;
                         let _ = socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
                             .await;
@@ -222,7 +222,7 @@ async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
             .unwrap();
         assert!(!request.is_empty());
     };
-    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(daemon_stop(state.path()), disconnect)
     })
     .await
@@ -235,6 +235,53 @@ async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
     drop(lock);
     assert!(!daemon_stop(state.path()).await.unwrap());
     assert!(socket.exists());
+}
+
+#[tokio::test]
+async fn daemon_stop_drains_active_request_and_reaps_detached_child() {
+    let (base, _, slow_started) = spawn_daemon_test_server().await;
+    let state = TempStateDir::new();
+    let url = format!("{base}/slow");
+    let request = daemon_http_get_with_executable(
+        state.path(),
+        None,
+        Duration::from_secs(10),
+        1024,
+        Duration::from_secs(30),
+        false,
+        &url,
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    );
+    let shutdown = async {
+        tokio::time::timeout(Duration::from_secs(8), slow_started.notified())
+            .await
+            .expect("the detached daemon should start the upstream request");
+        let status = daemon_ping(state.path()).await.unwrap();
+        assert!(status.active_requests > 0);
+        assert!(daemon_stop(state.path()).await.unwrap());
+        status.pid
+    };
+    let (response, pid) = tokio::join!(request, shutdown);
+    assert_eq!(response.unwrap().text(), "done");
+    assert!(!pleb::daemon::is_daemon_running(state.path()));
+    assert!(!socket_path(state.path()).exists());
+
+    let pid = libc::pid_t::try_from(pid).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            // Signal 0 checks process existence, including zombies, without signaling it.
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("detached daemon must be reaped by its parent");
 }
 
 #[tokio::test]

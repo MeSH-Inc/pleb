@@ -24,7 +24,7 @@ use crate::transport::{
 
 const MAX_PROXY_SLOTS: usize = 4;
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SocketCleanupGuard {
