@@ -1,12 +1,14 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::markdown::{
     is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading, truncate_markdown,
     truncate_markdown_with_source, FenceLine, FenceTracker,
 };
 use super::{
-    native_markdown::parse_leading_frontmatter, ui_gates::sanitize_cue_label, SectionMatch,
+    native_markdown::{inline_comment_start, parse_leading_frontmatter},
+    ui_gates::sanitize_cue_label,
+    SectionMatch,
 };
 use crate::arguments::Surface;
 
@@ -401,7 +403,7 @@ pub fn focus_document(
     if content.len() <= max_bytes {
         return (content.to_string(), false);
     }
-    let query_terms = tokenize_terms(query);
+    let query_terms = tokenize_query_terms(query);
     if query_terms.is_empty() || max_bytes < 64 {
         return truncate_for_mode(content, max_bytes, is_markdown);
     }
@@ -432,59 +434,44 @@ pub fn focus_document(
     let scores = bm25_scores(&doc_tokens, &query_terms, Some(&heading_sets), 0.35);
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
-    let render = |sel: &HashSet<usize>, ov: &HashMap<usize, String>| {
-        render_selected(&preamble, &sections, sel, ov, max_bytes, toc_budget)
+    let preamble = if preamble.len() <= max_bytes / 5 {
+        preamble.as_str()
+    } else {
+        ""
     };
     let ranked = rank_indices(&scores);
-    let mut selected: HashSet<usize> = HashSet::new();
-    let mut overrides: HashMap<usize, String> = HashMap::new();
+    let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
+    let mut overrides = HashMap::new();
 
-    if sections[0].level == 1 && render(&HashSet::from([0usize]), &overrides).len() <= max_bytes / 3
-    {
-        selected.insert(0);
+    if sections[0].level == 1 {
+        selection.try_add(&[0], None, max_bytes / 3);
     }
-
     for &idx in &ranked {
-        if selected.contains(&idx) {
+        if selection.selected[idx] {
             continue;
         }
-        let mut trial = selected.clone();
-        trial.insert(idx);
-        if sections[idx].level > 1 {
-            if let Some(prev) = (0..idx)
-                .rev()
-                .find(|&p| sections[p].level < sections[idx].level)
-            {
-                if sections[prev].body.len() < 300 {
-                    trial.insert(prev);
-                }
-            }
-        }
-        if render(&trial, &overrides).len() <= max_bytes {
-            selected = trial;
+        let parent = selection.metadata[idx].parent;
+        let added = [idx, parent.unwrap_or(idx)];
+        let added = &added[..1 + usize::from(parent.is_some())];
+        if selection.try_add(added, None, max_bytes) {
             continue;
         }
         if scores[idx] > 0.0 {
-            let current_len = render(&selected, &overrides).len();
-            let rem = max_bytes.saturating_sub(current_len + sections[idx].heading.len() + 48);
+            let rem = max_bytes
+                .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + 48);
             if rem >= 400 {
                 if let Some(compressed) =
                     compress_blocks(&sections[idx].body, &query_terms, rem, true)
                 {
-                    let mut trial_sel = selected.clone();
-                    trial_sel.insert(idx);
-                    let mut trial_ov = overrides.clone();
-                    trial_ov.insert(idx, compressed);
-                    if render(&trial_sel, &trial_ov).len() <= max_bytes {
-                        selected = trial_sel;
-                        overrides = trial_ov;
+                    if selection.try_add(&[idx], Some(compressed.len()), max_bytes) {
+                        overrides.insert(idx, compressed);
                     }
                 }
             }
         }
     }
 
-    if selected.is_empty() {
+    if selection.selected_count == 0 {
         let top = ranked[0];
         let body_budget = max_bytes.saturating_sub(sections[top].heading.len() + toc_budget + 48);
         if body_budget >= 200 {
@@ -494,11 +481,11 @@ pub fn focus_document(
                 overrides.insert(top, compressed);
             }
         }
-        selected.insert(top);
+        selection.try_add(&[top], overrides.get(&top).map(String::len), usize::MAX);
     }
 
-    let rendered = render(&selected, &overrides);
-    let was_collapsed = selected.len() < sections.len() || !overrides.is_empty();
+    let rendered = selection.render(preamble, &sections, &overrides);
+    let was_collapsed = selection.selected_count < sections.len() || !overrides.is_empty();
     if fits_safely(&rendered, max_bytes, is_markdown) {
         return (rendered, was_collapsed);
     }
@@ -524,33 +511,171 @@ fn rank_indices(scores: &[f64]) -> Vec<usize> {
     ranked
 }
 
-fn render_selected(
-    preamble: &str,
-    sections: &[SectionBlock<'_>],
-    selected: &HashSet<usize>,
-    overrides: &HashMap<usize, String>,
-    max_bytes: usize,
-    toc_budget: usize,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !preamble.is_empty() && preamble.len() <= max_bytes / 5 {
-        parts.push(preamble.to_string());
-    }
-    for (idx, sec) in sections.iter().enumerate() {
-        if selected.contains(&idx) {
-            let body = overrides.get(&idx).map(String::as_str).unwrap_or(&sec.body);
-            if body.is_empty() {
-                parts.push(sec.heading.to_string());
+const PART_SEPARATOR: &str = "\n\n";
+const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
+const COLLAPSED_SUFFIX: &str = " -->";
+
+struct FocusSection {
+    heading_bytes: usize,
+    body_bytes: usize,
+    parent: Option<usize>,
+    label: String,
+}
+
+struct FocusSelection {
+    metadata: Vec<FocusSection>,
+    selected: Vec<bool>,
+    selected_count: usize,
+    omitted: BTreeSet<usize>,
+    // Include the separator after each part, then subtract the trailing separator once.
+    part_bytes: usize,
+    label_budget: usize,
+}
+
+impl FocusSelection {
+    fn new(sections: &[SectionBlock<'_>], preamble: &str, toc_budget: usize) -> Self {
+        let mut ancestors: Vec<usize> = Vec::new();
+        let mut omitted = BTreeSet::new();
+        let metadata = sections
+            .iter()
+            .enumerate()
+            .map(|(index, section)| {
+                while ancestors
+                    .last()
+                    .is_some_and(|&parent| sections[parent].level >= section.level)
+                {
+                    ancestors.pop();
+                }
+                let parent = ancestors
+                    .last()
+                    .copied()
+                    .filter(|&parent| sections[parent].body.len() < 300);
+                ancestors.push(index);
+                let label = normalize_heading_label(&section.heading);
+                if !label.is_empty() {
+                    omitted.insert(index);
+                }
+                FocusSection {
+                    heading_bytes: section.heading.len(),
+                    body_bytes: section.body.len(),
+                    parent,
+                    label,
+                }
+            })
+            .collect();
+        Self {
+            metadata,
+            selected: vec![false; sections.len()],
+            selected_count: 0,
+            omitted,
+            part_bytes: if preamble.is_empty() {
+                0
             } else {
-                parts.push(format!("{}\n\n{}", sec.heading, body));
-            }
+                preamble.len() + PART_SEPARATOR.len()
+            },
+            label_budget: toc_budget
+                .saturating_sub(COLLAPSED_PREFIX.len() + COLLAPSED_SUFFIX.len()),
         }
     }
-    let toc = format_bounded_toc(sections, selected, toc_budget);
-    if !toc.is_empty() {
-        parts.push(toc);
+
+    fn try_add(&mut self, indices: &[usize], body_override: Option<usize>, limit: usize) -> bool {
+        let mut added_bytes = 0;
+        for &index in indices.iter().filter(|&&index| !self.selected[index]) {
+            let section = &self.metadata[index];
+            let body = body_override.unwrap_or(section.body_bytes);
+            added_bytes += section.heading_bytes + PART_SEPARATOR.len();
+            if body != 0 {
+                added_bytes += PART_SEPARATOR.len() + body;
+            }
+            self.omitted.remove(&index);
+        }
+        if self.len_with_parts(self.part_bytes + added_bytes) <= limit {
+            self.part_bytes += added_bytes;
+            for &index in indices {
+                if !self.selected[index] {
+                    self.selected_count += 1;
+                    self.selected[index] = true;
+                }
+            }
+            true
+        } else {
+            for &index in indices {
+                if !self.selected[index] && !self.metadata[index].label.is_empty() {
+                    self.omitted.insert(index);
+                }
+            }
+            false
+        }
     }
-    parts.join("\n\n")
+
+    fn omitted_labels(&self) -> impl Iterator<Item = &str> + Clone {
+        self.omitted
+            .iter()
+            .map(|&index| self.metadata[index].label.as_str())
+    }
+
+    fn rendered_len(&self) -> usize {
+        self.len_with_parts(self.part_bytes)
+    }
+
+    fn len_with_parts(&self, part_bytes: usize) -> usize {
+        let marker_bytes = if self.omitted.is_empty() {
+            0
+        } else {
+            // Only visit the prefix that can fit in the fixed-size marker.
+            let (_, bytes) = bounded_label_prefix(
+                self.omitted_labels(),
+                self.omitted.len(),
+                self.label_budget,
+                "omitted",
+            );
+            PART_SEPARATOR.len() + COLLAPSED_PREFIX.len() + bytes + COLLAPSED_SUFFIX.len()
+        };
+        (part_bytes + marker_bytes).saturating_sub(PART_SEPARATOR.len())
+    }
+
+    fn render(
+        &self,
+        preamble: &str,
+        sections: &[SectionBlock<'_>],
+        overrides: &HashMap<usize, String>,
+    ) -> String {
+        let mut content = String::with_capacity(self.rendered_len());
+        content.push_str(preamble);
+        for (index, section) in sections
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| self.selected[*index])
+        {
+            if !content.is_empty() {
+                content.push_str(PART_SEPARATOR);
+            }
+            content.push_str(&section.heading);
+            let body = overrides
+                .get(&index)
+                .map(String::as_str)
+                .unwrap_or(&section.body);
+            if !body.is_empty() {
+                content.push_str(PART_SEPARATOR);
+                content.push_str(body);
+            }
+        }
+        if !self.omitted.is_empty() {
+            if !content.is_empty() {
+                content.push_str(PART_SEPARATOR);
+            }
+            content.push_str(COLLAPSED_PREFIX);
+            content.push_str(&format_label_list(
+                self.omitted_labels(),
+                self.omitted.len(),
+                self.label_budget,
+                "omitted",
+            ));
+            content.push_str(COLLAPSED_SUFFIX);
+        }
+        debug_assert_eq!(content.len(), self.rendered_len());
+        content
+    }
 }
 
 fn normalize_heading_label(raw_heading: &str) -> String {
@@ -563,56 +688,62 @@ fn normalize_heading_label(raw_heading: &str) -> String {
 }
 
 fn format_bounded_label_list(labels: &[String], budget: usize, fallback_noun: &str) -> String {
-    if labels.is_empty() {
-        return String::new();
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    for (idx, item) in labels.iter().enumerate() {
-        let rem = labels.len() - idx - 1;
-        let suffix = if rem > 0 {
-            format!(" | ... (+{rem} more)")
-        } else {
-            String::new()
-        };
-        let joined = kept
-            .iter()
-            .copied()
-            .chain(std::iter::once(item.as_str()))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        if joined.len() + suffix.len() > budget {
-            let rem_all = labels.len() - kept.len();
-            return if kept.is_empty() {
-                format!("{rem_all} {fallback_noun}")
-            } else {
-                format!("{} | ... (+{rem_all} more)", kept.join(" | "))
-            };
-        }
-        kept.push(item.as_str());
-    }
-    kept.join(" | ")
+    format_label_list(
+        labels.iter().map(String::as_str),
+        labels.len(),
+        budget,
+        fallback_noun,
+    )
 }
 
-fn format_bounded_toc(
-    sections: &[SectionBlock<'_>],
-    selected: &HashSet<usize>,
-    toc_budget: usize,
-) -> String {
-    let collapsed: Vec<String> = sections
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !selected.contains(idx))
-        .filter_map(|(_, s)| {
-            let norm = normalize_heading_label(&s.heading);
-            (!norm.is_empty()).then_some(norm)
-        })
-        .collect();
-    if collapsed.is_empty() {
-        return String::new();
+const LABEL_SEPARATOR: &str = " | ";
+
+fn bounded_label_prefix(
+    labels: impl Iterator<Item = impl AsRef<str>>,
+    count: usize,
+    budget: usize,
+    fallback_noun: &str,
+) -> (usize, usize) {
+    let suffix_bytes = |remaining: usize| {
+        if remaining == 0 {
+            0
+        } else {
+            " | ... (+ more)".len() + remaining.ilog10() as usize + 1
+        }
+    };
+    let mut kept_bytes = 0;
+    for (index, label) in labels.enumerate() {
+        let next_bytes =
+            kept_bytes + label.as_ref().len() + usize::from(index != 0) * LABEL_SEPARATOR.len();
+        if next_bytes + suffix_bytes(count - index - 1) > budget {
+            let bytes = if index == 0 {
+                count.ilog10() as usize + 2 + fallback_noun.len()
+            } else {
+                kept_bytes + suffix_bytes(count - index)
+            };
+            return (index, bytes);
+        }
+        kept_bytes = next_bytes;
     }
-    let inner_budget = toc_budget.saturating_sub("<!-- Collapsed sections:  -->".len());
-    let summary = format_bounded_label_list(&collapsed, inner_budget, "omitted");
-    format!("<!-- Collapsed sections: {summary} -->")
+    (count, kept_bytes)
+}
+
+fn format_label_list<'a>(
+    labels: impl Iterator<Item = &'a str> + Clone,
+    count: usize,
+    budget: usize,
+    fallback_noun: &str,
+) -> String {
+    let (kept, _) = bounded_label_prefix(labels.clone(), count, budget, fallback_noun);
+    if kept == 0 && count != 0 {
+        return format!("{count} {fallback_noun}");
+    }
+    let mut summary = labels.take(kept).collect::<Vec<_>>().join(LABEL_SEPARATOR);
+    if kept < count {
+        use std::fmt::Write;
+        write!(summary, " | ... (+{} more)", count - kept).unwrap();
+    }
+    summary
 }
 
 fn compress_blocks(
@@ -633,19 +764,31 @@ fn compress_blocks(
         if lead_boost { 0.25 } else { 0.0 },
     );
 
-    let mut chosen: Vec<usize> = Vec::new();
-    for idx in rank_indices(&scores) {
-        let mut trial = chosen.clone();
-        trial.push(idx);
-        trial.sort_unstable();
-        if join_subblocks(&blocks, &trial).len() <= max_bytes {
-            chosen = trial;
+    let mut chosen = BTreeSet::new();
+    let mut bytes = 0;
+    let gap_bytes = "[...]\n\n".len();
+    for index in rank_indices(&scores) {
+        let previous = chosen.range(..index).next_back().copied();
+        let next = chosen.range(index..).next().copied();
+        let old_gap = previous
+            .zip(next)
+            .is_some_and(|(left, right)| right > left + 1);
+        let new_gaps = usize::from(previous.is_some_and(|left| index > left + 1))
+            + usize::from(next.is_some_and(|right| right > index + 1));
+        let trial_bytes = bytes
+            + blocks[index].len()
+            + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len()
+            + new_gaps * gap_bytes
+            - usize::from(old_gap) * gap_bytes;
+        if trial_bytes <= max_bytes {
+            bytes = trial_bytes;
+            chosen.insert(index);
         }
     }
     (!chosen.is_empty()).then(|| join_subblocks(&blocks, &chosen))
 }
 
-fn join_subblocks(blocks: &[String], chosen: &[usize]) -> String {
+fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>) -> String {
     let mut parts: Vec<&str> = Vec::with_capacity(chosen.len() * 2);
     let mut prev: Option<usize> = None;
     for &idx in chosen {
@@ -680,19 +823,158 @@ fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
         sections.push(SectionBlock {
             heading: display,
             level: heading.level,
-            body: section_text(&markdown[heading.end..end]),
+            body: section_text(&markdown[heading.end..end], heading.comment_open),
         });
     }
-    (section_text(&markdown[..preamble_end]), sections)
+    (section_text(&markdown[..preamble_end], false), sections)
 }
 
-fn section_text(text: &str) -> String {
-    text.lines()
-        .skip_while(|line| line.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_end()
-        .to_owned()
+fn section_text(text: &str, comment_open: bool) -> String {
+    let mut blocks = MarkdownBlocks {
+        comment: comment_open,
+        ..Default::default()
+    };
+    let mut output = String::new();
+    for line in text.lines() {
+        if let MarkdownLine::Comment(comment) = blocks.step(line) {
+            let start = output.len();
+            for (hidden, fragment) in comment.fragments() {
+                if !hidden {
+                    output.push_str(fragment);
+                }
+            }
+            if output[start..].trim().is_empty() {
+                output.truncate(start);
+                continue;
+            }
+        } else if !output.is_empty() || !line.trim().is_empty() {
+            output.push_str(line);
+        } else {
+            continue;
+        }
+        output.push('\n');
+    }
+    output.trim_end().to_owned()
+}
+
+#[derive(Default)]
+pub(super) struct MarkdownBlocks {
+    fence: FenceTracker,
+    comment: bool,
+    html: Option<HtmlBlock>,
+}
+
+pub(super) enum MarkdownLine<'a> {
+    Text,
+    Code,
+    HtmlStart,
+    Html,
+    Comment(CommentLine<'a>),
+}
+
+pub(super) struct CommentLine<'a> {
+    line: &'a str,
+    starts_inside: bool,
+}
+
+impl<'a> CommentLine<'a> {
+    pub(super) fn fragments(&self) -> impl Iterator<Item = (bool, &'a str)> {
+        let mut rest = self.line;
+        let mut hidden = self.starts_inside;
+        let mut continuation = self.starts_inside;
+        std::iter::from_fn(move || {
+            if hidden {
+                // For a newly opened comment, omit the opener when looking for its close.
+                let body = if continuation { rest } else { &rest[4..] };
+                continuation = false;
+                let end = body
+                    .find("-->")
+                    .map(|close| rest.len() - body.len() + close + 3);
+                let fragment;
+                (fragment, rest) = rest.split_at(end.unwrap_or(rest.len()));
+                hidden = false;
+                return Some((true, fragment));
+            }
+            if rest.is_empty() {
+                return None;
+            }
+            let end = inline_comment_start(rest);
+            let fragment;
+            (fragment, rest) = rest.split_at(end.unwrap_or(rest.len()));
+            hidden = end.is_some();
+            Some((false, fragment))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HtmlBlock {
+    UntilBlank,
+    Until(&'static str),
+}
+
+impl HtmlBlock {
+    fn continues(self, line: &str) -> bool {
+        match self {
+            Self::UntilBlank => !line.trim().is_empty(),
+            Self::Until(close) => !line
+                .as_bytes()
+                .windows(close.len())
+                .any(|window| window.eq_ignore_ascii_case(close.as_bytes())),
+        }
+    }
+}
+
+impl MarkdownBlocks {
+    pub(super) fn step<'a>(&mut self, line: &'a str) -> MarkdownLine<'a> {
+        let block = block_line_start(line);
+        if !self.comment {
+            if let Some(html @ HtmlBlock::Until(_)) = self.html {
+                self.html = html.continues(line).then_some(html);
+                return MarkdownLine::Html;
+            }
+            if self.html.is_some() && line.trim().is_empty() {
+                self.html = None;
+            }
+            if self.html.is_none()
+                && self.fence.step(block.unwrap_or_default()) != FenceLine::Outside
+            {
+                return MarkdownLine::Code;
+            }
+            if let Some(html @ HtmlBlock::Until(_)) = block
+                .filter(|line| !line.starts_with("<!--"))
+                .and_then(html_block_start)
+            {
+                self.html = html.continues(line).then_some(html);
+                return MarkdownLine::Html;
+            }
+        }
+
+        if self.comment || block.is_some_and(|_| inline_comment_start(line).is_some()) {
+            let comment = CommentLine {
+                line,
+                starts_inside: self.comment,
+            };
+            self.comment = comment
+                .fragments()
+                .last()
+                .is_some_and(|(hidden, fragment)| hidden && !fragment.ends_with("-->"));
+            return MarkdownLine::Comment(comment);
+        }
+
+        if self.html.is_some() {
+            return MarkdownLine::Html;
+        }
+        if let Some(html) = block.and_then(html_block_start) {
+            self.html = Some(html);
+            return MarkdownLine::HtmlStart;
+        }
+        if block.is_none() {
+            MarkdownLine::Code
+        } else {
+            MarkdownLine::Text
+        }
+    }
 }
 
 pub(crate) struct HeadingBoundary<'a> {
@@ -702,25 +984,35 @@ pub(crate) struct HeadingBoundary<'a> {
     pub label: &'a str,
     source: &'a str,
     setext: bool,
+    comment_open: bool,
 }
 
 pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = HeadingBoundary<'_>> {
     let mut offset =
         parse_leading_frontmatter(markdown).map_or(0, |frontmatter| frontmatter.end_offset);
     let mut paragraph = None;
-    let mut fence = FenceTracker::default();
+    let mut blocks = MarkdownBlocks::default();
     markdown[offset..]
         .split_inclusive('\n')
         .filter_map(move |raw| {
             let start = offset;
             offset += raw.len();
             let line = raw.trim_end_matches(['\r', '\n']);
-            let block = block_line_start(line);
-            if fence.step(block.unwrap_or_default()) != FenceLine::Outside || block.is_none() {
+            let (visible, contains_comment) = match blocks.step(line) {
+                MarkdownLine::Text => (line, false),
+                MarkdownLine::Comment(comment) if !comment.starts_inside => {
+                    let before = comment.fragments().next().unwrap().1;
+                    (before, true)
+                }
+                _ => {
+                    paragraph = None;
+                    return None;
+                }
+            };
+            let Some(block) = block_line_start(visible) else {
                 paragraph = None;
                 return None;
-            }
-            let block = block.expect("unindented line outside fenced code");
+            };
             let atx = split_atx_heading(block)
                 .map(|(level, _, label)| (level, label))
                 .or_else(|| {
@@ -739,22 +1031,30 @@ pub(crate) fn heading_boundaries(markdown: &str) -> impl Iterator<Item = Heading
                     end: offset,
                     level,
                     label,
-                    source: block,
+                    source: if contains_comment {
+                        block.trim_end()
+                    } else {
+                        block
+                    },
                     setext: false,
+                    comment_open: blocks.comment,
                 });
             }
-            if let Some((level, paragraph_start)) = setext_level(block).zip(paragraph) {
-                paragraph = None;
-                return Some(HeadingBoundary {
-                    start: paragraph_start,
-                    end: offset,
-                    level,
-                    label: markdown[paragraph_start..start].trim(),
-                    source: "",
-                    setext: true,
-                });
+            if !contains_comment {
+                if let Some((level, paragraph_start)) = setext_level(block).zip(paragraph) {
+                    paragraph = None;
+                    return Some(HeadingBoundary {
+                        start: paragraph_start,
+                        end: offset,
+                        level,
+                        label: markdown[paragraph_start..start].trim(),
+                        source: "",
+                        setext: true,
+                        comment_open: false,
+                    });
+                }
             }
-            if is_setext_heading_text(block) {
+            if !contains_comment && is_setext_heading_text(block) {
                 paragraph.get_or_insert(start);
             } else {
                 paragraph = None;
@@ -791,7 +1091,6 @@ fn is_setext_heading_text(line: &str) -> bool {
     if line.is_empty()
         || line.starts_with('>')
         || pipe_delimited
-        || starts_html_block(line)
         || is_empty_atx_heading(line)
         || is_thematic_break(line, false)
     {
@@ -807,19 +1106,33 @@ fn is_setext_heading_text(line: &str) -> bool {
     true
 }
 
-fn starts_html_block(line: &str) -> bool {
-    let Some(tag) = line.strip_prefix('<') else {
-        return false;
-    };
-    // CommonMark comments, declarations and processing instructions.
-    if tag.starts_with(['!', '?']) {
-        return true;
+fn html_block_start(line: &str) -> Option<HtmlBlock> {
+    let tag = line.strip_prefix('<')?;
+    if tag.starts_with("![CDATA[") {
+        return Some(HtmlBlock::Until("]]>"));
     }
-    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    if tag.starts_with('!') {
+        return Some(HtmlBlock::Until(">"));
+    }
+    if tag.starts_with('?') {
+        return Some(HtmlBlock::Until("?>"));
+    }
     let name = tag
+        .trim_start_matches('/')
         .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '>' | '/'))
-        .next()
-        .unwrap_or_default();
+        .next()?;
+    if !tag.starts_with('/') {
+        for (raw, close) in [
+            ("pre", "</pre>"),
+            ("script", "</script>"),
+            ("style", "</style>"),
+            ("textarea", "</textarea>"),
+        ] {
+            if name.eq_ignore_ascii_case(raw) {
+                return Some(HtmlBlock::Until(close));
+            }
+        }
+    }
     // CommonMark raw-text and block tags, which can interrupt a paragraph.
     const BLOCK_TAGS: &str = concat!(
         "address article aside base basefont blockquote body caption center col colgroup dd ",
@@ -828,10 +1141,10 @@ fn starts_html_block(line: &str) -> bool {
         "noframes ol optgroup option p param pre script search section style summary table ",
         "tbody td textarea tfoot th thead title tr track ul",
     );
-    !name.is_empty()
-        && BLOCK_TAGS
-            .split_ascii_whitespace()
-            .any(|tag| tag.eq_ignore_ascii_case(name))
+    BLOCK_TAGS
+        .split_ascii_whitespace()
+        .any(|tag| tag.eq_ignore_ascii_case(name))
+        .then_some(HtmlBlock::UntilBlank)
 }
 
 fn split_subblocks(body: &str) -> Vec<String> {
@@ -883,16 +1196,38 @@ fn strip_inline_markdown_links(text: &str) -> String {
     out
 }
 
-pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
+const MAX_UNSEGMENTED_TERM_CHARS: usize = 4;
+
+pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    for_each_term(text, |_, term| terms.push(term));
+    for field in text.split_whitespace() {
+        let unsegmented = field.trim_matches(|ch: char| !ch.is_alphanumeric());
+        // Use the entire short phrase as the query so a shared character alone
+        // does not count as a match for a multi-character search.
+        if !unsegmented.is_empty()
+            && unsegmented
+                .chars()
+                .all(|ch| ch.is_alphanumeric() && is_unsegmented_script(ch))
+            && unsegmented.chars().count() <= MAX_UNSEGMENTED_TERM_CHARS
+        {
+            terms.push(unsegmented.to_owned());
+        } else {
+            terms.extend(tokenize_terms(field));
+        }
+    }
     terms
 }
 
-pub(crate) fn for_each_term(text: &str, mut emit: impl FnMut(usize, String)) {
+pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for_each_term_span(text, |_, _, term| terms.push(term));
+    terms
+}
+
+pub(crate) fn for_each_term_span(text: &str, mut emit: impl FnMut(usize, usize, String)) {
     let mut start = None;
     for (index, ch) in text.char_indices() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
             start.get_or_insert(index);
         } else if let Some(begin) = start.take() {
             emit_identifier_tokens(&text[begin..index], begin, &mut emit);
@@ -903,42 +1238,93 @@ pub(crate) fn for_each_term(text: &str, mut emit: impl FnMut(usize, String)) {
     }
 }
 
-fn emit_identifier_tokens(raw: &str, offset: usize, emit: &mut impl FnMut(usize, String)) {
-    let leading = raw.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-    let trimmed = leading.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-    if trimmed.is_empty() {
+fn emit_identifier_tokens(raw: &str, offset: usize, emit: &mut impl FnMut(usize, usize, String)) {
+    let leading = raw.trim_start_matches(|ch: char| !ch.is_alphanumeric());
+    let identifier = leading.trim_end_matches(|ch: char| !ch.is_alphanumeric());
+    if identifier.is_empty() {
         return;
     }
     let offset = offset + raw.len() - leading.len();
-    let lower = trimmed.to_ascii_lowercase();
-    emit(offset, lower.clone());
-    // Split snake_case, kebab-case, paths, and camelCase identifiers into sub-tokens.
-    let mut segment_offset = offset;
-    for segment in trimmed.split(|c: char| !c.is_ascii_alphanumeric()) {
-        let segment_start = segment_offset;
-        segment_offset += segment.len() + 1;
-        let segment_lower = segment.to_ascii_lowercase();
-        if segment_lower.len() >= 2 && segment_lower != lower {
-            emit(segment_start, segment_lower.clone());
+    emit(offset, offset + identifier.len(), identifier.to_lowercase());
+
+    // Every connector is one ASCII byte. Emit the original range before normalizing.
+    let mut segment_start = offset;
+    for segment in identifier.split(|ch: char| !ch.is_alphanumeric()) {
+        if segment.len() >= 2 && segment.len() < identifier.len() {
+            emit(
+                segment_start,
+                segment_start + segment.len(),
+                segment.to_lowercase(),
+            );
         }
-        let bytes = segment.as_bytes();
         let mut start = 0;
-        let mut push_part = |start: usize, end: usize| {
-            let part = segment[start..end].to_ascii_lowercase();
-            if part.len() >= 2 && part != segment_lower && part != lower {
-                emit(segment_start + start, part);
-            }
-        };
-        for index in 1..bytes.len() {
-            if bytes[index].is_ascii_uppercase() && bytes[index - 1].is_ascii_lowercase() {
-                push_part(start, index);
+        let mut previous = None;
+        for (index, ch) in segment.char_indices() {
+            if ch.is_uppercase() && previous.is_some_and(char::is_lowercase) {
+                emit_word_part(segment, start, index, segment_start, emit);
                 start = index;
             }
+            previous = Some(ch);
         }
-        if start > 0 {
-            push_part(start, bytes.len());
+        emit_word_part(segment, start, segment.len(), segment_start, emit);
+        segment_start += segment.len() + 1;
+    }
+}
+
+fn emit_word_part(
+    segment: &str,
+    start: usize,
+    end: usize,
+    offset: usize,
+    emit: &mut impl FnMut(usize, usize, String),
+) {
+    let part = &segment[start..end];
+    if part.len() >= 2 && part.len() < segment.len() {
+        emit(offset + start, offset + end, part.to_lowercase());
+    }
+
+    if part.is_ascii() {
+        return;
+    }
+    let mut chars = part.char_indices().peekable();
+    while let Some((run_start, ch)) = chars.next() {
+        if !is_unsegmented_script(ch) {
+            continue;
+        }
+        while chars
+            .peek()
+            .is_some_and(|&(_, next)| is_unsegmented_script(next))
+        {
+            chars.next();
+        }
+        let run_end = chars.peek().map_or(part.len(), |&(index, _)| index);
+        let run = &part[run_start..run_end];
+        let run_offset = offset + start + run_start;
+        if run.len() != part.len() {
+            emit(run_offset, run_offset + run.len(), run.to_owned());
+        }
+        for (index, _) in run.char_indices() {
+            for (relative, ch) in run[index..].char_indices().take(MAX_UNSEGMENTED_TERM_CHARS) {
+                let end = index + relative + ch.len_utf8();
+                if end - index < run.len() {
+                    emit(
+                        run_offset + index,
+                        run_offset + end,
+                        run[index..end].to_owned(),
+                    );
+                }
+            }
         }
     }
+}
+
+fn is_unsegmented_script(ch: char) -> bool {
+    matches!(ch, '\u{1100}'..='\u{11ff}' | '\u{3041}'..='\u{30ff}'
+        | '\u{3131}'..='\u{318e}' | '\u{31f0}'..='\u{31ff}'
+        | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9d}'
+        | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{323af}')
 }
 
 pub(crate) fn bm25_idf(document_count: usize, document_frequency: usize) -> f64 {

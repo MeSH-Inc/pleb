@@ -1,7 +1,8 @@
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
+use super::focus::{heading_boundaries, MarkdownBlocks, MarkdownLine};
 use super::markdown::{compact_markdown, format_destination, FenceLine, FenceTracker};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{
@@ -217,38 +218,36 @@ fn unquote_yaml_scalar(val: &str) -> String {
 }
 
 fn first_markdown_h1(md: &str) -> Option<String> {
-    let mut fence = FenceTracker::default();
-    let mut prev_para: Option<&str> = None;
-    for raw_line in md.lines() {
-        if fence.step(raw_line) != FenceLine::Outside {
-            prev_para = None;
-            continue;
-        }
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            prev_para = None;
-            continue;
-        }
-        if let Some(prev) =
-            prev_para.filter(|_| trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'='))
-        {
-            return Some(prev.to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix("# ") {
-            let heading = strip_trailing_atx_hashes(rest.trim());
-            if !heading.is_empty() {
-                return Some(heading.to_string());
+    let markdown_title =
+        heading_boundaries(md).find(|heading| heading.level == 1 && !heading.label.is_empty());
+    let before_title = markdown_title
+        .as_ref()
+        .map_or(md, |heading| &md[..heading.start]);
+    let mut blocks = MarkdownBlocks::default();
+    for line in before_title.lines() {
+        let visible = match blocks.step(line) {
+            MarkdownLine::Text | MarkdownLine::HtmlStart => line,
+            MarkdownLine::Comment(comment) => {
+                let Some((false, before)) = comment.fragments().next() else {
+                    continue;
+                };
+                before
             }
+            MarkdownLine::Html | MarkdownLine::Code => continue,
+        };
+        let visible = inline_comment_start(visible).map_or(visible, |start| &visible[..start]);
+        if let Some(title) = extract_inline_html_h1(visible) {
+            return Some(title);
         }
-        if let Some(html_h1) = extract_inline_html_h1(trimmed) {
-            return Some(html_h1);
-        }
-        let non_para = trimmed.starts_with(['#', '>', '<', '-'])
-            || trimmed.starts_with("* ")
-            || trimmed.starts_with("+ ");
-        prev_para = (!non_para).then_some(trimmed);
     }
-    None
+    markdown_title.map(|heading| {
+        heading
+            .label
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 fn extract_inline_html_h1(line: &str) -> Option<String> {
@@ -290,54 +289,86 @@ fn rewrite_markdown_links(
     include_links: bool,
     strip_skip_lines: bool,
 ) -> String {
+    let definitions = reference_definitions(md, link_base_url, image_base_url);
+    let rewrite = LinkRewrite {
+        link_base_url,
+        image_base_url,
+        include_images,
+        include_links,
+        definitions: &definitions,
+    };
+    let mut uses = HashMap::new();
+    let mut deferred = Vec::new();
     let mut out = String::with_capacity(md.len());
-    let mut fence = FenceTracker::default();
+    let mut blocks = MarkdownBlocks::default();
 
     for raw_line in md.split_inclusive('\n') {
-        let (line, newline) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
-            (stripped, "\r\n")
-        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
-            (stripped, "\n")
-        } else {
-            (raw_line, "")
-        };
-
-        if fence.step(line) != FenceLine::Outside {
-            out.push_str(line);
-            out.push_str(newline);
-            continue;
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let newline = &raw_line[line.len()..];
+        match blocks.step(line) {
+            MarkdownLine::Text => {}
+            MarkdownLine::Comment(comment) => {
+                for (hidden, fragment) in comment.fragments() {
+                    if hidden {
+                        out.push_str(fragment);
+                    } else {
+                        rewrite_inline_segment(fragment, &rewrite, &mut uses, &mut out);
+                    }
+                }
+                out.push_str(newline);
+                continue;
+            }
+            _ => {
+                out.push_str(raw_line);
+                continue;
+            }
         }
 
         if strip_skip_lines && is_standalone_markdown_skip_link(line) {
             continue;
         }
-
-        if let Some(rewritten_def) = rewrite_link_ref_definition(
-            line,
-            link_base_url,
-            image_base_url,
-            include_images,
-            include_links,
-        ) {
-            if !rewritten_def.is_empty() {
-                out.push_str(&rewritten_def);
-                out.push_str(newline);
-            }
+        if let Some(definition) = parse_link_ref_definition(line) {
+            deferred.push((
+                out.len(),
+                normalize_ref_label(definition.label),
+                raw_line,
+                newline,
+                definition.bare_destination,
+            ));
             continue;
         }
-
-        rewrite_inline_segment(
-            line,
-            link_base_url,
-            image_base_url,
-            include_images,
-            include_links,
-            &mut out,
-        );
+        rewrite_inline_segment(line, &rewrite, &mut uses, &mut out);
         out.push_str(newline);
     }
 
-    out
+    if deferred.is_empty() {
+        return out;
+    }
+    let mut content = String::with_capacity(md.len());
+    let mut start = 0;
+    for (end, label, raw_line, newline, bare_destination) in deferred {
+        match uses.get_mut(&label) {
+            Some(survives) if *survives => {
+                if let Some(definition) = definitions[&label].as_deref() {
+                    content.push_str(&out[start..end]);
+                    content.push_str(definition);
+                    content.push_str(newline);
+                    start = end;
+                }
+                *survives = false;
+            }
+            // A bare word can be either a relative destination or a prose value,
+            // as in "[Status]: OK". Resolve that ambiguity using the actual uses.
+            None if bare_destination => {
+                content.push_str(&out[start..end]);
+                content.push_str(raw_line);
+                start = end;
+            }
+            _ => {}
+        }
+    }
+    content.push_str(&out[start..]);
+    content
 }
 
 fn is_standalone_markdown_skip_link(line: &str) -> bool {
@@ -369,6 +400,7 @@ struct LinkRefDef<'a> {
     label: &'a str,
     dest: &'a str,
     title: &'a str,
+    bare_destination: bool,
 }
 
 fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
@@ -401,7 +433,7 @@ fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
                 (title.as_bytes()[0], title.as_bytes()[title.len() - 1]),
                 (b'"', b'"') | (b'\'', b'\'') | (b'(', b')')
             ));
-    if dest.is_empty() || (!angle && !dest.contains(['/', '.', '#', '?', ':'])) || !valid_title {
+    if dest.is_empty() || !valid_title {
         return None;
     }
     Some(LinkRefDef {
@@ -409,53 +441,103 @@ fn parse_link_ref_definition(line: &str) -> Option<LinkRefDef<'_>> {
         label,
         dest,
         title,
+        bare_destination: !angle && title.is_empty() && !dest.contains(['/', '.', '#', '?', ':']),
     })
 }
 
-fn rewrite_link_ref_definition(
-    line: &str,
+fn normalize_ref_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn reference_definitions(
+    md: &str,
     link_base_url: &Url,
     image_base_url: &Url,
+) -> HashMap<String, Option<String>> {
+    let mut definitions = HashMap::new();
+    let mut blocks = MarkdownBlocks::default();
+    for line in md.lines() {
+        if !matches!(blocks.step(line), MarkdownLine::Text) {
+            continue;
+        }
+        if let Some(definition) = parse_link_ref_definition(line) {
+            definitions
+                .entry(normalize_ref_label(definition.label))
+                .or_insert_with(|| {
+                    let path = definition.dest.split(['?', '#']).next().unwrap_or("");
+                    let base = if super::resources::infer_image_mime(path).is_some() {
+                        image_base_url
+                    } else {
+                        link_base_url
+                    };
+                    let ResolvedUrl::Resolved(cleaned) =
+                        resolve_and_clean_url(definition.dest, base)
+                    else {
+                        return None;
+                    };
+                    let mut line = format!(
+                        "{}[{}]: {}",
+                        definition.indent,
+                        definition.label,
+                        format_destination(&cleaned)
+                    );
+                    if !definition.title.is_empty() {
+                        line.push(' ');
+                        line.push_str(definition.title);
+                    }
+                    Some(line)
+                });
+        }
+    }
+    definitions
+}
+
+struct LinkRewrite<'a> {
+    link_base_url: &'a Url,
+    image_base_url: &'a Url,
     include_images: bool,
     include_links: bool,
-) -> Option<String> {
-    let def = parse_link_ref_definition(line)?;
-    if !include_links && !include_images {
-        return Some(String::new());
+    definitions: &'a HashMap<String, Option<String>>,
+}
+
+fn reference_label<'a>(s: &'a str, display: &'a str, after_display: usize) -> (&'a str, usize) {
+    if s.as_bytes().get(after_display) == Some(&b'[') {
+        if let Some(close) = find_matching_bracket(s, after_display) {
+            let label = &s[after_display + 1..close];
+            return (if label.is_empty() { display } else { label }, close + 1);
+        }
     }
-    let path = def.dest.split(['?', '#']).next().unwrap_or("");
-    let ref_base = if super::resources::infer_image_mime(path).is_some() {
-        image_base_url
-    } else {
-        link_base_url
-    };
-    match resolve_and_clean_url(def.dest, ref_base) {
-        ResolvedUrl::Resolved(cleaned) => Some(if def.title.is_empty() {
-            format!(
-                "{}[{}]: {}",
-                def.indent,
-                def.label,
-                format_destination(&cleaned)
-            )
-        } else {
-            format!(
-                "{}[{}]: {} {}",
-                def.indent,
-                def.label,
-                format_destination(&cleaned),
-                def.title
-            )
-        }),
-        ResolvedUrl::Drop | ResolvedUrl::UnwrapText => Some(String::new()),
+    (display, after_display)
+}
+
+pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if !s.contains("<!--") {
+        return None;
     }
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 2,
+            b'`' => {
+                let run = count_byte_run(bytes, index, b'`');
+                index = find_closing_backticks(bytes, index + run, run).unwrap_or(index + run);
+            }
+            b'<' if bytes[index..].starts_with(b"<!--") => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 fn rewrite_inline_segment(
     s: &str,
-    link_base_url: &Url,
-    image_base_url: &Url,
-    include_images: bool,
-    include_links: bool,
+    rewrite: &LinkRewrite<'_>,
+    uses: &mut HashMap<String, bool>,
     out: &mut String,
 ) {
     let bytes = s.as_bytes();
@@ -486,19 +568,28 @@ fn rewrite_inline_segment(
             continue;
         }
 
+        if bytes[i..].starts_with(b"<!--") {
+            let end = s[i + 4..]
+                .find("-->")
+                .map_or(s.len(), |close| i + 7 + close);
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
+
         let is_image = b == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
         let is_link = b == b'[';
 
         if is_image || is_link {
             let bracket_start = if is_image { i + 1 } else { i };
             if let Some(bracket_end) = find_matching_bracket(s, bracket_start) {
+                let raw_label = &s[bracket_start + 1..bracket_end];
                 if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'(' {
                     if let Ok(parsed) = parse_paren_destination(s, bracket_end + 1) {
-                        let raw_label = &s[bracket_start + 1..bracket_end];
                         if is_image {
-                            if include_images {
+                            if rewrite.include_images {
                                 if let ResolvedUrl::Resolved(cleaned) =
-                                    resolve_and_clean_url(parsed.dest, image_base_url)
+                                    resolve_and_clean_url(parsed.dest, rewrite.image_base_url)
                                 {
                                     out.push_str("![");
                                     out.push_str(raw_label);
@@ -510,22 +601,15 @@ fn rewrite_inline_segment(
                             }
                         } else {
                             let mut rewritten_label = String::with_capacity(raw_label.len());
-                            rewrite_inline_segment(
-                                raw_label,
-                                link_base_url,
-                                image_base_url,
-                                include_images,
-                                include_links,
-                                &mut rewritten_label,
-                            );
-                            if !include_links {
+                            rewrite_inline_segment(raw_label, rewrite, uses, &mut rewritten_label);
+                            if !rewrite.include_links {
                                 out.push_str(&rewritten_label);
                             } else if rewritten_label.trim().is_empty()
                                 && !raw_label.trim().is_empty()
                             {
                                 // Label consisted solely of a dropped image; drop the empty link wrapper.
                             } else {
-                                match resolve_and_clean_url(parsed.dest, link_base_url) {
+                                match resolve_and_clean_url(parsed.dest, rewrite.link_base_url) {
                                     ResolvedUrl::Resolved(cleaned) => {
                                         out.push('[');
                                         out.push_str(&rewritten_label);
@@ -543,6 +627,48 @@ fn rewrite_inline_segment(
                         i = parsed.close_paren + 1;
                         continue;
                     }
+                }
+                let (label, end) = reference_label(s, raw_label, bracket_end + 1);
+                let label = normalize_ref_label(label);
+                if let Some(definition) = rewrite.definitions.get(&label) {
+                    let available = definition.is_some();
+                    uses.entry(label.clone()).or_insert(false);
+                    if is_image {
+                        if rewrite.include_images && available {
+                            out.push_str(&s[i..end]);
+                            uses.insert(label, true);
+                        }
+                    } else {
+                        let mut display = String::with_capacity(raw_label.len());
+                        rewrite_inline_segment(raw_label, rewrite, uses, &mut display);
+                        if rewrite.include_links
+                            && available
+                            && (!display.trim().is_empty() || raw_label.trim().is_empty())
+                        {
+                            out.push('[');
+                            out.push_str(&display);
+                            out.push(']');
+                            let suffix = &s[bracket_end + 1..end];
+                            if display == raw_label || (!suffix.is_empty() && suffix != "[]") {
+                                out.push_str(suffix);
+                            } else {
+                                out.push('[');
+                                out.push_str(raw_label);
+                                out.push(']');
+                            }
+                            uses.insert(label, true);
+                        } else {
+                            out.push_str(&display);
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+                // An unresolved full or collapsed reference has no independent second label.
+                if end > bracket_end + 1 {
+                    out.push_str(&s[i..end]);
+                    i = end;
+                    continue;
                 }
             }
         }
@@ -812,7 +938,9 @@ fn markdown_to_plain_text(md: &str) -> String {
             }
             FenceLine::Outside => {}
         }
-        if parse_link_ref_definition(raw_line).is_some() {
+        if parse_link_ref_definition(raw_line)
+            .is_some_and(|definition| !definition.bare_destination)
+        {
             continue;
         }
 
@@ -1017,17 +1145,16 @@ fn match_html_or_mdx_tag(s: &str) -> Option<(usize, bool)> {
 }
 
 fn collect_defined_ref_labels(md: &str) -> HashSet<String> {
-    let mut refs = HashSet::new();
-    let mut fence = FenceTracker::default();
-    for line in md.lines() {
-        if fence.step(line) != FenceLine::Outside {
-            continue;
-        }
-        if let Some(def) = parse_link_ref_definition(line) {
-            refs.insert(def.label.trim().to_ascii_lowercase());
-        }
-    }
-    refs
+    let mut blocks = MarkdownBlocks::default();
+    md.lines()
+        .filter_map(|line| {
+            matches!(blocks.step(line), MarkdownLine::Text)
+                .then(|| parse_link_ref_definition(line))
+                .flatten()
+                .filter(|definition| !definition.bare_destination)
+                .map(|definition| normalize_ref_label(definition.label))
+        })
+        .collect()
 }
 
 fn strip_line_markdown(line: &str, defined_refs: &HashSet<String>) -> String {
@@ -1089,7 +1216,7 @@ fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut Stri
                         i = ref_end + 1;
                         continue;
                     }
-                } else if !is_image && defined_refs.contains(&label.trim().to_ascii_lowercase()) {
+                } else if defined_refs.contains(&normalize_ref_label(label)) {
                     strip_inline_markdown(label, defined_refs, out);
                     i = bracket_end + 1;
                     continue;

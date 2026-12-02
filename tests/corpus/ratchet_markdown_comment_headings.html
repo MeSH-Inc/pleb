@@ -1,0 +1,26 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.com/manual.md","content_type":"text/markdown","expected_offline_content_type":"text/markdown","expected_title":"Operator Manual","variants":[{"name":"section_after_comment","section":"Startup","expected_substrings":["## Startup","Start the local service with the configured profile."],"forbidden_substrings":["Hidden","<!--","-->"]},{"name":"strip_references","include_images":false,"include_links":false,"expected_substrings":["Read the operator guide before changing the service profile."],"forbidden_substrings":["[operator guide][Manual]","![process diagram][Manual]","[Manual]:"]}]} -->
+<!-- # Hidden single-line heading -->
+<!--
+# Hidden title
+Hidden Setext title
+===================
+-->
+# Operator Manual
+
+Read the [operator guide][Manual] before changing the service profile.
+![process diagram][Manual]
+
+## Startup
+
+Start the local service with the configured profile.
+
+<!--
+## Hidden shutdown heading
+Hidden Setext section
+---------------------
+-->
+## Health checks
+
+Check the status output after startup.
+
+[Manual]: ./guide.md

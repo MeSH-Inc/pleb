@@ -1252,7 +1252,7 @@ fn snippet_citation_requires_a_valid_slice() {
 #[test]
 fn snippet_windows_match_the_exhaustive_interval_oracle() {
     use super::search::select_snippet_window;
-    use crate::extract::focus::for_each_term;
+    use crate::extract::focus::for_each_term_span;
     use std::cmp::Reverse;
 
     fn oracle(
@@ -1325,9 +1325,9 @@ fn snippet_windows_match_the_exhaustive_interval_oracle() {
         ("🚀中文", vec!["absent"]),
     ] {
         let mut occurrences = Vec::new();
-        for_each_term(passage, |start, term| {
+        for_each_term_span(passage, |start, end, term| {
             if let Some(index) = terms.iter().position(|&query| query == term) {
-                occurrences.push((start, start + term.len(), index));
+                occurrences.push((start, end, index));
             }
         });
         // Exercise duplicate and unsorted input as well as nested tokenizer spans.
@@ -1567,4 +1567,76 @@ fn streaming_snippet_selector_handles_large_repetitive_passage_with_bounded_wind
         .resolve_range(&read.projection, &read.record.units)
         .unwrap();
     assert_eq!(&read.projection[range], hit.snippet);
+}
+
+#[test]
+fn evidence_search_replays_exact_unicode_match_ranges() {
+    use super::search::search_snapshots;
+
+    let state = StateDirectory::new();
+    let (store, collection, _) = initialize(&state, 1);
+    let content = "# Manual\n\n東京都の資料\n\nİ: Straße, groẞ; CAFÉ; МОСКВА; api東京Client.\n";
+    let mut spans = Vec::new();
+    crate::extract::focus::for_each_term_span(content, |start, end, term| {
+        if matches!(term.as_str(), "東京" | "i\u{307}" | "groß") {
+            spans.push((&content[start..end], term));
+        }
+    });
+    assert_eq!(
+        spans,
+        [
+            ("東京", "東京".into()),
+            ("İ", "i\u{307}".into()),
+            ("groẞ", "groß".into()),
+            ("東京", "東京".into()),
+        ]
+    );
+    store
+        .commit_snapshot(
+            &collection,
+            local_snapshot(content.as_bytes(), &document(content)),
+        )
+        .unwrap();
+
+    let locked = store.lock_collection(&collection).unwrap();
+    let output = search_snapshots(locked.manifest(), "東京湾", 5, None, &mut |id| {
+        locked.read_snapshot_and_projection(id, false)
+    })
+    .unwrap();
+    assert!(output.matches.is_empty());
+
+    for (query, expected) in [
+        ("東京", "東京"),
+        ("東京都の", "東京都の"),
+        ("İ", "İ"),
+        ("straße", "Straße"),
+        ("groß", "groẞ"),
+        ("café", "CAFÉ"),
+        ("москва", "МОСКВА"),
+        ("api東京client", "api東京Client"),
+    ] {
+        let output = search_snapshots(
+            locked.manifest(),
+            query,
+            5,
+            Some(expected.len()),
+            &mut |id| locked.read_snapshot_and_projection(id, false),
+        )
+        .unwrap();
+        assert_eq!(output.matches.len(), 1, "{query}");
+        let hit = &output.matches[0];
+        assert_eq!(hit.snippet, expected, "{query}");
+        let read = locked
+            .read_snapshot_and_projection(&hit.snapshot_id, false)
+            .unwrap();
+        let (range, _) = hit
+            .snippet_citation
+            .as_ref()
+            .unwrap()
+            .as_handle()
+            .resolve_range(&read.projection, &read.record.units)
+            .unwrap();
+        assert_eq!(range.start, content.find(expected).unwrap(), "{query}");
+        assert_eq!(&read.projection[range], expected, "{query}");
+    }
 }

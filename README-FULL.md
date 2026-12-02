@@ -340,7 +340,7 @@ Raw HTML spends most of its bytes on navigation menus, hidden popovers, cookie b
 | :--- | :--- |
 | `--source auto` *(default)* | Preserves Chrome's primary `Accept` header while rewriting GitHub `/blob/`, GitLab `/-/blob/`, and Gist URLs to lossless raw sources (`strategy: "raw_source"`, with automatic HTML fallback on `404` or binary responses) and following advertised RFC 8288 `Link` or HTML `<link rel="alternate" type="text/markdown">` mirrors (`strategy: "markdown_mirror"`). |
 | `--source negotiate` | Sends `Accept: text/markdown` on the primary HTTP GET (`strategy: "markdown_negotiated"`) and probes `<path>.md` on documentation paths when HTML lacks an alternate link. |
-| `--source literal` | Fetches exactly the requested URL: disables host rewrites from `site-rules.json`, forge raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. `--format html`, `--format axtree`, `--raw`, `--render cef`, and `--render cdp` also skip raw-source rewrites and negotiation but keep host rewrites. |
+| `--source literal` | Fetches exactly the requested URL: disables host rewrites from `site-rules.json`, forge raw-source rewrites, Markdown mirror discovery, and `Accept: text/markdown` negotiation. `--raw` also skips raw-source rewrites, Markdown negotiation, and host rewrites. `--format html`, `--format axtree`, `--render cef`, and `--render cdp` skip raw-source rewrites and negotiation while retaining host rewrites. |
 
 ### Five-Stage Cleanup Pipeline
 

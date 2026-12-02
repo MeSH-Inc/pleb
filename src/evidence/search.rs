@@ -9,7 +9,9 @@ use super::{
     ByteSlice, CitationLocator, CollectionManifest, CollectionName, EvidenceError, PassageUnit,
     SnapshotId, SnapshotRead, SnippetCitation,
 };
-use crate::extract::focus::{bm25_idf, bm25_term_score, for_each_term, tokenize_terms};
+use crate::extract::focus::{
+    bm25_idf, bm25_term_score, for_each_term_span, tokenize_query_terms, tokenize_terms,
+};
 use crate::extract::{ceil_char_boundary, floor_char_boundary};
 
 const INLINE_SNIPPET_CANDIDATE_CAP: usize = 128;
@@ -95,7 +97,7 @@ pub(crate) fn search_snapshots(
             "search limit is out of range".into(),
         ));
     }
-    let terms: BTreeSet<_> = tokenize_terms(query).into_iter().collect();
+    let terms: BTreeSet<_> = tokenize_query_terms(query).into_iter().collect();
     if terms.is_empty() {
         return Err(EvidenceError::InvalidInput(
             "search query must contain at least one searchable term".into(),
@@ -392,7 +394,7 @@ impl UnitStatistics {
             self.frequencies[index] = 0;
         }
         self.length = 0;
-        for_each_term(passage, |offset, term| {
+        for_each_term_span(passage, |start, end, term| {
             self.length += 1;
             if let Some(&index) = term_indices.get(term.as_str()) {
                 if self.frequencies[index] == 0 {
@@ -400,7 +402,7 @@ impl UnitStatistics {
                 }
                 self.frequencies[index] += 1;
                 if let Some(selector) = &mut selector {
-                    selector.push(offset, offset + term.len(), index);
+                    selector.push(start, end, index);
                 }
             }
         });
@@ -412,16 +414,16 @@ fn stream_occurrences(
     term_indices: &BTreeMap<&str, usize>,
     selector: &mut SnippetWindowSelector,
 ) {
-    for_each_term(passage, |offset, term| {
+    for_each_term_span(passage, |start, end, term| {
         if let Some(&index) = term_indices.get(term.as_str()) {
-            selector.push(offset, offset + term.len(), index);
+            selector.push(start, end, index);
         }
     });
 }
 
 /// Streaming, bounded-memory window selector for ordered matched occurrences.
 ///
-/// `for_each_term` emits ASCII tokens in non-decreasing start order. Buffering only
+/// `for_each_term_span` emits tokens in non-decreasing start order. Buffering only
 /// active starts within `maximum` bytes and maintaining a monotonic per-term end
 /// deque selects the globally optimal fully-contained-occurrence span in linear
 /// time with `O(maximum)` scratch memory regardless of passage size.

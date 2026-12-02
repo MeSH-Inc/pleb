@@ -1689,7 +1689,7 @@ fn adversarial_canary_inverse_false_positives_preserve_valid_content() {
 
     // 3. Native Markdown HTML <h1> title, Setext H2 non-promotion, prose [Note]: safety, and --no-links/--no-images ref drop.
     let md_url = Url::parse("https://raw.example.org/org/repo/main/README.md").unwrap();
-    let html_h1_md = "<div align=\"center\"><h1 class=\"title\">Mesh <code>Core</code></h1></div>\n\nSection Heading\n---\n\n[Note]: this is plain prose, not a link ref.\n[Guide]: ./GUIDE.md\n";
+    let html_h1_md = "<div align=\"center\"><h1 class=\"title\">Mesh <code>Core</code></h1></div>\n\nSection Heading\n---\n\n[Note]: this is plain prose, not a link ref.\n\nRead the [Guide].\n\n[Guide]: ./GUIDE.md\n";
     let md_doc = extract_document(
         html_h1_md,
         &md_url,
@@ -5271,4 +5271,146 @@ async fn offline_markdown_keeps_structure_after_a_leading_html_banner() {
             .content
             .contains("## Features\n\n- Fast\n- Local\n\n```sh\necho hello\n```"));
     }
+}
+
+#[test]
+fn markdown_comment_and_raw_html_headings_stay_out_of_projections() {
+    use pleb::extract::extract_outline;
+
+    let markdown = concat!(
+        "<!-- # Hidden inline heading -->\n",
+        "<!--\n# Hidden title\nHidden Setext\n===\n<h1>Hidden HTML title</h1>\n-->\n",
+        "<script>\n# Hidden script heading\n\nFake Setext\n===\n</script>\n",
+        "<div>\n# Hidden div heading\n</div>\n\n",
+        "# Manual\n\n",
+        "```html\n<!--\n# Literal fenced heading\n```\n\n",
+        "## Startup <!--\n# Hidden after heading text\n-->\n\nStart here.\n\n",
+        "<!-- first --> <!--\n## Hidden peer\nHidden Setext peer\n---\n-->\n",
+        "## Health checks\n\nCheck status.\n",
+    );
+    let outline = extract_outline(markdown);
+    assert_eq!(outline.content.lines().count(), 3, "{}", outline.content);
+    for heading in ["# Manual", "## Startup", "## Health checks"] {
+        assert!(outline.content.contains(heading));
+    }
+    let url = Url::parse("https://example.com/manual.md").unwrap();
+    let section = |selector: &str| {
+        extract_document(
+            markdown,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                sections: vec![selector.to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let startup = section("Startup");
+    assert_eq!(startup.title.as_deref(), Some("Manual"));
+    assert_eq!(startup.content, "## Startup\n\nStart here.");
+    assert!(section("Hidden peer").content.contains("not found"));
+    assert!(section("Manual")
+        .content
+        .contains("```html\n<!--\n# Literal fenced heading\n```"));
+    assert_eq!(
+        section("Health checks").content,
+        "## Health checks\n\nCheck status."
+    );
+}
+
+#[test]
+fn markdown_reference_flags_keep_only_definitions_with_surviving_uses() {
+    let markdown = concat!(
+        "# Manual\n\n",
+        "[Guide][ shared   label ] and ![diagram][SHARED LABEL].\n\n",
+        "[Guide page][] and [Index].\n\n",
+        "![Badge][] and ![Logo].\n\n",
+        "[![nested][Logo]](/home) and `[unused]` and [undefined][missing].\n\n",
+        "<!--\n[comment-only]: ./comment.md\n[unused]\n-->\n\n",
+        "```md\n[fence-only]: ./fence.md\n[unused]\n```\n\n",
+        "[comment-only] and [fence-only].\n\n",
+        "[Shared Label]: ./shared.md\n",
+        "[Guide page]: ./guide.md\n",
+        "[Index]: index\n",
+        "[Badge]: ./badge.png\n",
+        "[Logo]: ./logo.png\n",
+        "[unused]: ./unused.md\n",
+    );
+    let url = Url::parse("https://example.com/manual.md").unwrap();
+    for (include_links, include_images) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let doc = extract_document(
+            markdown,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions {
+                include_links,
+                include_images,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let content = doc.content;
+        assert_eq!(content.contains("[Guide][ shared   label ]"), include_links);
+        assert_eq!(
+            content.contains("[Guide page][] and [Index]."),
+            include_links
+        );
+        assert_eq!(content.contains("[Guide page]: https://"), include_links);
+        assert_eq!(content.contains("[Index]: https://"), include_links);
+        assert_eq!(content.contains("![diagram][SHARED LABEL]"), include_images);
+        assert_eq!(content.contains("![Badge][] and ![Logo]."), include_images);
+        assert_eq!(content.contains("[Badge]: https://"), include_images);
+        assert_eq!(content.contains("[Logo]: https://"), include_images);
+        assert_eq!(
+            content.contains("[Shared Label]: https://"),
+            include_links || include_images
+        );
+        assert!(!content.contains("unused.md"));
+        assert!(content.contains("[undefined][missing]"));
+        assert!(content.contains("[comment-only] and [fence-only]"));
+        if !include_links {
+            assert!(content.contains("Guide and"));
+            assert!(content.contains("Guide page and Index."));
+        }
+    }
+}
+
+#[test]
+fn focus_projection_scales_to_a_large_manual_with_an_exact_budget() {
+    use std::fmt::Write;
+
+    use pleb::extract::focus::focus_document;
+
+    let mut manual = String::from("# Manual\n\nOperator documentation.\n");
+    for index in 0..800 {
+        writeln!(
+            manual,
+            "\n## Section {index:03}\n\n{}",
+            "Background material. ".repeat(9)
+        )
+        .unwrap();
+        if index % 100 == 99 {
+            writeln!(
+                manual,
+                "\n### Repair {index:03}\n\nquartz recovery instructions."
+            )
+            .unwrap();
+        }
+    }
+    let budget = 2200;
+    let (focused, truncated) = focus_document(&manual, "quartz recovery", budget, true);
+    assert!(truncated);
+    assert_eq!(focused.len(), 2018);
+    assert!(focused.len() <= budget);
+    assert!(focused.contains("## Section 099"));
+    assert!(focused.contains("### Repair 099"));
+    assert!(focused.contains("<!-- Collapsed sections:"));
+    assert!(focused.find("### Repair 099") < focused.find("### Repair 199"));
+    assert_eq!(
+        focus_document(&manual, "quartz recovery", budget, true).0,
+        focused
+    );
 }
