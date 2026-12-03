@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{compiler_fence, Ordering};
 
+pub mod bundle;
 pub mod storage_state;
 
 use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
@@ -199,6 +200,7 @@ pub struct CdpAccessStatus {
 #[serde(rename_all = "snake_case")]
 pub enum CredentialSource {
     Environment,
+    Bundle,
     Keychain,
     File,
 }
@@ -238,7 +240,19 @@ pub fn scrub_sensitive_env(cmd: &mut std::process::Command) {
     for provider in CredentialProvider::ALL {
         cmd.env_remove(provider.env_var());
     }
+    cmd.env_remove(bundle::BUNDLE_ENV);
     cmd.env_remove("PLEB_CDP_URL");
+}
+
+/// Names the environment variable that currently supplies `provider` and therefore shadows any
+/// stored credential: the provider's own variable, or the `PLEB_CREDENTIALS` bundle.
+pub fn environment_override(provider: CredentialProvider) -> Result<Option<&'static str>> {
+    if std::env::var(provider.env_var()).is_ok_and(|v| !v.trim().is_empty()) {
+        return Ok(Some(provider.env_var()));
+    }
+    let bundled =
+        bundle::bundle_from_env()?.is_some_and(|map| map.0.contains_key(provider.as_str()));
+    Ok(bundled.then_some(bundle::BUNDLE_ENV))
 }
 
 fn trim_secret_edges(raw: &str) -> &str {
@@ -725,6 +739,12 @@ impl ZeroizingCredentialMap {
     }
 }
 
+impl fmt::Debug for ZeroizingCredentialMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 impl Drop for ZeroizingCredentialMap {
     fn drop(&mut self) {
         for value in self.0.values_mut() {
@@ -1033,6 +1053,17 @@ fn resolve_provider_results_with_store(
         }
     }
 
+    if !unresolved_indices.is_empty() {
+        if let Some(mut bundle_map) = bundle::bundle_from_env()? {
+            populate_from_map(
+                &mut slots,
+                &mut unresolved_indices,
+                &mut bundle_map.0,
+                CredentialSource::Bundle,
+            );
+        }
+    }
+
     if !unresolved_indices.is_empty() && ensure_existing_private_dir(state_dir)? {
         let _lock = acquire_private_lock(&state_dir.join(CREDENTIALS_LOCK_NAME))?;
         if let Some(store) = vault_store {
@@ -1227,6 +1258,11 @@ fn set_credentials_with_store(
                 return Err(already_configured());
             }
         }
+        if let Some(bundle_map) = bundle::bundle_from_env()? {
+            if contains_credentials(&bundle_map) {
+                return Err(already_configured());
+            }
+        }
     }
 
     if let Some(store) = store.filter(|_| storage != CredentialStorage::File) {
@@ -1313,6 +1349,40 @@ pub fn remove_credential(
             Ok(removed)
         }
     }
+}
+
+/// Credential bundle produced by [`export_credential_bundle`].
+pub struct ExportedBundle {
+    pub value: SecretString,
+    pub providers: Vec<CredentialProvider>,
+}
+
+/// Packs every resolvable credential in `groups`, from any source, into one
+/// `PLEB_CREDENTIALS` value.
+pub fn export_credential_bundle(
+    state_dir: &Path,
+    groups: &[bundle::CredentialGroup],
+) -> Result<ExportedBundle> {
+    let providers: Vec<CredentialProvider> = groups
+        .iter()
+        .flat_map(|group| group.providers().iter().copied())
+        .collect();
+    let resolved = resolve_credentials(state_dir, &providers)?;
+    if resolved.is_empty() {
+        let names: Vec<&str> = groups.iter().map(|group| group.as_str()).collect();
+        bail!(
+            "no credentials configured for {}; store some with `pleb auth set <provider>` first",
+            names.join(", ")
+        );
+    }
+    let entries: Vec<(CredentialProvider, &SecretString)> = resolved
+        .iter()
+        .map(|(provider, credential)| (*provider, &credential.value))
+        .collect();
+    Ok(ExportedBundle {
+        value: bundle::encode_bundle(&entries),
+        providers: resolved.keys().copied().collect(),
+    })
 }
 
 pub fn resolve_all_provider_results(
@@ -1534,8 +1604,11 @@ mod vault_tests {
         fn clear_all_providers(overrides: &[(&'static str, &str)]) -> Self {
             let lock = VAULT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut saved = Vec::new();
-            for provider in CredentialProvider::ALL {
-                let key = provider.env_var();
+            for key in CredentialProvider::ALL
+                .iter()
+                .map(|provider| provider.env_var())
+                .chain([bundle::BUNDLE_ENV])
+            {
                 saved.push((key, std::env::var(key).ok()));
                 std::env::remove_var(key);
             }

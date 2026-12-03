@@ -1421,7 +1421,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         .unwrap();
     assert_eq!(auth_help.status.code(), Some(0));
     let auth_help_txt = String::from_utf8_lossy(&auth_help.stdout);
-    for expected in ["set", "remove", "status"] {
+    for expected in ["set", "remove", "status", "setup", "export"] {
         assert!(
             auth_help_txt.contains(expected),
             "`pleb auth --help` missing {expected}"
@@ -1637,6 +1637,114 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
     let after_json: serde_json::Value = serde_json::from_slice(&after_remove.stdout).unwrap();
     assert_eq!(after_json["brave"]["configured"], false);
     assert!(after_json["brave"]["source"].is_null());
+}
+
+#[tokio::test]
+async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+
+    let host_state = TempStateDir::new();
+    let sandbox_state = TempStateDir::new();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let secret = "pleb-bundle-secret-5a4b3c2d";
+    let pleb = |state: &TempStateDir| {
+        let mut command = Command::new(pleb_bin);
+        command
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env_remove("PLEB_CREDENTIALS");
+        for variable in [
+            "BRAVE_API_KEY",
+            "TAVILY_API_KEY",
+            "SERPER_API_KEY",
+            "EXA_API_KEY",
+            "SEARXNG_URL",
+        ] {
+            command.env_remove(variable);
+        }
+        command.arg("--state-dir").arg(state);
+        command
+    };
+
+    let mut store = pleb(&host_state)
+        .args(["auth", "set", "brave", "--stdin", "--storage", "file"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    store
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(secret.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.wait_with_output().await.unwrap().status.code(),
+        Some(0)
+    );
+
+    let export = pleb(&host_state)
+        .args(["auth", "export"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(export.status.code(), Some(0));
+    let bundle = String::from_utf8(export.stdout).unwrap();
+    let bundle = bundle.trim();
+    assert!(bundle.starts_with("pleb-credentials-v1:"));
+    assert!(!bundle.contains(secret));
+    let export_stderr = String::from_utf8_lossy(&export.stderr);
+    assert!(export_stderr.contains("brave") && export_stderr.contains("PLEB_CREDENTIALS"));
+    assert!(!export_stderr.contains(secret));
+
+    let status = pleb(&sandbox_state)
+        .env("PLEB_CREDENTIALS", bundle)
+        .args(["auth", "status", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(secret));
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["brave"]["configured"], true);
+    assert_eq!(status_json["brave"]["source"], "bundle");
+    assert_eq!(status_json["exa"]["configured"], false);
+
+    let remove = pleb(&sandbox_state)
+        .env("PLEB_CREDENTIALS", bundle)
+        .args(["auth", "remove", "brave", "--storage", "file"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(remove.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&remove.stderr).contains("PLEB_CREDENTIALS still supplies brave")
+    );
+
+    let malformed = pleb(&sandbox_state)
+        .env("PLEB_CREDENTIALS", secret)
+        .args(["--json", "auth", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status.code(), Some(1));
+    let malformed_stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(malformed_stderr.contains("pleb-credentials-v1:"));
+    assert!(!malformed_stderr.contains(secret));
+
+    let setup = pleb(&sandbox_state)
+        .args(["--json", "auth", "setup"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(setup.status.code(), Some(1));
+    let setup_error: serde_json::Value = serde_json::from_slice(&setup.stderr).unwrap();
+    assert_eq!(setup_error["kind"], "invalid_input");
+    assert!(setup_error["error"].as_str().unwrap().contains("--stdin"));
 }
 
 #[tokio::test]

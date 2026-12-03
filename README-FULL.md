@@ -510,6 +510,7 @@ Pages declaring HTML `<form toolname="..." tooldescription="...">` controls or r
 Store search provider keys, Web Bot Auth credentials, or Cloudflare Access CDP service tokens locally without exporting secrets in shell profiles or passing them on the command line:
 
 ```bash
+pleb auth setup
 pleb auth set brave
 op read "op://Vault/Tavily/credential" | pleb auth set tavily --stdin
 pleb auth set searxng --stdin --storage file <<< "http://127.0.0.1:8888"
@@ -522,9 +523,27 @@ pleb auth remove tavily
 ```
 
 - **Supported providers**: `brave`, `tavily`, `serper`, `exa`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`.
-- **Resolution precedence**: Environment variable (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`) -> `<state_dir>/credentials.enc` (`0o600` AES-256-GCM vault wrapped by one `vault-key` item in macOS Keychain under service `pleb`; skipped with zero Keychain calls when absent or when `PLEB_NO_KEYCHAIN=1`) -> `<state_dir>/credentials.json` (`0o600`).
+- **Guided setup**: `pleb auth setup` walks through each search provider in an interactive terminal: where to get a key, what `auto` routing uses it for, a hidden prompt (Enter skips), storage under `--storage auto`, and one single-result verification query. It skips providers that are already configured and exits `1` if any new key fails verification (the key stays stored).
+- **Resolution precedence**: Provider environment variable (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`) -> `PLEB_CREDENTIALS` bundle -> `<state_dir>/credentials.enc` (`0o600` AES-256-GCM vault wrapped by one `vault-key` item in macOS Keychain under service `pleb`; skipped with zero Keychain calls when absent or when `PLEB_NO_KEYCHAIN=1`) -> `<state_dir>/credentials.json` (`0o600`).
 - **Input hygiene**: `pleb auth set` never accepts secrets as positional arguments. Interactive mode reads from `/dev/tty` with echo disabled; `--stdin` accepts printable ASCII up to `4096` bytes (multi-line JSON whitespace is allowed solely for `web-bot-auth-jwk` and canonicalized on store). Child `daemon.sock` and CEF processes explicitly scrub all credential env vars and `PLEB_CDP_URL`. In-memory secret buffers are zeroized on drop, and `pleb auth status` never prints secret values, private keys, or Access tokens.
-- **Cooldown reset**: `pleb auth set` and `pleb auth remove` clear any stale cooldown entry for that provider. `pleb auth remove` warns on `stderr` if the provider's environment variable is still set.
+- **Cooldown reset**: `pleb auth set` and `pleb auth remove` clear any stale cooldown entry for that provider. `pleb auth remove` warns on `stderr` if the provider's environment variable or `PLEB_CREDENTIALS` still supplies it.
+
+### Credentials for Sandboxed and Cloud Agents
+
+Agent sandboxes such as Codex Seatbelt cannot read the macOS Keychain or write `~/.pleb`, so the `pleb` CLI inside them has no stored keys (it fails with a `cannot open lock file ... this process cannot write pleb state` error rather than searching unauthenticated). Pick the path by where the agent runs:
+
+- **Local harness sandbox (Claude Code, Codex)**: call the pleb MCP tools. The harness starts `pleb mcp` outside the sandbox, so it reads the Keychain vault and the keys never enter the sandbox. `pleb_status` reports `search_providers` and `agent_identity` so the agent can see what is configured.
+- **Container, VM, or cloud sandbox**: export the keys as one value and store it as a secret named `PLEB_CREDENTIALS` in that environment, together with a writable `PLEB_HOME`:
+
+```bash
+pleb auth export                                   # search provider keys only
+pleb auth export --include search,web-bot-auth     # also the Web Bot Auth signing identity
+pleb auth export | gh secret set PLEB_CREDENTIALS  # pipe straight into a secret store
+```
+
+- **Format**: `pleb-credentials-v1:` followed by unpadded base64url of a JSON object mapping credential slots to values. Unknown slots, malformed encoding, or invalid values fail every credential lookup with `auth_error` instead of falling back to stored keys.
+- **Selection**: `--include` takes `search` (default), `web-bot-auth`, and `cdp-access`. The Web Bot Auth private key lets its holder sign requests as your agent, and the Cloudflare Access service token opens your CDP endpoint, so include them only for environments you trust with that identity.
+- **Exposure**: anything inside the sandbox can read `PLEB_CREDENTIALS`. Prefer revocable, provider-scoped keys, and rotate them with `pleb auth set` followed by a fresh export. Child `daemon.sock` and CEF processes never inherit the bundle.
 
 ---
 
@@ -890,6 +909,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_DAEMON_IDLE_SECONDS` | Default for `--daemon-idle-timeout` (seconds, default `300`). |
 | `PLEB_TIMEZONE` | Optional IANA timezone override injected into CEF `Intl.DateTimeFormat`. |
 | `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL` | Search provider credentials; take precedence over macOS Keychain and `<state_dir>/credentials.json`. |
+| `PLEB_CREDENTIALS` | Credential bundle from `pleb auth export` (`pleb-credentials-v1:...`); checked after the individual provider variables and before the Keychain vault and `credentials.json`. |
 | `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT` | Ed25519 private JWK and `https://` signature-agent URL for RFC 9421 Web Bot Auth signing. |
 | `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST` | Host-scoped Cloudflare Access service-token credentials attached only when `wss://` CDP host matches `PLEB_CDP_ACCESS_HOST`. |
 | `PLEB_NO_WEB_BOT_AUTH` | Disables RFC 9421 Web Bot Auth signing (`--no-web-bot-auth`). |

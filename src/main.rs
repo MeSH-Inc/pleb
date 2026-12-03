@@ -1188,13 +1188,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     search::clear_provider_cooldown(&config.state_dir, provider)
                         .map_err(|e| CliError::runtime("auth_error", e))?;
                 }
-                let env_var_still_set = std::env::var(provider.env_var())
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
-                if env_var_still_set {
+                let environment_override = auth::environment_override(provider)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                let env_var_still_set = environment_override.is_some();
+                if let Some(variable) = environment_override {
                     eprintln!(
-                        "warning: {} is still set in the environment and will continue to take precedence",
-                        provider.env_var()
+                        "warning: {variable} still supplies {} and will continue to take precedence",
+                        provider.as_str()
                     );
                 }
                 if json {
@@ -1222,6 +1222,29 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            AuthAction::Export { include } => {
+                let exported = auth::export_credential_bundle(&config.state_dir, &include)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+                let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
+                if json {
+                    print_json(&serde_json::json!({
+                        "env_var": auth::bundle::BUNDLE_ENV,
+                        "providers": providers,
+                        "value": exported.value.as_str(),
+                    }))?;
+                } else {
+                    println!("{}", exported.value.as_str());
+                    if !quiet {
+                        eprintln!(
+                            "Exported {} as one {} value. Store it as a secret in the sandbox or cloud environment, not in a repository or shell profile.",
+                            providers.join(", "),
+                            auth::bundle::BUNDLE_ENV
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            AuthAction::Setup => run_auth_setup(config, json).await,
             AuthAction::Status { signing } => {
                 let all_creds = auth::resolve_all_provider_results(&config.state_dir)
                     .map_err(|e| CliError::runtime("auth_error", e))?;
@@ -1254,13 +1277,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     CredentialProvider::WebBotAuthJwk,
                     CredentialProvider::WebBotAuthAgent,
                 ] {
-                    if std::env::var(provider.env_var())
-                        .map(|v| !v.trim().is_empty())
-                        .unwrap_or(false)
+                    if let Some(variable) = auth::environment_override(provider)
+                        .map_err(|e| CliError::runtime("auth_error", e))?
                     {
                         eprintln!(
-                            "warning: {} is set in the environment and will take precedence over the stored credential",
-                            provider.env_var()
+                            "warning: {variable} supplies {} and will take precedence over the stored credential",
+                            provider.as_str()
                         );
                     }
                 }
@@ -1483,8 +1505,19 @@ fn read_secret_from_stdin(provider: CredentialProvider) -> Result<SecretString, 
     validate_secret_input(provider, &mut buf)
 }
 
-#[cfg(unix)]
 fn read_secret_from_tty(provider: CredentialProvider) -> Result<SecretString, CliError> {
+    let mut buf = read_hidden_tty_line(&format!(
+        "Enter {} ({}): ",
+        provider.as_str(),
+        provider.env_var()
+    ))?;
+    validate_secret_input(provider, &mut buf)
+}
+
+/// Reads one line from the controlling terminal with echo disabled. The caller owns zeroizing
+/// the returned bytes.
+#[cfg(unix)]
+fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1580,7 +1613,7 @@ fn read_secret_from_tty(provider: CredentialProvider) -> Result<SecretString, Cl
         prev_sigterm,
     };
 
-    eprint!("Enter {} ({}): ", provider.as_str(), provider.env_var());
+    eprint!("{prompt}");
     let _ = std::io::stderr().flush();
 
     let mut buf = Vec::new();
@@ -1623,11 +1656,11 @@ fn read_secret_from_tty(provider: CredentialProvider) -> Result<SecretString, Cl
         });
     }
 
-    validate_secret_input(provider, &mut buf)
+    Ok(buf)
 }
 
 #[cfg(not(unix))]
-fn read_secret_from_tty(_provider: CredentialProvider) -> Result<SecretString, CliError> {
+fn read_hidden_tty_line(_prompt: &str) -> Result<Vec<u8>, CliError> {
     if !std::io::stdin().is_terminal() {
         return Err(CliError::invalid_input(
             "stdin is not a terminal; pass --stdin to read a credential from a pipe",
@@ -1641,6 +1674,7 @@ fn read_secret_from_tty(_provider: CredentialProvider) -> Result<SecretString, C
 fn credential_source_label(source: CredentialSource) -> &'static str {
     match source {
         CredentialSource::Environment => "environment",
+        CredentialSource::Bundle => "PLEB_CREDENTIALS bundle",
         CredentialSource::Keychain => "keychain",
         CredentialSource::File => "file",
     }
@@ -1736,6 +1770,101 @@ fn format_cdp_access_summary(status: &auth::CdpAccessStatus) -> String {
         summary.push_str(&format!(" | error: {err}"));
     }
     summary
+}
+
+/// Walks the user through each search provider: where to get a key, a hidden prompt, storage,
+/// and one verification query.
+async fn run_auth_setup(config: RuntimeConfig, json: bool) -> Result<ExitCode, CliError> {
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::invalid_input(
+            "pleb auth setup needs an interactive terminal; pipe each key into `pleb auth set <provider> --stdin` instead",
+        ));
+    }
+    let state_dir = config.state_dir.clone();
+    let configured = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
+        .map_err(|e| CliError::runtime("auth_error", e))?;
+    let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+    eprintln!(
+        "Search provider setup. Without any key, pleb searches DuckDuckGo. Keys are read without echo; press Enter to skip a provider."
+    );
+    let mut stored = Vec::new();
+    let mut verified = Vec::new();
+    let mut failed = Vec::new();
+    for &provider in CredentialProvider::SEARCH_PROVIDERS {
+        let guide = search::provider_guide(provider).expect("search providers have a guide");
+        eprintln!(
+            "\n{}: {}\n  Get a key: {}",
+            provider.as_str(),
+            guide.role,
+            guide.obtain_url
+        );
+        if let Some(existing) = configured.get(&provider) {
+            eprintln!(
+                "  Already configured ({}); skipping. Replace it with `pleb auth set {}`.",
+                credential_source_label(existing.source),
+                provider.as_str()
+            );
+            continue;
+        }
+        let mut buf = read_hidden_tty_line(&format!(
+            "  Enter {} ({}), or press Enter to skip: ",
+            provider.as_str(),
+            provider.env_var()
+        ))?;
+        if buf.trim_ascii().is_empty() {
+            auth::zeroize_bytes(&mut buf);
+            eprintln!("  Skipped.");
+            continue;
+        }
+        let secret = validate_secret_input(provider, &mut buf)?;
+        let source = auth::set_credential(
+            &state_dir,
+            provider,
+            secret.as_str(),
+            auth::CredentialStorage::Auto,
+        )
+        .map_err(|e| CliError::runtime("auth_error", e))?;
+        drop(secret);
+        search::clear_provider_cooldown(&state_dir, provider)
+            .map_err(|e| CliError::runtime("auth_error", e))?;
+        stored.push(provider.as_str());
+        eprintln!(
+            "  Stored ({}). Verifying with one query...",
+            credential_source_label(source)
+        );
+        match search::verify_provider(&ctx, provider).await {
+            Ok(count) => {
+                verified.push(provider.as_str());
+                eprintln!("  Verified: the test query returned {count} result(s).");
+            }
+            Err(err) => {
+                failed.push(provider.as_str());
+                eprintln!(
+                    "  Verification failed: {err:#}\n  The key stays stored; correct it with `pleb auth set {0}` or delete it with `pleb auth remove {0}`.",
+                    provider.as_str()
+                );
+            }
+        }
+    }
+    eprintln!(
+        "\nAgents in a local sandbox should call the pleb MCP tools, which read these keys outside the sandbox. For containers and cloud agents, `pleb auth export` packs the keys into one {} secret.",
+        auth::bundle::BUNDLE_ENV
+    );
+    if json {
+        print_json(&serde_json::json!({
+            "stored": stored,
+            "verified": verified,
+            "verification_failed": failed,
+        }))?;
+    }
+    if failed.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(CliError::runtime(
+            "auth_error",
+            format!("verification failed for: {}", failed.join(", ")),
+        ))
+    }
 }
 
 fn print_auth_statuses(statuses: &AuthStatusJson) {

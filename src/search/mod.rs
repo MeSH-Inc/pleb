@@ -1,7 +1,7 @@
 pub mod providers;
 pub mod state;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -640,6 +640,67 @@ fn resolve_all_credentials(
         creds.insert(provider, resolved);
     }
     Ok((creds, fingerprints))
+}
+
+/// Where a search credential comes from and what `auto` routing uses it for.
+pub struct ProviderGuide {
+    pub obtain_url: &'static str,
+    pub role: &'static str,
+}
+
+pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuide> {
+    let (obtain_url, role) = match provider {
+        CredentialProvider::Brave => (
+            "https://brave.com/search/api/",
+            "independent web index; first choice with --extra-snippets",
+        ),
+        CredentialProvider::Tavily => (
+            "https://app.tavily.com/",
+            "research-oriented results; second choice for semantic queries",
+        ),
+        CredentialProvider::Serper => (
+            "https://serper.dev/",
+            "Google results; strong for exact phrases and error codes",
+        ),
+        CredentialProvider::Exa => (
+            "https://dashboard.exa.ai/api-keys",
+            "neural index; first choice for --mode semantic",
+        ),
+        CredentialProvider::Searxng => (
+            "https://docs.searxng.org/admin/installation.html",
+            "base URL of a self-hosted SearXNG instance; first choice for exact and general queries",
+        ),
+        _ => return None,
+    };
+    Some(ProviderGuide { obtain_url, role })
+}
+
+/// Sends one single-result query through `provider` with its resolved credential and returns
+/// the result count; failures carry the provider's own error and enter the usual cooldown.
+pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider) -> Result<usize> {
+    let concrete = ConcreteProvider::ALL
+        .iter()
+        .copied()
+        .find(|concrete| concrete.credential_provider() == Some(provider))
+        .with_context(|| format!("{} is not a search provider", provider.as_str()))?;
+    let options = SearchOptions {
+        limit: "1".parse().expect("1 is within the search limit"),
+        provider: SearchProvider::Auto,
+        mode: SearchMode::Auto,
+        freshness: None,
+        site: None,
+        extra_snippets: false,
+    };
+    let response = search_explicit(
+        ctx,
+        concrete,
+        "rust programming language",
+        1,
+        &options,
+        &ProviderEndpoints::default(),
+    )
+    .await?;
+    Ok(response.results.len())
 }
 
 pub async fn search(

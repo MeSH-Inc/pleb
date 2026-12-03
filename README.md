@@ -22,6 +22,9 @@ bash scripts/install-cef-mac.sh --force   # or bash scripts/install-cef-linux.sh
 
 # Register `pleb mcp`, bundled SKILL.md, and Claude Code WebFetch hook (PreToolUse redirect by default)
 pleb setup
+
+# Optional: store and verify search provider keys (DuckDuckGo works without any key)
+pleb auth setup
 ```
 
 See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites, `--hooks` options (`redirect`, `fallback`, `none`), and verification. `pleb` cuts releases frequently; because it is strictly zero-telemetry and never phones home for version checks, upgrade explicitly via Homebrew (`brew upgrade pleb`), `cargo install pleb --locked`, or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).

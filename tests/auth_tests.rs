@@ -1,10 +1,12 @@
 mod common;
 
 use common::TempStateDir;
+use pleb::auth::bundle::{CredentialGroup, BUNDLE_ENV};
 use pleb::auth::{
-    all_credential_statuses, init_web_bot_auth, remove_credential, resolve_agent_identity_status,
-    resolve_cdp_access_status, resolve_credential, set_credential, CredentialProvider,
-    CredentialSource, CredentialStorage, ResolvedCredential, SecretString, MAX_SECRET_BYTES,
+    all_credential_statuses, environment_override, export_credential_bundle, init_web_bot_auth,
+    remove_credential, resolve_agent_identity_status, resolve_cdp_access_status,
+    resolve_credential, set_credential, CredentialProvider, CredentialSource, CredentialStorage,
+    ResolvedCredential, SecretString, MAX_SECRET_BYTES,
 };
 use pleb::context::{clear_state_dir, ensure_private_dir};
 use std::path::PathBuf;
@@ -23,6 +25,8 @@ impl EnvGuard {
         let mut saved = Vec::with_capacity(vars.len() + 1);
         saved.push(("PLEB_NO_KEYCHAIN", std::env::var("PLEB_NO_KEYCHAIN").ok()));
         std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        saved.push((BUNDLE_ENV, std::env::var(BUNDLE_ENV).ok()));
+        std::env::remove_var(BUNDLE_ENV);
 
         for &(key, value) in vars {
             saved.push((key, std::env::var(key).ok()));
@@ -791,4 +795,97 @@ fn init_web_bot_auth_generates_keypair_omits_private_d_and_integrates_with_signe
         .unwrap()
         .unwrap();
     assert_eq!(brave.value.as_str(), "unrelated-search-key");
+}
+
+#[test]
+fn credential_bundle_sits_between_individual_env_and_stored_credentials() {
+    let source_dir = TempStateDir::new();
+    let target_dir = TempStateDir::new();
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", None),
+        ("TAVILY_API_KEY", None),
+        ("SERPER_API_KEY", None),
+        ("EXA_API_KEY", None),
+        ("SEARXNG_URL", None),
+        ("PLEB_WEB_BOT_AUTH_JWK", None),
+        ("PLEB_WEB_BOT_AUTH_AGENT", None),
+    ]);
+    for (provider, value) in [
+        (CredentialProvider::Brave, "brave-bundled-secret"),
+        (CredentialProvider::Exa, "exa-bundled-secret"),
+        (
+            CredentialProvider::WebBotAuthAgent,
+            "https://agent.example.com",
+        ),
+    ] {
+        set_credential(source_dir.path(), provider, value, CredentialStorage::File).unwrap();
+    }
+
+    let empty = export_credential_bundle(target_dir.path(), &[CredentialGroup::Search])
+        .err()
+        .expect("an empty export fails loudly");
+    assert!(empty
+        .to_string()
+        .contains("no credentials configured for search"));
+
+    let search_only =
+        export_credential_bundle(source_dir.path(), &[CredentialGroup::Search]).unwrap();
+    assert_eq!(
+        search_only.providers,
+        vec![CredentialProvider::Brave, CredentialProvider::Exa]
+    );
+    assert!(!search_only.value.as_str().contains("bundled-secret"));
+    let with_identity = export_credential_bundle(
+        source_dir.path(),
+        &[CredentialGroup::Search, CredentialGroup::WebBotAuth],
+    )
+    .unwrap();
+    assert!(with_identity
+        .providers
+        .contains(&CredentialProvider::WebBotAuthAgent));
+
+    // The bundle resolves in a state directory that holds nothing else.
+    std::env::set_var(BUNDLE_ENV, search_only.value.as_str());
+    let bundled = resolve_credential(target_dir.path(), CredentialProvider::Brave)
+        .unwrap()
+        .expect("bundle supplies brave");
+    assert_eq!(bundled.source, CredentialSource::Bundle);
+    assert_eq!(bundled.value.as_str(), "brave-bundled-secret");
+    assert_eq!(
+        environment_override(CredentialProvider::Exa).unwrap(),
+        Some(BUNDLE_ENV)
+    );
+    assert_eq!(
+        environment_override(CredentialProvider::Tavily).unwrap(),
+        None
+    );
+
+    // The bundle shadows a stored credential...
+    set_credential(
+        target_dir.path(),
+        CredentialProvider::Brave,
+        "brave-file-secret",
+        CredentialStorage::File,
+    )
+    .unwrap();
+    let shadowing = resolve_credential(target_dir.path(), CredentialProvider::Brave)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shadowing.source, CredentialSource::Bundle);
+
+    // ...and the provider's own variable shadows the bundle.
+    std::env::set_var("BRAVE_API_KEY", "brave-env-secret");
+    let individual = resolve_credential(target_dir.path(), CredentialProvider::Brave)
+        .unwrap()
+        .unwrap();
+    assert_eq!(individual.source, CredentialSource::Environment);
+    assert_eq!(individual.value.as_str(), "brave-env-secret");
+    std::env::remove_var("BRAVE_API_KEY");
+
+    // A malformed bundle fails loudly instead of silently falling through to stored keys.
+    std::env::set_var(BUNDLE_ENV, "brave-bundled-secret");
+    let malformed = resolve_credential(target_dir.path(), CredentialProvider::Brave)
+        .expect_err("malformed bundle is an error");
+    assert!(malformed.to_string().contains("pleb-credentials-v1:"));
+    assert!(!malformed.to_string().contains("brave-bundled-secret"));
 }

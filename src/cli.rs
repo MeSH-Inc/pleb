@@ -19,6 +19,7 @@ use crate::arguments::fetch::FetchArguments;
 use crate::arguments::search::SearchArguments;
 use crate::arguments::traversal::{CrawlArguments, MapArguments};
 use crate::arguments::{BatchConcurrency, Bounded, ByteCount};
+use crate::auth::bundle::CredentialGroup;
 use crate::auth::{CredentialProvider, CredentialStorage};
 use crate::context::RuntimeConfig;
 use crate::schema::SchemaOperation;
@@ -412,6 +413,14 @@ pub enum AuthAction {
         /// Credential storage backend to remove from
         #[arg(long, value_enum, default_value_t = CredentialStorage::Auto)]
         storage: CredentialStorage,
+    },
+    /// Interactively store and verify search provider keys, one provider at a time
+    Setup,
+    /// Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
+    Export {
+        /// Credential groups to include; web-bot-auth and cdp-access carry signing identity and access tokens
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [CredentialGroup::Search])]
+        include: Vec<CredentialGroup>,
     },
     /// Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
     Status {
