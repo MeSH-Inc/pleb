@@ -188,7 +188,7 @@ pub fn classify_response_with_headers(
         let metrics_if_large = if body.len() >= 600 {
             let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
             let m = doc.text_metrics();
-            if m.prose_bytes >= 600 {
+            if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
                 if m.prose_bytes < 2000
                     && m.has_password_input
                     && is_login_redirect(requested_url, final_url)
@@ -412,13 +412,15 @@ fn detect_js_shell_with_parsed_lower(
 
     let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
     let metrics = doc.text_metrics();
-    if (metrics.visible_text_len == 0 && metrics.script_count >= 1)
-        || (metrics.visible_text_len < 200
-            && (metrics.has_empty_spa_root || metrics.script_count >= 3))
+    let effective_visible = metrics
+        .visible_text_len
+        .min(metrics.unhidden_visible_text_len);
+    if (effective_visible == 0 && metrics.script_count >= 1)
+        || (effective_visible < 200 && (metrics.has_empty_spa_root || metrics.script_count >= 3))
     {
         return Some(format!(
             "empty SPA shell (visible_text_len={}, scripts={}, empty_root={})",
-            metrics.visible_text_len, metrics.script_count, metrics.has_empty_spa_root
+            effective_visible, metrics.script_count, metrics.has_empty_spa_root
         ));
     }
 

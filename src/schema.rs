@@ -766,7 +766,7 @@ fn output_definitions() -> Value {
         }), search_optional),
         "SearchResult": object(json!({
             "title": string, "url": string, "snippet": string,
-        }), json!({"extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings})),
+        }), json!({"published_date": string, "extra_snippets": nonempty_strings, "alternate_urls": nonempty_strings})),
         "CrawlResult": object(json!({
             "pages": array(reference("CrawlPage")), "urls_discovered": count,
             "pages_attempted": count, "output_bytes": count, "timing_ms": count,

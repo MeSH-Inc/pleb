@@ -1,0 +1,24 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://press.example.gov/news/inquiry-report","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Regulatory Inquiry Concludes","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["The commission published its final governance report"],"expected_resource_urls":["https://press.example.gov/media/hearing-photo.jpg","https://press.example.gov/media/system-topology.png"],"expected_resource_kinds":["image","diagram"],"forbidden_resource_urls":["https://press.example.gov/media/crest.png"],"minimum_output_bytes":80,"maximum_output_bytes":1600,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Regulatory Inquiry Concludes</title></head>
+<body>
+  <main>
+    <article>
+      <h1>Regulatory Inquiry Concludes</h1>
+      <figure>
+        <img class="gem-c-figure__image" src="/media/crest.png" alt="">
+      </figure>
+      <p>The commission published its final governance report after reviewing trustee conflict policies.</p>
+      <figure>
+        <img src="/media/hearing-photo.jpg" width="1200" height="800" alt="Executive leaves courthouse">
+        <figcaption>Photograph: Jane Doe — Alameda Research hearing statement in United States court</figcaption>
+      </figure>
+      <figure>
+        <img src="/media/system-topology.png" width="1200" height="600" alt="System topology diagram">
+        <figcaption>Figure 1: Ledger topology</figcaption>
+      </figure>
+    </article>
+  </main>
+</body>
+</html>

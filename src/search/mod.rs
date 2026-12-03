@@ -199,6 +199,8 @@ pub struct SearchResult {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_snippets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1137,7 +1139,29 @@ struct FusedEntry {
     title: String,
     url: String,
     snippet: String,
+    published_date: Option<String>,
     extra_snippets: Vec<String>,
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
+    let Some(cand) = candidate else {
+        return;
+    };
+    match slot.as_deref() {
+        None => *slot = Some(cand),
+        Some(existing) if !is_iso_date(existing) && is_iso_date(&cand) => *slot = Some(cand),
+        _ => {}
+    }
 }
 
 fn fuse_rrf(
@@ -1170,6 +1194,7 @@ fn fuse_rrf(
                     if entry.title.is_empty() && !item.title.is_empty() {
                         entry.title = item.title;
                     }
+                    merge_published_date(&mut entry.published_date, item.published_date);
                     if !item.snippet.is_empty() {
                         if item.snippet.len() > entry.snippet.len() {
                             let displaced = std::mem::replace(&mut entry.snippet, item.snippet);
@@ -1212,6 +1237,7 @@ fn fuse_rrf(
                             title: item.title,
                             url: item.url,
                             snippet: item.snippet,
+                            published_date: item.published_date,
                             extra_snippets: extras,
                         },
                     );
@@ -1236,6 +1262,7 @@ fn fuse_rrf(
             title: entry.title,
             url: entry.url,
             snippet: entry.snippet,
+            published_date: entry.published_date,
             extra_snippets: entry.extra_snippets,
             alternate_urls: Vec::new(),
         })
@@ -1288,6 +1315,7 @@ pub fn deduplicate_search_results(
         if let Some(idx) = dup_idx {
             collapsed += 1;
             let entry = &mut kept[idx];
+            merge_published_date(&mut entry.result.published_date, item.published_date);
             if entry.canonical_url != canonical_url {
                 if entry.result.alternate_urls.len() < MAX_ALTERNATE_URLS
                     && !entry.result.alternate_urls.contains(&item.url)
@@ -1564,7 +1592,14 @@ pub fn format_results(response: &SearchResponse) -> String {
 
     let mut out = String::new();
     for (i, r) in response.results.iter().enumerate() {
-        out.push_str(&format!("{}. [{}]({})\n", i + 1, r.title, r.url));
+        match r.published_date.as_deref() {
+            Some(date) if !date.is_empty() => {
+                out.push_str(&format!("{}. [{}]({}) ({})\n", i + 1, r.title, r.url, date));
+            }
+            _ => {
+                out.push_str(&format!("{}. [{}]({})\n", i + 1, r.title, r.url));
+            }
+        }
         if !r.snippet.is_empty() {
             out.push_str(&format!("   {}\n", r.snippet));
         }

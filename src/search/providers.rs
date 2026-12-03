@@ -599,6 +599,33 @@ struct BraveWebBlock {
     results: Vec<BraveWebResult>,
 }
 
+fn normalize_published_date(raw: Option<&str>) -> Option<String> {
+    let cleaned = clean_html_text(raw?);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 10 || matches!(bytes[10], b'T' | b't' | b' '))
+    {
+        let month: u8 = cleaned[5..7].parse().ok()?;
+        let day: u8 = cleaned[8..10].parse().ok()?;
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some(cleaned[..10].to_string());
+        }
+    }
+    if cleaned.len() <= 40 && !cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct BraveWebResult {
     #[serde(default)]
@@ -607,6 +634,10 @@ struct BraveWebResult {
     url: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    page_age: Option<String>,
+    #[serde(default)]
+    age: Option<String>,
     #[serde(default)]
     extra_snippets: Vec<String>,
 }
@@ -637,10 +668,13 @@ pub fn parse_brave_json(
             } else {
                 Vec::new()
             };
+            let published_date = normalize_published_date(r.page_age.as_deref())
+                .or_else(|| normalize_published_date(r.age.as_deref()));
             Some(SearchResult {
                 title,
                 url,
                 snippet: clean_html_text(&r.description),
+                published_date,
                 extra_snippets,
                 alternate_urls: Vec::new(),
             })
@@ -665,6 +699,8 @@ struct TavilyResult {
     url: String,
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    published_date: Option<String>,
 }
 
 pub fn parse_tavily_json(
@@ -697,6 +733,7 @@ pub fn parse_tavily_json(
                 title,
                 url,
                 snippet,
+                published_date: normalize_published_date(r.published_date.as_deref()),
                 extra_snippets: extras,
                 alternate_urls: Vec::new(),
             })
@@ -720,6 +757,8 @@ struct SerperOrganicResult {
     link: String,
     #[serde(default)]
     snippet: String,
+    #[serde(default)]
+    date: Option<String>,
     #[serde(default)]
     sitelinks: Vec<SerperSitelink>,
 }
@@ -776,6 +815,7 @@ pub(crate) fn parse_serper_json(
                 title,
                 url,
                 snippet: clean_html_text(&r.snippet),
+                published_date: normalize_published_date(r.date.as_deref()),
                 extra_snippets: extras,
                 alternate_urls: Vec::new(),
             })
@@ -797,6 +837,8 @@ struct ExaResult {
     title: String,
     #[serde(default)]
     url: String,
+    #[serde(default, rename = "publishedDate")]
+    published_date: Option<String>,
     #[serde(default)]
     highlights: Vec<String>,
     #[serde(default)]
@@ -846,6 +888,7 @@ pub(crate) fn parse_exa_json(
                 title,
                 url,
                 snippet,
+                published_date: normalize_published_date(r.published_date.as_deref()),
                 extra_snippets: extras,
                 alternate_urls: Vec::new(),
             })
@@ -869,6 +912,8 @@ struct SearxngResult {
     url: String,
     #[serde(default)]
     content: String,
+    #[serde(default, rename = "publishedDate")]
+    published_date: Option<String>,
 }
 
 pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<SearchResult>> {
@@ -886,6 +931,7 @@ pub(crate) fn parse_searxng_json(json_str: &str, max: usize) -> Result<Vec<Searc
                 title,
                 url,
                 snippet: clean_html_text(&r.content),
+                published_date: normalize_published_date(r.published_date.as_deref()),
                 extra_snippets: Vec::new(),
                 alternate_urls: Vec::new(),
             })
@@ -943,6 +989,7 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
             title,
             url,
             snippet,
+            published_date: None,
             extra_snippets: Vec::new(),
             alternate_urls: Vec::new(),
         });

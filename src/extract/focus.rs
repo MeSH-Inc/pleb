@@ -6,8 +6,9 @@ use super::markdown::{
     truncate_markdown_with_source, FenceLine, FenceTracker,
 };
 use super::{
+    floor_char_boundary,
     native_markdown::{inline_comment_start, parse_leading_frontmatter},
-    ui_gates::sanitize_cue_label,
+    webmcp::sanitize_collapsed_text,
     SectionMatch,
 };
 use crate::arguments::Surface;
@@ -18,7 +19,8 @@ pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
 /// Minimum extracted Markdown byte length before emitting a compact `Sections:` navigation cue.
 pub const SECTIONS_CUE_MIN_BYTES: usize = 12_000;
 
-const MAX_SECTIONS_CUE_LIST_BYTES: usize = 340;
+const MAX_SECTIONS_CUE_LIST_BYTES: usize = 420;
+const MAX_SECTION_CUE_LABEL_BYTES: usize = 80;
 
 struct SectionBlock<'a> {
     heading: Cow<'a, str>,
@@ -109,9 +111,14 @@ impl PreSliceSections {
         let (_, sections) = split_sections(markdown);
         let headings: Vec<(u8, String)> = sections
             .iter()
-            .filter_map(|sec| {
-                let label = sanitize_cue_label(&normalize_heading_label(&sec.heading))?;
-                Some((sec.level, label))
+            .enumerate()
+            .filter_map(|(idx, sec)| {
+                let label = sanitize_section_cue_label(
+                    &normalize_heading_label(&sec.heading),
+                    MAX_SECTION_CUE_LABEL_BYTES,
+                )?;
+                let size = format_byte_size(section_subtree_bytes(&sections, idx));
+                Some((sec.level, format!("{label} ({size})")))
             })
             .collect();
         if headings.len() < 2 {
@@ -284,8 +291,19 @@ pub(super) fn select_sections(
                 }
             };
             let winning_rank = lowercase.iter().map(rank).max().unwrap_or(0);
-            let matched = winning_rank > 0;
-            if matched {
+            let index_match = (winning_rank < 3)
+                .then(|| parse_section_index_selector(selector, labels.len()))
+                .flatten();
+            let matched = winning_rank > 0 || index_match.is_some();
+            if let Some(target_pos) = index_match {
+                let root_level = levels[target_pos];
+                for (position, level) in levels.iter().enumerate().skip(target_pos) {
+                    if position > target_pos && *level <= root_level {
+                        break;
+                    }
+                    membership[position] |= 1u16.checked_shl(index as u32).unwrap_or(0);
+                }
+            } else if winning_rank > 0 {
                 let mut root_level = None;
                 for (position, (level, label)) in levels.iter().zip(&lowercase).enumerate() {
                     if root_level.is_some_and(|root| *level <= root) {
@@ -441,7 +459,16 @@ pub fn focus_document(
     let mut overrides = HashMap::new();
 
     if sections[0].level == 1 {
-        selection.try_add(&[0], None, max_bytes / 3);
+        let is_toc_intro = sections[0].body.len() > 512
+            && is_link_heavy_markdown(&sections[0].body)
+            && ranked.first().copied() != Some(0);
+        if is_toc_intro {
+            if selection.try_add(&[0], Some(0), max_bytes / 3) {
+                overrides.insert(0, String::new());
+            }
+        } else {
+            selection.try_add(&[0], None, max_bytes / 3);
+        }
     }
     for &idx in &ranked {
         if selection.selected[idx] {
@@ -674,6 +701,57 @@ impl FocusSelection {
         debug_assert_eq!(content.len(), self.rendered_len());
         content
     }
+}
+
+fn sanitize_section_cue_label(raw: &str, max_bytes: usize) -> Option<String> {
+    let cleaned = sanitize_collapsed_text(raw, usize::MAX).replace('"', "'");
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() <= max_bytes {
+        return Some(cleaned);
+    }
+    let ellipsis = '…';
+    let budget = max_bytes.saturating_sub(ellipsis.len_utf8());
+    let cut = floor_char_boundary(&cleaned, budget);
+    let prefix = &cleaned[..cut];
+    let word_cut = prefix
+        .rfind(' ')
+        .filter(|&pos| pos >= budget / 2)
+        .unwrap_or(cut);
+    let trimmed = cleaned[..word_cut].trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}{ellipsis}"))
+}
+
+fn parse_section_index_selector(selector: &str, count: usize) -> Option<usize> {
+    let digits = selector.trim().strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let one_based = digits.parse::<usize>().ok()?;
+    (1..=count).contains(&one_based).then(|| one_based - 1)
+}
+
+fn is_link_heavy_markdown(body: &str) -> bool {
+    let mut non_empty_lines = 0usize;
+    let mut link_or_media_lines = 0usize;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_lines += 1;
+        let stripped = trimmed
+            .trim_start_matches(['*', '-', '+', ' ', '\t'])
+            .trim_start();
+        if stripped.starts_with('[') || stripped.starts_with("![") {
+            link_or_media_lines += 1;
+        }
+    }
+    non_empty_lines >= 6 && link_or_media_lines * 100 >= non_empty_lines * 50
 }
 
 fn normalize_heading_label(raw_heading: &str) -> String {

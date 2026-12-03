@@ -12,6 +12,7 @@ use super::{ExtractionScope, OutputFormat, RevealPolicy};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DomTextMetrics {
     pub visible_text_len: usize,
+    pub unhidden_visible_text_len: usize,
     pub prose_bytes: usize,
     pub script_count: usize,
     pub has_empty_spa_root: bool,
@@ -57,6 +58,10 @@ const BOILERPLATE_ATTR_PATTERNS: &[&str] = &[
     "ad-link-bar",
     "left-sidebar",
     "right-sidebar",
+    "social-buttons",
+    "social-share",
+    "share-buttons",
+    "sidebar-toc",
 ];
 
 const CODE_GUTTER_CLASSES: &[&str] = &[
@@ -70,6 +75,7 @@ const CODE_GUTTER_CLASSES: &[&str] = &[
 ];
 
 static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+static SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("script").unwrap());
 static BASE_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("base[href]").unwrap());
 static META_REFRESH_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("meta[http-equiv][content]").unwrap());
@@ -162,8 +168,12 @@ pub struct ParsedHtml {
 
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
+        let mut doc = Html::parse_document(html);
+        if html.contains("$RC(") || html.contains("$RS(") {
+            resolve_react_streaming_ssr(&mut doc);
+        }
         Self {
-            doc: Html::parse_document(html),
+            doc,
             text_metrics_cache: OnceLock::new(),
         }
     }
@@ -337,6 +347,7 @@ impl ParsedHtml {
 
         DomTextMetrics {
             visible_text_len,
+            unhidden_visible_text_len: scan.unhidden_visible_text_len,
             prose_bytes: body_metrics.prose_bytes,
             script_count: scan.script_count,
             has_empty_spa_root,
@@ -508,6 +519,233 @@ impl ParsedHtml {
     }
 }
 
+const MAX_REACT_STREAM_OPS: usize = 512;
+
+enum ReactStreamOp {
+    Boundary {
+        target_id: String,
+        source_id: String,
+    },
+    Segment {
+        source_id: String,
+        placeholder_id: String,
+    },
+}
+
+fn is_valid_react_stream_id(id: &str, prefix: &str) -> bool {
+    id.len() > prefix.len()
+        && id.len() <= 64
+        && id.starts_with(prefix)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+fn parse_quoted_js_arg(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let quote = *bytes.get(i)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    i += 1;
+    let arg_start = i;
+    while i < bytes.len() && bytes[i] != quote {
+        if bytes[i] == b'\\' || bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let arg = std::str::from_utf8(&bytes[arg_start..i]).ok()?;
+    Some((arg, i + 1))
+}
+
+fn extract_react_stream_ops(script: &str, out: &mut Vec<ReactStreamOp>) {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() && out.len() < MAX_REACT_STREAM_OPS {
+        if bytes[i] == b'$' && bytes[i + 1] == b'R' && bytes[i + 3] == b'(' {
+            let kind = bytes[i + 2];
+            let boundary_before = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'$' | b'.'));
+            if boundary_before && matches!(kind, b'C' | b'S') {
+                if let Some((first, mut pos)) = parse_quoted_js_arg(bytes, i + 4) {
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if bytes.get(pos) == Some(&b',') {
+                        if let Some((second, mut end)) = parse_quoted_js_arg(bytes, pos + 1) {
+                            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                                end += 1;
+                            }
+                            if bytes.get(end) == Some(&b')') {
+                                if kind == b'C'
+                                    && is_valid_react_stream_id(first, "B:")
+                                    && is_valid_react_stream_id(second, "S:")
+                                {
+                                    out.push(ReactStreamOp::Boundary {
+                                        target_id: first.to_string(),
+                                        source_id: second.to_string(),
+                                    });
+                                } else if kind == b'S'
+                                    && is_valid_react_stream_id(first, "S:")
+                                    && is_valid_react_stream_id(second, "P:")
+                                {
+                                    out.push(ReactStreamOp::Segment {
+                                        source_id: first.to_string(),
+                                        placeholder_id: second.to_string(),
+                                    });
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_ancestor_or_eq(doc: &Html, maybe_ancestor: NodeId, node_id: NodeId) -> bool {
+    if maybe_ancestor == node_id {
+        return true;
+    }
+    doc.tree
+        .get(node_id)
+        .is_some_and(|n| n.ancestors().any(|a| a.id() == maybe_ancestor))
+}
+
+/// Reconstructs React 18/19 out-of-order streaming SSR payloads (`$RS("S:x","P:y")` segment splices
+/// and `$RC("B:x","S:y")` Suspense boundary completions) directly in the parsed DOM tree so
+/// streamed content hidden in `<div hidden id="S:...">` templates lands in its real document slot.
+fn resolve_react_streaming_ssr(doc: &mut Html) {
+    let mut ops = Vec::new();
+    for script in doc.select(&SCRIPT_SEL) {
+        if ops.len() >= MAX_REACT_STREAM_OPS {
+            break;
+        }
+        let text: String = script.text().collect();
+        if text.contains("$RC(") || text.contains("$RS(") {
+            extract_react_stream_ops(&text, &mut ops);
+        }
+    }
+    if ops.is_empty() {
+        return;
+    }
+
+    let mut templates: HashMap<String, NodeId> = HashMap::new();
+    let mut sources: HashMap<String, NodeId> = HashMap::new();
+    for desc in doc.root_element().descendants() {
+        let Node::Element(el) = desc.value() else {
+            continue;
+        };
+        let Some(id) = el.attr("id") else {
+            continue;
+        };
+        if el.name() == "template" && (id.starts_with("B:") || id.starts_with("P:")) {
+            templates.entry(id.to_string()).or_insert(desc.id());
+        } else if el.name() == "div" && el.attr("hidden").is_some() && id.starts_with("S:") {
+            sources.entry(id.to_string()).or_insert(desc.id());
+        }
+    }
+    if templates.is_empty() || sources.is_empty() {
+        return;
+    }
+
+    let mut consumed_sources: HashSet<NodeId> = HashSet::new();
+    for op in ops {
+        let (target_key, source_key, is_boundary) = match &op {
+            ReactStreamOp::Boundary {
+                target_id,
+                source_id,
+            } => (target_id.as_str(), source_id.as_str(), true),
+            ReactStreamOp::Segment {
+                source_id,
+                placeholder_id,
+            } => (placeholder_id.as_str(), source_id.as_str(), false),
+        };
+        let (Some(&target_id), Some(&source_id)) =
+            (templates.get(target_key), sources.get(source_key))
+        else {
+            continue;
+        };
+        if !consumed_sources.insert(source_id) {
+            continue;
+        }
+        let target_attached = doc
+            .tree
+            .get(target_id)
+            .is_some_and(|n| n.parent().is_some());
+        let source_attached = doc
+            .tree
+            .get(source_id)
+            .is_some_and(|n| n.parent().is_some());
+        if !target_attached
+            || !source_attached
+            || is_ancestor_or_eq(doc, source_id, target_id)
+            || is_ancestor_or_eq(doc, target_id, source_id)
+        {
+            continue;
+        }
+
+        let children: Vec<NodeId> = doc
+            .tree
+            .get(source_id)
+            .map(|n| n.children().map(|c| c.id()).collect())
+            .unwrap_or_default();
+
+        let fallback_ids: Vec<NodeId> = if is_boundary {
+            let mut collected = Vec::new();
+            let mut found_close = false;
+            let mut depth = 0usize;
+            let mut cursor = doc.tree.get(target_id);
+            while let Some(node) = cursor {
+                if let Node::Comment(comment) = node.value() {
+                    let data = comment.comment.as_ref();
+                    if data == "/$" || data == "/&" {
+                        if depth == 0 {
+                            found_close = true;
+                            break;
+                        }
+                        depth -= 1;
+                    } else if matches!(data, "$" | "$?" | "$~" | "$!" | "&") {
+                        depth += 1;
+                    }
+                }
+                collected.push(node.id());
+                cursor = node.next_sibling();
+            }
+            if found_close {
+                collected
+            } else {
+                vec![target_id]
+            }
+        } else {
+            vec![target_id]
+        };
+
+        for child_id in children {
+            if let Some(mut target_mut) = doc.tree.get_mut(target_id) {
+                target_mut.insert_id_before(child_id);
+            }
+        }
+        detach_nodes(doc, fallback_ids);
+        if let Some(mut src_mut) = doc.tree.get_mut(source_id) {
+            if src_mut.parent().is_some() {
+                src_mut.detach();
+            }
+        }
+    }
+}
+
 fn is_spa_root(el: &scraper::node::Element) -> bool {
     if el.name() == "app-root"
         || el.attr("data-reactroot").is_some()
@@ -564,7 +802,7 @@ fn collect_doc_metrics(
     let mut map = HashMap::new();
     let mut visits = 0usize;
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
-        walk_node_metrics(root, false, false, &mut map, &mut visits, scan);
+        walk_node_metrics(root, false, false, false, &mut map, &mut visits, scan);
     }
     (map, visits)
 }
@@ -576,6 +814,7 @@ pub(crate) fn is_protected_container(el: &scraper::node::Element) -> bool {
 #[derive(Default)]
 struct TextMetricsScan {
     script_count: usize,
+    unhidden_visible_text_len: usize,
     has_password_input: bool,
     spa_root_ids: Vec<NodeId>,
 }
@@ -596,6 +835,7 @@ fn walk_node_metrics(
     node: NodeRef<'_, Node>,
     in_link: bool,
     in_code: bool,
+    in_hidden: bool,
     map: &mut HashMap<NodeId, NodeMetrics>,
     visits: &mut usize,
     mut scan: Option<&mut TextMetricsScan>,
@@ -604,6 +844,11 @@ fn walk_node_metrics(
     match node.value() {
         Node::Text(text) => {
             let bytes: usize = text.split_whitespace().map(str::len).sum();
+            if !in_hidden {
+                if let Some(s) = scan.as_deref_mut() {
+                    s.unhidden_visible_text_len += bytes;
+                }
+            }
             let mut m = NodeMetrics::default();
             if in_code {
                 m.code_bytes = bytes;
@@ -626,6 +871,9 @@ fn walk_node_metrics(
             if is_inert_tag(tag) || tag == "svg" {
                 return NodeMetrics::default();
             }
+            let child_in_hidden = in_hidden
+                || tag == "head"
+                || classify_element_visibility(el) != ElementVisibility::Visible;
             if let Some(s) = scan.as_deref_mut() {
                 if tag == "input"
                     && el
@@ -657,6 +905,7 @@ fn walk_node_metrics(
                     child,
                     child_in_link,
                     child_in_code,
+                    child_in_hidden,
                     map,
                     visits,
                     scan.as_deref_mut(),
@@ -670,8 +919,15 @@ fn walk_node_metrics(
         _ => {
             let mut acc = NodeMetrics::default();
             for child in node.children() {
-                let cm =
-                    walk_node_metrics(child, in_link, in_code, map, visits, scan.as_deref_mut());
+                let cm = walk_node_metrics(
+                    child,
+                    in_link,
+                    in_code,
+                    in_hidden,
+                    map,
+                    visits,
+                    scan.as_deref_mut(),
+                );
                 acc.accumulate(cm);
             }
             acc
@@ -835,6 +1091,14 @@ fn prune_dom(
                     && !contains_heading_or_landmark(desc)
                 {
                     to_detach.push(desc.id());
+                    continue;
+                }
+                if !matches!(tag, "html" | "body" | "main" | "article")
+                    && is_ad_wrapper_element(e)
+                    && !contains_heading_or_landmark(desc)
+                    && collapsed_node_text(desc).is_none_or(|t| t.len() <= 60)
+                {
+                    to_detach.push(desc.id());
                 }
             }
         }
@@ -852,7 +1116,12 @@ fn prune_dom(
             }
         }
         for el in doc.select(&A_HREF_SEL) {
-            if is_heading_permalink_anchor(*el) {
+            if is_heading_permalink_anchor(*el)
+                || matches!(
+                    extract_cf_email(el.value()),
+                    Some(CfEmailDecoded::ShareQuery)
+                )
+            {
                 to_detach.push(el.id());
             } else if let Some(skip_target) = standalone_skip_link_detach_target(*el) {
                 to_detach.push(skip_target);
@@ -878,6 +1147,9 @@ fn prune_dom(
         let mut density_detach = Vec::new();
         if let Some(root) = doc.tree.get(doc.root_element().id()) {
             collect_link_density_prune_ids(root, false, false, &metrics, &mut density_detach);
+            if mode == ExtractionScope::Article {
+                collect_article_recirculation_prune_ids(root, &metrics, &mut density_detach);
+            }
         }
         if !density_detach.is_empty() {
             detach_nodes(doc, density_detach);
@@ -935,6 +1207,197 @@ fn collect_link_density_prune_ids(
 
     for child in node.children() {
         collect_link_density_prune_ids(child, now_protected, now_header, metrics, out);
+    }
+}
+
+const RECIRCULATION_ATTR_PATTERNS: &[&str] = &[
+    "related-articles",
+    "related-stories",
+    "related-posts",
+    "related-episodes",
+    "related-content",
+    "most-popular",
+    "popular-posts",
+    "trending-posts",
+    "recommended-posts",
+    "more-stories",
+    "more-from",
+    "article-recommendations",
+];
+
+fn is_ad_wrapper_element(el: &scraper::node::Element) -> bool {
+    const AD_DATA_ATTRS: &[&str] = &[
+        "data-ad-wrapper",
+        "data-ad-slot",
+        "data-ad-container",
+        "data-ad-unit",
+        "data-ad-region",
+        "data-google-query-id",
+    ];
+    if AD_DATA_ATTRS.iter().any(|attr| el.attr(attr).is_some()) {
+        return true;
+    }
+    el.attr("aria-label")
+        .is_some_and(|label| label.to_ascii_lowercase().contains("advertisement"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CfEmailDecoded {
+    InlineAddress(String),
+    ShareQuery,
+}
+
+fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
+    let hex = raw_hex.trim();
+    if hex.len() < 4 || hex.len() > 2048 || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let key = u8::from_str_radix(&hex[..2], 16).ok()?;
+    let mut bytes = Vec::with_capacity((hex.len() - 2) / 2);
+    let mut i = 2;
+    while i < hex.len() {
+        let b = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+        bytes.push(b ^ key);
+        i += 2;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDecoded> {
+    let raw_hex = if let Some(cf) = el.attr("data-cfemail") {
+        cf
+    } else if el.name() == "a" {
+        let href = el.attr("href")?;
+        let marker = "/cdn-cgi/l/email-protection#";
+        let pos = href.find(marker)?;
+        let rest = &href[pos + marker.len()..];
+        rest.split(['?', '&', ' ', '\t', '\r', '\n']).next()?
+    } else {
+        return None;
+    };
+    let decoded = decode_cf_email_hex(raw_hex)?;
+    if decoded.starts_with('?') || decoded.to_ascii_lowercase().starts_with("mailto:?") {
+        Some(CfEmailDecoded::ShareQuery)
+    } else {
+        Some(CfEmailDecoded::InlineAddress(decoded))
+    }
+}
+
+fn is_cf_email_placeholder(node: NodeRef<'_, Node>) -> bool {
+    let Some(text) = collapsed_node_text(node) else {
+        return true;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower == "[email protected]" || lower == "email protected"
+}
+
+fn has_recirculation_attr(id: Option<&str>, class: Option<&str>) -> bool {
+    let check = |val: &str| {
+        let lower = val.to_ascii_lowercase();
+        RECIRCULATION_ATTR_PATTERNS
+            .iter()
+            .any(|pat| contains_word_prefix(&lower, pat))
+    };
+    id.is_some_and(check) || class.is_some_and(check)
+}
+
+fn is_recirculation_heading_text(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "related stories"
+            | "related articles"
+            | "related posts"
+            | "related episodes"
+            | "most popular"
+            | "popular stories"
+            | "trending now"
+            | "recommended stories"
+            | "recommended for you"
+    ) || (lower.starts_with("more from ") && lower.len() <= 40)
+}
+
+fn leading_recirculation_heading(node: NodeRef<'_, Node>) -> bool {
+    for desc in node.descendants().skip(1) {
+        match desc.value() {
+            Node::Text(t) => {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    return is_recirculation_heading_text(trimmed);
+                }
+            }
+            Node::Element(el) => {
+                if matches!(el.name(), "h2" | "h3" | "h4") {
+                    return collapsed_node_text(desc)
+                        .is_some_and(|text| is_recirculation_heading_text(&text));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn count_recirculation_cards(node: NodeRef<'_, Node>) -> (usize, usize) {
+    let mut article_cards = 0usize;
+    let mut linked_headings = 0usize;
+    for desc in node.descendants().skip(1) {
+        let Node::Element(el) = desc.value() else {
+            continue;
+        };
+        if el.name() == "article" {
+            article_cards += 1;
+        } else if matches!(el.name(), "h2" | "h3" | "h4")
+            && desc
+                .descendants()
+                .any(|d| matches!(d.value(), Node::Element(a) if a.name() == "a" && a.attr("href").is_some()))
+        {
+            linked_headings += 1;
+        }
+    }
+    (article_cards, linked_headings)
+}
+
+fn collect_article_recirculation_prune_ids(
+    node: NodeRef<'_, Node>,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+    out: &mut Vec<NodeId>,
+) {
+    let Node::Element(el) = node.value() else {
+        for child in node.children() {
+            collect_article_recirculation_prune_ids(child, metrics, out);
+        }
+        return;
+    };
+
+    let tag = el.name();
+    if matches!(tag, "div" | "section" | "aside" | "ul") && !has_h1_descendant(node) {
+        if let Some(m) = metrics.get(&node.id()) {
+            if m.code_bytes == 0
+                && (has_recirculation_attr(el.attr("id"), el.attr("class"))
+                    || leading_recirculation_heading(node))
+            {
+                let non_link_prose = m.prose_bytes.saturating_sub(m.link_text_bytes);
+                let link_heavy = m.link_count >= 1
+                    && m.prose_bytes > 0
+                    && m.link_text_bytes * 100 >= m.prose_bytes * 40;
+                let (article_cards, linked_headings) = count_recirculation_cards(node);
+                let card_grid = article_cards >= 2 || linked_headings >= 2;
+                if non_link_prose <= 80 || link_heavy || card_grid {
+                    out.push(node.id());
+                    return;
+                }
+            }
+        }
+    }
+
+    for child in node.children() {
+        collect_article_recirculation_prune_ids(child, metrics, out);
     }
 }
 
@@ -1580,6 +2043,36 @@ fn serialize_pruned_html(
                     }
                 }
                 return;
+            }
+
+            if let Some(cf) = extract_cf_email(el) {
+                match cf {
+                    CfEmailDecoded::ShareQuery => return,
+                    CfEmailDecoded::InlineAddress(addr) => {
+                        if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
+                            push_escaped_text(&addr, out);
+                            return;
+                        }
+                        if tag == "a" {
+                            out.push_str("<a href=\"mailto:");
+                            push_escaped_attr(&addr, out);
+                            out.push_str("\">");
+                            let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+                            for_each_ordered_child(node, tag, |child| {
+                                serialize_pruned_html(
+                                    child,
+                                    child_interactive,
+                                    false,
+                                    rescued,
+                                    math_only_nodes,
+                                    out,
+                                );
+                            });
+                            out.push_str("</a>");
+                            return;
+                        }
+                    }
+                }
             }
 
             if tag == "math" {
@@ -2856,6 +3349,21 @@ fn collect_plain_text(
                     }
                 }
                 return;
+            }
+            if let Some(cf) = extract_cf_email(el) {
+                match cf {
+                    CfEmailDecoded::ShareQuery => return,
+                    CfEmailDecoded::InlineAddress(addr)
+                        if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) =>
+                    {
+                        if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[', '"', '\'']) {
+                            out.push(' ');
+                        }
+                        out.push_str(&addr);
+                        return;
+                    }
+                    CfEmailDecoded::InlineAddress(_) => {}
+                }
             }
             if tag == "math" {
                 if let Some(tex) = find_tex_annotation(node) {

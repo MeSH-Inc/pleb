@@ -99,21 +99,45 @@ pub fn resource_identifier(url: &str) -> String {
     format!("r_{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
 }
 
-const TECHNICAL_VISUAL_CUES: &[&str] = &[
+const TECHNICAL_VISUAL_EXACT_TOKENS: &[&str] = &[
     "diagram",
+    "diagrams",
     "arch",
+    "architecture",
     "flow",
-    "state",
+    "flowchart",
+    "flowcharts",
+    "workflow",
+    "dataflow",
+    "statemachine",
     "chart",
+    "charts",
+    "barchart",
+    "linechart",
+    "piechart",
     "plot",
+    "plots",
+    "scatter",
+    "histogram",
     "graph",
-    "bench",
-    "schema",
-    "topology",
-    "figure",
-    "pipeline",
-    "sequence",
+    "graphs",
     "flamegraph",
+    "flamegraphs",
+    "callgraph",
+    "bench",
+    "benchmark",
+    "benchmarks",
+    "schema",
+    "schemas",
+    "erd",
+    "topology",
+    "topologies",
+    "pipeline",
+    "pipelines",
+    "sequence",
+    "uml",
+    "mermaid",
+    "graphviz",
 ];
 
 static HEAD_META_SEL: LazyLock<Selector> =
@@ -394,12 +418,16 @@ fn maybe_index_image(
     {
         return;
     }
-    let is_diagram =
-        in_figure || large_dims || has_technical_visual_cue(label.as_deref(), resolved_url.path());
+    let mime_hint = infer_image_mime(resolved_url.path());
+    let is_svg = mime_hint.as_deref() == Some("image/svg+xml");
+    let is_diagram = has_technical_visual_cue(label.as_deref(), resolved_url.path())
+        || (is_svg && (in_figure || large_dims));
 
     let (kind, salience) = if is_diagram {
         (ResourceKind::Diagram, ResourceSalience::High)
-    } else if alt_clean.as_ref().is_some_and(|a| a.len() >= 16) {
+    } else if ((in_figure || large_dims) && label.as_ref().is_some_and(|l| l.len() >= 10))
+        || alt_clean.as_ref().is_some_and(|a| a.len() >= 16)
+    {
         (ResourceKind::Image, ResourceSalience::Medium)
     } else {
         return;
@@ -409,7 +437,6 @@ fn maybe_index_image(
         (Some(w), Some(h)) => Some((w, h)),
         _ => None,
     };
-    let mime_hint = infer_image_mime(resolved_url.path());
 
     ctx.push(
         kind,
@@ -554,19 +581,46 @@ fn has_image_noise_class(el: &scraper::node::Element) -> bool {
 }
 
 fn has_technical_visual_cue(label: Option<&str>, path: &str) -> bool {
-    let check = |text: &str| {
+    let check_tokens = |text: &str, is_path: bool| {
         let lower = text.to_ascii_lowercase();
-        if TECHNICAL_VISUAL_CUES.iter().any(|cue| lower.contains(cue)) {
-            return true;
-        }
-        lower
+        let tokens: Vec<&str> = lower
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| {
-                tok == "fig"
-                    || tok.starts_with("fig") && tok[3..].chars().all(|c| c.is_ascii_digit())
-            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if TECHNICAL_VISUAL_EXACT_TOKENS.contains(&tok) {
+                return true;
+            }
+            if tok == "fig"
+                || (tok.starts_with("fig")
+                    && tok.len() > 3
+                    && tok[3..].bytes().all(|b| b.is_ascii_digit()))
+            {
+                return true;
+            }
+            if tok == "figure" {
+                let next_is_num = tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+                if is_path || next_is_num {
+                    return true;
+                }
+            }
+            if tok == "state" {
+                let next_is_tech = tokens.get(idx + 1).is_some_and(|n| {
+                    matches!(
+                        *n,
+                        "machine" | "diagram" | "transition" | "transitions" | "graph" | "flow"
+                    )
+                });
+                if is_path || next_is_tech {
+                    return true;
+                }
+            }
+        }
+        false
     };
-    label.is_some_and(check) || check(path)
+    label.is_some_and(|l| check_tokens(l, false)) || check_tokens(path, true)
 }
 
 pub(crate) fn infer_image_mime(path: &str) -> Option<String> {

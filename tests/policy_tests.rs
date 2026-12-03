@@ -922,3 +922,38 @@ fn hidden_js_challenge_form_classifies_only_low_prose_active_forms() {
         ResponseClassification::Ok
     );
 }
+
+#[test]
+fn hidden_boilerplate_does_not_mask_empty_spa_shell_while_react_streaming_ssr_stays_ok() {
+    let hidden_text = "Hidden modal terms and legal disclosures repeated for length. ".repeat(25);
+    let hidden_only_spa = format!(
+        r#"<!DOCTYPE html><html><head><title>App</title><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><div id="root"></div><div hidden>{hidden_text}</div></body></html>"#
+    );
+    assert!(
+        matches!(
+            classify_response(200, true, &hidden_only_spa),
+            ResponseClassification::JavaScriptShell { .. }
+        ),
+        "hidden-only text must not prevent SPA shell detection"
+    );
+
+    // Inverse 1: real visible prose alongside a hidden drawer remains Ok.
+    let visible_prose =
+        "Detailed engineering architecture explanation for production systems. ".repeat(15);
+    let visible_with_drawer = format!(
+        r#"<!DOCTYPE html><html><head><title>Docs</title><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><main><h1>Docs</h1><p>{visible_prose}</p></main><div hidden>{hidden_text}</div></body></html>"#
+    );
+    assert_eq!(
+        classify_response(200, true, &visible_with_drawer),
+        ResponseClassification::Ok
+    );
+
+    // Inverse 2: React streaming SSR whose hidden S:0 chunk splices into B:0 becomes visible and stays Ok.
+    let react_ssr = format!(
+        r#"<!DOCTYPE html><html><head><title>Post</title><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><main><!--$?--><template id="B:0"></template><div>Loading</div><!--/$--></main><div hidden id="S:0"><article><h1>Post</h1><p>{visible_prose}</p></article></div><script>$RC("B:0","S:0")</script></body></html>"#
+    );
+    assert_eq!(
+        classify_response(200, true, &react_ssr),
+        ResponseClassification::Ok
+    );
+}

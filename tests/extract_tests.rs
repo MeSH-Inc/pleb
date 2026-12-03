@@ -4431,7 +4431,8 @@ fn extract_outline_and_sections_cue_spell_surface_hints_and_handle_headingless_d
     // Above threshold -> cue spelled per surface
     let cli_cue = format_sections_cue(&md, md.len(), Surface::CliFetch).unwrap();
     assert!(cli_cue.starts_with("Sections ("));
-    assert!(cli_cue.contains("Overview | Details"));
+    assert!(cli_cue.contains("Overview ("), "{cli_cue}");
+    assert!(cli_cue.contains("| Details ("), "{cli_cue}");
     assert!(cli_cue.contains("--section <heading>, --focus <query>, or --outline"));
 
     let mcp_cue = format_sections_cue(&md, md.len(), Surface::McpFetch).unwrap();
@@ -4484,7 +4485,8 @@ fn markdown_projections_share_setext_and_atx_heading_boundaries() {
     assert!(!details.contains("Appendix body."));
 
     let cue = format_sections_cue(&markdown, markdown.len(), Surface::CliFetch).unwrap();
-    assert!(cue.contains("3 headings): Details | Appendix"), "{cue}");
+    assert!(cue.contains("3 headings): Details ("), "{cue}");
+    assert!(cue.contains("| Appendix ("), "{cue}");
 }
 
 #[test]
@@ -4553,7 +4555,8 @@ fn truncated_markdown_retains_whole_document_sections_cue() {
         Some(&cue),
         format_sections_cue(&markdown, markdown.len(), Surface::CliExtract).as_ref()
     );
-    assert!(cue.contains("3 headings): Setup | Usage"), "{cue}");
+    assert!(cue.contains("3 headings): Setup ("), "{cue}");
+    assert!(cue.contains("| Usage ("), "{cue}");
 }
 
 #[test]
@@ -5502,4 +5505,210 @@ fn focus_projection_scales_to_a_large_manual_with_an_exact_budget() {
         focus_document(&manual, "quartz recovery", budget, true).0,
         focused
     );
+}
+
+#[test]
+fn react_streaming_ssr_resolves_nested_segments_safely_with_inverse_guards() {
+    let url = Url::parse("https://forum.example.org/posts/1").unwrap();
+    let html = r#"<!doctype html>
+<html>
+<head><title>Nested Stream</title></head>
+<body>
+  <main>
+    <!--$?--><template id="B:5"></template>
+    <div class="skeleton">Skeleton placeholder</div>
+    <!--/$-->
+    <p>Docs note: calling <code>$RC("B:99","S:99")</code> in prose stays literal.</p>
+  </main>
+  <div hidden id="S:5"><template id="P:b"></template><template id="P:c"></template></div>
+  <div hidden id="S:b"><h1>Nested Stream</h1></div>
+  <script>$RS("S:b","P:b")</script>
+  <div hidden id="S:c">
+    <p>Streamed segment body arrived cleanly.</p>
+    <!--$?--><template id="B:e"></template><span>Inner skeleton</span><!--/$-->
+  </div>
+  <script>$RS("S:c","P:c")</script>
+  <script>$RC("B:5","S:5")</script>
+  <div hidden id="S:e"><p>Nested suspense comment rendered.</p></div>
+  <script>$RC("B:e","S:e")</script>
+  <div hidden id="S:cycle"><template id="B:cycle"></template><p>Cyclic</p></div>
+  <script>$RC("B:cycle","S:cycle")</script>
+</body>
+</html>"#;
+
+    let doc = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            scope: ExtractionScope::Article,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(doc
+        .content
+        .contains("Streamed segment body arrived cleanly."));
+    assert!(doc.content.contains("Nested suspense comment rendered."));
+    assert!(doc.content.contains(r#"$RC("B:99","S:99")"#));
+    assert!(!doc.content.contains("Skeleton placeholder"));
+    assert!(!doc.content.contains("Inner skeleton"));
+    assert!(!doc.content.contains("Cyclic"));
+}
+
+#[test]
+fn cloudflare_email_decoding_restores_addresses_and_drops_share_queries_across_formats() {
+    let url = Url::parse("https://news.example.com/post").unwrap();
+    let html = r#"<!doctype html><html><head><title>CF Email</title></head><body><main><article>
+        <h1>CF Email</h1>
+        <p>Account <a href="/cdn-cgi/l/email-protection" class="__cf_email__" data-cfemail="c6a0afa7b28680929ee8a5a9ab">[email&#160;protected]</a> failed to reconcile.</p>
+        <p>Write <a href="/cdn-cgi/l/email-protection#c6a0afa7b28680929ee8a5a9ab">accounting support</a> for logs.</p>
+        <p><a href="/cdn-cgi/l/email-protection#2a15595f48404f495e176243">Share by email</a></p>
+        <p>Bad hex stays intact: <span data-cfemail="zz">fallback text</span>.</p>
+    </article></main></body></html>"#;
+
+    let md = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            format: OutputFormat::Markdown,
+            scope: ExtractionScope::Article,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        md.content
+            .contains("Account fiat@FTX.com failed to reconcile."),
+        "{}",
+        md.content
+    );
+    assert!(
+        md.content
+            .contains("[accounting support](mailto:fiat@FTX.com)"),
+        "{}",
+        md.content
+    );
+    assert!(!md.content.contains("Share by email"), "{}", md.content);
+    assert!(!md.content.contains("email-protection"), "{}", md.content);
+    assert!(md.content.contains("fallback text"), "{}", md.content);
+
+    let txt = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            scope: ExtractionScope::Article,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        txt.content
+            .contains("Account fiat@FTX.com failed to reconcile."),
+        "{}",
+        txt.content
+    );
+    assert!(!txt.content.contains("Share by email"), "{}", txt.content);
+}
+
+#[test]
+fn sections_cue_shows_sizes_word_wraps_and_supports_numeric_selectors_and_focus_skips_toc() {
+    use pleb::arguments::Surface;
+    use pleb::extract::focus::focus_document;
+    use pleb::extract::{format_sections_cue, SECTIONS_CUE_MIN_BYTES};
+
+    let long_heading = "Effective Altruist Leaders Were Warned Repeatedly About Risk Governance Controls Years Earlier";
+    let body = "Substantive governance analysis paragraph covering ledger controls. ".repeat(200);
+    let md = format!("# {long_heading}\n\n{body}\n\n## Audit Trail\n\nAudit details.\n\n## Final Settlement\n\nSettlement details.");
+    assert!(md.len() >= SECTIONS_CUE_MIN_BYTES);
+
+    let cue = format_sections_cue(&md, md.len(), Surface::CliFetch).unwrap();
+    assert!(cue.contains("Audit Trail ("), "{cue}");
+    assert!(cue.contains("Final Settlement ("), "{cue}");
+
+    // Word-boundary ellipsis when a single long heading exceeds label cap
+    let two_long = format!("## {long_heading}\n\n{body}\n\n## Second Section\n\nBody.");
+    let long_cue = format_sections_cue(&two_long, two_long.len(), Surface::CliFetch).unwrap();
+    assert!(long_cue.contains('…'), "{long_cue}");
+    assert!(!long_cue.contains("Earlier"), "{long_cue}");
+
+    // 1-based `#N` numeric selector selects section N cleanly while exact heading text wins
+    let url = Url::parse("https://example.org/doc.md").unwrap();
+    let by_index = extract_document(
+        &md,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions {
+            sections: vec!["#3".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(by_index.content.contains("## Final Settlement"));
+    assert!(!by_index.content.contains("## Audit Trail"));
+
+    // `--focus` drops a large link-heavy TOC under H1 while keeping the H1 title and matching section
+    let mut toc_lines = String::new();
+    for i in 1..=25 {
+        toc_lines.push_str(&format!(
+            "- [Chapter {i}: Table of contents item](#chapter-{i})\n"
+        ));
+    }
+    let filler = "Unrelated background discussion about routine podcast logistics. ".repeat(60);
+    let with_toc = format!(
+        "# Long Interview Transcript\n\n{toc_lines}\n## Early Career\n\n{filler}\n\n## Disagreements with Founder\n\nDirect explanation of our key governance disagreements and risk appetite."
+    );
+    let (focused, truncated) = focus_document(
+        &with_toc,
+        "governance disagreements risk appetite",
+        1_000,
+        true,
+    );
+    assert!(truncated);
+    assert!(focused.contains("# Long Interview Transcript"), "{focused}");
+    assert!(
+        focused.contains("## Disagreements with Founder"),
+        "{focused}"
+    );
+    assert!(
+        !focused.contains("Chapter 1: Table of contents item"),
+        "{focused}"
+    );
+}
+
+#[test]
+fn resource_salience_distinguishes_editorial_photos_from_technical_diagrams() {
+    use pleb::extract::{ResourceKind, ResourceSalience};
+
+    let url = Url::parse("https://news.example.com/story").unwrap();
+    let html = r#"<!doctype html><html><body><main><article>
+        <h1>Court Hearing Update</h1>
+        <figure><img src="/img/crest.png" alt=""></figure>
+        <figure>
+            <img src="/img/courthouse.jpg" width="1200" height="800" alt="Defendant exits building">
+            <figcaption>Photograph: Staff — Alameda Research statement in United States court</figcaption>
+        </figure>
+        <figure>
+            <img src="/img/ledger-flow.svg" width="800" height="400" alt="Ledger flow">
+            <figcaption>Ledger flow</figcaption>
+        </figure>
+    </article></main></body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert_eq!(doc.resources.len(), 2, "{:#?}", doc.resources);
+    assert_eq!(
+        doc.resources[0].url,
+        "https://news.example.com/img/courthouse.jpg"
+    );
+    assert_eq!(doc.resources[0].kind, ResourceKind::Image);
+    assert_eq!(doc.resources[0].salience, ResourceSalience::Medium);
+    assert_eq!(
+        doc.resources[1].url,
+        "https://news.example.com/img/ledger-flow.svg"
+    );
+    assert_eq!(doc.resources[1].kind, ResourceKind::Diagram);
+    assert_eq!(doc.resources[1].salience, ResourceSalience::High);
 }

@@ -3135,7 +3135,8 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
     let full_err = String::from_utf8_lossy(&full.stderr);
     assert!(
         full_err.contains("Sections (")
-            && full_err.contains("Overview | Compatibility Matrix")
+            && full_err.contains("Overview (")
+            && full_err.contains("| Compatibility Matrix (")
             && full_err.contains("--outline"),
         "expected Sections cue on stderr, got:\n{full_err}"
     );

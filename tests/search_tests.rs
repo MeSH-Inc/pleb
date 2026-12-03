@@ -383,6 +383,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
                 title: "Example".to_string(),
                 url: "https://example.com".to_string(),
                 snippet: "A sample result".to_string(),
+                published_date: Some("2024-05-22".to_string()),
                 extra_snippets: vec!["More context".to_string()],
                 alternate_urls: vec!["https://mirror.example/example".to_string()],
             },
@@ -390,6 +391,7 @@ fn search_query_normalization_freshness_urls_and_formatting() {
                 title: "Two".to_string(),
                 url: "https://two.example".to_string(),
                 snippet: "Second".to_string(),
+                published_date: None,
                 extra_snippets: vec![],
                 alternate_urls: vec![],
             },
@@ -400,7 +402,8 @@ fn search_query_normalization_freshness_urls_and_formatting() {
         fallback_from: vec!["brave"],
     };
     let formatted = format_results(&populated);
-    assert!(formatted.contains("1. [Example](https://example.com)"));
+    assert!(formatted.contains("1. [Example](https://example.com) (2024-05-22)"));
+    assert!(formatted.contains("2. [Two](https://two.example)\n"));
     assert!(formatted.contains("A sample result"));
     assert!(formatted.contains("> More context"));
     assert!(formatted.contains("Also at: https://mirror.example/example"));
@@ -1397,6 +1400,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "PostgreSQL and MySQL compatibility matrix | SurrealDB Docs".to_string(),
             url: "https://surrealdb.com/docs/reference/protocols/sql-compatibility".to_string(),
             snippet: "The PostgreSQL dialect accepts the column type, the distance operators and the hnsw indexes of the pgvector extension.".to_string(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1405,6 +1409,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "PostgreSQL and MySQL compatibility matrix | REST API | Database".to_string(),
             url: "https://surrealdb.com/docs/reference/rest-api/sql-compatibility".to_string(),
             snippet: "The PostgreSQL dialect accepts the column type, the distance operators and the hnsw indexes of the pgvector extension.".to_string(),
+            published_date: Some("2025-04-10".to_string()),
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1413,6 +1418,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "PostgreSQL and MySQL compatibility matrix".to_string(),
             url: "https://surrealdb.com/docs/reference/protocols/sql-compatibility?utm_source=test".to_string(),
             snippet: "Short".to_string(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1421,6 +1427,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "How to use Surrealism to build your own SurrealDB extensions | SurrealDB".to_string(),
             url: "https://surrealdb.com/blog/how-to-use-surrealism".to_string(),
             snippet: "Being able to add functions just like that means that new functionality can be added today to your existing SurrealDB version with two DEFINE statements.".to_string(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1428,6 +1435,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "How to use Surrealism to build your own custom SurrealDB extensions - DEV Community".to_string(),
             url: "https://dev.to/surrealdb/how-to-use-surrealism-1dj8".to_string(),
             snippet: "Being able to add functions just like that means that new functionality can be added today to your existing SurrealDB version with two DEFINE statements.".to_string(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1436,6 +1444,7 @@ fn deduplicate_search_results_collapses_url_aliases_and_cross_posts_without_fals
             title: "Postgres wire protocol | SurrealDB Docs".to_string(),
             url: "https://surrealdb.com/docs/reference/protocols/postgres-protocol".to_string(),
             snippet: "Connect with standard Postgres clients and drivers over wire protocol v3.".to_string(),
+            published_date: None,
             extra_snippets: vec![],
             alternate_urls: vec![],
         },
@@ -1473,6 +1482,7 @@ fn search_deduplication_preserves_reference_siblings_and_primary_evidence() {
         title: title.into(),
         url: format!("https://docs.example/{path}"),
         snippet,
+        published_date: None,
         extra_snippets: vec![extra.into()],
         alternate_urls: vec![],
     };
@@ -1820,4 +1830,53 @@ async fn brave_search_suppresses_unrequested_extra_snippets_and_tracks_fallback_
     );
 
     brave_srv.abort();
+}
+
+#[test]
+fn search_providers_extract_and_normalize_published_dates() {
+    let brave_json = r#"{
+        "web": {
+            "results": [
+                {"title": "ISO Result", "url": "https://example.com/a", "description": "desc", "page_age": "2024-05-22T14:30:00", "age": "May 22, 2024"},
+                {"title": "Relative Fallback", "url": "https://example.com/b", "description": "desc", "age": "3 days ago"}
+            ]
+        }
+    }"#;
+    let brave = parse_brave_json(brave_json, 5, false).unwrap();
+    assert_eq!(brave[0].published_date.as_deref(), Some("2024-05-22"));
+    assert_eq!(brave[1].published_date.as_deref(), Some("3 days ago"));
+
+    let tavily_json = r#"{
+        "results": [
+            {"title": "Tavily Hit", "url": "https://example.com/t", "content": "text", "published_date": "2026-06-12T00:00:00Z"}
+        ]
+    }"#;
+    let tavily = parse_tavily_json(tavily_json, 5, false).unwrap();
+    assert_eq!(tavily[0].published_date.as_deref(), Some("2026-06-12"));
+
+    // Dedup merges ISO published_date onto alias winner that lacked one
+    let (deduped, _) = deduplicate_search_results(
+        vec![
+            SearchResult {
+                title: "Same Story | Site A".into(),
+                url: "https://a.example/story".into(),
+                snippet: "A long verbatim shared summary sentence that ensures the deduplicator merges these two aliases cleanly together.".into(),
+                published_date: Some("2 days ago".into()),
+                extra_snippets: vec![],
+                alternate_urls: vec![],
+            },
+            SearchResult {
+                title: "Same Story | Site B".into(),
+                url: "https://b.example/story".into(),
+                snippet: "A long verbatim shared summary sentence that ensures the deduplicator merges these two aliases cleanly together.".into(),
+                published_date: Some("2026-12-01".into()),
+                extra_snippets: vec![],
+                alternate_urls: vec![],
+            },
+        ],
+        5,
+        false,
+    );
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(deduped[0].published_date.as_deref(), Some("2026-12-01"));
 }

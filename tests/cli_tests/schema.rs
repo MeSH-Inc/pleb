@@ -770,6 +770,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             title: "Manual".into(),
             url: URL.into(),
             snippet: "Manual".into(),
+            published_date: Some("2026-06-12".into()),
             extra_snippets: vec!["Reference".into()],
             alternate_urls: vec![FINAL_URL.into()],
         }],

@@ -1,0 +1,35 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://forum.example.org/posts/abc/reflections","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Personal reflections on governance","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["The audit confirmed that all reserve accounts were reconciled across both entities","On talking publicly","Following legal advice delayed the public postmortem"],"forbidden_substrings":["Loading article skeleton","Loading comments skeleton","$RC("],"minimum_output_bytes":160,"maximum_output_bytes":2000,"expected_structure":{"minimum_headings":2}},{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["The audit confirmed that all reserve accounts were reconciled across both entities","Following legal advice delayed the public postmortem"],"forbidden_substrings":["Loading article skeleton","Loading comments skeleton"],"minimum_output_bytes":160,"maximum_output_bytes":2400,"expected_structure":{"minimum_headings":2}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Personal reflections on governance</title></head>
+<body>
+  <header><nav><a href="/">Forum Home</a><a href="/topics">Topics</a></nav></header>
+  <main class="grow bg-background">
+    <div data-component="PostsPage">
+      <!--$?--><template id="B:5"></template>
+      <div class="skeleton">Loading article skeleton</div>
+      <!--/$-->
+      <section class="comments-shell">
+        <h2>Comments</h2>
+        <!--$?--><template id="B:6"></template>
+        <div class="skeleton">Loading comments skeleton</div>
+        <!--/$-->
+      </section>
+    </div>
+  </main>
+  <div hidden id="S:5">
+    <article>
+      <h1>Personal reflections on governance</h1>
+      <p>The audit confirmed that all reserve accounts were reconciled across both entities before the final settlement.</p>
+    </article>
+  </div>
+  <script>$RC("B:5","S:5")</script>
+  <div hidden id="S:6">
+    <article id="c1" data-depth="0">
+      <h3>On talking publicly</h3>
+      <p>Following legal advice delayed the public postmortem, which left community members waiting for concrete answers.</p>
+    </article>
+  </div>
+  <script>$RC("B:6","S:6")</script>
+</body>
+</html>

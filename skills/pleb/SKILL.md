@@ -183,7 +183,7 @@ Key `--json` / `--jsonl` outputs:
 - **`UiGateDescriptor`**: `{ identifier, kind (tablist|disclosure|pagination|modal_overlay|visual_canvas), presence (in_dom|unmounted|mixed|opaque), section_heading?, in_dom_labels?, unmounted_labels?, gated_count, capped?, active_label?, untrusted_content }`.
 - **`BatchItemResult`**: untagged on `ok` (`true` -> `FetchOutput` fields with `content?`; `false` -> `{ url, ok, error, kind, block_reason?, exit_code }`).
 - **`StagedAssetOutput`**: `{ url, final_url, status_code, content_type, byte_count, staged_path, timing_ms }`.
-- **`SearchResponse`**: `{ provider, providers_used?, results: [{ title, url, snippet, extra_snippets?, alternate_urls? }], timing_ms?, paced_ms?, collapsed_duplicates?, fallback_from? }`.
+- **`SearchResponse`**: `{ provider, providers_used?, results: [{ title, url, snippet, published_date?, extra_snippets?, alternate_urls? }], timing_ms?, paced_ms?, collapsed_duplicates?, fallback_from? }`.
 - **Error envelope on `stderr` (`--json` / `--jsonl`)**: `{"error":"...","kind":"...","block_reason":"...","exit_code":N}` (`block_reason` included on blocks/challenges: `cloudflare_challenge`, `bot_challenge`, `edge_waf_block`, `origin_forbidden`, `login_wall`, `cookie_wall`, `rate_limited`; `kind`: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_disallowed`, `blocked`, `challenge`, `http_error`, `unsupported_content_type`, `cef_unavailable`, `cdp_unavailable`, `timeout`, `response_too_large`, `transport`, `search_error`, `auth_error`, `crawl_error`, `map_error`, `daemon_error`, `session_error`, `status_error`, `skill_error`, `mcp_error`, `setup_error`, `hook_error`, `io_error`).
 
 ---

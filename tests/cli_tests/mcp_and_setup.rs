@@ -700,7 +700,8 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         let (header, body) = text.split_once("\n\n").unwrap();
         assert!(body.len() <= 2000 && !body.contains("## Architecture"));
-        assert!(header.contains("Architecture | Examples"), "{header}");
+        assert!(header.contains("Architecture ("), "{header}");
+        assert!(header.contains("| Examples ("), "{header}");
         assert!(header.contains("sections=[\"<heading>\"]"), "{header}");
 
         assert!(
