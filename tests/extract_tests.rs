@@ -5915,6 +5915,27 @@ fn empty_spacer_tables_discourse_separators_print_disclaimers_and_boolean_cell_s
     assert!(!compacted.contains("------"), "{compacted}");
     assert!(compacted.contains("| - |  | 0 |"), "{compacted}");
     assert!(!compacted.contains("|  |  |"), "{compacted}");
+
+    // SEC EDGAR filings embed all-empty spacer rows and trailing/interior padding columns inside
+    // non-empty tables; compact_markdown strips blank spacer rows and empty padding columns while
+    // preserving column alignment for remaining data cells.
+    let sec_edgar_md = "\
+|  |  |  |  |  |  |  |  |  |\n\
+| Title of each class |  | Trading symbol(s) |  | Name of exchange |  |  |  |  |\n\
+|  |  |  |  |  |  |  |  |  |\n\
+| Common Stock |  | AAPL |  | Nasdaq |  |  |  |  |\n\
+|  |  |  |  | Notes due 2029 |  |  |  |  |";
+    let sec_compacted = compact_markdown(sec_edgar_md);
+    assert!(
+        !sec_compacted.contains("|  |  |  |"),
+        "spacer rows and padding columns must be stripped:\n{sec_compacted}"
+    );
+    assert_eq!(
+        sec_compacted,
+        "| Title of each class | Trading symbol(s) | Name of exchange |\n\
+         | Common Stock | AAPL | Nasdaq |\n\
+         |  |  | Notes due 2029 |"
+    );
 }
 
 #[test]

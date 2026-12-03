@@ -496,15 +496,21 @@ pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)
 /// - Collapse 3+ consecutive newlines down to 2 (one blank line)
 /// - Collapse duplicate horizontal rules, trim leading/trailing ones, and dedup adjacent `![](u)` icons
 /// - Trim trailing horizontal whitespace per line
+struct CompactTableRow {
+    cells: Vec<String>,
+    is_sep: bool,
+    all_empty: bool,
+}
+
 pub fn compact_markdown(md: &str) -> String {
     let mut out_lines: Vec<String> = Vec::new();
-    let mut pending_table: Vec<(String, bool, bool)> = Vec::new();
+    let mut pending_table: Vec<CompactTableRow> = Vec::new();
     let mut fence = FenceTracker::default();
     let mut blank_run = 0usize;
     let mut last_was_hr = false;
     let mut last_heading: Option<String> = None;
 
-    let flush_table = |pending: &mut Vec<(String, bool, bool)>,
+    let flush_table = |pending: &mut Vec<CompactTableRow>,
                        out: &mut Vec<String>,
                        blank_run: &mut usize,
                        last_was_hr: &mut bool,
@@ -512,9 +518,8 @@ pub fn compact_markdown(md: &str) -> String {
         if pending.is_empty() {
             return;
         }
-        let has_data_row = pending.iter().any(|(_, is_sep, _)| !*is_sep);
-        let all_data_empty =
-            has_data_row && pending.iter().all(|(_, is_sep, empty)| *is_sep || *empty);
+        let has_data_row = pending.iter().any(|r| !r.is_sep);
+        let all_data_empty = has_data_row && pending.iter().all(|r| r.is_sep || r.all_empty);
         if all_data_empty {
             pending.clear();
             if out.last().is_some_and(String::is_empty) {
@@ -522,8 +527,71 @@ pub fn compact_markdown(md: &str) -> String {
             }
             return;
         }
-        for (row, _, _) in pending.drain(..) {
-            out.push(row);
+
+        // Drop all-empty spacer rows inside tables, except row 0 when row 1 is a GFM separator.
+        let keep_row0_for_sep = pending.get(1).is_some_and(|r| r.is_sep);
+        let mut kept_rows: Vec<CompactTableRow> = pending
+            .drain(..)
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                (row.is_sep || !row.all_empty || (idx == 0 && keep_row0_for_sep)).then_some(row)
+            })
+            .collect();
+        if kept_rows.is_empty() {
+            if out.last().is_some_and(String::is_empty) {
+                *blank_run = 1;
+            }
+            return;
+        }
+
+        // Prune all-empty padding columns (trailing empty columns, or any all-empty columns in
+        // tables with 2+ all-empty columns such as SEC EDGAR financial layout grids).
+        let col_count = kept_rows[0].cells.len();
+        let keep_cols: Option<Vec<bool>> = if has_data_row
+            && col_count >= 2
+            && kept_rows.iter().all(|r| r.cells.len() == col_count)
+        {
+            let col_empty: Vec<bool> = (0..col_count)
+                .map(|c| {
+                    kept_rows
+                        .iter()
+                        .filter(|r| !r.is_sep)
+                        .all(|r| r.cells[c].is_empty())
+                })
+                .collect();
+            let empty_count = col_empty.iter().filter(|&&e| e).count();
+            let last_non_empty = col_empty.iter().rposition(|&e| !e);
+            if empty_count > 0 {
+                let mask: Vec<bool> = (0..col_count)
+                    .map(|c| {
+                        if !col_empty[c] {
+                            true
+                        } else if empty_count >= 2 {
+                            false
+                        } else {
+                            !last_non_empty.is_some_and(|last| c > last)
+                        }
+                    })
+                    .collect();
+                (mask.iter().any(|&k| k) && mask.iter().any(|&k| !k)).then_some(mask)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        for row in kept_rows.drain(..) {
+            let mut line = String::from("|");
+            for (idx, cell) in row.cells.iter().enumerate() {
+                if keep_cols.as_ref().is_some_and(|mask| !mask[idx]) {
+                    continue;
+                }
+                line.push(' ');
+                line.push_str(cell);
+                line.push_str(" |");
+            }
+            out.push(line);
         }
         *last_was_hr = false;
         *blank_run = 0;
@@ -703,7 +771,7 @@ fn dedup_adjacent_empty_alt_images(line: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn compact_table_row(line: &str, expect_separator: bool) -> Option<(String, bool, bool)> {
+fn compact_table_row(line: &str, expect_separator: bool) -> Option<CompactTableRow> {
     let trimmed = line.trim();
     if !(trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2) {
         return None;
@@ -711,31 +779,34 @@ fn compact_table_row(line: &str, expect_separator: bool) -> Option<(String, bool
 
     // Split interior between outer pipes without breaking escaped `\|`.
     let inner = &trimmed[1..trimmed.len() - 1];
-    let cells = split_table_cells(inner);
-    if cells.is_empty() {
+    let raw_cells = split_table_cells(inner);
+    if raw_cells.is_empty() {
         return None;
     }
 
-    let is_sep = cells.iter().all(|c| is_separator_cell(c))
-        || (cells
+    let is_sep = raw_cells.iter().all(|c| is_separator_cell(c))
+        || (raw_cells
             .iter()
             .all(|c| c.trim().is_empty() || is_separator_cell(c))
-            && ((expect_separator && cells.iter().any(|c| is_separator_cell(c)))
-                || cells.iter().any(|c| is_multi_dash_separator_cell(c))));
-    let all_empty = cells.iter().all(|c| c.trim().is_empty());
-    let mut out = String::with_capacity(trimmed.len() / 2 + 4);
-    out.push('|');
-    for cell in cells {
-        let cell_trimmed = cell.trim();
-        out.push(' ');
-        if is_sep {
-            out.push_str(compact_separator_cell(cell_trimmed));
-        } else {
-            out.push_str(&collapse_spaces(cell_trimmed));
-        }
-        out.push_str(" |");
-    }
-    Some((out, is_sep, all_empty))
+            && ((expect_separator && raw_cells.iter().any(|c| is_separator_cell(c)))
+                || raw_cells.iter().any(|c| is_multi_dash_separator_cell(c))));
+    let all_empty = raw_cells.iter().all(|c| c.trim().is_empty());
+    let cells = raw_cells
+        .into_iter()
+        .map(|cell| {
+            let cell_trimmed = cell.trim();
+            if is_sep {
+                compact_separator_cell(cell_trimmed).to_string()
+            } else {
+                collapse_spaces(cell_trimmed)
+            }
+        })
+        .collect();
+    Some(CompactTableRow {
+        cells,
+        is_sep,
+        all_empty,
+    })
 }
 
 fn split_table_cells(inner: &str) -> Vec<&str> {
