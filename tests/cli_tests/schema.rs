@@ -1054,7 +1054,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert!(bytes <= 8730, "tools/list response grew to {bytes} bytes");
+                assert!(bytes <= 8734, "tools/list response grew to {bytes} bytes");
             }
             eprintln!(
                 "tools/list response with {}-byte ID: {bytes} bytes",

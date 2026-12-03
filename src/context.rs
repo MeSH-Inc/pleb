@@ -184,11 +184,27 @@ pub fn default_state_dir() -> PathBuf {
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     crate::anchored_file::ensure_private_directory_fd(path).map_err(|error| {
         anyhow::anyhow!(
-            "cannot use {} as a private directory (requires current ownership and no leaf symlink): {error}",
-            path.display()
+            "cannot use {} as a private directory (requires current ownership and no leaf symlink): {error}{}",
+            path.display(),
+            unwritable_state_hint(&error)
         )
     })?;
     Ok(())
+}
+
+/// Explains a permission refusal on pleb state, which inside an agent sandbox means the CLI
+/// cannot reach `~/.pleb` or the Keychain at all.
+fn unwritable_state_hint(error: &std::io::Error) -> &'static str {
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::EACCES | libc::EROFS)
+    ) {
+        return "; this process cannot write pleb state (inside an agent sandbox, use the pleb MCP tools, \
+                or set PLEB_HOME to a writable directory and pass credentials with PLEB_CREDENTIALS)";
+    }
+    let _ = error;
+    ""
 }
 
 pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
@@ -203,7 +219,16 @@ pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> 
         use std::os::unix::fs::OpenOptionsExt;
         lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let lock_file = lock_opts.open(lock_path)?;
+    let lock_file = lock_opts.open(lock_path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot open lock file {}: {error}{}",
+                lock_path.display(),
+                unwritable_state_hint(&error)
+            ),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

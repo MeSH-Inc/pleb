@@ -277,6 +277,8 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     .unwrap();
     assert_eq!(st["cronet_enabled"], cfg!(feature = "cronet"));
     assert_eq!(st["cef_renderer"]["expected_protocol"], "v6-meta");
+    assert!(st["search_providers"]["brave"]["configured"].is_boolean());
+    assert!(st["agent_identity"]["web_bot_auth_enabled"].is_boolean());
 
     // 6b. MCP resource cue uses MCP arg names, manifest appends table, and stage_resources stages locally.
     let diag_default = send_rpc(

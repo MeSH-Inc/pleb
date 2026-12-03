@@ -424,7 +424,14 @@ async fn call_tool(
         ToolCall::Search(plan) => call_search(ctx, budget, plan).await,
         ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
-        ToolCall::Status => format_mcp_status(budget, build_mcp_status(ctx)),
+        ToolCall::Status => match build_mcp_status(ctx) {
+            Ok(status) => format_mcp_status(budget, status),
+            Err(err) => Ok(tool_error(json!({
+                "error": format!("{err:#}"),
+                "kind": "status_error",
+                "exit_code": 1,
+            }))),
+        },
         ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
             .await
             .unwrap_or_else(|error| evidence_tool_error(budget, &error))),
@@ -2109,13 +2116,29 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
     if let Some(pretty) = budget.fitting(budget.success(text, || status.clone())) {
         return Ok(pretty);
     }
+    let configured_providers = status["search_providers"]
+        .as_object()
+        .map(|providers| {
+            providers
+                .iter()
+                .filter(|(_, provider)| provider["configured"] == true)
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
     let summary = format!(
-        "Cronet enabled: {} | CEF: {} | CDP configured: {}",
+        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {}",
         status["cronet_enabled"],
         status["cef_renderer"]["status"]
             .as_str()
             .unwrap_or_default(),
         status["cdp_renderer"]["configured"],
+        if configured_providers.is_empty() {
+            "none (duckduckgo fallback)"
+        } else {
+            configured_providers.as_str()
+        },
     );
     budget.require_fit(budget.success(summary, || status))
 }
@@ -2934,7 +2957,12 @@ fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
     fit_evidence(budget, message.len(), &mut candidate).expect("bounded evidence error envelope")
 }
 
-fn build_mcp_status(ctx: &RuntimeContext) -> Value {
+fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
+    let state_dir = &ctx.config.state_dir;
+    let credentials = crate::auth::resolve_all_provider_results(state_dir)?;
+    let search_providers = search::search_provider_statuses_from_results(state_dir, &credentials)?;
+    let agent_identity =
+        crate::auth::agent_identity_status_from_results(&credentials, ctx.config.no_web_bot_auth);
     let cef_renderer = cef::probe_renderer_with_override(
         &ctx.config.state_dir,
         ctx.config.cef_renderer_executable.as_deref(),
@@ -2944,7 +2972,7 @@ fn build_mcp_status(ctx: &RuntimeContext) -> Value {
     let cdp_url = ctx
         .configured_cdp_url()
         .map(|u| crate::transport::cdp::sanitize_cdp_url_for_display(&u));
-    json!({
+    Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "cronet_enabled": cfg!(feature = "cronet"),
         "cef_renderer": cef_renderer,
@@ -2953,9 +2981,11 @@ fn build_mcp_status(ctx: &RuntimeContext) -> Value {
             "url": cdp_url,
             "prefer_cdp": ctx.config.prefer_cdp,
         },
-        "state_dir": ctx.config.state_dir.display().to_string(),
-        "page_cache": crate::policy::page_cache::page_cache_stats(&ctx.config.state_dir),
-    })
+        "state_dir": state_dir.display().to_string(),
+        "page_cache": crate::policy::page_cache::page_cache_stats(state_dir),
+        "search_providers": search_providers,
+        "agent_identity": agent_identity,
+    }))
 }
 
 fn tool_ok(text: String) -> Value {

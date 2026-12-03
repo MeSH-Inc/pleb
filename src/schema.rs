@@ -280,7 +280,7 @@ fn typed_input(operation: SchemaOperation) -> &'static Value {
             Map => catalog_input_schema::<MapToolArguments>(),
             Evidence => catalog_input_schema::<EvidenceToolArguments>(),
             Status => json!({
-                "description": "Report renderer and cache status.",
+                "description": "Report runtime and credential status.",
                 "type": "object",
                 "properties": {}
             }),
@@ -604,14 +604,14 @@ fn output_definitions() -> Value {
         "cef_renderer": reference("RendererStatus"), "page_cache": reference("PageCacheStats"),
         "cdp_renderer": reference("CdpStatus"),
     });
-    let mcp_status_required = status_required.clone();
-    status_required["cdp_renderer"] = reference("CliCdpStatus");
-    status_required["daemon"] = reference("DaemonStatus");
     status_required["search_providers"] = json!({
         "type": "object",
         "additionalProperties": reference("SearchProviderStatus"),
     });
     status_required["agent_identity"] = reference("AgentIdentityStatus");
+    let mcp_status_required = status_required.clone();
+    status_required["cdp_renderer"] = reference("CliCdpStatus");
+    status_required["daemon"] = reference("DaemonStatus");
     let cdp_required =
         json!({"configured": boolean, "url": nullable_string, "prefer_cdp": boolean});
     let mut cli_cdp_required = cdp_required.clone();
