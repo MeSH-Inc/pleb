@@ -644,6 +644,8 @@ fn resolve_all_credentials(
 
 /// Where a search credential comes from and what `auto` routing uses it for.
 pub struct ProviderGuide {
+    /// Names the action at `obtain_url`: getting an API key, or setting up an instance.
+    pub obtain_label: &'static str,
     pub obtain_url: &'static str,
     pub role: &'static str,
 }
@@ -672,7 +674,16 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
         ),
         _ => return None,
     };
-    Some(ProviderGuide { obtain_url, role })
+    let obtain_label = if matches!(provider, CredentialProvider::Searxng) {
+        "Set up an instance"
+    } else {
+        "Get a key"
+    };
+    Some(ProviderGuide {
+        obtain_label,
+        obtain_url,
+        role,
+    })
 }
 
 /// Sends one single-result query through `provider` with its resolved credential and returns

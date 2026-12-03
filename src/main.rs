@@ -1793,9 +1793,10 @@ async fn run_auth_setup(config: RuntimeConfig, json: bool) -> Result<ExitCode, C
     for &provider in CredentialProvider::SEARCH_PROVIDERS {
         let guide = search::provider_guide(provider).expect("search providers have a guide");
         eprintln!(
-            "\n{}: {}\n  Get a key: {}",
+            "\n{}: {}\n  {}: {}",
             provider.as_str(),
             guide.role,
+            guide.obtain_label,
             guide.obtain_url
         );
         if let Some(existing) = configured.get(&provider) {
