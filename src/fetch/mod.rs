@@ -425,6 +425,10 @@ pub struct FetchOutput {
     pub status_code: u16,
     pub content_type: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
     pub content: String,
     pub content_bytes: usize,
     pub strategy: String,
@@ -481,6 +485,8 @@ impl FetchOutput {
             status_code,
             content_type,
             title: document.title,
+            author: document.author,
+            published_date: document.published_date,
             content_bytes: document.content.len(),
             content: document.content,
             strategy,
@@ -511,6 +517,10 @@ pub struct FetchMetadataOutput<'a> {
     status_code: u16,
     content_type: Option<&'a str>,
     title: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published_date: Option<&'a str>,
     strategy: &'a str,
     content_outcome: ContentOutcome,
     acquired_sha256: &'a str,
@@ -543,6 +553,8 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             status_code: res.status_code,
             content_type: res.content_type.as_deref(),
             title: res.title.as_deref(),
+            author: res.author.as_deref(),
+            published_date: res.published_date.as_deref(),
             strategy: &res.strategy,
             content_outcome: res.content_outcome,
             acquired_sha256: &res.acquired_sha256,

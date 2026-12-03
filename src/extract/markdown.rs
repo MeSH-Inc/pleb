@@ -35,6 +35,41 @@ pub fn html_to_compact_markdown(
     });
 
     builder = builder.add_handler(
+        vec!["pleb-note"],
+        |handlers: &dyn Handlers, element: Element| {
+            let mark = element
+                .attrs
+                .iter()
+                .find(|a| a.name.local.as_ref() == "data-mark")
+                .map(|a| a.value.trim())
+                .filter(|s| !s.is_empty());
+            let inner = handlers.walk_children(element.node).content;
+            let body = inner.trim();
+            if body.is_empty() {
+                return Some(String::new().into());
+            }
+            let rendered = match mark {
+                Some(m) => format!("[{m}: {body}]"),
+                None => format!("[{body}]"),
+            };
+            Some(rendered.into())
+        },
+    );
+
+    builder = builder.add_handler(
+        vec!["pleb-depth"],
+        |_handlers: &dyn Handlers, element: Element| {
+            let depth = element
+                .attrs
+                .iter()
+                .find(|a| a.name.local.as_ref() == "data-depth")
+                .and_then(|a| a.value.trim().parse::<u8>().ok())
+                .filter(|&d| (1..=16).contains(&d))?;
+            Some(format!("\n\n[Reply depth {depth}]\n\n").into())
+        },
+    );
+
+    builder = builder.add_handler(
         vec!["math"],
         |_handlers: &dyn Handlers, element: Element| {
             let mut tex: Option<&str> = None;
@@ -80,6 +115,11 @@ pub fn html_to_compact_markdown(
             let Some(raw_href) = href else {
                 return Some(inner.into());
             };
+
+            if is_compact_citation_anchor(raw_href, core) {
+                let unescaped = core.replace("\\[", "[").replace("\\]", "]");
+                return Some(format!("{leading_ws}{unescaped}{trailing_ws}").into());
+            }
 
             match resolve_and_clean_url(raw_href, &anchor_base) {
                 ResolvedUrl::Drop | ResolvedUrl::UnwrapText => Some(inner.into()),
@@ -137,6 +177,29 @@ pub fn html_to_compact_markdown(
 
     let raw = builder.build().convert(html)?;
     Ok(compact_markdown(&raw))
+}
+
+fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
+    let Some(fragment) = raw_href.trim().strip_prefix('#') else {
+        return false;
+    };
+    let frag_lower = fragment.to_ascii_lowercase();
+    let is_citation_frag = frag_lower.starts_with("cite_note")
+        || frag_lower.starts_with("cite_ref")
+        || frag_lower.starts_with("fnref")
+        || frag_lower.starts_with("footnote")
+        || frag_lower.starts_with("endnote")
+        || frag_lower.strip_prefix("fn").is_some_and(|rest| {
+            rest.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'_'))
+        });
+    if !is_citation_frag {
+        return false;
+    }
+    let unescaped = core.replace("\\[", "[").replace("\\]", "]");
+    let char_count = unescaped.chars().count();
+    (1..=12).contains(&char_count) && !unescaped.contains('\n') && !unescaped.contains('(')
 }
 
 fn split_document_whitespace(text: &str) -> (&str, &str, &str) {
@@ -435,14 +498,48 @@ pub fn open_fence_at(md: &str, cut: usize) -> Option<(char, usize, usize, usize)
 /// - Trim trailing horizontal whitespace per line
 pub fn compact_markdown(md: &str) -> String {
     let mut out_lines: Vec<String> = Vec::new();
+    let mut pending_table: Vec<(String, bool, bool)> = Vec::new();
     let mut fence = FenceTracker::default();
     let mut blank_run = 0usize;
     let mut last_was_hr = false;
     let mut last_heading: Option<String> = None;
 
+    let flush_table = |pending: &mut Vec<(String, bool, bool)>,
+                       out: &mut Vec<String>,
+                       blank_run: &mut usize,
+                       last_was_hr: &mut bool,
+                       last_heading: &mut Option<String>| {
+        if pending.is_empty() {
+            return;
+        }
+        let has_data_row = pending.iter().any(|(_, is_sep, _)| !*is_sep);
+        let all_data_empty =
+            has_data_row && pending.iter().all(|(_, is_sep, empty)| *is_sep || *empty);
+        if all_data_empty {
+            pending.clear();
+            if out.last().is_some_and(String::is_empty) {
+                *blank_run = 1;
+            }
+            return;
+        }
+        for (row, _, _) in pending.drain(..) {
+            out.push(row);
+        }
+        *last_was_hr = false;
+        *blank_run = 0;
+        *last_heading = None;
+    };
+
     for raw_line in md.lines() {
         let step = fence.step(raw_line);
         if !matches!(step, FenceLine::Outside) {
+            flush_table(
+                &mut pending_table,
+                &mut out_lines,
+                &mut blank_run,
+                &mut last_was_hr,
+                &mut last_heading,
+            );
             last_was_hr = false;
             blank_run = 0;
             last_heading = None;
@@ -457,6 +554,13 @@ pub fn compact_markdown(md: &str) -> String {
 
         let trimmed_end = raw_line.trim_end();
         if trimmed_end.is_empty() {
+            flush_table(
+                &mut pending_table,
+                &mut out_lines,
+                &mut blank_run,
+                &mut last_was_hr,
+                &mut last_heading,
+            );
             blank_run += 1;
             if blank_run <= 1 && !out_lines.is_empty() {
                 out_lines.push(String::new());
@@ -464,10 +568,26 @@ pub fn compact_markdown(md: &str) -> String {
             continue;
         }
         if is_empty_atx_heading(trimmed_end) {
+            flush_table(
+                &mut pending_table,
+                &mut out_lines,
+                &mut blank_run,
+                &mut last_was_hr,
+                &mut last_heading,
+            );
             continue;
         }
-        let allow_setext = !last_was_hr && out_lines.last().is_some_and(|p| !p.is_empty());
+        let allow_setext = pending_table.is_empty()
+            && !last_was_hr
+            && out_lines.last().is_some_and(|p| !p.is_empty());
         if is_thematic_break(trimmed_end, allow_setext) {
+            flush_table(
+                &mut pending_table,
+                &mut out_lines,
+                &mut blank_run,
+                &mut last_was_hr,
+                &mut last_heading,
+            );
             if out_lines.is_empty() || last_was_hr {
                 continue;
             }
@@ -477,6 +597,21 @@ pub fn compact_markdown(md: &str) -> String {
             out_lines.push(trimmed_end.to_string());
             continue;
         }
+
+        let deduped = dedup_adjacent_empty_alt_images(trimmed_end);
+        let expect_separator = pending_table.len() == 1;
+        if let Some(table_row) = compact_table_row(&deduped, expect_separator) {
+            pending_table.push(table_row);
+            continue;
+        }
+
+        flush_table(
+            &mut pending_table,
+            &mut out_lines,
+            &mut blank_run,
+            &mut last_was_hr,
+            &mut last_heading,
+        );
         last_was_hr = false;
         blank_run = 0;
 
@@ -493,9 +628,16 @@ pub fn compact_markdown(md: &str) -> String {
             last_heading = None;
         }
 
-        let deduped = dedup_adjacent_empty_alt_images(trimmed_end);
-        out_lines.push(compact_table_row(&deduped).unwrap_or_else(|| deduped.into_owned()));
+        out_lines.push(deduped.into_owned());
     }
+
+    flush_table(
+        &mut pending_table,
+        &mut out_lines,
+        &mut blank_run,
+        &mut last_was_hr,
+        &mut last_heading,
+    );
 
     while let Some(last) = out_lines.last() {
         if last.is_empty() || std::mem::take(&mut last_was_hr) {
@@ -561,7 +703,7 @@ fn dedup_adjacent_empty_alt_images(line: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn compact_table_row(line: &str) -> Option<String> {
+fn compact_table_row(line: &str, expect_separator: bool) -> Option<(String, bool, bool)> {
     let trimmed = line.trim();
     if !(trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2) {
         return None;
@@ -574,7 +716,13 @@ fn compact_table_row(line: &str) -> Option<String> {
         return None;
     }
 
-    let is_sep = cells.iter().all(|c| is_separator_cell(c));
+    let is_sep = cells.iter().all(|c| is_separator_cell(c))
+        || (cells
+            .iter()
+            .all(|c| c.trim().is_empty() || is_separator_cell(c))
+            && ((expect_separator && cells.iter().any(|c| is_separator_cell(c)))
+                || cells.iter().any(|c| is_multi_dash_separator_cell(c))));
+    let all_empty = cells.iter().all(|c| c.trim().is_empty());
     let mut out = String::with_capacity(trimmed.len() / 2 + 4);
     out.push('|');
     for cell in cells {
@@ -587,7 +735,7 @@ fn compact_table_row(line: &str) -> Option<String> {
         }
         out.push_str(" |");
     }
-    Some(out)
+    Some((out, is_sep, all_empty))
 }
 
 fn split_table_cells(inner: &str) -> Vec<&str> {
@@ -638,6 +786,15 @@ fn is_separator_cell(cell: &str) -> bool {
     }
     let core = t.trim_start_matches(':').trim_end_matches(':');
     !core.is_empty() && core.chars().all(|c| c == '-')
+}
+
+fn is_multi_dash_separator_cell(cell: &str) -> bool {
+    let t = cell.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let core = t.trim_start_matches(':').trim_end_matches(':');
+    core.len() >= 3 && core.chars().all(|c| c == '-')
 }
 
 fn compact_separator_cell(cell: &str) -> &'static str {

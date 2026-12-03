@@ -1,0 +1,33 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://law.example.edu/uscode/text/18/1343","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"18 U.S. Code 1343","variants":[{"name":"default_md","format":"markdown","scope":"article","expected_substrings":["Declarative shadow banner text rendered visibly.","Whoever transmits by wire any scheme to defraud"],"forbidden_substrings":["Statutory amendment history from 1952 and 2002.","Inert ordinary template content must stay stripped."],"expected_ui_gates":[{"kind":"tablist","presence":"in_dom","in_dom_labels":["Notes"],"active_label":"U.S. Code"}],"minimum_output_bytes":90,"maximum_output_bytes":1400,"expected_structure":{"minimum_headings":1}},{"name":"reveal_tabs_md","format":"markdown","scope":"article","reveal":"tabs","expected_substrings":["Declarative shadow banner text rendered visibly.","Whoever transmits by wire any scheme to defraud","Tab: Notes","Statutory amendment history from 1952 and 2002."],"forbidden_substrings":["Inert ordinary template content must stay stripped."],"expected_ui_gate_count":0,"minimum_output_bytes":140,"maximum_output_bytes":1800,"expected_structure":{"minimum_headings":2}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>18 U.S. Code 1343</title></head>
+<body>
+  <main>
+    <article>
+      <h1>18 U.S. Code 1343</h1>
+      <section-banner>
+        <template shadowrootmode="open">
+          <style>.banner { color: navy; }</style>
+          <p>Declarative shadow banner text rendered visibly.</p>
+        </template>
+      </section-banner>
+      <template><p>Inert ordinary template content must stay stripped.</p></template>
+      <div class="tabbable-panel">
+        <ul class="nav nav-tabs">
+          <li class="active"><a data-toggle="tab" href="#tab_default_1">U.S. Code</a></li>
+          <li><a data-toggle="tab" href="#tab_default_2">Notes</a></li>
+        </ul>
+        <div class="tab-content">
+          <div class="tab-pane active" id="tab_default_1">
+            <p>Whoever transmits by wire any scheme to defraud shall be fined or imprisoned.</p>
+          </div>
+          <div class="tab-pane" id="tab_default_2">
+            <p>Statutory amendment history from 1952 and 2002.</p>
+          </div>
+        </div>
+      </div>
+    </article>
+  </main>
+</body>
+</html>

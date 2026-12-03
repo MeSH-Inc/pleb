@@ -355,6 +355,8 @@ fn fetch_output() -> FetchOutput {
         status_code: 200,
         content_type: None,
         title: Some("Manual".into()),
+        author: Some("Ada Lovelace".into()),
+        published_date: Some("2025-02-01".into()),
         content: "# Manual\n".into(),
         content_bytes: 9,
         strategy: "cronet".into(),

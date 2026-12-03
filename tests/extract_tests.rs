@@ -5712,3 +5712,421 @@ fn resource_salience_distinguishes_editorial_photos_from_technical_diagrams() {
     assert_eq!(doc.resources[1].kind, ResourceKind::Diagram);
     assert_eq!(doc.resources[1].salience, ResourceSalience::High);
 }
+
+#[test]
+fn declarative_shadow_dom_unwraps_nested_roots_while_keeping_ordinary_templates_inert() {
+    let url = Url::parse("https://components.example.dev/spec").unwrap();
+    let html = r#"<!doctype html><html><head><title>Shadow Spec</title></head><body>
+      <main>
+        <h1>Shadow Spec</h1>
+        <doc-card>
+          <template shadowrootmode="open">
+            <section>
+              <h2>Outer Shadow Heading</h2>
+              <p>Visible content inside open declarative shadow root.</p>
+              <inner-widget>
+                <template shadowrootmode="closed">
+                  <p>Nested closed shadow specification clause.</p>
+                </template>
+              </inner-widget>
+            </section>
+          </template>
+        </doc-card>
+        <template id="row-blueprint">
+          <p>Inert template placeholder text must never leak.</p>
+        </template>
+      </main>
+    </body></html>"#;
+
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_document(
+            html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                format,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            doc.content.contains("Outer Shadow Heading"),
+            "{format:?}: {}",
+            doc.content
+        );
+        assert!(
+            doc.content
+                .contains("Nested closed shadow specification clause."),
+            "{format:?}: {}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("Inert template placeholder text"),
+            "{format:?}: {}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn bootstrap_tabs_gate_inactive_panes_and_rescue_on_reveal_without_false_positive_nav_links() {
+    use pleb::extract::{RevealPolicy, UiGateKind, UiGatePresence};
+
+    let url = Url::parse("https://law.example.edu/uscode/18/1343").unwrap();
+    let html = r##"<!doctype html><html><head><title>18 U.S.C. 1343</title></head><body>
+      <main>
+        <h1>18 U.S.C. 1343</h1>
+        <ul class="nav nav-tabs">
+          <li class="active"><a data-toggle="tab" href="#statute">Statute</a></li>
+          <li><a data-bs-toggle="tab" data-bs-target="#notes">Historical Notes</a></li>
+        </ul>
+        <div class="tab-content">
+          <div class="tab-pane active" id="statute">
+            <p>Whoever having devised any scheme to defraud by wire transmission.</p>
+          </div>
+          <div class="tab-pane" id="notes">
+            <p>Amended in 2002 to increase statutory maximum penalties.</p>
+          </div>
+        </div>
+      </main>
+    </body></html>"##;
+
+    let default_doc =
+        extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(default_doc.content.contains("scheme to defraud"));
+    assert!(!default_doc.content.contains("Amended in 2002"));
+    assert_eq!(default_doc.ui_gates.len(), 1, "{:#?}", default_doc.ui_gates);
+    assert_eq!(default_doc.ui_gates[0].kind, UiGateKind::Tablist);
+    assert_eq!(default_doc.ui_gates[0].presence, UiGatePresence::InDom);
+    assert_eq!(
+        default_doc.ui_gates[0].in_dom_labels,
+        vec!["Historical Notes"]
+    );
+
+    let revealed = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            reveal: RevealPolicy::Tabs,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        revealed.content.contains("Tab: Historical Notes"),
+        "{}",
+        revealed.content
+    );
+    assert!(
+        revealed.content.contains("Amended in 2002"),
+        "{}",
+        revealed.content
+    );
+    assert!(revealed.ui_gates.is_empty(), "{:#?}", revealed.ui_gates);
+
+    // Inverse: plain navigation links styled with `nav-tabs` and no tab panes produce no gate.
+    let plain_nav = r#"<!doctype html><html><head><title>Overview</title></head><body>
+      <main>
+        <h1>Overview</h1>
+        <ul class="nav nav-tabs">
+          <li class="active"><a href="/overview">Overview</a></li>
+          <li><a href="/pricing">Pricing</a></li>
+        </ul>
+        <p>Main page overview documentation body.</p>
+      </main>
+    </body></html>"#;
+    let nav_doc = extract_document(
+        plain_nav,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(nav_doc.ui_gates.is_empty(), "{:#?}", nav_doc.ui_gates);
+    assert!(nav_doc
+        .content
+        .contains("Main page overview documentation body."));
+}
+
+#[test]
+fn empty_spacer_tables_discourse_separators_print_disclaimers_and_boolean_cell_svgs() {
+    let url = Url::parse("https://filings.example.gov/report").unwrap();
+    let html = r#"<!doctype html><html><head><title>Filing</title></head><body>
+      <main>
+        <div id="print-disclaimer"><p>Web 2.0 print disclaimer.</p></div>
+        <div class="print-only"><p>Print-only notice.</p></div>
+        <h1>Filing</h1>
+        <table><tr><td>&nbsp;</td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></table>
+        <table>
+          <thead><tr><th>Capability</th><th>Free</th><th>Enterprise</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>SSO</td>
+              <td><svg width="16" height="16" class="icon-x" aria-label="Not included"><path d="M0 0"/></svg></td>
+              <td><span><svg width="16" height="16"><title>Included</title><path d="M0 0"/></svg></span></td>
+              <td>SAML 2.0 <svg width="16" height="16" aria-label="Extra tooltip text"><path d="M0 0"/></svg></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>"#;
+
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        !doc.content.contains("Web 2.0 print disclaimer"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        !doc.content.contains("Print-only notice"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("|  |  |  |"), "{}", doc.content);
+    assert!(
+        doc.content
+            .contains("| SSO | Not included | Included | SAML 2.0 |"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        !doc.content.contains("[Diagram: Included]"),
+        "{}",
+        doc.content
+    );
+    // Inverse: SVG adjacent to visible cell text must not inject its aria-label.
+    assert!(
+        !doc.content.contains("Extra tooltip text"),
+        "{}",
+        doc.content
+    );
+
+    // Discourse 200-dash separator with empty column compacts cleanly, while body `-` cell stays literal.
+    let discourse_md = format!(
+        "| Topic |  | Replies |\n| {} |  | ------- |\n| Thread A |  | 12 |\n| - |  | 0 |\n\n|  |  |\n| --- | --- |\n|  |  |",
+        "-".repeat(200)
+    );
+    let compacted = compact_markdown(&discourse_md);
+    assert!(
+        compacted.contains("| Topic |  | Replies |\n| --- | --- | --- |"),
+        "{compacted}"
+    );
+    assert!(!compacted.contains("------"), "{compacted}");
+    assert!(compacted.contains("| - |  | 0 |"), "{compacted}");
+    assert!(!compacted.contains("|  |  |"), "{compacted}");
+}
+
+#[test]
+fn latexml_notes_compact_citations_camo_filtering_and_comment_thread_depths() {
+    let url = Url::parse("https://research.example.org/paper").unwrap();
+    // Hex for https://img.shields.io/badge/ci-pass.svg
+    let camo_badge = "https://camo.githubusercontent.com/deadbeef/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f63692d706173732e737667";
+    // Hex for https://docs.example.com/arch-diagram.png
+    let camo_diagram = "https://camo.githubusercontent.com/cafebabe/68747470733a2f2f646f63732e6578616d706c652e636f6d2f617263682d6469616772616d2e706e67";
+    let html = format!(
+        r##"<!doctype html><html><head><title>Paper &amp; Thread</title></head><body>
+      <main>
+        <div id="siteSub">From Wikipedia, the free encyclopedia</div>
+        <h1>Paper &amp; Thread</h1>
+        <p>
+          <img src="https://avatars.githubusercontent.com/u/99" alt="@dev" width="40" height="40">
+          <img src="https://substackcdn.com/image/fetch/w_108,h_108,c_fill/https%3A%2F%2Fexample.com%2Fp.jpg" alt="Writer">
+          <img src="{camo_badge}" alt="CI status">
+        </p>
+        <figure>
+          <img src="{camo_diagram}" width="800" height="400" alt="System architecture diagram">
+          <figcaption>System architecture diagram</figcaption>
+        </figure>
+        <p><span class="ltx_personname">Ada Lovelace</span><span class="ltx_note"><sup class="ltx_note_mark">*</sup><span class="ltx_note_outer"><span class="ltx_note_content"><sup class="ltx_note_mark">*</sup><span class="ltx_note_type">thanks: </span>Corresponding author.</span></span></span></p>
+        <p>Throughput doubled <sup><a href="#cite_note-4">[4]</a></sup>; see <a href="#methodology">Methodology</a> and <a href="#fn-1">Read full footnote explanation in detail</a>.</p>
+        <article data-depth="0"><p>Top EA comment.</p></article>
+        <article data-depth="2"><p>Second-level EA reply.</p></article>
+        <table class="comment-tree">
+          <tbody>
+            <tr class="athing comtr" id="1"><td><table><tr><td class="ind" indent="0"></td><td class="default">HN root comment.</td></tr></table></td></tr>
+            <tr class="athing comtr" id="2"><td><table><tr><td class="ind" indent="1"></td><td class="default">HN nested reply.</td></tr></table></td></tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>"##
+    );
+
+    let doc = extract_document(&html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        !doc.content
+            .contains("From Wikipedia, the free encyclopedia"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        !doc.content.contains("avatars.githubusercontent.com"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("w_108,h_108"), "{}", doc.content);
+    assert!(!doc.content.contains(camo_badge), "{}", doc.content);
+    // Inverse: real diagram proxied through camo is preserved in both body and resources.
+    assert!(doc.content.contains(camo_diagram), "{}", doc.content);
+    assert!(
+        doc.resources.iter().any(|r| r.url == camo_diagram),
+        "{:#?}",
+        doc.resources
+    );
+    assert!(
+        !doc.resources.iter().any(|r| r.url == camo_badge),
+        "{:#?}",
+        doc.resources
+    );
+    assert!(
+        doc.content
+            .contains("Ada Lovelace [*: Corresponding author.]"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("**thanks:"), "{}", doc.content);
+    assert!(
+        doc.content.contains("Throughput doubled [4];"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("#cite_note-4"), "{}", doc.content);
+    // Inverse: non-citation section anchor and long footnote anchor remain linked.
+    assert!(
+        doc.content.contains("[Methodology](#methodology)"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        doc.content
+            .contains("[Read full footnote explanation in detail](#fn-1)"),
+        "{}",
+        doc.content
+    );
+    assert!(!doc.content.contains("[Reply depth 0]"), "{}", doc.content);
+    assert!(doc.content.contains("[Reply depth 2]"), "{}", doc.content);
+    assert!(doc.content.contains("[Reply depth 1]"), "{}", doc.content);
+    assert!(doc.content.contains("HN nested reply."), "{}", doc.content);
+
+    // Plain-text mode also cleans LaTeXML notes and emits depth markers.
+    let plain = extract_document(
+        &html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        plain
+            .content
+            .contains("Ada Lovelace [*: Corresponding author.]"),
+        "{}",
+        plain.content
+    );
+    assert!(
+        plain.content.contains("[Reply depth 2]"),
+        "{}",
+        plain.content
+    );
+    assert!(
+        plain.content.contains("[Reply depth 1]"),
+        "{}",
+        plain.content
+    );
+}
+
+#[test]
+fn html_provenance_metadata_and_soft_paywall_warning_respect_inverses() {
+    let url = Url::parse("https://magazine.example.com/feature").unwrap();
+
+    // 1. Academic citation_author + YYYY/MM/DD citation_date + concealed unicode sanitization.
+    let paper_html = r#"<!doctype html><html><head>
+      <title>Distributed Consensus</title>
+      <meta name="citation_author" content="Alice\u{2066} Chen">
+      <meta name="citation_author" content="Bob Rivera">
+      <meta name="citation_author" content="Cara Patel">
+      <meta name="citation_author" content="Dan Okafor">
+      <meta name="citation_date" content="2024/02/02">
+    </head><body><main><h1>Distributed Consensus</h1><p>Full preprint text.</p></main></body></html>"#
+        .replace("\\u{2066}", "\u{2066}");
+    let paper = extract_document(
+        &paper_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        paper.author.as_deref(),
+        Some("Alice Chen, Bob Rivera, Cara Patel et al.")
+    );
+    assert_eq!(paper.published_date.as_deref(), Some("2024-02-02"));
+    assert!(paper.warning.is_none());
+
+    // 2. JSON-LD Person author overrides org <meta name="author">, URL article:author ignored,
+    //    and short isAccessibleForFree=false triggers soft-paywall warning.
+    let paywalled_html = r#"<!doctype html><html><head>
+      <title>Inside the Collapse</title>
+      <meta property="article:author" content="https://example.com/authors/reporter">
+      <meta name="author" content="Magazine Staff">
+      <script type="application/ld+json">{
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        "datePublished": "2023-03-04T11:00:00-05:00",
+        "author": {"@type": "Person", "name": "Gideon Lewis-Kraus"},
+        "isAccessibleForFree": false
+      }</script>
+    </head><body><main><article><h1>Inside the Collapse</h1><p>Opening paragraph before the gate.</p></article></main></body></html>"#;
+    let paywalled = extract_document(
+        paywalled_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(paywalled.author.as_deref(), Some("Gideon Lewis-Kraus"));
+    assert_eq!(paywalled.published_date.as_deref(), Some("2023-03-04"));
+    assert!(
+        paywalled
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("isAccessibleForFree=false")),
+        "{:?}",
+        paywalled.warning
+    );
+
+    // Inverse 1: Metered long full article (>= 6000 bytes) with isAccessibleForFree=false emits NO warning.
+    let metered_full = format!(
+        r#"<!doctype html><html><head>
+      <title>Long Investigation</title>
+      <script type="application/ld+json">{{"@type":"NewsArticle","datePublished":"2023-03-04","author":{{"@type":"Person","name":"Jane Reporter"}},"hasPart":[{{"@type":"WebPageElement","isAccessibleForFree":false}}]}}</script>
+    </head><body><main><article><h1>Long Investigation</h1><p>{}</p></article></main></body></html>"#,
+        "Detailed reporting paragraph delivered in full to the metered reader. ".repeat(120)
+    );
+    let full_doc = extract_document(
+        &metered_full,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(full_doc.author.as_deref(), Some("Jane Reporter"));
+    assert!(full_doc.warning.is_none(), "{:?}", full_doc.warning);
+
+    // Inverse 2: Free short article quoting paywall text emits NO warning.
+    let free_short = r#"<!doctype html><html><head>
+      <title>Paywall Critique</title>
+      <script type="application/ld+json">{"@type":"Article","isAccessibleForFree":true}</script>
+    </head><body><main><article><h1>Paywall Critique</h1><p>Many sites write subscribe to continue reading on gated posts.</p></article></main></body></html>"#;
+    let free_doc = extract_document(
+        free_short,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(free_doc.warning.is_none(), "{:?}", free_doc.warning);
+}

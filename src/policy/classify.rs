@@ -218,6 +218,24 @@ pub fn classify_response_with_headers(
                 };
             }
         }
+        if status == 203 {
+            let metrics = metrics_if_large.unwrap_or_else(|| {
+                let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
+                doc.text_metrics()
+            });
+            if metrics.unhidden_visible_text_len < 100
+                && metrics.script_count >= 1
+                && (lower.contains("challenge")
+                    || lower.contains("captcha")
+                    || lower.contains("cookie")
+                    || lower.contains("verify"))
+            {
+                return ResponseClassification::Challenge {
+                    status,
+                    reason: "HTTP 203 proof-of-work or browser challenge interstitial".to_string(),
+                };
+            }
+        }
         if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed) {
             return ResponseClassification::JavaScriptShell { reason };
         }
@@ -369,6 +387,27 @@ fn detect_interstitial_challenge_lower(
         || lower.contains("security check");
     if has_human_gate && has_challenge_ctx && (prose_verified_small || body_len < 100_000) {
         return Some("Bot verification challenge interstitial".to_string());
+    }
+    let has_browser_verify =
+        lower.contains("verifying your browser") || lower.contains("verify your browser");
+    let has_check_below =
+        lower.contains("complete the check below") || lower.contains("complete the verification");
+    if ((has_browser_verify
+        && (has_challenge_ctx || has_check_below || lower.contains("verification")))
+        || (has_check_below
+            && (has_challenge_ctx || lower.contains("verification") || lower.contains("browser"))))
+        && (prose_verified_small || body_len < 100_000)
+    {
+        return Some("Browser verification challenge interstitial".to_string());
+    }
+    let has_pow_script = (lower.contains("challengeid") || lower.contains("challenge_id"))
+        && (lower.contains("const bits")
+            || lower.contains("let bits")
+            || lower.contains("var bits")
+            || lower.contains("proof-of-work")
+            || lower.contains("cookies must be enabled"));
+    if has_pow_script && (prose_verified_small || body_len < 100_000) {
+        return Some("Proof-of-work browser challenge interstitial".to_string());
     }
     None
 }

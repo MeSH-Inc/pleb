@@ -23,6 +23,10 @@ pub struct BatchItemSuccess {
     pub status_code: u16,
     pub content_type: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
     pub strategy: String,
     pub content_outcome: ContentOutcome,
     pub acquired_sha256: String,
@@ -83,6 +87,8 @@ impl BatchItemResult {
                 status_code: out.status_code,
                 content_type: out.content_type,
                 title: out.title,
+                author: out.author,
+                published_date: out.published_date,
                 strategy: out.strategy,
                 content_outcome: out.content_outcome,
                 acquired_sha256: out.acquired_sha256,

@@ -971,7 +971,7 @@ For example, run `pleb schema fetch` for the single-fetch, metadata, batch, and 
 
 ### `FetchOutput` and `FetchMetadataOutput` (`pleb fetch --json`)
 
-`final_url` identifies the page after rewrites and redirects. `representation_url` appears when the acquired source differs, such as for a Markdown mirror. Passive `cdp_attach` uses status code `0`. The `acquired_sha256` digest covers the acquired bytes before decoding and projection. Check `content_outcome` and optional `warning` for partial or image-only results.
+`final_url` identifies the page after rewrites and redirects. `representation_url` appears when the acquired source differs, such as for a Markdown mirror. Passive `cdp_attach` uses status code `0`. The `acquired_sha256` digest covers the acquired bytes before decoding and projection. Optional `author` and `published_date` surface HTML `<meta>` and JSON-LD provenance when present. Check `content_outcome` and optional `warning` for partial, paywall-gated, or image-only results.
 
 `--metadata-only` omits `content` and retains `content_bytes`. Pass a returned `next_offset` to `--offset` to continue a byte slice. Multiple section selectors can report per-selector matches in `sections`. Empty `resources`, `tools`, and `ui_gates` arrays are omitted.
 

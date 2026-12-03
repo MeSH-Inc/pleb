@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 use url::Url;
 
-use super::resources::{index_resources_in_subtree, ResourceDescriptor};
+use super::resources::{
+    index_resources_in_subtree, is_prunable_avatar_or_camo_badge_src, ResourceDescriptor,
+};
 use super::ui_gates::{finalize_ui_gates, plan_disclosures_and_gates, UiGateDescriptor};
 use super::url::{normalize_crawl_url, resolve_and_clean_url, ResolvedUrl};
 use super::{ExtractionScope, OutputFormat, RevealPolicy};
@@ -49,6 +51,11 @@ const BOILERPLATE_ATTR_PATTERNS: &[&str] = &[
     "mdbook-help-container",
     "wbc-editpage",
     "printfooter",
+    "print-disclaimer",
+    "print-only",
+    "only-print",
+    "d-print-block",
+    "sitesub",
     "promotedlink",
     "promoted-post",
     "sponsored-post",
@@ -75,6 +82,8 @@ const CODE_GUTTER_CLASSES: &[&str] = &[
 ];
 
 static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+static META_CONTENT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("meta[content]").unwrap());
 static SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("script").unwrap());
 static BASE_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("base[href]").unwrap());
 static META_REFRESH_SEL: LazyLock<Selector> =
@@ -120,8 +129,7 @@ static A_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href
 static BUTTON_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("button").unwrap());
 static STYLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[style]").unwrap());
 static INERT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[inert]").unwrap());
-static IMG_DIM_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("img[width], img[height], img[role], button img").unwrap());
+static IMG_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
 static ARIA_COLLAPSED_CTRL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("[aria-expanded=\"false\"][aria-controls]").unwrap());
 static CHECKBOX_POPUP_SEL: LazyLock<Selector> =
@@ -159,6 +167,13 @@ pub(crate) struct RescuedPanelMeta {
     pub(crate) heading_level: u8,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    pub author: Option<String>,
+    pub published_date: Option<String>,
+    pub is_paid_content: bool,
+}
+
 /// HTML document parsed once via `scraper` (`atomic` tendrils) for metrics,
 /// link discovery, and pruned extraction.
 pub struct ParsedHtml {
@@ -169,6 +184,9 @@ pub struct ParsedHtml {
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
         let mut doc = Html::parse_document(html);
+        if contains_ascii_ci(html.as_bytes(), b"shadowrootmode") {
+            unwrap_declarative_shadow_dom(&mut doc);
+        }
         if html.contains("$RC(") || html.contains("$RS(") {
             resolve_react_streaming_ssr(&mut doc);
         }
@@ -181,6 +199,137 @@ impl ParsedHtml {
     pub fn title(&self) -> Option<String> {
         let title_el = self.doc.select(&TITLE_SEL).next()?;
         collapsed_node_text(*title_el)
+    }
+
+    /// Extract document provenance (`author`, normalized `published_date`) and structured
+    /// paywall declaration (`isAccessibleForFree: false`) from HTML `<meta>` tags and JSON-LD.
+    pub fn document_metadata(&self) -> DocumentMetadata {
+        let mut citation_authors: Vec<String> = Vec::new();
+        let mut meta_author: Option<String> = None;
+        let mut meta_date_primary: Option<String> = None;
+        let mut meta_date_secondary: Option<String> = None;
+
+        for el in self.doc.select(&META_CONTENT_SEL) {
+            let val = el.value();
+            let Some(raw_content) = val.attr("content").map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let key_raw = val.attr("name").or_else(|| val.attr("property"));
+            let Some(key) = key_raw.map(|k| k.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            match key.as_str() {
+                "citation_author" => {
+                    if let Some(author) = normalize_meta_author(raw_content) {
+                        if !citation_authors
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&author))
+                        {
+                            citation_authors.push(author);
+                        }
+                    }
+                }
+                "author" | "article:author" | "dc.creator" | "dcterms.creator"
+                | "parsely-author" | "byl" => {
+                    if meta_author.is_none() {
+                        meta_author = normalize_meta_author(raw_content);
+                    }
+                }
+                "article:published_time"
+                | "og:article:published_time"
+                | "citation_publication_date"
+                | "citation_date"
+                | "citation_online_date"
+                | "datepublished"
+                | "publish-date"
+                | "publish_date"
+                | "pubdate"
+                | "dc.date.issued"
+                | "dcterms.issued"
+                | "parsely-pub-date"
+                | "sailthru.date" => {
+                    if let Some(d) = normalize_meta_date(raw_content) {
+                        if meta_date_primary.is_none()
+                            || (is_iso_ymd(&d)
+                                && !meta_date_primary.as_deref().is_some_and(is_iso_ymd))
+                        {
+                            meta_date_primary = Some(d);
+                        }
+                    }
+                }
+                "date" | "dc.date" if meta_date_secondary.is_none() => {
+                    meta_date_secondary = normalize_meta_date(raw_content);
+                }
+                _ => {}
+            }
+        }
+
+        let mut ld_person_author: Option<String> = None;
+        let mut ld_fallback_author: Option<String> = None;
+        let mut ld_date: Option<String> = None;
+        let mut is_paid_content = false;
+
+        let mut scanned_scripts = 0usize;
+        for script in self.doc.select(&SCRIPT_SEL) {
+            let is_ld = script.value().attr("type").is_some_and(|ty| {
+                let t = ty.trim();
+                t.eq_ignore_ascii_case("application/ld+json")
+                    || strip_prefix_ci(t, "application/ld+json;").is_some()
+            });
+            if !is_ld {
+                continue;
+            }
+            scanned_scripts += 1;
+            if scanned_scripts > 16 {
+                break;
+            }
+            let mut raw = String::new();
+            let mut oversized = false;
+            for child in script.children() {
+                if let Node::Text(text) = child.value() {
+                    if raw.len().saturating_add(text.len()) > 256 * 1024 {
+                        oversized = true;
+                        break;
+                    }
+                    raw.push_str(text);
+                }
+            }
+            let trimmed = raw.trim();
+            if oversized || trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                walk_json_ld_metadata(
+                    &val,
+                    0,
+                    &mut ld_person_author,
+                    &mut ld_fallback_author,
+                    &mut ld_date,
+                    &mut is_paid_content,
+                );
+            }
+        }
+
+        let author = if !citation_authors.is_empty() {
+            format_author_list(&citation_authors)
+        } else {
+            ld_person_author.or(meta_author).or(ld_fallback_author)
+        };
+
+        let published_date = match (meta_date_primary, ld_date) {
+            (Some(m), _) if is_iso_ymd(&m) => Some(m),
+            (_, Some(l)) if is_iso_ymd(&l) => Some(l),
+            (Some(m), _) => Some(m),
+            (None, Some(l)) => Some(l),
+            (None, None) => meta_date_secondary,
+        };
+
+        DocumentMetadata {
+            author,
+            published_date,
+            is_paid_content,
+        }
     }
 
     pub fn base_href(&self) -> Option<String> {
@@ -516,6 +665,61 @@ impl ParsedHtml {
             |_, _, _, _| {},
         );
         (resources, ui_gates)
+    }
+}
+
+const MAX_SHADOW_ROOT_UNWRAPS: usize = 512;
+
+/// Unwraps HTML5 Declarative Shadow DOM `<template shadowrootmode="open|closed">` elements
+/// in-place (deepest first) while leaving ordinary inert `<template>` tags untouched.
+fn unwrap_declarative_shadow_dom(doc: &mut Html) {
+    let mut shadow_templates: Vec<NodeId> = Vec::new();
+    for desc in doc.root_element().descendants() {
+        if shadow_templates.len() >= MAX_SHADOW_ROOT_UNWRAPS {
+            break;
+        }
+        if let Node::Element(el) = desc.value() {
+            if el.name() == "template"
+                && el.attr("shadowrootmode").is_some_and(|mode| {
+                    let m = mode.trim();
+                    m.eq_ignore_ascii_case("open") || m.eq_ignore_ascii_case("closed")
+                })
+            {
+                shadow_templates.push(desc.id());
+            }
+        }
+    }
+    // Process deepest shadow templates first so nested declarative shadow roots unwrap cleanly.
+    for template_id in shadow_templates.into_iter().rev() {
+        let Some(template_ref) = doc.tree.get(template_id) else {
+            continue;
+        };
+        if template_ref.parent().is_none() {
+            continue;
+        }
+        let mut hoist_ids: Vec<NodeId> = Vec::new();
+        for child in template_ref.children() {
+            if matches!(child.value(), Node::Fragment) {
+                hoist_ids.extend(child.children().map(|gc| gc.id()));
+            } else {
+                hoist_ids.push(child.id());
+            }
+        }
+        for child_id in hoist_ids {
+            if child_id == template_id || is_ancestor_or_eq(doc, child_id, template_id) {
+                continue;
+            }
+            if let Some(mut tmpl_mut) = doc.tree.get_mut(template_id) {
+                if tmpl_mut.parent().is_some() {
+                    tmpl_mut.insert_id_before(child_id);
+                }
+            }
+        }
+        if let Some(mut tmpl_mut) = doc.tree.get_mut(template_id) {
+            if tmpl_mut.parent().is_some() {
+                tmpl_mut.detach();
+            }
+        }
     }
 }
 
@@ -1059,7 +1263,7 @@ fn prune_dom(
                 }
             }
         }
-        for el in doc.select(&IMG_DIM_SEL) {
+        for el in doc.select(&IMG_SEL) {
             let val = el.value();
             let has_max_dim = |limit: u32| {
                 ["width", "height"].iter().any(|a| {
@@ -1079,7 +1283,25 @@ fn prune_dom(
                     || el
                         .ancestors()
                         .any(|a| matches!(a.value(), Node::Element(e) if e.name() == "button")));
-            if tiny || decorative_empty || small_icon {
+            let in_figure = el
+                .ancestors()
+                .any(|a| matches!(a.value(), Node::Element(e) if e.name() == "figure"));
+            let large_dims = val
+                .attr("width")
+                .and_then(parse_html_dimension)
+                .is_some_and(|w| w >= 200)
+                && val
+                    .attr("height")
+                    .and_then(parse_html_dimension)
+                    .is_some_and(|h| h >= 150);
+            let avatar_or_camo_badge = !in_figure
+                && !large_dims
+                && (resolve_img_src(val)
+                    .is_some_and(|src| is_prunable_avatar_or_camo_badge_src(&src))
+                    || val
+                        .attr("alt")
+                        .is_some_and(|a| a.trim().to_ascii_lowercase().ends_with(" avatar")));
+            if tiny || decorative_empty || small_icon || avatar_or_camo_badge {
                 to_detach.push(el.id());
             }
         }
@@ -1774,6 +1996,7 @@ pub(crate) fn has_disclosure_hidden_class(lower: &str) -> bool {
     };
     (has_tok("hidden") && !has_prefix(&["xs:", "sm:", "md:", "lg:", "xl:", "2xl:"]))
         || (has_tok("d-none") && !has_prefix(&["d-sm-", "d-md-", "d-lg-", "d-xl-", "d-xxl-"]))
+        || (has_tok("tab-pane") && !has_tok("active") && !has_tok("show"))
         || (has_tok("is-hidden")
             && !lower.split_whitespace().any(|t| {
                 ["is-block-", "is-flex-", "is-inline-"]
@@ -2040,6 +2263,8 @@ fn serialize_pruned_html(
                         out.push_str("<svg aria-label=\"");
                         push_escaped_attr(&summary, out);
                         out.push_str("\"></svg>");
+                    } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                        push_escaped_text(&cell_label, out);
                     }
                 }
                 return;
@@ -2075,6 +2300,11 @@ fn serialize_pruned_html(
                 }
             }
 
+            if has_class_token(el, "ltx_note")
+                && emit_ltx_note_html(node, in_interactive, rescued, math_only_nodes, out)
+            {
+                return;
+            }
             if tag == "math" {
                 if let Some(tex) = find_tex_annotation(node) {
                     emit_math_tag(&tex, is_display_math(node, el), out);
@@ -2112,6 +2342,9 @@ fn serialize_pruned_html(
             }
 
             if tag == "table" {
+                if !subtree_has_table_content(node) {
+                    return;
+                }
                 if let Some((lang, code)) = try_extract_code_gutter_table(node) {
                     emit_code_block(lang.as_deref(), &code, out);
                     return;
@@ -2180,6 +2413,10 @@ fn serialize_pruned_html(
                     push_escaped_text(&meta.label, out);
                     out.push_str(&format!("</h{lvl}>"));
                 }
+            }
+
+            if let Some(depth) = article_reply_depth(el) {
+                out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
             }
 
             let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
@@ -2620,6 +2857,122 @@ fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Op
         })
 }
 
+fn extract_cell_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Option<String> {
+    if el
+        .attr("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        || el
+            .attr("role")
+            .is_some_and(|r| eq_any_ci(r.trim(), &["presentation", "none", "button"]))
+    {
+        return None;
+    }
+
+    let mut cell_node = None;
+    for (depth, anc) in node.ancestors().enumerate() {
+        if depth >= 3 {
+            break;
+        }
+        let Node::Element(anc_el) = anc.value() else {
+            continue;
+        };
+        match anc_el.name() {
+            "td" | "th" => {
+                cell_node = Some(anc);
+                break;
+            }
+            "table" | "tr" | "a" | "button" | "form" => return None,
+            _ => {}
+        }
+    }
+    let cell = cell_node?;
+    if cell_has_non_svg_text(cell) {
+        return None;
+    }
+
+    let label = extract_svg_label(node, el)?;
+    if label.chars().count() > 48 {
+        return None;
+    }
+    if eq_any_ci(
+        label.trim(),
+        &[
+            "icon",
+            "close",
+            "menu",
+            "chevron",
+            "arrow",
+            "caret",
+            "sort",
+            "edit",
+            "delete",
+            "more",
+            "copy",
+            "external link",
+            "info",
+            "tooltip",
+            "loading",
+            "spinner",
+        ],
+    ) {
+        return None;
+    }
+    Some(label)
+}
+
+fn cell_has_non_svg_text(node: NodeRef<'_, Node>) -> bool {
+    for child in node.children() {
+        match child.value() {
+            Node::Text(text) => {
+                if text
+                    .chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
+                {
+                    return true;
+                }
+            }
+            Node::Element(el) => {
+                let tag = el.name();
+                if tag == "svg" || is_inert_tag(tag) {
+                    continue;
+                }
+                if cell_has_non_svg_text(child) {
+                    return true;
+                }
+            }
+            _ => {
+                if cell_has_non_svg_text(child) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
+    match node.value() {
+        Node::Text(text) => text
+            .chars()
+            .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')),
+        Node::Element(el) => {
+            let tag = el.name();
+            if is_inert_tag(tag) {
+                return false;
+            }
+            if matches!(tag, "img" | "picture" | "math") {
+                return true;
+            }
+            if tag == "svg" {
+                return extract_svg_diagram_summary(node, el).is_some()
+                    || extract_cell_svg_label(node, el).is_some();
+            }
+            node.children().any(subtree_has_table_content)
+        }
+        _ => node.children().any(subtree_has_table_content),
+    }
+}
+
 fn try_extract_code_gutter_table(table: NodeRef<'_, Node>) -> Option<(Option<String>, String)> {
     // Never unwrap tables that contain <thead> or <th> headers.
     if table
@@ -2800,6 +3153,9 @@ fn try_extract_equation_layout_table(
 }
 
 fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
+    if is_hn_comment_layout_table(table) {
+        return true;
+    }
     let mut has_nested_table = false;
     for section in table.children() {
         let Some(tag) = section.value().as_element().map(|e| e.name()) else {
@@ -3070,7 +3426,13 @@ fn emit_unwrapped_layout_table(
             continue;
         };
         match tag {
-            "tbody" | "tr" => {
+            "tbody" => {
+                emit_unwrapped_layout_table(child, in_interactive, rescued, math_only_nodes, out)
+            }
+            "tr" => {
+                if let Some(depth) = hn_comment_depth(child) {
+                    out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
+                }
                 emit_unwrapped_layout_table(child, in_interactive, rescued, math_only_nodes, out)
             }
             "td" => {
@@ -3346,8 +3708,16 @@ fn collect_plain_text(
                         out.push_str("[Diagram: ");
                         out.push_str(&summary);
                         out.push(']');
+                    } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                            out.push(' ');
+                        }
+                        out.push_str(&cell_label);
                     }
                 }
+                return;
+            }
+            if tag == "table" && !subtree_has_table_content(node) {
                 return;
             }
             if let Some(cf) = extract_cf_email(el) {
@@ -3364,6 +3734,11 @@ fn collect_plain_text(
                     }
                     CfEmailDecoded::InlineAddress(_) => {}
                 }
+            }
+            if has_class_token(el, "ltx_note")
+                && emit_ltx_note_plain(node, in_interactive, rescued, math_only_nodes, out)
+            {
+                return;
             }
             if tag == "math" {
                 if let Some(tex) = find_tex_annotation(node) {
@@ -3448,6 +3823,14 @@ fn collect_plain_text(
                     out.push_str(&meta.label);
                     out.push_str("\n\n");
                 }
+            }
+
+            if let Some(depth) = article_reply_depth(el).or_else(|| hn_comment_depth(node)) {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    trim_trailing_spaces(out);
+                    out.push('\n');
+                }
+                out.push_str(&format!("[Reply depth {depth}]\n"));
             }
 
             let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
@@ -3560,6 +3943,504 @@ fn parse_meta_refresh_target(content: &str) -> Option<&str> {
         .unwrap_or(after_url)
         .trim();
     (!unquoted.is_empty()).then_some(unquoted)
+}
+
+fn has_class_token(el: &scraper::node::Element, target: &str) -> bool {
+    el.attr("class")
+        .is_some_and(|c| c.split_whitespace().any(|t| t.eq_ignore_ascii_case(target)))
+}
+
+fn find_ltx_note_parts(node: NodeRef<'_, Node>) -> Option<(Option<String>, NodeRef<'_, Node>)> {
+    let content = node.descendants().skip(1).find(
+        |d| matches!(d.value(), Node::Element(e) if has_class_token(e, "ltx_note_content")),
+    )?;
+    let mark = node
+        .descendants()
+        .skip(1)
+        .find(|d| matches!(d.value(), Node::Element(e) if has_class_token(e, "ltx_note_mark")))
+        .and_then(collapsed_node_text);
+    Some((mark, content))
+}
+
+fn serialize_ltx_note_content_html(
+    node: NodeRef<'_, Node>,
+    in_interactive: bool,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &HashSet<NodeId>,
+    out: &mut String,
+) {
+    for child in node.children() {
+        if let Node::Element(el) = child.value() {
+            if has_class_token(el, "ltx_note_mark") || has_class_token(el, "ltx_note_type") {
+                continue;
+            }
+        }
+        serialize_pruned_html(child, in_interactive, false, rescued, math_only_nodes, out);
+    }
+}
+
+fn emit_ltx_note_html(
+    node: NodeRef<'_, Node>,
+    in_interactive: bool,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &HashSet<NodeId>,
+    out: &mut String,
+) -> bool {
+    let Some((mark, content)) = find_ltx_note_parts(node) else {
+        return false;
+    };
+    let mut body = String::new();
+    serialize_ltx_note_content_html(content, in_interactive, rescued, math_only_nodes, &mut body);
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if node.prev_sibling().is_some() && !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str("<pleb-note");
+    if let Some(m) = mark {
+        out.push_str(" data-mark=\"");
+        push_escaped_attr(&m, out);
+        out.push('"');
+    }
+    out.push('>');
+    out.push_str(trimmed);
+    out.push_str("</pleb-note>");
+    true
+}
+
+fn emit_ltx_note_plain(
+    node: NodeRef<'_, Node>,
+    in_interactive: bool,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &HashSet<NodeId>,
+    out: &mut String,
+) -> bool {
+    let Some((mark, content)) = find_ltx_note_parts(node) else {
+        return false;
+    };
+    let mut body = String::new();
+    for child in content.children() {
+        if let Node::Element(el) = child.value() {
+            if has_class_token(el, "ltx_note_mark") || has_class_token(el, "ltx_note_type") {
+                continue;
+            }
+        }
+        collect_plain_text(
+            child,
+            in_interactive,
+            false,
+            rescued,
+            math_only_nodes,
+            &mut body,
+        );
+    }
+    let Some(trimmed) = collapse_non_empty(&body) else {
+        return true;
+    };
+    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+        out.push(' ');
+    }
+    out.push('[');
+    if let Some(m) = mark {
+        out.push_str(&m);
+        out.push_str(": ");
+    }
+    out.push_str(&trimmed);
+    out.push(']');
+    true
+}
+
+fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
+    if el.name() != "article" {
+        return None;
+    }
+    el.attr("data-depth")
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .filter(|&d| (1..=16).contains(&d))
+}
+
+fn hn_comment_depth(tr_node: NodeRef<'_, Node>) -> Option<u8> {
+    let Node::Element(tr_el) = tr_node.value() else {
+        return None;
+    };
+    if tr_el.name() != "tr" || !has_class_token(tr_el, "comtr") {
+        return None;
+    }
+    for desc in tr_node.descendants().skip(1) {
+        if let Node::Element(el) = desc.value() {
+            if el.name() == "td" && has_class_token(el, "ind") {
+                if let Some(depth) = el
+                    .attr("indent")
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+                    .filter(|&d| (1..=16).contains(&d))
+                {
+                    return Some(depth);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_hn_comment_layout_table(table: NodeRef<'_, Node>) -> bool {
+    if let Node::Element(el) = table.value() {
+        if has_class_token(el, "comment-tree") {
+            return true;
+        }
+    }
+    let mut has_ind = false;
+    let mut has_default = false;
+    for section in table.children() {
+        let Some(tag) = section.value().as_element().map(|e| e.name()) else {
+            continue;
+        };
+        if matches!(tag, "thead" | "caption" | "tfoot") {
+            return false;
+        }
+        let rows: Box<dyn Iterator<Item = NodeRef<'_, Node>>> = match tag {
+            "tbody" => Box::new(section.children()),
+            "tr" => Box::new(std::iter::once(section)),
+            _ => continue,
+        };
+        for row in rows {
+            if !matches!(row.value(), Node::Element(e) if e.name() == "tr") {
+                continue;
+            }
+            for cell in row.children() {
+                if let Node::Element(ce) = cell.value() {
+                    if ce.name() == "th" {
+                        return false;
+                    }
+                    if ce.name() == "td" {
+                        if has_class_token(ce, "ind") && ce.attr("indent").is_some() {
+                            has_ind = true;
+                        } else if has_class_token(ce, "default") {
+                            has_default = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    has_ind && has_default
+}
+
+fn format_author_list(authors: &[String]) -> Option<String> {
+    if authors.is_empty() {
+        return None;
+    }
+    let joined = if authors.len() > 3 {
+        format!("{}, {}, {} et al.", authors[0], authors[1], authors[2])
+    } else {
+        authors.join(", ")
+    };
+    clamp_meta_string(&joined, 120)
+}
+
+fn clamp_meta_string(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned = collapse_non_empty(raw)?;
+    if cleaned.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if cleaned.chars().count() <= max_chars {
+        Some(cleaned)
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars).collect();
+        while out.ends_with([' ', ',', ';', '-']) {
+            out.pop();
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+fn normalize_meta_author(raw: &str) -> Option<String> {
+    let collapsed = collapse_non_empty(raw)?;
+    let stripped = strip_prefix_ci(&collapsed, "by ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&collapsed);
+    let lower = stripped.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+        || stripped == "@"
+    {
+        return None;
+    }
+    clamp_meta_string(stripped, 120)
+}
+
+fn is_iso_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn normalize_meta_date(raw: &str) -> Option<String> {
+    let cleaned = collapse_non_empty(raw)?;
+    if cleaned.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let bytes = cleaned.as_bytes();
+    // YYYY-MM-DD or YYYY/MM/DD (with optional ISO time suffix)
+    if bytes.len() >= 10
+        && ((bytes[4] == b'-' && bytes[7] == b'-') || (bytes[4] == b'/' && bytes[7] == b'/'))
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 10
+            || matches!(bytes[10], b'T' | b't' | b' ' | b'Z' | b'z' | b'+' | b'-'))
+    {
+        let year: u16 = cleaned[0..4].parse().ok()?;
+        let month: u8 = cleaned[5..7].parse().ok()?;
+        let day: u8 = cleaned[8..10].parse().ok()?;
+        if (1900..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+    }
+    // YYYY-MM or YYYY/MM
+    if bytes.len() == 7
+        && matches!(bytes[4], b'-' | b'/')
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+    {
+        let year: u16 = cleaned[0..4].parse().ok()?;
+        let month: u8 = cleaned[5..7].parse().ok()?;
+        if (1900..=2100).contains(&year) && (1..=12).contains(&month) {
+            return Some(format!("{year:04}-{month:02}"));
+        }
+    }
+    // Bare YYYY
+    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_digit) {
+        let year: u16 = cleaned.parse().ok()?;
+        if (1900..=2100).contains(&year) {
+            return Some(cleaned);
+        }
+    }
+    // Human-readable date string containing a plausible 4-digit year (e.g. "March 4, 2023")
+    if cleaned.len() <= 32 && contains_plausible_year(&cleaned) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn contains_plausible_year(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    for i in 0..=b.len() - 4 {
+        let left_ok = i == 0 || !b[i - 1].is_ascii_digit();
+        let right_ok = i + 4 == b.len() || !b[i + 4].is_ascii_digit();
+        if left_ok
+            && right_ok
+            && b[i..i + 4].iter().all(u8::is_ascii_digit)
+            && matches!(&b[i..i + 2], b"19" | b"20")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_ld_is_excluded_type(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let check_ty = |raw: &str| {
+        let ty = raw.rsplit('/').next().unwrap_or(raw);
+        eq_any_ci(
+            ty,
+            &[
+                "Comment",
+                "Answer",
+                "ImageObject",
+                "VideoObject",
+                "AudioObject",
+                "BreadcrumbList",
+                "Offer",
+                "Review",
+                "Person",
+                "Organization",
+            ],
+        )
+    };
+    match obj.get("@type") {
+        Some(serde_json::Value::String(s)) => check_ty(s),
+        Some(serde_json::Value::Array(arr)) => {
+            !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(check_ty))
+        }
+        _ => false,
+    }
+}
+
+fn json_ld_is_paid_flag(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        Some(serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("false"),
+        _ => false,
+    }
+}
+
+fn extract_json_ld_authors(val: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let mut person_names: Vec<String> = Vec::new();
+    let mut other_names: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, name: String| {
+        if !list
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            list.push(name);
+        }
+    };
+    let mut collect_one = |item: &serde_json::Value| match item {
+        serde_json::Value::String(s) => {
+            if let Some(name) = normalize_meta_author(s) {
+                push_unique(&mut other_names, name);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let Some(raw_name) = map.get("name").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            let Some(name) = normalize_meta_author(raw_name) else {
+                return;
+            };
+            let is_person = match map.get("@type") {
+                Some(serde_json::Value::String(s)) => s
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(s)
+                    .eq_ignore_ascii_case("Person"),
+                Some(serde_json::Value::Array(arr)) => arr.iter().any(|t| {
+                    t.as_str().is_some_and(|s| {
+                        s.rsplit('/')
+                            .next()
+                            .unwrap_or(s)
+                            .eq_ignore_ascii_case("Person")
+                    })
+                }),
+                _ => false,
+            };
+            if is_person {
+                push_unique(&mut person_names, name);
+            } else {
+                push_unique(&mut other_names, name);
+            }
+        }
+        _ => {}
+    };
+
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter().take(16) {
+                collect_one(item);
+            }
+        }
+        other => collect_one(other),
+    }
+    (
+        format_author_list(&person_names),
+        format_author_list(&other_names),
+    )
+}
+
+fn walk_json_ld_metadata(
+    val: &serde_json::Value,
+    depth: usize,
+    person_author: &mut Option<String>,
+    fallback_author: &mut Option<String>,
+    date: &mut Option<String>,
+    is_paid: &mut bool,
+) {
+    if depth > 6 {
+        return;
+    }
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter().take(64) {
+                walk_json_ld_metadata(
+                    item,
+                    depth + 1,
+                    person_author,
+                    fallback_author,
+                    date,
+                    is_paid,
+                );
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(graph) = map.get("@graph") {
+                walk_json_ld_metadata(
+                    graph,
+                    depth + 1,
+                    person_author,
+                    fallback_author,
+                    date,
+                    is_paid,
+                );
+            }
+            if let Some(main_entity) = map.get("mainEntity") {
+                walk_json_ld_metadata(
+                    main_entity,
+                    depth + 1,
+                    person_author,
+                    fallback_author,
+                    date,
+                    is_paid,
+                );
+            }
+            if json_ld_is_paid_flag(map.get("isAccessibleForFree")) {
+                *is_paid = true;
+            }
+            if let Some(has_part) = map.get("hasPart") {
+                match has_part {
+                    serde_json::Value::Object(part) => {
+                        if json_ld_is_paid_flag(part.get("isAccessibleForFree")) {
+                            *is_paid = true;
+                        }
+                    }
+                    serde_json::Value::Array(parts) => {
+                        for part in parts.iter().take(16) {
+                            if let Some(part_obj) = part.as_object() {
+                                if json_ld_is_paid_flag(part_obj.get("isAccessibleForFree")) {
+                                    *is_paid = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if json_ld_is_excluded_type(map) {
+                return;
+            }
+            if let Some(raw_date) = map.get("datePublished").and_then(serde_json::Value::as_str) {
+                if let Some(parsed) = normalize_meta_date(raw_date) {
+                    if date.is_none()
+                        || (is_iso_ymd(&parsed) && !date.as_deref().is_some_and(is_iso_ymd))
+                    {
+                        *date = Some(parsed);
+                    }
+                }
+            }
+            if let Some(author_val) = map.get("author").or_else(|| map.get("creator")) {
+                let (p, o) = extract_json_ld_authors(author_val);
+                if person_author.is_none() {
+                    *person_author = p;
+                }
+                if fallback_author.is_none() {
+                    *fallback_author = o;
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

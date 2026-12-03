@@ -1,0 +1,20 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://reviews.example.net/forum?id=H1eCW3EKvH","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":2,"expected_error_kind":"challenge","expected_response_classification":"challenge","expected_title":"Verifying your browser | OpenReview","variants":[]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Verifying your browser | OpenReview</title>
+</head>
+<body>
+  <main class="main">
+    <div class="card">
+      <h1>Verifying your browser</h1>
+      <h2>Complete the check below to continue to OpenReview</h2>
+      <div class="widget" id="turnstile-container"></div>
+      <p class="status">Please complete the verification above.</p>
+      <p class="login-hint">Have an OpenReview account? <a href="/login">Sign in</a> to skip this check.</p>
+    </div>
+  </main>
+  <script src="/static/verify.js"></script>
+</body>
+</html>

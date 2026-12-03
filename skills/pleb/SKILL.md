@@ -178,8 +178,8 @@ Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `inva
 | `130` | Interactive TTY credential prompt interrupted (`SIGINT`/`SIGTERM`) |
 
 Key `--json` / `--jsonl` outputs:
-- **`FetchOutput`**: `{ url, final_url, representation_url?, status_code, content_type, title, content, content_bytes, strategy, content_outcome, acquired_sha256, escalated, truncated, next_offset?, timing_ms, warning?, resources?, tools?, ui_gates? }` (`--metadata-only` omits `content`; `status_code` is `0` on `cdp_attach`; `content_outcome` is `complete`, `incomplete_shell`, or `image_only_document`).
-- **`ExtractOutput`**: `{ url?, content_type, title, content?, content_bytes, content_outcome, acquired_sha256, truncated, next_offset?, timing_ms, warning?, resources?, tools?, ui_gates? }`.
+- **`FetchOutput`**: `{ url, final_url, representation_url?, status_code, content_type, title, author?, published_date?, content, content_bytes, strategy, content_outcome, acquired_sha256, escalated, truncated, next_offset?, timing_ms, warning?, resources?, tools?, ui_gates? }` (`--metadata-only` omits `content`; `status_code` is `0` on `cdp_attach`; `content_outcome` is `complete`, `incomplete_shell`, or `image_only_document`).
+- **`ExtractOutput`**: `{ url?, content_type, title, author?, published_date?, content?, content_bytes, content_outcome, acquired_sha256, truncated, next_offset?, timing_ms, warning?, resources?, tools?, ui_gates? }`.
 - **`UiGateDescriptor`**: `{ identifier, kind (tablist|disclosure|pagination|modal_overlay|visual_canvas), presence (in_dom|unmounted|mixed|opaque), section_heading?, in_dom_labels?, unmounted_labels?, gated_count, capped?, active_label?, untrusted_content }`.
 - **`BatchItemResult`**: untagged on `ok` (`true` -> `FetchOutput` fields with `content?`; `false` -> `{ url, ok, error, kind, block_reason?, exit_code }`).
 - **`StagedAssetOutput`**: `{ url, final_url, status_code, content_type, byte_count, staged_path, timing_ms }`.

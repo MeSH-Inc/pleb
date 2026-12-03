@@ -1029,6 +1029,18 @@ async fn call_fetch(
             {
                 lines.push(format!("Title: {title}"));
             }
+            let published_date = bounded
+                .as_ref()
+                .map_or(res.published_date.as_deref(), |metadata| {
+                    metadata["published_date"].as_str()
+                });
+            let author = bounded.as_ref().map_or(res.author.as_deref(), |metadata| {
+                metadata["author"].as_str()
+            });
+            if let Some(provenance) = crate::extract::format_provenance_line(published_date, author)
+            {
+                lines.push(provenance);
+            }
             lines.push(format!("URL: {}", res.final_url));
             let cached_part = if res.cached { " | Cached: true" } else { "" };
             lines.push(format!(
@@ -1220,7 +1232,13 @@ fn retain_discovery(object: &mut Value, remaining: &mut usize) {
 
 fn trim_document_headers(metadata: &mut Value) {
     let mut omitted = 0;
-    for field in ["representation_url", "warning", "sections"] {
+    for field in [
+        "representation_url",
+        "author",
+        "published_date",
+        "warning",
+        "sections",
+    ] {
         omitted += usize::from(metadata.as_object_mut().unwrap().remove(field).is_some());
     }
     if metadata.get("final_url").is_none() {
@@ -1356,6 +1374,8 @@ fn preflight_mcp_batch<'a>(
                     status_code: 200,
                     content_type: None,
                     title: None,
+                    author: None,
+                    published_date: None,
                     strategy: "network".into(),
                     content_outcome: ContentOutcome::Complete,
                     acquired_sha256: "0".repeat(64),
@@ -1444,6 +1464,8 @@ fn fit_mcp_batch_output(
                     "resources": item.resources, "tools": item.tools, "ui_gates": item.ui_gates,
                 });
                 set_optional(&mut metadata, "representation_url", item.representation_url.as_ref());
+                set_optional(&mut metadata, "author", item.author.as_ref());
+                set_optional(&mut metadata, "published_date", item.published_date.as_ref());
                 set_optional(&mut metadata, "warning", item.warning.as_ref());
                 metadata
             }
@@ -1497,6 +1519,12 @@ fn fit_mcp_batch_output(
                     if headers {
                         if let Some(title) = &item.title {
                             let _ = write!(text, "\nTitle: {}", clamp_meta_field(title, 200));
+                        }
+                        if let Some(provenance) = crate::extract::format_provenance_line(
+                            item.published_date.as_deref(),
+                            item.author.as_deref(),
+                        ) {
+                            let _ = write!(text, "\n{}", clamp_meta_field(&provenance, 200));
                         }
                         if item.final_url != item.url {
                             let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
@@ -1712,6 +1740,8 @@ async fn call_extract(
             "url",
             plan.url.as_ref().map(url::Url::as_str),
         );
+        set_optional(&mut metadata, "author", doc.author.as_ref());
+        set_optional(&mut metadata, "published_date", doc.published_date.as_ref());
         set_optional(&mut metadata, "warning", doc.warning.as_ref());
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
@@ -1726,6 +1756,17 @@ async fn call_extract(
         .map_or(doc.title.as_deref(), |metadata| metadata["title"].as_str())
     {
         lines.push(format!("Title: {title}"));
+    }
+    let published_date = bounded
+        .as_ref()
+        .map_or(doc.published_date.as_deref(), |metadata| {
+            metadata["published_date"].as_str()
+        });
+    let author = bounded.as_ref().map_or(doc.author.as_deref(), |metadata| {
+        metadata["author"].as_str()
+    });
+    if let Some(provenance) = crate::extract::format_provenance_line(published_date, author) {
+        lines.push(provenance);
     }
     lines.push(format!(
         "Content-Type: {} | Bytes: {} | SHA256: {}",
@@ -3037,6 +3078,8 @@ mod wire_tests {
                 status_code: 200,
                 content_type: Some("text/markdown".into()),
                 title: None,
+                author: None,
+                published_date: None,
                 strategy: "cronet".into(),
                 content_bytes: body.len(),
                 content: body.into(),

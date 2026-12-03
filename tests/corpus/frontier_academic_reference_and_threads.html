@@ -1,0 +1,24 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://papers.example.org/html/2402.01680v1","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Multi-Agent Systems Survey","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Yaqi Wang [†: Visiting student at Notre Dame.]","Benchmark latency improved by 40% [1] across distributed workers.","[Reply depth 1]","Nested reply confirming the benchmark methodology."],"forbidden_substrings":["††thanks:","#cite_note-smith-1","From Wikipedia, the free encyclopedia","avatars.githubusercontent.com"],"forbidden_resource_urls":["https://avatars.githubusercontent.com/u/12345","https://pypi-camo.freetls.fastly.net/abc123/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f63692d706173732e737667"],"minimum_output_bytes":140,"maximum_output_bytes":1800,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Multi-Agent Systems Survey</title></head>
+<body>
+  <main>
+    <div id="siteSub">From Wikipedia, the free encyclopedia</div>
+    <h1>Multi-Agent Systems Survey</h1>
+    <p>
+      <img src="https://avatars.githubusercontent.com/u/12345" alt="@author" width="40" height="40">
+      <img src="https://pypi-camo.freetls.fastly.net/abc123/68747470733a2f2f696d672e736869656c64732e696f2f62616467652f63692d706173732e737667" alt="CI Status Badge">
+    </p>
+    <p>
+      <span class="ltx_personname">Yaqi Wang</span>
+      <span class="ltx_note ltx_thanks_note"><sup class="ltx_note_mark">†</sup><span class="ltx_note_outer"><span class="ltx_note_content"><sup class="ltx_note_mark">†</sup><span class="ltx_note_type">thanks: </span>Visiting student at Notre Dame.</span></span></span>
+    </p>
+    <p>Benchmark latency improved by 40% <sup class="reference"><a href="#cite_note-smith-1">[1]</a></sup> across distributed workers.</p>
+    <section class="discussion">
+      <article id="c1" data-depth="0"><p>Top-level reviewer comment.</p></article>
+      <article id="c2" data-depth="1"><p>Nested reply confirming the benchmark methodology.</p></article>
+    </section>
+  </main>
+</body>
+</html>

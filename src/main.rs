@@ -82,6 +82,10 @@ struct ExtractOutput<'a> {
     url: Option<&'a str>,
     content_type: &'a str,
     title: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published_date: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<&'a str>,
     content_bytes: usize,
@@ -1040,6 +1044,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     url: plan.url.as_ref().map(url::Url::as_str),
                     content_type: &content_type,
                     title: doc.title.as_deref(),
+                    author: doc.author.as_deref(),
+                    published_date: doc.published_date.as_deref(),
                     content: (!metadata_only).then_some(doc.content.as_str()),
                     content_bytes,
                     content_outcome,
@@ -1065,6 +1071,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 if !quiet {
                     if let Some(ref title) = doc.title {
                         eprintln!("Title: {title}");
+                    }
+                    if let Some(provenance) = pleb::extract::format_provenance_line(
+                        doc.published_date.as_deref(),
+                        doc.author.as_deref(),
+                    ) {
+                        eprintln!("{provenance}");
                     }
                     if let Some(cue) = extract_opts.sections_cue(
                         doc.pre_slice_sections.as_ref(),
@@ -2437,6 +2449,10 @@ fn fetch_stderr_cues(
     let surface = Surface::CliFetch;
     if !authenticated {
         cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
+        cues.extend(pleb::extract::format_provenance_line(
+            res.published_date.as_deref(),
+            res.author.as_deref(),
+        ));
         cues.extend(options.extract.sections_cue(
             res.pre_slice_sections.as_ref(),
             &res.content,
@@ -2497,6 +2513,8 @@ mod tests {
             status_code: 200,
             content_type: Some("text/html".into()),
             title: Some("PrivateTitle".into()),
+            author: Some("PrivateAuthor".into()),
+            published_date: Some("2025-01-02".into()),
             content_bytes: content.len(),
             content,
             strategy: "reqwest".into(),
@@ -2561,6 +2579,7 @@ mod tests {
         let public = fetch_stderr_cues(&output, &options, false).join("\n");
         for detail in [
             "Title: PrivateTitle",
+            "Published: 2025-01-02 | Author: PrivateAuthor",
             "Sections (",
             "PrivateHeading",
             "r_deadbeef",

@@ -80,6 +80,9 @@ pub struct ResourceDescriptor {
 
 const IMAGE_NOISE_URL_PATTERNS: &[&str] = &[
     "shields.io",
+    "badgen.net",
+    "codecov.io",
+    "coveralls.io",
     "badge",
     "avatar",
     "gravatar",
@@ -554,12 +557,125 @@ fn resolve_http_url(raw: &str, base_url: &Url) -> Option<Url> {
     matches!(parsed.scheme(), "http" | "https").then_some(parsed)
 }
 
-fn is_image_noise_url(url: &Url) -> bool {
+pub(crate) fn is_image_noise_url(url: &Url) -> bool {
     let lower = url.as_str().to_ascii_lowercase();
-    if IMAGE_NOISE_URL_PATTERNS.iter().any(|p| lower.contains(p)) {
+    if IMAGE_NOISE_URL_PATTERNS.iter().any(|p| lower.contains(p))
+        || is_substack_small_avatar_url(&lower)
+    {
         return true;
     }
+    if let Some(decoded) = decode_camo_target_url(url) {
+        let decoded_lower = decoded.to_ascii_lowercase();
+        if IMAGE_NOISE_URL_PATTERNS
+            .iter()
+            .any(|p| decoded_lower.contains(p))
+            || decoded_lower.ends_with(".ico")
+        {
+            return true;
+        }
+    }
     url.path().to_ascii_lowercase().ends_with(".ico")
+}
+
+pub(crate) fn is_prunable_avatar_or_camo_badge_src(raw_src: &str) -> bool {
+    let trimmed = raw_src.trim();
+    let parsed = if trimmed.starts_with("//") {
+        Url::parse(&format!("https:{trimmed}")).ok()
+    } else {
+        Url::parse(trimmed).ok()
+    };
+    let Some(url) = parsed else {
+        return false;
+    };
+    let lower = url.as_str().to_ascii_lowercase();
+    if is_substack_small_avatar_url(&lower) {
+        return true;
+    }
+    if let Some(host) = url.host_str() {
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower == "avatars.githubusercontent.com"
+            || host_lower == "gravatar.com"
+            || host_lower.ends_with(".gravatar.com")
+        {
+            return true;
+        }
+    }
+    if let Some(decoded) = decode_camo_target_url(&url) {
+        let decoded_lower = decoded.to_ascii_lowercase();
+        const CAMO_BADGE_PATTERNS: &[&str] = &[
+            "shields.io",
+            "badgen.net",
+            "codecov.io",
+            "coveralls.io",
+            "badge",
+        ];
+        if CAMO_BADGE_PATTERNS
+            .iter()
+            .any(|p| decoded_lower.contains(p))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_substack_small_avatar_url(lower: &str) -> bool {
+    if lower.contains("_44x44.") || lower.contains("_48x48.") {
+        return true;
+    }
+    if !lower.contains("substackcdn.com/image/fetch/") {
+        return false;
+    }
+    let mut rest = lower;
+    while let Some(pos) = rest.find("w_") {
+        let after_w = &rest[pos + 2..];
+        let w_len = after_w.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if let Ok(w) = after_w[..w_len].parse::<u32>() {
+            if let Some(after_h) = after_w[w_len..].strip_prefix(",h_") {
+                let h_len = after_h.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(h) = after_h[..h_len].parse::<u32>() {
+                    if w == h && w <= 128 {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &rest[pos + 2..];
+    }
+    false
+}
+
+fn decode_camo_target_url(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !(host == "camo.githubusercontent.com"
+        || host.starts_with("pypi-camo.")
+        || host.starts_with("camo."))
+    {
+        return None;
+    }
+    let hex_seg = url.path_segments()?.rfind(|s| !s.is_empty())?;
+    if hex_seg.len() < 16 || hex_seg.len() > 4096 || !hex_seg.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex_seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        decoded.push((hi << 4) | lo);
+    }
+    let target = String::from_utf8(decoded).ok()?;
+    let lower = target.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then_some(target)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn has_image_noise_class(el: &scraper::node::Element) -> bool {

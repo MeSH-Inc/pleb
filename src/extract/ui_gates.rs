@@ -1281,7 +1281,8 @@ fn analyze_tree<'a>(
                 ctx.enclosing_section
             };
 
-            let is_tablist = role.is_some_and(|r| r.eq_ignore_ascii_case("tablist"));
+            let is_tablist = role.is_some_and(|r| r.eq_ignore_ascii_case("tablist"))
+                || (matches!(tag, "ul" | "ol" | "div") && has_bootstrap_tablist_class(el));
             let nearest_tablist = if is_tablist {
                 Some(node.id())
             } else {
@@ -1306,7 +1307,9 @@ fn analyze_tree<'a>(
                 }
             }
 
-            if role.is_some_and(|r| r.eq_ignore_ascii_case("tabpanel")) {
+            if role.is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
+                || has_class_token(el, "tab-pane")
+            {
                 state.tabpanels.insert(node.id());
                 if let Some(labelled) = el.attr("aria-labelledby") {
                     for tok in labelled.split_whitespace() {
@@ -1324,17 +1327,31 @@ fn analyze_tree<'a>(
                     .attr("aria-disabled")
                     .is_some_and(|d| d.trim().eq_ignore_ascii_case("true"));
 
-            if role.is_some_and(|r| r.eq_ignore_ascii_case("tab")) && !is_disabled {
-                let aria_selected = el.attr("aria-selected").and_then(|v| {
-                    let t = v.trim();
-                    if t.eq_ignore_ascii_case("true") {
-                        Some(true)
-                    } else if t.eq_ignore_ascii_case("false") {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                });
+            let is_aria_tab = role.is_some_and(|r| r.eq_ignore_ascii_case("tab"));
+            let is_bs_tab = !is_aria_tab && is_bootstrap_tab_trigger(el);
+            if (is_aria_tab || is_bs_tab) && !is_disabled {
+                let aria_selected = el
+                    .attr("aria-selected")
+                    .and_then(|v| {
+                        let t = v.trim();
+                        if t.eq_ignore_ascii_case("true") {
+                            Some(true)
+                        } else if t.eq_ignore_ascii_case("false") {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        if !is_bs_tab {
+                            return None;
+                        }
+                        let self_active = has_class_token(el, "active");
+                        let li_active = node.parent().is_some_and(|p| {
+                            matches!(p.value(), Node::Element(pe) if pe.name() == "li" && has_class_token(pe, "active"))
+                        });
+                        Some(self_active || li_active)
+                    });
                 let group_key = if let Some(tl) = ctx.nearest_tablist {
                     TabGroupKey::Tablist(tl)
                 } else {
@@ -1532,6 +1549,12 @@ fn resolve_tab_panel(
         if forward_targets.len() != 1 {
             return None;
         }
+    } else if let Some(fragment_id) = bootstrap_tab_target_id(tab_el) {
+        if state.id_counts.get(fragment_id) != Some(&1) {
+            return None;
+        }
+        let pid = *state.unique_id_to_node.get(fragment_id)?;
+        forward_targets.push(pid);
     }
 
     let mut reverse_targets: Vec<NodeId> = Vec::new();
@@ -1653,6 +1676,43 @@ fn extract_heading_inside(node: NodeRef<'_, Node>, max_bytes: usize) -> Option<S
         }
     }
     None
+}
+
+fn has_class_token(el: &scraper::node::Element, token: &str) -> bool {
+    el.attr("class").is_some_and(|classes| {
+        classes
+            .split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(token))
+    })
+}
+
+fn has_bootstrap_tablist_class(el: &scraper::node::Element) -> bool {
+    has_class_token(el, "nav-tabs") || has_class_token(el, "nav-pills")
+}
+
+fn is_bootstrap_tab_trigger(el: &scraper::node::Element) -> bool {
+    if !matches!(el.name(), "a" | "button") {
+        return false;
+    }
+    ["data-toggle", "data-bs-toggle"].iter().any(|attr| {
+        el.attr(attr).is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("tab") || t.eq_ignore_ascii_case("pill")
+        })
+    })
+}
+
+fn bootstrap_tab_target_id(el: &scraper::node::Element) -> Option<&str> {
+    if !is_bootstrap_tab_trigger(el) {
+        return None;
+    }
+    ["data-bs-target", "data-target", "href"]
+        .iter()
+        .find_map(|attr| {
+            let raw = el.attr(attr)?.trim();
+            let id = raw.strip_prefix('#')?.trim();
+            (!id.is_empty() && !id.contains(char::is_whitespace)).then_some(id)
+        })
 }
 
 fn is_pagination_label(label: &str) -> bool {

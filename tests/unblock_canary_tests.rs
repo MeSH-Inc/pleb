@@ -395,6 +395,8 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         status_code: 200,
         content_type: None,
         title: None,
+        author: None,
+        published_date: None,
         content: content.into(),
         content_bytes: content.len(),
         strategy: "cronet".into(),

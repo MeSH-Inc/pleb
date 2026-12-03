@@ -957,3 +957,65 @@ fn hidden_boilerplate_does_not_mask_empty_spa_shell_while_react_streaming_ssr_st
         ResponseClassification::Ok
     );
 }
+
+#[test]
+fn http_203_pow_challenge_and_openreview_browser_verify_classify_as_challenge_without_false_positives(
+) {
+    let pmc_203 = r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>Preparing to download ...</title>
+  <style>body { visibility: hidden; }</style>
+  <script>
+    const challengeId = "pow-abc-123";
+    const bits = 12;
+  </script>
+</head>
+<body>
+  <div id="cookie-required" hidden>
+    <h1>Cookies must be enabled</h1>
+    <p>Please enable cookies in your browser to continue.</p>
+  </div>
+</body>
+</html>"#;
+    assert!(matches!(
+        classify_response(203, true, pmc_203),
+        ResponseClassification::Challenge { status: 203, .. }
+    ));
+
+    let openreview_200 = r#"<!DOCTYPE html>
+<html>
+<head><title>Verifying your browser | OpenReview</title></head>
+<body>
+  <h1>Verifying your browser</h1>
+  <h2>Complete the check below to continue to OpenReview</h2>
+  <p class="status">Please complete the verification above.</p>
+  <script src="/static/verify.js"></script>
+</body>
+</html>"#;
+    assert!(matches!(
+        classify_response(200, true, openreview_200),
+        ResponseClassification::Challenge { status: 200, .. }
+    ));
+
+    // Inverse 1: HTTP 203 transforming proxy delivering a full article stays Ok.
+    let proxy_203_article = format!(
+        r#"<!DOCTYPE html><html><head><title>Proxy Article</title></head><body><main><h1>Proxy Cache Result</h1><p>{}</p></main></body></html>"#,
+        "Substantial article prose served through a non-authoritative HTTP 203 proxy. ".repeat(15)
+    );
+    assert_eq!(
+        classify_response(203, true, &proxy_203_article),
+        ResponseClassification::Ok
+    );
+
+    // Inverse 2: long prose article quoting OpenReview / cookie interstitial phrases stays Ok.
+    let prose_quoting_interstitials = format!(
+        r#"<!DOCTYPE html><html><head><title>Bot Gate Survey</title><script>window.x=1;</script></head><body><article><h1>Understanding Browser Verification</h1><p>Sites often show "Verifying your browser", "Complete the check below", and "Cookies must be enabled" during proof-of-work challenges. {}</p></article></body></html>"#,
+        "Detailed analysis of web gateway interstitial behavior and client verification. "
+            .repeat(15)
+    );
+    assert_eq!(
+        classify_response(200, true, &prose_quoting_interstitials),
+        ResponseClassification::Ok
+    );
+}

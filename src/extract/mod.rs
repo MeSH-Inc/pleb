@@ -294,6 +294,8 @@ impl SectionMatch {
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub title: Option<String>,
+    pub author: Option<String>,
+    pub published_date: Option<String>,
     pub content: String,
     pub truncated: bool,
     pub next_offset: Option<usize>,
@@ -304,6 +306,20 @@ pub struct ExtractedDocument {
     pub section_matches: Vec<SectionMatch>,
     pub tools: Vec<WebMcpToolDescriptor>,
     pub ui_gates: Vec<UiGateDescriptor>,
+}
+
+/// Format optional document provenance (`Published: ... | Author: ...`) as a single
+/// compact header line shared across CLI `stderr` and MCP text headers.
+pub fn format_provenance_line(
+    published_date: Option<&str>,
+    author: Option<&str>,
+) -> Option<String> {
+    match (published_date, author) {
+        (Some(date), Some(author)) => Some(format!("Published: {date} | Author: {author}")),
+        (Some(date), None) => Some(format!("Published: {date}")),
+        (None, Some(author)) => Some(format!("Author: {author}")),
+        (None, None) => None,
+    }
 }
 
 impl ExtractedDocument {
@@ -643,6 +659,7 @@ fn extract_document_parsed_inner(
 
     let doc = parsed.unwrap_or_else(|| ParsedHtml::parse(body));
     let title = doc.title();
+    let meta = doc.document_metadata();
     let effective_base = doc.effective_base_url(page_url);
     let tools = doc.extract_webmcp_tools(page_url);
 
@@ -682,14 +699,51 @@ fn extract_document_parsed_inner(
         }
         OutputFormat::Axtree => unreachable!(),
     };
+    let warning = if meta.is_paid_content
+        && options.format != OutputFormat::Html
+        && looks_paywall_truncated(&raw_content)
+    {
+        Some(
+            "page declares paid/metered access (isAccessibleForFree=false); content may be truncated by a paywall"
+                .to_string(),
+        )
+    } else {
+        None
+    };
     Ok(ExtractedDocument {
         title,
+        author: meta.author,
+        published_date: meta.published_date,
         content: raw_content,
+        warning,
         resources,
         tools,
         ui_gates,
         ..ExtractedDocument::default()
     })
+}
+
+fn looks_paywall_truncated(content: &str) -> bool {
+    if content.len() < 2_500 {
+        return true;
+    }
+    if content.len() >= 6_000 {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    const PAYWALL_PROMPTS: &[&str] = &[
+        "subscribe to continue reading",
+        "this post is for paid subscribers",
+        "this post is for paying subscribers",
+        "become a paid subscriber",
+        "subscribe to read the full",
+        "sign in to continue reading",
+        "log in to continue reading",
+        "to continue reading, please subscribe",
+        "create a free account to continue reading",
+        "already a subscriber",
+    ];
+    PAYWALL_PROMPTS.iter().any(|p| lower.contains(p))
 }
 
 /// Extract and merge browser-revealed tab/disclosure panel snapshots through the standard
@@ -961,6 +1015,18 @@ fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOpt
         strip_concealed_unicode(&mut doc.content);
         if let Some(title) = &mut doc.title {
             strip_concealed_unicode(title);
+        }
+        if let Some(author) = &mut doc.author {
+            strip_concealed_unicode(author);
+            if author.trim().is_empty() {
+                doc.author = None;
+            }
+        }
+        if let Some(published_date) = &mut doc.published_date {
+            strip_concealed_unicode(published_date);
+            if published_date.trim().is_empty() {
+                doc.published_date = None;
+            }
         }
     }
 }

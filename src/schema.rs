@@ -557,6 +557,8 @@ fn output_definitions() -> Value {
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
     let discovery = json!({
+        "author": string,
+        "published_date": string,
         "resources": nonempty_array(reference("ResourceDescriptor")),
         "sections": {
             "type": "array", "minItems": 2, "maxItems": MAX_SECTION_SELECTORS,
