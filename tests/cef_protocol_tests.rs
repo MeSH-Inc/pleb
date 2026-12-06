@@ -6,8 +6,9 @@ use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::fetch::{fetch_document, FetchError, FetchOptions};
 use pleb::policy::RenderMode;
 use pleb::transport::cef::{
-    find_renderer_in, probe_renderer_binary, probe_renderer_in, CefProtocolError, CefRenderOptions,
-    CefRenderer, CefTimeoutError, RendererProbe, EXPECTED_PROTOCOL,
+    expected_platform_sandbox, find_renderer_in, probe_renderer_binary, probe_renderer_in,
+    CefProtocolError, CefRenderOptions, CefRenderer, CefSandboxError, CefStartupError,
+    CefStartupFailureKind, CefTimeoutError, RendererProbe, EXPECTED_PROTOCOL,
 };
 use pleb::transport::{transport_error_kind, TransportError, TransportErrorKind};
 use std::fs;
@@ -38,13 +39,14 @@ async fn v4_meta_mock_renderer_handles_metadata_selectors_and_errors() {
     let script = format!(
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
 args_log = {log_path:?}
 with open(args_log, "a") as f:
     f.write("ARGS=" + json.dumps(sys.argv[1:]) + "\n")
 
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "error": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -90,7 +92,8 @@ for raw in sys.stdin:
         sys.stdout.buffer.write(html)
         sys.stdout.buffer.flush()
 "#,
-        log_path = log_file.display().to_string()
+        log_path = log_file.display().to_string(),
+        platform = expected_platform_sandbox()
     );
     write_executable(&renderer_bin, &script);
 
@@ -258,6 +261,7 @@ async fn mismatched_ready_banner_preserves_protocol_error_without_relaunch() {
         &renderer_bin,
         r#"#!/bin/sh
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 echo launch >> "$PLEB_HOME/renderer-launches"
 echo "renderer startup diagnostic" >&2
 printf '%s\n' '{"ready":true,"protocol":"v3-cf-aware"}'
@@ -312,7 +316,7 @@ fn renderer_override_and_no_home_cef_isolation() {
     let custom_bin = custom_dir.path().join("custom-renderer");
     write_executable(
         &custom_bin,
-        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\nexit 0\n",
+        "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nexit 0\n",
     );
 
     let renderer = CefRenderer::new_direct(empty_state.path().to_path_buf(), None, false)
@@ -374,7 +378,11 @@ int main(void) {
 
     FILE* tmp = tmpfile();
     assert(tmp != NULL);
-    pleb_write_ready(tmp, 1, NULL);
+    PlebSandboxStatus sb = {0};
+    sb.verified = 1;
+    snprintf(sb.platform, sizeof(sb.platform), "macos_seatbelt");
+    snprintf(sb.detail, sizeof(sb.detail), "file_probe=blocked(1)");
+    pleb_write_ready_detailed(tmp, 1, &sb, NULL, NULL);
     pleb_write_response(tmp, 200, "https://example.com/a\"b", "<b>hi</b>", 9, NULL, 0, NULL, NULL);
     pleb_write_response(tmp, 0, "https://example.com/err", NULL, 0, NULL, 0, "load error -105", "load_error");
     rewind(tmp);
@@ -383,6 +391,9 @@ int main(void) {
     int too_long = 0;
     assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
     assert(too_long == 0 && strstr(rline, "\"ready\":true") != NULL);
+    assert(strstr(rline, "\"sandbox_capability\":\"sandbox-v1\"") != NULL);
+    assert(strstr(rline, "\"verified\":true") != NULL);
+    assert(strstr(rline, "\"platform\":\"macos_seatbelt\"") != NULL);
     free(rline);
 
     assert(pleb_read_line(tmp, &rline, PLEB_MAX_REQUEST_LINE_BYTES, &too_long) == 1);
@@ -440,7 +451,7 @@ fn adversarial_explicit_missing_renderer_override_does_not_fallback_to_state_dir
     let state_renderer = cef_dir.join("pleb-renderer");
     fs::write(
         &state_renderer,
-        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n",
+        b"#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\n",
     )
     .unwrap();
 
@@ -1255,5 +1266,267 @@ function runReveal(setupFn, cfg) {
         "Node reveal_script.js test failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_unsandboxed_renderer_and_invalid_banners_fail_closed_before_url_delivery() {
+    // 1. Legacy v6-meta binary missing PLEB_RENDERER_SANDBOX=sandbox-v1 is rejected by disk probe
+    //    with zero launches and zero URL delivery.
+    let legacy_dir = state_dir_with_cef();
+    let legacy_bin = legacy_dir.path().join("cef/pleb-renderer");
+    let legacy_log = legacy_dir.path().join("legacy.log");
+    write_executable(
+        &legacy_bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\necho launched >> {:?}\nexit 0\n",
+            legacy_log
+        ),
+    );
+    assert!(matches!(
+        probe_renderer_binary(&legacy_bin),
+        RendererProbe::ProtocolMismatch {
+            found: Some(ref f),
+            ..
+        } if f.contains("unsandboxed")
+    ));
+    let legacy_renderer = CefRenderer::new_direct(legacy_dir.path().to_path_buf(), None, false);
+    let err = legacy_renderer
+        .render(
+            "https://mock.example/legacy",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefProtocolError>());
+    assert!(!legacy_log.exists(), "legacy binary must never be launched");
+
+    // 2. Malformed / contradictory / wrong-platform / oversized banners fail with CefProtocolError,
+    //    exactly 1 launch, and 0 URLs written.
+    let wrong_platform = if expected_platform_sandbox() == "macos_seatbelt" {
+        "linux_namespace_seccomp"
+    } else {
+        "macos_seatbelt"
+    };
+    let oversized = format!(
+        "{{\"ready\":true,\"protocol\":\"v6-meta\",\"sandbox_capability\":\"sandbox-v1\",\"renderer_sandbox\":{{\"verified\":true,\"platform\":\"{}\",\"detail\":\"{}\"}}}}",
+        expected_platform_sandbox(),
+        "x".repeat(70 * 1024)
+    );
+    let protocol_cases = [
+        (
+            "missing_sandbox_evidence",
+            r#"{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1"}"#.to_string(),
+        ),
+        (
+            "contradictory_unverified",
+            format!(
+                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":false,"platform":"{}"}}}}"#,
+                expected_platform_sandbox()
+            ),
+        ),
+        (
+            "wrong_platform",
+            format!(
+                r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{wrong_platform}"}}}}"#
+            ),
+        ),
+        (
+            "unknown_error_kind",
+            r#"{"ready":false,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","error":"boom","error_kind":"mystery_kind"}"#.to_string(),
+        ),
+        ("malformed_json", "not-json".to_string()),
+        ("oversized_banner", oversized),
+    ];
+
+    for (case_name, banner_line) in protocol_cases {
+        let dir = state_dir_with_cef();
+        let bin = dir.path().join("cef/pleb-renderer");
+        let launch_log = dir.path().join("launches.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+import sys
+with open({launch_log:?}, "a") as f:
+    f.write("launch\n")
+sys.stdout.write({banner_line:?} + "\n")
+sys.stdout.flush()
+data = sys.stdin.read()
+if data:
+    with open({stdin_log:?}, "a") as f:
+        f.write(data)
+"#,
+            launch_log = launch_log,
+            banner_line = banner_line,
+            stdin_log = stdin_log,
+        );
+        write_executable(&bin, &script);
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_path_buf(),
+            cef_renderer_executable: Some(bin),
+            cef_timeout: Duration::from_secs(5),
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = fetch_document(
+            &ctx,
+            "https://mock.example/protocol-case",
+            &FetchOptions {
+                render: RenderMode::Cef,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, FetchError::CefUnavailable(_)),
+            "{case_name}: expected CefUnavailable, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&launch_log).unwrap(),
+            "launch\n",
+            "{case_name}: must not relaunch on protocol failure"
+        );
+        assert!(
+            !stdin_log.exists(),
+            "{case_name}: must not deliver any URL after failed handshake"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn typed_sandbox_failure_and_early_eof_fail_closed_without_retries() {
+    // 1. Typed sandbox_init_failed -> CefSandboxError -> FetchError::CefUnavailable (1 launch, 0 URLs).
+    let dir = state_dir_with_cef();
+    let bin = dir.path().join("cef/pleb-renderer");
+    let launch_log = dir.path().join("launches.log");
+    let stdin_log = dir.path().join("stdin.log");
+    write_executable(
+        &bin,
+        &format!(
+            r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+import json, sys
+with open({launch_log:?}, "a") as f:
+    f.write("launch\n")
+sys.stderr.write("seatbelt policy denied\n")
+sys.stderr.flush()
+sys.stdout.write(json.dumps({{
+    "ready": False,
+    "protocol": "v6-meta",
+    "sandbox_capability": "sandbox-v1",
+    "renderer_sandbox": {{"verified": False, "platform": {platform:?}, "detail": "file_probe=unblocked"}},
+    "error": "sandbox policy failed",
+    "error_kind": "sandbox_init_failed"
+}}) + "\n")
+sys.stdout.flush()
+data = sys.stdin.read()
+if data:
+    with open({stdin_log:?}, "a") as f:
+        f.write(data)
+"#,
+            launch_log = launch_log,
+            stdin_log = stdin_log,
+            platform = expected_platform_sandbox(),
+        ),
+    );
+    let direct = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+    let err = direct
+        .render(
+            "https://mock.example/sandbox-fail",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefSandboxError>(), "got {err:?}");
+    assert!(err.to_string().contains("sandbox policy failed"));
+    assert_eq!(fs::read_to_string(&launch_log).unwrap(), "launch\n");
+
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_path_buf(),
+        cef_renderer_executable: Some(bin),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let fetch_err = fetch_document(
+        &ctx,
+        "https://mock.example/sandbox-fail",
+        &FetchOptions {
+            render: RenderMode::Cef,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(fetch_err, FetchError::CefUnavailable(_)));
+    assert_eq!(fetch_err.exit_code(), 1);
+    assert_eq!(fs::read_to_string(&launch_log).unwrap(), "launch\nlaunch\n");
+    assert!(!stdin_log.exists());
+
+    // 2. Early EOF before banner -> CefStartupError retaining exit status and stderr (1 launch).
+    let eof_dir = state_dir_with_cef();
+    let eof_bin = eof_dir.path().join("cef/pleb-renderer");
+    let eof_log = eof_dir.path().join("launches.log");
+    write_executable(
+        &eof_bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\necho launch >> {:?}\necho 'missing dylib diagnostic' >&2\nexit 42\n",
+            eof_log
+        ),
+    );
+    let eof_direct = CefRenderer::new_direct(eof_dir.path().to_path_buf(), None, false);
+    let err = eof_direct
+        .render(
+            "https://mock.example/early-eof",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<CefStartupError>(), "got {err:?}");
+    let text = err.to_string();
+    assert!(text.contains("exit code 42"), "{text}");
+    assert!(text.contains("missing dylib diagnostic"), "{text}");
+    assert_eq!(fs::read_to_string(&eof_log).unwrap(), "launch\n");
+}
+
+#[test]
+fn daemon_v6_header_decodes_additive_cef_startup_failure_compatibly() {
+    #[derive(serde::Deserialize)]
+    struct LegacyDaemonResponseHeader {
+        ok: bool,
+        error: Option<String>,
+        error_kind: Option<TransportErrorKind>,
+    }
+
+    let hdr = pleb::daemon::DaemonResponseHeader::err(
+        "sandbox init refused",
+        Some(TransportErrorKind::LoadError),
+        None,
+    )
+    .with_cef_startup_failure(Some(CefStartupFailureKind::SandboxInitializationFailed));
+    let wire = serde_json::to_string(&hdr).unwrap();
+
+    // Older v6 readers lacking `cef_startup_failure` still decode cleanly with `LoadError`.
+    let legacy: LegacyDaemonResponseHeader = serde_json::from_str(&wire).unwrap();
+    assert!(!legacy.ok);
+    assert_eq!(legacy.error.as_deref(), Some("sandbox init refused"));
+    assert_eq!(legacy.error_kind, Some(TransportErrorKind::LoadError));
+
+    // Current v6 readers preserve the typed `cef_startup_failure` discriminator.
+    let current: pleb::daemon::DaemonResponseHeader = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        current.cef_startup_failure,
+        Some(CefStartupFailureKind::SandboxInitializationFailed)
     );
 }

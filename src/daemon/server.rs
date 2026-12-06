@@ -16,7 +16,7 @@ use super::protocol::{
     DaemonResponseHeader, BUILD_ID, MAX_HEADER_LINE_BYTES, PROTOCOL_VERSION,
 };
 use crate::context::ensure_private_dir;
-use crate::transport::cef::{CefRenderOptions, CefRenderer};
+use crate::transport::cef::{cef_startup_failure_kind, CefRenderOptions, CefRenderer};
 use crate::transport::{
     is_retryable_network_error, transport_error_kind, ChallengeTransportError,
     RequestHeaderOptions, ResponseTooLargeError, TransportClient, TransportErrorKind,
@@ -625,9 +625,14 @@ async fn handle_connection(
                             let _ = write_frame(&mut write_half, &hdr, &combined).await;
                         }
                         Err(err) => {
-                            let kind =
-                                transport_error_kind(&err).unwrap_or(TransportErrorKind::Network);
-                            let hdr = DaemonResponseHeader::err(err.to_string(), Some(kind), None);
+                            let startup_failure = cef_startup_failure_kind(&err);
+                            let kind = if startup_failure.is_some() {
+                                TransportErrorKind::LoadError
+                            } else {
+                                transport_error_kind(&err).unwrap_or(TransportErrorKind::Network)
+                            };
+                            let hdr = DaemonResponseHeader::err(err.to_string(), Some(kind), None)
+                                .with_cef_startup_failure(startup_failure);
                             let _ = write_frame(&mut write_half, &hdr, &[]).await;
                         }
                     }

@@ -13,9 +13,29 @@ use thiserror::Error;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 pub const EXPECTED_PROTOCOL: &str = "v6-meta";
+pub const EXPECTED_SANDBOX_CAPABILITY: &str = "sandbox-v1";
 const PROTOCOL_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_PROTOCOL=";
+const SANDBOX_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_SANDBOX=";
+const MAX_READY_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn expected_platform_sandbox() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos_seatbelt"
+    } else if cfg!(target_os = "linux") {
+        "linux_namespace_seccomp"
+    } else {
+        "unsupported"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CefStartupFailureKind {
+    SandboxInitializationFailed,
+    RendererStartupFailed,
+}
 
 #[derive(Debug, Error)]
 #[error("{0}")]
@@ -24,6 +44,24 @@ pub struct CefTimeoutError(pub String);
 #[derive(Debug, Error)]
 #[error("{0}")]
 pub struct CefProtocolError(pub String);
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct CefSandboxError(pub String);
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct CefStartupError(pub String);
+
+pub fn cef_startup_failure_kind(err: &anyhow::Error) -> Option<CefStartupFailureKind> {
+    if err.is::<CefSandboxError>() {
+        return Some(CefStartupFailureKind::SandboxInitializationFailed);
+    }
+    if err.is::<CefStartupError>() {
+        return Some(CefStartupFailureKind::RendererStartupFailed);
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RendererProbe {
@@ -99,14 +137,33 @@ struct RendererRequest<'a> {
     scroll: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct RendererSandboxEvidence {
+    verified: bool,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ReadyBanner {
     ready: bool,
     #[serde(default)]
     protocol: String,
     #[serde(default)]
+    sandbox_capability: Option<String>,
+    #[serde(default)]
+    renderer_sandbox: Option<RendererSandboxEvidence>,
+    #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    error_kind: Option<String>,
 }
+
+#[derive(Debug, Error)]
+#[error("pleb-renderer closed stdout before sending ready handshake")]
+struct ReadyEarlyEofError;
 
 #[derive(Deserialize)]
 struct RendererResponseHeader {
@@ -505,24 +562,49 @@ impl CefRenderer {
                 })
             }
             Ok(Ok((_, Err(e)))) => {
-                drop(kill_guard);
+                let exit_detail = if e.is::<ReadyEarlyEofError>() {
+                    reap_child_status(&mut kill_guard)
+                } else {
+                    drop(kill_guard);
+                    None
+                };
+                let typed_err = if e.is::<ReadyEarlyEofError>() {
+                    let base = match exit_detail {
+                        Some(status_text) => format!(
+                            "pleb-renderer exited before sending ready handshake ({status_text})"
+                        ),
+                        None => {
+                            "pleb-renderer closed stdout before sending ready handshake".to_string()
+                        }
+                    };
+                    anyhow::Error::new(CefStartupError(base))
+                } else {
+                    e
+                };
                 match renderer_stderr_tail(&stderr_tail) {
                     Some(stderr) => {
-                        let message = format!("{e}\nRenderer stderr:\n{stderr}");
-                        Err(e.context(message))
+                        let message = format!("{typed_err}\nRenderer stderr:\n{stderr}");
+                        Err(typed_err.context(message))
                     }
-                    None => Err(e),
+                    None => Err(typed_err),
                 }
             }
             Ok(Err(_)) => {
-                drop(kill_guard);
-                bail!(
-                    "{}",
-                    append_stderr_tail(
-                        "CEF renderer exited before ready handshake".to_string(),
-                        &stderr_tail,
-                    )
-                )
+                let exit_detail = reap_child_status(&mut kill_guard);
+                let base = match exit_detail {
+                    Some(status_text) => {
+                        format!("CEF renderer exited before ready handshake ({status_text})")
+                    }
+                    None => "CEF renderer exited before ready handshake".to_string(),
+                };
+                let typed_err = anyhow::Error::new(CefStartupError(base));
+                match renderer_stderr_tail(&stderr_tail) {
+                    Some(stderr) => {
+                        let message = format!("{typed_err}\nRenderer stderr:\n{stderr}");
+                        Err(typed_err.context(message))
+                    }
+                    None => Err(typed_err),
+                }
             }
             Err(_) => {
                 drop(kill_guard);
@@ -557,18 +639,86 @@ impl Drop for CefRenderer {
     }
 }
 
-fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
-    let mut line = String::new();
-    let n = stdout.read_line(&mut line)?;
-    if n == 0 {
-        bail!("pleb-renderer closed stdout before sending ready handshake");
+fn reap_child_status(kill_guard: &mut KillOnDrop) -> Option<String> {
+    let mut child = kill_guard.0.take()?;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    }?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Some(format!("signal {sig}"));
+        }
     }
-    let banner: ReadyBanner = serde_json::from_str(line.trim()).map_err(|e| {
-        anyhow::anyhow!(
+    match status.code() {
+        Some(code) => Some(format!("exit code {code}")),
+        None => Some(status.to_string()),
+    }
+}
+
+fn read_bounded_sync_line(
+    reader: &mut BufReader<ChildStdout>,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl_pos > max_bytes {
+                return Err(anyhow::Error::new(CefProtocolError(format!(
+                    "pleb-renderer ready banner exceeded {max_bytes} byte limit"
+                ))));
+            }
+            buf.extend_from_slice(&chunk[..nl_pos]);
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(anyhow::Error::new(CefProtocolError(format!(
+                "pleb-renderer ready banner exceeded {max_bytes} byte limit"
+            ))));
+        }
+        buf.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
+    }
+    while buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        anyhow::Error::new(CefProtocolError(format!(
+            "pleb-renderer ready banner was not valid UTF-8: {e}"
+        )))
+    })
+}
+
+fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
+    let Some(line) = read_bounded_sync_line(stdout, MAX_READY_LINE_BYTES)? else {
+        return Err(anyhow::Error::new(ReadyEarlyEofError));
+    };
+    let trimmed = line.trim();
+    let banner: ReadyBanner = serde_json::from_str(trimmed).map_err(|e| {
+        anyhow::Error::new(CefProtocolError(format!(
             "invalid pleb-renderer ready banner '{}': {}",
-            line.trim(),
-            e
-        )
+            trimmed, e
+        )))
     })?;
     if banner.protocol != EXPECTED_PROTOCOL {
         return Err(anyhow::Error::new(CefProtocolError(format!(
@@ -578,13 +728,54 @@ fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
             rebuild_command_hint()
         ))));
     }
+    if banner.sandbox_capability.as_deref() != Some(EXPECTED_SANDBOX_CAPABILITY) {
+        return Err(anyhow::Error::new(CefProtocolError(format!(
+            "pleb-renderer reported sandbox capability '{}' (expected {}); rebuild with: {}",
+            banner.sandbox_capability.as_deref().unwrap_or("none"),
+            EXPECTED_SANDBOX_CAPABILITY,
+            rebuild_command_hint()
+        ))));
+    }
     if !banner.ready {
-        bail!(
-            "pleb-renderer failed startup: {}",
-            banner
-                .error
-                .unwrap_or_else(|| "unknown initialization error".to_string())
-        );
+        let detail = banner
+            .error
+            .unwrap_or_else(|| "unknown initialization error".to_string());
+        let sandbox_note = banner
+            .renderer_sandbox
+            .as_ref()
+            .and_then(|sb| sb.detail.as_deref())
+            .filter(|d| !d.is_empty());
+        let msg = match sandbox_note {
+            Some(note) => format!("pleb-renderer failed startup: {detail} ({note})"),
+            None => format!("pleb-renderer failed startup: {detail}"),
+        };
+        return match banner.error_kind.as_deref() {
+            Some("sandbox_init_failed") => Err(anyhow::Error::new(CefSandboxError(msg))),
+            Some("protocol_mismatch") => Err(anyhow::Error::new(CefProtocolError(msg))),
+            Some("timeout") => Err(anyhow::Error::new(CefTimeoutError(msg))),
+            Some("renderer_startup_failed") | None => Err(anyhow::Error::new(CefStartupError(msg))),
+            Some(unknown) => Err(anyhow::Error::new(CefProtocolError(format!(
+                "pleb-renderer reported unknown startup error_kind '{unknown}': {detail}"
+            )))),
+        };
+    }
+    if banner.error.is_some() || banner.error_kind.is_some() {
+        return Err(anyhow::Error::new(CefProtocolError(
+            "pleb-renderer reported contradictory ready=true with error metadata".to_string(),
+        )));
+    }
+    let Some(evidence) = banner.renderer_sandbox else {
+        return Err(anyhow::Error::new(CefProtocolError(format!(
+            "pleb-renderer reported ready=true without sandbox verification evidence; rebuild with: {}",
+            rebuild_command_hint()
+        ))));
+    };
+    let expected_platform = expected_platform_sandbox();
+    if !evidence.verified || evidence.platform != expected_platform {
+        return Err(anyhow::Error::new(CefProtocolError(format!(
+            "pleb-renderer sandbox evidence invalid (verified={}, platform='{}', expected='{}')",
+            evidence.verified, evidence.platform, expected_platform
+        ))));
     }
     Ok(())
 }
@@ -758,9 +949,23 @@ pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
         return RendererProbe::NotInstalled;
     };
 
-    let found = extract_protocol_version(&bytes);
-    match found {
-        Some(ref ver) if ver == EXPECTED_PROTOCOL => RendererProbe::Ready(path.to_path_buf()),
+    let found_protocol = extract_marker_value(&bytes, PROTOCOL_MARKER_PREFIX);
+    let found_sandbox = extract_marker_value(&bytes, SANDBOX_MARKER_PREFIX);
+    match found_protocol {
+        Some(ref ver)
+            if ver == EXPECTED_PROTOCOL
+                && found_sandbox.as_deref() == Some(EXPECTED_SANDBOX_CAPABILITY) =>
+        {
+            RendererProbe::Ready(path.to_path_buf())
+        }
+        Some(ver) if ver == EXPECTED_PROTOCOL => RendererProbe::ProtocolMismatch {
+            path: path.to_path_buf(),
+            found: Some(match found_sandbox {
+                Some(cap) => format!("{ver} ({cap})"),
+                None => format!("{ver} (unsandboxed)"),
+            }),
+            expected: EXPECTED_PROTOCOL,
+        },
         other => RendererProbe::ProtocolMismatch {
             path: path.to_path_buf(),
             found: other,
@@ -769,12 +974,12 @@ pub fn probe_renderer_binary(path: &Path) -> RendererProbe {
     }
 }
 
-fn extract_protocol_version(bytes: &[u8]) -> Option<String> {
+fn extract_marker_value(bytes: &[u8], prefix: &[u8]) -> Option<String> {
     bytes
-        .windows(PROTOCOL_MARKER_PREFIX.len())
-        .position(|w| w == PROTOCOL_MARKER_PREFIX)
+        .windows(prefix.len())
+        .position(|w| w == prefix)
         .and_then(|pos| {
-            let tail = &bytes[pos + PROTOCOL_MARKER_PREFIX.len()..];
+            let tail = &bytes[pos + prefix.len()..];
             let end = tail
                 .iter()
                 .position(|&b| {

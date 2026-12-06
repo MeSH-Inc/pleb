@@ -1082,10 +1082,11 @@ async fn assert_cef_challenge_is_terminal(render: RenderMode) {
     let script = format!(
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
 count_path = {count_path:?}
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "error": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1108,7 +1109,8 @@ for raw in sys.stdin:
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
 "#,
-        count_path = count_file
+        count_path = count_file,
+        platform = pleb::transport::cef::expected_platform_sandbox()
     );
 
     std::fs::write(&renderer_bin, script).unwrap();
@@ -1176,11 +1178,13 @@ async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
         let cef_dir = state_dir.path().join("cef");
         std::fs::create_dir_all(&cef_dir).unwrap();
         let renderer_bin = cef_dir.join("pleb-renderer");
-        let script = r#"#!/usr/bin/env python3
+        let script = format!(
+            r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
-sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "error": None}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 for raw in sys.stdin:
     line = raw.strip()
@@ -1188,12 +1192,14 @@ for raw in sys.stdin:
         break
     req = json.loads(line)
     html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>"
-    hdr = {"status_code": 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}
+    hdr = {{"status_code": 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}
     sys.stdout.write(json.dumps(hdr) + "\n")
     sys.stdout.flush()
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
-"#;
+"#,
+            platform = pleb::transport::cef::expected_platform_sandbox()
+        );
         std::fs::write(&renderer_bin, script).unwrap();
         std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let ctx = RuntimeContext::new(RuntimeConfig {
@@ -1248,14 +1254,16 @@ async fn auto_mode_fails_fast_on_cronet_challenge_without_escalating_to_cef() {
     let script = format!(
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
 with open({count_path:?}, "a") as f:
     f.write("spawned\n")
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "error": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 "#,
-        count_path = count_file
+        count_path = count_file,
+        platform = pleb::transport::cef::expected_platform_sandbox()
     );
     std::fs::write(&renderer_bin, script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1305,11 +1313,12 @@ async fn adversarial_cef_transient_empty_render_retries_once_and_succeeds() {
     let script = format!(
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
 count_path = {count_path:?}
 attempt = 0
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "error": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1338,7 +1347,8 @@ for raw in sys.stdin:
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
 "#,
-        count_path = count_file
+        count_path = count_file,
+        platform = pleb::transport::cef::expected_platform_sandbox()
     );
 
     std::fs::write(&renderer_bin, script).unwrap();

@@ -10,12 +10,24 @@
 #include "reveal_script.h"
 
 #define PLEB_RENDERER_PROTOCOL_VERSION "v6-meta"
+#define PLEB_RENDERER_SANDBOX_CAPABILITY "sandbox-v1"
 #define PLEB_MAX_REQUEST_LINE_BYTES (64 * 1024)
 #define PLEB_MAX_SCROLL_STEPS 20
 #define PLEB_MAX_REVEAL_META_BYTES (4 * 1024 * 1024)
 
 __attribute__((used)) static const char PLEB_RENDERER_PROTOCOL[] =
     "PLEB_RENDERER_PROTOCOL=" PLEB_RENDERER_PROTOCOL_VERSION;
+
+__attribute__((used)) static const char PLEB_RENDERER_SANDBOX_MARKER[] =
+    "PLEB_RENDERER_SANDBOX=" PLEB_RENDERER_SANDBOX_CAPABILITY;
+
+typedef struct {
+    int verified;
+    char platform[64];
+    char error_kind[64];
+    char error[512];
+    char detail[512];
+} PlebSandboxStatus;
 
 typedef struct {
     char* url;
@@ -441,17 +453,51 @@ static void pleb_write_json_escaped(FILE* out, const char* s) {
     fputc('"', out);
 }
 
-static void pleb_write_ready(FILE* out, int ok, const char* error) {
-    fprintf(out, "{\"ready\":%s,\"protocol\":\"%s\"",
-            ok ? "true" : "false", PLEB_RENDERER_PROTOCOL_VERSION);
+static void pleb_write_ready_detailed(
+    FILE* out,
+    int ok,
+    const PlebSandboxStatus* sandbox,
+    const char* error,
+    const char* error_kind
+) {
+    fprintf(out, "{\"ready\":%s,\"protocol\":\"%s\",\"sandbox_capability\":\"%s\"",
+            ok ? "true" : "false",
+            PLEB_RENDERER_PROTOCOL_VERSION,
+            PLEB_RENDERER_SANDBOX_CAPABILITY);
+    if (sandbox && sandbox->platform[0]) {
+        fprintf(out, ",\"renderer_sandbox\":{\"verified\":%s,\"platform\":",
+                sandbox->verified ? "true" : "false");
+        pleb_write_json_escaped(out, sandbox->platform);
+        fputs(",\"detail\":", out);
+        pleb_write_json_escaped(out, sandbox->detail[0] ? sandbox->detail : NULL);
+        fputc('}', out);
+    } else {
+        fputs(",\"renderer_sandbox\":null", out);
+    }
     if (error && error[0]) {
         fputs(",\"error\":", out);
         pleb_write_json_escaped(out, error);
     } else {
         fputs(",\"error\":null", out);
     }
+    if (error_kind && error_kind[0]) {
+        fputs(",\"error_kind\":", out);
+        pleb_write_json_escaped(out, error_kind);
+    } else {
+        fputs(",\"error_kind\":null", out);
+    }
     fputs("}\n", out);
     fflush(out);
+}
+
+__attribute__((unused)) static void pleb_write_ready(FILE* out, int ok, const char* error) {
+    pleb_write_ready_detailed(
+        out,
+        ok,
+        NULL,
+        error,
+        ok ? NULL : "renderer_startup_failed"
+    );
 }
 
 static void pleb_write_response(

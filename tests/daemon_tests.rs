@@ -1276,10 +1276,11 @@ async fn daemon_cancels_inflight_cef_render_on_client_disconnect() {
     let script = format!(
         r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys, time
 
 flag_path = {flag_path:?}
-sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "error": None}}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1301,7 +1302,8 @@ for raw in sys.stdin:
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
 "#,
-        flag_path = started_flag
+        flag_path = started_flag,
+        platform = pleb::transport::cef::expected_platform_sandbox()
     );
     std::fs::write(&renderer_bin, script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1485,11 +1487,13 @@ async fn daemon_cef_render_roundtrips_reveal_and_capture_metadata() {
     std::fs::create_dir_all(&cef_dir).unwrap();
     let renderer_bin = cef_dir.join("pleb-renderer");
 
-    let script = r#"#!/usr/bin/env python3
+    let script = format!(
+        r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
 
-sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "error": None}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -1500,36 +1504,38 @@ for raw in sys.stdin:
     assert req["reveal"] == "tabs", req
     assert req["scroll"] == 3, req
     html = b"<html><body><main><p>Base body</p></main></body></html>"
-    meta = json.dumps({
-        "revealed_panels": [{
+    meta = json.dumps({{
+        "revealed_panels": [{{
             "kind": "tab",
             "label": "Go",
             "section_heading": "SDK",
             "heading_level": 3,
             "html": "<div><p>go get sdk</p></div>"
-        }],
-        "datasets": [{
+        }}],
+        "datasets": [{{
             "url": "https://example.com/api/items.json",
             "mime_type": "application/json",
             "byte_count": 512
-        }],
+        }}],
         "reveal_capped": True,
         "scroll_steps_performed": 3,
         "reveal_warning": "partial reveal"
-    }).encode("utf-8")
-    hdr = {
+    }}).encode("utf-8")
+    hdr = {{
         "status_code": 200,
         "final_url": req["url"],
         "html_bytes": len(html),
         "meta_bytes": len(meta),
         "error": None
-    }
+    }}
     sys.stdout.write(json.dumps(hdr) + "\n")
     sys.stdout.flush()
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.write(meta)
     sys.stdout.buffer.flush()
-"#;
+"#,
+        platform = pleb::transport::cef::expected_platform_sandbox()
+    );
     std::fs::write(&renderer_bin, script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 

@@ -14,7 +14,10 @@ use super::protocol::{
 };
 use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::context::ensure_private_dir;
-use crate::transport::cef::{CefProtocolError, CefRenderOptions, CefRenderResult, CefTimeoutError};
+use crate::transport::cef::{
+    CefProtocolError, CefRenderOptions, CefRenderResult, CefSandboxError, CefStartupError,
+    CefStartupFailureKind, CefTimeoutError,
+};
 use crate::transport::{
     BrowserCaptureMetadata, ChallengeTransportError, HttpResponse, RequestHeaderOptions,
     ResponseTooLargeError, TransportError, TransportErrorKind,
@@ -277,6 +280,16 @@ pub async fn daemon_cef_render_with_executable(
 
 fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str) -> anyhow::Error {
     let msg = hdr.error.as_deref().unwrap_or(default_msg).to_string();
+    if let Some(startup_failure) = hdr.cef_startup_failure {
+        return match startup_failure {
+            CefStartupFailureKind::SandboxInitializationFailed => {
+                anyhow::Error::new(CefSandboxError(msg))
+            }
+            CefStartupFailureKind::RendererStartupFailed => {
+                anyhow::Error::new(CefStartupError(msg))
+            }
+        };
+    }
     match hdr.error_kind {
         Some(TransportErrorKind::Timeout) => anyhow::Error::new(CefTimeoutError(msg)),
         Some(TransportErrorKind::ProtocolMismatch) => anyhow::Error::new(CefProtocolError(msg)),

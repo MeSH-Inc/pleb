@@ -444,6 +444,9 @@ pub fn transport_error_kind(err: &anyhow::Error) -> Option<TransportErrorKind> {
     if err.is::<cef::CefProtocolError>() {
         return Some(TransportErrorKind::ProtocolMismatch);
     }
+    if err.is::<cef::CefSandboxError>() || err.is::<cef::CefStartupError>() {
+        return Some(TransportErrorKind::LoadError);
+    }
     None
 }
 

@@ -976,11 +976,13 @@ if os.path.exists(sock_path):
     // 2. Test CefRenderer::spawn_and_await_ready env scrubbing.
     let cef_dir = TempStateDir::new();
     let renderer_bin = cef_dir.path().join("mock-pleb-renderer");
-    let renderer_script = r#"#!/usr/bin/env python3
+    let renderer_script = format!(
+        r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, os, sys
 
-sys.stdout.write(json.dumps({"ready": True, "protocol": "v6-meta", "error": None}) + "\n")
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
 
 for raw in sys.stdin:
@@ -989,12 +991,14 @@ for raw in sys.stdin:
         break
     req = json.loads(line)
     payload = json.dumps(sorted(os.environ.keys())).encode("utf-8")
-    hdr = {"status_code": 200, "final_url": req["url"], "html_bytes": len(payload), "error": None}
+    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(payload), "error": None}}
     sys.stdout.write(json.dumps(hdr) + "\n")
     sys.stdout.flush()
     sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
-"#;
+"#,
+        platform = pleb::transport::cef::expected_platform_sandbox()
+    );
     std::fs::write(&renderer_bin, renderer_script).unwrap();
     std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 

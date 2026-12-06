@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::extract::RevealPolicy;
+use crate::transport::cef::CefStartupFailureKind;
 use crate::transport::{
     DiagnosticHeaders, HttpCacheEvidence, SubresourceDest, TransportErrorKind, WebBotAuthHeaders,
 };
@@ -137,6 +138,8 @@ pub struct DaemonResponseHeader {
     pub error: Option<String>,
     #[serde(default)]
     pub error_kind: Option<TransportErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_startup_failure: Option<CefStartupFailureKind>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error_retryable: bool,
     #[serde(default)]
@@ -175,6 +178,7 @@ impl DaemonResponseHeader {
             meta_bytes: 0,
             error: None,
             error_kind: None,
+            cef_startup_failure: None,
             error_retryable: false,
             limit_bytes: None,
         }
@@ -196,6 +200,11 @@ impl DaemonResponseHeader {
 
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.error_retryable = retryable;
+        self
+    }
+
+    pub fn with_cef_startup_failure(mut self, failure: Option<CefStartupFailureKind>) -> Self {
+        self.cef_startup_failure = failure;
         self
     }
 }

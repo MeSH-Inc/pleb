@@ -2932,6 +2932,9 @@ fn challenge_error_from_cef(result: CefRenderResult, reason: String) -> FetchErr
 }
 
 pub(super) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {
+    if crate::transport::cef::cef_startup_failure_kind(err).is_some() {
+        return true;
+    }
     matches!(
         transport_error_kind(err),
         Some(
@@ -2990,6 +2993,9 @@ pub(super) fn map_transport_error(
 }
 
 fn map_cef_error(url: &str, err: anyhow::Error) -> FetchError {
+    if err.is::<crate::transport::cef::CefSandboxError>() {
+        return FetchError::CefUnavailable(err.to_string());
+    }
     map_transport_error(url, err, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
 }
 

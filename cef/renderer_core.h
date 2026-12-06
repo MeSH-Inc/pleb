@@ -1,11 +1,14 @@
 #ifndef PLEB_RENDERER_CORE_H
 #define PLEB_RENDERER_CORE_H
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,9 +22,11 @@
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_life_span_handler_capi.h"
 #include "include/capi/cef_load_handler_capi.h"
+#include "include/capi/cef_process_message_capi.h"
 #include "include/capi/cef_render_handler_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_resource_request_handler_capi.h"
+#include "include/capi/cef_values_capi.h"
 #include "include/cef_api_hash.h"
 
 // ── Shared renderer state ─────────────────────────────────────
@@ -47,6 +52,14 @@ static char g_marker[32];
 static char g_sel_err_prefix[48];
 static char g_meta_marker[48];
 static char g_pre_reveal_marker[48];
+
+static int g_sandbox_verified = 0;
+static int g_sandbox_report_received = 0;
+static int g_render_process_terminated = 0;
+static int g_render_termination_status = 0;
+static int g_render_termination_error = 0;
+static char g_sandbox_probe_nonce[32];
+static PlebSandboxStatus g_sandbox_status;
 
 #define PLEB_MAX_CAPTURED_DATASETS 32
 typedef struct {
@@ -477,9 +490,209 @@ static cef_resource_request_handler_t* CEF_CALLBACK get_resource_request_handler
     return &g_resource_request_handler;
 }
 
+static void CEF_CALLBACK on_render_process_terminated(
+    cef_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_termination_status_t status,
+    int error_code,
+    const cef_string_t* error_string) {
+    (void)self;
+    (void)browser;
+    (void)error_string;
+    fprintf(stderr,
+            "pleb-renderer: render process terminated (status=%d, error_code=%d)\n",
+            (int)status, error_code);
+    g_render_process_terminated = 1;
+    g_render_termination_status = (int)status;
+    g_render_termination_error = error_code;
+    g_sandbox_verified = 0;
+    g_load_done = 1;
+    g_source_done = 1;
+}
+
 static cef_request_handler_t g_request_handler;
 
-// ── Client ────────────────────────────────────────────────────
+// ── Client & native sandbox IPC ───────────────────────────────
+
+#ifdef __linux__
+static int pleb_read_proc_status_int(const char* key, int* out_val) {
+    *out_val = -1;
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    size_t klen = strlen(key);
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
+            char* p = line + klen + 1;
+            while (*p == ' ' || *p == '\t') p++;
+            *out_val = atoi(p);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void pleb_read_ns_id(const char* ns_name, char* buf, size_t cap) {
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/self/ns/%s", ns_name);
+    ssize_t n = readlink(path, buf, cap - 1);
+    if (n <= 0) {
+        snprintf(buf, cap, "unreadable");
+    } else {
+        buf[n] = '\0';
+    }
+}
+
+static int pleb_extract_detail_token(
+    const char* detail, const char* key, char* out, size_t out_cap) {
+    if (!detail || !key || !out || out_cap == 0) return 0;
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char* p = detail;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char* val = p + klen + 1;
+            const char* end = strchr(val, ';');
+            size_t len = end ? (size_t)(end - val) : strlen(val);
+            if (len >= out_cap) len = out_cap - 1;
+            memcpy(out, val, len);
+            out[len] = '\0';
+            return 1;
+        }
+        const char* next = strchr(p, ';');
+        if (!next) break;
+        p = next + 1;
+    }
+    return 0;
+}
+#endif
+
+static int CEF_CALLBACK on_process_message_received(
+    cef_client_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_process_id_t source_process,
+    cef_process_message_t* message) {
+    (void)self;
+    (void)browser;
+    (void)frame;
+    if (source_process != PID_RENDERER || !message || !message->get_name) {
+        return 0;
+    }
+
+    char* msg_name = pleb_cef_string_to_cstr(message->get_name(message));
+    if (!msg_name || strcmp(msg_name, "pleb.sandbox_report") != 0) {
+        free(msg_name);
+        return 0;
+    }
+    free(msg_name);
+
+    cef_list_value_t* args = message->get_argument_list(message);
+    if (!args || args->get_size(args) < 7) {
+        if (args) args->base.release(&args->base);
+        return 1;
+    }
+
+    char* nonce = pleb_cef_string_to_cstr(args->get_string(args, 0));
+    int local_ok = args->get_int(args, 1);
+    char* platform = pleb_cef_string_to_cstr(args->get_string(args, 2));
+    int file_probe_blocked = args->get_int(args, 3);
+    int file_probe_errno = args->get_int(args, 4);
+    int renderer_pid = args->get_int(args, 5);
+    char* detail = pleb_cef_string_to_cstr(args->get_string(args, 6));
+    args->base.release(&args->base);
+
+    if (!nonce || !g_sandbox_probe_nonce[0] || strcmp(nonce, g_sandbox_probe_nonce) != 0) {
+        free(nonce);
+        free(platform);
+        free(detail);
+        return 1;
+    }
+
+    memset(&g_sandbox_status, 0, sizeof(g_sandbox_status));
+    snprintf(g_sandbox_status.platform, sizeof(g_sandbox_status.platform), "%s",
+             platform ? platform : "unknown");
+    snprintf(g_sandbox_status.detail, sizeof(g_sandbox_status.detail),
+             "pid=%d;%s", renderer_pid, detail ? detail : "");
+
+    int verified = 0;
+#ifdef __APPLE__
+    if (local_ok == 1 && file_probe_blocked == 1 &&
+        platform && strcmp(platform, "macos_seatbelt") == 0) {
+        verified = 1;
+    } else {
+        snprintf(g_sandbox_status.error_kind, sizeof(g_sandbox_status.error_kind),
+                 "sandbox_init_failed");
+        snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error),
+                 "macOS Seatbelt sandbox probe failed (local_ok=%d, file_probe_blocked=%d, errno=%d)",
+                 local_ok, file_probe_blocked, file_probe_errno);
+    }
+#elif defined(__linux__)
+    int browser_seccomp = -1;
+    int browser_filters = -1;
+    pleb_read_proc_status_int("Seccomp", &browser_seccomp);
+    pleb_read_proc_status_int("Seccomp_filters", &browser_filters);
+    char browser_userns[64], browser_pidns[64], browser_netns[64];
+    pleb_read_ns_id("user", browser_userns, sizeof(browser_userns));
+    pleb_read_ns_id("pid", browser_pidns, sizeof(browser_pidns));
+    pleb_read_ns_id("net", browser_netns, sizeof(browser_netns));
+
+    char r_nnp[16], r_seccomp[16], r_filters[16];
+    char r_userns[64], r_pidns[64], r_netns[64];
+    int has_nnp = pleb_extract_detail_token(detail, "nnp", r_nnp, sizeof(r_nnp));
+    int has_seccomp = pleb_extract_detail_token(detail, "seccomp", r_seccomp, sizeof(r_seccomp));
+    int has_filters = pleb_extract_detail_token(detail, "filters", r_filters, sizeof(r_filters));
+    pleb_extract_detail_token(detail, "userns", r_userns, sizeof(r_userns));
+    pleb_extract_detail_token(detail, "pidns", r_pidns, sizeof(r_pidns));
+    pleb_extract_detail_token(detail, "netns", r_netns, sizeof(r_netns));
+
+    int renderer_nnp = has_nnp ? atoi(r_nnp) : -1;
+    int renderer_seccomp = has_seccomp ? atoi(r_seccomp) : -1;
+    int renderer_filters = has_filters ? atoi(r_filters) : -1;
+
+    int seccomp_added =
+        (renderer_seccomp == 2) &&
+        ((browser_seccomp == 0) ||
+         (renderer_filters > 0 && browser_filters >= 0 && renderer_filters > browser_filters));
+    int ns_isolated =
+        (r_userns[0] && strcmp(r_userns, "unreadable") != 0 && strcmp(r_userns, browser_userns) != 0) ||
+        (r_pidns[0] && strcmp(r_pidns, "unreadable") != 0 && strcmp(r_pidns, browser_pidns) != 0) ||
+        (r_netns[0] && strcmp(r_netns, "unreadable") != 0 && strcmp(r_netns, browser_netns) != 0);
+
+    if (local_ok == 1 && file_probe_blocked == 1 && renderer_nnp == 1 &&
+        seccomp_added && ns_isolated &&
+        platform && strcmp(platform, "linux_namespace_seccomp") == 0) {
+        verified = 1;
+    } else {
+        snprintf(g_sandbox_status.error_kind, sizeof(g_sandbox_status.error_kind),
+                 "sandbox_init_failed");
+        snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error),
+                 "Linux sandbox probe failed (file_probe_blocked=%d, errno=%d, nnp=%d, seccomp=%d, filters=%d/%d, ns_isolated=%d)",
+                 file_probe_blocked, file_probe_errno, renderer_nnp,
+                 renderer_seccomp, renderer_filters, browser_filters, ns_isolated);
+    }
+#else
+    (void)local_ok;
+    (void)file_probe_blocked;
+    (void)file_probe_errno;
+    snprintf(g_sandbox_status.error_kind, sizeof(g_sandbox_status.error_kind),
+             "sandbox_init_failed");
+    snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error),
+             "unsupported platform for CEF sandbox verification");
+#endif
+
+    g_sandbox_status.verified = verified;
+    g_sandbox_verified = verified;
+    g_sandbox_report_received = 1;
+
+    free(nonce);
+    free(platform);
+    free(detail);
+    return 1;
+}
 
 static cef_life_span_handler_t* CEF_CALLBACK get_life_span_handler(cef_client_t* s) {
     (void)s; return &g_life_span_handler;
@@ -527,6 +740,7 @@ static void pleb_init_cef_handlers(void) {
 
     init_base(&g_request_handler.base, sizeof(cef_request_handler_t));
     g_request_handler.get_resource_request_handler = get_resource_request_handler;
+    g_request_handler.on_render_process_terminated = on_render_process_terminated;
 
     init_base(&g_client.base, sizeof(cef_client_t));
     g_client.get_life_span_handler = get_life_span_handler;
@@ -534,6 +748,7 @@ static void pleb_init_cef_handlers(void) {
     g_client.get_render_handler = get_render_handler;
     g_client.get_display_handler = get_display_handler;
     g_client.get_request_handler = get_request_handler;
+    g_client.on_process_message_received = on_process_message_received;
 }
 
 // ── App & browser process handler — subprocess keyring isolation
@@ -923,6 +1138,16 @@ static void render_url_v6(const PlebRenderRequest* req) {
         }
     }
 
+    if (g_render_process_terminated) {
+        free(saved_final_url);
+        char err_msg[128];
+        snprintf(err_msg, sizeof(err_msg),
+                 "render process terminated (status=%d, error_code=%d)",
+                 g_render_termination_status, g_render_termination_error);
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error");
+        return;
+    }
+
     if (g_load_error != 0) {
         free(saved_final_url);
         char err_msg[96];
@@ -956,6 +1181,184 @@ static void render_url_v6(const PlebRenderRequest* req) {
     pleb_write_response(stdout, g_status_code, out_url, g_html, g_html_len, meta_json, meta_len, NULL, NULL);
     free(meta_json);
     free(final_url);
+}
+
+static void pleb_generate_probe_nonce(char* out, size_t out_cap) {
+    unsigned char buf[12];
+    FILE* f = fopen("/dev/urandom", "r");
+    if (f && fread(buf, 1, sizeof(buf), f) == sizeof(buf) && out_cap >= 25) {
+        for (int i = 0; i < 12; i++) {
+            snprintf(out + i * 2, 3, "%02x", buf[i]);
+        }
+        out[24] = '\0';
+        fclose(f);
+        return;
+    }
+    if (f) fclose(f);
+    snprintf(out, out_cap, "p%d_%ld", (int)getpid(), (long)time(NULL));
+}
+
+static int pleb_ensure_dir_recursive(const char* dir_path) {
+    if (!dir_path || !dir_path[0]) return -1;
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s", dir_path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((unused)) static int pleb_verify_initial_sandbox(
+    const char* cache_dir,
+    int timeout_ms,
+    PlebSandboxStatus* out
+) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+#ifdef __APPLE__
+    snprintf(out->platform, sizeof(out->platform), "macos_seatbelt");
+#elif defined(__linux__)
+    snprintf(out->platform, sizeof(out->platform), "linux_namespace_seccomp");
+#else
+    snprintf(out->platform, sizeof(out->platform), "unknown");
+#endif
+
+    g_sandbox_verified = 0;
+    g_sandbox_report_received = 0;
+    g_render_process_terminated = 0;
+    g_render_termination_status = 0;
+    g_render_termination_error = 0;
+    memset(&g_sandbox_status, 0, sizeof(g_sandbox_status));
+    pleb_generate_probe_nonce(g_sandbox_probe_nonce, sizeof(g_sandbox_probe_nonce));
+
+    const char* probe_dir = (cache_dir && cache_dir[0]) ? cache_dir : "/tmp";
+    if (pleb_ensure_dir_recursive(probe_dir) != 0) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "failed to create sandbox probe directory '%s': errno %d",
+                 probe_dir, errno);
+        return 0;
+    }
+
+    char probe_path[4096];
+    snprintf(probe_path, sizeof(probe_path), "%s/pleb-sandbox-probe-%d-%s",
+             probe_dir, (int)getpid(), g_sandbox_probe_nonce);
+
+    int fd = open(probe_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "failed to create private sandbox probe file: errno %d", errno);
+        return 0;
+    }
+    const char* token = "pleb-sandbox-probe\n";
+    ssize_t written = write(fd, token, strlen(token));
+    close(fd);
+    if (written <= 0) {
+        unlink(probe_path);
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "failed to write private sandbox probe file");
+        return 0;
+    }
+
+    int verify_fd = open(probe_path, O_RDONLY);
+    if (verify_fd < 0) {
+        int err = errno;
+        unlink(probe_path);
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "browser could not read its own sandbox probe file: errno %d", err);
+        return 0;
+    }
+    close(verify_fd);
+
+    int elapsed_ms = 0;
+    const int tick_ms = 10;
+    int probe_sent = 0;
+    int wait_limit = timeout_ms > 0 ? timeout_ms : 10000;
+
+    while (elapsed_ms < wait_limit && !g_sandbox_report_received && !g_render_process_terminated) {
+        cef_do_message_loop_work();
+        if (!probe_sent && g_browser && g_committed_main_frame && g_load_error == 0) {
+            cef_frame_t* frame = g_browser->get_main_frame(g_browser);
+            if (frame) {
+                cef_string_t msg_name = {};
+                cef_string_utf8_to_utf16("pleb.sandbox_probe", 18, &msg_name);
+                cef_process_message_t* msg = cef_process_message_create(&msg_name);
+                cef_string_clear(&msg_name);
+                if (msg) {
+                    cef_list_value_t* args = msg->get_argument_list(msg);
+                    if (args) {
+                        cef_string_t s_nonce = {};
+                        cef_string_utf8_to_utf16(
+                            g_sandbox_probe_nonce, strlen(g_sandbox_probe_nonce), &s_nonce);
+                        args->set_string(args, 0, &s_nonce);
+                        cef_string_clear(&s_nonce);
+
+                        cef_string_t s_path = {};
+                        cef_string_utf8_to_utf16(probe_path, strlen(probe_path), &s_path);
+                        args->set_string(args, 1, &s_path);
+                        cef_string_clear(&s_path);
+
+                        args->base.release(&args->base);
+                    }
+                    frame->send_process_message(frame, PID_RENDERER, msg);
+                    probe_sent = 1;
+                }
+                frame->base.release(&frame->base);
+            }
+        }
+        if (g_load_error != 0) {
+            break;
+        }
+        if (!g_sandbox_report_received && !g_render_process_terminated) {
+            usleep((useconds_t)(tick_ms * 1000));
+            elapsed_ms += tick_ms;
+        }
+    }
+
+    unlink(probe_path);
+
+    if (g_sandbox_report_received) {
+        *out = g_sandbox_status;
+        return out->verified ? 1 : 0;
+    }
+    if (g_render_process_terminated) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "sandbox_init_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "CEF renderer subprocess terminated before sandbox verification (status=%d, error_code=%d)",
+                 g_render_termination_status, g_render_termination_error);
+        return 0;
+    }
+    if (!g_browser) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error), "failed to create CEF browser");
+        return 0;
+    }
+    if (g_load_error != 0) {
+        snprintf(out->error_kind, sizeof(out->error_kind), "renderer_startup_failed");
+        snprintf(out->error, sizeof(out->error),
+                 "initial about:blank failed with load error %d", g_load_error);
+        return 0;
+    }
+    snprintf(out->error_kind, sizeof(out->error_kind), "timeout");
+    snprintf(out->error, sizeof(out->error),
+             "timed out waiting for native renderer sandbox verification");
+    return 0;
 }
 
 static void pleb_resolve_cache_path(const char* cache_dir_arg, char* out, size_t out_cap) {
