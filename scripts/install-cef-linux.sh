@@ -77,6 +77,11 @@ if [[ -z "$RENDERER_PROTOCOL" ]]; then
     echo "Error: failed to parse PLEB_RENDERER_PROTOCOL_VERSION from $PROTOCOL_HEADER" >&2
     exit 1
 fi
+RENDERER_SANDBOX="$(sed -n 's/^#define[[:space:]]\{1,\}PLEB_RENDERER_SANDBOX_CAPABILITY[[:space:]]\{1,\}"\([^"]*\)"/\1/p' "$PROTOCOL_HEADER" | head -n 1)"
+if [[ -z "$RENDERER_SANDBOX" ]]; then
+    echo "Error: failed to parse PLEB_RENDERER_SANDBOX_CAPABILITY from $PROTOCOL_HEADER" >&2
+    exit 1
+fi
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
 if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
@@ -134,8 +139,9 @@ if [[ "$FORCE" -eq 0 && -x "$RENDERER_BIN" ]]; then
           && -f "$INSTALLED_RUNTIME/libcef.so" \
           && -f "$INSTALLED_RUNTIME/icudtl.dat" \
           && -f "$INSTALLED_RUNTIME/resources.pak" ]] && \
-       grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$INSTALLED_BIN" 2>/dev/null; then
-        echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $INSTALL_DIR (use --force to rebuild)."
+       grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$INSTALLED_BIN" 2>/dev/null && \
+       grep -q "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" "$INSTALLED_BIN" 2>/dev/null; then
+        echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}) already installed at $INSTALL_DIR (use --force to rebuild)."
         exit 0
     fi
 fi
@@ -241,6 +247,9 @@ STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.pleb-cef-runtime.XXXXXX")"
 cd "$STAGE_DIR"
 
 echo "Copying CEF runtime files..."
+# Do NOT copy user-owned chrome-sandbox into the unprivileged runtime: Chromium
+# checks alongside the real executable before CHROME_DEVEL_SANDBOX, so a
+# non-root chrome-sandbox would shadow an administrator-provisioned SUID helper.
 cp -f "$SDK_DIR/Release/libcef.so" .
 for library in libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1; do
     if [[ -f "$SDK_DIR/Release/$library" ]]; then

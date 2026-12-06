@@ -1,4 +1,4 @@
-// pleb-renderer (Linux): CEF offscreen renderer with v6-meta stdin/stdout JSON+bytes framing.
+// pleb-renderer (Linux): sandboxed CEF offscreen renderer with v6-meta framing.
 
 #include <libgen.h>
 #include <limits.h>
@@ -23,15 +23,16 @@ int main(int argc, char* argv[]) {
 
     const char* display_env = getenv("DISPLAY");
     int has_display = (display_env != NULL && display_env[0] != '\0');
-    int extra_args = has_display ? 6 : 8;
+    int extra_args = has_display ? 4 : 6;
 
     const char* cache_dir_arg = NULL;
     char** new_argv = (char**)malloc(sizeof(char*) * ((size_t)argc + (size_t)extra_args + 1));
     if (!new_argv) {
-        pleb_write_ready(stdout, 0, "out of memory");
+        pleb_write_ready_detailed(stdout, 0, NULL, "out of memory", "renderer_startup_failed");
         return 1;
     }
 
+    // Allowlist only pleb-owned browser flags so callers cannot inject --no-sandbox.
     int a = 0;
     new_argv[a++] = argv[0];
     for (int i = 1; i < argc; i++) {
@@ -39,22 +40,21 @@ int main(int argc, char* argv[]) {
             cache_dir_arg = argv[i] + 12;
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir_arg = argv[++i];
-        } else {
+        } else if (strncmp(argv[i], "--proxy-server=", 15) == 0) {
             new_argv[a++] = argv[i];
+        } else if (strcmp(argv[i], "--proxy-server") == 0 && i + 1 < argc) {
+            new_argv[a++] = argv[i];
+            new_argv[a++] = argv[++i];
         }
     }
 
     if (has_display) {
-        new_argv[a++] = (char*)"--no-sandbox";
-        new_argv[a++] = (char*)"--in-process-gpu";
         new_argv[a++] = (char*)"--disable-gpu-compositing";
         new_argv[a++] = (char*)"--ignore-gpu-blocklist";
     } else {
         new_argv[a++] = (char*)"--disable-gpu";
         new_argv[a++] = (char*)"--disable-gpu-compositing";
-        new_argv[a++] = (char*)"--no-sandbox";
         new_argv[a++] = (char*)"--ozone-platform=headless";
-        new_argv[a++] = (char*)"--in-process-gpu";
         new_argv[a++] = (char*)"--enable-webgl";
     }
     new_argv[a++] = (char*)"--mute-audio";
@@ -76,13 +76,19 @@ int main(int argc, char* argv[]) {
     cef_settings_t settings = {};
     settings.size = sizeof(cef_settings_t);
     settings.windowless_rendering_enabled = 1;
-    settings.no_sandbox = 1;
+    settings.no_sandbox = 0;
     settings.log_severity = LOGSEVERITY_ERROR;
     settings.persist_session_cookies = 1;
 
     char exe_dir[PATH_MAX];
     if (get_exe_dir(exe_dir, sizeof(exe_dir)) != 0) {
-        pleb_write_ready(stdout, 0, "failed to resolve pleb-renderer executable directory");
+        pleb_write_ready_detailed(
+            stdout,
+            0,
+            NULL,
+            "failed to resolve pleb-renderer executable directory",
+            "renderer_startup_failed"
+        );
         free(new_argv);
         return 1;
     }
@@ -91,33 +97,36 @@ int main(int argc, char* argv[]) {
     snprintf(helper_path, sizeof(helper_path), "%s/pleb-helper", exe_dir);
     if (access(helper_path, X_OK) != 0) {
         fprintf(stderr, "pleb-renderer: missing executable pleb-helper at %s\n", helper_path);
-        pleb_write_ready(stdout, 0, "pleb-helper not found or not executable alongside pleb-renderer");
+        pleb_write_ready_detailed(
+            stdout,
+            0,
+            NULL,
+            "pleb-helper not found or not executable alongside pleb-renderer",
+            "renderer_startup_failed"
+        );
         free(new_argv);
         return 1;
     }
     cef_string_utf8_to_utf16(helper_path, strlen(helper_path),
                               &settings.browser_subprocess_path);
 
-    char resources_path[PATH_MAX];
-    snprintf(resources_path, sizeof(resources_path), "%s", exe_dir);
-    cef_string_utf8_to_utf16(resources_path, strlen(resources_path),
-                              &settings.resources_dir_path);
+    cef_string_utf8_to_utf16(exe_dir, strlen(exe_dir), &settings.resources_dir_path);
 
-    char locales_path[PATH_MAX];
-    snprintf(locales_path, sizeof(locales_path), "%s/locales", exe_dir);
-    cef_string_utf8_to_utf16(locales_path, strlen(locales_path),
-                              &settings.locales_dir_path);
+    char locales_dir[PATH_MAX];
+    snprintf(locales_dir, sizeof(locales_dir), "%s/locales", exe_dir);
+    cef_string_utf8_to_utf16(locales_dir, strlen(locales_dir), &settings.locales_dir_path);
 
-    char cache_path[PATH_MAX];
+    char cache_path[4096];
     pleb_resolve_cache_path(cache_dir_arg, cache_path, sizeof(cache_path));
     cef_string_utf8_to_utf16(cache_path, strlen(cache_path), &settings.root_cache_path);
 
-    char profile_path[PATH_MAX];
+    char profile_path[4096];
     snprintf(profile_path, sizeof(profile_path), "%s/Default", cache_path);
     cef_string_utf8_to_utf16(profile_path, strlen(profile_path), &settings.cache_path);
 
     if (!cef_initialize(&main_args, &settings, &g_app, NULL)) {
-        pleb_write_ready(stdout, 0, "cef_initialize failed");
+        pleb_write_ready_detailed(
+            stdout, 0, NULL, "cef_initialize failed", "renderer_startup_failed");
         free(new_argv);
         return 1;
     }
@@ -136,18 +145,21 @@ int main(int argc, char* argv[]) {
         &window_info, &g_client, &cef_url, &browser_settings, NULL, NULL);
     cef_string_clear(&cef_url);
 
-    for (int i = 0; i < 500 && (!g_browser || !g_load_done); i++) {
-        cef_do_message_loop_work();
-        usleep(10000);
-    }
-    if (!g_browser) {
-        pleb_write_ready(stdout, 0, "failed to create CEF browser");
+    PlebSandboxStatus sandbox_status = {};
+    if (!pleb_verify_initial_sandbox(cache_path, 15000, &sandbox_status)) {
+        pleb_write_ready_detailed(
+            stdout,
+            0,
+            &sandbox_status,
+            sandbox_status.error[0] ? sandbox_status.error : "Linux sandbox verification failed",
+            sandbox_status.error_kind[0] ? sandbox_status.error_kind : "sandbox_init_failed"
+        );
         cef_shutdown();
         free(new_argv);
         return 1;
     }
 
-    pleb_write_ready(stdout, 1, NULL);
+    pleb_write_ready_detailed(stdout, 1, &sandbox_status, NULL, NULL);
     pleb_run_request_loop();
 
     cef_shutdown();

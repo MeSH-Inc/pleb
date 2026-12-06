@@ -706,6 +706,18 @@ fn linux_cef_parity_contracts_in_renderer_c_and_installer_script() {
         "Linux CEF renderer must fail loud when pleb-helper is absent"
     );
     assert!(
+        !linux_c.contains("--no-sandbox"),
+        "Linux CEF renderer must not pass --no-sandbox"
+    );
+    assert!(
+        !linux_c.contains("--in-process-gpu"),
+        "Linux CEF renderer must not pass --in-process-gpu"
+    );
+    assert!(
+        linux_c.contains("settings.no_sandbox = 0"),
+        "Linux CEF renderer must keep settings.no_sandbox = 0"
+    );
+    assert!(
         !linux_c.contains("readlink(\"/proc/self/exe\", exe_path"),
         "Linux CEF renderer must not silently fall back to pleb-renderer as browser_subprocess_path"
     );
@@ -717,6 +729,7 @@ fn linux_cef_parity_contracts_in_renderer_c_and_installer_script() {
         "icudtl.dat",
         "resources.pak",
         "PLEB_RENDERER_PROTOCOL=",
+        "PLEB_RENDERER_SANDBOX=",
     ] {
         assert!(
             installer.contains(required),

@@ -75,6 +75,12 @@ if [[ -z "$RENDERER_PROTOCOL" ]]; then
     echo "Error: failed to parse PLEB_RENDERER_PROTOCOL_VERSION from $PROTOCOL_HEADER" >&2
     exit 1
 fi
+RENDERER_SANDBOX="$(sed -n 's/^#define[[:space:]]\{1,\}PLEB_RENDERER_SANDBOX_CAPABILITY[[:space:]]\{1,\}"\([^"]*\)"/\1/p' "$PROTOCOL_HEADER" | head -n 1)"
+if [[ -z "$RENDERER_SANDBOX" ]]; then
+    echo "Error: failed to parse PLEB_RENDERER_SANDBOX_CAPABILITY from $PROTOCOL_HEADER" >&2
+    exit 1
+fi
+MACOS_MIN_VERSION="13.0"
 
 STATE_HOME="${PLEB_HOME:-$HOME/.pleb}"
 if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
@@ -114,8 +120,10 @@ APP_DIR="$INSTALL_DIR/pleb-renderer.app"
 RENDERER_BIN="$APP_DIR/Contents/MacOS/pleb-renderer"
 
 if [[ "$FORCE" -eq 0 && -f "$RENDERER_BIN" ]] && \
-   grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$RENDERER_BIN" 2>/dev/null; then
-    echo "CEF renderer (${RENDERER_PROTOCOL}) already installed at $APP_DIR (use --force to rebuild)."
+   grep -q "PLEB_RENDERER_PROTOCOL=${RENDERER_PROTOCOL}" "$RENDERER_BIN" 2>/dev/null && \
+   grep -q "PLEB_RENDERER_SANDBOX=${RENDERER_SANDBOX}" "$RENDERER_BIN" 2>/dev/null && \
+   codesign --verify --deep --strict "$APP_DIR" >/dev/null 2>&1; then
+    echo "CEF renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}) already installed at $APP_DIR (use --force to rebuild)."
     exit 0
 fi
 
@@ -215,24 +223,46 @@ else
     release_sdk_lock
 fi
 
-echo "Compiling pleb-renderer (${RENDERER_PROTOCOL})..."
-clang -o "$TMP_BUILD_BIN" "$RENDERER_SRC/renderer.m" \
+echo "Compiling pleb-renderer (${RENDERER_PROTOCOL}, ${RENDERER_SANDBOX}, dynamic CEF)..."
+clang -c -fobjc-arc -mmacosx-version-min="${MACOS_MIN_VERSION}" \
     -DCEF_API_VERSION="${CEF_API_VERSION}" \
     -I "$GEN_DIR" \
     -I"$RENDERER_SRC" \
     -I"$SDK_DIR" \
-    -F"$SDK_DIR/Release" \
-    -framework "Chromium Embedded Framework" \
-    -framework Cocoa \
-    -rpath "@executable_path/../Frameworks" \
-    -fobjc-arc
+    -o "$GEN_DIR/renderer.o" \
+    "$RENDERER_SRC/renderer.m"
+
+clang++ -c -std=c++17 -mmacosx-version-min="${MACOS_MIN_VERSION}" \
+    -DCEF_API_VERSION="${CEF_API_VERSION}" \
+    -DWRAPPING_CEF_SHARED \
+    -I"$SDK_DIR" \
+    -o "$GEN_DIR/libcef_dll_dylib.o" \
+    "$SDK_DIR/libcef_dll/wrapper/libcef_dll_dylib.cc"
+
+clang++ -c -std=c++17 -mmacosx-version-min="${MACOS_MIN_VERSION}" \
+    -DCEF_API_VERSION="${CEF_API_VERSION}" \
+    -I"$SDK_DIR" \
+    -o "$GEN_DIR/cef_scoped_library_loader_mac.o" \
+    "$SDK_DIR/libcef_dll/wrapper/cef_scoped_library_loader_mac.mm"
+
+clang++ -mmacosx-version-min="${MACOS_MIN_VERSION}" \
+    -o "$TMP_BUILD_BIN" \
+    "$GEN_DIR/renderer.o" \
+    "$GEN_DIR/libcef_dll_dylib.o" \
+    "$GEN_DIR/cef_scoped_library_loader_mac.o" \
+    -framework Cocoa
+
+if otool -L "$TMP_BUILD_BIN" | grep -q "Chromium Embedded Framework"; then
+    echo "Error: pleb-renderer eagerly links Chromium Embedded Framework; Seatbelt requires dynamic loading." >&2
+    exit 1
+fi
 
 STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.pleb-cef-stage.XXXXXX")"
 STAGED_APP="$STAGE_DIR/pleb-renderer.app"
 STAGED_BIN="$STAGED_APP/Contents/MacOS/pleb-renderer"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Frameworks"
 
-cat > "$STAGED_APP/Contents/Info.plist" << 'PLIST'
+cat > "$STAGED_APP/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -246,7 +276,7 @@ cat > "$STAGED_APP/Contents/Info.plist" << 'PLIST'
     <key>LSUIElement</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>${MACOS_MIN_VERSION}</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>LSEnvironment</key>
@@ -263,18 +293,44 @@ mv "$TMP_BUILD_BIN" "$STAGED_BIN"
 chmod +x "$STAGED_BIN"
 
 echo "Copying Chromium Embedded Framework.framework..."
-cp -R "$SDK_DIR/Release/Chromium Embedded Framework.framework" \
+cp -a "$SDK_DIR/Release/Chromium Embedded Framework.framework" \
     "$STAGED_APP/Contents/Frameworks/"
 
 echo "Building CEF helper bundles..."
-bash "$RENDERER_SRC/setup-helpers.sh" "$STAGED_APP/Contents/Frameworks" "$SDK_DIR" "$CEF_API_VERSION" "$GEN_DIR"
+bash "$RENDERER_SRC/setup-helpers.sh" \
+    "$STAGED_APP/Contents/Frameworks" \
+    "$SDK_DIR" \
+    "$CEF_API_VERSION" \
+    "$GEN_DIR" \
+    "$MACOS_MIN_VERSION"
 
-# Each helper .app looks in its own Contents/Frameworks via @executable_path/../Frameworks.
-for helper in "$STAGED_APP/Contents/Frameworks"/pleb\ Helper*.app; do
-    mkdir -p "$helper/Contents/Frameworks"
-    ln -sf "../../../Chromium Embedded Framework.framework" \
-        "$helper/Contents/Frameworks/Chromium Embedded Framework.framework"
+echo "Signing pleb-renderer.app bundle inside-out..."
+CEF_FW="$STAGED_APP/Contents/Frameworks/Chromium Embedded Framework.framework"
+if [[ -d "$CEF_FW/Libraries" ]]; then
+    for dylib in "$CEF_FW/Libraries"/*.dylib; do
+        if [[ -f "$dylib" ]]; then
+            codesign --force --sign - "$dylib"
+        fi
+    done
+fi
+codesign --force --sign - "$CEF_FW"
+
+for helper in "$STAGED_APP/Contents/Frameworks"/pleb-renderer\ Helper*.app; do
+    helper_base="$(basename "$helper")"
+    if [[ "$helper_base" == "pleb-renderer Helper (Renderer).app" ]]; then
+        codesign --force --sign - --entitlements "$RENDERER_SRC/entitlements-renderer.plist" "$helper"
+    elif [[ "$helper_base" == "pleb-renderer Helper (GPU).app" ]]; then
+        codesign --force --sign - --entitlements "$RENDERER_SRC/entitlements-gpu.plist" "$helper"
+    else
+        codesign --force --sign - "$helper"
+    fi
 done
+codesign --force --sign - "$STAGED_APP"
+
+if ! codesign --verify --deep --strict "$STAGED_APP"; then
+    echo "Error: staged pleb-renderer.app failed strict deep codesign verification." >&2
+    exit 1
+fi
 
 if ! STAGED_PROTOCOL="$("$STAGED_BIN" --protocol-version)" ||
    [[ "$STAGED_PROTOCOL" != "$RENDERER_PROTOCOL" ]]; then
