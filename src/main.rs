@@ -416,9 +416,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 );
                 match probe {
                     RendererProbe::Ready(path) => println!(
-                        "CEF renderer: installed ({}, protocol {})",
+                        "CEF renderer: installed ({}, protocol {}, sandbox {} unverified until launch)",
                         path.display(),
-                        cef::EXPECTED_PROTOCOL
+                        cef::EXPECTED_PROTOCOL,
+                        cef::EXPECTED_SANDBOX_CAPABILITY
                     ),
                     RendererProbe::ProtocolMismatch {
                         path,

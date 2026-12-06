@@ -32,7 +32,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Allowlist only pleb-owned browser flags so callers cannot inject --no-sandbox.
+    // Allowlist only pleb-owned browser flags so callers cannot inject sandbox-disabling switches.
     int a = 0;
     new_argv[a++] = argv[0];
     for (int i = 1; i < argc; i++) {

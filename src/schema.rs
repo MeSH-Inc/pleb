@@ -801,6 +801,8 @@ fn output_definitions() -> Value {
         "RendererStatus": object(json!({
             "status": {"enum": ["ready", "protocol_mismatch", "not_installed"]},
             "path": nullable_string, "found_protocol": nullable_string, "expected_protocol": string,
+            "sandbox_capability": nullable_string,
+            "sandbox_status": {"enum": ["unverified", "legacy_unsandboxed", "protocol_mismatch", "not_installed"]},
         }), json!({})),
         "CdpStatus": object(cdp_required, json!({})),
         "CliCdpStatus": object(cli_cdp_required, json!({})),

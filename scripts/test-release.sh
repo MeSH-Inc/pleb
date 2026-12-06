@@ -272,10 +272,22 @@ for skill in "${PREFIX}/share/pleb/skills/pleb/SKILL.md" "${SKILL_OUT}/SKILL.md"
     fi
 done
 
-# Exercise the packaged generator against its sibling CEF sources.
+# Exercise the packaged generator and CEF installer assets against sibling sources.
+test -f "${PREFIX}/share/pleb/cef/entitlements-renderer.plist"
+test -f "${PREFIX}/share/pleb/cef/entitlements-gpu.plist"
+bash -n "${PREFIX}/share/pleb/scripts/install-cef-mac.sh"
+bash -n "${PREFIX}/share/pleb/scripts/install-cef-linux.sh"
+bash -n "${PREFIX}/share/pleb/cef/setup-helpers.sh"
 python3 "${PREFIX}/share/pleb/scripts/generate-reveal-header.py" \
     "${PREFIX}/share/pleb/cef/reveal_script.js" "${WORK_DIR}/reveal_script.h"
 test -s "${WORK_DIR}/reveal_script.h"
+
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]] && \
+   [[ -f "${HOME}/.cache/pleb/cef-sdk/cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_macosarm64_minimal/.extracted-ok" ]]; then
+    CEF_STAGE="${WORK_DIR}/cef stage"
+    bash "${PREFIX}/share/pleb/scripts/install-cef-mac.sh" --force --prefix "$CEF_STAGE"
+    codesign --verify --deep --strict "$CEF_STAGE/pleb-renderer.app"
+fi
 
 echo "[5/6] Running local HTTP HTML + env-scrubbed PDF worker + daemon smoke..."
 PORT_FILE="${WORK_DIR}/http.port"

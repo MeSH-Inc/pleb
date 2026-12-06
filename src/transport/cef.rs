@@ -81,6 +81,8 @@ pub struct RendererStatus {
     pub path: Option<String>,
     pub found_protocol: Option<String>,
     pub expected_protocol: &'static str,
+    pub sandbox_capability: Option<String>,
+    pub sandbox_status: &'static str,
 }
 
 impl RendererProbe {
@@ -92,22 +94,37 @@ impl RendererProbe {
                 path: Some(path.display().to_string()),
                 found_protocol: Some(EXPECTED_PROTOCOL.to_string()),
                 expected_protocol: EXPECTED_PROTOCOL,
+                sandbox_capability: Some(EXPECTED_SANDBOX_CAPABILITY.to_string()),
+                sandbox_status: "unverified",
             },
             Self::ProtocolMismatch {
                 path,
                 found,
                 expected,
-            } => RendererStatus {
-                status: "protocol_mismatch",
-                path: Some(path.display().to_string()),
-                found_protocol: found.clone(),
-                expected_protocol: expected,
-            },
+            } => {
+                let legacy_unsandboxed = found
+                    .as_deref()
+                    .is_some_and(|v| v == format!("{EXPECTED_PROTOCOL} (unsandboxed)"));
+                RendererStatus {
+                    status: "protocol_mismatch",
+                    path: Some(path.display().to_string()),
+                    found_protocol: found.clone(),
+                    expected_protocol: expected,
+                    sandbox_capability: None,
+                    sandbox_status: if legacy_unsandboxed {
+                        "legacy_unsandboxed"
+                    } else {
+                        "protocol_mismatch"
+                    },
+                }
+            }
             Self::NotInstalled => RendererStatus {
                 status: "not_installed",
                 path: None,
                 found_protocol: None,
                 expected_protocol: EXPECTED_PROTOCOL,
+                sandbox_capability: None,
+                sandbox_status: "not_installed",
             },
         }
     }
@@ -311,7 +328,7 @@ impl CefRenderer {
             bail!("CEF rendering is disabled in authenticated mode");
         }
         #[cfg(unix)]
-        if self.use_daemon {
+        if self.use_daemon && self.renderer_executable.is_none() {
             return crate::daemon::daemon_cef_render_with_executable(
                 &self.state_dir,
                 self.proxy.as_deref(),
@@ -475,7 +492,12 @@ impl CefRenderer {
             .ok_or_else(|| anyhow::anyhow!("renderer path has no parent directory"))?
             .to_path_buf();
 
-        let mut cmd = Command::new(&renderer_path);
+        let launch_path = if cfg!(target_os = "macos") {
+            &resolved_renderer
+        } else {
+            &renderer_path
+        };
+        let mut cmd = Command::new(launch_path);
         crate::auth::scrub_sensitive_env(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
