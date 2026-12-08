@@ -57,6 +57,63 @@ fn fetch_schema_accepts_wire_limit_and_interrupted_errors() {
     );
 }
 
+#[test]
+fn mcp_structured_fetch_and_extract_schemas_accept_provenance_metadata() {
+    let state = TempStateDir::new();
+    let responses = mcp_exchange(
+        state.path(),
+        [
+            (1, "initialize", initialize_params("2025-06-18")),
+            (
+                2,
+                "tools/call",
+                json!({
+                    "name": "pleb_extract",
+                    "arguments": {
+                        "content_type": "text/html",
+                        "content": "<html><head><title>Paper</title><meta name=\"author\" content=\"Ada Lovelace\"><meta property=\"article:published_time\" content=\"2026-06-12\"></head><body><main><h1>Paper</h1><p>Body paragraph with provenance metadata.</p></main></body></html>"
+                    }
+                }),
+            ),
+        ],
+    );
+    let extracted = &responses[1]["result"]["structuredContent"];
+    assert_eq!(extracted["author"], "Ada Lovelace");
+    assert_eq!(extracted["published_date"], "2026-06-12");
+
+    let catalog = schema_catalog();
+    let extract_schema = &catalog["operations"]["extract"]["outputs"]["mcp_structured"];
+    assert!(
+        schema_accepts(extract_schema, extract_schema, extracted),
+        "McpExtract schema rejected provenance structuredContent: {extracted}"
+    );
+
+    let fetch_schema = &catalog["operations"]["fetch"]["outputs"]["mcp_structured"];
+    let mut single_fetch = extracted.clone();
+    single_fetch["url"] = json!(URL);
+    single_fetch["final_url"] = json!(FINAL_URL);
+    single_fetch["status_code"] = json!(200);
+    single_fetch["content_type"] = json!("text/html");
+    single_fetch["strategy"] = json!("cronet");
+    single_fetch["escalated"] = json!(false);
+    single_fetch["cached"] = json!(false);
+    assert!(
+        schema_accepts(fetch_schema, fetch_schema, &single_fetch),
+        "McpFetch schema rejected provenance structuredContent: {single_fetch}"
+    );
+    let mut batch_item = single_fetch.clone();
+    batch_item["index"] = json!(0);
+    batch_item["ok"] = json!(true);
+    let batch_fetch = json!({
+        "mode": "batch", "count": 1, "succeeded": 1, "failed": 0, "truncated": false,
+        "items": [batch_item]
+    });
+    assert!(
+        schema_accepts(fetch_schema, fetch_schema, &batch_fetch),
+        "McpFetchBatch schema rejected provenance item: {batch_fetch}"
+    );
+}
+
 fn schema_catalog() -> Value {
     success(pleb(UNWRITABLE).arg("schema").output().unwrap())
 }

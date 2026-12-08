@@ -1469,18 +1469,24 @@ enum CfEmailDecoded {
     ShareQuery,
 }
 
+fn parse_ascii_hex_byte([hi_byte, lo_byte]: [u8; 2]) -> Option<u8> {
+    let hi = (hi_byte as char).to_digit(16)? as u8;
+    let lo = (lo_byte as char).to_digit(16)? as u8;
+    Some((hi << 4) | lo)
+}
+
 fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
     let hex = raw_hex.trim();
-    if hex.len() < 4 || hex.len() > 2048 || !hex.len().is_multiple_of(2) {
+    let raw = hex.as_bytes();
+    if raw.len() < 4 || raw.len() > 2048 || !raw.len().is_multiple_of(2) {
         return None;
     }
-    let key = u8::from_str_radix(&hex[..2], 16).ok()?;
-    let mut bytes = Vec::with_capacity((hex.len() - 2) / 2);
-    let mut i = 2;
-    while i < hex.len() {
-        let b = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
-        bytes.push(b ^ key);
-        i += 2;
+    let (pairs, _) = raw.as_chunks::<2>();
+    let (&first, rest) = pairs.split_first()?;
+    let key = parse_ascii_hex_byte(first)?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    for &pair in rest {
+        bytes.push(parse_ascii_hex_byte(pair)? ^ key);
     }
     let decoded = String::from_utf8(bytes).ok()?;
     let trimmed = decoded.trim();
@@ -1891,21 +1897,42 @@ fn standalone_skip_link_detach_target(anchor: NodeRef<'_, Node>) -> Option<NodeI
     let Node::Element(parent_el) = parent.value() else {
         return None;
     };
-    if !container_only_skip_links(parent) {
+    if container_only_skip_links(parent) {
+        match parent_el.name() {
+            "li" => {
+                return parent
+                    .parent()
+                    .filter(|list| {
+                        matches!(list.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
+                            && container_only_skip_links(*list)
+                    })
+                    .map(|list| list.id())
+                    .or_else(|| Some(parent.id()));
+            }
+            "div" | "p" | "span" => return Some(parent.id()),
+            _ => {}
+        }
+    }
+    let inside_landmark = anchor
+        .ancestors()
+        .any(|a| matches!(a.value(), Node::Element(e) if is_landmark_element(e)));
+    if inside_landmark {
         return None;
     }
-    match parent_el.name() {
-        "li" => parent
-            .parent()
-            .filter(|list| {
-                matches!(list.value(), Node::Element(e) if matches!(e.name(), "ul" | "ol"))
-                    && container_only_skip_links(*list)
-            })
-            .map(|list| list.id())
-            .or_else(|| Some(parent.id())),
-        "div" | "p" | "span" => Some(parent.id()),
-        _ => None,
+    let is_structural_parent = matches!(
+        parent_el.name(),
+        "body" | "div" | "header" | "nav" | "section" | "aside"
+    ) || parent_el.name().contains('-');
+    if !is_structural_parent {
+        return None;
     }
+    let has_sibling_prose = parent
+        .children()
+        .any(|c| matches!(c.value(), Node::Text(t) if !t.trim().is_empty()));
+    if has_sibling_prose {
+        return None;
+    }
+    Some(anchor.id())
 }
 
 fn is_heading_permalink_anchor(node: NodeRef<'_, Node>) -> bool {
@@ -2420,7 +2447,28 @@ fn serialize_pruned_html(
             }
 
             let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+            let separate_breadcrumbs = is_css_breadcrumb_container(el);
+            let mut saw_breadcrumb_item = false;
+            let mut saw_text_since_breadcrumb_item = false;
             for_each_ordered_child(node, tag, |child| {
+                if separate_breadcrumbs {
+                    match child.value() {
+                        Node::Text(t) if !t.trim().is_empty() => {
+                            saw_text_since_breadcrumb_item = true;
+                        }
+                        Node::Element(child_el)
+                            if matches!(child_el.name(), "span" | "a" | "li")
+                                && collapsed_node_text(child).is_some() =>
+                        {
+                            if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
+                                out.push_str(" / ");
+                            }
+                            saw_breadcrumb_item = true;
+                            saw_text_since_breadcrumb_item = false;
+                        }
+                        _ => {}
+                    }
+                }
                 serialize_pruned_html(
                     child,
                     child_interactive,
@@ -2713,6 +2761,17 @@ fn is_svg_chrome_ancestor(el: &scraper::node::Element) -> bool {
         || el
             .attr("role")
             .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
+}
+
+fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
+    el.attr("class").is_some_and(|cls| {
+        cls.split_whitespace().any(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            lower == "breadcrumb" || lower == "breadcrumbs"
+        })
+    }) || el
+        .attr("aria-label")
+        .is_some_and(|label| label.to_ascii_lowercase().contains("breadcrumb"))
 }
 
 fn has_svg_icon_class(el: &scraper::node::Element) -> bool {

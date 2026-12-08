@@ -417,11 +417,11 @@ pub(crate) fn effective_data_format(
         return Some(fmt);
     }
     if mime == Some("text/plain") {
-        let path = page_url.path().trim_end_matches('/');
-        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".csv") {
+        let path = page_url.path().trim_end_matches('/').as_bytes();
+        if ends_with_ascii_ignore_case(path, b".csv") {
             return Some(data::DataFormat::Csv);
         }
-        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".tsv") {
+        if ends_with_ascii_ignore_case(path, b".tsv") {
             return Some(data::DataFormat::Tsv);
         }
     }
@@ -1510,9 +1510,12 @@ pub fn has_positive_html_prefix(bytes: &[u8], content_type: Option<&str>) -> boo
         .any(|html| name.eq_ignore_ascii_case(html))
 }
 
+fn ends_with_ascii_ignore_case(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 pub fn url_path_ends_with_pdf(path: &str) -> bool {
-    let trimmed = path.trim_end_matches('/');
-    trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".pdf")
+    ends_with_ascii_ignore_case(path.trim_end_matches('/').as_bytes(), b".pdf")
 }
 
 /// Ordered PDF detection per Milestone 10 §5.1:
@@ -1557,4 +1560,27 @@ fn is_passthrough_non_html(content_type: Option<&str>) -> bool {
         )
         || mime.ends_with("+json")
         || mime.ends_with("+xml")
+}
+
+#[cfg(test)]
+mod utf8_suffix_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_suffix_checks_handle_multibyte_utf8_paths() {
+        assert!(!url_path_ends_with_pdf("/日本語"));
+        assert!(!url_path_ends_with_pdf("/🚀"));
+        assert!(url_path_ends_with_pdf("/日本語/paper.PDF/"));
+
+        let csv_url = ::url::Url::parse("https://example.com/data/table.CSV").unwrap();
+        assert_eq!(
+            effective_data_format(Some("text/plain"), &csv_url),
+            Some(data::DataFormat::Csv)
+        );
+        let non_ascii_url = ::url::Url::parse("https://example.com/%E6%97%A5").unwrap();
+        assert_eq!(
+            effective_data_format(Some("text/plain"), &non_ascii_url),
+            None
+        );
+    }
 }

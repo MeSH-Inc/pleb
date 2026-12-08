@@ -633,6 +633,7 @@ fn output_definitions() -> Value {
         "ui_gates": array(reference("UiGateDescriptor")),
     });
     let mcp_document_optional = json!({
+        "author": string, "published_date": string,
         "sections": extract_optional["sections"],
         "next_offset": positive_count, "warning": string,
         "omitted_resources": positive_count, "omitted_tools": positive_count,

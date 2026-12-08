@@ -372,7 +372,11 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
         } else if let Some(rest) = s.strip_prefix("<!--") {
             let end = rest.find("-->")?;
             s = &rest[end + 3..];
-        } else if s.len() >= 9 && s[..9].eq_ignore_ascii_case("<!doctype") {
+        } else if s
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+        {
             let end = s.find('>')?;
             s = &s[end + 1..];
         } else {
@@ -825,4 +829,20 @@ fn decode_single_entity(entity: &str) -> Option<String> {
 
 fn collapse_inline(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_xml_feed_root_handles_multibyte_utf8_at_doctype_boundary() {
+        // Byte 9 falls inside '語' (bytes 7..10); previously panicked on &s[..9].
+        let xml = "<日本語>hi</日本語>";
+        assert_eq!(detect_xml_feed_root(xml), None);
+        assert!(!is_feed_document(Some("application/xml"), xml));
+
+        let xml2 = "<ééééé/>";
+        assert_eq!(detect_xml_feed_root(xml2), None);
+    }
 }

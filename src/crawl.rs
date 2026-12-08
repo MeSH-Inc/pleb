@@ -1760,13 +1760,15 @@ fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
         let raw_name = &xml[tag_start..name_end];
         let local_name = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
 
+        let next_step = tag_start + xml[tag_start..].chars().next().map_or(1, char::len_utf8);
+
         if local_name.eq_ignore_ascii_case("sitemapindex") {
             is_index = true;
-            idx = name_end.max(tag_start + 1);
+            idx = name_end.max(next_step);
             continue;
         }
         if !local_name.eq_ignore_ascii_case("loc") {
-            idx = name_end.max(tag_start + 1);
+            idx = name_end.max(next_step);
             continue;
         }
 
@@ -1895,4 +1897,20 @@ pub fn classify_document_leaf(url: &Url) -> Option<DocumentLeafKind> {
 fn is_static_skip_extension(url: &Url) -> bool {
     let path = url.path().to_ascii_lowercase();
     STATIC_SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sitemap_xml_handles_non_ascii_tag_start_without_panicking() {
+        let xml = "<é><loc>https://example.com/a</loc><\u{FFFD}><loc>https://example.com/b</loc>";
+        match parse_sitemap_xml(xml) {
+            ParsedSitemap::UrlSet(urls) => {
+                assert_eq!(urls, vec!["https://example.com/a", "https://example.com/b"]);
+            }
+            ParsedSitemap::Index(_) => panic!("expected urlset"),
+        }
+    }
 }
