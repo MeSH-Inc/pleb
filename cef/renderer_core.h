@@ -610,14 +610,18 @@ static int pleb_cmdline_is_renderer(int pid) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return 0;
+    // Chromium's Linux zygote rewrites /proc/<pid>/cmdline with spaces between
+    // switches rather than NUL separators; split on both NUL and ASCII space.
+    buf[n] = '\0';
     ssize_t pos = 0;
     while (pos < n) {
-        const char* arg = buf + pos;
-        size_t len = strnlen(arg, (size_t)(n - pos));
-        if (len == 15 && memcmp(arg, "--type=renderer", 15) == 0) {
+        while (pos < n && (buf[pos] == '\0' || buf[pos] == ' ')) pos++;
+        ssize_t start = pos;
+        while (pos < n && buf[pos] != '\0' && buf[pos] != ' ') pos++;
+        ssize_t len = pos - start;
+        if (len == 15 && memcmp(buf + start, "--type=renderer", 15) == 0) {
             return 1;
         }
-        pos += (ssize_t)len + 1;
     }
     return 0;
 }
