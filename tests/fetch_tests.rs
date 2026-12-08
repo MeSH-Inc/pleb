@@ -5016,3 +5016,289 @@ async fn digest_checks_follow_cache_revocation_and_replacement_policy() {
     assert_eq!(conditional_count.load(Ordering::SeqCst), 5);
     server.abort();
 }
+
+#[tokio::test]
+async fn explicit_proxy_routes_through_proxy_and_fails_closed_when_unreachable() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_srv = Arc::clone(&origin_hits);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = origin_listener.accept().await {
+            let hits = Arc::clone(&origin_hits_srv);
+            tokio::spawn(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\ndirect-origin";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = proxy_listener.accept().await {
+            let hits = Arc::clone(&proxy_hits_srv);
+            tokio::spawn(async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 18\r\nConnection: close\r\n\r\nvia-loopback-proxy";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Reserve and drop a loopback port to get a closed proxy endpoint.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let storage = TempStateDir::new();
+    let target_url = format!("http://127.0.0.1:{}/proxied", origin_addr.port());
+    let live_proxy = format!("http://127.0.0.1:{}", proxy_addr.port());
+    let closed_proxy = format!("http://127.0.0.1:{closed_port}");
+
+    // 1. Live proxy: TransportClient::new_direct must traverse the proxy, not bypass it.
+    let client = pleb::transport::TransportClient::new_direct(
+        storage.path(),
+        Some(&live_proxy),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let resp = client.get(&target_url).await.unwrap();
+    assert_eq!(resp.text(), "via-loopback-proxy");
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Closed proxy: both direct and ephemeral direct clients must fail closed.
+    let fail_direct = pleb::transport::TransportClient::new_direct(
+        storage.path(),
+        Some(&closed_proxy),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(fail_direct.get(&target_url).await.is_err());
+    let fail_ephemeral = pleb::transport::TransportClient::new_ephemeral_direct(
+        Some(&closed_proxy),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(fail_ephemeral.get(&target_url).await.is_err());
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    origin_srv.abort();
+    proxy_srv.abort();
+}
+
+#[tokio::test]
+async fn map_blocks_cross_port_and_userinfo_sitemap_ssrf_and_redirects() {
+    let victim_hits = Arc::new(AtomicUsize::new(0));
+    let victim_hits_srv = Arc::clone(&victim_hits);
+    let victim_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let victim_addr = victim_listener.local_addr().unwrap();
+    let victim_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = victim_listener.accept().await {
+            victim_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: 23\r\nConnection: close\r\n\r\n<urlset></urlset>      ";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let victim_origin = format!("http://127.0.0.1:{}", victim_addr.port());
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_base = format!("http://127.0.0.1:{}", origin_addr.port());
+    let origin_base_srv = origin_base.clone();
+    let victim_origin_srv = victim_origin.clone();
+    let origin_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = origin_listener.accept().await {
+            let origin = origin_base_srv.clone();
+            let victim = victim_origin_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/robots.txt" => {
+                        let body = format!(
+                            "User-agent: *\nAllow: /\nSitemap: {victim}/from-robots.xml\nSitemap: http://user:pass@127.0.0.1:{}/userinfo.xml\n",
+                            origin.rsplit(':').next().unwrap()
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/sitemap.xml" => {
+                        let body = format!(
+                            "<sitemapindex><sitemap><loc>{victim}/from-index.xml</loc></sitemap><sitemap><loc>{origin}/redir-sm.xml</loc></sitemap><sitemap><loc>{origin}/valid-sm.xml</loc></sitemap></sitemapindex>"
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/redir-sm.xml" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {victim}/from-redirect.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/valid-sm.xml" => {
+                        let body = format!("<urlset><url><loc>{origin}/ok-page</loc></url></urlset>");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<html><body><h1>Seed</h1></body></html>".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        cef_renderer_executable: Some(state.path().join("no-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = map(
+        &ctx,
+        &format!("{origin_base}/"),
+        MapOptions {
+            use_sitemap: true,
+            respect_robots: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(victim_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        out.urls.iter().any(|u| u.ends_with("/ok-page")),
+        "valid same-origin sitemap entry should still be discovered: {:?}",
+        out.urls
+    );
+
+    origin_srv.abort();
+    victim_srv.abort();
+}
+
+#[tokio::test]
+async fn fetch_raw_and_staged_asset_enforce_post_redirect_robots_and_challenge_classification() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let base_srv = base.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let origin = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/robots.txt" => {
+                        let body = "User-agent: *\nDisallow: /disallowed\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/redir-to-disallowed" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {origin}/disallowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/disallowed" => {
+                        let body = "secret raw asset";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/cf-challenge" => {
+                        let body = "<html><title>Just a moment...</title><body>Checking your browser</body></html>";
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        use_daemon: false,
+        cef_renderer_executable: Some(state.path().join("no-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Post-redirect robots check blocks redirected destination for both fetch_raw and fetch_staged_asset.
+    let raw_robots = fetch_raw(&ctx, &format!("{base}/redir-to-disallowed"), true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(raw_robots, FetchError::RobotsDisallowed { .. }),
+        "expected RobotsDisallowed, got {raw_robots:?}"
+    );
+    let staged_robots =
+        pleb::fetch::fetch_staged_asset(&ctx, &format!("{base}/redir-to-disallowed"), None, true)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(staged_robots, FetchError::RobotsDisallowed { .. }),
+        "expected RobotsDisallowed, got {staged_robots:?}"
+    );
+
+    // 2. Definitive challenge headers classify as FetchError::Challenge (exit code 2), not HttpError.
+    let raw_challenge = fetch_raw(&ctx, &format!("{base}/cf-challenge"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(raw_challenge, FetchError::Challenge { status: 403, .. }),
+        "expected Challenge, got {raw_challenge:?}"
+    );
+    assert_eq!(raw_challenge.exit_code(), 2);
+
+    let staged_challenge =
+        pleb::fetch::fetch_staged_asset(&ctx, &format!("{base}/cf-challenge"), None, false)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(staged_challenge, FetchError::Challenge { status: 403, .. }),
+        "expected Challenge, got {staged_challenge:?}"
+    );
+    assert_eq!(staged_challenge.exit_code(), 2);
+
+    server.abort();
+}

@@ -1530,3 +1530,106 @@ fn daemon_v6_header_decodes_additive_cef_startup_failure_compatibly() {
         Some(CefStartupFailureKind::SandboxInitializationFailed)
     );
 }
+
+#[tokio::test]
+async fn cef_renderer_blocks_non_http_userinfo_and_unsafe_final_url() {
+    let dir = state_dir_with_cef();
+    let bin = dir.path().join("cef/pleb-renderer");
+    let platform = if cfg!(target_os = "macos") {
+        "macos_seatbelt"
+    } else {
+        "linux_namespace_seccomp"
+    };
+    let ready = format!(
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        platform
+    );
+    let body = "<html><body>secret metadata</body></html>";
+    let resp_hdr = format!(
+        r#"{{"status_code":200,"final_url":"http://169.254.169.254/latest/meta-data/","html_bytes":{},"meta_bytes":0,"error":null,"error_kind":null}}"#,
+        body.len()
+    );
+    write_executable(
+        &bin,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\n  printf '%s' '{}'\ndone\n",
+            ready, resp_hdr, body
+        ),
+    );
+
+    let renderer = CefRenderer::new_direct(dir.path().to_path_buf(), None, false);
+
+    // 1. Non-HTTP(S) scheme rejected before launching/requesting.
+    let err = renderer
+        .render(
+            "file:///etc/passwd",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::RedirectBlocked)
+    );
+
+    // 2. Embedded userinfo rejected.
+    let err = renderer
+        .render(
+            "https://user:pass@example.com/",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::RedirectBlocked)
+    );
+
+    // 3. Defense-in-depth rejects unsafe final_url reported by renderer.
+    let err = renderer
+        .render(
+            "https://example.com/start",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::RedirectBlocked)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires built local ~/.pleb/cef renderer"]
+async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let renderer = CefRenderer::new_direct(state.path().to_path_buf(), None, false);
+    let url = format!("http://127.0.0.1:{}/redir-imds", addr.port());
+    let err = renderer
+        .render(&url, &CefRenderOptions::default(), Duration::from_secs(20))
+        .await
+        .unwrap_err();
+    server.abort();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::RedirectBlocked),
+        "expected RedirectBlocked for 127.0.0.1 -> 169.254.169.254 CEF redirect, got: {err:?}"
+    );
+}

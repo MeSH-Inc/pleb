@@ -1,8 +1,10 @@
 #ifndef PLEB_RENDERER_CORE_H
 #define PLEB_RENDERER_CORE_H
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,6 +78,13 @@ typedef struct {
 static pthread_mutex_t g_dataset_mutex = PTHREAD_MUTEX_INITIALIZER;
 static PlebCapturedDataset g_datasets[PLEB_MAX_CAPTURED_DATASETS];
 static size_t g_dataset_count = 0;
+
+static pthread_mutex_t g_nav_policy_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_req_has_active = 0;
+static int g_req_is_local = 0;
+static char g_req_host[256];
+static int g_blocked_redirect = 0;
+static char g_blocked_redirect_reason[256];
 
 static void pleb_clear_datasets(void) {
     pthread_mutex_lock(&g_dataset_mutex);
@@ -371,20 +380,7 @@ static void CEF_CALLBACK on_before_close(
 
 static cef_life_span_handler_t g_life_span_handler;
 
-// ── Request / Resource handler — tracks in-flight subresources ─
-
-static cef_return_value_t CEF_CALLBACK on_before_resource_load(
-    cef_resource_request_handler_t* self,
-    cef_browser_t* browser,
-    cef_frame_t* frame,
-    cef_request_t* request,
-    cef_callback_t* callback) {
-    (void)self; (void)browser; (void)frame; (void)callback;
-    if (request && pleb_is_tracked_subresource(request->get_resource_type(request))) {
-        __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
-    }
-    return RV_CONTINUE;
-}
+// ── Request / Resource handler — SSRF & scheme parity + in-flight tracking ─
 
 static int pleb_ascii_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (int)(c + ('a' - 'A')) : (int)c;
@@ -398,6 +394,408 @@ static int pleb_streq_ascii_ci(const char* a, const char* b) {
         b++;
     }
     return *a == *b;
+}
+
+static int pleb_starts_with_ascii_ci(const char* s, const char* prefix) {
+    if (!s || !prefix) return 0;
+    while (*prefix) {
+        if (!*s || pleb_ascii_lower((unsigned char)*s) != pleb_ascii_lower((unsigned char)*prefix)) {
+            return 0;
+        }
+        s++;
+        prefix++;
+    }
+    return 1;
+}
+
+static int pleb_ends_with_ascii_ci(const char* s, const char* suffix) {
+    if (!s || !suffix) return 0;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return 0;
+    return pleb_streq_ascii_ci(s + (slen - suflen), suffix);
+}
+
+static char* pleb_cef_string_ref_to_cstr(const cef_string_t* s) {
+    if (!s || !s->str || s->length == 0) return NULL;
+    char* out = NULL;
+    cef_string_utf8_t utf8 = {};
+    cef_string_utf16_to_utf8(s->str, s->length, &utf8);
+    if (utf8.str && utf8.length > 0) {
+        out = (char*)malloc(utf8.length + 1);
+        if (out) {
+            memcpy(out, utf8.str, utf8.length);
+            out[utf8.length] = '\0';
+        }
+    }
+    cef_string_utf8_clear(&utf8);
+    return out;
+}
+
+static int pleb_is_private_ipv4(const struct in_addr* addr) {
+    uint32_t ip = ntohl(addr->s_addr);
+    unsigned int a = (ip >> 24) & 0xffu;
+    unsigned int b = (ip >> 16) & 0xffu;
+    unsigned int c = (ip >> 8) & 0xffu;
+    if (a == 0 || a == 10 || a == 127) return 1;
+    if (a == 100 && (b & 0xc0u) == 64) return 1; // 100.64.0.0/10
+    if (a == 169 && b == 254) return 1;          // 169.254.0.0/16 (IMDS/link-local)
+    if (a == 172 && b >= 16 && b <= 31) return 1;
+    if (a == 192 && b == 0 && (c == 0 || c == 2)) return 1;
+    if (a == 192 && b == 168) return 1;
+    if (a == 198 && (b == 18 || b == 19)) return 1;
+    if (a == 198 && b == 51 && c == 100) return 1;
+    if (a == 203 && b == 0 && c == 113) return 1;
+    if (a >= 224) return 1;                      // multicast + reserved + broadcast
+    return 0;
+}
+
+static int pleb_is_private_ipv6(const struct in6_addr* addr) {
+    uint16_t s[8];
+    for (int i = 0; i < 8; i++) {
+        s[i] = (uint16_t)(((uint16_t)addr->s6_addr[i * 2] << 8) |
+                          (uint16_t)addr->s6_addr[i * 2 + 1]);
+    }
+    if ((s[0] & 0xe000u) != 0x2000u) {
+        return 1;
+    }
+    if (s[0] == 0x2001u && s[1] == 0x0001u && s[2] == 0 && s[3] == 0 &&
+        s[4] == 0 && s[5] == 0 && s[6] == 0 && (s[7] >= 1 && s[7] <= 3)) {
+        return 0;
+    }
+    if (s[0] == 0x2001u && s[1] == 0x0003u) return 0;
+    if (s[0] == 0x2001u && s[1] == 0x0004u && s[2] == 0x0112u) return 0;
+    if (s[0] == 0x2001u && s[1] >= 0x0030u && s[1] <= 0x003fu) return 0;
+    if (s[0] == 0x2001u && (s[1] <= 0x01ffu || s[1] == 0x0db8u)) return 1;
+    if (s[0] == 0x2002u) return 1;
+    if (s[0] == 0x3fffu && s[1] <= 0x0fffu) return 1;
+    return 0;
+}
+
+static int pleb_is_local_or_private_host(const char* raw_host) {
+    if (!raw_host || !raw_host[0]) return 1;
+    char norm[256];
+    const char* start = raw_host;
+    size_t len = strlen(raw_host);
+    if (len > 0 && *start == '[') {
+        start++;
+        len--;
+    }
+    if (len > 0 && start[len - 1] == ']') {
+        len--;
+    }
+    while (len > 0 && start[len - 1] == '.') {
+        len--;
+    }
+    if (len == 0 || len >= sizeof(norm)) return 1;
+    for (size_t i = 0; i < len; i++) {
+        norm[i] = (char)pleb_ascii_lower((unsigned char)start[i]);
+    }
+    norm[len] = '\0';
+
+    if (strcmp(norm, "localhost") == 0 ||
+        pleb_ends_with_ascii_ci(norm, ".localhost") ||
+        pleb_ends_with_ascii_ci(norm, ".local") ||
+        pleb_ends_with_ascii_ci(norm, ".internal")) {
+        return 1;
+    }
+
+    struct in_addr v4;
+    if (inet_pton(AF_INET, norm, &v4) == 1) {
+        return pleb_is_private_ipv4(&v4);
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, norm, &v6) == 1) {
+        return pleb_is_private_ipv6(&v6);
+    }
+
+    // Reject ambiguous numeric/hex/octal IPv4 encodings (e.g., 2130706433, 0x7f000001).
+    int all_num_or_dot = 1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)norm[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || ch == 'x' || ch == '.')) {
+            all_num_or_dot = 0;
+            break;
+        }
+    }
+    if (all_num_or_dot) {
+        const char* last_dot = strrchr(norm, '.');
+        const char* tld = last_dot ? (last_dot + 1) : norm;
+        if (tld[0] >= '0' && tld[0] <= '9') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pleb_parse_http_host(
+    const char* url,
+    int* out_has_userinfo,
+    char* host_out,
+    size_t host_cap) {
+    if (out_has_userinfo) *out_has_userinfo = 0;
+    if (host_out && host_cap > 0) host_out[0] = '\0';
+    if (!url || !host_out || host_cap < 2) return 0;
+
+    const char* rest = NULL;
+    if (pleb_starts_with_ascii_ci(url, "http://")) {
+        rest = url + 7;
+    } else if (pleb_starts_with_ascii_ci(url, "https://")) {
+        rest = url + 8;
+    } else {
+        return 0;
+    }
+
+    const char* auth_end = rest;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        auth_end++;
+    }
+    if (auth_end == rest) return 0;
+
+    const char* at = NULL;
+    for (const char* p = rest; p < auth_end; p++) {
+        if (*p == '@') at = p;
+    }
+    if (at != NULL) {
+        if (out_has_userinfo) *out_has_userinfo = 1;
+        return 0;
+    }
+
+    const char* host_start = rest;
+    const char* host_end = auth_end;
+    if (*host_start == '[') {
+        const char* close = memchr(host_start, ']', (size_t)(auth_end - host_start));
+        if (!close) return 0;
+        host_start++;
+        host_end = close;
+    } else {
+        for (const char* p = host_start; p < auth_end; p++) {
+            if (*p == ':') {
+                host_end = p;
+                break;
+            }
+        }
+    }
+
+    while (host_end > host_start && host_end[-1] == '.') {
+        host_end--;
+    }
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0 || hlen >= host_cap) return 0;
+    for (size_t i = 0; i < hlen; i++) {
+        host_out[i] = (char)pleb_ascii_lower((unsigned char)host_start[i]);
+    }
+    host_out[hlen] = '\0';
+    return 1;
+}
+
+static int pleb_set_active_request_origin(const char* url, char* err_out, size_t err_cap) {
+    int has_userinfo = 0;
+    char host[256];
+    if (!pleb_parse_http_host(url, &has_userinfo, host, sizeof(host))) {
+        if (err_out && err_cap > 0) {
+            snprintf(
+                err_out,
+                err_cap,
+                "%s",
+                has_userinfo
+                    ? "blocked CEF navigation with embedded userinfo credentials"
+                    : "blocked CEF navigation to unsupported or malformed URL scheme"
+            );
+        }
+        return 0;
+    }
+    int is_local = pleb_is_local_or_private_host(host);
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    g_req_has_active = 1;
+    g_req_is_local = is_local;
+    snprintf(g_req_host, sizeof(g_req_host), "%s", host);
+    g_blocked_redirect = 0;
+    g_blocked_redirect_reason[0] = '\0';
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    return 1;
+}
+
+static void pleb_record_blocked_redirect(const char* reason) {
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    g_blocked_redirect = 1;
+    if (!g_blocked_redirect_reason[0]) {
+        snprintf(
+            g_blocked_redirect_reason,
+            sizeof(g_blocked_redirect_reason),
+            "%s",
+            (reason && reason[0]) ? reason : "blocked unsafe CEF navigation target"
+        );
+    }
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    g_load_done = 1;
+    g_source_done = 1;
+}
+
+static int pleb_check_blocked_redirect(char* out, size_t cap) {
+    int blocked = 0;
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    blocked = g_blocked_redirect;
+    if (blocked && out && cap > 0) {
+        snprintf(out, cap, "%s", g_blocked_redirect_reason);
+    }
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+    return blocked;
+}
+
+static int pleb_url_allowed_for_active_render(
+    const char* url,
+    int is_main_frame,
+    char* reason_out,
+    size_t reason_cap) {
+    if (!url || !url[0]) {
+        if (reason_out && reason_cap > 0) snprintf(reason_out, reason_cap, "empty CEF request URL");
+        return 0;
+    }
+
+    int has_active = 0;
+    int req_is_local = 0;
+    char req_host[256];
+    req_host[0] = '\0';
+    pthread_mutex_lock(&g_nav_policy_mutex);
+    has_active = g_req_has_active;
+    req_is_local = g_req_is_local;
+    snprintf(req_host, sizeof(req_host), "%s", g_req_host);
+    pthread_mutex_unlock(&g_nav_policy_mutex);
+
+    if (!has_active) {
+        if (pleb_streq_ascii_ci(url, "about:blank")) return 1;
+        if (reason_out && reason_cap > 0) {
+            snprintf(reason_out, reason_cap, "blocked CEF navigation outside active request");
+        }
+        return 0;
+    }
+
+    if (!is_main_frame &&
+        (pleb_starts_with_ascii_ci(url, "data:") ||
+         pleb_starts_with_ascii_ci(url, "blob:") ||
+         pleb_starts_with_ascii_ci(url, "about:"))) {
+        return 1;
+    }
+
+    int has_userinfo = 0;
+    char target_host[256];
+    if (!pleb_parse_http_host(url, &has_userinfo, target_host, sizeof(target_host))) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(
+                reason_out,
+                reason_cap,
+                "%s",
+                has_userinfo
+                    ? "blocked CEF redirect/request with embedded userinfo credentials"
+                    : "blocked CEF redirect/request to non-HTTP(S) scheme"
+            );
+        }
+        return 0;
+    }
+
+    if (req_is_local) {
+        if (!pleb_streq_ascii_ci(req_host, target_host)) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(
+                    reason_out,
+                    reason_cap,
+                    "blocked cross-host pivot from local origin to %s",
+                    target_host
+                );
+            }
+            return 0;
+        }
+        return 1;
+    }
+
+    if (pleb_is_local_or_private_host(target_host)) {
+        if (reason_out && reason_cap > 0) {
+            snprintf(
+                reason_out,
+                reason_cap,
+                "blocked SSRF redirect/request from public origin to local/private host %s",
+                target_host
+            );
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static cef_return_value_t CEF_CALLBACK on_before_resource_load(
+    cef_resource_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_request_t* request,
+    cef_callback_t* callback) {
+    (void)self; (void)browser; (void)frame; (void)callback;
+    if (!request) return RV_CONTINUE;
+    cef_resource_type_t rt = request->get_resource_type(request);
+    int is_main_frame = (rt == RT_MAIN_FRAME);
+    char* url = pleb_cef_string_to_cstr(request->get_url(request));
+    char reason[256];
+    reason[0] = '\0';
+    int allowed = pleb_url_allowed_for_active_render(url, is_main_frame, reason, sizeof(reason));
+    free(url);
+    if (!allowed) {
+        if (is_main_frame) {
+            pleb_record_blocked_redirect(reason);
+        }
+        return RV_CANCEL;
+    }
+    if (pleb_is_tracked_subresource(rt)) {
+        __atomic_fetch_add(&g_inflight_subresources, 1, __ATOMIC_ACQ_REL);
+    }
+    return RV_CONTINUE;
+}
+
+static void CEF_CALLBACK on_resource_redirect(
+    cef_resource_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_request_t* request,
+    cef_response_t* response,
+    cef_string_t* new_url) {
+    (void)self; (void)browser; (void)frame; (void)response;
+    if (!request || !new_url) return;
+    cef_resource_type_t rt = request->get_resource_type(request);
+    int is_main_frame = (rt == RT_MAIN_FRAME);
+    char* next_url = pleb_cef_string_ref_to_cstr(new_url);
+    char reason[256];
+    reason[0] = '\0';
+    int allowed = pleb_url_allowed_for_active_render(next_url, is_main_frame, reason, sizeof(reason));
+    free(next_url);
+    if (!allowed) {
+        cef_string_from_utf8("", 0, new_url);
+        if (is_main_frame) {
+            pleb_record_blocked_redirect(reason);
+        }
+    }
+}
+
+static int CEF_CALLBACK on_before_browse(
+    cef_request_handler_t* self,
+    cef_browser_t* browser,
+    cef_frame_t* frame,
+    cef_request_t* request,
+    int user_gesture,
+    int is_redirect) {
+    (void)self; (void)browser; (void)user_gesture; (void)is_redirect;
+    if (!request) return 0;
+    int is_main_frame = (frame && frame->is_main && frame->is_main(frame)) ? 1 : 0;
+    char* url = pleb_cef_string_to_cstr(request->get_url(request));
+    char reason[256];
+    reason[0] = '\0';
+    int allowed = pleb_url_allowed_for_active_render(url, is_main_frame, reason, sizeof(reason));
+    free(url);
+    if (!allowed) {
+        if (is_main_frame) {
+            pleb_record_blocked_redirect(reason);
+        }
+        return 1; // cancel navigation
+    }
+    return 0;
 }
 
 static int pleb_contains_ascii_ci(const char* haystack, const char* needle) {
@@ -877,9 +1275,11 @@ static void pleb_init_cef_handlers(void) {
 
     init_base(&g_resource_request_handler.base, sizeof(cef_resource_request_handler_t));
     g_resource_request_handler.on_before_resource_load = on_before_resource_load;
+    g_resource_request_handler.on_resource_redirect = on_resource_redirect;
     g_resource_request_handler.on_resource_load_complete = on_resource_load_complete;
 
     init_base(&g_request_handler.base, sizeof(cef_request_handler_t));
+    g_request_handler.on_before_browse = on_before_browse;
     g_request_handler.get_resource_request_handler = get_resource_request_handler;
     g_request_handler.on_render_process_terminated = on_render_process_terminated;
 
@@ -1172,6 +1572,13 @@ static void render_url_v6(const PlebRenderRequest* req) {
     g_pre_reveal_url = NULL;
     pleb_clear_datasets();
 
+    char origin_err[256];
+    origin_err[0] = '\0';
+    if (!pleb_set_active_request_origin(req->url, origin_err, sizeof(origin_err))) {
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, origin_err, "redirect_blocked");
+        return;
+    }
+
     cef_frame_t* frame = g_browser->get_main_frame(g_browser);
     if (!frame) {
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
@@ -1199,6 +1606,9 @@ static void render_url_v6(const PlebRenderRequest* req) {
     char* saved_final_url = NULL;
 
     while (!g_source_done) {
+        if (pleb_check_blocked_redirect(NULL, 0)) {
+            break;
+        }
         cef_do_message_loop_work();
         usleep(tick_ms * 1000);
         total_ms += tick_ms;
@@ -1286,6 +1696,17 @@ static void render_url_v6(const PlebRenderRequest* req) {
                  "render process terminated (status=%d, error_code=%d)",
                  g_render_termination_status, g_render_termination_error);
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error");
+        return;
+    }
+
+    char blocked_reason[256];
+    blocked_reason[0] = '\0';
+    if (pleb_check_blocked_redirect(blocked_reason, sizeof(blocked_reason))) {
+        free(saved_final_url);
+        if (g_browser && g_browser->stop_load) {
+            g_browser->stop_load(g_browser);
+        }
+        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, blocked_reason, "redirect_blocked");
         return;
     }
 

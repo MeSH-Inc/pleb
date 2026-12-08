@@ -374,6 +374,16 @@ impl ParsedHtml {
     }
 
     pub fn meta_refresh_url(&self, page_url: &Url) -> Option<Url> {
+        match self.inspect_meta_refresh(page_url) {
+            Some(Ok(url)) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Inspects `<meta http-equiv="refresh">` targets, distinguishing safe followable
+    /// redirects (`Ok(url)`) from credentialed userinfo redirects (`Err(())`) so callers
+    /// can fail loud without leaking credentials or silently capturing a redirect stub.
+    pub fn inspect_meta_refresh(&self, page_url: &Url) -> Option<Result<Url, ()>> {
         if self.text_metrics().visible_text_len >= 200 {
             return None;
         }
@@ -394,9 +404,16 @@ impl ParsedHtml {
             let Ok(resolved) = base.join(raw_target) else {
                 continue;
             };
-            if resolved != *page_url && crate::policy::is_safe_subresource_url(page_url, &resolved)
+            if resolved == *page_url {
+                continue;
+            }
+            if matches!(resolved.scheme(), "http" | "https")
+                && (!resolved.username().is_empty() || resolved.password().is_some())
             {
-                return Some(resolved);
+                return Some(Err(()));
+            }
+            if crate::policy::is_safe_subresource_url(page_url, &resolved) {
+                return Some(Ok(resolved));
             }
         }
         None

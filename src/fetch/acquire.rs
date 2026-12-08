@@ -40,7 +40,7 @@ impl AcquisitionMode<'_> {
     }
 }
 
-fn ensure_public_only_url(url: &url::Url) -> std::result::Result<(), FetchError> {
+pub(super) fn ensure_public_only_url(url: &url::Url) -> std::result::Result<(), FetchError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(FetchError::InvalidUrl(
             "public-only fetch forbids URL userinfo credentials".to_string(),
@@ -176,7 +176,9 @@ pub(super) async fn check_capture_robots(
     Ok(())
 }
 
-fn reject_probe_challenge(response: &crate::transport::HttpResponse) -> Result<(), FetchError> {
+pub(super) fn reject_probe_challenge(
+    response: &crate::transport::HttpResponse,
+) -> Result<(), FetchError> {
     if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
@@ -1906,9 +1908,19 @@ pub(super) async fn acquire_page(
                 && extract::dom::may_contain_meta_refresh(&body)
             {
                 let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
-                let refresh_target = parsed_html
+                let refresh_target = match parsed_html
                     .get_or_insert_with(|| ParsedHtml::parse(&body))
-                    .meta_refresh_url(&page_url);
+                    .inspect_meta_refresh(&page_url)
+                {
+                    Some(Ok(url)) => Some(url),
+                    Some(Err(())) => {
+                        return Err(FetchError::InvalidUrl(
+                            "meta-refresh redirect URL must not contain userinfo credentials"
+                                .to_string(),
+                        ));
+                    }
+                    None => None,
+                };
                 if let Some(next_url) = refresh_target {
                     if public_only && ensure_public_only_url(&next_url).is_err() {
                         return Err(FetchError::Transport(anyhow::Error::new(

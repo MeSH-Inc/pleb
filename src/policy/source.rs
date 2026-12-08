@@ -169,6 +169,9 @@ pub fn is_safe_subresource_url(parent: &Url, target: &Url) -> bool {
     {
         return false;
     }
+    if !target.username().is_empty() || target.password().is_some() {
+        return false;
+    }
     if parent.scheme() == "https" && target.scheme() != "https" {
         return false;
     }

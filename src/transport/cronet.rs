@@ -149,17 +149,17 @@ unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
 impl Engine {
-    pub fn new(storage_path: &Path, user_agent: &str, proxy: Option<&str>) -> Result<Self> {
-        Self::build(Some(storage_path), user_agent, proxy)
+    pub fn new(storage_path: &Path, user_agent: &str) -> Result<Self> {
+        Self::build(Some(storage_path), user_agent)
     }
 
     /// Constructs an ephemeral, disk-free Cronet engine (`HTTP_CACHE_MODE_DISABLED`,
     /// no `storage_path`, no file NetLog) for isolated authenticated sessions.
-    pub fn new_ephemeral(user_agent: &str, proxy: Option<&str>) -> Result<Self> {
-        Self::build(None, user_agent, proxy)
+    pub fn new_ephemeral(user_agent: &str) -> Result<Self> {
+        Self::build(None, user_agent)
     }
 
-    fn build(storage_path: Option<&Path>, user_agent: &str, proxy: Option<&str>) -> Result<Self> {
+    fn build(storage_path: Option<&Path>, user_agent: &str) -> Result<Self> {
         let sp = if let Some(path) = storage_path {
             crate::context::ensure_private_dir(path)?;
             Some(CString::new(path.to_string_lossy().as_ref())?)
@@ -183,12 +183,6 @@ impl Engine {
                 ffi::Cronet_EngineParams_http_cache_mode_set(params, ffi::HTTP_CACHE_MODE_DISABLED);
             }
             ffi::Cronet_EngineParams_enable_check_result_set(params, false);
-
-            if let Some(proxy_url) = proxy {
-                let opts = serde_json::json!({ "proxy_rules": proxy_url }).to_string();
-                let c_opts = CString::new(opts)?;
-                ffi::Cronet_EngineParams_experimental_options_set(params, c_opts.as_ptr());
-            }
 
             let engine = ffi::Cronet_Engine_Create();
             let result = ffi::Cronet_Engine_StartWithParams(engine, params);
@@ -1256,7 +1250,7 @@ mod tests {
         let base = spawn_edge_server().await;
         let storage = temp_storage("edge");
 
-        let engine = Engine::new(&storage, "pleb-test", None).expect("cronet engine should start");
+        let engine = Engine::new(&storage, "pleb-test").expect("cronet engine should start");
 
         let err_large = engine
             .get(&format!("{base}/large"), &[], Duration::from_secs(5), 1024)
@@ -1421,7 +1415,7 @@ mod tests {
 
         // Engine 1 receives two Set-Cookie headers; they must be captured
         // separately and NEVER replayed implicitly on a subsequent request.
-        let engine1 = Engine::new_ephemeral("pleb-test", None).unwrap();
+        let engine1 = Engine::new_ephemeral("pleb-test").unwrap();
         let set_resp = engine1
             .get_with_redirects(
                 &format!("{base}/set"),
@@ -1463,7 +1457,7 @@ mod tests {
             .eq_ignore_ascii_case("cookie: sid=explicit_1"));
 
         // Second independent ephemeral engine sees zero ambient cookies.
-        let engine2 = Engine::new_ephemeral("pleb-test", None).unwrap();
+        let engine2 = Engine::new_ephemeral("pleb-test").unwrap();
         let echo_e2 = engine2
             .get_with_redirects(
                 &format!("{base}/echo"),
@@ -1481,7 +1475,7 @@ mod tests {
 
         // Repeated ephemeral creation + timeout/cancel + clean shutdown stress.
         for _ in 0..4 {
-            let eng = Engine::new_ephemeral("pleb-test", None).unwrap();
+            let eng = Engine::new_ephemeral("pleb-test").unwrap();
             let err = eng
                 .get_with_redirects(
                     &format!("{base}/slow"),

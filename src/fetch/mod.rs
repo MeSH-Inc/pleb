@@ -1700,7 +1700,24 @@ pub async fn fetch_raw(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
+        if respect_robots
+            && resp.final_url != parsed.as_str()
+            && !ctx
+                .robots
+                .is_allowed(ctx.robots_client(), &resp.final_url)
+                .await
+        {
+            return Err(FetchError::RobotsDisallowed {
+                host: url::Url::parse(&resp.final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or(host),
+                url: resp.final_url,
+            });
+        }
+
         if resp.status >= 400 {
+            acquire::reject_probe_challenge(&resp)?;
             return Err(FetchError::HttpError {
                 url: resp.final_url,
                 status: resp.status,
@@ -1775,7 +1792,24 @@ pub async fn fetch_staged_asset(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
+        if respect_robots
+            && resp.final_url != parsed.as_str()
+            && !ctx
+                .robots
+                .is_allowed(ctx.robots_client(), &resp.final_url)
+                .await
+        {
+            return Err(FetchError::RobotsDisallowed {
+                host: url::Url::parse(&resp.final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or(host),
+                url: resp.final_url,
+            });
+        }
+
         if resp.status >= 400 {
+            acquire::reject_probe_challenge(&resp)?;
             return Err(FetchError::HttpError {
                 url: resp.final_url,
                 status: resp.status,

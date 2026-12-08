@@ -1019,3 +1019,21 @@ fn http_203_pow_challenge_and_openreview_browser_verify_classify_as_challenge_wi
         ResponseClassification::Ok
     );
 }
+
+#[test]
+fn is_safe_subresource_url_rejects_userinfo_credentials() {
+    let parent = url::Url::parse("https://example.com/article").unwrap();
+    let with_user_pass = url::Url::parse("https://user:pass@example.com/diagram.png").unwrap();
+    let with_user_only = url::Url::parse("https://user@cdn.example.com/diagram.png").unwrap();
+    let clean = url::Url::parse("https://cdn.example.com/diagram.png").unwrap();
+
+    assert!(!pleb::policy::is_safe_subresource_url(
+        &parent,
+        &with_user_pass
+    ));
+    assert!(!pleb::policy::is_safe_subresource_url(
+        &parent,
+        &with_user_only
+    ));
+    assert!(pleb::policy::is_safe_subresource_url(&parent, &clean));
+}

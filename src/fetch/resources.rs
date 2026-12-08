@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
-use super::acquire::map_transport_error;
+use super::acquire::{ensure_public_only_url, map_transport_error};
 use super::{
     execute_ctx_http_get, sanitize_diagnostic_origin, stage_for_ctx, FetchError, FetchOptions,
     MAX_STAGED_ARTIFACTS, MAX_SUBRESOURCE_BYTES, MAX_TRANSCRIPT_FETCHES,
@@ -190,11 +190,12 @@ async fn fetch_single_subresource(
     item: SelectedSubresource,
     max_sub_bytes: usize,
     respect_robots: bool,
+    public_only: bool,
 ) -> SubresourceFetchOutcome {
     if respect_robots
         && !ctx
             .robots
-            .is_allowed(ctx.robots_client(), item.url.as_str())
+            .is_allowed_with_policy(ctx.robots_client(), item.url.as_str(), public_only)
             .await
     {
         return SubresourceFetchOutcome::Skipped;
@@ -206,6 +207,7 @@ async fn fetch_single_subresource(
             ResourceKind::Diagram | ResourceKind::Image => SubresourceDest::Image,
             _ => SubresourceDest::Asset,
         }),
+        public_only,
         ..Default::default()
     };
     let explicit = item.explicit;
@@ -342,6 +344,9 @@ pub(super) async fn enrich_document_resources(
         if !is_safe_subresource_url(final_url, &res_url) {
             continue;
         }
+        if options.public_only && ensure_public_only_url(&res_url).is_err() {
+            continue;
+        }
         // Under AuthenticatedRuntime, only exact authorized-origin subresources
         // are fetched automatically.
         if let Some(auth_origin) = authorized_origin {
@@ -393,6 +398,7 @@ pub(super) async fn enrich_document_resources(
         .map(|limit| limit.min(MAX_SUBRESOURCE_BYTES))
         .unwrap_or(MAX_SUBRESOURCE_BYTES);
     let respect_robots = options.respect_robots;
+    let public_only = options.public_only;
 
     let fetched: Vec<SubresourceFetchOutcome> = if ctx.is_authenticated() {
         let mut results = Vec::with_capacity(selected.len());
@@ -405,6 +411,7 @@ pub(super) async fn enrich_document_resources(
                     item,
                     max_sub_bytes,
                     respect_robots,
+                    public_only,
                 )
                 .await,
             );
@@ -442,6 +449,7 @@ pub(super) async fn enrich_document_resources(
                         item,
                         max_sub_bytes,
                         respect_robots,
+                        public_only,
                     )
                     .await
                 }

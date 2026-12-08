@@ -628,18 +628,24 @@ impl TransportClient {
 
     pub fn new_direct(storage_path: &Path, proxy: Option<&str>, timeout: Duration) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
+        // Cronet's prebuilt library ignores experimental "proxy_rules" and would silently
+        // fail open to direct egress. Route explicit --proxy traffic to reqwest so proxy
+        // routing is enforced and fails closed when the proxy is unreachable.
+        if has_explicit_proxy {
+            return Self::new_reqwest(proxy, timeout, false, true);
+        }
         #[cfg(feature = "cronet")]
         {
-            let engine = cronet::Engine::new(storage_path, &chrome_user_agent(), proxy)?;
+            let engine = cronet::Engine::new(storage_path, &chrome_user_agent())?;
             Ok(Self {
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
-                has_explicit_proxy,
+                has_explicit_proxy: false,
             })
         }
         #[cfg(not(feature = "cronet"))]
         {
-            let _ = (storage_path, has_explicit_proxy);
+            let _ = storage_path;
             Self::new_reqwest(proxy, timeout, false, true)
         }
     }
@@ -655,18 +661,20 @@ impl TransportClient {
     /// for authenticated sessions.
     pub fn new_ephemeral_direct(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
+        if has_explicit_proxy {
+            return Self::new_ephemeral_reqwest(proxy, timeout, false);
+        }
         #[cfg(feature = "cronet")]
         {
-            let engine = cronet::Engine::new_ephemeral(&chrome_user_agent(), proxy)?;
+            let engine = cronet::Engine::new_ephemeral(&chrome_user_agent())?;
             Ok(Self {
                 backend: TransportBackend::Cronet { engine },
                 default_timeout: timeout,
-                has_explicit_proxy,
+                has_explicit_proxy: false,
             })
         }
         #[cfg(not(feature = "cronet"))]
         {
-            let _ = has_explicit_proxy;
             Self::new_ephemeral_reqwest(proxy, timeout, false)
         }
     }

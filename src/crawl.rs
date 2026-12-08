@@ -1542,6 +1542,16 @@ struct SitemapDiscovery {
     sitemaps_fetched: usize,
 }
 
+fn is_safe_sitemap_url(base_url: &Url, target: &Url, policy: &DiscoveryPolicy<'_>) -> bool {
+    if !crate::policy::is_safe_subresource_url(base_url, target) {
+        return false;
+    }
+    if policy.authorized_seed_origin.is_some() {
+        return policy.allows_origin(target);
+    }
+    policy.allows_origin(target) || crate::policy::is_safe_alternate_url(base_url, target)
+}
+
 async fn fetch_sitemap(
     ctx: &RuntimeContext,
     base_url: &Url,
@@ -1580,7 +1590,7 @@ async fn fetch_sitemap(
         let Ok(parsed_sm) = Url::parse(&sitemap_url) else {
             continue;
         };
-        if policy.authorized_seed_origin.is_some() && !policy.allows_origin(&parsed_sm) {
+        if !is_safe_sitemap_url(base_url, &parsed_sm, policy) {
             continue;
         }
         let sitemap_norm = normalize_crawl_url(&parsed_sm);
@@ -1589,7 +1599,7 @@ async fn fetch_sitemap(
         }
         sitemaps_fetched += 1;
 
-        let resp = match get_sitemap(ctx, parsed_sm, policy, options.public_only).await {
+        let resp = match get_sitemap(ctx, base_url, parsed_sm, policy, options.public_only).await {
             Some(r) if r.status < 400 => r,
             _ => continue,
         };
@@ -1673,24 +1683,20 @@ async fn fetch_sitemap(
 
 async fn get_sitemap(
     ctx: &RuntimeContext,
+    base_url: &Url,
     mut url: Url,
     policy: &DiscoveryPolicy<'_>,
     public_only: bool,
 ) -> Option<crate::transport::HttpResponse> {
-    let pinned = policy.authorized_seed_origin.is_some();
     let options = crate::transport::RequestHeaderOptions {
         public_only,
-        disable_redirects: pinned,
+        disable_redirects: true,
         ..Default::default()
     };
     let client = ctx.robots_client();
     let deadline = tokio::time::Instant::now() + client.default_timeout();
     for _ in 0..=10 {
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || (pinned && !policy.allows_origin(&url))
-        {
+        if !is_safe_sitemap_url(base_url, &url, policy) {
             return None;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1706,11 +1712,13 @@ async fn get_sitemap(
             )
             .await
             .ok()?;
-        if !pinned || !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             return Some(response);
         }
         let next = url.join(response.location_header.as_deref()?).ok()?;
-        if !crate::policy::is_safe_redirect_url(&url, &next) {
+        if !crate::policy::is_safe_redirect_url(&url, &next)
+            || !is_safe_sitemap_url(base_url, &next, policy)
+        {
             return None;
         }
         url = next;

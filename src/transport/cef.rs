@@ -813,6 +813,24 @@ fn perform_render(
     reveal: RevealPolicy,
     scroll: usize,
 ) -> Result<Result<CefRenderResult>> {
+    let origin_url = match url::Url::parse(url) {
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.host_str().is_some() =>
+        {
+            parsed
+        }
+        _ => {
+            return Ok(Err(anyhow::Error::new(
+                crate::transport::TransportError::new(
+                    crate::transport::TransportErrorKind::RedirectBlocked,
+                    format!("blocked CEF navigation to unsafe URL: {url}"),
+                ),
+            )));
+        }
+    };
     let req = RendererRequest {
         url,
         wait_for_selector: wait_for_selector.filter(|s| !s.trim().is_empty()),
@@ -892,6 +910,18 @@ fn perform_render(
     } else {
         header.final_url
     };
+    let final_parsed = url::Url::parse(&final_url).ok();
+    if final_parsed
+        .as_ref()
+        .is_none_or(|parsed| !crate::policy::is_safe_redirect_url(&origin_url, parsed))
+    {
+        return Ok(Err(anyhow::Error::new(
+            crate::transport::TransportError::new(
+                crate::transport::TransportErrorKind::RedirectBlocked,
+                format!("blocked unsafe CEF final redirect URL: {final_url}"),
+            ),
+        )));
+    }
 
     Ok(Ok(CefRenderResult {
         html: String::from_utf8_lossy(&html_buf).into_owned(),
