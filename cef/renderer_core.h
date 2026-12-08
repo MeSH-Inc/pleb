@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <ctype.h>
+#include <dirent.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -515,9 +519,15 @@ static cef_request_handler_t g_request_handler;
 // ── Client & native sandbox IPC ───────────────────────────────
 
 #ifdef __linux__
-static int pleb_read_proc_status_int(const char* key, int* out_val) {
+static int pleb_read_pid_status_int(int pid, const char* key, int* out_val) {
     *out_val = -1;
-    FILE* f = fopen("/proc/self/status", "r");
+    char path[128];
+    if (pid <= 0) {
+        snprintf(path, sizeof(path), "/proc/self/status");
+    } else {
+        snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    }
+    FILE* f = fopen(path, "r");
     if (!f) return 0;
     size_t klen = strlen(key);
     char line[256];
@@ -535,9 +545,39 @@ static int pleb_read_proc_status_int(const char* key, int* out_val) {
     return found;
 }
 
-static void pleb_read_ns_id(const char* ns_name, char* buf, size_t cap) {
+static int pleb_read_pid_last_nspid(int pid, int* out_inner_pid) {
+    *out_inner_pid = -1;
     char path[128];
-    snprintf(path, sizeof(path), "/proc/self/ns/%s", ns_name);
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "NSpid:", 6) == 0) {
+            char* p = line + 6;
+            int last = -1;
+            while (*p) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (!isdigit((unsigned char)*p)) break;
+                last = (int)strtol(p, &p, 10);
+                found = 1;
+            }
+            if (found) *out_inner_pid = last;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void pleb_read_pid_ns_id(int pid, const char* ns_name, char* buf, size_t cap) {
+    char path[128];
+    if (pid <= 0) {
+        snprintf(path, sizeof(path), "/proc/self/ns/%s", ns_name);
+    } else {
+        snprintf(path, sizeof(path), "/proc/%d/ns/%s", pid, ns_name);
+    }
     ssize_t n = readlink(path, buf, cap - 1);
     if (n <= 0) {
         snprintf(buf, cap, "unreadable");
@@ -546,27 +586,144 @@ static void pleb_read_ns_id(const char* ns_name, char* buf, size_t cap) {
     }
 }
 
-static int pleb_extract_detail_token(
-    const char* detail, const char* key, char* out, size_t out_cap) {
-    if (!detail || !key || !out || out_cap == 0) return 0;
-    out[0] = '\0';
-    size_t klen = strlen(key);
-    const char* p = detail;
-    while (*p) {
-        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
-            const char* val = p + klen + 1;
-            const char* end = strchr(val, ';');
-            size_t len = end ? (size_t)(end - val) : strlen(val);
-            if (len >= out_cap) len = out_cap - 1;
-            memcpy(out, val, len);
-            out[len] = '\0';
+static int pleb_is_descendant_of(int candidate_pid, int ancestor_pid) {
+    int cur = candidate_pid;
+    for (int depth = 0; depth < 8 && cur > 1; depth++) {
+        int ppid = -1;
+        if (!pleb_read_pid_status_int(cur, "PPid", &ppid) || ppid <= 1) {
+            return 0;
+        }
+        if (ppid == ancestor_pid) {
             return 1;
         }
-        const char* next = strchr(p, ';');
-        if (!next) break;
-        p = next + 1;
+        cur = ppid;
     }
     return 0;
+}
+
+static int pleb_cmdline_is_renderer(int pid) {
+    char path[128];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    ssize_t pos = 0;
+    while (pos < n) {
+        const char* arg = buf + pos;
+        size_t len = strnlen(arg, (size_t)(n - pos));
+        if (len == 15 && memcmp(arg, "--type=renderer", 15) == 0) {
+            return 1;
+        }
+        pos += (ssize_t)len + 1;
+    }
+    return 0;
+}
+
+static int pleb_verify_linux_descendant_renderers(
+    int expected_inner_pid,
+    char* out_summary,
+    size_t out_summary_cap,
+    char* out_err,
+    size_t out_err_cap
+) {
+    int browser_pid = (int)getpid();
+    int browser_seccomp = -1;
+    int browser_filters = -1;
+    pleb_read_pid_status_int(0, "Seccomp", &browser_seccomp);
+    pleb_read_pid_status_int(0, "Seccomp_filters", &browser_filters);
+    char browser_userns[64], browser_pidns[64], browser_netns[64];
+    pleb_read_pid_ns_id(0, "user", browser_userns, sizeof(browser_userns));
+    pleb_read_pid_ns_id(0, "pid", browser_pidns, sizeof(browser_pidns));
+    pleb_read_pid_ns_id(0, "net", browser_netns, sizeof(browser_netns));
+
+    DIR* proc_dir = opendir("/proc");
+    if (!proc_dir) {
+        snprintf(out_err, out_err_cap, "failed to open /proc from browser process: errno %d", errno);
+        return 0;
+    }
+
+    int checked = 0;
+    int matched_inner = 0;
+    int last_host_pid = -1;
+    int last_nnp = -1;
+    int last_seccomp = -1;
+    int last_filters = -1;
+    int any_failed = 0;
+
+    struct dirent* ent;
+    while ((ent = readdir(proc_dir)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        char* endp = NULL;
+        long parsed = strtol(ent->d_name, &endp, 10);
+        if (!endp || *endp != '\0' || parsed <= 1 || parsed == browser_pid) continue;
+        int pid = (int)parsed;
+        if (!pleb_is_descendant_of(pid, browser_pid)) continue;
+        if (!pleb_cmdline_is_renderer(pid)) continue;
+
+        int inner_pid = -1;
+        pleb_read_pid_last_nspid(pid, &inner_pid);
+        int r_nnp = -1, r_seccomp = -1, r_filters = -1;
+        pleb_read_pid_status_int(pid, "NoNewPrivs", &r_nnp);
+        pleb_read_pid_status_int(pid, "Seccomp", &r_seccomp);
+        pleb_read_pid_status_int(pid, "Seccomp_filters", &r_filters);
+        char r_userns[64], r_pidns[64], r_netns[64];
+        pleb_read_pid_ns_id(pid, "user", r_userns, sizeof(r_userns));
+        pleb_read_pid_ns_id(pid, "pid", r_pidns, sizeof(r_pidns));
+        pleb_read_pid_ns_id(pid, "net", r_netns, sizeof(r_netns));
+
+        int seccomp_added =
+            (r_seccomp == 2) &&
+            ((browser_seccomp == 0) ||
+             (r_filters > 0 && browser_filters >= 0 && r_filters > browser_filters));
+        int ns_isolated =
+            (strcmp(r_userns, "unreadable") != 0 && strcmp(r_userns, browser_userns) != 0) ||
+            (strcmp(r_pidns, "unreadable") != 0 && strcmp(r_pidns, browser_pidns) != 0) ||
+            (strcmp(r_netns, "unreadable") != 0 && strcmp(r_netns, browser_netns) != 0);
+
+        checked++;
+        if (inner_pid == expected_inner_pid) {
+            matched_inner++;
+        }
+        last_host_pid = pid;
+        last_nnp = r_nnp;
+        last_seccomp = r_seccomp;
+        last_filters = r_filters;
+
+        if (!(r_nnp == 1 && seccomp_added && ns_isolated)) {
+            any_failed = 1;
+            snprintf(
+                out_err,
+                out_err_cap,
+                "Linux renderer pid %d failed sandbox check (nnp=%d, seccomp=%d, filters=%d/%d, ns_isolated=%d)",
+                pid, r_nnp, r_seccomp, r_filters, browser_filters, ns_isolated
+            );
+            break;
+        }
+    }
+    closedir(proc_dir);
+
+    if (any_failed) {
+        return 0;
+    }
+    if (checked == 0 || matched_inner == 0) {
+        snprintf(
+            out_err,
+            out_err_cap,
+            "Linux browser process could not observe live descendant renderer matching inner pid %d (checked=%d)",
+            expected_inner_pid, checked
+        );
+        return 0;
+    }
+    snprintf(
+        out_summary,
+        out_summary_cap,
+        "host_pid=%d;renderers=%d;nnp=%d;seccomp=%d;filters=%d/%d;ns_isolated=1",
+        last_host_pid, checked, last_nnp, last_seccomp, last_filters, browser_filters
+    );
+    return 1;
 }
 #endif
 
@@ -631,48 +788,28 @@ static int CEF_CALLBACK on_process_message_received(
                  local_ok, file_probe_blocked, file_probe_errno);
     }
 #elif defined(__linux__)
-    int browser_seccomp = -1;
-    int browser_filters = -1;
-    pleb_read_proc_status_int("Seccomp", &browser_seccomp);
-    pleb_read_proc_status_int("Seccomp_filters", &browser_filters);
-    char browser_userns[64], browser_pidns[64], browser_netns[64];
-    pleb_read_ns_id("user", browser_userns, sizeof(browser_userns));
-    pleb_read_ns_id("pid", browser_pidns, sizeof(browser_pidns));
-    pleb_read_ns_id("net", browser_netns, sizeof(browser_netns));
-
-    char r_nnp[16], r_seccomp[16], r_filters[16];
-    char r_userns[64], r_pidns[64], r_netns[64];
-    int has_nnp = pleb_extract_detail_token(detail, "nnp", r_nnp, sizeof(r_nnp));
-    int has_seccomp = pleb_extract_detail_token(detail, "seccomp", r_seccomp, sizeof(r_seccomp));
-    int has_filters = pleb_extract_detail_token(detail, "filters", r_filters, sizeof(r_filters));
-    pleb_extract_detail_token(detail, "userns", r_userns, sizeof(r_userns));
-    pleb_extract_detail_token(detail, "pidns", r_pidns, sizeof(r_pidns));
-    pleb_extract_detail_token(detail, "netns", r_netns, sizeof(r_netns));
-
-    int renderer_nnp = has_nnp ? atoi(r_nnp) : -1;
-    int renderer_seccomp = has_seccomp ? atoi(r_seccomp) : -1;
-    int renderer_filters = has_filters ? atoi(r_filters) : -1;
-
-    int seccomp_added =
-        (renderer_seccomp == 2) &&
-        ((browser_seccomp == 0) ||
-         (renderer_filters > 0 && browser_filters >= 0 && renderer_filters > browser_filters));
-    int ns_isolated =
-        (r_userns[0] && strcmp(r_userns, "unreadable") != 0 && strcmp(r_userns, browser_userns) != 0) ||
-        (r_pidns[0] && strcmp(r_pidns, "unreadable") != 0 && strcmp(r_pidns, browser_pidns) != 0) ||
-        (r_netns[0] && strcmp(r_netns, "unreadable") != 0 && strcmp(r_netns, browser_netns) != 0);
-
-    if (local_ok == 1 && file_probe_blocked == 1 && renderer_nnp == 1 &&
-        seccomp_added && ns_isolated &&
+    char linux_summary[256] = {};
+    char linux_err[256] = {};
+    int proc_ok = 0;
+    if (local_ok == 1 && file_probe_blocked == 1 &&
         platform && strcmp(platform, "linux_namespace_seccomp") == 0) {
+        proc_ok = pleb_verify_linux_descendant_renderers(
+            renderer_pid, linux_summary, sizeof(linux_summary), linux_err, sizeof(linux_err));
+    }
+    if (proc_ok) {
         verified = 1;
+        snprintf(g_sandbox_status.detail, sizeof(g_sandbox_status.detail),
+                 "%s;%s", linux_summary, detail ? detail : "");
     } else {
         snprintf(g_sandbox_status.error_kind, sizeof(g_sandbox_status.error_kind),
                  "sandbox_init_failed");
-        snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error),
-                 "Linux sandbox probe failed (file_probe_blocked=%d, errno=%d, nnp=%d, seccomp=%d, filters=%d/%d, ns_isolated=%d)",
-                 file_probe_blocked, file_probe_errno, renderer_nnp,
-                 renderer_seccomp, renderer_filters, browser_filters, ns_isolated);
+        if (linux_err[0]) {
+            snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error), "%s", linux_err);
+        } else {
+            snprintf(g_sandbox_status.error, sizeof(g_sandbox_status.error),
+                     "Linux sandbox file probe failed (local_ok=%d, file_probe_blocked=%d, errno=%d)",
+                     local_ok, file_probe_blocked, file_probe_errno);
+        }
     }
 #else
     (void)local_ok;

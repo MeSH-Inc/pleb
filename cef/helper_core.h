@@ -84,36 +84,9 @@ static char* helper_cef_string_to_cstr(cef_string_userfree_t s) {
 }
 
 #ifdef __linux__
-static int helper_read_proc_status_int(const char* key, int* out_val) {
-    *out_val = -1;
-    FILE* f = fopen("/proc/self/status", "r");
-    if (!f) return 0;
-    size_t klen = strlen(key);
-    char line[256];
-    int found = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, key, klen) == 0 && line[klen] == ':') {
-            char* p = line + klen + 1;
-            while (*p == ' ' || *p == '\t') p++;
-            *out_val = atoi(p);
-            found = 1;
-            break;
-        }
-    }
-    fclose(f);
-    return found;
-}
-
-static void helper_read_ns_id(const char* ns_name, char* buf, size_t cap) {
-    char path[128];
-    snprintf(path, sizeof(path), "/proc/self/ns/%s", ns_name);
-    ssize_t n = readlink(path, buf, cap - 1);
-    if (n <= 0) {
-        snprintf(buf, cap, "unreadable");
-    } else {
-        buf[n] = '\0';
-    }
-}
+// On Linux, Chromium's seccomp-BPF + namespace sandbox blocks /proc/self reads
+// from inside the renderer subprocess, so the browser process inspects
+// /proc/<descendant_pid>/{status,ns/*} directly after receiving this report.
 #endif
 
 static int CEF_CALLBACK helper_on_process_message_received(
@@ -194,29 +167,12 @@ static int CEF_CALLBACK helper_on_process_message_received(
     );
 #elif defined(__linux__)
     platform = "linux_namespace_seccomp";
-    int nnp = -1;
-    int seccomp = -1;
-    int filters = -1;
-    helper_read_proc_status_int("NoNewPrivs", &nnp);
-    helper_read_proc_status_int("Seccomp", &seccomp);
-    helper_read_proc_status_int("Seccomp_filters", &filters);
-    char userns[64];
-    char pidns[64];
-    char netns[64];
-    helper_read_ns_id("user", userns, sizeof(userns));
-    helper_read_ns_id("pid", pidns, sizeof(pidns));
-    helper_read_ns_id("net", netns, sizeof(netns));
-    local_ok = (file_probe_blocked == 1 && nnp == 1 && seccomp == 2) ? 1 : 0;
+    local_ok = (file_probe_blocked == 1) ? 1 : 0;
     snprintf(
         detail,
         sizeof(detail),
-        "nnp=%d;seccomp=%d;filters=%d;userns=%s;pidns=%s;netns=%s;file_probe=%s(%d)",
-        nnp,
-        seccomp,
-        filters,
-        userns,
-        pidns,
-        netns,
+        "inner_pid=%d;file_probe=%s(%d)",
+        (int)getpid(),
         file_probe_blocked ? "blocked" : "unblocked",
         file_probe_errno
     );
