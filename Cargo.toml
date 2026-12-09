@@ -1,6 +1,6 @@
 [package]
 name = "pleb"
-version = "0.9.2"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Memory Sync Hub LLC"]
