@@ -1234,6 +1234,8 @@ struct PageTextExtractor {
     tlm: Matrix,
     fonts: HashMap<String, FontInfo>,
     rotation: Rotation,
+    crop_x0: f32,
+    crop_y0: f32,
     page_w: f32,
     page_h: f32,
     spans: Vec<Span>,
@@ -1242,6 +1244,7 @@ struct PageTextExtractor {
 
 impl PageTextExtractor {
     fn new(page: &Page<'_>) -> Self {
+        let crop = page.intersected_crop_box();
         let (page_w, page_h) = page.base_dimensions();
         Self {
             state: GraphicsState::default(),
@@ -1250,6 +1253,8 @@ impl PageTextExtractor {
             tlm: Matrix::identity(),
             fonts: HashMap::new(),
             rotation: page.rotation(),
+            crop_x0: crop.x0 as f32,
+            crop_y0: crop.y0 as f32,
             page_w,
             page_h,
             spans: Vec::new(),
@@ -1258,11 +1263,13 @@ impl PageTextExtractor {
     }
 
     fn map_page_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let cx = x - self.crop_x0;
+        let cy = y - self.crop_y0;
         match self.rotation {
-            Rotation::None => (x, y),
-            Rotation::Horizontal => (self.page_h - y, x),
-            Rotation::Flipped => (self.page_w - x, self.page_h - y),
-            Rotation::FlippedHorizontal => (y, self.page_w - x),
+            Rotation::None => (cx, cy),
+            Rotation::Horizontal => (cy, self.page_w - cx),
+            Rotation::Flipped => (self.page_w - cx, self.page_h - cy),
+            Rotation::FlippedHorizontal => (self.page_h - cy, cx),
         }
     }
 
@@ -1303,9 +1310,9 @@ impl PageTextExtractor {
         if !text.is_empty() {
             let combined = self.tm.mul(self.state.ctm);
             let (rx0, ry0) = combined.point(0.0, self.state.text_rise);
-            let (rx1, _) = combined.point(advance, self.state.text_rise);
+            let (rx1, ry1) = combined.point(advance, self.state.text_rise);
             let (x0, y) = self.map_page_point(rx0, ry0);
-            let (x1, _) = self.map_page_point(rx1, ry0);
+            let (x1, _) = self.map_page_point(rx1, ry1);
             let eff_size = (fs * combined.scale_y()).max(1.0);
             let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
             self.spans.push(Span {
@@ -1908,5 +1915,135 @@ mod tests {
         assert_eq!(glyph_name_to_unicode("fi").as_deref(), Some("fi"));
         assert_eq!(glyph_name_to_unicode("uni03A3").as_deref(), Some("Σ"));
         assert_eq!(glyph_name_to_unicode("A").as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn extracts_type0_cid_tounicode_cjk_stream_and_widths() {
+        let cmap = concat!(
+            "/CIDInit /ProcSet findresource begin\n",
+            "12 dict begin\n",
+            "begincmap\n",
+            "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+            "/CMapName /Adobe-Identity-UCS def\n",
+            "/CMapType 2 def\n",
+            "1 begincodespacerange\n",
+            "<0000> <FFFF>\n",
+            "endcodespacerange\n",
+            "5 beginbfchar\n",
+            "<0001> <4E2D>\n",
+            "<0002> <6587>\n",
+            "<0003> <0020>\n",
+            "<0004> <6D4B>\n",
+            "<0005> <8BD5>\n",
+            "endbfchar\n",
+            "endcmap\n",
+            "CMapName currentdict /CMap defineresource pop\n",
+            "end\n",
+            "end\n",
+        );
+        // "<000100020003> -50 <00040005>" -> "中文 测试" with explicit CID widths.
+        let content = "BT /F1 12 Tf 72 720 Td [<000100020003> -50 <00040005>] TJ ET\n";
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", content.len(), content),
+            "<< /Type /Font /Subtype /Type0 /BaseFont /NotoSansCJK /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NotoSansCJK /DW 1000 /W [3 [500]] /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", cmap.len(), cmap),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid CJK PDF");
+        let text = pdf.extract_page(0, false).expect("extract CJK page");
+        assert_eq!(text.trim(), "中文 测试");
+    }
+
+    #[test]
+    fn extracts_rotated_90_and_270_pages_in_upright_reading_order() {
+        // /Rotate 90 (90 deg CW): upright horizontal text uses `0 1 -1 0 rx ry Tm`.
+        // Smaller rx sits near the top of the rotated page; larger ry advances right.
+        let content_90 = concat!(
+            "BT /F1 18 Tf 0 1 -1 0 72 72 Tm (First Heading) Tj ET\n",
+            "BT /F1 12 Tf 0 1 -1 0 110 72 Tm [(Rotated) -280 (Body) -280 (Line)] TJ ET\n",
+        );
+        // /Rotate 270 (270 deg CW = 90 deg CCW): upright text uses `0 -1 1 0 rx ry Tm`.
+        // Larger rx sits near the top of the rotated page; smaller ry advances right.
+        let content_270 = concat!(
+            "BT /F1 18 Tf 0 -1 1 0 540 720 Tm (Top 270) Tj ET\n",
+            "BT /F1 12 Tf 0 -1 1 0 500 720 Tm (Bottom 270) Tj ET\n",
+        );
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 270 /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", content_90.len(), content_90),
+            format!("<< /Length {} >>\nstream\n{}endstream", content_270.len(), content_270),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid rotated PDF");
+
+        let page0 = pdf.extract_page(0, false).expect("extract /Rotate 90 page");
+        let h_pos = page0.find("First Heading").expect("missing heading");
+        let b_pos = page0
+            .find("Rotated Body Line")
+            .unwrap_or_else(|| panic!("expected intact rotated body line, got:\n{page0}"));
+        assert!(
+            h_pos < b_pos,
+            "heading must precede body on /Rotate 90 page:\n{page0}"
+        );
+
+        let page1 = pdf
+            .extract_page(1, false)
+            .expect("extract /Rotate 270 page");
+        let top_pos = page1.find("Top 270").expect("missing top 270");
+        let bot_pos = page1.find("Bottom 270").expect("missing bottom 270");
+        assert!(
+            top_pos < bot_pos,
+            "top line must precede bottom line on /Rotate 270 page:\n{page1}"
+        );
+    }
+
+    #[test]
+    fn resolves_outlines_through_names_dests_tree_and_catalog_dests() {
+        let content1 = "BT /F1 12 Tf 72 720 Td (Page One) Tj ET\n";
+        let content2 = "BT /F1 12 Tf 72 720 Td (Page Two) Tj ET\n";
+        let content3 = "BT /F1 12 Tf 72 720 Td (Page Three) Tj ET\n";
+        let objects = vec![
+            // 1: Catalog with both PDF 1.1 /Dests dict and PDF 1.2+ /Names -> /Dests tree
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R /Dests << /IntroDest [3 0 R /Fit] >> /Names << /Dests 13 0 R >> >>".to_string(),
+            // 2: Pages
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+            // 3..5: Pages 0, 1, 2
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 6 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 7 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 15 0 R >> >> /Contents 8 0 R >>".to_string(),
+            // 6..8: Page content streams
+            format!("<< /Length {} >>\nstream\n{}endstream", content1.len(), content1),
+            format!("<< /Length {} >>\nstream\n{}endstream", content2.len(), content2),
+            format!("<< /Length {} >>\nstream\n{}endstream", content3.len(), content3),
+            // 9: Outlines root
+            "<< /Type /Outlines /First 10 0 R /Last 12 0 R >>".to_string(),
+            // 10: Item 1 via /Dests catalog /Name
+            "<< /Title (Cover) /Parent 9 0 R /Next 11 0 R /Dest /IntroDest >>".to_string(),
+            // 11: Item 2 via /Names -> /Dests leaf array
+            "<< /Title (Chapter Two) /Parent 9 0 R /Prev 10 0 R /Next 12 0 R /Dest (chap-two) >>".to_string(),
+            // 12: Item 3 via /GoTo /D pointing to /Names -> /Dests destination dict
+            "<< /Title (Chapter Three) /Parent 9 0 R /Prev 11 0 R /A << /S /GoTo /D (chap-three) >> >>".to_string(),
+            // 13: /Names /Dests root node with /Kids
+            "<< /Kids [14 0 R] >>".to_string(),
+            // 14: /Names /Dests leaf node
+            "<< /Names [(chap-two) [4 0 R /XYZ 0 720 0] (chap-three) << /D [5 0 R /Fit] >>] >>".to_string(),
+            // 15: Font
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid PDF");
+        let outline = pdf.extract_outline(3, 64).expect("outline present");
+        assert_eq!(outline.len(), 3);
+        assert_eq!(outline[0].title, "Cover");
+        assert_eq!(outline[0].page_index, Some(0));
+        assert_eq!(outline[1].title, "Chapter Two");
+        assert_eq!(outline[1].page_index, Some(1));
+        assert_eq!(outline[2].title, "Chapter Three");
+        assert_eq!(outline[2].page_index, Some(2));
     }
 }

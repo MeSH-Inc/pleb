@@ -369,15 +369,18 @@ pub async fn connect_client(
     ))
 }
 
-pub async fn accept_server(stream: TcpStream) -> Result<WsStream<TcpStream>, WsError> {
+pub async fn accept_server<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> Result<WsStream<S>, WsError> {
     accept_server_with_headers(stream, |_, _| Ok(())).await
 }
 
-pub async fn accept_server_with_headers<F>(
-    mut stream: TcpStream,
+pub async fn accept_server_with_headers<S, F>(
+    mut stream: S,
     on_headers: F,
-) -> Result<WsStream<TcpStream>, WsError>
+) -> Result<WsStream<S>, WsError>
 where
+    S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&str, &HashMap<String, String>) -> Result<(), u16>,
 {
     let (read_buf, header_end) = read_http_headers(&mut stream).await?;
@@ -1050,5 +1053,262 @@ mod tests {
         };
         assert!(matches!(err2, WsError::Protocol(_)));
         server2.await.unwrap();
+    }
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else if body.len() < 256 {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn generate_test_loopback_cert() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ca_kp = Ed25519KeyPair::from_pkcs8(ca_pkcs8.as_ref()).unwrap();
+        let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let leaf_kp = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
+
+        // Ed25519 AlgorithmIdentifier: SEQUENCE { OID 1.3.101.112 }
+        let alg_id = der_tlv(0x30, &der_tlv(0x06, &[0x2B, 0x65, 0x70]));
+        let cn_name = |cn: &[u8]| {
+            let attr = der_tlv(
+                0x30,
+                &[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0C, cn)].concat(),
+            );
+            der_tlv(0x30, &der_tlv(0x31, &attr))
+        };
+        let spki = |kp: &Ed25519KeyPair| {
+            let mut bits = vec![0x00];
+            bits.extend_from_slice(kp.public_key().as_ref());
+            der_tlv(0x30, &[alg_id.clone(), der_tlv(0x03, &bits)].concat())
+        };
+        let sign_cert = |tbs: Vec<u8>, signer: &Ed25519KeyPair| {
+            let sig = signer.sign(&tbs);
+            let mut sig_bits = vec![0x00];
+            sig_bits.extend_from_slice(sig.as_ref());
+            der_tlv(
+                0x30,
+                &[tbs, alg_id.clone(), der_tlv(0x03, &sig_bits)].concat(),
+            )
+        };
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"200101000000Z"),
+                der_tlv(0x17, b"491231235959Z"),
+            ]
+            .concat(),
+        );
+        let ca_name = cn_name(b"pleb-test-ca");
+        let leaf_name = cn_name(b"localhost");
+
+        // Self-signed CA certificate (BasicConstraints cA=TRUE)
+        let bc_val = der_tlv(0x30, &der_tlv(0x01, &[0xFF]));
+        let bc_ext = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+                der_tlv(0x01, &[0xFF]),
+                der_tlv(0x04, &bc_val),
+            ]
+            .concat(),
+        );
+        let ca_tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x01]),
+                alg_id.clone(),
+                ca_name.clone(),
+                validity.clone(),
+                ca_name.clone(),
+                spki(&ca_kp),
+                der_tlv(0xA3, &der_tlv(0x30, &bc_ext)),
+            ]
+            .concat(),
+        );
+        let ca_cert = sign_cert(ca_tbs, &ca_kp);
+
+        // End-entity leaf certificate signed by CA (SAN DNS:localhost + IP:127.0.0.1)
+        let san_val = der_tlv(
+            0x30,
+            &[der_tlv(0x82, b"localhost"), der_tlv(0x87, &[127, 0, 0, 1])].concat(),
+        );
+        let san_ext = der_tlv(
+            0x30,
+            &[der_tlv(0x06, &[0x55, 0x1D, 0x11]), der_tlv(0x04, &san_val)].concat(),
+        );
+        let leaf_tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                der_tlv(0x02, &[0x02]),
+                alg_id.clone(),
+                ca_name,
+                validity,
+                leaf_name,
+                spki(&leaf_kp),
+                der_tlv(0xA3, &der_tlv(0x30, &san_ext)),
+            ]
+            .concat(),
+        );
+        let leaf_cert = sign_cert(leaf_tbs, &ca_kp);
+        (ca_cert, leaf_cert, leaf_pkcs8.as_ref().to_vec())
+    }
+
+    #[tokio::test]
+    async fn wss_tls_handshake_sni_ip_san_roundtrip_and_untrusted_rejection() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let (ca_cert_der, leaf_cert_der, leaf_key_pkcs8) = generate_test_loopback_cert();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key_pkcs8)),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut trusted_roots = rustls::RootCertStore::empty();
+        trusted_roots
+            .add(CertificateDer::from(ca_cert_der))
+            .expect("valid Ed25519 test CA cert");
+        let trusted_client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(trusted_roots)
+                .with_no_client_auth(),
+        );
+        let untrusted_client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Serve 3 sequential connections: DNS SNI, IP SAN, and untrusted client.
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    continue;
+                };
+                let mut ws = accept_server_with_headers(tls_stream, |uri, headers| {
+                    assert_eq!(uri, "/devtools/browser");
+                    assert_eq!(
+                        headers.get("cf-access-client-id").map(String::as_str),
+                        Some("tls-cid")
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+                assert_eq!(
+                    ws.recv().await.unwrap(),
+                    Some(WsMessage::Text("tls-ping".into()))
+                );
+                ws.send(WsMessage::Ping(b"tls".to_vec())).await.unwrap();
+                assert_eq!(
+                    ws.recv().await.unwrap(),
+                    Some(WsMessage::Pong(b"tls".to_vec()))
+                );
+                ws.send(WsMessage::Text("tls-ok".into())).await.unwrap();
+                assert_eq!(ws.recv().await.unwrap(), Some(WsMessage::Close));
+                ws.send(WsMessage::Close).await.unwrap();
+            }
+        });
+
+        // 1. DNS SNI (`wss://localhost:<port>/devtools/browser`)
+        let dns_url =
+            Url::parse(&format!("wss://localhost:{}/devtools/browser", addr.port())).unwrap();
+        let tcp1 = TcpStream::connect(addr).await.unwrap();
+        let mut ws1 = connect_client(
+            &dns_url,
+            tcp1,
+            &[("CF-Access-Client-Id", "tls-cid")],
+            Some(Arc::clone(&trusted_client_cfg)),
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .await
+        .expect("trusted wss://localhost handshake");
+        ws1.send_text("tls-ping").await.unwrap();
+        assert_eq!(
+            ws1.recv().await.unwrap(),
+            Some(WsMessage::Ping(b"tls".to_vec()))
+        );
+        assert_eq!(
+            ws1.recv().await.unwrap(),
+            Some(WsMessage::Text("tls-ok".into()))
+        );
+        ws1.close().await.unwrap();
+
+        // 2. IP SAN (`wss://127.0.0.1:<port>/devtools/browser`)
+        let ip_url =
+            Url::parse(&format!("wss://127.0.0.1:{}/devtools/browser", addr.port())).unwrap();
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let mut ws2 = connect_client(
+            &ip_url,
+            tcp2,
+            &[("CF-Access-Client-Id", "tls-cid")],
+            Some(trusted_client_cfg),
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .await
+        .expect("trusted wss://127.0.0.1 handshake");
+        ws2.send_text("tls-ping").await.unwrap();
+        assert_eq!(
+            ws2.recv().await.unwrap(),
+            Some(WsMessage::Ping(b"tls".to_vec()))
+        );
+        assert_eq!(
+            ws2.recv().await.unwrap(),
+            Some(WsMessage::Text("tls-ok".into()))
+        );
+        ws2.close().await.unwrap();
+
+        // 3. Untrusted root must fail with WsError::Tls
+        let tcp3 = TcpStream::connect(addr).await.unwrap();
+        let err = match connect_client(
+            &dns_url,
+            tcp3,
+            &[],
+            Some(untrusted_client_cfg),
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected untrusted TLS cert rejection"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, WsError::Tls(_)), "got {err:?}");
+
+        server.await.unwrap();
     }
 }
