@@ -122,10 +122,6 @@ fn main() {
             println!("cargo:rustc-link-search=native={}/lib/darwin_arm64", dir);
             println!("cargo:rustc-link-lib=static=cronet");
 
-            cc::Build::new()
-                .file("lib/darwin_arm64/stub.c")
-                .compile("cronet_stub");
-
             for fw in &[
                 "CoreFoundation",
                 "CoreGraphics",

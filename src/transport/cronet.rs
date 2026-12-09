@@ -13,6 +13,21 @@ use super::{
 };
 use crate::policy::page_cache::{classify_hop_evidence_refusal, PublicCaptureRefusal};
 
+// Linker stub for Cronet_CreateCertVerifierWithPublicKeySHA256, referenced by
+// prebuilt macOS arm64 libcronet.a from cronet-go bindings but never called by pleb.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn Cronet_CreateCertVerifierWithPublicKeySHA256(
+    _hashes: *const *const u8,
+    _hash_count: usize,
+) -> *mut c_void {
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        b"Fatal: Cronet_CreateCertVerifierWithPublicKeySHA256 stub was called; ensure libcronet.a matches the cronet-go bindings.\n",
+    );
+    std::process::abort();
+}
+
 const READ_BUFFER_SIZE: u64 = 32 * 1024;
 const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 

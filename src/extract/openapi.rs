@@ -1065,7 +1065,7 @@ fn field(clipping: &Clipping, name: &str, required: bool, shape: &str) -> String
 
 fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a Value> {
     for raw_segment in pointer.strip_prefix('/')?.split('/') {
-        let decoded = urlencoding::decode(raw_segment).ok()?;
+        let decoded = super::url::percent_decode(raw_segment).ok()?;
         let token = decoded.replace("~1", "/").replace("~0", "~");
         current = match current {
             Value::Object(map) => map.get(&token)?,
@@ -1078,7 +1078,7 @@ fn resolve_json_pointer<'a>(mut current: &'a Value, pointer: &str) -> Option<&'a
 
 fn reference_name(clipping: &Clipping, reference: &str) -> String {
     let name = reference.rsplit('/').next().unwrap_or(reference);
-    let decoded = urlencoding::decode(name).unwrap_or_else(|_| name.into());
+    let decoded = super::url::percent_decode(name).unwrap_or_else(|_| name.into());
     clipped(
         clipping,
         &decoded.replace("~1", "/").replace("~0", "~"),

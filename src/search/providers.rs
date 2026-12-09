@@ -308,7 +308,7 @@ async fn search_brave(
     options: &SearchOptions,
     now_secs: u64,
 ) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let encoded = urlencoding::encode(effective_query);
+    let encoded = crate::extract::url::percent_encode(effective_query);
     let mut url = format!("{endpoint}?count={limit}&q={encoded}");
     if let Some(f) = options.freshness {
         url.push_str("&freshness=");
@@ -369,12 +369,15 @@ async fn search_tavily(
         include_domains,
     };
 
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| parse_failure(ConcreteProvider::Tavily, err.into()))?;
     let req = client
         .post(endpoint)
         .timeout(timeout)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Accept", "application/json")
-        .json(&payload);
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes);
     let body = execute_provider_request(ConcreteProvider::Tavily, req, now_secs).await?;
     parse_tavily_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Tavily, err))
@@ -405,12 +408,15 @@ async fn search_serper(
         tbs: options.freshness.map(Freshness::serper_tbs),
     };
 
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| parse_failure(ConcreteProvider::Serper, err.into()))?;
     let req = client
         .post(endpoint)
         .timeout(timeout)
         .header("X-API-KEY", api_key)
         .header("Accept", "application/json")
-        .json(&payload);
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes);
     let body = execute_provider_request(ConcreteProvider::Serper, req, now_secs).await?;
     parse_serper_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Serper, err))
@@ -468,12 +474,15 @@ async fn search_exa(
         include_domains,
     };
 
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| parse_failure(ConcreteProvider::Exa, err.into()))?;
     let req = client
         .post(endpoint)
         .timeout(timeout)
         .header("x-api-key", api_key)
         .header("Accept", "application/json")
-        .json(&payload);
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes);
     let body = execute_provider_request(ConcreteProvider::Exa, req, now_secs).await?;
     parse_exa_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Exa, err))
@@ -486,7 +495,7 @@ pub(crate) fn build_searxng_search_url(
 ) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let root = trimmed.strip_suffix("/search").unwrap_or(trimmed);
-    let encoded = urlencoding::encode(query);
+    let encoded = crate::extract::url::percent_encode(query);
     let mut url = format!("{root}/search?format=json&q={encoded}&pageno=1");
     if let Some(f) = freshness {
         url.push_str("&time_range=");
@@ -520,7 +529,7 @@ pub(crate) async fn search_ddg(
     limit: usize,
     freshness: Option<Freshness>,
 ) -> Result<Vec<SearchResult>, ProviderFailure> {
-    let encoded = urlencoding::encode(effective_query);
+    let encoded = crate::extract::url::percent_encode(effective_query);
     let mut search_url = format!("{endpoint}?q={encoded}");
     if let Some(f) = freshness {
         search_url.push_str("&df=");
@@ -1002,7 +1011,7 @@ pub fn clean_ddg_url(href: &str) -> String {
     if let Some(pos) = href.find("uddg=") {
         let encoded = &href[pos + 5..];
         let end = encoded.find('&').unwrap_or(encoded.len());
-        if let Ok(decoded) = urlencoding::decode(&encoded[..end]) {
+        if let Ok(decoded) = crate::extract::url::percent_decode(&encoded[..end]) {
             return decoded.into_owned();
         }
     }

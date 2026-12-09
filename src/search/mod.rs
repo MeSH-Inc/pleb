@@ -414,7 +414,7 @@ pub fn build_brave_search_url(
     freshness: Option<Freshness>,
     extra_snippets: bool,
 ) -> String {
-    let encoded = urlencoding::encode(query);
+    let encoded = crate::extract::url::percent_encode(query);
     let mut url = format!("{BRAVE_SEARCH_ENDPOINT}?count={num_results}&q={encoded}");
     if let Some(f) = freshness {
         url.push_str("&freshness=");
@@ -427,7 +427,7 @@ pub fn build_brave_search_url(
 }
 
 pub fn build_ddg_search_url(query: &str, freshness: Option<Freshness>) -> String {
-    let encoded = urlencoding::encode(query);
+    let encoded = crate::extract::url::percent_encode(query);
     let mut url = format!("{DDG_SEARCH_ENDPOINT}?q={encoded}");
     if let Some(f) = freshness {
         url.push_str("&df=");
