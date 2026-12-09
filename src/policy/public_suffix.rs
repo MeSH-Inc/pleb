@@ -7,15 +7,162 @@ use flate2::read::GzDecoder;
 
 const EMBEDDED_PSL_GZ: &[u8] = include_bytes!("../../data/public_suffix_list.txt.gz");
 
-#[derive(Default)]
-struct TrieNode {
-    is_rule: bool,
-    is_exception: bool,
-    children: HashMap<Box<str>, u32>,
+const FLAG_RULE: u8 = 1 << 0;
+const FLAG_EXCEPTION: u8 = 1 << 1;
+const NO_CHILD: u32 = u32::MAX;
+const STACK_LABEL_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct FlatNode {
+    edge_start: u32,
+    wildcard_child: u32,
+    edge_len: u16,
+    flags: u8,
+}
+
+#[derive(Clone, Copy)]
+struct FlatEdge {
+    label_start: u32,
+    child: u32,
+    label_len: u16,
 }
 
 struct PublicSuffixTrie {
-    nodes: Vec<TrieNode>,
+    nodes: Vec<FlatNode>,
+    edges: Vec<FlatEdge>,
+    labels: String,
+}
+
+#[derive(Default)]
+struct BuildNode {
+    flags: u8,
+    wildcard_child: u32,
+    children: Vec<((u32, u16), u32)>,
+}
+
+impl BuildNode {
+    fn new() -> Self {
+        Self {
+            flags: 0,
+            wildcard_child: NO_CHILD,
+            children: Vec::new(),
+        }
+    }
+}
+
+struct TrieBuilder {
+    nodes: Vec<BuildNode>,
+    labels: String,
+    intern: HashMap<String, (u32, u16)>,
+    edge_lookup: HashMap<(u32, u32, u16), u32>,
+}
+
+impl TrieBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: vec![BuildNode::new()],
+            labels: String::with_capacity(96 * 1024),
+            intern: HashMap::with_capacity(8192),
+            edge_lookup: HashMap::with_capacity(16384),
+        }
+    }
+
+    fn intern_label(&mut self, label: &str) -> (u32, u16) {
+        if let Some(&span) = self.intern.get(label) {
+            return span;
+        }
+        let start = u32::try_from(self.labels.len()).expect("PSL label arena exceeds u32");
+        let len = u16::try_from(label.len()).expect("PSL label exceeds u16");
+        self.labels.push_str(label);
+        let span = (start, len);
+        self.intern.insert(label.to_owned(), span);
+        span
+    }
+
+    fn insert_ascii_rule(&mut self, rule: &str, is_exception: bool) {
+        if rule.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = rule.to_ascii_lowercase();
+            self.insert_labels(lower.split('.').rev(), is_exception);
+        } else {
+            self.insert_labels(rule.split('.').rev(), is_exception);
+        }
+    }
+
+    fn insert_labels<'a>(&mut self, rev_labels: impl Iterator<Item = &'a str>, is_exception: bool) {
+        let mut idx = 0usize;
+        for label in rev_labels {
+            if label.is_empty() {
+                return;
+            }
+            if label == "*" {
+                let next_idx = if self.nodes[idx].wildcard_child != NO_CHILD {
+                    self.nodes[idx].wildcard_child as usize
+                } else {
+                    let new_idx = self.nodes.len();
+                    self.nodes.push(BuildNode::new());
+                    self.nodes[idx].wildcard_child =
+                        u32::try_from(new_idx).expect("PSL trie exceeds u32 nodes");
+                    new_idx
+                };
+                idx = next_idx;
+                continue;
+            }
+            let span = self.intern_label(label);
+            let edge_key = (idx as u32, span.0, span.1);
+            let next_idx = if let Some(&child) = self.edge_lookup.get(&edge_key) {
+                child as usize
+            } else {
+                let new_idx = self.nodes.len();
+                let new_u32 = u32::try_from(new_idx).expect("PSL trie exceeds u32 nodes");
+                self.nodes.push(BuildNode::new());
+                self.nodes[idx].children.push((span, new_u32));
+                self.edge_lookup.insert(edge_key, new_u32);
+                new_idx
+            };
+            idx = next_idx;
+        }
+        if is_exception {
+            self.nodes[idx].flags |= FLAG_EXCEPTION;
+        } else {
+            self.nodes[idx].flags |= FLAG_RULE;
+        }
+    }
+
+    fn finish(self) -> PublicSuffixTrie {
+        let labels = self.labels;
+        let total_edges: usize = self.nodes.iter().map(|n| n.children.len()).sum();
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut edges = Vec::with_capacity(total_edges);
+
+        for mut build in self.nodes {
+            let edge_start = u32::try_from(edges.len()).expect("PSL edges exceed u32");
+            let edge_len = u16::try_from(build.children.len()).expect("PSL fanout exceeds u16");
+            build.children.sort_unstable_by(|&(a, _), &(b, _)| {
+                let sa = &labels[a.0 as usize..a.0 as usize + a.1 as usize];
+                let sb = &labels[b.0 as usize..b.0 as usize + b.1 as usize];
+                sa.cmp(sb)
+            });
+            for ((label_start, label_len), child) in build.children {
+                edges.push(FlatEdge {
+                    label_start,
+                    child,
+                    label_len,
+                });
+            }
+            nodes.push(FlatNode {
+                edge_start,
+                wildcard_child: build.wildcard_child,
+                edge_len,
+                flags: build.flags,
+            });
+        }
+
+        PublicSuffixTrie {
+            nodes,
+            edges,
+            labels,
+        }
+    }
 }
 
 impl PublicSuffixTrie {
@@ -26,9 +173,7 @@ impl PublicSuffixTrie {
             .read_to_string(&mut raw)
             .expect("embedded Mozilla Public Suffix List gzip must decode cleanly");
 
-        let mut trie = Self {
-            nodes: vec![TrieNode::default()],
-        };
+        let mut builder = TrieBuilder::new();
 
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -40,7 +185,7 @@ impl PublicSuffixTrie {
                 None => (false, trimmed),
             };
             if rule.is_ascii() {
-                trie.insert_ascii_rule(rule, is_exception);
+                builder.insert_ascii_rule(rule, is_exception);
             } else {
                 // Insert both punycode (UTS46) and lowercased UTF-8 forms so
                 // canonical ASCII/punycode hosts and raw IDN inputs match identically.
@@ -60,43 +205,27 @@ impl PublicSuffixTrie {
                 }
                 if ok {
                     let joined = puny_labels.join(".");
-                    trie.insert_ascii_rule(&joined, is_exception);
+                    builder.insert_ascii_rule(&joined, is_exception);
                 }
                 let utf8_lower = rule.to_lowercase();
-                trie.insert_labels(utf8_lower.split('.').rev(), is_exception);
+                builder.insert_labels(utf8_lower.split('.').rev(), is_exception);
             }
         }
-        trie
+        builder.finish()
     }
 
-    fn insert_ascii_rule(&mut self, rule: &str, is_exception: bool) {
-        let lower = rule.to_ascii_lowercase();
-        self.insert_labels(lower.split('.').rev(), is_exception);
-    }
-
-    fn insert_labels<'a>(&mut self, rev_labels: impl Iterator<Item = &'a str>, is_exception: bool) {
-        let mut idx = 0usize;
-        for label in rev_labels {
-            if label.is_empty() {
-                return;
-            }
-            let next_idx = if let Some(&child) = self.nodes[idx].children.get(label) {
-                child as usize
-            } else {
-                let new_idx = self.nodes.len();
-                self.nodes.push(TrieNode::default());
-                self.nodes[idx]
-                    .children
-                    .insert(label.into(), new_idx as u32);
-                new_idx
-            };
-            idx = next_idx;
-        }
-        if is_exception {
-            self.nodes[idx].is_exception = true;
-        } else {
-            self.nodes[idx].is_rule = true;
-        }
+    #[inline]
+    fn find_exact_child(&self, node: FlatNode, label: &str) -> Option<u32> {
+        let start = node.edge_start as usize;
+        let slice = &self.edges[start..start + usize::from(node.edge_len)];
+        slice
+            .binary_search_by(|edge| {
+                let edge_start = edge.label_start as usize;
+                let edge_label = &self.labels[edge_start..edge_start + usize::from(edge.label_len)];
+                edge_label.cmp(label)
+            })
+            .ok()
+            .map(|pos| slice[pos].child)
     }
 
     /// Evaluate the prevailing Public Suffix List rule against reversed labels (TLD-first).
@@ -105,15 +234,25 @@ impl PublicSuffixTrie {
         let mut best_exception: Option<usize> = None;
         let mut best_rule: Option<usize> = None;
 
-        // Explore exact and wildcard branches with an explicit small stack.
-        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-        while let Some((node_idx, depth)) = stack.pop() {
-            let node = &self.nodes[node_idx];
+        // Explore exact and wildcard branches with a small stack (zero-alloc for <= 16 labels).
+        let mut stack_buf = [(0u32, 0usize); 32];
+        let mut stack_len = 1usize;
+        let mut overflow: Vec<(u32, usize)> = Vec::new();
+
+        while let Some((node_idx, depth)) = if let Some(item) = overflow.pop() {
+            Some(item)
+        } else if stack_len > 0 {
+            stack_len -= 1;
+            Some(stack_buf[stack_len])
+        } else {
+            None
+        } {
+            let node = self.nodes[node_idx as usize];
             if depth > 0 {
-                if node.is_exception {
+                if (node.flags & FLAG_EXCEPTION) != 0 {
                     best_exception = Some(best_exception.map_or(depth, |prev| prev.max(depth)));
                 }
-                if node.is_rule {
+                if (node.flags & FLAG_RULE) != 0 {
                     best_rule = Some(best_rule.map_or(depth, |prev| prev.max(depth)));
                 }
             }
@@ -121,11 +260,23 @@ impl PublicSuffixTrie {
                 continue;
             }
             let label = rev_labels[depth];
-            if let Some(&child) = node.children.get("*") {
-                stack.push((child as usize, depth + 1));
+            if node.wildcard_child != NO_CHILD {
+                let item = (node.wildcard_child, depth + 1);
+                if stack_len < stack_buf.len() {
+                    stack_buf[stack_len] = item;
+                    stack_len += 1;
+                } else {
+                    overflow.push(item);
+                }
             }
-            if let Some(&child) = node.children.get(label) {
-                stack.push((child as usize, depth + 1));
+            if let Some(child) = self.find_exact_child(node, label) {
+                let item = (child, depth + 1);
+                if stack_len < stack_buf.len() {
+                    stack_buf[stack_len] = item;
+                    stack_len += 1;
+                } else {
+                    overflow.push(item);
+                }
             }
         }
 
@@ -163,10 +314,13 @@ pub fn registrable_domain(host: &str) -> Option<&str> {
         return None;
     }
 
-    // Collect label start offsets so we can return a zero-allocation slice of `host`.
-    let mut label_starts: Vec<usize> = Vec::with_capacity(8);
-    let mut lowered_storage: Vec<String> = Vec::new();
-    let mut rev_raw: Vec<&str> = Vec::with_capacity(8);
+    // Collect label start offsets on the stack for typical hosts (<= 16 labels)
+    // so common lowercase lookups perform zero heap allocations.
+    let mut stack_starts = [0usize; STACK_LABEL_CAP];
+    let mut stack_labels = [""; STACK_LABEL_CAP];
+    let mut count = 0usize;
+    let mut overflow_starts: Vec<usize> = Vec::new();
+    let mut overflow_labels: Vec<&str> = Vec::new();
     let mut needs_lowercase = false;
 
     let mut offset = 0usize;
@@ -177,31 +331,47 @@ pub fn registrable_domain(host: &str) -> Option<&str> {
         if part.bytes().any(|b| b.is_ascii_uppercase()) {
             needs_lowercase = true;
         }
-        label_starts.push(offset);
-        rev_raw.push(part);
+        if count < STACK_LABEL_CAP && overflow_labels.is_empty() {
+            stack_starts[count] = offset;
+            stack_labels[count] = part;
+            count += 1;
+        } else {
+            if overflow_labels.is_empty() {
+                overflow_starts.extend_from_slice(&stack_starts[..count]);
+                overflow_labels.extend_from_slice(&stack_labels[..count]);
+            }
+            overflow_starts.push(offset);
+            overflow_labels.push(part);
+        }
         offset += part.len() + 1;
     }
 
+    let (starts, labels): (&[usize], &mut [&str]) = if overflow_labels.is_empty() {
+        (&stack_starts[..count], &mut stack_labels[..count])
+    } else {
+        (&overflow_starts, &mut overflow_labels)
+    };
+
     // Reject single-label hosts and all-numeric TLDs (e.g. decimal IPv4 shorthand).
-    if rev_raw.len() < 2 || rev_raw.last()?.bytes().all(|b| b.is_ascii_digit()) {
+    if labels.len() < 2 || labels.last()?.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
 
-    rev_raw.reverse();
+    labels.reverse();
     let suffix_len = if needs_lowercase {
-        lowered_storage.extend(rev_raw.iter().map(|s| s.to_ascii_lowercase()));
+        let lowered_storage: Vec<String> = labels.iter().map(|s| s.to_ascii_lowercase()).collect();
         let refs: Vec<&str> = lowered_storage.iter().map(String::as_str).collect();
         global_trie().suffix_label_count(&refs)
     } else {
-        global_trie().suffix_label_count(&rev_raw)
+        global_trie().suffix_label_count(labels)
     };
 
-    let total_labels = label_starts.len();
+    let total_labels = starts.len();
     if suffix_len == 0 || suffix_len >= total_labels {
         return None;
     }
     let registrable_label_idx = total_labels - (suffix_len + 1);
-    Some(&host[label_starts[registrable_label_idx]..])
+    Some(&host[starts[registrable_label_idx]..])
 }
 
 #[cfg(test)]
@@ -253,5 +423,16 @@ mod tests {
             registrable_domain("sub.example.unknowntld"),
             Some("example.unknowntld")
         );
+        // Mixed-case host preserves original casing in returned slice.
+        assert_eq!(
+            registrable_domain("DOCS.Example.CO.UK"),
+            Some("Example.CO.UK")
+        );
+        // Deep subdomain chain (> STACK_LABEL_CAP) exercises overflow Vec path.
+        let deep = format!(
+            "{}example.co.uk",
+            (0..20).map(|i| format!("l{i}.")).collect::<String>()
+        );
+        assert_eq!(registrable_domain(&deep), Some("example.co.uk"));
     }
 }

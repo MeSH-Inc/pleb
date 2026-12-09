@@ -32,7 +32,6 @@ base64 = "0.22"
 brotli-decompressor = "5"
 thiserror = "2"
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
-csv = "1"
 ego-tree = "0.11"
 flate2 = "1.0"
 hayro-cmap = { version = "0.1", default-features = false, features = ["embed-cmaps"] }

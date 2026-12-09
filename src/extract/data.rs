@@ -1108,6 +1108,128 @@ fn project_ndjson(
     )
 }
 
+/// Streaming RFC 4180 delimited scanner (`csv`/`tsv`) supporting quoted fields,
+/// doubled-quote escapes (`""`), embedded newlines, flexible row widths, and
+/// zero-allocation counting past `MAX_DATA_TABLE_ROWS` / `MAX_DATA_TOP_KEYS`.
+struct DelimitedScanner<'a> {
+    body: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    delim: u8,
+}
+
+impl<'a> DelimitedScanner<'a> {
+    fn new(body: &'a str, delim: u8) -> Self {
+        Self {
+            body,
+            bytes: body.as_bytes(),
+            pos: 0,
+            delim,
+        }
+    }
+
+    fn next_record(
+        &mut self,
+        materialize_cols: usize,
+        scratch: &mut String,
+        mut on_field: impl FnMut(usize, &str),
+    ) -> Option<usize> {
+        let len = self.bytes.len();
+        while self.pos < len && matches!(self.bytes[self.pos], b'\n' | b'\r') {
+            self.pos += 1;
+        }
+        if self.pos >= len {
+            return None;
+        }
+
+        let mut col = 0usize;
+        loop {
+            let emit_field = col < materialize_cols;
+            if self.pos < len && self.bytes[self.pos] == b'"' {
+                self.pos += 1;
+                let start = self.pos;
+                let mut has_escaped_quote = false;
+                let mut closed_end = None;
+                while self.pos < len {
+                    if self.bytes[self.pos] == b'"' {
+                        if self.pos + 1 < len && self.bytes[self.pos + 1] == b'"' {
+                            has_escaped_quote = true;
+                            self.pos += 2;
+                            continue;
+                        }
+                        closed_end = Some(self.pos);
+                        self.pos += 1;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let end = closed_end.unwrap_or(self.pos);
+                let tail_start = self.pos;
+                while self.pos < len
+                    && self.bytes[self.pos] != self.delim
+                    && !matches!(self.bytes[self.pos], b'\n' | b'\r')
+                {
+                    self.pos += 1;
+                }
+                let tail_end = self.pos;
+                if emit_field {
+                    if !has_escaped_quote && tail_start == tail_end {
+                        on_field(col, &self.body[start..end]);
+                    } else {
+                        scratch.clear();
+                        unescape_quoted_segment(&self.body[start..end], scratch);
+                        if tail_start < tail_end {
+                            scratch.push_str(&self.body[tail_start..tail_end]);
+                        }
+                        on_field(col, scratch.as_str());
+                    }
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < len
+                    && self.bytes[self.pos] != self.delim
+                    && !matches!(self.bytes[self.pos], b'\n' | b'\r')
+                {
+                    self.pos += 1;
+                }
+                if emit_field {
+                    on_field(col, &self.body[start..self.pos]);
+                }
+            }
+
+            col += 1;
+            match self.bytes.get(self.pos) {
+                Some(&b) if b == self.delim => {
+                    self.pos += 1;
+                }
+                Some(b'\r') => {
+                    self.pos += 1;
+                    if self.bytes.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                Some(b'\n') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Some(col)
+    }
+}
+
+fn unescape_quoted_segment(segment: &str, out: &mut String) {
+    out.reserve(segment.len());
+    let mut rest = segment;
+    while let Some(idx) = rest.find("\"\"") {
+        out.push_str(&rest[..idx + 1]);
+        rest = &rest[idx + 2..];
+    }
+    out.push_str(rest);
+}
+
 fn project_delimited(
     body: &str,
     format: DataFormat,
@@ -1119,79 +1241,62 @@ fn project_delimited(
     } else {
         b','
     };
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delim)
-        .flexible(true)
-        .has_headers(true)
-        .from_reader(body.as_bytes());
-
+    let mut scanner = DelimitedScanner::new(body, delim);
+    let mut scratch = String::new();
     let mut cell_truncated = false;
-    let (mut headers, mut total_cols): (Vec<String>, usize) = match reader.headers() {
-        Ok(hdr) => {
-            let count = hdr.len();
-            let sample = hdr
-                .iter()
-                .take(MAX_DATA_TOP_KEYS)
-                .enumerate()
-                .map(|(i, s)| {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        format!("col_{}", i + 1)
-                    } else {
-                        let (tr, did_trunc) = truncate_chars(t, 128);
-                        cell_truncated |= did_trunc;
-                        tr
-                    }
-                })
-                .collect();
-            (sample, count)
-        }
-        Err(_) => {
-            return render_malformed_fallback(
-                body,
-                format,
-                options,
-                input_too_large.then_some(DataWarningKind::InputTooLarge),
-            );
-        }
+    let mut headers: Vec<String> = Vec::new();
+
+    let Some(mut total_cols) =
+        scanner.next_record(MAX_DATA_TOP_KEYS, &mut scratch, |col_idx, raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                headers.push(format!("col_{}", col_idx + 1));
+            } else {
+                let (tr, did_trunc) = truncate_chars(trimmed, 128);
+                cell_truncated |= did_trunc;
+                headers.push(tr);
+            }
+        })
+    else {
+        return render_malformed_fallback(
+            body,
+            format,
+            options,
+            input_too_large.then_some(DataWarningKind::InputTooLarge),
+        );
     };
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows = 0usize;
-    let mut had_parse_error = false;
     let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
-    for rec in reader.records() {
-        match rec {
-            Ok(r) => {
-                total_rows += 1;
-                if r.len() > total_cols {
-                    total_cols = r.len();
-                }
-                if r.len() > MAX_DATA_TOP_KEYS {
-                    dropped_extra_cols = true;
-                }
-                if rows.len() < MAX_DATA_TABLE_ROWS {
-                    let kept_len = r.len().min(MAX_DATA_TOP_KEYS);
-                    while headers.len() < kept_len {
-                        let next_idx = headers.len() + 1;
-                        headers.push(format!("col_{next_idx}"));
-                    }
-                    rows.push(
-                        r.iter()
-                            .take(MAX_DATA_TOP_KEYS)
-                            .map(|cell| {
-                                let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
-                                cell_truncated |= did_trunc;
-                                tr
-                            })
-                            .collect(),
-                    );
-                }
+    let mut current_row: Vec<String> = Vec::new();
+
+    loop {
+        let keep_row = rows.len() < MAX_DATA_TABLE_ROWS;
+        let materialize_cols = if keep_row { MAX_DATA_TOP_KEYS } else { 0 };
+        current_row.clear();
+        let Some(col_count) = scanner.next_record(materialize_cols, &mut scratch, |_, cell| {
+            let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
+            cell_truncated |= did_trunc;
+            current_row.push(tr);
+        }) else {
+            break;
+        };
+
+        total_rows += 1;
+        if col_count > total_cols {
+            total_cols = col_count;
+        }
+        if col_count > MAX_DATA_TOP_KEYS {
+            dropped_extra_cols = true;
+        }
+        if keep_row {
+            let kept_len = col_count.min(MAX_DATA_TOP_KEYS);
+            while headers.len() < kept_len {
+                let next_idx = headers.len() + 1;
+                headers.push(format!("col_{next_idx}"));
             }
-            Err(_) => {
-                had_parse_error = true;
-                break;
-            }
+            rows.push(std::mem::take(&mut current_row));
         }
     }
 
@@ -1267,9 +1372,8 @@ fn project_delimited(
         || total_rows > MAX_DATA_TABLE_ROWS
         || dropped_extra_cols
         || cell_truncated;
-    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
-        data_warning(format, input_too_large, had_parse_error, w.truncated),
-    )
+    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+        .with_warning(data_warning(format, input_too_large, false, w.truncated))
 }
 
 /// Extract and finalize a structured document independently of the HTML extraction pipeline.
@@ -1376,6 +1480,40 @@ mod tests {
         assert!(wide_doc.content.contains("## Schema"));
         assert!(wide_doc.content.contains("### Record 1"));
         assert!(wide_doc.content.contains("**c35**: v35"));
+    }
+
+    #[test]
+    fn delimited_scanner_handles_quotes_crlf_ragged_tsv_and_row_cap() {
+        let crlf_csv = "a,b,\r\n\"x\"\"y\",\"line1\r\nline2\",\r\n1,2,3,4\r\n\r\n";
+        let doc = extract_structured_data(crlf_csv, DataFormat::Csv, &ExtractOptions::default());
+        assert!(doc.content.contains("- Columns: 4"));
+        assert!(doc.content.contains("- Rows: 2"));
+        assert!(doc.content.contains("| a | b | col_3 | col_4 |"));
+        assert!(doc.content.contains("| x\"y | line1 line2 |  |  |"));
+        assert!(doc.content.contains("| 1 | 2 | 3 | 4 |"));
+
+        let tsv = "k\tv\nalpha\t\"tab\there\"\n";
+        let tsv_doc = extract_structured_data(tsv, DataFormat::Tsv, &ExtractOptions::default());
+        assert!(tsv_doc.content.contains("- Format: TSV"));
+        assert!(tsv_doc.content.contains("| alpha | tab here |"));
+
+        let empty_doc =
+            extract_structured_data("\r\n\n", DataFormat::Csv, &ExtractOptions::default());
+        assert!(empty_doc
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("malformed CSV"));
+
+        let mut many = String::from("id,val\n");
+        for i in 0..(MAX_DATA_TABLE_ROWS + 25) {
+            many.push_str(&format!("{i},row_{i}\n"));
+        }
+        let many_doc = extract_structured_data(&many, DataFormat::Csv, &ExtractOptions::default());
+        assert!(many_doc.truncated);
+        assert!(many_doc
+            .content
+            .contains(&format!("- Rows: {}", MAX_DATA_TABLE_ROWS + 25)));
     }
 
     #[test]
