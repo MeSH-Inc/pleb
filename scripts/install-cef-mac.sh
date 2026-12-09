@@ -343,6 +343,18 @@ if ! mkdir -- "$INSTALL_LOCK"; then
     exit 1
 fi
 INSTALL_LOCK_HELD=1
+if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
+    if command -v pleb >/dev/null 2>&1; then
+        PLEB_HOME="$STATE_HOME" pleb daemon stop >/dev/null 2>&1 || true
+    fi
+    USER_TEMP_DIR="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+    if [[ -n "$USER_TEMP_DIR" ]]; then
+        CLONE_DIR="$(dirname -- "${USER_TEMP_DIR%/}")/X/com.memorysynchub.pleb.renderer.code_sign_clone"
+        if [[ -d "$CLONE_DIR" ]]; then
+            rm -rf -- "$CLONE_DIR"
+        fi
+    fi
+fi
 if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
     mv -- "$APP_DIR" "$STAGE_DIR/previous.app"
 fi
