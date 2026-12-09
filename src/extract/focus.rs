@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use super::markdown::{
     is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading, truncate_markdown,
@@ -25,7 +25,7 @@ const MAX_SECTION_CUE_LABEL_BYTES: usize = 80;
 struct SectionBlock<'a> {
     heading: Cow<'a, str>,
     level: u8,
-    body: String,
+    body: Cow<'a, str>,
 }
 
 /// Result of extracting exact Markdown sections matching a heading selector.
@@ -436,24 +436,15 @@ pub fn focus_document(
         return truncate_for_mode(&candidate, max_bytes, is_markdown);
     }
 
-    let heading_tokens: Vec<Vec<String>> = sections
-        .iter()
-        .map(|s| tokenize_terms(&strip_inline_markdown_links(&s.heading)))
-        .collect();
-    let doc_tokens: Vec<Vec<String>> = sections
-        .iter()
-        .zip(&heading_tokens)
-        .map(|(s, h)| h.iter().cloned().chain(tokenize_terms(&s.body)).collect())
-        .collect();
-    let heading_sets: Vec<HashSet<&str>> = heading_tokens
-        .iter()
-        .map(|h| h.iter().map(String::as_str).collect())
-        .collect();
-    let scores = bm25_scores(&doc_tokens, &query_terms, Some(&heading_sets), 0.35);
+    let scores = bm25_section_scores(&sections, &query_terms, 0.35);
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
     let omitted_preamble = preamble.len() > max_bytes / 5;
-    let preamble = if omitted_preamble { "" } else { &preamble };
+    let preamble = if omitted_preamble {
+        ""
+    } else {
+        preamble.as_ref()
+    };
     let ranked = rank_indices(&scores);
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
@@ -832,13 +823,7 @@ fn compress_blocks(
     if blocks.len() <= 1 {
         return None;
     }
-    let block_tokens: Vec<Vec<String>> = blocks.iter().map(|b| tokenize_terms(b)).collect();
-    let scores = bm25_scores(
-        &block_tokens,
-        query_terms,
-        None,
-        if lead_boost { 0.25 } else { 0.0 },
-    );
+    let scores = bm25_block_scores(&blocks, query_terms, if lead_boost { 0.25 } else { 0.0 });
 
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
@@ -877,7 +862,7 @@ fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>) -> String {
     parts.join("\n\n")
 }
 
-fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
+fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
     let mut headings = heading_boundaries(markdown).peekable();
     let preamble_end = headings
         .peek()
@@ -905,7 +890,24 @@ fn split_sections(markdown: &str) -> (String, Vec<SectionBlock<'_>>) {
     (section_text(&markdown[..preamble_end], false), sections)
 }
 
-fn section_text(text: &str, comment_open: bool) -> String {
+fn section_text(text: &str, comment_open: bool) -> Cow<'_, str> {
+    if !comment_open && !text.contains("<!--") && !text.contains('\r') {
+        let mut start = 0usize;
+        let mut found = false;
+        for line in text.split('\n') {
+            if !line.trim().is_empty() {
+                found = true;
+                break;
+            }
+            start += line.len() + 1;
+        }
+        return if found {
+            Cow::Borrowed(text[start..].trim_end())
+        } else {
+            Cow::Borrowed("")
+        };
+    }
+
     let mut blocks = MarkdownBlocks {
         comment: comment_open,
         ..Default::default()
@@ -930,7 +932,9 @@ fn section_text(text: &str, comment_open: bool) -> String {
         }
         output.push('\n');
     }
-    output.trim_end().to_owned()
+    let trimmed_len = output.trim_end().len();
+    output.truncate(trimmed_len);
+    Cow::Owned(output)
 }
 
 #[derive(Default)]
@@ -1311,31 +1315,67 @@ const MAX_UNSEGMENTED_TERM_CHARS: usize = 4;
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    scan_term_spans(text, true, |_, _, term| terms.push(term));
+    scan_term_spans(text, true, |_, _, term| terms.push(term.to_owned()));
     terms
 }
 
+#[cfg(test)]
 pub(crate) fn tokenize_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
-    for_each_term_span(text, |_, _, term| terms.push(term));
+    for_each_term_span(text, |_, _, term| terms.push(term.to_owned()));
     terms
 }
 
-pub(crate) fn for_each_term_span(text: &str, emit: impl FnMut(usize, usize, String)) {
+pub(crate) fn for_each_term_span(text: &str, emit: impl FnMut(usize, usize, &str)) {
     scan_term_spans(text, false, emit);
 }
 
-fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, String)) {
+fn emit_lowercased(
+    start: usize,
+    end: usize,
+    slice: &str,
+    lower_buf: &mut String,
+    emit: &mut impl FnMut(usize, usize, &str),
+) {
+    if slice.is_ascii() {
+        if !slice.bytes().any(|b| b.is_ascii_uppercase()) {
+            emit(start, end, slice);
+            return;
+        }
+        lower_buf.clear();
+        lower_buf.reserve(slice.len());
+        for b in slice.bytes() {
+            lower_buf.push(b.to_ascii_lowercase() as char);
+        }
+        emit(start, end, lower_buf.as_str());
+        return;
+    }
+    if !slice.chars().any(char::is_uppercase) {
+        emit(start, end, slice);
+        return;
+    }
+    lower_buf.clear();
+    lower_buf.reserve(slice.len());
+    for ch in slice.chars() {
+        for lc in ch.to_lowercase() {
+            lower_buf.push(lc);
+        }
+    }
+    emit(start, end, lower_buf.as_str());
+}
+
+fn scan_term_spans(text: &str, query: bool, mut emit: impl FnMut(usize, usize, &str)) {
+    let mut lower_buf = String::new();
     let mut start = None;
     for (index, ch) in text.char_indices() {
         if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':' | '/' | '+' | '=') {
             start.get_or_insert(index);
         } else if let Some(begin) = start.take() {
-            emit_identifier_tokens(&text[begin..index], begin, query, &mut emit);
+            emit_identifier_tokens(&text[begin..index], begin, query, &mut lower_buf, &mut emit);
         }
     }
     if let Some(begin) = start {
-        emit_identifier_tokens(&text[begin..], begin, query, &mut emit);
+        emit_identifier_tokens(&text[begin..], begin, query, &mut lower_buf, &mut emit);
     }
 }
 
@@ -1343,7 +1383,8 @@ fn emit_identifier_tokens(
     raw: &str,
     offset: usize,
     query: bool,
-    emit: &mut impl FnMut(usize, usize, String),
+    lower_buf: &mut String,
+    emit: &mut impl FnMut(usize, usize, &str),
 ) {
     let leading = raw.trim_start_matches(|ch: char| !ch.is_alphanumeric());
     let identifier = leading.trim_end_matches(|ch: char| !ch.is_alphanumeric());
@@ -1352,7 +1393,13 @@ fn emit_identifier_tokens(
     }
     let offset = offset + raw.len() - leading.len();
     if !query || !identifier.chars().all(is_unsegmented_script) {
-        emit(offset, offset + identifier.len(), identifier.to_lowercase());
+        emit_lowercased(
+            offset,
+            offset + identifier.len(),
+            identifier,
+            lower_buf,
+            emit,
+        );
     }
 
     // Every connector is one ASCII byte. Emit the original range before normalizing.
@@ -1362,40 +1409,52 @@ fn emit_identifier_tokens(
             && segment.len() < identifier.len()
             && (!query || !segment.chars().all(is_unsegmented_script))
         {
-            emit(
+            emit_lowercased(
                 segment_start,
                 segment_start + segment.len(),
-                segment.to_lowercase(),
+                segment,
+                lower_buf,
+                emit,
             );
         }
         let mut start = 0;
         let mut previous = None;
         for (index, ch) in segment.char_indices() {
             if ch.is_uppercase() && previous.is_some_and(char::is_lowercase) {
-                emit_word_part(segment, start, index, segment_start, query, emit);
+                emit_word_part(segment, start, index, segment_start, query, lower_buf, emit);
                 start = index;
             }
             previous = Some(ch);
         }
-        emit_word_part(segment, start, segment.len(), segment_start, query, emit);
+        emit_word_part(
+            segment,
+            start,
+            segment.len(),
+            segment_start,
+            query,
+            lower_buf,
+            emit,
+        );
         segment_start += segment.len() + 1;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_word_part(
     segment: &str,
     start: usize,
     end: usize,
     offset: usize,
     query: bool,
-    emit: &mut impl FnMut(usize, usize, String),
+    lower_buf: &mut String,
+    emit: &mut impl FnMut(usize, usize, &str),
 ) {
     let part = &segment[start..end];
     if part.len() >= 2
         && part.len() < segment.len()
         && (!query || !part.chars().all(is_unsegmented_script))
     {
-        emit(offset + start, offset + end, part.to_lowercase());
+        emit_lowercased(offset + start, offset + end, part, lower_buf, emit);
     }
 
     if part.is_ascii() {
@@ -1415,7 +1474,7 @@ fn emit_word_part(
         let run_offset = offset + start + run_start;
         if !unsegmented {
             if run.len() != part.len() {
-                emit(run_offset, run_offset + run.len(), run.to_lowercase());
+                emit_lowercased(run_offset, run_offset + run.len(), run, lower_buf, emit);
             }
             continue;
         }
@@ -1423,34 +1482,26 @@ fn emit_word_part(
             if run.chars().take(MAX_UNSEGMENTED_TERM_CHARS + 1).count()
                 <= MAX_UNSEGMENTED_TERM_CHARS
             {
-                emit(run_offset, run_offset + run.len(), run.to_owned());
+                emit(run_offset, run_offset + run.len(), run);
             } else {
                 let mut indices = run.char_indices();
                 let mut previous = indices.next().unwrap().0;
                 for (index, ch) in indices {
                     let end = index + ch.len_utf8();
-                    emit(
-                        run_offset + previous,
-                        run_offset + end,
-                        run[previous..end].to_owned(),
-                    );
+                    emit(run_offset + previous, run_offset + end, &run[previous..end]);
                     previous = index;
                 }
             }
             continue;
         }
         if run.len() != part.len() {
-            emit(run_offset, run_offset + run.len(), run.to_owned());
+            emit(run_offset, run_offset + run.len(), run);
         }
         for (index, _) in run.char_indices() {
             for (relative, ch) in run[index..].char_indices().take(MAX_UNSEGMENTED_TERM_CHARS) {
                 let end = index + relative + ch.len_utf8();
                 if end - index < run.len() {
-                    emit(
-                        run_offset + index,
-                        run_offset + end,
-                        run[index..end].to_owned(),
-                    );
+                    emit(run_offset + index, run_offset + end, &run[index..end]);
                 }
             }
         }
@@ -1484,43 +1535,138 @@ pub(crate) fn bm25_term_score(
     idf * (frequency * (saturation + 1.0)) / (frequency + normalization)
 }
 
-fn bm25_scores(
-    doc_tokens: &[Vec<String>],
+struct QueryTermIndex<'a> {
+    map: HashMap<&'a str, usize>,
+    weights: Vec<usize>,
+}
+
+impl<'a> QueryTermIndex<'a> {
+    fn new(query_terms: &'a [String]) -> Self {
+        let mut map = HashMap::with_capacity(query_terms.len());
+        let mut weights = Vec::with_capacity(query_terms.len());
+        for term in query_terms {
+            if let Some(&idx) = map.get(term.as_str()) {
+                weights[idx] += 1;
+            } else {
+                let idx = weights.len();
+                map.insert(term.as_str(), idx);
+                weights.push(1);
+            }
+        }
+        Self { map, weights }
+    }
+}
+
+fn bm25_section_scores(
+    sections: &[SectionBlock<'_>],
     query_terms: &[String],
-    heading_boost_sets: Option<&[HashSet<&str>]>,
     lead_boost: f64,
 ) -> Vec<f64> {
-    let n_docs = doc_tokens.len();
+    let n_docs = sections.len();
     if n_docs == 0 {
         return Vec::new();
     }
-    let avgdl = doc_tokens.iter().map(Vec::len).sum::<usize>() as f64 / n_docs as f64;
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for toks in doc_tokens {
-        for term in toks.iter().map(String::as_str).collect::<HashSet<_>>() {
-            *df.entry(term).or_insert(0) += 1;
+    let qidx = QueryTermIndex::new(query_terms);
+    let q_count = qidx.weights.len();
+    let mut doc_lens = vec![0usize; n_docs];
+    let mut tf = vec![0usize; n_docs * q_count];
+    let mut in_heading = vec![false; n_docs * q_count];
+    let mut df = vec![0usize; q_count];
+
+    for (doc_idx, section) in sections.iter().enumerate() {
+        let base = doc_idx * q_count;
+        let mut doc_len = 0usize;
+        let heading = strip_inline_markdown_links(&section.heading);
+        for_each_term_span(&heading, |_, _, term| {
+            doc_len += 1;
+            if let Some(&t_idx) = qidx.map.get(term) {
+                tf[base + t_idx] += 1;
+                in_heading[base + t_idx] = true;
+            }
+        });
+        for_each_term_span(&section.body, |_, _, term| {
+            doc_len += 1;
+            if let Some(&t_idx) = qidx.map.get(term) {
+                tf[base + t_idx] += 1;
+            }
+        });
+        doc_lens[doc_idx] = doc_len;
+        for t_idx in 0..q_count {
+            if tf[base + t_idx] > 0 {
+                df[t_idx] += 1;
+            }
         }
     }
 
-    doc_tokens
-        .iter()
-        .enumerate()
-        .map(|(idx, toks)| {
-            let mut tf: HashMap<&str, usize> = HashMap::new();
-            for t in toks {
-                *tf.entry(t.as_str()).or_insert(0) += 1;
+    finalize_bm25_scores(
+        n_docs,
+        &qidx.weights,
+        &doc_lens,
+        &tf,
+        Some(&in_heading),
+        &df,
+        lead_boost,
+    )
+}
+
+fn bm25_block_scores(blocks: &[String], query_terms: &[String], lead_boost: f64) -> Vec<f64> {
+    let n_docs = blocks.len();
+    if n_docs == 0 {
+        return Vec::new();
+    }
+    let qidx = QueryTermIndex::new(query_terms);
+    let q_count = qidx.weights.len();
+    let mut doc_lens = vec![0usize; n_docs];
+    let mut tf = vec![0usize; n_docs * q_count];
+    let mut df = vec![0usize; q_count];
+
+    for (doc_idx, block) in blocks.iter().enumerate() {
+        let base = doc_idx * q_count;
+        let mut doc_len = 0usize;
+        for_each_term_span(block, |_, _, term| {
+            doc_len += 1;
+            if let Some(&t_idx) = qidx.map.get(term) {
+                tf[base + t_idx] += 1;
             }
-            let mut score = if idx == 0 { lead_boost } else { 0.0 };
-            for q in query_terms {
-                let Some(&f_usize) = tf.get(q.as_str()) else {
+        });
+        doc_lens[doc_idx] = doc_len;
+        for t_idx in 0..q_count {
+            if tf[base + t_idx] > 0 {
+                df[t_idx] += 1;
+            }
+        }
+    }
+
+    finalize_bm25_scores(n_docs, &qidx.weights, &doc_lens, &tf, None, &df, lead_boost)
+}
+
+fn finalize_bm25_scores(
+    n_docs: usize,
+    weights: &[usize],
+    doc_lens: &[usize],
+    tf: &[usize],
+    in_heading: Option<&[bool]>,
+    df: &[usize],
+    lead_boost: f64,
+) -> Vec<f64> {
+    let q_count = weights.len();
+    let avgdl = (doc_lens.iter().sum::<usize>() as f64 / n_docs as f64).max(1.0);
+    let idfs: Vec<f64> = df.iter().map(|&d| bm25_idf(n_docs, d)).collect();
+
+    (0..n_docs)
+        .map(|doc_idx| {
+            let base = doc_idx * q_count;
+            let mut score = if doc_idx == 0 { lead_boost } else { 0.0 };
+            for t_idx in 0..q_count {
+                let freq = tf[base + t_idx];
+                if freq == 0 {
                     continue;
-                };
-                let idf = bm25_idf(n_docs, df.get(q.as_str()).copied().unwrap_or(0));
-                let mut term_score = bm25_term_score(idf, f_usize, toks.len(), avgdl.max(1.0));
-                if heading_boost_sets.is_some_and(|sets| sets[idx].contains(q.as_str())) {
+                }
+                let mut term_score = bm25_term_score(idfs[t_idx], freq, doc_lens[doc_idx], avgdl);
+                if in_heading.is_some_and(|flags| flags[base + t_idx]) {
                     term_score *= 1.6;
                 }
-                score += term_score;
+                score += term_score * weights[t_idx] as f64;
             }
             score
         })

@@ -9,9 +9,7 @@ use super::{
     ByteSlice, CitationLocator, CollectionManifest, CollectionName, EvidenceError, PassageUnit,
     SnapshotId, SnapshotRead, SnippetCitation,
 };
-use crate::extract::focus::{
-    bm25_idf, bm25_term_score, for_each_term_span, tokenize_query_terms, tokenize_terms,
-};
+use crate::extract::focus::{bm25_idf, bm25_term_score, for_each_term_span, tokenize_query_terms};
 use crate::extract::{ceil_char_boundary, floor_char_boundary};
 
 const INLINE_SNIPPET_CANDIDATE_CAP: usize = 128;
@@ -160,11 +158,17 @@ pub(crate) fn search_snapshots(
             let heading_match = std::iter::once(&unit.heading)
                 .chain(&unit.heading_path)
                 .any(|heading| {
-                    tokenize_terms(heading).iter().any(|term| {
-                        term_indices
-                            .get(term.as_str())
-                            .is_some_and(|&index| statistics.frequencies[index] != 0)
-                    })
+                    let mut matched = false;
+                    for_each_term_span(heading, |_, _, term| {
+                        if !matched
+                            && term_indices
+                                .get(term)
+                                .is_some_and(|&index| statistics.frequencies[index] != 0)
+                        {
+                            matched = true;
+                        }
+                    });
+                    matched
                 });
             let term_frequencies = statistics
                 .matched_terms
@@ -396,7 +400,7 @@ impl UnitStatistics {
         self.length = 0;
         for_each_term_span(passage, |start, end, term| {
             self.length += 1;
-            if let Some(&index) = term_indices.get(term.as_str()) {
+            if let Some(&index) = term_indices.get(term) {
                 if self.frequencies[index] == 0 {
                     self.matched_terms.push(index);
                 }
@@ -415,7 +419,7 @@ fn stream_occurrences(
     selector: &mut SnippetWindowSelector,
 ) {
     for_each_term_span(passage, |start, end, term| {
-        if let Some(&index) = term_indices.get(term.as_str()) {
+        if let Some(&index) = term_indices.get(term) {
             selector.push(start, end, index);
         }
     });

@@ -1578,8 +1578,8 @@ fn evidence_search_replays_exact_unicode_match_ranges() {
     let content = "# Manual\n\n東京都の資料\n\nİ: Straße, groẞ; CAFÉ; МОСКВА; api東京Client.\n\n## Isolated\n\n東";
     let mut spans = Vec::new();
     crate::extract::focus::for_each_term_span(content, |start, end, term| {
-        if matches!(term.as_str(), "東京" | "i\u{307}" | "groß") {
-            spans.push((&content[start..end], term));
+        if matches!(term, "東京" | "i\u{307}" | "groß") {
+            spans.push((&content[start..end], term.to_owned()));
         }
     });
     assert_eq!(
