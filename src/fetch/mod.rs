@@ -7,7 +7,7 @@ mod resources;
 pub use batch::{
     batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,
     parse_batch_stdin, BatchFetchOptions, BatchItemFailure, BatchItemResult, BatchItemSuccess,
-    BatchRequest, BatchSummary,
+    BatchRequest, BatchRequestSource, BatchSummary,
 };
 pub use public::{
     fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,

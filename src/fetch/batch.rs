@@ -1,9 +1,8 @@
-use futures_util::{stream, Stream, StreamExt};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{Id, JoinSet};
 
 use super::{
@@ -192,13 +191,31 @@ impl BatchFetchOptions {
     }
 }
 
+pub enum BatchRequestSource {
+    Channel(mpsc::Receiver<io::Result<BatchRequest>>),
+    List(std::vec::IntoIter<BatchRequest>),
+}
+
+impl BatchRequestSource {
+    pub fn from_requests(requests: impl IntoIterator<Item = BatchRequest>) -> Self {
+        Self::List(requests.into_iter().collect::<Vec<_>>().into_iter())
+    }
+
+    async fn next(&mut self) -> Option<io::Result<BatchRequest>> {
+        match self {
+            Self::Channel(receiver) => receiver.recv().await,
+            Self::List(iter) => iter.next().map(Ok),
+        }
+    }
+}
+
 /// Bridge blocking process stdin to an async stream with one queued URL.
 /// A dedicated reader avoids making Tokio runtime shutdown wait for stdin EOF
 /// after the output pipe closes.
 pub fn batch_stdin_requests(
     fetch: FetchOptions,
     metadata_only: bool,
-) -> io::Result<impl Stream<Item = io::Result<BatchRequest>>> {
+) -> io::Result<BatchRequestSource> {
     #[cfg(unix)]
     let mut stdin = {
         use std::os::fd::AsFd;
@@ -206,7 +223,7 @@ pub fn batch_stdin_requests(
         let descriptor = io::stdin().as_fd().try_clone_to_owned()?;
         io::BufReader::new(std::fs::File::from(descriptor))
     };
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (sender, receiver) = mpsc::channel(1);
     std::thread::Builder::new()
         .name("batch-stdin".to_string())
         .spawn(move || {
@@ -234,7 +251,7 @@ pub fn batch_stdin_requests(
                 }
             }
         })?;
-    Ok(stream::poll_fn(move |context| receiver.poll_recv(context)))
+    Ok(BatchRequestSource::Channel(receiver))
 }
 
 fn read_batch_url_line<'a>(
@@ -290,7 +307,7 @@ where
     let mut collected = Vec::new();
     run_batch(
         ctx,
-        stream::iter(requests.into_iter().map(Ok)),
+        BatchRequestSource::from_requests(requests),
         concurrency,
         |index, item| {
             on_complete(index, &item);
@@ -305,7 +322,7 @@ where
 
 pub async fn fetch_batch_stream<F>(
     ctx: Arc<RuntimeContext>,
-    requests: impl Stream<Item = io::Result<BatchRequest>>,
+    requests: BatchRequestSource,
     concurrency: usize,
     mut on_complete: F,
 ) -> io::Result<BatchSummary>
@@ -320,11 +337,10 @@ where
 
 async fn run_batch(
     ctx: Arc<RuntimeContext>,
-    requests: impl Stream<Item = io::Result<BatchRequest>>,
+    mut requests: BatchRequestSource,
     concurrency: usize,
     mut on_complete: impl FnMut(usize, BatchItemResult) -> io::Result<()>,
 ) -> io::Result<BatchSummary> {
-    let mut requests = Box::pin(requests);
     // Set-Cookie rotation through the shared authenticated jar requires serial execution.
     let concurrency = if ctx.is_authenticated() {
         1

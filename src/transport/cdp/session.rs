@@ -1,18 +1,15 @@
 use anyhow::Result;
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
+use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
     cdp_err, format_bounded_axtree_outcome, header_case_insensitive, ingest_webmcp_tools_added,
-    is_ip_self_ssrf, is_url_self_ssrf, map_tungstenite_error, normalize_link_header,
+    is_ip_self_ssrf, is_url_self_ssrf, map_ws_error, normalize_link_header,
     origin_and_path_changed, parse_event_params, remove_webmcp_tools, rpc_failure_err, CdpAuthSeed,
     CdpRenderOptions, CdpRenderResult, CDP_ERR_METHOD_NOT_FOUND, CDP_ERR_SERVER_ERROR,
     MAX_EVENT_BYTES, MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS, PAGE_STATE_FALLBACK_SETTLE,
@@ -35,7 +32,7 @@ use crate::transport::{
 };
 
 pub(super) struct CdpSession {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: WsStream<MaybeTlsStream>,
     deadline: Instant,
     cdp_url: Url,
     cdp_peer_ip: IpAddr,
@@ -449,7 +446,7 @@ pub(super) enum RpcCallOutcome<R> {
 impl CdpSession {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        ws: WsStream<MaybeTlsStream>,
         deadline: Instant,
         cdp_url: Url,
         cdp_peer_ip: IpAddr,
@@ -515,14 +512,11 @@ impl CdpSession {
                 format!("CDP send timed out for {method}"),
             ));
         }
-        match tokio::time::timeout_at(deadline, self.ws.send(Message::Text(encoded.into()))).await {
+        match tokio::time::timeout_at(deadline, self.ws.send_text(&encoded)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_tungstenite_error(
-                    ws_err,
-                    self.initial_target_url.as_str(),
-                ))
+                Err(map_ws_error(ws_err, self.initial_target_url.as_str()))
             }
             Err(_) => Err(cdp_err(
                 TransportErrorKind::Timeout,
@@ -619,22 +613,19 @@ impl CdpSession {
                 format!("CDP operation timed out for {}", self.initial_target_url),
             ));
         }
-        match tokio::time::timeout_at(deadline, self.ws.next()).await {
-            Ok(Some(Ok(msg))) => {
+        match tokio::time::timeout_at(deadline, self.ws.recv()).await {
+            Ok(Ok(Some(msg))) => {
                 let matched = self.process_ws_message(msg, awaited_id, deadline).await?;
                 if let Some(err) = self.state.terminal_error.take() {
                     return Err(anyhow::Error::new(err));
                 }
                 Ok(Some(matched))
             }
-            Ok(Some(Err(ws_err))) => {
+            Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_tungstenite_error(
-                    ws_err,
-                    self.initial_target_url.as_str(),
-                ))
+                Err(map_ws_error(ws_err, self.initial_target_url.as_str()))
             }
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 self.ws_broken = true;
                 Err(cdp_err(
                     TransportErrorKind::Network,
@@ -685,12 +676,12 @@ impl CdpSession {
 
     async fn process_ws_message(
         &mut self,
-        msg: Message,
+        msg: WsMessage,
         awaited_id: Option<i64>,
         reply_deadline: Instant,
     ) -> Result<Option<String>> {
         match msg {
-            Message::Text(text) => {
+            WsMessage::Text(text) => {
                 let raw = text.as_str();
                 let header: RpcHeader = serde_json::from_str(raw).map_err(|e| {
                     cdp_err(
@@ -806,22 +797,21 @@ impl CdpSession {
                 }
                 Ok(None)
             }
-            Message::Binary(bin) => {
+            WsMessage::Binary(bin) => {
                 self.account_unsolicited(bin.len())?;
                 Ok(None)
             }
-            Message::Ping(payload) | Message::Pong(payload) => {
+            WsMessage::Ping(payload) | WsMessage::Pong(payload) => {
                 self.account_unsolicited(payload.len())?;
                 Ok(None)
             }
-            Message::Close(_) => {
+            WsMessage::Close => {
                 self.ws_broken = true;
                 Err(cdp_err(
                     TransportErrorKind::Network,
                     "CDP WebSocket closed by remote endpoint",
                 ))
             }
-            Message::Frame(_) => Ok(None),
         }
     }
 
@@ -2067,7 +2057,7 @@ impl CdpSession {
                 }
             }
         }
-        let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close(None)).await;
+        let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close()).await;
         if let Some(err) = disposal_error {
             return Err(err);
         }

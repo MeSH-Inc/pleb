@@ -2057,9 +2057,8 @@ async fn spawn_fetch_mock_cdp_server(
     status_code: u16,
     imperative_tool_name: Option<&'static str>,
 ) -> String {
-    use futures_util::{SinkExt, StreamExt};
+    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
-    use tokio_tungstenite::tungstenite::Message;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2070,10 +2069,10 @@ async fn spawn_fetch_mock_cdp_server(
                 break;
             };
             tokio::spawn(async move {
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                let Ok(mut ws) = accept_server(stream).await else {
                     return;
                 };
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                while let Ok(Some(Message::Text(text))) = ws.recv().await {
                     let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
                     };
@@ -2094,7 +2093,7 @@ async fn spawn_fetch_mock_cdp_server(
                             if let Some(ref s) = sid {
                                 obj.insert("sessionId".into(), json!(s));
                             }
-                            Message::Text(Value::Object(obj).to_string().into())
+                            Message::Text(Value::Object(obj).to_string())
                         };
 
                     let replies = match method {
@@ -2172,7 +2171,7 @@ async fn spawn_fetch_mock_cdp_server(
                             if let Some(ref s) = sid {
                                 obj["sessionId"] = json!(s);
                             }
-                            vec![Message::Text(obj.to_string().into())]
+                            vec![Message::Text(obj.to_string())]
                         }
                     };
                     for msg in replies {
@@ -2429,14 +2428,12 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
 
 #[tokio::test]
 async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_unsigned_wba() {
-    use futures_util::{SinkExt, StreamExt};
     use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
     use pleb::extract::WebMcpToolSource;
+    use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage as Message};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-    use tokio_tungstenite::tungstenite::Message;
 
     const ADVERSARIAL_CDP_HTML: &str = concat!(
         "<html><head><title>Dining</title></head><body>",
@@ -2530,22 +2527,14 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
             let hdr_log = Arc::clone(&ws_headers_bg);
             let delay_ctl = Arc::clone(&nav_delay_bg);
             tokio::spawn(async move {
-                #[allow(clippy::result_large_err)]
-                let on_headers = |req: &Request, resp: Response| {
-                    let mut map = HashMap::new();
-                    for (name, val) in req.headers() {
-                        if let Ok(s) = val.to_str() {
-                            map.insert(name.as_str().to_ascii_lowercase(), s.to_string());
-                        }
-                    }
-                    hdr_log.lock().unwrap().push(map);
-                    Ok(resp)
+                let on_headers = |_uri: &str, headers: &HashMap<String, String>| {
+                    hdr_log.lock().unwrap().push(headers.clone());
+                    Ok(())
                 };
-                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, on_headers).await
-                else {
+                let Ok(mut ws) = accept_server_with_headers(stream, on_headers).await else {
                     return;
                 };
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                while let Ok(Some(Message::Text(text))) = ws.recv().await {
                     let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
                     };
@@ -2565,7 +2554,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
                             if let Some(ref s) = sid {
                                 obj.insert("sessionId".into(), json!(s));
                             }
-                            Message::Text(Value::Object(obj).to_string().into())
+                            Message::Text(Value::Object(obj).to_string())
                         };
 
                     let replies = match method {
@@ -2729,7 +2718,7 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
                             if let Some(ref s) = sid {
                                 obj["sessionId"] = json!(s);
                             }
-                            vec![Message::Text(obj.to_string().into())]
+                            vec![Message::Text(obj.to_string())]
                         }
                     };
                     for msg in replies {
@@ -2973,10 +2962,9 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
 
 #[tokio::test]
 async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shell_guard() {
-    use futures_util::{SinkExt, StreamExt};
     use pleb::fetch::{sha256_hex, ContentOutcome};
+    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     const UNHYDRATED_SHELL: &str = r#"<!doctype html><html><head><title>App</title></head><body><div id="root"></div><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></body></html>"#;
     const MIRROR_MD: &str =
@@ -3072,10 +3060,10 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
             };
             let shell_url = shell_url_srv.clone();
             tokio::spawn(async move {
-                let Ok(mut ws) = accept_async(stream).await else {
+                let Ok(mut ws) = accept_server(stream).await else {
                     return;
                 };
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                while let Ok(Some(Message::Text(text))) = ws.recv().await {
                     let Ok(req) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
@@ -3097,7 +3085,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
                         if let Some(ref s) = sid {
                             obj.insert("sessionId".into(), json!(s));
                         }
-                        Message::Text(Value::Object(obj).to_string().into())
+                        Message::Text(Value::Object(obj).to_string())
                     };
                     let replies = match method {
                         "Target.createTarget" => {
@@ -3147,7 +3135,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
                             if let Some(ref s) = sid {
                                 obj["sessionId"] = json!(s);
                             }
-                            vec![Message::Text(obj.to_string().into())]
+                            vec![Message::Text(obj.to_string())]
                         }
                     };
                     for msg in replies {
@@ -3307,9 +3295,8 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
 
 #[tokio::test]
 async fn network_error_http1_fallback_and_browser_escalation_guards() {
-    use futures_util::{SinkExt, StreamExt};
+    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     // Cronet performs 1 internal retry (2 attempts total); direct reqwest performs 1 attempt.
     let primary_attempts: usize = if cfg!(feature = "cronet") { 2 } else { 1 };
@@ -3434,12 +3421,12 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
             };
             let hits = Arc::clone(&cdp_hits_srv);
             tokio::spawn(async move {
-                let Ok(mut ws) = accept_async(stream).await else {
+                let Ok(mut ws) = accept_server(stream).await else {
                     return;
                 };
                 hits.fetch_add(1, Ordering::SeqCst);
                 let mut nav_url = String::from("http://127.0.0.1/");
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                while let Ok(Some(Message::Text(text))) = ws.recv().await {
                     let Ok(req) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
@@ -3461,7 +3448,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
                         if let Some(ref s) = sid {
                             obj.insert("sessionId".into(), json!(s));
                         }
-                        Message::Text(Value::Object(obj).to_string().into())
+                        Message::Text(Value::Object(obj).to_string())
                     };
                     let replies = match method {
                         "Target.createTarget" => {
@@ -3524,7 +3511,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
                             if let Some(ref s) = sid {
                                 obj["sessionId"] = json!(s);
                             }
-                            vec![Message::Text(obj.to_string().into())]
+                            vec![Message::Text(obj.to_string())]
                         }
                     };
                     for msg in replies {

@@ -3,11 +3,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 use url::Url;
+
+use super::ws::{connect_client, validate_header_value, MaybeTlsStream, WsStream};
 
 use super::{
     cdp_err, is_ip_self_ssrf, is_loopback_ip, map_connect_io_or_transport,
@@ -28,7 +26,7 @@ impl CdpRenderer {
         target_url: Option<&Url>,
         display_target: &str,
         deadline: Instant,
-    ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, IpAddr, u16)> {
+    ) -> Result<(WsStream<MaybeTlsStream>, IpAddr, u16)> {
         let access_headers = if ws_url.scheme() == "wss" {
             if self.env_only_access_creds {
                 resolve_cdp_access_headers_env_only(ws_url)?
@@ -85,44 +83,40 @@ impl CdpRenderer {
             }
         }
 
-        let mut request = ws_url.as_str().into_client_request().map_err(|_| {
-            cdp_err(
-                TransportErrorKind::Network,
-                "invalid CDP WebSocket upgrade request",
-            )
-        })?;
-        if let Some((client_id, client_secret)) = access_headers {
-            let id_val = HeaderValue::from_str(&client_id).map_err(|_| {
-                cdp_err(
+        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+        if let Some((ref client_id, ref client_secret)) = access_headers {
+            if !validate_header_value(client_id) {
+                return Err(cdp_err(
                     TransportErrorKind::Network,
                     "invalid CF-Access-Client-Id header value",
-                )
-            })?;
-            let secret_val = HeaderValue::from_str(&client_secret).map_err(|_| {
-                cdp_err(
+                ));
+            }
+            if !validate_header_value(client_secret) {
+                return Err(cdp_err(
                     TransportErrorKind::Network,
                     "invalid CF-Access-Client-Secret header value",
-                )
-            })?;
-            request.headers_mut().insert("CF-Access-Client-Id", id_val);
-            request
-                .headers_mut()
-                .insert("CF-Access-Client-Secret", secret_val);
+                ));
+            }
+            extra_headers.push(("CF-Access-Client-Id", client_id.as_str()));
+            extra_headers.push(("CF-Access-Client-Secret", client_secret.as_str()));
         }
 
-        let mut ws_config = WebSocketConfig::default();
-        ws_config.max_message_size = Some(MAX_HTML_BYTES);
-        ws_config.max_frame_size = Some(MAX_HTML_BYTES);
-
-        let connector = if ws_url.scheme() == "wss" {
-            Connector::Rustls(self.rustls_client_config()?)
+        let tls_config = if ws_url.scheme() == "wss" {
+            Some(self.rustls_client_config()?)
         } else {
-            Connector::Plain
+            None
         };
 
-        let (ws_stream, _) = run_before(
+        let ws_stream = run_before(
             deadline,
-            client_async_tls_with_config(request, tcp_stream, Some(ws_config), Some(connector)),
+            connect_client(
+                ws_url,
+                tcp_stream,
+                &extra_headers,
+                tls_config,
+                MAX_HTML_BYTES,
+                MAX_HTML_BYTES,
+            ),
             "CDP WebSocket handshake",
             display_target,
         )

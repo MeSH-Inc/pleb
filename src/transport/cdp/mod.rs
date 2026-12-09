@@ -1,6 +1,8 @@
 mod attach;
 mod connect;
 mod session;
+#[doc(hidden)]
+pub mod ws;
 
 use attach::PassiveAttachSession;
 use session::{
@@ -20,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::error::Error as WsError;
 use url::Url;
+use ws::WsError;
 
 use super::{ResponseTooLargeError, TransportError, TransportErrorKind};
 use crate::auth::storage_state::{CanonicalOrigin, CdpCookieSeed, CookieDomainPin};
@@ -740,7 +742,7 @@ fn map_ws_or_transport_error(err: anyhow::Error, url: &str) -> anyhow::Error {
         return err;
     }
     match err.downcast::<WsError>() {
-        Ok(ws_err) => map_tungstenite_error(ws_err, url),
+        Ok(ws_err) => map_ws_error(ws_err, url),
         Err(other) => cdp_err(
             TransportErrorKind::Network,
             format!("CDP WebSocket error: {other}"),
@@ -748,14 +750,11 @@ fn map_ws_or_transport_error(err: anyhow::Error, url: &str) -> anyhow::Error {
     }
 }
 
-fn map_tungstenite_error(err: WsError, _url: &str) -> anyhow::Error {
+fn map_ws_error(err: WsError, _url: &str) -> anyhow::Error {
     match err {
-        WsError::Http(resp) => cdp_err(
+        WsError::HttpStatus(status) => cdp_err(
             TransportErrorKind::Network,
-            format!(
-                "CDP WebSocket upgrade failed with HTTP {}",
-                resp.status().as_u16()
-            ),
+            format!("CDP WebSocket upgrade failed with HTTP {status}"),
         ),
         WsError::Capacity(_) => cdp_err(
             TransportErrorKind::ResponseTooLarge,
@@ -773,17 +772,14 @@ fn map_tungstenite_error(err: WsError, _url: &str) -> anyhow::Error {
             TransportErrorKind::Network,
             format!("CDP WebSocket I/O error: {}", io_err.kind()),
         ),
-        WsError::Url(_) | WsError::HttpFormat(_) => cdp_err(
+        WsError::InvalidRequest(_) => cdp_err(
             TransportErrorKind::Network,
             "invalid CDP WebSocket URL or handshake headers",
         ),
-        WsError::ConnectionClosed | WsError::AlreadyClosed => cdp_err(
+        WsError::Closed => cdp_err(
             TransportErrorKind::Network,
             "CDP WebSocket connection closed",
         ),
-        WsError::Utf8 | WsError::AttackAttempt | WsError::WriteBufferFull(_) => {
-            cdp_err(TransportErrorKind::Network, "CDP WebSocket transport error")
-        }
     }
 }
 
@@ -963,16 +959,8 @@ mod tests {
 
     #[test]
     fn non_101_http_upgrade_error_omits_headers_and_body() {
-        let mut resp = tokio_tungstenite::tungstenite::http::Response::builder()
-            .status(403)
-            .header("Set-Cookie", "CF_Authorization=super-secret-cookie")
-            .body(Some(
-                b"<html><body>Access Denied Secret Body</body></html>".to_vec(),
-            ))
-            .unwrap();
-        *resp.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-        let mapped = map_tungstenite_error(
-            WsError::Http(resp),
+        let mapped = map_ws_error(
+            WsError::HttpStatus(403),
             "https://example.com?token=secret-query",
         );
         assert_eq!(
@@ -981,8 +969,6 @@ mod tests {
         );
         let msg = mapped.to_string();
         assert!(msg.contains("403"));
-        assert!(!msg.contains("super-secret-cookie"));
-        assert!(!msg.contains("Access Denied"));
         assert!(!msg.contains("secret-query"));
     }
 }

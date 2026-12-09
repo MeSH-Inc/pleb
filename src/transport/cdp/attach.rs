@@ -1,12 +1,8 @@
 use anyhow::Result;
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use super::session::{
@@ -14,9 +10,10 @@ use super::session::{
     GetDocumentReply, NavigatedWithinDocumentParams, OuterHtmlReply, QuerySelectorReply,
     RpcCallOutcome, RpcEnvelope, RpcHeader, RpcRequest,
 };
+use super::ws::{MaybeTlsStream, WsMessage, WsStream};
 use super::{
     cdp_err, format_bounded_axtree_outcome, ingest_webmcp_tools_added, is_ip_self_ssrf,
-    map_tungstenite_error, origin_tuple, parse_event_params, remove_webmcp_tools, rpc_failure_err,
+    map_ws_error, origin_tuple, parse_event_params, remove_webmcp_tools, rpc_failure_err,
     validate_target_url, CdpRenderOptions, CdpRenderResult, CDP_ERR_METHOD_NOT_FOUND,
     CDP_ERR_SERVER_ERROR, MAX_EVENT_BYTES, MAX_HTML_BYTES, MAX_UNSOLICITED_EVENTS,
     SELECTOR_POLL_INTERVAL, TEARDOWN_GRACE,
@@ -36,7 +33,7 @@ struct AttachedDocumentBinding {
 }
 
 pub(super) struct PassiveAttachSession {
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: WsStream<MaybeTlsStream>,
     deadline: Instant,
     cdp_url: Url,
     cdp_peer_ip: IpAddr,
@@ -54,7 +51,7 @@ pub(super) struct PassiveAttachSession {
 
 impl PassiveAttachSession {
     pub(super) fn new(
-        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        ws: WsStream<MaybeTlsStream>,
         deadline: Instant,
         cdp_url: Url,
         cdp_peer_ip: IpAddr,
@@ -126,13 +123,11 @@ impl PassiveAttachSession {
                 format!("CDP passive attach send timed out for {method}"),
             ));
         }
-        match tokio::time::timeout_at(self.deadline, self.ws.send(Message::Text(encoded.into())))
-            .await
-        {
+        match tokio::time::timeout_at(self.deadline, self.ws.send_text(&encoded)).await {
             Ok(Ok(())) => {}
             Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                return Err(map_tungstenite_error(ws_err, "attached-cdp-page"));
+                return Err(map_ws_error(ws_err, "attached-cdp-page"));
             }
             Err(_) => {
                 return Err(cdp_err(
@@ -266,13 +261,13 @@ impl PassiveAttachSession {
                 "CDP passive attach timed out",
             ));
         }
-        match tokio::time::timeout_at(deadline, self.ws.next()).await {
-            Ok(Some(Ok(msg))) => self.process_ws_message(msg, awaited_id),
-            Ok(Some(Err(ws_err))) => {
+        match tokio::time::timeout_at(deadline, self.ws.recv()).await {
+            Ok(Ok(Some(msg))) => self.process_ws_message(msg, awaited_id),
+            Ok(Err(ws_err)) => {
                 self.ws_broken = true;
-                Err(map_tungstenite_error(ws_err, "attached-cdp-page"))
+                Err(map_ws_error(ws_err, "attached-cdp-page"))
             }
-            Ok(None) => {
+            Ok(Ok(None)) => {
                 self.ws_broken = true;
                 Err(cdp_err(
                     TransportErrorKind::Network,
@@ -294,11 +289,11 @@ impl PassiveAttachSession {
 
     fn process_ws_message(
         &mut self,
-        msg: Message,
+        msg: WsMessage,
         awaited_id: Option<i64>,
     ) -> Result<Option<String>> {
         match msg {
-            Message::Text(text) => {
+            WsMessage::Text(text) => {
                 let raw = text.as_str();
                 let header: RpcHeader = serde_json::from_str(raw).map_err(|e| {
                     cdp_err(
@@ -329,22 +324,21 @@ impl PassiveAttachSession {
                 }
                 Ok(None)
             }
-            Message::Binary(bin) => {
+            WsMessage::Binary(bin) => {
                 self.account_unsolicited(bin.len())?;
                 Ok(None)
             }
-            Message::Ping(payload) | Message::Pong(payload) => {
+            WsMessage::Ping(payload) | WsMessage::Pong(payload) => {
                 self.account_unsolicited(payload.len())?;
                 Ok(None)
             }
-            Message::Close(_) => {
+            WsMessage::Close => {
                 self.ws_broken = true;
                 Err(cdp_err(
                     TransportErrorKind::Network,
                     "CDP WebSocket closed by remote endpoint",
                 ))
             }
-            Message::Frame(_) => Ok(None),
         }
     }
 
@@ -785,6 +779,6 @@ impl PassiveAttachSession {
             return;
         }
         let teardown_deadline = Instant::now() + TEARDOWN_GRACE;
-        let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close(None)).await;
+        let _ = tokio::time::timeout_at(teardown_deadline, self.ws.close()).await;
     }
 }

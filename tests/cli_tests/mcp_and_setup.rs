@@ -1527,8 +1527,7 @@ async fn mcp_fetch_supports_section_offset_and_flag_parity() {
 
 #[tokio::test]
 async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
+    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
 
     let html = concat!(
         "<!doctype html><html><head><title>MCP Attach</title></head><body><main>",
@@ -1551,13 +1550,13 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
         while let Ok((stream, _)) = listener.accept().await {
             let html = html_bg.clone();
             tokio::spawn(async move {
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                let Ok(mut ws) = accept_server(stream).await else {
                     return;
                 };
-                while let Some(Ok(msg)) = ws.next().await {
+                while let Ok(Some(msg)) = ws.recv().await {
                     let Message::Text(txt) = msg else {
-                        if matches!(msg, Message::Close(_)) {
-                            let _ = ws.send(Message::Close(None)).await;
+                        if matches!(msg, Message::Close) {
+                            let _ = ws.send(Message::Close).await;
                             break;
                         }
                         continue;
@@ -1585,16 +1584,12 @@ async fn mcp_fetch_supports_reveal_no_navigate_optional_url_and_ui_gated_headers
                                 "id": id,
                                 "error": { "code": -32601, "message": "Method not found" }
                             });
-                            let _ = ws.send(Message::Text(err.to_string().into())).await;
+                            let _ = ws.send(Message::Text(err.to_string())).await;
                             continue;
                         }
                     };
                     let reply = json!({ "id": id, "result": result });
-                    if ws
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
                         break;
                     }
                 }

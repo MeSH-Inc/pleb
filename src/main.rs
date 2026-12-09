@@ -884,15 +884,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     Err(error) => return batch_jsonl_io_error(error),
                 };
                 let completed = |_, item: &BatchItemResult| write_batch_jsonl(&mut stdout, item);
-                let result = if stream_stdin {
-                    let requests = fetch::batch_stdin_requests(batch_opts.fetch, metadata_only)
-                        .map_err(|error| CliError::runtime("io_error", error))?;
-                    fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await
+                let requests = if stream_stdin {
+                    fetch::batch_stdin_requests(batch_opts.fetch, metadata_only)
+                        .map_err(|error| CliError::runtime("io_error", error))?
                 } else {
-                    let requests =
-                        futures_util::stream::iter(batch_opts.requests(target_urls).map(Ok));
-                    fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await
+                    fetch::BatchRequestSource::from_requests(batch_opts.requests(target_urls))
                 };
+                let result = fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await;
                 return match result {
                     Ok(summary) if summary.total == 0 => {
                         Err(CliError::invalid_input("no URLs provided on stdin"))

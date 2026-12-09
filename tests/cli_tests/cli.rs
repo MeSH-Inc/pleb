@@ -1903,9 +1903,8 @@ async fn boolean_env_flags_accept_documented_numeric_values() {
 
 #[tokio::test]
 async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
-    use futures_util::{SinkExt, StreamExt};
+    use pleb::transport::cdp::ws::{accept_server, WsMessage as Message};
     use serde_json::{json, Value};
-    use tokio_tungstenite::tungstenite::Message;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1915,10 +1914,10 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
                 break;
             };
             tokio::spawn(async move {
-                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                let Ok(mut ws) = accept_server(stream).await else {
                     return;
                 };
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                while let Ok(Some(Message::Text(text))) = ws.recv().await {
                     let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
                         continue;
                     };
@@ -1937,7 +1936,7 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
                         if let Some(ref s) = sid {
                             obj.insert("sessionId".into(), json!(s));
                         }
-                        Message::Text(Value::Object(obj).to_string().into())
+                        Message::Text(Value::Object(obj).to_string())
                     };
                     let replies = match method {
                         "Target.createTarget" => {
@@ -1998,7 +1997,7 @@ async fn cli_fetch_render_cdp_emits_tools_json_metadata() {
                             if let Some(ref s) = sid {
                                 obj["sessionId"] = json!(s);
                             }
-                            vec![Message::Text(obj.to_string().into())]
+                            vec![Message::Text(obj.to_string())]
                         }
                     };
                     for m in replies {

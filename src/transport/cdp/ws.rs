@@ -1,0 +1,1054 @@
+use base64::Engine as _;
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::pki_types::ServerName;
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_HANDSHAKE_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONTROL_PAYLOAD: usize = 125;
+const READ_SCRATCH_SIZE: usize = 16 * 1024;
+const MAX_RETAINED_BUF_CAP: usize = 256 * 1024;
+
+const OP_CONTINUATION: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsMessage {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WsError {
+    #[error("WebSocket HTTP upgrade failed with status {0}")]
+    HttpStatus(u16),
+    #[error("{0}")]
+    Capacity(&'static str),
+    #[error("{0}")]
+    Protocol(String),
+    #[error("TLS handshake or transport error: {0}")]
+    Tls(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("WebSocket connection closed")]
+    Closed,
+}
+
+pub enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            MaybeTlsStream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+pub struct WsStream<S> {
+    stream: S,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_scratch: Vec<u8>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    is_client: bool,
+    max_frame_size: usize,
+    max_message_size: usize,
+    frag_opcode: Option<u8>,
+    frag_buf: Vec<u8>,
+    closed_sent: bool,
+    peer_closed: bool,
+    rng: SystemRandom,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameHeader {
+    fin: bool,
+    opcode: u8,
+    mask: Option<[u8; 4]>,
+    header_len: usize,
+    payload_len: usize,
+}
+
+pub fn validate_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
+fn validate_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn compute_accept_key(ws_key: &str) -> String {
+    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(ws_key.as_bytes());
+    ctx.update(WS_GUID.as_bytes());
+    let digest = ctx.finish();
+    base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+async fn read_http_headers<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(Vec<u8>, usize), WsError> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(end) = find_header_end(&buf) {
+            return Ok((buf, end));
+        }
+        if buf.len() >= MAX_HANDSHAKE_HEADER_BYTES {
+            return Err(WsError::Protocol(
+                "WebSocket handshake headers exceeded 32 KiB limit".into(),
+            ));
+        }
+        let remaining = MAX_HANDSHAKE_HEADER_BYTES - buf.len();
+        let to_read = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await?;
+        if n == 0 {
+            return Err(WsError::Protocol(
+                "unexpected EOF during WebSocket HTTP handshake".into(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+pub async fn connect_client(
+    url: &Url,
+    tcp: TcpStream,
+    extra_headers: &[(&str, &str)],
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    max_frame_size: usize,
+    max_message_size: usize,
+) -> Result<WsStream<MaybeTlsStream>, WsError> {
+    let scheme = url.scheme();
+    if scheme != "ws" && scheme != "wss" {
+        return Err(WsError::InvalidRequest(
+            "WebSocket URL scheme must be ws or wss".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| WsError::InvalidRequest("WebSocket URL missing host".into()))?;
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
+    let target = match url.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    if target
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(WsError::InvalidRequest(
+            "invalid WebSocket request target".into(),
+        ));
+    }
+    for (name, value) in extra_headers {
+        if !validate_header_name(name) || !validate_header_value(value) {
+            return Err(WsError::InvalidRequest(
+                "invalid WebSocket handshake header".into(),
+            ));
+        }
+    }
+
+    let mut stream = if scheme == "wss" {
+        let cfg = tls_config
+            .ok_or_else(|| WsError::Tls("missing rustls ClientConfig for wss://".into()))?;
+        let sni_host = host.trim_start_matches('[').trim_end_matches(']');
+        let server_name = ServerName::try_from(sni_host.to_string())
+            .map_err(|_| WsError::InvalidRequest("invalid TLS server name".into()))?;
+        let connector = TlsConnector::from(cfg);
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| WsError::Tls(e.to_string()))?;
+        MaybeTlsStream::Tls(Box::new(tls_stream))
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
+
+    let rng = SystemRandom::new();
+    let mut nonce = [0u8; 16];
+    rng.fill(&mut nonce)
+        .map_err(|_| WsError::Protocol("failed to generate WebSocket handshake nonce".into()))?;
+    let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
+    let expected_accept = compute_accept_key(&ws_key);
+
+    let mut req = format!(
+        "GET {target} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n"
+    );
+    for (name, value) in extra_headers {
+        req.push_str(name);
+        req.push_str(": ");
+        req.push_str(value);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let (read_buf, header_end) = read_http_headers(&mut stream).await?;
+    let header_block = std::str::from_utf8(&read_buf[..header_end - 4])
+        .map_err(|_| WsError::Protocol("non-UTF-8 WebSocket handshake response".into()))?;
+    let mut lines = header_block.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| WsError::Protocol("empty WebSocket handshake response".into()))?;
+    let (version, rest) = status_line
+        .split_once(' ')
+        .ok_or_else(|| WsError::Protocol("malformed WebSocket HTTP status line".into()))?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(WsError::Protocol(
+            "unsupported HTTP version in WebSocket handshake".into(),
+        ));
+    }
+    let code_str = rest
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| WsError::Protocol("missing HTTP status code".into()))?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WsError::Protocol("malformed HTTP status code".into()));
+    }
+    let status_code: u16 = code_str
+        .parse()
+        .map_err(|_| WsError::Protocol("invalid HTTP status code".into()))?;
+    if status_code != 101 {
+        // Drop read_buf immediately without retaining any response headers or body.
+        return Err(WsError::HttpStatus(status_code));
+    }
+
+    let mut has_upgrade_ws = false;
+    let mut has_connection_upgrade = false;
+    let mut accept_header: Option<&str> = None;
+
+    for line in lines {
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err(WsError::Protocol(
+                "malformed HTTP header in WebSocket 101 response".into(),
+            ));
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim_matches(|c| c == ' ' || c == '\t');
+        if name.eq_ignore_ascii_case("upgrade") {
+            if val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            {
+                has_upgrade_ws = true;
+            }
+        } else if name.eq_ignore_ascii_case("connection") {
+            if val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection_upgrade = true;
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            if accept_header.is_some() {
+                return Err(WsError::Protocol(
+                    "duplicate Sec-WebSocket-Accept header".into(),
+                ));
+            }
+            accept_header = Some(val);
+        }
+    }
+
+    if !has_upgrade_ws || !has_connection_upgrade {
+        return Err(WsError::Protocol(
+            "missing Upgrade/Connection websocket headers in 101 response".into(),
+        ));
+    }
+    if accept_header != Some(expected_accept.as_str()) {
+        return Err(WsError::Protocol(
+            "invalid Sec-WebSocket-Accept header in 101 response".into(),
+        ));
+    }
+
+    Ok(WsStream::new(
+        stream,
+        read_buf,
+        header_end,
+        true,
+        max_frame_size,
+        max_message_size,
+    ))
+}
+
+pub async fn accept_server(stream: TcpStream) -> Result<WsStream<TcpStream>, WsError> {
+    accept_server_with_headers(stream, |_, _| Ok(())).await
+}
+
+pub async fn accept_server_with_headers<F>(
+    mut stream: TcpStream,
+    on_headers: F,
+) -> Result<WsStream<TcpStream>, WsError>
+where
+    F: FnOnce(&str, &HashMap<String, String>) -> Result<(), u16>,
+{
+    let (read_buf, header_end) = read_http_headers(&mut stream).await?;
+    let header_block = std::str::from_utf8(&read_buf[..header_end - 4])
+        .map_err(|_| WsError::Protocol("non-UTF-8 WebSocket client request".into()))?;
+    let mut lines = header_block.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| WsError::Protocol("empty WebSocket client request".into()))?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| WsError::Protocol("missing HTTP method".into()))?;
+    let uri = parts
+        .next()
+        .ok_or_else(|| WsError::Protocol("missing HTTP request target".into()))?;
+    if method != "GET" {
+        return Err(WsError::Protocol(
+            "WebSocket upgrade request must use GET".into(),
+        ));
+    }
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(
+                k.trim().to_ascii_lowercase(),
+                v.trim_matches(|c| c == ' ' || c == '\t').to_string(),
+            );
+        }
+    }
+
+    if let Err(status) = on_headers(uri, &headers) {
+        let resp =
+            format!("HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        return Err(WsError::HttpStatus(status));
+    }
+
+    let ws_key = headers
+        .get("sec-websocket-key")
+        .ok_or_else(|| WsError::Protocol("missing Sec-WebSocket-Key header".into()))?;
+    let accept = compute_accept_key(ws_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         \r\n"
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+
+    Ok(WsStream::new(
+        stream,
+        read_buf,
+        header_end,
+        false,
+        super::MAX_HTML_BYTES,
+        super::MAX_HTML_BYTES,
+    ))
+}
+
+impl<S> WsStream<S> {
+    fn new(
+        stream: S,
+        mut read_buf: Vec<u8>,
+        mut read_pos: usize,
+        is_client: bool,
+        max_frame_size: usize,
+        max_message_size: usize,
+    ) -> Self {
+        if read_pos >= read_buf.len() {
+            read_buf.clear();
+            read_pos = 0;
+        }
+        Self {
+            stream,
+            read_buf,
+            read_pos,
+            read_scratch: vec![0u8; READ_SCRATCH_SIZE],
+            write_buf: Vec::new(),
+            write_pos: 0,
+            is_client,
+            max_frame_size,
+            max_message_size,
+            frag_opcode: None,
+            frag_buf: Vec::new(),
+            closed_sent: false,
+            peer_closed: false,
+            rng: SystemRandom::new(),
+        }
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.read_buf[self.read_pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.read_pos += n;
+        if self.read_pos >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+            if self.read_buf.capacity() > MAX_RETAINED_BUF_CAP {
+                self.read_buf.shrink_to(READ_SCRATCH_SIZE);
+            }
+        } else if self.read_pos >= 8192 {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    fn try_parse_frame_header(&self) -> Result<Option<FrameHeader>, WsError> {
+        let buf = self.buffered();
+        if buf.len() < 2 {
+            return Ok(None);
+        }
+        let b0 = buf[0];
+        let b1 = buf[1];
+        let fin = (b0 & 0x80) != 0;
+        let rsv = b0 & 0x70;
+        let opcode = b0 & 0x0F;
+        if rsv != 0 {
+            return Err(WsError::Protocol(
+                "non-zero RSV bits in WebSocket frame".into(),
+            ));
+        }
+        if !matches!(
+            opcode,
+            OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+        ) {
+            return Err(WsError::Protocol(format!(
+                "unsupported WebSocket opcode 0x{opcode:x}"
+            )));
+        }
+
+        let masked = (b1 & 0x80) != 0;
+        if self.is_client && masked {
+            return Err(WsError::Protocol(
+                "server sent masked WebSocket frame".into(),
+            ));
+        }
+        if !self.is_client && !masked {
+            return Err(WsError::Protocol(
+                "client sent unmasked WebSocket frame".into(),
+            ));
+        }
+
+        let len7 = b1 & 0x7F;
+        let mut cursor = 2usize;
+        let payload_len_u64: u64 = match len7 {
+            0..=125 => u64::from(len7),
+            126 => {
+                if buf.len() < cursor + 2 {
+                    return Ok(None);
+                }
+                let val = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+                cursor += 2;
+                u64::from(val)
+            }
+            127 => {
+                if buf.len() < cursor + 8 {
+                    return Ok(None);
+                }
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&buf[cursor..cursor + 8]);
+                cursor += 8;
+                let val = u64::from_be_bytes(bytes);
+                if (val & (1u64 << 63)) != 0 {
+                    return Err(WsError::Protocol(
+                        "64-bit WebSocket payload length has MSB set".into(),
+                    ));
+                }
+                val
+            }
+            _ => unreachable!(),
+        };
+
+        let is_control = opcode >= 0x8;
+        if is_control {
+            if !fin {
+                return Err(WsError::Protocol(
+                    "fragmented WebSocket control frame".into(),
+                ));
+            }
+            if payload_len_u64 > MAX_CONTROL_PAYLOAD as u64 {
+                return Err(WsError::Protocol(
+                    "WebSocket control frame payload exceeded 125 bytes".into(),
+                ));
+            }
+        } else {
+            match opcode {
+                OP_TEXT | OP_BINARY if self.frag_opcode.is_some() => {
+                    return Err(WsError::Protocol(
+                        "unexpected data frame during fragmented WebSocket message".into(),
+                    ));
+                }
+                OP_CONTINUATION if self.frag_opcode.is_none() => {
+                    return Err(WsError::Protocol(
+                        "unexpected WebSocket continuation frame".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Enforce capacity limits strictly before reading or allocating the payload.
+        if payload_len_u64 > self.max_frame_size as u64 {
+            return Err(WsError::Capacity("WebSocket frame exceeded maximum size"));
+        }
+        let payload_len = usize::try_from(payload_len_u64)
+            .map_err(|_| WsError::Capacity("WebSocket frame exceeded addressable size"))?;
+        if !is_control {
+            let total_message = self.frag_buf.len().saturating_add(payload_len);
+            if total_message > self.max_message_size {
+                return Err(WsError::Capacity("WebSocket message exceeded maximum size"));
+            }
+        }
+
+        let mask = if masked {
+            if buf.len() < cursor + 4 {
+                return Ok(None);
+            }
+            let key = [
+                buf[cursor],
+                buf[cursor + 1],
+                buf[cursor + 2],
+                buf[cursor + 3],
+            ];
+            cursor += 4;
+            Some(key)
+        } else {
+            None
+        };
+
+        Ok(Some(FrameHeader {
+            fin,
+            opcode,
+            mask,
+            header_len: cursor,
+            payload_len,
+        }))
+    }
+
+    fn queue_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
+        if opcode >= 0x8 && payload.len() > MAX_CONTROL_PAYLOAD {
+            return Err(WsError::Protocol(
+                "outbound WebSocket control frame payload exceeded 125 bytes".into(),
+            ));
+        }
+        let mask_bit = if self.is_client { 0x80u8 } else { 0x00u8 };
+        self.write_buf.push(0x80 | (opcode & 0x0F));
+        let len = payload.len();
+        if len < 126 {
+            self.write_buf.push(mask_bit | (len as u8));
+        } else if len <= u16::MAX as usize {
+            self.write_buf.push(mask_bit | 126);
+            self.write_buf
+                .extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            self.write_buf.push(mask_bit | 127);
+            self.write_buf
+                .extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        if self.is_client {
+            let mut mask = [0u8; 4];
+            self.rng
+                .fill(&mut mask)
+                .map_err(|_| WsError::Protocol("failed to generate WebSocket mask key".into()))?;
+            self.write_buf.extend_from_slice(&mask);
+            let start = self.write_buf.len();
+            self.write_buf.extend_from_slice(payload);
+            apply_mask(&mut self.write_buf[start..], mask);
+        } else {
+            self.write_buf.extend_from_slice(payload);
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
+    async fn flush_write_buf(&mut self) -> Result<(), WsError> {
+        while self.write_pos < self.write_buf.len() {
+            let n = self.stream.write(&self.write_buf[self.write_pos..]).await?;
+            if n == 0 {
+                return Err(WsError::Closed);
+            }
+            self.write_pos += n;
+        }
+        if !self.write_buf.is_empty() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+            if self.write_buf.capacity() > MAX_RETAINED_BUF_CAP {
+                self.write_buf.shrink_to(READ_SCRATCH_SIZE);
+            }
+            self.stream.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn read_more(&mut self) -> Result<usize, WsError> {
+        if self.read_pos > 0 && self.read_pos >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        }
+        let n = self.stream.read(&mut self.read_scratch).await?;
+        if n > 0 {
+            self.read_buf.extend_from_slice(&self.read_scratch[..n]);
+        }
+        Ok(n)
+    }
+
+    pub async fn send(&mut self, msg: WsMessage) -> Result<(), WsError> {
+        self.flush_write_buf().await?;
+        match msg {
+            WsMessage::Text(text) => self.queue_frame(OP_TEXT, text.as_bytes())?,
+            WsMessage::Binary(bin) => self.queue_frame(OP_BINARY, &bin)?,
+            WsMessage::Ping(payload) => self.queue_frame(OP_PING, &payload)?,
+            WsMessage::Pong(payload) => self.queue_frame(OP_PONG, &payload)?,
+            WsMessage::Close => {
+                self.closed_sent = true;
+                self.queue_frame(OP_CLOSE, &[])?;
+            }
+        }
+        self.flush_write_buf().await
+    }
+
+    pub async fn send_text(&mut self, text: impl AsRef<str>) -> Result<(), WsError> {
+        self.flush_write_buf().await?;
+        self.queue_frame(OP_TEXT, text.as_ref().as_bytes())?;
+        self.flush_write_buf().await
+    }
+
+    pub async fn close(&mut self) -> Result<(), WsError> {
+        if !self.closed_sent {
+            self.send(WsMessage::Close).await?;
+        } else {
+            self.flush_write_buf().await?;
+        }
+        if !self.peer_closed {
+            // Drain until peer Close frame or EOF (bounded by caller timeout).
+            while let Some(msg) = self.recv().await? {
+                if matches!(msg, WsMessage::Close) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<WsMessage>, WsError> {
+        self.flush_write_buf().await?;
+        loop {
+            let Some(hdr) = self.try_parse_frame_header()? else {
+                let n = self.read_more().await?;
+                if n == 0 {
+                    if self.buffered().is_empty() && self.frag_opcode.is_none() {
+                        return Ok(None);
+                    }
+                    return Err(WsError::Closed);
+                }
+                continue;
+            };
+
+            let total_len = hdr
+                .header_len
+                .checked_add(hdr.payload_len)
+                .ok_or(WsError::Capacity("WebSocket frame length overflow"))?;
+            if self.buffered().len() < total_len {
+                let n = self.read_more().await?;
+                if n == 0 {
+                    return Err(WsError::Closed);
+                }
+                continue;
+            }
+
+            let mut payload = self.buffered()[hdr.header_len..total_len].to_vec();
+            if let Some(mask) = hdr.mask {
+                apply_mask(&mut payload, mask);
+            }
+            self.consume(total_len);
+
+            match hdr.opcode {
+                OP_PING => {
+                    if self.is_client && !self.closed_sent {
+                        self.queue_frame(OP_PONG, &payload)?;
+                        self.flush_write_buf().await?;
+                    }
+                    return Ok(Some(WsMessage::Ping(payload)));
+                }
+                OP_PONG => return Ok(Some(WsMessage::Pong(payload))),
+                OP_CLOSE => {
+                    if payload.len() == 1 {
+                        return Err(WsError::Protocol(
+                            "WebSocket close frame has 1-byte payload".into(),
+                        ));
+                    }
+                    if payload.len() >= 2 && std::str::from_utf8(&payload[2..]).is_err() {
+                        return Err(WsError::Protocol(
+                            "WebSocket close frame reason is not valid UTF-8".into(),
+                        ));
+                    }
+                    self.peer_closed = true;
+                    return Ok(Some(WsMessage::Close));
+                }
+                OP_TEXT => {
+                    if hdr.fin {
+                        let text = String::from_utf8(payload).map_err(|_| {
+                            WsError::Protocol("invalid UTF-8 in WebSocket text frame".into())
+                        })?;
+                        return Ok(Some(WsMessage::Text(text)));
+                    }
+                    self.frag_opcode = Some(OP_TEXT);
+                    self.frag_buf = payload;
+                }
+                OP_BINARY => {
+                    if hdr.fin {
+                        return Ok(Some(WsMessage::Binary(payload)));
+                    }
+                    self.frag_opcode = Some(OP_BINARY);
+                    self.frag_buf = payload;
+                }
+                OP_CONTINUATION => {
+                    self.frag_buf.extend_from_slice(&payload);
+                    if hdr.fin {
+                        let orig = self.frag_opcode.take().unwrap_or(OP_BINARY);
+                        let full = std::mem::take(&mut self.frag_buf);
+                        if self.frag_buf.capacity() > MAX_RETAINED_BUF_CAP {
+                            self.frag_buf.shrink_to(0);
+                        }
+                        if orig == OP_TEXT {
+                            let text = String::from_utf8(full).map_err(|_| {
+                                WsError::Protocol(
+                                    "invalid UTF-8 in fragmented WebSocket text message".into(),
+                                )
+                            })?;
+                            return Ok(Some(WsMessage::Text(text)));
+                        }
+                        return Ok(Some(WsMessage::Binary(full)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
+    for (idx, byte) in data.iter_mut().enumerate() {
+        *byte ^= mask[idx & 3];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    #[test]
+    fn rfc6455_accept_key_matches_spec_vector() {
+        // RFC 6455 Section 1.3 example key/accept pair.
+        assert_eq!(
+            compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn client_server_roundtrip_text_binary_ping_pong_and_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!(
+            "ws://127.0.0.1:{}/devtools/page/1?a=b",
+            addr.port()
+        ))
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_server_with_headers(tcp, |uri, headers| {
+                assert_eq!(uri, "/devtools/page/1?a=b");
+                assert_eq!(
+                    headers.get("cf-access-client-id").map(String::as_str),
+                    Some("cid-1")
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(
+                ws.recv().await.unwrap(),
+                Some(WsMessage::Text("hello world".into()))
+            );
+            let large = "x".repeat(70_000);
+            ws.send(WsMessage::Text(large.clone())).await.unwrap();
+            ws.send(WsMessage::Binary(vec![1, 2, 3, 4])).await.unwrap();
+            ws.send(WsMessage::Ping(b"hb".to_vec())).await.unwrap();
+            assert_eq!(
+                ws.recv().await.unwrap(),
+                Some(WsMessage::Pong(b"hb".to_vec()))
+            );
+            assert_eq!(ws.recv().await.unwrap(), Some(WsMessage::Close));
+            ws.send(WsMessage::Close).await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = connect_client(
+            &url,
+            tcp,
+            &[("CF-Access-Client-Id", "cid-1")],
+            None,
+            1024 * 1024,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        client.send_text("hello world").await.unwrap();
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(WsMessage::Text("x".repeat(70_000)))
+        );
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(WsMessage::Binary(vec![1, 2, 3, 4]))
+        );
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(WsMessage::Ping(b"hb".to_vec()))
+        );
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handles_pipelined_101_fragmented_frames_and_interleaved_ping() {
+        let (client_tcp, mut server_tcp) = loopback_pair().await;
+        let url = Url::parse("ws://127.0.0.1:9222/ws").unwrap();
+
+        let server = tokio::spawn(async move {
+            let (req_buf, header_end) = read_http_headers(&mut server_tcp).await.unwrap();
+            let req_str = std::str::from_utf8(&req_buf[..header_end - 4]).unwrap();
+            let key = req_str
+                .split("\r\n")
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim())
+                })
+                .unwrap();
+            let accept = compute_accept_key(key);
+
+            // Pipeline 101 response + fragmented text ("hel" + interleaved ping + "lo") in one write.
+            let mut out = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .into_bytes();
+            // Fragment 1: FIN=0, OP=TEXT, len=3, "hel"
+            out.extend_from_slice(&[0x01, 0x03, b'h', b'e', b'l']);
+            // Interleaved Ping: FIN=1, OP=PING, len=2, "ok"
+            out.extend_from_slice(&[0x89, 0x02, b'o', b'k']);
+            // Fragment 2: FIN=1, OP=CONTINUATION, len=2, "lo"
+            out.extend_from_slice(&[0x80, 0x02, b'l', b'o']);
+            server_tcp.write_all(&out).await.unwrap();
+            server_tcp.flush().await.unwrap();
+
+            // Read client's auto-Pong reply.
+            let mut pong = [0u8; 8];
+            server_tcp.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[0], 0x8A);
+            assert_eq!(pong[1], 0x82);
+        });
+
+        let mut client = connect_client(&url, client_tcp, &[], None, 1024, 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(WsMessage::Ping(b"ok".to_vec()))
+        );
+        assert_eq!(
+            client.recv().await.unwrap(),
+            Some(WsMessage::Text("hello".into()))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enforces_capacity_limit_without_reading_oversized_payload() {
+        let (client_tcp, mut server_tcp) = loopback_pair().await;
+        let url = Url::parse("ws://127.0.0.1:9222/ws").unwrap();
+
+        let server = tokio::spawn(async move {
+            let (req_buf, header_end) = read_http_headers(&mut server_tcp).await.unwrap();
+            let req_str = std::str::from_utf8(&req_buf[..header_end - 4]).unwrap();
+            let key = req_str
+                .split("\r\n")
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim())
+                })
+                .unwrap();
+            let accept = compute_accept_key(key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            server_tcp.write_all(resp.as_bytes()).await.unwrap();
+            // Send only the 10-byte frame header claiming a 100 MiB payload — no body bytes needed!
+            let mut frame_hdr = [0u8; 10];
+            frame_hdr[0] = 0x81;
+            frame_hdr[1] = 127;
+            frame_hdr[2..10].copy_from_slice(&(100u64 * 1024 * 1024).to_be_bytes());
+            server_tcp.write_all(&frame_hdr).await.unwrap();
+            server_tcp.flush().await.unwrap();
+        });
+
+        let mut client = connect_client(&url, client_tcp, &[], None, 4096, 4096)
+            .await
+            .unwrap();
+        let err = client.recv().await.unwrap_err();
+        assert!(matches!(err, WsError::Capacity(_)), "got {err:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_non_101_status_and_invalid_accept_key() {
+        let (client_tcp, mut server_tcp) = loopback_pair().await;
+        let url = Url::parse("ws://127.0.0.1:9222/ws").unwrap();
+        let server = tokio::spawn(async move {
+            let _ = read_http_headers(&mut server_tcp).await.unwrap();
+            server_tcp
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nX-Secret: leaked\r\n\r\nsecret body")
+                .await
+                .unwrap();
+        });
+        let err = match connect_client(&url, client_tcp, &[], None, 1024, 1024).await {
+            Ok(_) => panic!("expected 403 handshake failure"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, WsError::HttpStatus(403)));
+        assert!(!err.to_string().contains("leaked"));
+        assert!(!err.to_string().contains("secret body"));
+        server.await.unwrap();
+
+        let (client_tcp2, mut server_tcp2) = loopback_pair().await;
+        let server2 = tokio::spawn(async move {
+            let _ = read_http_headers(&mut server_tcp2).await.unwrap();
+            server_tcp2
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong==\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let err2 = match connect_client(&url, client_tcp2, &[], None, 1024, 1024).await {
+            Ok(_) => panic!("expected invalid accept key failure"),
+            Err(err) => err,
+        };
+        assert!(matches!(err2, WsError::Protocol(_)));
+        server2.await.unwrap();
+    }
+}

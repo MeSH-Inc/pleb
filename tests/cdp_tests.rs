@@ -2,11 +2,11 @@ mod common;
 
 use common::TempStateDir;
 
-use futures_util::{SinkExt, StreamExt};
 use pleb::auth::{set_credential, CredentialProvider, CredentialStorage};
 use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::fetch::{fetch_target, FetchError, FetchOptions, FetchTarget};
 use pleb::policy::{BlockReason, RenderMode, ResourcePolicy};
+use pleb::transport::cdp::ws::{accept_server_with_headers, WsMessage as Message};
 use pleb::transport::cdp::{
     sanitize_cdp_url_for_display, validate_cdp_url, validate_loopback_page_cdp_url,
     CdpRenderOptions, CdpRenderer, MAX_UNSOLICITED_EVENTS,
@@ -19,8 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone)]
 struct RecordedRpc {
@@ -67,28 +65,21 @@ async fn spawn_mock_cdp_server(handler: RpcHandler) -> (String, u16, Arc<Mutex<S
 
             tokio::spawn(async move {
                 let log_hdr = Arc::clone(&log_conn);
-                #[allow(clippy::result_large_err)]
-                let on_headers = |req: &Request, resp: Response| {
+                let on_headers = |uri: &str, headers: &HashMap<String, String>| {
                     let mut guard = log_hdr.lock().unwrap();
-                    guard.request_uris.push(req.uri().to_string());
-                    let mut headers = HashMap::new();
-                    for (name, val) in req.headers() {
-                        if let Ok(s) = val.to_str() {
-                            headers.insert(name.as_str().to_ascii_lowercase(), s.to_string());
-                        }
-                    }
-                    guard.request_headers.push(headers);
-                    Ok(resp)
+                    guard.request_uris.push(uri.to_string());
+                    guard.request_headers.push(headers.clone());
+                    Ok(())
                 };
-                let ws_res = tokio_tungstenite::accept_hdr_async(stream, on_headers).await;
+                let ws_res = accept_server_with_headers(stream, on_headers).await;
 
                 let Ok(mut ws) = ws_res else {
                     return;
                 };
 
-                while let Some(msg) = ws.next().await {
-                    match msg {
-                        Ok(Message::Text(text)) => {
+                loop {
+                    match ws.recv().await {
+                        Ok(Some(Message::Text(text))) => {
                             let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
                                 continue;
                             };
@@ -111,15 +102,15 @@ async fn spawn_mock_cdp_server(handler: RpcHandler) -> (String, u16, Arc<Mutex<S
                                 }
                             }
                         }
-                        Ok(Message::Close(_)) => {
+                        Ok(Some(Message::Close)) => {
                             log_conn.lock().unwrap().received_close_frame = true;
-                            let _ = ws.send(Message::Close(None)).await;
+                            let _ = ws.send(Message::Close).await;
                             break;
                         }
-                        Ok(Message::Ping(payload)) => {
+                        Ok(Some(Message::Ping(payload))) => {
                             let _ = ws.send(Message::Pong(payload)).await;
                         }
-                        Err(_) => break,
+                        Ok(None) | Err(_) => break,
                         _ => {}
                     }
                 }
@@ -131,7 +122,7 @@ async fn spawn_mock_cdp_server(handler: RpcHandler) -> (String, u16, Arc<Mutex<S
 }
 
 fn json_msg(val: Value) -> Message {
-    Message::Text(val.to_string().into())
+    Message::Text(val.to_string())
 }
 
 fn rpc_ok(id: i64, session_id: &Option<String>, result: Value) -> Message {
@@ -1389,7 +1380,7 @@ async fn passive_attach_enforces_outbound_rpc_allowlist_and_ignores_fetch_pause_
                 }
             }),
         )],
-        "DOM.getDocument" => vec![Message::Close(None)],
+        "DOM.getDocument" => vec![Message::Close],
         _ => vec![],
     });
     let (drop_ws, _p, drop_log) = spawn_mock_cdp_server(drop_handler).await;
