@@ -390,14 +390,7 @@ pub fn run_pdf_worker_stdio() -> i32 {
     apply_worker_rlimits();
 
     let resp = match read_worker_request() {
-        Ok((req, pdf_bytes)) => {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                extract_pdf_in_worker(&req, pdf_bytes)
-            })) {
-                Ok(r) => r,
-                Err(_) => error_response(PdfWorkerError::ParseError),
-            }
-        }
+        Ok((req, pdf_bytes)) => extract_pdf_in_worker(&req, pdf_bytes),
         Err(err) => error_response(err),
     };
 

@@ -118,34 +118,22 @@ fn main() {
                 "lib/darwin_arm64/libcronet.a",
                 "./scripts/download-cronet-macos.sh",
             );
-            // macOS arm64: static link libcronet.a
+            // macOS arm64: static link libcronet.a without bundling 46 MiB archive into libpleb.rlib.
             println!("cargo:rustc-link-search=native={}/lib/darwin_arm64", dir);
-            println!("cargo:rustc-link-lib=static=cronet");
+            println!("cargo:rustc-link-lib=static:-bundle=cronet");
+            println!("cargo:rustc-link-arg=-Wl,-dead_strip_dylibs");
 
             for fw in &[
                 "CoreFoundation",
-                "CoreGraphics",
-                "CoreText",
                 "Foundation",
                 "Security",
-                "ApplicationServices",
                 "AppKit",
                 "IOKit",
-                "OpenDirectory",
                 "CFNetwork",
-                "CoreServices",
-                "Network",
                 "SystemConfiguration",
-                "UniformTypeIdentifiers",
-                "CryptoTokenKit",
-                "LocalAuthentication",
             ] {
                 println!("cargo:rustc-link-lib=framework={}", fw);
             }
-            println!("cargo:rustc-link-lib=bsm");
-            println!("cargo:rustc-link-lib=pmenergy");
-            println!("cargo:rustc-link-lib=pmsample");
-            println!("cargo:rustc-link-lib=resolv");
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
             link_linux_cronet(&dir, "linux_amd64");
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
