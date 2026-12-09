@@ -1905,8 +1905,165 @@ fn print_auth_statuses(statuses: &AuthStatusJson) {
     );
 }
 
-fn init_tracing(verbose: bool, authenticated: bool) {
-    let filter = if authenticated {
+#[derive(Debug, Clone)]
+struct TargetLogFilter {
+    default_level: tracing::metadata::LevelFilter,
+    directives: Vec<(String, tracing::metadata::LevelFilter)>,
+}
+
+impl TargetLogFilter {
+    fn parse(spec: &str) -> Option<Self> {
+        let mut default_level = tracing::metadata::LevelFilter::OFF;
+        let mut directives = Vec::new();
+        for raw in spec.split(',') {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some((target, level_str)) = item.split_once('=') {
+                let target = target.trim();
+                let level = parse_level_filter(level_str.trim())?;
+                if target.is_empty() {
+                    default_level = level;
+                } else {
+                    directives.push((target.to_string(), level));
+                }
+            } else if let Some(level) = parse_level_filter(item) {
+                default_level = level;
+            } else {
+                directives.push((item.to_string(), tracing::metadata::LevelFilter::TRACE));
+            }
+        }
+        Some(Self {
+            default_level,
+            directives,
+        })
+    }
+
+    fn allows(&self, target: &str, level: tracing::Level) -> bool {
+        let mut matched_len: Option<usize> = None;
+        let mut matched_level = self.default_level;
+        for (prefix, directive_level) in &self.directives {
+            let matches = target == prefix
+                || target
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with("::"));
+            if matches && matched_len.is_none_or(|prev| prefix.len() >= prev) {
+                matched_len = Some(prefix.len());
+                matched_level = *directive_level;
+            }
+        }
+        level <= matched_level
+    }
+
+    fn max_level(&self) -> tracing::metadata::LevelFilter {
+        self.directives
+            .iter()
+            .map(|(_, level)| *level)
+            .fold(self.default_level, std::cmp::max)
+    }
+}
+
+fn parse_level_filter(raw: &str) -> Option<tracing::metadata::LevelFilter> {
+    if raw.eq_ignore_ascii_case("off") {
+        Some(tracing::metadata::LevelFilter::OFF)
+    } else if raw.eq_ignore_ascii_case("error") {
+        Some(tracing::metadata::LevelFilter::ERROR)
+    } else if raw.eq_ignore_ascii_case("warn") {
+        Some(tracing::metadata::LevelFilter::WARN)
+    } else if raw.eq_ignore_ascii_case("info") {
+        Some(tracing::metadata::LevelFilter::INFO)
+    } else if raw.eq_ignore_ascii_case("debug") {
+        Some(tracing::metadata::LevelFilter::DEBUG)
+    } else if raw.eq_ignore_ascii_case("trace") {
+        Some(tracing::metadata::LevelFilter::TRACE)
+    } else {
+        None
+    }
+}
+
+struct StderrSubscriber {
+    filter: TargetLogFilter,
+}
+
+#[derive(Default)]
+struct FieldBuffer {
+    message: Option<String>,
+    fields: String,
+}
+
+impl tracing::field::Visit for FieldBuffer {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.push_field(field.name(), value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.push_field(field.name(), &format!("{value:?}"));
+        }
+    }
+}
+
+impl FieldBuffer {
+    fn push_field(&mut self, name: &str, value: &str) {
+        self.fields.push(' ');
+        self.fields.push_str(name);
+        self.fields.push('=');
+        self.fields.push_str(value);
+    }
+}
+
+impl tracing::Subscriber for StderrSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        self.filter.allows(metadata.target(), *metadata.level())
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+        Some(self.filter.max_level())
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let meta = event.metadata();
+        if !self.filter.allows(meta.target(), *meta.level()) {
+            return;
+        }
+        let mut buf = FieldBuffer::default();
+        event.record(&mut buf);
+        let msg = buf.message.as_deref().unwrap_or("");
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_fmt(
+            &mut stderr,
+            format_args!(
+                "{:>5} {}: {}{}\n",
+                meta.level().as_str(),
+                meta.target(),
+                msg,
+                buf.fields
+            ),
+        );
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn build_log_filter(verbose: bool, authenticated: bool, rust_log: Option<&str>) -> TargetLogFilter {
+    if authenticated {
         // Non-overridable allowlist under AuthenticatedRuntime: ignore RUST_LOG
         // so dependency wire tracers (tungstenite, hyper, reqwest, rustls) can
         // never dump Cookie/localStorage/CDP frame payloads.
@@ -1915,21 +2072,23 @@ fn init_tracing(verbose: bool, authenticated: bool) {
         } else {
             "off,pleb=warn"
         };
-        tracing_subscriber::EnvFilter::new(auth_spec)
+        return TargetLogFilter::parse(auth_spec).expect("static auth log spec");
+    }
+    let default_spec = if verbose {
+        "warn,pleb=debug,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
     } else {
-        let default_spec = if verbose {
-            "warn,pleb=debug,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
-        } else {
-            "warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
-        };
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_spec))
+        "warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
     };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .try_init();
+    rust_log
+        .filter(|val| !val.trim().is_empty())
+        .and_then(TargetLogFilter::parse)
+        .unwrap_or_else(|| TargetLogFilter::parse(default_spec).expect("static default log spec"))
+}
+
+fn init_tracing(verbose: bool, authenticated: bool) {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let filter = build_log_filter(verbose, authenticated, rust_log.as_deref());
+    let _ = tracing::subscriber::set_global_default(StderrSubscriber { filter });
 }
 
 #[derive(Serialize)]
@@ -2637,5 +2796,23 @@ mod tests {
         let mut nul_jwk = b"{\"kty\":\"OKP\"\x00}".to_vec();
         assert!(validate_secret_input(CredentialProvider::WebBotAuthJwk, &mut nul_jwk).is_err());
         assert!(nul_jwk.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn log_filter_enforces_authenticated_allowlist_and_target_specificity() {
+        let auth_verbose =
+            build_log_filter(true, true, Some("trace,tungstenite=trace,hyper=trace"));
+        assert!(auth_verbose.allows("pleb::fetch", tracing::Level::DEBUG));
+        assert!(!auth_verbose.allows("pleb::fetch", tracing::Level::TRACE));
+        assert!(!auth_verbose.allows("tungstenite::protocol", tracing::Level::ERROR));
+        assert!(!auth_verbose.allows("hyper::client", tracing::Level::ERROR));
+        assert!(!auth_verbose.allows("pleb_other", tracing::Level::ERROR));
+
+        let env_custom = build_log_filter(false, false, Some("warn,pleb::crawl=debug,pleb=info"));
+        assert!(env_custom.allows("pleb::crawl::sitemap", tracing::Level::DEBUG));
+        assert!(env_custom.allows("pleb::fetch", tracing::Level::INFO));
+        assert!(!env_custom.allows("pleb::fetch", tracing::Level::DEBUG));
+        assert!(env_custom.allows("reqwest::connect", tracing::Level::WARN));
+        assert!(!env_custom.allows("reqwest::connect", tracing::Level::INFO));
     }
 }
