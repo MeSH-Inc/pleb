@@ -92,49 +92,11 @@ static META_REFRESH_SEL: LazyLock<Selector> =
 static HEAD_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("head link[rel][href]").unwrap());
 static BODY_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
-static ALWAYS_STRIP_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("script, style, noscript, template").unwrap());
-static BOILERPLATE_TAG_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("nav, footer, aside").unwrap());
-static ARIA_BOILERPLATE_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(concat!(
-        "[role=\"navigation\"],",
-        "[role=\"search\"],",
-        "[role=\"banner\"],",
-        "[role=\"contentinfo\"],",
-        "[role=\"complementary\"],",
-        "[role=\"menu\"],",
-        "[role=\"menubar\"],",
-        "[role=\"tooltip\"],",
-        "[aria-hidden=\"true\"],",
-        "[hidden],",
-        "dialog:not([open])"
-    ))
-    .unwrap()
-});
-static PRE_NOISE_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(concat!(
-        "pre button, pre [role=\"button\"], pre .line-numbers-rows,",
-        "h1 button, h2 button, h3 button, h4 button, h5 button, h6 button"
-    ))
-    .unwrap()
-});
-static HEADER_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("header").unwrap());
-static H1_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("h1").unwrap());
-static ATTR_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[id], [class]").unwrap());
 static ARTICLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article").unwrap());
 static MAIN_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("main, [role=\"main\"]").unwrap());
 static BLOCK_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("section, div").unwrap());
 static A_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
-static BUTTON_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("button").unwrap());
-static STYLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[style]").unwrap());
-static INERT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("[inert]").unwrap());
-static IMG_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
-static ARIA_COLLAPSED_CTRL_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("[aria-expanded=\"false\"][aria-controls]").unwrap());
-static CHECKBOX_POPUP_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("input[type=\"checkbox\"][aria-haspopup=\"true\"]").unwrap());
 pub(crate) static WEBMCP_FORM_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("form[toolname][tooldescription]").unwrap());
 static FORM_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("form").unwrap());
@@ -1225,6 +1187,109 @@ fn walk_node_metrics(
     accumulators[0]
 }
 
+#[derive(Clone, Copy, Default)]
+struct PruneAncestors {
+    in_pre: bool,
+    in_heading: bool,
+    in_landmark: bool,
+    in_button: bool,
+    in_figure: bool,
+}
+
+fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a, Node>) -> HashSet<&'a str> {
+    let mut doc_has_landmark = false;
+    let mut candidates: Vec<(&'a str, bool)> = Vec::new();
+    let mut stack = vec![(root, false)];
+    while let Some((node, in_chrome)) = stack.pop() {
+        let Node::Element(el) = node.value() else {
+            for child in node.children().rev() {
+                stack.push((child, in_chrome));
+            }
+            continue;
+        };
+        let tag = el.name();
+        if !doc_has_landmark
+            && (matches!(tag, "main" | "article") || el.attr("role") == Some("main"))
+        {
+            doc_has_landmark = true;
+        }
+        if el.attr("aria-expanded") == Some("false") {
+            if let Some(controls) = el.attr("aria-controls") {
+                candidates.push((controls, in_chrome));
+            }
+        }
+        let child_chrome = in_chrome || matches!(tag, "header" | "nav" | "aside" | "footer");
+        for child in node.children().rev() {
+            stack.push((child, child_chrome));
+        }
+    }
+
+    let mut collapsed_ids = HashSet::new();
+    for (controls, in_chrome) in candidates {
+        if doc_has_landmark || in_chrome {
+            collapsed_ids.extend(controls.split_whitespace());
+        }
+    }
+    collapsed_ids
+}
+
+fn is_aria_boilerplate_element(el: &scraper::node::Element, tag: &str) -> bool {
+    matches!(
+        el.attr("role"),
+        Some(
+            "navigation"
+                | "search"
+                | "banner"
+                | "contentinfo"
+                | "complementary"
+                | "menu"
+                | "menubar"
+                | "tooltip"
+        )
+    ) || el.attr("aria-hidden") == Some("true")
+        || el.attr("hidden").is_some()
+        || (tag == "dialog" && el.attr("open").is_none())
+}
+
+fn is_prunable_img(el: &scraper::node::Element, in_button: bool, in_figure: bool) -> bool {
+    let has_max_dim = |limit: u32| {
+        ["width", "height"].iter().any(|a| {
+            el.attr(a)
+                .and_then(parse_html_dimension)
+                .is_some_and(|n| n <= limit)
+        })
+    };
+    if has_max_dim(1) {
+        return true;
+    }
+    let empty_alt = el.attr("alt").is_some_and(|a| a.trim().is_empty());
+    let decorative_empty = el
+        .attr("role")
+        .is_some_and(|r| eq_any_ci(r.trim(), &["presentation", "none"]))
+        && el.attr("alt").is_none_or(|a| a.trim().is_empty());
+    if decorative_empty {
+        return true;
+    }
+    let small_icon = empty_alt && (has_max_dim(32) || in_button);
+    if small_icon {
+        return true;
+    }
+    let large_dims = el
+        .attr("width")
+        .and_then(parse_html_dimension)
+        .is_some_and(|w| w >= 200)
+        && el
+            .attr("height")
+            .and_then(parse_html_dimension)
+            .is_some_and(|h| h >= 150);
+    !in_figure
+        && !large_dims
+        && (resolve_img_src(el).is_some_and(|src| is_prunable_avatar_or_camo_badge_src(&src))
+            || el
+                .attr("alt")
+                .is_some_and(|a| ends_with_ascii_ci(a.trim(), " avatar")))
+}
+
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
@@ -1232,213 +1297,200 @@ fn prune_dom(
     math_only_nodes: &mut HashSet<NodeId>,
     baseline_root_id: Option<NodeId>,
 ) -> HashMap<NodeId, NodeMetrics> {
+    let clean_or_article = matches!(mode, ExtractionScope::Clean | ExtractionScope::Article);
     let mut to_detach: Vec<NodeId> = Vec::new();
 
-    collect_selector_ids(doc, &ALWAYS_STRIP_SEL, &mut to_detach);
-    collect_selector_ids(doc, &PRE_NOISE_SEL, &mut to_detach);
+    if let Some(root) = doc.tree.get(doc.root_element().id()) {
+        let collapsed_ids = if clean_or_article {
+            collect_collapsed_panel_ids(root)
+        } else {
+            HashSet::new()
+        };
 
-    if matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
-        collect_selector_ids(doc, &BOILERPLATE_TAG_SEL, &mut to_detach);
-        collect_selector_ids(doc, &WEBMCP_FORM_SEL, &mut to_detach);
-
-        for el in doc.select(&INERT_SEL) {
-            if !matches!(el.value().name(), "html" | "body") {
-                to_detach.push(el.id());
-            }
-        }
-
-        for el in doc.select(&ARIA_BOILERPLATE_SEL) {
-            let name = el.value().name();
-            if matches!(name, "html" | "body") {
-                continue;
-            }
-            if rescued_ids.contains(&el.id()) {
-                continue;
-            }
-            let vis = classify_element_visibility(el.value());
-            if vis != ElementVisibility::HardExcluded && find_tex_annotation(*el).is_some() {
-                math_only_nodes.insert(el.id());
-            } else {
-                to_detach.push(el.id());
-            }
-        }
-
-        for el in doc.select(&HEADER_SEL) {
-            if el.select(&H1_SEL).next().is_none() {
-                to_detach.push(el.id());
-            }
-        }
-
-        let doc_has_landmark = doc_has_content_landmark(doc);
-        let collapsed_ids: HashSet<&str> = doc
-            .select(&ARIA_COLLAPSED_CTRL_SEL)
-            .filter(|ctrl| {
-                doc_has_landmark
-                    || ctrl.ancestors().any(|a| {
-                        matches!(
-                            a.value(),
-                            Node::Element(e) if matches!(e.name(), "header" | "nav" | "aside" | "footer")
-                        )
-                    })
-            })
-            .filter_map(|ctrl| ctrl.value().attr("aria-controls"))
-            .flat_map(str::split_whitespace)
-            .collect();
-
-        for el in doc.select(&ATTR_SEL) {
-            let val = el.value();
-            if matches!(val.name(), "html" | "body") || is_landmark_element(val) {
-                continue;
-            }
-            if rescued_ids.contains(&el.id()) {
-                continue;
-            }
-            let has_sr = val.attr("class").is_some_and(has_sr_only_class);
-            if has_sr {
-                if is_math_container(val) && find_tex_annotation(*el).is_some() {
-                    math_only_nodes.insert(el.id());
-                } else {
-                    to_detach.push(el.id());
+        let mut stack = vec![(root, PruneAncestors::default())];
+        while let Some((node, ctx)) = stack.pop() {
+            let Node::Element(el) = node.value() else {
+                for child in node.children().rev() {
+                    stack.push((child, ctx));
                 }
                 continue;
-            }
-            let has_bp_pattern = has_boilerplate_pattern_attr(val.attr("id"), val.attr("class"));
-            let has_disc_hidden = val.attr("class").is_some_and(has_disclosure_hidden_class);
-            let is_collapsed_panel = !collapsed_ids.is_empty()
-                && val.attr("id").is_some_and(|id| collapsed_ids.contains(id))
-                && !el
-                    .ancestors()
-                    .any(|a| matches!(a.value(), Node::Element(e) if is_landmark_element(e)));
-            if (has_bp_pattern || has_disc_hidden || is_collapsed_panel)
-                && !contains_heading_or_landmark(*el)
+            };
+
+            let tag = el.name();
+            let id = node.id();
+
+            // Always strip inert elements and pre/heading noise controls.
+            if is_inert_tag(tag)
+                || (ctx.in_pre
+                    && (tag == "button"
+                        || el.attr("role") == Some("button")
+                        || has_class_token(el, "line-numbers-rows")))
+                || (ctx.in_heading && tag == "button")
             {
-                if !has_bp_pattern && find_tex_annotation(*el).is_some() {
-                    math_only_nodes.insert(el.id());
-                } else {
-                    to_detach.push(el.id());
-                }
+                to_detach.push(id);
+                continue;
             }
-        }
 
-        for el in doc.select(&STYLE_SEL) {
-            let val = el.value();
-            if matches!(val.name(), "html" | "body") || rescued_ids.contains(&el.id()) {
-                continue;
-            }
-            let Some(style) = val.attr("style") else {
-                continue;
-            };
-            match classify_inline_style(style) {
-                ElementVisibility::Visible => {}
-                ElementVisibility::HardExcluded => {
-                    if is_math_container(val) && find_tex_annotation(*el).is_some() {
-                        math_only_nodes.insert(el.id());
-                    } else {
-                        to_detach.push(el.id());
-                    }
-                }
-                ElementVisibility::StructuralDisclosureHidden => {
-                    if find_tex_annotation(*el).is_some() {
-                        math_only_nodes.insert(el.id());
-                    } else {
-                        to_detach.push(el.id());
-                    }
-                }
-            }
-        }
-        for el in doc.select(&IMG_SEL) {
-            let val = el.value();
-            let has_max_dim = |limit: u32| {
-                ["width", "height"].iter().any(|a| {
-                    val.attr(a)
-                        .and_then(parse_html_dimension)
-                        .is_some_and(|n| n <= limit)
-                })
-            };
-            let tiny = has_max_dim(1);
-            let empty_alt = val.attr("alt").is_some_and(|a| a.trim().is_empty());
-            let decorative_empty = val
-                .attr("role")
-                .is_some_and(|r| eq_any_ci(r.trim(), &["presentation", "none"]))
-                && val.attr("alt").is_none_or(|a| a.trim().is_empty());
-            let small_icon = empty_alt
-                && (has_max_dim(32)
-                    || el
-                        .ancestors()
-                        .any(|a| matches!(a.value(), Node::Element(e) if e.name() == "button")));
-            let in_figure = el
-                .ancestors()
-                .any(|a| matches!(a.value(), Node::Element(e) if e.name() == "figure"));
-            let large_dims = val
-                .attr("width")
-                .and_then(parse_html_dimension)
-                .is_some_and(|w| w >= 200)
-                && val
-                    .attr("height")
-                    .and_then(parse_html_dimension)
-                    .is_some_and(|h| h >= 150);
-            let avatar_or_camo_badge = !in_figure
-                && !large_dims
-                && (resolve_img_src(val)
-                    .is_some_and(|src| is_prunable_avatar_or_camo_badge_src(&src))
-                    || val
-                        .attr("alt")
-                        .is_some_and(|a| a.trim().to_ascii_lowercase().ends_with(" avatar")));
-            if tiny || decorative_empty || small_icon || avatar_or_camo_badge {
-                to_detach.push(el.id());
-            }
-        }
-        for desc in doc.root_element().descendants() {
-            if let Node::Element(e) = desc.value() {
-                let tag = e.name();
-                if tag.contains('-')
-                    && tag.to_ascii_lowercase().contains("screen-reader")
-                    && !contains_heading_or_landmark(desc)
+            if clean_or_article {
+                let is_root_tag = matches!(tag, "html" | "body");
+                let mut detach_self = matches!(tag, "nav" | "footer" | "aside")
+                    || (tag == "form"
+                        && el.attr("toolname").is_some()
+                        && el.attr("tooldescription").is_some())
+                    || (!is_root_tag && el.attr("inert").is_some())
+                    || (tag == "header" && !has_h1_descendant(node));
+
+                let mut mark_math_only = false;
+                let is_rescued = !detach_self && rescued_ids.contains(&id);
+
+                if !detach_self
+                    && !is_root_tag
+                    && !is_rescued
+                    && is_aria_boilerplate_element(el, tag)
                 {
-                    to_detach.push(desc.id());
+                    let vis = classify_element_visibility(el);
+                    if vis != ElementVisibility::HardExcluded && find_tex_annotation(node).is_some()
+                    {
+                        mark_math_only = true;
+                    } else {
+                        detach_self = true;
+                    }
+                }
+
+                if !detach_self
+                    && !is_root_tag
+                    && !is_rescued
+                    && !is_landmark_element(el)
+                    && (el.attr("id").is_some() || el.attr("class").is_some())
+                {
+                    let has_sr = el.attr("class").is_some_and(has_sr_only_class);
+                    if has_sr {
+                        if is_math_container(el) && find_tex_annotation(node).is_some() {
+                            mark_math_only = true;
+                        } else {
+                            detach_self = true;
+                        }
+                    } else {
+                        let has_bp_pattern =
+                            has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
+                        let has_disc_hidden =
+                            el.attr("class").is_some_and(has_disclosure_hidden_class);
+                        let is_collapsed_panel = !collapsed_ids.is_empty()
+                            && !ctx.in_landmark
+                            && el
+                                .attr("id")
+                                .is_some_and(|id_attr| collapsed_ids.contains(id_attr));
+                        if (has_bp_pattern || has_disc_hidden || is_collapsed_panel)
+                            && !contains_heading_or_landmark(node)
+                        {
+                            if !has_bp_pattern && find_tex_annotation(node).is_some() {
+                                mark_math_only = true;
+                            } else {
+                                detach_self = true;
+                            }
+                        }
+                    }
+                }
+
+                if !detach_self && !is_root_tag && !is_rescued {
+                    if let Some(style) = el.attr("style") {
+                        match classify_inline_style(style) {
+                            ElementVisibility::Visible => {}
+                            ElementVisibility::HardExcluded => {
+                                if is_math_container(el) && find_tex_annotation(node).is_some() {
+                                    mark_math_only = true;
+                                } else {
+                                    detach_self = true;
+                                }
+                            }
+                            ElementVisibility::StructuralDisclosureHidden => {
+                                if find_tex_annotation(node).is_some() {
+                                    mark_math_only = true;
+                                } else {
+                                    detach_self = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !detach_self && tag == "img" && is_prunable_img(el, ctx.in_button, ctx.in_figure)
+                {
+                    detach_self = true;
+                }
+
+                if !detach_self
+                    && tag.contains('-')
+                    && contains_ascii_ci(tag.as_bytes(), b"screen-reader")
+                    && !contains_heading_or_landmark(node)
+                {
+                    detach_self = true;
+                }
+
+                if !detach_self
+                    && !matches!(tag, "html" | "body" | "main" | "article")
+                    && is_ad_wrapper_element(el)
+                    && !contains_heading_or_landmark(node)
+                    && collapsed_node_text(node).is_none_or(|t| t.len() <= 60)
+                {
+                    detach_self = true;
+                }
+
+                if !detach_self
+                    && tag == "input"
+                    && el
+                        .attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+                    && el.attr("aria-haspopup") == Some("true")
+                    && el.attr("checked").is_none()
+                {
+                    if let Some(parent) = node.parent() {
+                        let is_safe_box = matches!(
+                            parent.value(),
+                            Node::Element(p) if !matches!(p.name(), "html" | "body" | "main" | "article" | "header" | "form" | "section")
+                        );
+                        if is_safe_box && !contains_heading_or_landmark(parent) {
+                            to_detach.push(parent.id());
+                        }
+                    }
+                }
+
+                if !detach_self && tag == "a" && el.attr("href").is_some() {
+                    if is_heading_permalink_anchor(node)
+                        || matches!(extract_cf_email(el), Some(CfEmailDecoded::ShareQuery))
+                    {
+                        detach_self = true;
+                    } else if let Some(skip_target) = standalone_skip_link_detach_target(node) {
+                        if skip_target == id {
+                            detach_self = true;
+                        } else {
+                            to_detach.push(skip_target);
+                        }
+                    }
+                }
+
+                if !detach_self && tag == "button" && !ctx.in_landmark && is_skip_text(node) {
+                    detach_self = true;
+                }
+
+                if detach_self {
+                    to_detach.push(id);
                     continue;
                 }
-                if !matches!(tag, "html" | "body" | "main" | "article")
-                    && is_ad_wrapper_element(e)
-                    && !contains_heading_or_landmark(desc)
-                    && collapsed_node_text(desc).is_none_or(|t| t.len() <= 60)
-                {
-                    to_detach.push(desc.id());
+                if mark_math_only {
+                    math_only_nodes.insert(id);
                 }
             }
-        }
-        for el in doc.select(&CHECKBOX_POPUP_SEL) {
-            if el.value().attr("checked").is_none() {
-                if let Some(parent) = el.parent() {
-                    let is_safe_box = matches!(
-                        parent.value(),
-                        Node::Element(p) if !matches!(p.name(), "html" | "body" | "main" | "article" | "header" | "form" | "section")
-                    );
-                    if is_safe_box && !contains_heading_or_landmark(parent) {
-                        to_detach.push(parent.id());
-                    }
-                }
-            }
-        }
-        for el in doc.select(&A_HREF_SEL) {
-            if is_heading_permalink_anchor(*el)
-                || matches!(
-                    extract_cf_email(el.value()),
-                    Some(CfEmailDecoded::ShareQuery)
-                )
-            {
-                to_detach.push(el.id());
-            } else if let Some(skip_target) = standalone_skip_link_detach_target(*el) {
-                to_detach.push(skip_target);
-            }
-        }
-        for el in doc.select(&BUTTON_SEL) {
-            if is_skip_text(*el)
-                && !el
-                    .ancestors()
-                    .any(|a| matches!(a.value(), Node::Element(e) if is_landmark_element(e)))
-            {
-                to_detach.push(el.id());
+
+            let child_ctx = PruneAncestors {
+                in_pre: ctx.in_pre || tag == "pre",
+                in_heading: ctx.in_heading || is_heading_tag(tag),
+                in_landmark: ctx.in_landmark || is_landmark_element(el),
+                in_button: ctx.in_button || tag == "button",
+                in_figure: ctx.in_figure || tag == "figure",
+            };
+            for child in node.children().rev() {
+                stack.push((child, child_ctx));
             }
         }
     }
@@ -1446,7 +1498,7 @@ fn prune_dom(
     detach_nodes(doc, to_detach);
 
     // Full scope never runs link-density pruning or metric-based root selection.
-    if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
+    if !clean_or_article {
         return HashMap::new();
     }
 
@@ -1554,7 +1606,7 @@ fn is_ad_wrapper_element(el: &scraper::node::Element) -> bool {
         return true;
     }
     el.attr("aria-label")
-        .is_some_and(|label| label.to_ascii_lowercase().contains("advertisement"))
+        .is_some_and(|label| contains_ascii_ci(label.as_bytes(), b"advertisement"))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1620,10 +1672,9 @@ pub(super) fn is_cf_email_placeholder(node: NodeRef<'_, Node>) -> bool {
 
 fn has_recirculation_attr(id: Option<&str>, class: Option<&str>) -> bool {
     let check = |val: &str| {
-        let lower = val.to_ascii_lowercase();
         RECIRCULATION_ATTR_PATTERNS
             .iter()
-            .any(|pat| contains_word_prefix(&lower, pat))
+            .any(|pat| contains_word_prefix_ci(val, pat))
     };
     id.is_some_and(check) || class.is_some_and(check)
 }
@@ -2077,30 +2128,20 @@ fn is_heading_permalink_anchor(node: NodeRef<'_, Node>) -> bool {
     (has_permalink_class || inside_heading) && matches!(cleaned.as_str(), "" | "#" | "§")
 }
 
-fn collect_selector_ids(doc: &Html, selector: &Selector, out: &mut Vec<NodeId>) {
-    for el in doc.select(selector) {
-        let name = el.value().name();
-        if !matches!(name, "html" | "body") {
-            out.push(el.id());
-        }
-    }
-}
-
 pub(crate) fn contains_heading_or_landmark(node: NodeRef<'_, Node>) -> bool {
     node.descendants().any(
         |d| matches!(d.value(), Node::Element(e) if e.name() == "h1" || is_landmark_element(e)),
     )
 }
 
-fn has_boilerplate_pattern(lower: &str) -> bool {
+fn has_boilerplate_pattern(val: &str) -> bool {
     BOILERPLATE_ATTR_PATTERNS
         .iter()
-        .any(|pat| contains_word_prefix(lower, pat))
+        .any(|pat| contains_word_prefix_ci(val, pat))
 }
 
 pub(crate) fn has_boilerplate_pattern_attr(id: Option<&str>, class: Option<&str>) -> bool {
-    id.is_some_and(|v| has_boilerplate_pattern(&v.to_ascii_lowercase()))
-        || class.is_some_and(|v| has_boilerplate_pattern(&v.to_ascii_lowercase()))
+    id.is_some_and(has_boilerplate_pattern) || class.is_some_and(has_boilerplate_pattern)
 }
 
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
@@ -2145,15 +2186,21 @@ pub(crate) fn has_disclosure_hidden_class(class_attr: &str) -> bool {
             }))
 }
 
-fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        if start == 0 || !bytes[start - 1].is_ascii_alphanumeric() {
+fn contains_word_prefix_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    for i in 0..=limit {
+        if (i == 0 || !h[i - 1].is_ascii_alphanumeric())
+            && h[i].eq_ignore_ascii_case(&first)
+            && h[i..i + n.len()].eq_ignore_ascii_case(n)
+        {
             return true;
         }
-        offset = start + 1;
     }
     false
 }

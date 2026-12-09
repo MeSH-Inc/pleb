@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
 
 pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
@@ -324,18 +326,18 @@ struct CompactTableRow {
 }
 
 pub fn compact_markdown(md: &str) -> String {
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut pending_table: Vec<CompactTableRow> = Vec::new();
     let mut fence = FenceTracker::default();
     let mut blank_run = 0usize;
     let mut last_was_hr = false;
-    let mut last_heading: Option<String> = None;
+    let mut last_heading: Option<&str> = None;
 
     let flush_table = |pending: &mut Vec<CompactTableRow>,
-                       out: &mut Vec<String>,
+                       out: &mut Vec<Cow<'_, str>>,
                        blank_run: &mut usize,
                        last_was_hr: &mut bool,
-                       last_heading: &mut Option<String>| {
+                       last_heading: &mut Option<&str>| {
         if pending.is_empty() {
             return;
         }
@@ -343,7 +345,7 @@ pub fn compact_markdown(md: &str) -> String {
         let all_data_empty = has_data_row && pending.iter().all(|r| r.is_sep || r.all_empty);
         if all_data_empty {
             pending.clear();
-            if out.last().is_some_and(String::is_empty) {
+            if out.last().is_some_and(|l| l.is_empty()) {
                 *blank_run = 1;
             }
             return;
@@ -359,7 +361,7 @@ pub fn compact_markdown(md: &str) -> String {
             })
             .collect();
         if kept_rows.is_empty() {
-            if out.last().is_some_and(String::is_empty) {
+            if out.last().is_some_and(|l| l.is_empty()) {
                 *blank_run = 1;
             }
             return;
@@ -412,7 +414,7 @@ pub fn compact_markdown(md: &str) -> String {
                 line.push_str(cell);
                 line.push_str(" |");
             }
-            out.push(line);
+            out.push(Cow::Owned(line));
         }
         *last_was_hr = false;
         *blank_run = 0;
@@ -437,7 +439,7 @@ pub fn compact_markdown(md: &str) -> String {
             } else {
                 raw_line
             };
-            out_lines.push(kept.to_string());
+            out_lines.push(Cow::Borrowed(kept));
             continue;
         }
 
@@ -452,7 +454,7 @@ pub fn compact_markdown(md: &str) -> String {
             );
             blank_run += 1;
             if blank_run <= 1 && !out_lines.is_empty() {
-                out_lines.push(String::new());
+                out_lines.push(Cow::Borrowed(""));
             }
             continue;
         }
@@ -483,7 +485,7 @@ pub fn compact_markdown(md: &str) -> String {
             last_was_hr = true;
             blank_run = 0;
             last_heading = None;
-            out_lines.push(trimmed_end.to_string());
+            out_lines.push(Cow::Borrowed(trimmed_end));
             continue;
         }
 
@@ -506,18 +508,15 @@ pub fn compact_markdown(md: &str) -> String {
 
         if split_atx_heading(trimmed_end).is_some() {
             let trimmed_h = trimmed_end.trim();
-            if last_heading
-                .as_deref()
-                .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed_h))
-            {
+            if last_heading.is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed_h)) {
                 continue;
             }
-            last_heading = Some(trimmed_h.to_string());
+            last_heading = Some(trimmed_h);
         } else {
             last_heading = None;
         }
 
-        out_lines.push(deduped.into_owned());
+        out_lines.push(deduped);
     }
 
     flush_table(
@@ -536,7 +535,19 @@ pub fn compact_markdown(md: &str) -> String {
         }
     }
 
-    out_lines.join("\n")
+    let total_len = out_lines
+        .iter()
+        .map(|l| l.len())
+        .sum::<usize>()
+        .saturating_add(out_lines.len().saturating_sub(1));
+    let mut out = String::with_capacity(total_len);
+    for (idx, line) in out_lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub(super) fn is_empty_atx_heading(line: &str) -> bool {

@@ -56,7 +56,6 @@ pub(crate) fn render_pruned_dom_to_markdown(
 
 enum FrameKind {
     Root,
-    Block,
     Paragraph,
     Heading(u8),
     Blockquote,
@@ -71,8 +70,11 @@ enum FrameKind {
 struct Frame {
     kind: FrameKind,
     buf: String,
+    is_block: bool,
     trim_leading_spaces: bool,
     is_pre: bool,
+    pending_block_break: bool,
+    write_epoch: usize,
 }
 
 impl Frame {
@@ -80,8 +82,24 @@ impl Frame {
         Self {
             kind,
             buf: String::new(),
+            is_block,
             trim_leading_spaces: !is_pre && is_block,
             is_pre,
+            pending_block_break: false,
+            write_epoch: 0,
+        }
+    }
+
+    fn flush_pending_block_break(&mut self) {
+        if !self.pending_block_break {
+            return;
+        }
+        self.pending_block_break = false;
+        if !self.is_pre {
+            trim_end_spaces(&mut self.buf);
+        }
+        if !self.buf.is_empty() || !self.is_block {
+            append_normalized(&mut self.buf, "\n\n", self.is_pre);
         }
     }
 }
@@ -94,7 +112,11 @@ enum Step<'a> {
         ordered_li_prefix: Option<String>,
     },
     CloseFrame,
-    BlockBreak,
+    EndBlock {
+        start_epoch: usize,
+        prev_pending: bool,
+        prev_trim: bool,
+    },
     Literal(&'static str),
 }
 
@@ -117,19 +139,33 @@ fn render_subtree(
     while let Some(step) = work.pop() {
         match step {
             Step::Literal(lit) => {
-                let top = frames.last_mut().expect("root frame");
-                append_normalized(&mut top.buf, lit, top.is_pre);
                 if !lit.is_empty() {
+                    let top = frames.last_mut().expect("root frame");
+                    top.flush_pending_block_break();
+                    append_normalized(&mut top.buf, lit, top.is_pre);
+                    top.write_epoch += 1;
                     top.trim_leading_spaces = false;
                 }
             }
-            Step::BlockBreak => {
+            Step::EndBlock {
+                start_epoch,
+                prev_pending,
+                prev_trim,
+            } => {
                 let top = frames.last_mut().expect("root frame");
-                trim_end_spaces(&mut top.buf);
-                if !top.buf.is_empty() {
-                    append_normalized(&mut top.buf, "\n\n", top.is_pre);
+                if top.write_epoch != start_epoch {
+                    if !top.is_pre {
+                        trim_end_spaces(&mut top.buf);
+                    }
+                    if !top.buf.is_empty() {
+                        append_normalized(&mut top.buf, "\n\n", top.is_pre);
+                    }
+                    top.pending_block_break = false;
+                    top.trim_leading_spaces = !top.is_pre;
+                } else {
+                    top.pending_block_break = prev_pending;
+                    top.trim_leading_spaces = prev_trim;
                 }
-                top.trim_leading_spaces = !top.is_pre;
             }
             Step::CloseFrame => {
                 let finished = frames.pop().expect("matching frame");
@@ -137,7 +173,9 @@ fn render_subtree(
                 let formatted = finalize_frame(finished, opts, seen_hrefs);
                 if let Some(text) = formatted {
                     if !text.is_empty() {
+                        parent.flush_pending_block_break();
                         append_normalized(&mut parent.buf, &text, parent.is_pre);
+                        parent.write_epoch += 1;
                         parent.trim_leading_spaces =
                             !parent.is_pre && (text.ends_with('\n') || text.ends_with('\r'));
                     }
@@ -219,9 +257,13 @@ fn handle_math_only_node<'a>(
             if el.name() == "math" {
                 if let Some(tex) = find_tex_annotation(node) {
                     let rendered = format_math_markdown(&tex, is_display_math(node, el));
-                    let top = frames.last_mut().expect("active frame");
-                    append_normalized(&mut top.buf, &rendered, top.is_pre);
-                    top.trim_leading_spaces = rendered.ends_with('\n');
+                    if !rendered.is_empty() {
+                        let top = frames.last_mut().expect("active frame");
+                        top.flush_pending_block_break();
+                        append_normalized(&mut top.buf, &rendered, top.is_pre);
+                        top.write_epoch += 1;
+                        top.trim_leading_spaces = rendered.ends_with('\n');
+                    }
                 }
                 return;
             }
@@ -340,6 +382,7 @@ fn handle_element<'a>(
             let trimmed = body.trim();
             if !trimmed.is_empty() {
                 let top = frames.last_mut().expect("active frame");
+                top.flush_pending_block_break();
                 if node.prev_sibling().is_some()
                     && !top.buf.is_empty()
                     && !top.buf.ends_with(char::is_whitespace)
@@ -351,6 +394,7 @@ fn handle_element<'a>(
                     None => format!("[{trimmed}]"),
                 };
                 append_normalized(&mut top.buf, &rendered, top.is_pre);
+                top.write_epoch += 1;
                 top.trim_leading_spaces = false;
             }
             return;
@@ -448,7 +492,9 @@ fn handle_element<'a>(
 
     if tag == "br" {
         let top = frames.last_mut().expect("active frame");
+        top.flush_pending_block_break();
         append_normalized(&mut top.buf, "  \n", top.is_pre);
+        top.write_epoch += 1;
         top.trim_leading_spaces = !top.is_pre;
         return;
     }
@@ -479,10 +525,6 @@ fn handle_element<'a>(
     let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
     let block_el = is_block_element(tag);
 
-    if block_el {
-        trim_end_spaces(&mut frames.last_mut().expect("active frame").buf);
-    }
-
     // Handle <ol> specially so each direct <li> gets its sequential number prefix.
     if tag == "ol" {
         let parent_is_li = node
@@ -490,13 +532,16 @@ fn handle_element<'a>(
             .and_then(|p| p.value().as_element())
             .is_some_and(|pe| pe.name() == "li");
         if frames.len() < MAX_FRAME_DEPTH {
+            trim_end_spaces(&mut frames.last_mut().expect("active frame").buf);
             let mut frame = Frame::new(FrameKind::List { parent_is_li }, true, false);
             for pb in prefix_blocks {
                 append_normalized(&mut frame.buf, &pb, false);
+                frame.write_epoch += 1;
             }
             frames.push(frame);
             work.push(Step::CloseFrame);
         } else {
+            enter_streaming_block(frames, work);
             for pb in prefix_blocks {
                 push_block_output(frames, &pb);
             }
@@ -565,35 +610,28 @@ fn handle_element<'a>(
             true,
             false,
         )),
-        "html" | "body" | "td" | "th" => None,
-        _ if block_el => Some((FrameKind::Block, true, false)),
         _ => None,
     };
 
-    // Depth cap: stream deeply nested generic blocks directly into active frame
-    // to keep 8,000+ nested <div> trees O(N) time and O(1) stack.
-    let use_frame = match &frame_kind {
-        Some((FrameKind::Block, _, _)) => frames.len() < MAX_FRAME_DEPTH,
-        Some(_) => frames.len() < MAX_FRAME_DEPTH + 16,
-        None => false,
-    };
+    // Generic block containers (`div`, `section`, `article`, ...) stream directly into the active
+    // frame via `Step::EndBlock` so deeply nested wrappers stay O(N) time and O(1) buffer copies.
+    let use_frame = frame_kind.is_some() && frames.len() < MAX_FRAME_DEPTH;
 
     if use_frame {
         let (kind, is_blk, is_pre) = frame_kind.unwrap();
+        if is_blk {
+            trim_end_spaces(&mut frames.last_mut().expect("active frame").buf);
+        }
         let mut frame = Frame::new(kind, is_blk, is_pre);
         for pb in prefix_blocks {
             append_normalized(&mut frame.buf, &pb, is_pre);
+            frame.write_epoch += 1;
         }
         frames.push(frame);
         work.push(Step::CloseFrame);
     } else {
         if block_el && !matches!(tag, "html" | "body" | "td" | "th") {
-            let top = frames.last_mut().expect("active frame");
-            if !top.buf.is_empty() {
-                append_normalized(&mut top.buf, "\n\n", top.is_pre);
-            }
-            top.trim_leading_spaces = !top.is_pre;
-            work.push(Step::BlockBreak);
+            enter_streaming_block(frames, work);
         }
         for pb in prefix_blocks {
             push_block_output(frames, &pb);
@@ -601,6 +639,17 @@ fn handle_element<'a>(
     }
 
     push_ordered_children(node, el, child_interactive, hooks, work);
+}
+
+fn enter_streaming_block<'a>(frames: &mut [Frame], work: &mut Vec<Step<'a>>) {
+    let top = frames.last_mut().expect("active frame");
+    work.push(Step::EndBlock {
+        start_epoch: top.write_epoch,
+        prev_pending: top.pending_block_break,
+        prev_trim: top.trim_leading_spaces,
+    });
+    top.pending_block_break = true;
+    top.trim_leading_spaces = !top.is_pre;
 }
 
 fn push_frame_and_children<'a>(
@@ -680,14 +729,6 @@ fn finalize_frame(
     let content = frame.buf;
     match frame.kind {
         FrameKind::Root => Some(content),
-        FrameKind::Block => {
-            let trimmed = content.trim_matches('\n');
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(format!("\n\n{trimmed}\n\n"))
-            }
-        }
         FrameKind::Paragraph => {
             let trimmed = content.trim_matches('\n');
             if trimmed.is_empty() {
@@ -966,7 +1007,9 @@ fn render_unwrapped_layout_table(
                 let piece = render_subtree(child, in_interactive, false, hooks, opts, seen_hrefs);
                 if !piece.is_empty() {
                     let top = frames.last_mut().expect("active frame");
+                    top.flush_pending_block_break();
                     append_normalized(&mut top.buf, &piece, top.is_pre);
+                    top.write_epoch += 1;
                 }
             }
         }
@@ -1199,7 +1242,9 @@ fn push_inline_output(frames: &mut [Frame], s: &str) {
         return;
     }
     let top = frames.last_mut().expect("active frame");
+    top.flush_pending_block_break();
     append_normalized(&mut top.buf, s, top.is_pre);
+    top.write_epoch += 1;
     top.trim_leading_spaces = false;
 }
 
@@ -1208,8 +1253,10 @@ fn push_block_output(frames: &mut [Frame], s: &str) {
         return;
     }
     let top = frames.last_mut().expect("active frame");
+    top.flush_pending_block_break();
     trim_end_spaces(&mut top.buf);
     append_normalized(&mut top.buf, s, top.is_pre);
+    top.write_epoch += 1;
     top.trim_leading_spaces = !top.is_pre;
 }
 
@@ -1218,10 +1265,12 @@ fn emit_text_node(text: &str, frame: &mut Frame) {
         return;
     }
     if frame.is_pre {
+        frame.flush_pending_block_break();
         frame.buf.push_str(text);
+        frame.write_epoch += 1;
         return;
     }
-    let last_ends_with_space = frame.buf.ends_with(' ');
+    let last_ends_with_space = !frame.pending_block_break && frame.buf.ends_with(' ');
     let escaped = escape_markdown_text(Cow::Borrowed(text));
     let compressed = compress_ascii_whitespace(&escaped);
     let to_add =
@@ -1231,7 +1280,9 @@ fn emit_text_node(text: &str, frame: &mut Frame) {
             compressed.as_ref()
         };
     if !to_add.is_empty() {
+        frame.flush_pending_block_break();
         frame.buf.push_str(to_add);
+        frame.write_epoch += 1;
         frame.trim_leading_spaces = false;
     }
 }
