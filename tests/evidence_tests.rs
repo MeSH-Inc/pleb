@@ -2642,3 +2642,47 @@ async fn strict_public_capture_rejects_incompatible_daemon_and_signed_transport_
         "incompatible strict transport requests must make zero network calls"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn evidence_capture_runs_with_live_daemon_and_skips_cronet_data_dir() {
+    use pleb::daemon::{daemon_ping, daemon_stop, run_daemon};
+    use std::time::Duration;
+
+    let directory = TempStateDir::new();
+    let state = directory.path();
+    let state_clone = state.to_path_buf();
+    let handle =
+        tokio::spawn(async move { run_daemon(state_clone, Duration::from_secs(30), false).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if daemon_ping(state).await.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon did not become ready in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    success(evidence(state, &["init", "demo"]));
+    // Capture must not trip over the live daemon's state_dir lock and must reach URL validation.
+    error(
+        evidence(state, &["capture", "demo", "http://127.0.0.1:9/"]),
+        1,
+        "invalid_input",
+    );
+    assert!(
+        !state.join("data").exists(),
+        "evidence capture must not initialize a direct Cronet data directory"
+    );
+
+    assert!(daemon_stop(state).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

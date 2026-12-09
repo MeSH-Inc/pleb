@@ -548,7 +548,7 @@ pub(crate) async fn search_ddg(
     let client = ctx.client().map_err(|err| {
         ProviderFailure::new(
             None,
-            60,
+            0,
             format!("duckduckgo search client init failed: {err}"),
         )
     })?;

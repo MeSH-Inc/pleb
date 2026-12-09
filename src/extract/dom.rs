@@ -1442,8 +1442,10 @@ fn prune_dom(
                     detach_self = true;
                 }
 
-                if !detach_self
-                    && tag == "input"
+                // Evaluate parent-detaching rules even when the trigger node itself is
+                // already marked `detach_self` (e.g. a CSS-only popup menu whose checkbox
+                // has `style="display:none"`, `hidden`, `sr-only`, or `aria-hidden="true"`).
+                if tag == "input"
                     && el
                         .attr("type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
@@ -1461,9 +1463,10 @@ fn prune_dom(
                     }
                 }
 
-                if !detach_self && tag == "a" && el.attr("href").is_some() {
-                    if is_heading_permalink_anchor(node)
-                        || matches!(extract_cf_email(el), Some(CfEmailDecoded::ShareQuery))
+                if tag == "a" && el.attr("href").is_some() {
+                    if !detach_self
+                        && (is_heading_permalink_anchor(node)
+                            || matches!(extract_cf_email(el), Some(CfEmailDecoded::ShareQuery)))
                     {
                         detach_self = true;
                     } else if let Some(skip_target) = standalone_skip_link_detach_target(node) {

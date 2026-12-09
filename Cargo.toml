@@ -64,7 +64,6 @@ debug = 0
 lto = "fat"
 codegen-units = 1
 opt-level = "s"
-panic = "abort"
 strip = "symbols"
 
 [profile.release.package.ring]

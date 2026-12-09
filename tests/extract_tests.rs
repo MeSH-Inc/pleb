@@ -6239,3 +6239,73 @@ fn deeply_nested_html_and_pathological_markdown_complete_without_stack_overflow_
         started.elapsed()
     );
 }
+
+#[test]
+fn hidden_checkbox_popup_menus_prune_container_and_table_block_children_stay_separated() {
+    let url = Url::parse("https://example.com/page").unwrap();
+    let opts = ExtractOptions::default();
+
+    // 1. CSS-only popup menus whose checkbox itself is hidden must still prune the menu wrapper.
+    for checkbox_attrs in [
+        r#"style="display:none""#,
+        r#"hidden"#,
+        r#"class="sr-only""#,
+        r#"aria-hidden="true""#,
+    ] {
+        let html = format!(
+            r#"<html><body><main><h1>Article</h1><p>Primary body prose survives.</p>
+            <div class="menu">
+                <input type="checkbox" aria-haspopup="true" {checkbox_attrs}>
+                <label>Menu</label>
+                <ul><li><a href="/a">PopupLinkA</a></li></ul>
+            </div></main></body></html>"#
+        );
+        let doc = extract_document(&html, &url, Some("text/html"), &opts).unwrap();
+        assert!(
+            doc.content.contains("Primary body prose survives."),
+            "missing prose for {checkbox_attrs}: {}",
+            doc.content
+        );
+        assert!(
+            !doc.content.contains("PopupLinkA"),
+            "hidden checkbox popup menu leaked for {checkbox_attrs}: {}",
+            doc.content
+        );
+    }
+
+    // 2. Adjacent block children inside table cells, captions, layout tables, and LaTeXML notes
+    // must keep block/space separation rather than gluing words together.
+    let html = r#"<html><body><main>
+        <table>
+            <caption><div>CapAlpha</div><div>CapBeta</div></caption>
+            <thead><tr><th>Key</th><th>Values</th></tr></thead>
+            <tbody><tr><td>k1</td><td><div>AlphaCell</div><div>BetaCell</div></td></tr></tbody>
+        </table>
+        <p>Theorem<span class="ltx_note"><span class="ltx_note_mark">1</span><span class="ltx_note_content"><span class="ltx_note_mark">1</span><div>NotePartOne</div><div>NotePartTwo</div></span></span>.</p>
+    </main></body></html>"#;
+    let doc = extract_document(html, &url, Some("text/html"), &opts).unwrap();
+    assert!(
+        doc.content.contains("| k1 | AlphaCell BetaCell |"),
+        "adjacent block children in <td> were glued together:\n{}",
+        doc.content
+    );
+    assert!(
+        !doc.content.contains("AlphaCellBetaCell"),
+        "unexpected glued cell text:\n{}",
+        doc.content
+    );
+    assert!(
+        doc.content.contains("CapAlpha")
+            && doc.content.contains("CapBeta")
+            && !doc.content.contains("CapAlphaCapBeta"),
+        "adjacent block children in <caption> were glued together:\n{}",
+        doc.content
+    );
+    assert!(
+        doc.content.contains("NotePartOne")
+            && doc.content.contains("NotePartTwo")
+            && !doc.content.contains("NotePartOneNotePartTwo"),
+        "adjacent block children in ltx_note were glued together:\n{}",
+        doc.content
+    );
+}

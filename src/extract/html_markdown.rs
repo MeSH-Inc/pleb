@@ -128,13 +128,44 @@ fn render_subtree(
     opts: MarkdownRenderOptions<'_>,
     seen_hrefs: &mut HashSet<String>,
 ) -> String {
-    let mut frames = vec![Frame::new(FrameKind::Root, true, false)];
-    let mut work: Vec<Step<'_>> = vec![Step::Enter {
+    let work = vec![Step::Enter {
         node: root,
         in_interactive,
         in_math_only,
         ordered_li_prefix: None,
     }];
+    render_steps(work, hooks, opts, seen_hrefs)
+}
+
+fn render_children<'a>(
+    children: impl DoubleEndedIterator<Item = NodeRef<'a, Node>>,
+    in_interactive: bool,
+    hooks: PrunedHooks<'_>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> String {
+    let work: Vec<Step<'a>> = children
+        .rev()
+        .map(|node| Step::Enter {
+            node,
+            in_interactive,
+            in_math_only: false,
+            ordered_li_prefix: None,
+        })
+        .collect();
+    if work.is_empty() {
+        return String::new();
+    }
+    render_steps(work, hooks, opts, seen_hrefs)
+}
+
+fn render_steps<'a>(
+    mut work: Vec<Step<'a>>,
+    hooks: PrunedHooks<'_>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> String {
+    let mut frames = vec![Frame::new(FrameKind::Root, true, false)];
 
     while let Some(step) = work.pop() {
         match step {
@@ -367,18 +398,20 @@ fn handle_element<'a>(
     // Pruned-DOM LaTeXML footnotes (`ltx_note`).
     if has_class_token(el, "ltx_note") {
         if let Some((mark, content)) = find_ltx_note_parts(node) {
-            let mut body = String::new();
-            for child in content.children() {
-                if let Node::Element(cel) = child.value() {
-                    if has_class_token(cel, "ltx_note_mark")
-                        || has_class_token(cel, "ltx_note_type")
-                    {
-                        continue;
-                    }
-                }
-                let piece = render_subtree(child, in_interactive, false, hooks, opts, seen_hrefs);
-                append_normalized(&mut body, &piece, false);
-            }
+            let body = render_children(
+                content.children().filter(|child| {
+                    !matches!(
+                        child.value(),
+                        Node::Element(cel)
+                            if has_class_token(cel, "ltx_note_mark")
+                                || has_class_token(cel, "ltx_note_type")
+                    )
+                }),
+                in_interactive,
+                hooks,
+                opts,
+                seen_hrefs,
+            );
             let trimmed = body.trim();
             if !trimmed.is_empty() {
                 let top = frames.last_mut().expect("active frame");
@@ -991,12 +1024,8 @@ fn render_unwrapped_layout_table(
                 )
             }
             "td" => {
-                let mut inner = String::new();
-                for cell_child in child.children() {
-                    let piece =
-                        render_subtree(cell_child, in_interactive, false, hooks, opts, seen_hrefs);
-                    append_normalized(&mut inner, &piece, false);
-                }
+                let inner =
+                    render_children(child.children(), in_interactive, hooks, opts, seen_hrefs);
                 let trimmed = inner.trim();
                 if !trimmed.is_empty() {
                     push_block_output(frames, &format!("\n\n{trimmed}\n\n"));
@@ -1129,11 +1158,13 @@ fn render_markdown_table<'a>(
         flush_active(&mut col, &mut active_rowspans, &mut out_row);
         for cell in &raw_row.cells {
             flush_active(&mut col, &mut active_rowspans, &mut out_row);
-            let mut cell_md = String::new();
-            for ch in cell.node.children() {
-                let piece = render_subtree(ch, in_interactive, false, hooks, opts, seen_hrefs);
-                append_normalized(&mut cell_md, &piece, false);
-            }
+            let cell_md = render_children(
+                cell.node.children(),
+                in_interactive,
+                hooks,
+                opts,
+                seen_hrefs,
+            );
             let normalized_cell = normalize_table_cell(&cell_md);
             let bold_row_hdr = normalized_header_table && cell.is_th && !row0_col_header;
             for offset in 0..cell.colspan {
@@ -1163,11 +1194,7 @@ fn render_markdown_table<'a>(
 
     let mut out = String::from("\n\n");
     if let Some(cap) = caption_node {
-        let mut cap_md = String::new();
-        for ch in cap.children() {
-            let piece = render_subtree(ch, in_interactive, false, hooks, opts, seen_hrefs);
-            append_normalized(&mut cap_md, &piece, false);
-        }
+        let cap_md = render_children(cap.children(), in_interactive, hooks, opts, seen_hrefs);
         let cap_trimmed = trim_doc_ws(&cap_md);
         if !cap_trimmed.is_empty() {
             if normalized_header_table {

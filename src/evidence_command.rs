@@ -164,8 +164,14 @@ pub async fn run(
                     "public requests cannot run when an explicit proxy is configured",
                 ));
             }
-            let context = RuntimeContext::new(config)
-                .map_err(|error| CliError::runtime("runtime_error", error))?;
+            // Public capture uses isolated anonymous HTTP and never contends for
+            // the daemon's Cronet data directory, so allow it even when a daemon
+            // owns `state_dir`.
+            let context = RuntimeContext::new(RuntimeConfig {
+                use_daemon: true,
+                ..config
+            })
+            .map_err(|error| CliError::runtime("runtime_error", error))?;
             let result = capture_public_snapshot(
                 &context,
                 &args.collection,

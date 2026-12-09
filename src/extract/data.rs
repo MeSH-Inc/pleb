@@ -1241,6 +1241,7 @@ fn project_delimited(
     } else {
         b','
     };
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let mut scanner = DelimitedScanner::new(body, delim);
     let mut scratch = String::new();
     let mut cell_truncated = false;
@@ -1496,6 +1497,14 @@ mod tests {
         let tsv_doc = extract_structured_data(tsv, DataFormat::Tsv, &ExtractOptions::default());
         assert!(tsv_doc.content.contains("- Format: TSV"));
         assert!(tsv_doc.content.contains("| alpha | tab here |"));
+
+        let bom_doc = extract_structured_data(
+            "\u{feff}a,b\n1,2\n",
+            DataFormat::Csv,
+            &ExtractOptions::default(),
+        );
+        assert!(bom_doc.content.contains("| a | b |"));
+        assert!(!bom_doc.content.contains('\u{feff}'));
 
         let empty_doc =
             extract_structured_data("\r\n\n", DataFormat::Csv, &ExtractOptions::default());

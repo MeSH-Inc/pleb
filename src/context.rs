@@ -371,8 +371,21 @@ impl RuntimeContext {
     /// Name of the primary transport that `client()` uses without triggering
     /// lazy Cronet/reqwest initialization.
     pub fn primary_transport_name(&self) -> &'static str {
+        if let Ok(guard) = self.client.try_lock() {
+            if let Some(ref client) = *guard {
+                return client.transport_name();
+            }
+        }
         #[cfg(feature = "cronet")]
         {
+            let has_explicit_proxy = self
+                .config
+                .proxy
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+            if (!self.config.use_daemon || self.is_authenticated()) && has_explicit_proxy {
+                return "reqwest";
+            }
             "cronet"
         }
         #[cfg(not(feature = "cronet"))]

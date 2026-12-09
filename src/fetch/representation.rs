@@ -135,31 +135,25 @@ async fn acquire_public_representation_for_evidence_inner(
         .then(|| crate::policy::resolve_raw_source_candidate(&effective))
         .flatten();
     super::acquire::validate_capture_url(&requested, options.public_only)?;
-    // Public transport uses an isolated, DNS-pinned client for every hop.
-    // The permitted localhost test egress also needs a fresh, cookieless client.
-    let shared_client;
-    let local_client;
-    let client: &crate::transport::TransportClient = if options.public_only {
-        shared_client = ctx.client().map_err(FetchError::Transport)?;
-        &shared_client
-    } else {
-        local_client =
-            crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
-        &local_client
-    };
+    // Public transport uses an isolated, DNS-pinned client for every hop, and
+    // permitted localhost test egress also needs a fresh, cookieless client.
+    // Never touch `ctx.client()` so capture never starts a persistent Cronet
+    // engine or contends with a running daemon.
+    let client =
+        crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
     let mode = AcquisitionMode::PublicEvidenceCapture {
-        robots_client: client,
+        robots_client: &client,
     };
     if effective != requested || raw_source.is_some() {
-        check_capture_robots(ctx, client, &requested, options.public_only).await?;
+        check_capture_robots(ctx, &client, &requested, options.public_only).await?;
     }
     if effective != requested && raw_source.is_some() {
-        check_capture_robots(ctx, client, &effective, options.public_only).await?;
+        check_capture_robots(ctx, &client, &effective, options.public_only).await?;
     }
     let representation = if let Some(raw) = raw_source {
         acquire_raw_source(
             ctx,
-            Some(client),
+            Some(&client),
             request.url(),
             &effective,
             &raw,
@@ -176,7 +170,7 @@ async fn acquire_public_representation_for_evidence_inner(
         None => {
             acquire_page(
                 ctx,
-                Some(client),
+                Some(&client),
                 &effective,
                 RenderMode::Cronet,
                 options.source,
