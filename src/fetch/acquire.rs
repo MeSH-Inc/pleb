@@ -1098,7 +1098,10 @@ async fn fetch_validated_mirror(
     if resp.status != 200 || !mime_ok || binary_or_html {
         return Ok(None);
     }
-    if resp.text().trim().is_empty() {
+    if extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
+        .trim()
+        .is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(MarkdownMirror {
@@ -1449,9 +1452,9 @@ pub(super) async fn acquire_page(
         diagnostics,
         cache_evidence,
         is_html,
+        is_structured_data,
         raw_body,
         fresh_digest,
-        body,
         mut parsed_html,
     ) = {
         const MAX_META_REFRESH_HOPS: usize = 3;
@@ -1894,84 +1897,84 @@ pub(super) async fn acquire_page(
                     extract::extract_mime(content_type.as_deref()).as_deref(),
                 )
                 .is_some();
-            let body = if is_structured_data {
-                let prefix_len = resp.body.len().min(64 * 1024);
-                extract::decode_text_bytes(&resp.body[..prefix_len], content_type.as_deref())
-            } else {
-                resp.text()
-            };
             let raw_body = resp.body;
             let mut parsed_html = None;
-            if status == 200
-                && is_html
-                && hop < MAX_META_REFRESH_HOPS
-                && extract::dom::may_contain_meta_refresh(&body)
-            {
-                let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
-                let refresh_target = match parsed_html
-                    .get_or_insert_with(|| ParsedHtml::parse(&body))
-                    .inspect_meta_refresh(&page_url)
-                {
-                    Some(Ok(url)) => Some(url),
-                    Some(Err(())) => {
-                        return Err(FetchError::InvalidUrl(
-                            "meta-refresh redirect URL must not contain userinfo credentials"
-                                .to_string(),
-                        ));
-                    }
-                    None => None,
-                };
-                if let Some(next_url) = refresh_target {
-                    if public_only && ensure_public_only_url(&next_url).is_err() {
-                        return Err(FetchError::Transport(anyhow::Error::new(
-                            crate::transport::TransportError::new(
-                                TransportErrorKind::RedirectBlocked,
-                                "blocked non-public meta-refresh redirect",
-                            ),
-                        )));
-                    }
-                    if let Some(auth_origin) = authorized_origin {
-                        if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
+            if status == 200 && is_html && hop < MAX_META_REFRESH_HOPS {
+                let body = extract::decode_text_bytes_cow(&raw_body, content_type.as_deref());
+                if extract::dom::may_contain_meta_refresh(&body) {
+                    let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+                    let refresh_target = match parsed_html
+                        .get_or_insert_with(|| ParsedHtml::parse(&body))
+                        .inspect_meta_refresh(&page_url)
+                    {
+                        Some(Ok(url)) => Some(url),
+                        Some(Err(())) => {
+                            return Err(FetchError::InvalidUrl(
+                                "meta-refresh redirect URL must not contain userinfo credentials"
+                                    .to_string(),
+                            ));
+                        }
+                        None => None,
+                    };
+                    if let Some(next_url) = refresh_target {
+                        if public_only && ensure_public_only_url(&next_url).is_err() {
                             return Err(FetchError::Transport(anyhow::Error::new(
                                 crate::transport::TransportError::new(
                                     TransportErrorKind::RedirectBlocked,
-                                    "blocked https-to-http meta-refresh downgrade",
+                                    "blocked non-public meta-refresh redirect",
                                 ),
                             )));
                         }
-                        if CanonicalOrigin::from_url(&next_url).ok().as_ref() != Some(auth_origin) {
-                            break (
-                                status,
-                                final_url,
-                                content_type,
-                                link_header,
-                                diagnostics,
-                                cache_evidence,
-                                is_html,
-                                raw_body,
-                                fresh_digest,
-                                body,
-                                parsed_html,
-                            );
+                        if let Some(auth_origin) = authorized_origin {
+                            if auth_origin.scheme() == "https" && next_url.scheme() != "https" {
+                                return Err(FetchError::Transport(anyhow::Error::new(
+                                    crate::transport::TransportError::new(
+                                        TransportErrorKind::RedirectBlocked,
+                                        "blocked https-to-http meta-refresh downgrade",
+                                    ),
+                                )));
+                            }
+                            if CanonicalOrigin::from_url(&next_url).ok().as_ref()
+                                != Some(auth_origin)
+                            {
+                                drop(body);
+                                break (
+                                    status,
+                                    final_url,
+                                    content_type,
+                                    link_header,
+                                    diagnostics,
+                                    cache_evidence,
+                                    is_html,
+                                    is_structured_data,
+                                    raw_body,
+                                    fresh_digest,
+                                    parsed_html,
+                                );
+                            }
                         }
-                    }
-                    let next_str = next_url.to_string();
-                    if visited_refresh.insert(next_str.clone()) {
-                        if !evidence_capture
-                            && respect_robots
-                            && !ctx
-                                .robots
-                                .is_allowed_with_policy(ctx.robots_client(), &next_str, public_only)
-                                .await
-                        {
-                            return Err(FetchError::RobotsDisallowed {
-                                host: next_url.host_str().unwrap_or(host).to_string(),
-                                url: next_str,
-                            });
+                        let next_str = next_url.to_string();
+                        if visited_refresh.insert(next_str.clone()) {
+                            if !evidence_capture
+                                && respect_robots
+                                && !ctx
+                                    .robots
+                                    .is_allowed_with_policy(
+                                        ctx.robots_client(),
+                                        &next_str,
+                                        public_only,
+                                    )
+                                    .await
+                            {
+                                return Err(FetchError::RobotsDisallowed {
+                                    host: next_url.host_str().unwrap_or(host).to_string(),
+                                    url: next_str,
+                                });
+                            }
+                            current_url = next_str;
+                            hop += 1;
+                            continue;
                         }
-                        current_url = next_str;
-                        hop += 1;
-                        continue;
                     }
                 }
             }
@@ -1984,12 +1987,18 @@ pub(super) async fn acquire_page(
                 diagnostics,
                 cache_evidence,
                 is_html,
+                is_structured_data,
                 raw_body,
                 fresh_digest,
-                body,
                 parsed_html,
             );
         }
+    };
+    let body = if is_structured_data {
+        let prefix_len = raw_body.len().min(64 * 1024);
+        extract::decode_text_bytes_cow(&raw_body[..prefix_len], content_type.as_deref())
+    } else {
+        extract::decode_text_bytes_cow(&raw_body, content_type.as_deref())
     };
     let classification = classify_response_with_headers(
         status,

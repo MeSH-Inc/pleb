@@ -40,6 +40,8 @@ const WINDOWS_1252_80_9F: [char; 32] = [
 
 const META_SNIFF_LIMIT: usize = 2048;
 
+use std::borrow::Cow;
+
 /// Decode raw HTTP response bytes using BOMs, declared UTF-16, the UTF-8
 /// fast path, or a charset from `Content-Type` or the first 2048 bytes of HTML.
 ///
@@ -47,14 +49,19 @@ const META_SNIFF_LIMIT: usize = 2048;
 /// `windows-1252` are decoded with the Windows-1252 table. Unknown encodings fall
 /// back to lossy UTF-8 decoding.
 pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
+    decode_text_bytes_cow(body, content_type).into_owned()
+}
+
+/// Zero-copy variant of [`decode_text_bytes`] that borrows `body` when it is valid UTF-8.
+pub fn decode_text_bytes_cow<'a>(body: &'a [u8], content_type: Option<&str>) -> Cow<'a, str> {
     if let Some(rest) = body.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
+        return String::from_utf8_lossy(rest);
     }
     if let Some(rest) = body.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, u16::from_le_bytes);
+        return Cow::Owned(decode_utf16(rest, u16::from_le_bytes));
     }
     if let Some(rest) = body.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, u16::from_be_bytes);
+        return Cow::Owned(decode_utf16(rest, u16::from_be_bytes));
     }
 
     let declared = extract_charset_from_content_type(content_type);
@@ -64,7 +71,7 @@ pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
         Some("utf-16" | "utf-16le" | "utf-16be")
     ) {
         if let Ok(s) = std::str::from_utf8(body) {
-            return s.to_string();
+            return Cow::Borrowed(s);
         }
     }
 
@@ -74,10 +81,10 @@ pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
         Some(
             "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso_8859-1" | "latin1"
             | "latin-1" | "l1" | "us-ascii" | "ascii" | "ansi_x3.4-1968",
-        ) => decode_windows_1252(body),
-        Some("utf-16" | "utf-16le") => decode_utf16(body, u16::from_le_bytes),
-        Some("utf-16be") => decode_utf16(body, u16::from_be_bytes),
-        _ => String::from_utf8_lossy(body).into_owned(),
+        ) => Cow::Owned(decode_windows_1252(body)),
+        Some("utf-16" | "utf-16le") => Cow::Owned(decode_utf16(body, u16::from_le_bytes)),
+        Some("utf-16be") => Cow::Owned(decode_utf16(body, u16::from_be_bytes)),
+        _ => String::from_utf8_lossy(body),
     }
 }
 

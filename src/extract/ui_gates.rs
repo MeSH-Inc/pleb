@@ -1570,8 +1570,7 @@ fn analyze_tree<'a>(
                         child_in_visible,
                         saved_heading_state,
                     }));
-                    let children: Vec<_> = node.children().collect();
-                    for child in children.into_iter().rev() {
+                    for child in node.children().rev() {
                         stack.push(Step::Enter {
                             node: child,
                             ctx: child_ctx,
@@ -1580,8 +1579,7 @@ fn analyze_tree<'a>(
                     }
                 }
                 _ => {
-                    let children: Vec<_> = node.children().collect();
-                    for child in children.into_iter().rev() {
+                    for child in node.children().rev() {
                         stack.push(Step::Enter {
                             node: child,
                             ctx,

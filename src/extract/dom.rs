@@ -30,6 +30,7 @@ pub struct NodeMetrics {
     pub heading_count: usize,
     pub form_count: usize,
     pub has_landmark: bool,
+    pub has_h1: bool,
 }
 
 const BOILERPLATE_ATTR_PATTERNS: &[&str] = &[
@@ -587,7 +588,13 @@ impl ParsedHtml {
         let mut plan = plan_disclosures_and_gates(&self.doc, mode, reveal, format);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
         let mut math_only_nodes = HashSet::new();
-        let metrics = prune_dom(&mut self.doc, mode, &rescued_ids, &mut math_only_nodes);
+        let metrics = prune_dom(
+            &mut self.doc,
+            mode,
+            &rescued_ids,
+            &mut math_only_nodes,
+            plan.baseline_root_id,
+        );
 
         let root_id = if let Some(baseline_root) = plan.baseline_root_id {
             if self.doc.tree.get(baseline_root).is_some() {
@@ -1074,6 +1081,7 @@ impl NodeMetrics {
         self.heading_count += child.heading_count;
         self.form_count += child.form_count;
         self.has_landmark |= child.has_landmark;
+        self.has_h1 |= child.has_h1;
     }
 }
 
@@ -1186,6 +1194,7 @@ fn walk_node_metrics(
                             heading_count: usize::from(is_heading_tag(tag)),
                             form_count: usize::from(tag == "form"),
                             has_landmark: is_protected_container(el),
+                            has_h1: tag == "h1",
                             ..Default::default()
                         };
                         let acc_idx = accumulators.len();
@@ -1195,8 +1204,7 @@ fn walk_node_metrics(
                             acc_idx,
                             parent_acc_idx,
                         });
-                        let children: Vec<_> = node.children().collect();
-                        for child in children.into_iter().rev() {
+                        for child in node.children().rev() {
                             stack.push(Step::Enter {
                                 node: child,
                                 in_link: child_in_link,
@@ -1207,8 +1215,7 @@ fn walk_node_metrics(
                         }
                     }
                     _ => {
-                        let children: Vec<_> = node.children().collect();
-                        for child in children.into_iter().rev() {
+                        for child in node.children().rev() {
                             stack.push(Step::Enter {
                                 node: child,
                                 in_link,
@@ -1231,6 +1238,7 @@ fn prune_dom(
     mode: ExtractionScope,
     rescued_ids: &HashSet<NodeId>,
     math_only_nodes: &mut HashSet<NodeId>,
+    baseline_root_id: Option<NodeId>,
 ) -> HashMap<NodeId, NodeMetrics> {
     let mut to_detach: Vec<NodeId> = Vec::new();
 
@@ -1293,9 +1301,7 @@ fn prune_dom(
             if rescued_ids.contains(&el.id()) {
                 continue;
             }
-            let has_sr = val
-                .attr("class")
-                .is_some_and(|c| has_sr_only_class(&c.to_ascii_lowercase()));
+            let has_sr = val.attr("class").is_some_and(has_sr_only_class);
             if has_sr {
                 if is_math_container(val) && find_tex_annotation(*el).is_some() {
                     math_only_nodes.insert(el.id());
@@ -1305,9 +1311,7 @@ fn prune_dom(
                 continue;
             }
             let has_bp_pattern = has_boilerplate_pattern_attr(val.attr("id"), val.attr("class"));
-            let has_disc_hidden = val
-                .attr("class")
-                .is_some_and(|c| has_disclosure_hidden_class(&c.to_ascii_lowercase()));
+            let has_disc_hidden = val.attr("class").is_some_and(has_disclosure_hidden_class);
             let is_collapsed_panel = !collapsed_ids.is_empty()
                 && val.attr("id").is_some_and(|id| collapsed_ids.contains(id))
                 && !el
@@ -1449,19 +1453,27 @@ fn prune_dom(
 
     detach_nodes(doc, to_detach);
 
+    // Full scope never runs link-density pruning or metric-based root selection.
+    if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
+        return HashMap::new();
+    }
+
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
     let (mut metrics, _) = collect_doc_metrics(doc, None);
 
-    if matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
-        let mut density_detach = Vec::new();
-        if let Some(root) = doc.tree.get(doc.root_element().id()) {
-            collect_link_density_prune_ids(root, false, false, &metrics, &mut density_detach);
-            if mode == ExtractionScope::Article {
-                collect_article_recirculation_prune_ids(root, &metrics, &mut density_detach);
-            }
+    let mut density_detach = Vec::new();
+    if let Some(root) = doc.tree.get(doc.root_element().id()) {
+        collect_link_density_prune_ids(root, false, false, &metrics, &mut density_detach);
+        if mode == ExtractionScope::Article {
+            collect_article_recirculation_prune_ids(root, &metrics, &mut density_detach);
         }
-        if !density_detach.is_empty() {
-            detach_nodes(doc, density_detach);
+    }
+    if !density_detach.is_empty() {
+        detach_nodes(doc, density_detach);
+        // Only Article mode without a surviving baseline root consumes post-prune metrics.
+        if mode == ExtractionScope::Article
+            && baseline_root_id.is_none_or(|id| doc.tree.get(id).is_none())
+        {
             metrics = collect_doc_metrics(doc, None).0;
         }
     }
@@ -1489,8 +1501,7 @@ fn collect_link_density_prune_ids(
     let mut stack = vec![(root, in_protected, in_header)];
     while let Some((node, in_protected, in_header)) = stack.pop() {
         let Node::Element(el) = node.value() else {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push((child, in_protected, in_header));
             }
             continue;
@@ -1517,8 +1528,7 @@ fn collect_link_density_prune_ids(
             }
         }
 
-        let children: Vec<_> = node.children().collect();
-        for child in children.into_iter().rev() {
+        for child in node.children().rev() {
             stack.push((child, now_protected, now_header));
         }
     }
@@ -1691,17 +1701,17 @@ fn collect_article_recirculation_prune_ids(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let Node::Element(el) = node.value() else {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(child);
             }
             continue;
         };
 
         let tag = el.name();
-        if matches!(tag, "div" | "section" | "aside" | "ul") && !has_h1_descendant(node) {
+        if matches!(tag, "div" | "section" | "aside" | "ul") {
             if let Some(m) = metrics.get(&node.id()) {
-                if m.code_bytes == 0
+                if !m.has_h1
+                    && m.code_bytes == 0
                     && (has_recirculation_attr(el.attr("id"), el.attr("class"))
                         || leading_recirculation_heading(node))
                 {
@@ -1719,8 +1729,7 @@ fn collect_article_recirculation_prune_ids(
             }
         }
 
-        let children: Vec<_> = node.children().collect();
-        for child in children.into_iter().rev() {
+        for child in node.children().rev() {
             stack.push(child);
         }
     }
@@ -1730,13 +1739,17 @@ pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> Elemen
     if is_inert_tag(el.name())
         || (el.name() == "dialog" && el.attr("open").is_none())
         || el.attr("inert").is_some()
-        || el
-            .attr("style")
-            .is_some_and(|s| classify_inline_style(s) == ElementVisibility::HardExcluded)
-        || el
-            .attr("class")
-            .is_some_and(|c| has_sr_only_class(&c.to_ascii_lowercase()))
     {
+        return ElementVisibility::HardExcluded;
+    }
+
+    let style_vis = el.attr("style").map(classify_inline_style);
+    if style_vis == Some(ElementVisibility::HardExcluded) {
+        return ElementVisibility::HardExcluded;
+    }
+
+    let class_attr = el.attr("class");
+    if class_attr.is_some_and(has_sr_only_class) {
         return ElementVisibility::HardExcluded;
     }
 
@@ -1744,12 +1757,8 @@ pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> Elemen
         || el
             .attr("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        || el.attr("style").is_some_and(|s| {
-            classify_inline_style(s) == ElementVisibility::StructuralDisclosureHidden
-        })
-        || el
-            .attr("class")
-            .is_some_and(|c| has_disclosure_hidden_class(&c.to_ascii_lowercase()))
+        || style_vis == Some(ElementVisibility::StructuralDisclosureHidden)
+        || class_attr.is_some_and(has_disclosure_hidden_class)
     {
         return ElementVisibility::StructuralDisclosureHidden;
     }
@@ -1915,14 +1924,12 @@ fn walk_bounded_visible_text(
                 if classify_element_visibility(el) != ElementVisibility::Visible {
                     continue;
                 }
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
+                for child in node.children().rev() {
                     stack.push(child);
                 }
             }
             _ => {
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
+                for child in node.children().rev() {
                     stack.push(child);
                 }
             }
@@ -2104,30 +2111,45 @@ pub(crate) fn has_boilerplate_pattern_attr(id: Option<&str>, class: Option<&str>
         || class.is_some_and(|v| has_boilerplate_pattern(&v.to_ascii_lowercase()))
 }
 
-pub(crate) fn has_sr_only_class(lower: &str) -> bool {
-    lower
-        .split_whitespace()
-        .any(|t| matches!(t, "sr-only" | "visually-hidden" | "screen-reader-text"))
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-pub(crate) fn has_disclosure_hidden_class(lower: &str) -> bool {
-    let has_tok = |target: &str| lower.split_whitespace().any(|t| t == target);
-    let has_prefix = |prefixes: &[&str]| {
-        lower
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+pub(crate) fn has_sr_only_class(class_attr: &str) -> bool {
+    class_attr.split_whitespace().any(|t| {
+        t.eq_ignore_ascii_case("sr-only")
+            || t.eq_ignore_ascii_case("visually-hidden")
+            || t.eq_ignore_ascii_case("screen-reader-text")
+    })
+}
+
+pub(crate) fn has_disclosure_hidden_class(class_attr: &str) -> bool {
+    let has_tok = |target: &str| {
+        class_attr
             .split_whitespace()
-            .any(|t| prefixes.iter().any(|p| t.starts_with(p)))
+            .any(|t| t.eq_ignore_ascii_case(target))
+    };
+    let has_prefix = |prefixes: &[&str]| {
+        class_attr
+            .split_whitespace()
+            .any(|t| prefixes.iter().any(|p| starts_with_ascii_ci(t, p)))
     };
     (has_tok("hidden") && !has_prefix(&["xs:", "sm:", "md:", "lg:", "xl:", "2xl:"]))
         || (has_tok("d-none") && !has_prefix(&["d-sm-", "d-md-", "d-lg-", "d-xl-", "d-xxl-"]))
         || (has_tok("tab-pane") && !has_tok("active") && !has_tok("show"))
         || (has_tok("is-hidden")
-            && !lower.split_whitespace().any(|t| {
+            && !class_attr.split_whitespace().any(|t| {
                 ["is-block-", "is-flex-", "is-inline-"]
                     .iter()
-                    .any(|p| t.starts_with(p))
+                    .any(|p| starts_with_ascii_ci(t, p))
                     && ["-tablet", "-desktop", "-widescreen", "-fullhd"]
                         .iter()
-                        .any(|s| t.ends_with(s))
+                        .any(|s| ends_with_ascii_ci(t, s))
             }))
 }
 
@@ -2282,6 +2304,22 @@ pub(super) fn for_each_ordered_child<'a>(
         }
     } else {
         for child in node.children() {
+            f(child);
+        }
+    }
+}
+
+pub(super) fn for_each_ordered_child_rev<'a>(
+    node: NodeRef<'a, Node>,
+    tag: &str,
+    mut f: impl FnMut(NodeRef<'a, Node>),
+) {
+    if let Some(ordered) = summary_heading_reordered_children(node, tag) {
+        for child in ordered.into_iter().rev() {
+            f(child);
+        }
+    } else {
+        for child in node.children().rev() {
             f(child);
         }
     }
@@ -3791,8 +3829,7 @@ pub(crate) fn collect_raw_text(root: NodeRef<'_, Node>, out: &mut String) {
             Node::Text(text) => out.push_str(text),
             Node::Element(el) if is_inert_tag(el.name()) => {}
             _ => {
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
+                for child in node.children().rev() {
                     stack.push(child);
                 }
             }
@@ -3880,8 +3917,7 @@ fn collect_pre_code_inner(
                                 out.push('\n');
                             }
                             stack.push(Step::EndLine(out.len()));
-                            let children: Vec<_> = node.children().collect();
-                            for child in children.into_iter().rev() {
+                            for child in node.children().rev() {
                                 stack.push(Step::Enter {
                                     node: child,
                                     in_line: true,
@@ -3892,8 +3928,7 @@ fn collect_pre_code_inner(
                     }
                     _ => {}
                 }
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
+                for child in node.children().rev() {
                     stack.push(Step::Enter {
                         node: child,
                         in_line,
@@ -3966,8 +4001,7 @@ fn collect_plain_text(
                 }
                 _ => {}
             }
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
                     in_interactive,
@@ -3978,8 +4012,7 @@ fn collect_plain_text(
         }
 
         if math_only_nodes.contains(&node.id()) {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
                     in_interactive,
@@ -4147,19 +4180,16 @@ fn collect_plain_text(
                 }
 
                 let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-                let mut ordered = Vec::new();
-                for_each_ordered_child(node, tag, |child| ordered.push(child));
-                for child in ordered.into_iter().rev() {
+                for_each_ordered_child_rev(node, tag, |child| {
                     stack.push(Step::Enter {
                         node: child,
                         in_interactive: child_interactive,
                         in_math_only: false,
                     });
-                }
+                });
             }
             _ => {
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
+                for child in node.children().rev() {
                     stack.push(Step::Enter {
                         node: child,
                         in_interactive,

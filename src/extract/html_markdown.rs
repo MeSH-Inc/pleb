@@ -8,12 +8,12 @@ use url::Url;
 use super::dom::{
     article_reply_depth, collapsed_node_text, collect_pre_code_text, extract_cell_svg_label,
     extract_cf_email, extract_eqno_tag_inner, extract_svg_diagram_summary, find_code_lang,
-    find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, has_class_token,
-    hn_comment_depth, is_cf_email_placeholder, is_css_breadcrumb_container, is_display_math,
-    is_inert_tag, is_nested_layout_table, is_svg_chrome_ancestor, is_valid_eqno_inner,
-    parse_table_span_attr, resolve_img_src, resolve_picture_image, should_emit_rescued_heading,
-    subtree_has_table_content, try_extract_code_gutter_table, try_extract_equation_layout_table,
-    CfEmailDecoded, RescuedPanelKind, RescuedPanelMeta,
+    find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, for_each_ordered_child_rev,
+    has_class_token, hn_comment_depth, is_cf_email_placeholder, is_css_breadcrumb_container,
+    is_display_math, is_inert_tag, is_nested_layout_table, is_svg_chrome_ancestor,
+    is_valid_eqno_inner, parse_table_span_attr, resolve_img_src, resolve_picture_image,
+    should_emit_rescued_heading, subtree_has_table_content, try_extract_code_gutter_table,
+    try_extract_equation_layout_table, CfEmailDecoded, RescuedPanelKind, RescuedPanelMeta,
 };
 use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
@@ -164,8 +164,7 @@ fn render_subtree(
                     continue;
                 }
                 if hooks.is_some_and(|h| h.math_only_nodes.contains(&node.id())) {
-                    let children: Vec<_> = node.children().collect();
-                    for child in children.into_iter().rev() {
+                    for child in node.children().rev() {
                         work.push(Step::Enter {
                             node: child,
                             in_interactive,
@@ -195,8 +194,7 @@ fn render_subtree(
                         );
                     }
                     _ => {
-                        let children: Vec<_> = node.children().collect();
-                        for child in children.into_iter().rev() {
+                        for child in node.children().rev() {
                             work.push(Step::Enter {
                                 node: child,
                                 in_interactive,
@@ -237,8 +235,7 @@ fn handle_math_only_node<'a>(
                 }
                 return;
             }
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 work.push(Step::Enter {
                     node: child,
                     in_interactive,
@@ -248,8 +245,7 @@ fn handle_math_only_node<'a>(
             }
         }
         _ => {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 work.push(Step::Enter {
                     node: child,
                     in_interactive,
@@ -715,28 +711,38 @@ fn push_ordered_children<'a>(
 ) {
     let tag = el.name();
     let separate_breadcrumbs = hooks.is_some() && is_css_breadcrumb_container(el);
+    if !separate_breadcrumbs {
+        for_each_ordered_child_rev(node, tag, |child| {
+            work.push(Step::Enter {
+                node: child,
+                in_interactive: child_interactive,
+                in_math_only: false,
+                ordered_li_prefix: None,
+            });
+        });
+        return;
+    }
+
     let mut child_steps: Vec<Step<'a>> = Vec::new();
     let mut saw_breadcrumb_item = false;
     let mut saw_text_since_breadcrumb_item = false;
 
     for_each_ordered_child(node, tag, |child| {
-        if separate_breadcrumbs {
-            match child.value() {
-                Node::Text(t) if !t.trim().is_empty() => {
-                    saw_text_since_breadcrumb_item = true;
-                }
-                Node::Element(child_el)
-                    if matches!(child_el.name(), "span" | "a" | "li")
-                        && collapsed_node_text(child).is_some() =>
-                {
-                    if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
-                        child_steps.push(Step::Literal(" / "));
-                    }
-                    saw_breadcrumb_item = true;
-                    saw_text_since_breadcrumb_item = false;
-                }
-                _ => {}
+        match child.value() {
+            Node::Text(t) if !t.trim().is_empty() => {
+                saw_text_since_breadcrumb_item = true;
             }
+            Node::Element(child_el)
+                if matches!(child_el.name(), "span" | "a" | "li")
+                    && collapsed_node_text(child).is_some() =>
+            {
+                if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
+                    child_steps.push(Step::Literal(" / "));
+                }
+                saw_breadcrumb_item = true;
+                saw_text_since_breadcrumb_item = false;
+            }
+            _ => {}
         }
         child_steps.push(Step::Enter {
             node: child,

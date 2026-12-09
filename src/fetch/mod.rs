@@ -1448,13 +1448,13 @@ async fn extract_and_finalize_page_with_links(
     }
 
     let extract_url = page.extract_base_url.as_ref().unwrap_or(final_url_parsed);
-    let mut decoded_body_cache: Option<String> = None;
+    let mut decoded_body_cache: Option<std::borrow::Cow<'_, str>> = None;
     let discovered_links_with_titles = if collect_links {
         if representation.strategy == "markdown_mirror" {
             std::mem::take(&mut representation.navigational_links)
         } else if extract::is_html_content_type(representation.content_type.as_deref()) {
             let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes(
+                crate::extract::decode_text_bytes_cow(
                     &representation.raw_bytes,
                     representation.content_type.as_deref(),
                 )
@@ -1470,7 +1470,7 @@ async fn extract_and_finalize_page_with_links(
             )
         {
             let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes(
+                crate::extract::decode_text_bytes_cow(
                     &representation.raw_bytes,
                     representation.content_type.as_deref(),
                 )
@@ -1498,7 +1498,7 @@ async fn extract_and_finalize_page_with_links(
     };
     let mut draft = if page.parsed.is_some() {
         let body_text = decoded_body_cache.unwrap_or_else(|| {
-            crate::extract::decode_text_bytes(
+            crate::extract::decode_text_bytes_cow(
                 &representation.raw_bytes,
                 representation.content_type.as_deref(),
             )

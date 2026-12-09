@@ -276,8 +276,7 @@ fn walk_for_resources(
         };
 
         let Node::Element(el) = node.value() else {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
                     in_figure,
@@ -306,8 +305,7 @@ fn walk_for_resources(
                 }
             }
             stack.push(Step::RestoreHeading(saved_heading));
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
                     in_figure,
@@ -326,8 +324,7 @@ fn walk_for_resources(
             } else {
                 None
             };
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
+            for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
                     in_figure: true,
@@ -382,8 +379,7 @@ fn walk_for_resources(
             maybe_index_anchor(node, el, ctx);
         }
 
-        let children: Vec<_> = node.children().collect();
-        for child in children.into_iter().rev() {
+        for child in node.children().rev() {
             stack.push(Step::Enter {
                 node: child,
                 in_figure,
@@ -394,8 +390,7 @@ fn walk_for_resources(
 }
 
 fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
-    let mut stack: Vec<NodeRef<'_, Node>> = root.children().collect();
-    stack.reverse();
+    let mut stack: Vec<NodeRef<'_, Node>> = root.children().rev().collect();
     while let Some(child) = stack.pop() {
         if let Node::Element(el) = child.value() {
             let tag = el.name();
@@ -418,8 +413,7 @@ fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
                 }
             }
         }
-        let grand_children: Vec<_> = child.children().collect();
-        for gc in grand_children.into_iter().rev() {
+        for gc in child.children().rev() {
             stack.push(gc);
         }
     }

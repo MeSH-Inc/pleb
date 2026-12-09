@@ -486,20 +486,23 @@ fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
 
 fn sanitize_outline_title(raw: &str) -> String {
     let mut out = String::new();
+    let mut char_count = 0usize;
     let mut last_space = false;
     for ch in raw.chars() {
-        if out.chars().count() >= 120 {
+        if char_count >= 120 {
             out.push('…');
             break;
         }
         if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
             if !out.is_empty() && !last_space {
                 out.push(' ');
+                char_count += 1;
                 last_space = true;
             }
         } else {
             last_space = ch == ' ';
             out.push(ch);
+            char_count += 1;
         }
     }
     out.trim().to_string()

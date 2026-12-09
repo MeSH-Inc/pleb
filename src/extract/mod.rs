@@ -18,7 +18,7 @@ pub mod webmcp;
 pub mod youtube;
 
 pub use axtree::format_axtree_from_cdp_json;
-pub use charset::decode_text_bytes;
+pub use charset::{decode_text_bytes, decode_text_bytes_cow};
 pub use dom::ParsedHtml;
 pub use focus::{
     extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
@@ -479,7 +479,7 @@ pub(crate) fn extract_document_bytes_draft(
             return Ok(draft);
         }
     }
-    let decoded = decode_text_bytes(body, content_type);
+    let decoded = decode_text_bytes_cow(body, content_type);
     extract(&decoded)
 }
 
@@ -614,7 +614,7 @@ pub(crate) fn extract_document_core(
 
     let mime = extract_mime(content_type);
     let inner = options.without_projection_or_slice();
-    let mut draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
+    let draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
     } else if feed::is_feed_document(mime.as_deref(), body) {
@@ -633,7 +633,6 @@ pub(crate) fn extract_document_core(
         .into()
     };
 
-    sanitize_extracted_document(&mut draft.document, options);
     Ok(draft)
 }
 

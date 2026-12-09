@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ pub(super) struct OutlineNode {
 
 pub(super) struct ReadOnlyPdf {
     pdf: Pdf,
+    font_cache: RefCell<HashMap<ObjectIdentifier, Arc<FontInfo>>>,
 }
 
 impl ReadOnlyPdf {
@@ -41,7 +43,10 @@ impl ReadOnlyPdf {
         // decryption immediately (`Ok(Decryptor::None)`), whereas any `/Encrypt` dictionary
         // (including empty-password PDFs) returns `LoadPdfError::Decryption`.
         match Pdf::new_with_password(Arc::new(bytes), REJECT_ENCRYPTED_PASSWORD) {
-            Ok(pdf) => Ok(Self { pdf }),
+            Ok(pdf) => Ok(Self {
+                pdf,
+                font_cache: RefCell::new(HashMap::new()),
+            }),
             Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
             Err(LoadPdfError::Invalid) => Err(PdfOpenError::ParseError),
         }
@@ -87,7 +92,8 @@ impl ReadOnlyPdf {
 
     pub(super) fn extract_page(&self, page_idx: usize, markdown: bool) -> Result<String, ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
-        let mut extractor = PageTextExtractor::new(page);
+        let mut font_cache = self.font_cache.borrow_mut();
+        let mut extractor = PageTextExtractor::new(page, &mut font_cache);
         if let Some(stream) = page.page_stream() {
             extractor.run_stream(stream, page.resources(), 0);
         }
@@ -1199,7 +1205,7 @@ struct GraphicsState {
     leading: f32,
     font_size: f32,
     text_rise: f32,
-    current_font: Option<String>,
+    current_font: Option<Arc<FontInfo>>,
 }
 
 impl Default for GraphicsState {
@@ -1227,12 +1233,13 @@ struct Span {
     text: String,
 }
 
-struct PageTextExtractor {
+struct PageTextExtractor<'a> {
     state: GraphicsState,
     state_stack: Vec<GraphicsState>,
     tm: Matrix,
     tlm: Matrix,
-    fonts: HashMap<String, FontInfo>,
+    font_cache: &'a mut HashMap<ObjectIdentifier, Arc<FontInfo>>,
+    inline_fonts: HashMap<String, Arc<FontInfo>>,
     rotation: Rotation,
     crop_x0: f32,
     crop_y0: f32,
@@ -1242,8 +1249,8 @@ struct PageTextExtractor {
     visited_forms: HashSet<ObjectIdentifier>,
 }
 
-impl PageTextExtractor {
-    fn new(page: &Page<'_>) -> Self {
+impl<'a> PageTextExtractor<'a> {
+    fn new(page: &Page<'_>, font_cache: &'a mut HashMap<ObjectIdentifier, Arc<FontInfo>>) -> Self {
         let crop = page.intersected_crop_box();
         let (page_w, page_h) = page.base_dimensions();
         Self {
@@ -1251,7 +1258,8 @@ impl PageTextExtractor {
             state_stack: Vec::new(),
             tm: Matrix::identity(),
             tlm: Matrix::identity(),
-            fonts: HashMap::new(),
+            font_cache,
+            inline_fonts: HashMap::new(),
             rotation: page.rotation(),
             crop_x0: crop.x0 as f32,
             crop_y0: crop.y0 as f32,
@@ -1275,20 +1283,9 @@ impl PageTextExtractor {
 
     fn show_bytes(&mut self, bytes: &[u8]) {
         let (text, width_thousandths, glyphs, spaces, is_bold) =
-            if let Some(fname) = &self.state.current_font {
-                if let Some(font) = self.fonts.get(fname) {
-                    let (t, w, g, sp) = font.decode_and_measure(bytes);
-                    (t, w, g, sp, font.is_bold)
-                } else {
-                    let t: String = bytes
-                        .iter()
-                        .filter(|&&b| (0x20..=0x7E).contains(&b))
-                        .map(|&b| b as char)
-                        .collect();
-                    let g = t.chars().count();
-                    let sp = t.bytes().filter(|&b| b == b' ').count();
-                    (t, g as f32 * 520.0, g, sp, false)
-                }
+            if let Some(font) = &self.state.current_font {
+                let (t, w, g, sp) = font.decode_and_measure(bytes);
+                (t, w, g, sp, font.is_bold)
             } else {
                 let t: String = bytes
                     .iter()
@@ -1375,14 +1372,23 @@ impl PageTextExtractor {
                     self.state.text_rise = ts.0.as_f32();
                 }
                 TypedInstruction::TextFont(tf) => {
-                    let name = tf.0.as_str().to_string();
                     self.state.font_size = tf.1.as_f32();
-                    if !self.fonts.contains_key(&name) {
-                        if let Some(fdict) = resources.get_font(tf.0) {
-                            self.fonts.insert(name.clone(), FontInfo::from_dict(&fdict));
+                    self.state.current_font = resources.get_font(tf.0).map(|fdict| {
+                        if let Some(obj_id) = fdict.obj_id() {
+                            Arc::clone(
+                                self.font_cache
+                                    .entry(obj_id)
+                                    .or_insert_with(|| Arc::new(FontInfo::from_dict(&fdict))),
+                            )
+                        } else if let Some(cached) = self.inline_fonts.get(tf.0.as_str()) {
+                            Arc::clone(cached)
+                        } else {
+                            let info = Arc::new(FontInfo::from_dict(&fdict));
+                            self.inline_fonts
+                                .insert(tf.0.as_str().to_string(), Arc::clone(&info));
+                            info
                         }
-                    }
-                    self.state.current_font = Some(name);
+                    });
                 }
                 TypedInstruction::TextLeading(tl) => {
                     self.state.leading = tl.0.as_f32();
@@ -1474,10 +1480,9 @@ impl PageTextExtractor {
                                         self.state.ctm = fm.mul(self.state.ctm);
                                     }
                                 }
-                                let saved_fonts = self.fonts.clone();
-                                self.fonts.clear();
+                                let saved_inline_fonts = std::mem::take(&mut self.inline_fonts);
                                 self.run_stream(&decoded, &child_res, depth + 1);
-                                self.fonts = saved_fonts;
+                                self.inline_fonts = saved_inline_fonts;
                                 if let Some(prev) = self.state_stack.pop() {
                                     self.state = prev;
                                 }
