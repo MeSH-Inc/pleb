@@ -1390,7 +1390,7 @@ fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
-fn domain_matches(host: &str, domain: &str) -> bool {
+pub(crate) fn domain_matches(host: &str, domain: &str) -> bool {
     if host == domain {
         return true;
     }
@@ -1399,7 +1399,7 @@ fn domain_matches(host: &str, domain: &str) -> bool {
         && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
-fn is_valid_cookie_name(name: &str) -> bool {
+pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(is_rfc7230_tchar)
 }
 
@@ -1424,7 +1424,7 @@ fn is_rfc7230_tchar(b: u8) -> bool {
         )
 }
 
-fn is_valid_cookie_value(value: &str) -> bool {
+pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
     let inner = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         &value[1..value.len() - 1]
     } else {
@@ -1440,7 +1440,7 @@ fn is_rfc6265_cookie_octet(b: u8) -> bool {
     )
 }
 
-fn is_valid_cookie_path(path: &str) -> bool {
+pub(crate) fn is_valid_cookie_path(path: &str) -> bool {
     path.starts_with('/')
         && path
             .bytes()
@@ -1512,7 +1512,7 @@ pub(crate) fn rfc6265_path_matches(raw_request_path: &str, cookie_path: &str) ->
 }
 
 /// RFC 6265 §5.1.4 default-path algorithm.
-fn rfc6265_default_path(raw_request_path: &str) -> String {
+pub(crate) fn rfc6265_default_path(raw_request_path: &str) -> String {
     if raw_request_path.is_empty() || !raw_request_path.starts_with('/') {
         return "/".to_string();
     }
@@ -1523,7 +1523,7 @@ fn rfc6265_default_path(raw_request_path: &str) -> String {
 }
 
 /// RFC 6265 §5.1.1 cookie-date parser returning UTC Unix seconds.
-fn parse_rfc6265_http_date(input: &str) -> Option<f64> {
+pub(crate) fn parse_rfc6265_http_date(input: &str) -> Option<f64> {
     let mut time: Option<(u32, u32, u32)> = None;
     let mut day_of_month: Option<u32> = None;
     let mut month: Option<u32> = None;
