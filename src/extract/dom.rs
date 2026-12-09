@@ -1200,6 +1200,7 @@ struct PruneAncestors {
     in_landmark: bool,
     in_button: bool,
     in_figure: bool,
+    in_form: bool,
 }
 
 fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a, Node>) -> HashSet<&'a str> {
@@ -1478,7 +1479,11 @@ fn prune_dom(
                     }
                 }
 
-                if !detach_self && tag == "button" && !ctx.in_landmark && is_skip_text(node) {
+                if !detach_self
+                    && tag == "button"
+                    && ((!ctx.in_landmark && is_skip_text(node))
+                        || (!ctx.in_form && is_copy_page_action_button(node, el)))
+                {
                     detach_self = true;
                 }
 
@@ -1497,6 +1502,7 @@ fn prune_dom(
                 in_landmark: ctx.in_landmark || is_landmark_element(el),
                 in_button: ctx.in_button || tag == "button",
                 in_figure: ctx.in_figure || tag == "figure",
+                in_form: ctx.in_form || tag == "form",
             };
             for child in node.children().rev() {
                 stack.push((child, child_ctx));
@@ -2008,6 +2014,89 @@ pub(crate) fn collapsed_node_text(node: NodeRef<'_, Node>) -> Option<String> {
 fn is_skip_text(node: NodeRef<'_, Node>) -> bool {
     collapsed_node_text(node)
         .is_some_and(|t| t.len() <= 48 && t.to_ascii_lowercase().starts_with("skip to "))
+}
+
+fn is_copy_page_action_label(label: &str) -> bool {
+    eq_any_ci(
+        label,
+        &[
+            "copy page",
+            "copy markdown",
+            "copy as markdown",
+            "copy page as markdown",
+            "copy for llm",
+            "copy for llms",
+            "copy url",
+            "copy link",
+            "copy page link",
+            "copy to clipboard",
+            "copy code",
+        ],
+    )
+}
+
+fn is_copy_page_action_button(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+    if el
+        .attr("type")
+        .is_some_and(|t| t.eq_ignore_ascii_case("submit"))
+        || el.attr("aria-controls").is_some()
+        || el.attr("aria-expanded").is_some()
+        || el
+            .attr("role")
+            .is_some_and(|r| r.eq_ignore_ascii_case("tab"))
+    {
+        return false;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut stack: Vec<NodeRef<'_, Node>> = node.children().rev().collect();
+    while let Some(cur) = stack.pop() {
+        match cur.value() {
+            Node::Text(t) => {
+                if let Some(clean) = collapse_non_empty(t) {
+                    total_bytes += clean.len();
+                    if total_bytes > 64 || parts.len() >= 4 {
+                        return false;
+                    }
+                    parts.push(clean);
+                }
+            }
+            Node::Element(cel) => {
+                let tag = cel.name();
+                if is_inert_tag(tag) || tag == "svg" {
+                    continue;
+                }
+                if tag == "a" || is_heading_tag(tag) || is_landmark_element(cel) {
+                    return false;
+                }
+                for child in cur.children().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.len() == 1 {
+        return is_copy_page_action_label(&parts[0]);
+    }
+    let joined = parts.join(" ");
+    if is_copy_page_action_label(&joined) {
+        return true;
+    }
+    let mut saw_specific = false;
+    for part in &parts {
+        if is_copy_page_action_label(part) {
+            saw_specific = true;
+        } else if !part.eq_ignore_ascii_case("copy") {
+            return false;
+        }
+    }
+    saw_specific
 }
 
 fn is_skip_fragment_link(node: NodeRef<'_, Node>) -> bool {

@@ -1,0 +1,21 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.dev/learn/quick-start","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Quick Start – Docs","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["[Learn Docs](https://docs.example.dev/learn)","# Quick Start","Use the Copy page guide below to export notes.","Copy page settings to staging"],"forbidden_substrings":["Copy pageCopy","Copy as Markdown"],"minimum_output_bytes":120,"maximum_output_bytes":1200,"expected_structure":{"minimum_headings":1}},{"name":"full_md","format":"markdown","scope":"full","expected_substrings":["Copy page","Copy as Markdown","# Quick Start"],"forbidden_substrings":[],"minimum_output_bytes":140,"maximum_output_bytes":1400,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Quick Start – Docs</title></head>
+<body>
+  <main>
+    <article>
+      <div class="doc-header">
+        <div class="breadcrumbs"><a href="/learn">Learn Docs</a></div>
+        <button type="button" class="copy-btn"><svg viewBox="0 0 16 16"><path d="M1 1h10v10H1z"/></svg><span class="hidden sm:inline">Copy page</span><span class="sm:hidden">Copy</span></button>
+        <button type="button" class="md-btn">Copy as Markdown</button>
+      </div>
+      <h1>Quick Start</h1>
+      <p>Use the Copy page guide below to export notes.</p>
+      <form action="/apply">
+        <button type="submit">Copy page settings to staging</button>
+      </form>
+    </article>
+  </main>
+</body>
+</html>

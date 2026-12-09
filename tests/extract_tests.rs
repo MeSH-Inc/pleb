@@ -6309,3 +6309,69 @@ fn hidden_checkbox_popup_menus_prune_container_and_table_block_children_stay_sep
         doc.content
     );
 }
+
+#[test]
+fn copy_page_action_buttons_prune_with_inverse_guards() {
+    let url = Url::parse("https://docs.example.dev/guide").unwrap();
+    let html = r#"<html><body><main>
+        <div class="doc-toolbar">
+            <a href="/learn">Learn Guide</a>
+            <button type="button"><svg><path d="M0 0h8v8H0z"/></svg><span class="hidden sm:inline">Copy page</span><span class="sm:hidden">Copy</span></button>
+            <button type="button"><span>Copy</span> <span>for LLM</span></button>
+            <button type="button">Copy as Markdown</button>
+        </div>
+        <h1>Guide</h1>
+        <p>Click the Copy page button to export prose.</p>
+        <div><button type="button">Copy</button></div>
+        <div><button type="button">Copy page settings to production</button></div>
+        <div><button type="button" aria-expanded="false" aria-controls="copy-menu">Copy page</button></div>
+        <form action="/export"><button type="button">Copy markdown</button></form>
+        <div><button type="button"><a href="/guide.md">Copy markdown</a></button></div>
+    </main></body></html>"#;
+
+    let clean =
+        extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(clean
+        .content
+        .contains("[Learn Guide](https://docs.example.dev/learn)"));
+    assert!(clean.content.contains("# Guide"));
+    assert!(!clean.content.contains("Copy pageCopy"));
+    assert!(!clean.content.contains("Copy for LLM"));
+    assert!(!clean.content.contains("Copy as Markdown"));
+    // Inverse guards: prose, bare "Copy", longer button copy, disclosure controls, forms, and links survive.
+    assert!(clean
+        .content
+        .contains("Click the Copy page button to export prose."));
+    assert!(
+        clean.content.contains("\nCopy\n"),
+        "bare Copy button must survive:\n{}",
+        clean.content
+    );
+    assert!(clean.content.contains("Copy page settings to production"));
+    assert!(
+        clean.content.contains("\nCopy page\n"),
+        "disclosure control with aria-controls must survive:\n{}",
+        clean.content
+    );
+    assert!(
+        clean.content.contains("\nCopy markdown\n"),
+        "form button must survive:\n{}",
+        clean.content
+    );
+    assert!(clean
+        .content
+        .contains("[Copy markdown](https://docs.example.dev/guide.md)"));
+
+    let full = extract_document(
+        html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(full.content.contains("Copy as Markdown"));
+    assert!(full.content.contains("Copy for LLM"));
+}
