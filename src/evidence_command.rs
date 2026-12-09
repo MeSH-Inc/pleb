@@ -28,15 +28,21 @@ impl From<EvidenceError> for CliError {
     }
 }
 
-pub async fn run(
+/// Outcome of attempting to execute a CLI command synchronously without a Tokio runtime.
+pub enum SyncDispatch<T> {
+    Done(Result<ExitCode, CliError>),
+    Async(Box<T>),
+}
+
+/// Dispatches purely synchronous evidence commands without starting a Tokio runtime.
+pub fn try_run_sync(
     action: EvidenceAction,
-    config: RuntimeConfig,
+    config: &RuntimeConfig,
     json: bool,
-) -> Result<ExitCode, CliError> {
+) -> SyncDispatch<EvidenceAction> {
     let state_dir = &config.state_dir;
-    let pdf_worker = config.pdf_worker_executable.as_deref();
-    match action {
-        EvidenceAction::Init(args) => {
+    let res = match action {
+        EvidenceAction::Init(args) => (|| {
             let result = init_collection(
                 state_dir,
                 &args.collection,
@@ -45,7 +51,111 @@ pub async fn run(
                 args.mcp_access,
             )?;
             emit(json, &result, |result| print_collection(&result.summary))?;
-        }
+            Ok(ExitCode::SUCCESS)
+        })(),
+        EvidenceAction::Read(args) => (|| {
+            let result = read_evidence_citation(
+                state_dir,
+                &args.citation.parse()?,
+                args.offset.as_usize(),
+                args.max_bytes.map(Bounded::as_usize),
+                args.verify_blob,
+            )?;
+            emit(json, &result, |result| {
+                println!("`{}`\n", result.citation);
+                if result.truncated {
+                    if let Some(offset) = result.next_offset {
+                        println!("> Passage truncated. Continue with `--offset {offset}`.\n");
+                    } else {
+                        println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
+                    }
+                }
+                print!("{}", result.content);
+            })?;
+            Ok(ExitCode::SUCCESS)
+        })(),
+        EvidenceAction::Search(args) => (|| {
+            let result = search_evidence_collection(
+                state_dir,
+                &args.collection,
+                args.query.as_str(),
+                args.limit.as_usize(),
+                args.max_bytes.map(Bounded::as_usize),
+            )?;
+            emit(json, &result, |result| {
+                if result.match_outcome == MatchOutcome::NoMatch {
+                    println!("No matching passages in `{}`.", result.collection);
+                }
+                for hit in &result.matches {
+                    let citation = hit
+                        .snippet_citation
+                        .as_ref()
+                        .map_or_else(|| hit.citation.clone(), ToString::to_string);
+                    println!(
+                        "- `{}` ({:.6})\n\n  {}\n",
+                        citation,
+                        hit.score,
+                        hit.snippet.replace('\n', "\n  ")
+                    );
+                }
+            })?;
+            Ok(ExitCode::SUCCESS)
+        })(),
+        EvidenceAction::List(args) => (|| {
+            let result = list_evidence(state_dir, args.collection.as_ref())?;
+            emit(json, &result, |result| match result {
+                ListOutput::Collections { collections } => {
+                    if collections.is_empty() {
+                        println!("No evidence collections.");
+                    }
+                    for collection in collections {
+                        print_collection(collection);
+                    }
+                }
+                ListOutput::Snapshots { summary, snapshots } => {
+                    print_collection(summary);
+                    for snapshot in snapshots {
+                        if let Some(url) = &snapshot.final_url {
+                            println!("- `{}` ({url})", snapshot.citation);
+                        } else {
+                            println!("- `{}`", snapshot.citation);
+                        }
+                    }
+                }
+            })?;
+            Ok(ExitCode::SUCCESS)
+        })(),
+        EvidenceAction::Delete(args) => (|| {
+            let (collection, target) = args.into_target()?;
+            let result = delete_evidence(state_dir, &collection, target)?;
+            emit(json, &result, |result| match &result.deleted_snapshot_id {
+                Some(id) => println!(
+                    "Deleted `{}/{id}`. {} snapshots remain.",
+                    result.collection, result.remaining_snapshots
+                ),
+                None => println!("Deleted collection `{}`.", result.collection),
+            })?;
+            Ok(ExitCode::SUCCESS)
+        })(),
+        async_action @ (EvidenceAction::Capture(_)
+        | EvidenceAction::Import(_)
+        | EvidenceAction::Diff(_)) => return SyncDispatch::Async(Box::new(async_action)),
+    };
+    SyncDispatch::Done(res)
+}
+
+pub async fn run(
+    action: EvidenceAction,
+    config: RuntimeConfig,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let action = match try_run_sync(action, &config, json) {
+        SyncDispatch::Done(res) => return res,
+        SyncDispatch::Async(async_action) => *async_action,
+    };
+    let state_dir = &config.state_dir;
+    let pdf_worker = config.pdf_worker_executable.as_deref();
+    match action {
         EvidenceAction::Capture(args) => {
             if config.proxy.is_some()
                 || std::env::var("PLEB_PROXY").is_ok_and(|proxy| !proxy.trim().is_empty())
@@ -77,52 +187,6 @@ pub async fn run(
             let result = import_local_snapshot(state_dir, pdf_worker, &collection, options).await?;
             emit(json, &result, print_capture)?;
         }
-        EvidenceAction::Read(args) => {
-            let result = read_evidence_citation(
-                state_dir,
-                &args.citation.parse()?,
-                args.offset.as_usize(),
-                args.max_bytes.map(Bounded::as_usize),
-                args.verify_blob,
-            )?;
-            emit(json, &result, |result| {
-                println!("`{}`\n", result.citation);
-                if result.truncated {
-                    if let Some(offset) = result.next_offset {
-                        println!("> Passage truncated. Continue with `--offset {offset}`.\n");
-                    } else {
-                        println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
-                    }
-                }
-                print!("{}", result.content);
-            })?;
-        }
-        EvidenceAction::Search(args) => {
-            let result = search_evidence_collection(
-                state_dir,
-                &args.collection,
-                args.query.as_str(),
-                args.limit.as_usize(),
-                args.max_bytes.map(Bounded::as_usize),
-            )?;
-            emit(json, &result, |result| {
-                if result.match_outcome == MatchOutcome::NoMatch {
-                    println!("No matching passages in `{}`.", result.collection);
-                }
-                for hit in &result.matches {
-                    let citation = hit
-                        .snippet_citation
-                        .as_ref()
-                        .map_or_else(|| hit.citation.clone(), ToString::to_string);
-                    println!(
-                        "- `{}` ({:.6})\n\n  {}\n",
-                        citation,
-                        hit.score,
-                        hit.snippet.replace('\n', "\n  ")
-                    );
-                }
-            })?;
-        }
         EvidenceAction::Diff(args) => {
             let (reextract, max_bytes) = (args.reextract, args.max_bytes.map(Bounded::as_usize));
             let result = diff_evidence(
@@ -135,40 +199,11 @@ pub async fn run(
             .await?;
             emit(json, &result, print_diff)?;
         }
-        EvidenceAction::List(args) => {
-            let result = list_evidence(state_dir, args.collection.as_ref())?;
-            emit(json, &result, |result| match result {
-                ListOutput::Collections { collections } => {
-                    if collections.is_empty() {
-                        println!("No evidence collections.");
-                    }
-                    for collection in collections {
-                        print_collection(collection);
-                    }
-                }
-                ListOutput::Snapshots { summary, snapshots } => {
-                    print_collection(summary);
-                    for snapshot in snapshots {
-                        if let Some(url) = &snapshot.final_url {
-                            println!("- `{}` ({url})", snapshot.citation);
-                        } else {
-                            println!("- `{}`", snapshot.citation);
-                        }
-                    }
-                }
-            })?;
-        }
-        EvidenceAction::Delete(args) => {
-            let (collection, target) = args.into_target()?;
-            let result = delete_evidence(state_dir, &collection, target)?;
-            emit(json, &result, |result| match &result.deleted_snapshot_id {
-                Some(id) => println!(
-                    "Deleted `{}/{id}`. {} snapshots remain.",
-                    result.collection, result.remaining_snapshots
-                ),
-                None => println!("Deleted collection `{}`.", result.collection),
-            })?;
-        }
+        EvidenceAction::Init(_)
+        | EvidenceAction::Read(_)
+        | EvidenceAction::Search(_)
+        | EvidenceAction::List(_)
+        | EvidenceAction::Delete(_) => unreachable!("sync evidence actions handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }

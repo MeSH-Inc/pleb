@@ -159,6 +159,9 @@ struct AuthStatusJson {
 }
 
 fn invokes_schema() -> bool {
+    if !std::env::args_os().skip(1).any(|arg| arg == "schema") {
+        return false;
+    }
     let command = Cli::command();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -247,6 +250,15 @@ fn main() -> ExitCode {
             }
         );
 
+    let cli = match try_run_sync(cli) {
+        evidence_command::SyncDispatch::Done(Ok(code)) => return code,
+        evidence_command::SyncDispatch::Done(Err(err)) => {
+            emit_cli_error(&err, json_error_mode);
+            return ExitCode::from(err.exit_code);
+        }
+        evidence_command::SyncDispatch::Async(async_cli) => *async_cli,
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -269,23 +281,303 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, CliError> {
-    let GlobalArguments {
-        state_dir,
-        verbose,
-        quiet,
-        json,
-    } = cli.global;
-    let state_dir = state_dir.unwrap_or_else(default_state_dir);
-
-    let config = match cli.command.network() {
-        Some(network) => network.runtime_config(state_dir, verbose),
+fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeConfig {
+    let state_dir = global.state_dir.clone().unwrap_or_else(default_state_dir);
+    match command.network() {
+        Some(network) => network.runtime_config(state_dir, global.verbose),
         None => RuntimeConfig {
             state_dir,
-            verbose,
+            verbose: global.verbose,
             ..RuntimeConfig::default()
         },
-    };
+    }
+}
+
+/// Dispatches purely synchronous CLI commands directly on the main thread without spawning
+/// a multi-threaded Tokio runtime.
+fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
+    use evidence_command::SyncDispatch;
+
+    let config = build_runtime_config(&cli.command, &cli.global);
+    let quiet = cli.global.quiet;
+    let json = cli.global.json;
+    match cli.command {
+        Command::Evidence { action } => match evidence_command::try_run_sync(action, &config, json)
+        {
+            SyncDispatch::Done(res) => SyncDispatch::Done(res),
+            SyncDispatch::Async(action) => SyncDispatch::Async(Box::new(Cli {
+                global: cli.global,
+                command: Command::Evidence { action: *action },
+            })),
+        },
+        Command::Skill { action } => SyncDispatch::Done((|| match action {
+            SkillAction::Print => {
+                if json {
+                    print_json(&serde_json::json!({
+                        "name": "pleb",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "content": BUNDLED_SKILL_MD,
+                    }))?;
+                } else {
+                    print!("{}", BUNDLED_SKILL_MD);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SkillAction::Install { dir, force } => {
+                let entries = install_bundled_skill(dir, force)?;
+                if json {
+                    print_json(&serde_json::json!({
+                        "name": "pleb",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "installed": entries,
+                    }))?;
+                } else if !quiet {
+                    for entry in &entries {
+                        match entry.status {
+                            "up_to_date" => println!("Up to date: {}", entry.path),
+                            _ => println!("Installed {}", entry.path),
+                        }
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        })()),
+        Command::Setup {
+            target,
+            scope,
+            hooks,
+            skip_skill,
+            force,
+            remove,
+            dry_run,
+        } => SyncDispatch::Done((|| {
+            let opts = setup::SetupOptions {
+                target,
+                claude_scope: scope,
+                hooks,
+                remove,
+                dry_run,
+                pleb_binary: None,
+            };
+            let mut report =
+                setup::run_setup(&opts).map_err(|e| CliError::runtime("setup_error", e))?;
+            if !skip_skill && !remove && !dry_run {
+                let targets = resolve_setup_skill_targets(target)?;
+                let installed = install_bundled_skill_targets(targets, force)?;
+                report.skills = installed
+                    .into_iter()
+                    .map(|e| setup::SkillInstallStatus {
+                        path: e.path,
+                        status: e.status,
+                    })
+                    .collect();
+            }
+            if json {
+                print_json(&report)?;
+            } else if !quiet {
+                let cef_probe = cef::probe_renderer_in(&config.state_dir);
+                print_setup_report(&report, &cef_probe);
+            }
+            Ok(ExitCode::SUCCESS)
+        })()),
+        Command::Hook { action } => SyncDispatch::Done((|| match action {
+            HookAction::ClaudeWebfetch { mode } => {
+                let mut stdin = std::io::stdin().lock();
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                let code =
+                    setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
+                        .map_err(|e| CliError::runtime("hook_error", e))?;
+                Ok(ExitCode::from(code))
+            }
+        })()),
+        Command::Auth {
+            action: AuthAction::Setup,
+        } => SyncDispatch::Async(Box::new(Cli {
+            global: cli.global,
+            command: Command::Auth {
+                action: AuthAction::Setup,
+            },
+        })),
+        Command::Auth { action } => SyncDispatch::Done(run_sync_auth(action, &config, quiet, json)),
+        other => SyncDispatch::Async(Box::new(Cli {
+            global: cli.global,
+            command: other,
+        })),
+    }
+}
+
+fn run_sync_auth(
+    action: AuthAction,
+    config: &RuntimeConfig,
+    quiet: bool,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    match action {
+        AuthAction::Set {
+            provider,
+            stdin,
+            storage,
+        } => {
+            let secret = if stdin {
+                read_secret_from_stdin(provider)?
+            } else {
+                read_secret_from_tty(provider)?
+            };
+            let source =
+                auth::set_credential(&config.state_dir, provider, secret.as_str(), storage)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+            drop(secret);
+            if provider.is_search_provider() {
+                search::clear_provider_cooldown(&config.state_dir, provider)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "provider": provider.as_str(),
+                    "stored": true,
+                    "source": source,
+                }))?;
+            } else if !quiet {
+                println!(
+                    "Stored {} credential ({})",
+                    provider.as_str(),
+                    credential_source_label(source)
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Remove { provider, storage } => {
+            let removed = auth::remove_credential(&config.state_dir, provider, storage)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+            if provider.is_search_provider() {
+                search::clear_provider_cooldown(&config.state_dir, provider)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+            }
+            let environment_override = auth::environment_override(provider)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+            let env_var_still_set = environment_override.is_some();
+            if let Some(variable) = environment_override {
+                eprintln!(
+                    "warning: {variable} still supplies {} and will continue to take precedence",
+                    provider.as_str()
+                );
+            }
+            if json {
+                print_json(&serde_json::json!({
+                    "provider": provider.as_str(),
+                    "removed": !removed.is_empty(),
+                    "removed_from": removed,
+                    "env_var_still_set": env_var_still_set,
+                }))?;
+            } else if !quiet {
+                if removed.is_empty() {
+                    println!("No stored {} credential found", provider.as_str());
+                } else {
+                    let stores: Vec<&'static str> = removed
+                        .iter()
+                        .copied()
+                        .map(credential_source_label)
+                        .collect();
+                    println!(
+                        "Removed {} credential ({})",
+                        provider.as_str(),
+                        stores.join(", ")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Export { include } => {
+            let exported = auth::export_credential_bundle(&config.state_dir, &include)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+            let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
+            if json {
+                print_json(&serde_json::json!({
+                    "env_var": auth::bundle::BUNDLE_ENV,
+                    "providers": providers,
+                    "value": exported.value.as_str(),
+                }))?;
+            } else {
+                println!("{}", exported.value.as_str());
+                if !quiet {
+                    eprintln!(
+                        "Exported {} as one {} value. Store it as a secret in the sandbox or cloud environment, not in a repository or shell profile.",
+                        providers.join(", "),
+                        auth::bundle::BUNDLE_ENV
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Status { signing } => {
+            let all_creds = auth::resolve_all_provider_results(&config.state_dir)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+            let search_providers =
+                search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
+                    .map_err(|e| CliError::runtime("auth_error", e))?;
+            let agent_identity =
+                auth::agent_identity_status_from_results(&all_creds, signing.no_web_bot_auth);
+            let cdp_access = auth::cdp_access_status_from_results(&all_creds);
+            let payload = AuthStatusJson {
+                search_providers,
+                agent_identity,
+                cdp_access,
+            };
+            if json {
+                print_json(&payload)?;
+            } else {
+                print_auth_statuses(&payload);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::InitWebBotAuth {
+            agent,
+            storage,
+            force,
+        } => {
+            let res = auth::init_web_bot_auth(&config.state_dir, &agent, storage, force)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+            for provider in [
+                CredentialProvider::WebBotAuthJwk,
+                CredentialProvider::WebBotAuthAgent,
+            ] {
+                if let Some(variable) = auth::environment_override(provider)
+                    .map_err(|e| CliError::runtime("auth_error", e))?
+                {
+                    eprintln!(
+                        "warning: {variable} supplies {} and will take precedence over the stored credential",
+                        provider.as_str()
+                    );
+                }
+            }
+            if json {
+                print_json(&res)?;
+            } else if !quiet {
+                println!("Initialized Web Bot Auth identity (keyid: {})", res.keyid);
+                println!(
+                    "  Agent URL: {} ({})",
+                    res.agent_url,
+                    credential_source_label(res.agent_source)
+                );
+                println!(
+                    "  Private JWK: stored ({})",
+                    credential_source_label(res.jwk_source)
+                );
+                println!("  Publish this JSON at {}:", res.directory_url);
+                let pretty = serde_json::to_string_pretty(&res.directory_json)
+                    .map_err(|e| CliError::runtime("serialization_error", e))?;
+                println!("{pretty}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Setup => unreachable!("auth setup is async"),
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, CliError> {
+    let config = build_runtime_config(&cli.command, &cli.global);
+    let GlobalArguments { quiet, json, .. } = cli.global;
 
     match cli.command {
         Command::Schema { .. } => unreachable!("schema is dispatched before runtime startup"),
@@ -475,38 +767,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Skill { action } => match action {
-            SkillAction::Print => {
-                if json {
-                    print_json(&serde_json::json!({
-                        "name": "pleb",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "content": BUNDLED_SKILL_MD,
-                    }))?;
-                } else {
-                    print!("{}", BUNDLED_SKILL_MD);
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            SkillAction::Install { dir, force } => {
-                let entries = install_bundled_skill(dir, force)?;
-                if json {
-                    print_json(&serde_json::json!({
-                        "name": "pleb",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "installed": entries,
-                    }))?;
-                } else if !quiet {
-                    for entry in &entries {
-                        match entry.status {
-                            "up_to_date" => println!("Up to date: {}", entry.path),
-                            _ => println!("Installed {}", entry.path),
-                        }
-                    }
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
+        Command::Skill { .. } | Command::Setup { .. } | Command::Hook { .. } => {
+            unreachable!("sync commands are dispatched before runtime startup")
+        }
         Command::Mcp { .. } => {
             let ctx = Arc::new(
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
@@ -516,55 +779,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .map_err(|e| CliError::runtime("mcp_error", e))?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Setup {
-            target,
-            scope,
-            hooks,
-            skip_skill,
-            force,
-            remove,
-            dry_run,
-        } => {
-            let opts = setup::SetupOptions {
-                target,
-                claude_scope: scope,
-                hooks,
-                remove,
-                dry_run,
-                pleb_binary: None,
-            };
-            let mut report =
-                setup::run_setup(&opts).map_err(|e| CliError::runtime("setup_error", e))?;
-            if !skip_skill && !remove && !dry_run {
-                let targets = resolve_setup_skill_targets(target)?;
-                let installed = install_bundled_skill_targets(targets, force)?;
-                report.skills = installed
-                    .into_iter()
-                    .map(|e| setup::SkillInstallStatus {
-                        path: e.path,
-                        status: e.status,
-                    })
-                    .collect();
-            }
-            if json {
-                print_json(&report)?;
-            } else if !quiet {
-                let cef_probe = cef::probe_renderer_in(&config.state_dir);
-                print_setup_report(&report, &cef_probe);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Hook { action } => match action {
-            HookAction::ClaudeWebfetch { mode } => {
-                let mut stdin = std::io::stdin().lock();
-                let mut stdout = std::io::stdout().lock();
-                let mut stderr = std::io::stderr().lock();
-                let code =
-                    setup::run_claude_webfetch_hook(mode, &mut stdin, &mut stdout, &mut stderr)
-                        .map_err(|e| CliError::runtime("hook_error", e))?;
-                Ok(ExitCode::from(code))
-            }
-        },
         Command::Fetch {
             command_line:
                 FetchCommandLine {
@@ -1150,166 +1364,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Auth { action } => match action {
-            AuthAction::Set {
-                provider,
-                stdin,
-                storage,
-            } => {
-                let secret = if stdin {
-                    read_secret_from_stdin(provider)?
-                } else {
-                    read_secret_from_tty(provider)?
-                };
-                let source =
-                    auth::set_credential(&config.state_dir, provider, secret.as_str(), storage)
-                        .map_err(|e| CliError::runtime("auth_error", e))?;
-                drop(secret);
-                if provider.is_search_provider() {
-                    search::clear_provider_cooldown(&config.state_dir, provider)
-                        .map_err(|e| CliError::runtime("auth_error", e))?;
-                }
-                if json {
-                    print_json(&serde_json::json!({
-                        "provider": provider.as_str(),
-                        "stored": true,
-                        "source": source,
-                    }))?;
-                } else if !quiet {
-                    println!(
-                        "Stored {} credential ({})",
-                        provider.as_str(),
-                        credential_source_label(source)
-                    );
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            AuthAction::Remove { provider, storage } => {
-                let removed = auth::remove_credential(&config.state_dir, provider, storage)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
-                if provider.is_search_provider() {
-                    search::clear_provider_cooldown(&config.state_dir, provider)
-                        .map_err(|e| CliError::runtime("auth_error", e))?;
-                }
-                let environment_override = auth::environment_override(provider)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
-                let env_var_still_set = environment_override.is_some();
-                if let Some(variable) = environment_override {
-                    eprintln!(
-                        "warning: {variable} still supplies {} and will continue to take precedence",
-                        provider.as_str()
-                    );
-                }
-                if json {
-                    print_json(&serde_json::json!({
-                        "provider": provider.as_str(),
-                        "removed": !removed.is_empty(),
-                        "removed_from": removed,
-                        "env_var_still_set": env_var_still_set,
-                    }))?;
-                } else if !quiet {
-                    if removed.is_empty() {
-                        println!("No stored {} credential found", provider.as_str());
-                    } else {
-                        let stores: Vec<&'static str> = removed
-                            .iter()
-                            .copied()
-                            .map(credential_source_label)
-                            .collect();
-                        println!(
-                            "Removed {} credential ({})",
-                            provider.as_str(),
-                            stores.join(", ")
-                        );
-                    }
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            AuthAction::Export { include } => {
-                let exported = auth::export_credential_bundle(&config.state_dir, &include)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
-                let providers: Vec<&str> = exported.providers.iter().map(|p| p.as_str()).collect();
-                if json {
-                    print_json(&serde_json::json!({
-                        "env_var": auth::bundle::BUNDLE_ENV,
-                        "providers": providers,
-                        "value": exported.value.as_str(),
-                    }))?;
-                } else {
-                    println!("{}", exported.value.as_str());
-                    if !quiet {
-                        eprintln!(
-                            "Exported {} as one {} value. Store it as a secret in the sandbox or cloud environment, not in a repository or shell profile.",
-                            providers.join(", "),
-                            auth::bundle::BUNDLE_ENV
-                        );
-                    }
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            AuthAction::Setup => run_auth_setup(config, json).await,
-            AuthAction::Status { signing } => {
-                let all_creds = auth::resolve_all_provider_results(&config.state_dir)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
-                let search_providers =
-                    search::search_provider_statuses_from_results(&config.state_dir, &all_creds)
-                        .map_err(|e| CliError::runtime("auth_error", e))?;
-                let agent_identity =
-                    auth::agent_identity_status_from_results(&all_creds, signing.no_web_bot_auth);
-                let cdp_access = auth::cdp_access_status_from_results(&all_creds);
-                let payload = AuthStatusJson {
-                    search_providers,
-                    agent_identity,
-                    cdp_access,
-                };
-                if json {
-                    print_json(&payload)?;
-                } else {
-                    print_auth_statuses(&payload);
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-            AuthAction::InitWebBotAuth {
-                agent,
-                storage,
-                force,
-            } => {
-                let res = auth::init_web_bot_auth(&config.state_dir, &agent, storage, force)
-                    .map_err(|e| CliError::runtime("auth_error", e))?;
-                for provider in [
-                    CredentialProvider::WebBotAuthJwk,
-                    CredentialProvider::WebBotAuthAgent,
-                ] {
-                    if let Some(variable) = auth::environment_override(provider)
-                        .map_err(|e| CliError::runtime("auth_error", e))?
-                    {
-                        eprintln!(
-                            "warning: {variable} supplies {} and will take precedence over the stored credential",
-                            provider.as_str()
-                        );
-                    }
-                }
-                if json {
-                    print_json(&res)?;
-                } else if !quiet {
-                    println!("Initialized Web Bot Auth identity (keyid: {})", res.keyid);
-                    println!(
-                        "  Agent URL: {} ({})",
-                        res.agent_url,
-                        credential_source_label(res.agent_source)
-                    );
-                    println!(
-                        "  Private JWK: stored ({})",
-                        credential_source_label(res.jwk_source)
-                    );
-                    println!("  Publish this JSON at {}:", res.directory_url);
-                    let pretty = serde_json::to_string_pretty(&res.directory_json)
-                        .map_err(|e| CliError::runtime("serialization_error", e))?;
-                    println!("{pretty}");
-                }
-                Ok(ExitCode::SUCCESS)
-            }
-        },
+        Command::Auth {
+            action: AuthAction::Setup,
+        } => run_auth_setup(config, json).await,
+        Command::Auth { .. } => {
+            unreachable!("sync auth commands are dispatched before runtime startup")
+        }
         Command::Crawl {
             arguments,
             storage:
