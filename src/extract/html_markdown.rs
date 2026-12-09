@@ -1,0 +1,1600 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use ego_tree::{NodeId, NodeRef};
+use scraper::Node;
+use url::Url;
+
+use super::dom::{
+    article_reply_depth, collapsed_node_text, collect_pre_code_text, extract_cell_svg_label,
+    extract_cf_email, extract_eqno_tag_inner, extract_svg_diagram_summary, find_code_lang,
+    find_ltx_note_parts, find_tex_annotation, for_each_ordered_child, has_class_token,
+    hn_comment_depth, is_cf_email_placeholder, is_css_breadcrumb_container, is_display_math,
+    is_inert_tag, is_nested_layout_table, is_svg_chrome_ancestor, is_valid_eqno_inner,
+    parse_table_span_attr, resolve_img_src, resolve_picture_image, should_emit_rescued_heading,
+    subtree_has_table_content, try_extract_code_gutter_table, try_extract_equation_layout_table,
+    CfEmailDecoded, RescuedPanelKind, RescuedPanelMeta,
+};
+use super::markdown::{
+    clean_alt_text, format_anchor_markdown, format_destination, format_title,
+    is_compact_citation_anchor, split_document_whitespace,
+};
+use super::url::{resolve_and_clean_url, ResolvedUrl};
+
+const MAX_FRAME_DEPTH: usize = 96;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MarkdownRenderOptions<'a> {
+    pub(crate) base_url: &'a Url,
+    pub(crate) include_images: bool,
+    pub(crate) include_links: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PrunedHooks<'a> {
+    rescued: &'a HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &'a HashSet<NodeId>,
+}
+
+/// Render a pruned `ego_tree` DOM subtree directly into Markdown in one pass,
+/// without serializing to intermediate HTML or re-parsing.
+pub(crate) fn render_pruned_dom_to_markdown(
+    root: NodeRef<'_, Node>,
+    rescued: &HashMap<NodeId, RescuedPanelMeta>,
+    math_only_nodes: &HashSet<NodeId>,
+    opts: MarkdownRenderOptions<'_>,
+    out: &mut String,
+) {
+    let mut seen_hrefs = HashSet::new();
+    let hooks = Some(PrunedHooks {
+        rescued,
+        math_only_nodes,
+    });
+    let rendered = render_subtree(root, false, false, hooks, opts, &mut seen_hrefs);
+    out.push_str(&rendered);
+}
+
+/// Render a standalone parsed `scraper::Html` tree into Markdown (for `html_to_compact_markdown`).
+pub(crate) fn render_standalone_dom_to_markdown(
+    root: NodeRef<'_, Node>,
+    opts: MarkdownRenderOptions<'_>,
+) -> String {
+    let mut seen_hrefs = HashSet::new();
+    render_subtree(root, false, false, None, opts, &mut seen_hrefs)
+}
+
+enum FrameKind {
+    Root,
+    Block,
+    Paragraph,
+    Heading(u8),
+    Blockquote,
+    Bold,
+    Italic,
+    InlineCode,
+    Anchor { href: Option<String> },
+    PlebNote { mark: Option<String> },
+    List { parent_is_li: bool },
+    ListItem { ordered_prefix: Option<String> },
+}
+
+struct Frame {
+    kind: FrameKind,
+    buf: String,
+    trim_leading_spaces: bool,
+    is_pre: bool,
+}
+
+impl Frame {
+    fn new(kind: FrameKind, is_block: bool, is_pre: bool) -> Self {
+        Self {
+            kind,
+            buf: String::new(),
+            trim_leading_spaces: !is_pre && is_block,
+            is_pre,
+        }
+    }
+}
+
+enum Step<'a> {
+    Enter {
+        node: NodeRef<'a, Node>,
+        in_interactive: bool,
+        in_math_only: bool,
+        ordered_li_prefix: Option<String>,
+    },
+    CloseFrame,
+    BlockBreak,
+    Literal(&'static str),
+}
+
+fn render_subtree(
+    root: NodeRef<'_, Node>,
+    in_interactive: bool,
+    in_math_only: bool,
+    hooks: Option<PrunedHooks<'_>>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> String {
+    let mut frames = vec![Frame::new(FrameKind::Root, true, false)];
+    let mut work: Vec<Step<'_>> = vec![Step::Enter {
+        node: root,
+        in_interactive,
+        in_math_only,
+        ordered_li_prefix: None,
+    }];
+
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Literal(lit) => {
+                let top = frames.last_mut().expect("root frame");
+                append_normalized(&mut top.buf, lit, top.is_pre);
+                if !lit.is_empty() {
+                    top.trim_leading_spaces = false;
+                }
+            }
+            Step::BlockBreak => {
+                let top = frames.last_mut().expect("root frame");
+                trim_end_spaces(&mut top.buf);
+                if !top.buf.is_empty() {
+                    append_normalized(&mut top.buf, "\n\n", top.is_pre);
+                }
+                top.trim_leading_spaces = !top.is_pre;
+            }
+            Step::CloseFrame => {
+                let finished = frames.pop().expect("matching frame");
+                let parent = frames.last_mut().expect("parent frame");
+                let formatted = finalize_frame(finished, opts, seen_hrefs);
+                if let Some(text) = formatted {
+                    if !text.is_empty() {
+                        append_normalized(&mut parent.buf, &text, parent.is_pre);
+                        parent.trim_leading_spaces =
+                            !parent.is_pre && (text.ends_with('\n') || text.ends_with('\r'));
+                    }
+                }
+            }
+            Step::Enter {
+                node,
+                in_interactive,
+                in_math_only,
+                ordered_li_prefix,
+            } => {
+                if in_math_only {
+                    handle_math_only_node(node, in_interactive, &mut frames, &mut work);
+                    continue;
+                }
+                if hooks.is_some_and(|h| h.math_only_nodes.contains(&node.id())) {
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        work.push(Step::Enter {
+                            node: child,
+                            in_interactive,
+                            in_math_only: true,
+                            ordered_li_prefix: None,
+                        });
+                    }
+                    continue;
+                }
+
+                match node.value() {
+                    Node::Text(text) => {
+                        let top = frames.last_mut().expect("active frame");
+                        emit_text_node(text, top);
+                    }
+                    Node::Element(el) => {
+                        handle_element(
+                            node,
+                            el,
+                            in_interactive,
+                            ordered_li_prefix,
+                            hooks,
+                            opts,
+                            seen_hrefs,
+                            &mut frames,
+                            &mut work,
+                        );
+                    }
+                    _ => {
+                        let children: Vec<_> = node.children().collect();
+                        for child in children.into_iter().rev() {
+                            work.push(Step::Enter {
+                                node: child,
+                                in_interactive,
+                                in_math_only: false,
+                                ordered_li_prefix: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut root_buf = frames.pop().expect("root frame").buf;
+    let trimmed_len = trim_end_doc_ws(&root_buf).len();
+    root_buf.truncate(trimmed_len);
+    root_buf
+}
+
+fn handle_math_only_node<'a>(
+    node: NodeRef<'a, Node>,
+    in_interactive: bool,
+    frames: &mut [Frame],
+    work: &mut Vec<Step<'a>>,
+) {
+    match node.value() {
+        Node::Text(_) => {}
+        Node::Element(el) => {
+            if is_inert_tag(el.name()) || el.name() == "track" {
+                return;
+            }
+            if el.name() == "math" {
+                if let Some(tex) = find_tex_annotation(node) {
+                    let rendered = format_math_markdown(&tex, is_display_math(node, el));
+                    let top = frames.last_mut().expect("active frame");
+                    append_normalized(&mut top.buf, &rendered, top.is_pre);
+                    top.trim_leading_spaces = rendered.ends_with('\n');
+                }
+                return;
+            }
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                work.push(Step::Enter {
+                    node: child,
+                    in_interactive,
+                    in_math_only: true,
+                    ordered_li_prefix: None,
+                });
+            }
+        }
+        _ => {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                work.push(Step::Enter {
+                    node: child,
+                    in_interactive,
+                    in_math_only: true,
+                    ordered_li_prefix: None,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_element<'a>(
+    node: NodeRef<'a, Node>,
+    el: &scraper::node::Element,
+    in_interactive: bool,
+    ordered_li_prefix: Option<String>,
+    hooks: Option<PrunedHooks<'_>>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+    frames: &mut Vec<Frame>,
+    work: &mut Vec<Step<'a>>,
+) {
+    let tag = el.name();
+
+    if is_inert_tag(tag)
+        || matches!(
+            tag,
+            "track" | "head" | "title" | "meta" | "link" | "base" | "colgroup" | "col" | "param"
+        )
+    {
+        return;
+    }
+    if !opts.include_images && matches!(tag, "img" | "picture" | "source") {
+        return;
+    }
+
+    // SVG diagrams & table-cell icon labels.
+    if tag == "svg" {
+        if hooks.is_some() {
+            if !in_interactive {
+                if let Some(summary) = extract_svg_diagram_summary(node, el) {
+                    let trimmed = summary.trim();
+                    if !trimmed.is_empty() {
+                        push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
+                    }
+                } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                    let top = frames.last_mut().expect("active frame");
+                    emit_text_node(&cell_label, top);
+                }
+            }
+        } else if let Some(label) = el
+            .attr("aria-label")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            push_inline_output(frames, &format!("[Diagram: {label}]"));
+        }
+        return;
+    }
+
+    // Standalone synthetic tags (when html_to_compact_markdown is called on pruned HTML).
+    if tag == "pleb-depth" {
+        if let Some(depth) = el
+            .attr("data-depth")
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .filter(|&d| (1..=16).contains(&d))
+        {
+            push_block_output(frames, &format!("\n\n[Reply depth {depth}]\n\n"));
+        }
+        return;
+    }
+    if tag == "pleb-note" {
+        let mark = el
+            .attr("data-mark")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+        push_frame_and_children(
+            node,
+            el,
+            Frame::new(FrameKind::PlebNote { mark }, false, false),
+            child_interactive,
+            hooks,
+            frames,
+            work,
+        );
+        return;
+    }
+
+    // Pruned-DOM Cloudflare email decoding.
+    if hooks.is_some() {
+        if let Some(cf) = extract_cf_email(el) {
+            match cf {
+                CfEmailDecoded::ShareQuery => return,
+                CfEmailDecoded::InlineAddress(addr) => {
+                    if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
+                        let top = frames.last_mut().expect("active frame");
+                        emit_text_node(&addr, top);
+                        return;
+                    }
+                    if tag == "a" {
+                        let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+                        push_frame_and_children(
+                            node,
+                            el,
+                            Frame::new(
+                                FrameKind::Anchor {
+                                    href: Some(format!("mailto:{addr}")),
+                                },
+                                false,
+                                false,
+                            ),
+                            child_interactive,
+                            hooks,
+                            frames,
+                            work,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pruned-DOM LaTeXML footnotes (`ltx_note`).
+    if hooks.is_some() && has_class_token(el, "ltx_note") {
+        if let Some((mark, content)) = find_ltx_note_parts(node) {
+            let mut body = String::new();
+            for child in content.children() {
+                if let Node::Element(cel) = child.value() {
+                    if has_class_token(cel, "ltx_note_mark")
+                        || has_class_token(cel, "ltx_note_type")
+                    {
+                        continue;
+                    }
+                }
+                let piece = render_subtree(child, in_interactive, false, hooks, opts, seen_hrefs);
+                append_normalized(&mut body, &piece, false);
+            }
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                let top = frames.last_mut().expect("active frame");
+                if node.prev_sibling().is_some()
+                    && !top.buf.is_empty()
+                    && !top.buf.ends_with(char::is_whitespace)
+                {
+                    top.buf.push(' ');
+                }
+                let rendered = match mark {
+                    Some(m) => format!("[{m}: {trimmed}]"),
+                    None => format!("[{trimmed}]"),
+                };
+                append_normalized(&mut top.buf, &rendered, top.is_pre);
+                top.trim_leading_spaces = false;
+            }
+            return;
+        }
+    }
+
+    // MathML / TeX annotations.
+    if tag == "math" {
+        if hooks.is_some() {
+            if let Some(tex) = find_tex_annotation(node) {
+                let rendered = format_math_markdown(&tex, is_display_math(node, el));
+                if rendered.starts_with('\n') {
+                    push_block_output(frames, &rendered);
+                } else {
+                    push_inline_output(frames, &rendered);
+                }
+                return;
+            }
+        } else if let Some(tex) = el.attr("data-tex").map(str::trim).filter(|s| !s.is_empty()) {
+            let display = el.attr("data-display") == Some("1");
+            let rendered = format_math_markdown(tex, display);
+            if display {
+                push_block_output(frames, &rendered);
+            } else {
+                push_inline_output(frames, &rendered);
+            }
+            return;
+        }
+    }
+
+    // Images and <picture>.
+    if tag == "picture" {
+        if let Some((src, alt, title)) = resolve_picture_image(node) {
+            if let Some(md) = format_image_markdown(&src, alt.as_deref(), title.as_deref(), opts) {
+                push_inline_output(frames, &md);
+            }
+        }
+        return;
+    }
+    if tag == "img" {
+        let src = if hooks.is_some() {
+            resolve_img_src(el)
+        } else {
+            el.attr("src").map(str::to_string)
+        };
+        if let Some(raw_src) = src {
+            if let Some(md) =
+                format_image_markdown(&raw_src, el.attr("alt"), el.attr("title"), opts)
+            {
+                push_inline_output(frames, &md);
+            }
+        }
+        return;
+    }
+
+    // Preformatted code blocks.
+    if tag == "pre" {
+        let mut code = String::new();
+        collect_pre_code_text(node, &mut code);
+        if !code.trim().is_empty() {
+            let lang = find_code_lang(
+                node,
+                node.descendants()
+                    .filter(|n| matches!(n.value(), Node::Element(e) if e.name() == "code")),
+            );
+            let fenced = format_fenced_code_block(lang.as_deref(), &code);
+            push_block_output(frames, &fenced);
+            return;
+        }
+        if hooks.is_none() {
+            // Standalone <pre> with only whitespace or non-code content.
+            if !code.is_empty() {
+                let fenced = format_fenced_code_block(None, &code);
+                push_block_output(frames, &fenced);
+            }
+            return;
+        }
+    }
+
+    // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
+    if tag == "table" {
+        if hooks.is_some() {
+            if !subtree_has_table_content(node) {
+                return;
+            }
+            if let Some((lang, code)) = try_extract_code_gutter_table(node) {
+                let fenced = format_fenced_code_block(lang.as_deref(), &code);
+                push_block_output(frames, &fenced);
+                return;
+            }
+            if let Some(equations) = try_extract_equation_layout_table(node) {
+                for (tex, eqno) in equations {
+                    let tagged = match eqno.as_deref() {
+                        Some(raw_eq) if !tex.contains("\\tag") => {
+                            let (_, inner) = extract_eqno_tag_inner(raw_eq);
+                            if is_valid_eqno_inner(inner) {
+                                Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
+                            } else {
+                                Cow::Borrowed(tex.as_str())
+                            }
+                        }
+                        _ => Cow::Borrowed(tex.as_str()),
+                    };
+                    let rendered = format_math_markdown(tagged.as_ref(), true);
+                    push_block_output(frames, &rendered);
+                }
+                return;
+            }
+            if is_nested_layout_table(node) {
+                render_unwrapped_layout_table(
+                    node,
+                    in_interactive,
+                    hooks,
+                    opts,
+                    seen_hrefs,
+                    frames,
+                );
+                return;
+            }
+        }
+        if let Some(table_md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs)
+        {
+            push_block_output(frames, &table_md);
+            return;
+        }
+        // Fallback: table without cells/columns — render children as a block.
+    }
+
+    if tag == "br" {
+        let top = frames.last_mut().expect("active frame");
+        append_normalized(&mut top.buf, "  \n", top.is_pre);
+        top.trim_leading_spaces = !top.is_pre;
+        return;
+    }
+
+    if tag == "hr" {
+        push_block_output(frames, "\n\n* * *\n\n");
+        return;
+    }
+
+    // Emit rescued tab/disclosure heading and reply-depth cue into current/child context.
+    let mut prefix_blocks: Vec<String> = Vec::new();
+    if let Some(h) = hooks {
+        if let Some(meta) = h.rescued.get(&node.id()) {
+            if should_emit_rescued_heading(node, meta) {
+                let lvl = usize::from(meta.heading_level.clamp(2, 6));
+                let kind_label = match meta.kind {
+                    RescuedPanelKind::Tab => "Tab",
+                    RescuedPanelKind::Disclosure => "Disclosure",
+                };
+                let hashes = "#".repeat(lvl);
+                let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()));
+                prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
+            }
+        }
+        if let Some(depth) = article_reply_depth(el) {
+            prefix_blocks.push(format!("\n\n[Reply depth {depth}]\n\n"));
+        }
+    }
+
+    let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+    let block_el = is_block_element(tag);
+
+    if block_el {
+        trim_end_spaces(&mut frames.last_mut().expect("active frame").buf);
+    }
+
+    // Handle <ol> specially so each direct <li> gets its sequential number prefix.
+    if tag == "ol" {
+        let parent_is_li = node
+            .parent()
+            .and_then(|p| p.value().as_element())
+            .is_some_and(|pe| pe.name() == "li");
+        if frames.len() < MAX_FRAME_DEPTH {
+            let mut frame = Frame::new(FrameKind::List { parent_is_li }, true, false);
+            for pb in prefix_blocks {
+                append_normalized(&mut frame.buf, &pb, false);
+            }
+            frames.push(frame);
+            work.push(Step::CloseFrame);
+        } else {
+            for pb in prefix_blocks {
+                push_block_output(frames, &pb);
+            }
+        }
+        let start = el
+            .attr("start")
+            .and_then(|v| v.trim().parse::<isize>().ok())
+            .unwrap_or(1);
+        let mut idx = start;
+        let mut ordered_children = Vec::new();
+        for_each_ordered_child(node, tag, |child| ordered_children.push(child));
+        let mut steps = Vec::with_capacity(ordered_children.len());
+        for child in ordered_children {
+            let is_li = matches!(child.value(), Node::Element(cel) if cel.name() == "li");
+            let prefix = if is_li {
+                let p = format!("{idx}. ");
+                idx = idx.saturating_add(1);
+                Some(p)
+            } else {
+                None
+            };
+            steps.push(Step::Enter {
+                node: child,
+                in_interactive: child_interactive,
+                in_math_only: false,
+                ordered_li_prefix: prefix,
+            });
+        }
+        for s in steps.into_iter().rev() {
+            work.push(s);
+        }
+        return;
+    }
+
+    // Classify remaining elements into FrameKind.
+    let frame_kind = match tag {
+        "p" => Some((FrameKind::Paragraph, true, false)),
+        "h1" => Some((FrameKind::Heading(1), true, false)),
+        "h2" => Some((FrameKind::Heading(2), true, false)),
+        "h3" => Some((FrameKind::Heading(3), true, false)),
+        "h4" => Some((FrameKind::Heading(4), true, false)),
+        "h5" => Some((FrameKind::Heading(5), true, false)),
+        "h6" => Some((FrameKind::Heading(6), true, false)),
+        "blockquote" => Some((FrameKind::Blockquote, true, false)),
+        "strong" | "b" => Some((FrameKind::Bold, false, false)),
+        "em" | "i" => Some((FrameKind::Italic, false, false)),
+        "code" => Some((FrameKind::InlineCode, false, true)),
+        "a" => Some((
+            FrameKind::Anchor {
+                href: el.attr("href").map(str::to_string),
+            },
+            false,
+            false,
+        )),
+        "ul" => {
+            let parent_is_li = node
+                .parent()
+                .and_then(|p| p.value().as_element())
+                .is_some_and(|pe| pe.name() == "li");
+            Some((FrameKind::List { parent_is_li }, true, false))
+        }
+        "li" => Some((
+            FrameKind::ListItem {
+                ordered_prefix: ordered_li_prefix,
+            },
+            true,
+            false,
+        )),
+        "html" | "body" | "td" | "th" => None,
+        _ if block_el => Some((FrameKind::Block, true, false)),
+        _ => None,
+    };
+
+    // Depth cap: stream deeply nested generic blocks directly into active frame
+    // to keep 8,000+ nested <div> trees O(N) time and O(1) stack.
+    let use_frame = match &frame_kind {
+        Some((FrameKind::Block, _, _)) => frames.len() < MAX_FRAME_DEPTH,
+        Some(_) => frames.len() < MAX_FRAME_DEPTH + 16,
+        None => false,
+    };
+
+    if use_frame {
+        let (kind, is_blk, is_pre) = frame_kind.unwrap();
+        let mut frame = Frame::new(kind, is_blk, is_pre);
+        for pb in prefix_blocks {
+            append_normalized(&mut frame.buf, &pb, is_pre);
+        }
+        frames.push(frame);
+        work.push(Step::CloseFrame);
+    } else {
+        if block_el && !matches!(tag, "html" | "body" | "td" | "th") {
+            let top = frames.last_mut().expect("active frame");
+            if !top.buf.is_empty() {
+                append_normalized(&mut top.buf, "\n\n", top.is_pre);
+            }
+            top.trim_leading_spaces = !top.is_pre;
+            work.push(Step::BlockBreak);
+        }
+        for pb in prefix_blocks {
+            push_block_output(frames, &pb);
+        }
+    }
+
+    push_ordered_children(node, el, child_interactive, hooks, work);
+}
+
+fn push_frame_and_children<'a>(
+    node: NodeRef<'a, Node>,
+    el: &scraper::node::Element,
+    frame: Frame,
+    child_interactive: bool,
+    hooks: Option<PrunedHooks<'_>>,
+    frames: &mut Vec<Frame>,
+    work: &mut Vec<Step<'a>>,
+) {
+    frames.push(frame);
+    work.push(Step::CloseFrame);
+    push_ordered_children(node, el, child_interactive, hooks, work);
+}
+
+fn push_ordered_children<'a>(
+    node: NodeRef<'a, Node>,
+    el: &scraper::node::Element,
+    child_interactive: bool,
+    hooks: Option<PrunedHooks<'_>>,
+    work: &mut Vec<Step<'a>>,
+) {
+    let tag = el.name();
+    let separate_breadcrumbs = hooks.is_some() && is_css_breadcrumb_container(el);
+    let mut child_steps: Vec<Step<'a>> = Vec::new();
+    let mut saw_breadcrumb_item = false;
+    let mut saw_text_since_breadcrumb_item = false;
+
+    for_each_ordered_child(node, tag, |child| {
+        if separate_breadcrumbs {
+            match child.value() {
+                Node::Text(t) if !t.trim().is_empty() => {
+                    saw_text_since_breadcrumb_item = true;
+                }
+                Node::Element(child_el)
+                    if matches!(child_el.name(), "span" | "a" | "li")
+                        && collapsed_node_text(child).is_some() =>
+                {
+                    if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
+                        child_steps.push(Step::Literal(" / "));
+                    }
+                    saw_breadcrumb_item = true;
+                    saw_text_since_breadcrumb_item = false;
+                }
+                _ => {}
+            }
+        }
+        child_steps.push(Step::Enter {
+            node: child,
+            in_interactive: child_interactive,
+            in_math_only: false,
+            ordered_li_prefix: None,
+        });
+    });
+
+    for step in child_steps.into_iter().rev() {
+        work.push(step);
+    }
+}
+
+fn finalize_frame(
+    frame: Frame,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> Option<String> {
+    let content = frame.buf;
+    match frame.kind {
+        FrameKind::Root => Some(content),
+        FrameKind::Block => {
+            let trimmed = content.trim_matches('\n');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("\n\n{trimmed}\n\n"))
+            }
+        }
+        FrameKind::Paragraph => {
+            let trimmed = content.trim_matches('\n');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("\n\n{trimmed}\n\n"))
+            }
+        }
+        FrameKind::Heading(level) => {
+            let trimmed = trim_doc_ws(&content).trim_matches('\n');
+            if trimmed.is_empty() {
+                return None;
+            }
+            let hashes = "#".repeat(usize::from(level));
+            Some(format!("\n\n{hashes} {trimmed}\n\n"))
+        }
+        FrameKind::Blockquote => {
+            let trimmed = trim_end_doc_ws(content.trim_start_matches('\n'));
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut out = String::from("\n\n");
+            for (idx, line) in trimmed.lines().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str("> ");
+                out.push_str(line);
+            }
+            out.push_str("\n\n");
+            Some(out)
+        }
+        FrameKind::Bold => format_emphasis(&content, "**"),
+        FrameKind::Italic => format_emphasis(&content, "*"),
+        FrameKind::InlineCode => format_inline_code(&content),
+        FrameKind::Anchor { href } => Some(format_anchor_frame(
+            &content,
+            href.as_deref(),
+            opts,
+            seen_hrefs,
+        )),
+        FrameKind::PlebNote { mark } => {
+            let body = content.trim();
+            if body.is_empty() {
+                return Some(String::new());
+            }
+            Some(match mark {
+                Some(m) => format!("[{m}: {body}]"),
+                None => format!("[{body}]"),
+            })
+        }
+        FrameKind::List { parent_is_li } => {
+            let trimmed = content.trim_matches('\n');
+            if trimmed.is_empty() {
+                return None;
+            }
+            if parent_is_li {
+                Some(format!("\n{trimmed}\n"))
+            } else {
+                Some(format!("\n\n{trimmed}\n\n"))
+            }
+        }
+        FrameKind::ListItem { ordered_prefix } => {
+            let trimmed = trim_start_doc_ws(&content);
+            if trimmed.is_empty() {
+                return None;
+            }
+            let marker = ordered_prefix.as_deref().unwrap_or("- ");
+            let indent = " ".repeat(marker.len());
+            let mut out = String::with_capacity(trimmed.len() + marker.len() + 4);
+            out.push('\n');
+            out.push_str(marker);
+            for (idx, line) in trimmed.lines().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                    if !line.is_empty() {
+                        out.push_str(&indent);
+                    }
+                }
+                out.push_str(line);
+            }
+            Some(out)
+        }
+    }
+}
+
+fn format_emphasis(content: &str, marker: &str) -> Option<String> {
+    if content.is_empty() {
+        return None;
+    }
+    let trimmed_start = content.trim_start();
+    let leading = &content[..content.len() - trimmed_start.len()];
+    let core = trimmed_start.trim_end();
+    if core.is_empty() {
+        return None;
+    }
+    let trailing = &trimmed_start[core.len()..];
+    Some(format!("{leading}{marker}{core}{marker}{trailing}"))
+}
+
+fn format_inline_code(raw: &str) -> Option<String> {
+    let trimmed = trim_doc_ws(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut single_backtick = false;
+    let mut pad_spaces = false;
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'`' {
+            let prev = idx.checked_sub(1).and_then(|i| bytes.get(i).copied());
+            let next = bytes.get(idx + 1).copied();
+            if prev != Some(b'`') && next != Some(b'`') {
+                single_backtick = true;
+                pad_spaces = idx == 0 || idx + 1 == bytes.len();
+                break;
+            }
+        }
+    }
+    if single_backtick {
+        if pad_spaces || trimmed.starts_with('`') || trimmed.ends_with('`') {
+            Some(format!("`` {trimmed} ``"))
+        } else {
+            Some(format!("``{trimmed}``"))
+        }
+    } else if trimmed.starts_with('`') || trimmed.ends_with('`') {
+        // Starts or ends with multi-backtick run: use 1 backtick + space padding if safe,
+        // otherwise pick a delimiter strictly longer than max consecutive backtick run.
+        let max_run = max_backtick_run(trimmed);
+        let delim = "`".repeat(max_run + 1);
+        Some(format!("{delim} {trimmed} {delim}"))
+    } else {
+        Some(format!("`{trimmed}`"))
+    }
+}
+
+fn format_fenced_code_block(lang: Option<&str>, raw_code: &str) -> String {
+    let code = raw_code.strip_suffix('\n').unwrap_or(raw_code);
+    let fence_len = (max_backtick_run(code) + 1).max(3);
+    let fence = "`".repeat(fence_len);
+    let mut out = String::with_capacity(code.len() + fence_len * 2 + 16);
+    out.push_str("\n\n");
+    out.push_str(&fence);
+    if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(l);
+    }
+    out.push('\n');
+    out.push_str(code);
+    out.push('\n');
+    out.push_str(&fence);
+    out.push_str("\n\n");
+    out
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
+}
+
+fn format_math_markdown(tex: &str, display: bool) -> String {
+    let tex = tex.trim();
+    if tex.is_empty() {
+        return String::new();
+    }
+    if display {
+        format!("\n\n$$\n{tex}\n$$\n\n")
+    } else {
+        format!("${tex}$")
+    }
+}
+
+fn format_image_markdown(
+    raw_src: &str,
+    alt: Option<&str>,
+    title: Option<&str>,
+    opts: MarkdownRenderOptions<'_>,
+) -> Option<String> {
+    if !opts.include_images {
+        return None;
+    }
+    match resolve_and_clean_url(raw_src, opts.base_url) {
+        ResolvedUrl::Resolved(dest) => {
+            let clean_alt = alt.map(clean_alt_text).unwrap_or_default();
+            let formatted_dest = format_destination(&dest);
+            let formatted_title = format_title(title);
+            Some(format!("![{clean_alt}]({formatted_dest}{formatted_title})"))
+        }
+        ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
+    }
+}
+
+fn format_anchor_frame(
+    inner: &str,
+    href: Option<&str>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> String {
+    let (leading_ws, core, trailing_ws) = split_document_whitespace(inner);
+    if core.is_empty() {
+        return String::new();
+    }
+    if !opts.include_links {
+        return inner.to_string();
+    }
+    let Some(raw_href) = href else {
+        return inner.to_string();
+    };
+    if is_compact_citation_anchor(raw_href, core) {
+        let unescaped = core.replace("\\[", "[").replace("\\]", "]");
+        return format!("{leading_ws}{unescaped}{trailing_ws}");
+    }
+    match resolve_and_clean_url(raw_href, opts.base_url) {
+        ResolvedUrl::Drop | ResolvedUrl::UnwrapText => inner.to_string(),
+        ResolvedUrl::Resolved(dest) => {
+            let wraps_block = leading_ws.contains("\n\n") || trailing_ws.contains("\n\n");
+            let already_linked = !seen_hrefs.insert(dest.clone());
+            let body = format_anchor_markdown(
+                core,
+                &dest,
+                &format_destination(&dest),
+                wraps_block,
+                already_linked,
+            );
+            format!("{leading_ws}{body}{trailing_ws}")
+        }
+    }
+}
+
+fn render_unwrapped_layout_table(
+    node: NodeRef<'_, Node>,
+    in_interactive: bool,
+    hooks: Option<PrunedHooks<'_>>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+    frames: &mut [Frame],
+) {
+    for child in node.children() {
+        let Some(tag) = child.value().as_element().map(|e| e.name()) else {
+            continue;
+        };
+        match tag {
+            "tbody" => render_unwrapped_layout_table(
+                child,
+                in_interactive,
+                hooks,
+                opts,
+                seen_hrefs,
+                frames,
+            ),
+            "tr" => {
+                if let Some(depth) = hn_comment_depth(child) {
+                    push_block_output(frames, &format!("\n\n[Reply depth {depth}]\n\n"));
+                }
+                render_unwrapped_layout_table(
+                    child,
+                    in_interactive,
+                    hooks,
+                    opts,
+                    seen_hrefs,
+                    frames,
+                )
+            }
+            "td" => {
+                let mut inner = String::new();
+                for cell_child in child.children() {
+                    let piece =
+                        render_subtree(cell_child, in_interactive, false, hooks, opts, seen_hrefs);
+                    append_normalized(&mut inner, &piece, false);
+                }
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    push_block_output(frames, &format!("\n\n{trimmed}\n\n"));
+                }
+            }
+            "colgroup" | "col" => {}
+            _ => {
+                let piece = render_subtree(child, in_interactive, false, hooks, opts, seen_hrefs);
+                if !piece.is_empty() {
+                    let top = frames.last_mut().expect("active frame");
+                    append_normalized(&mut top.buf, &piece, top.is_pre);
+                }
+            }
+        }
+    }
+}
+
+fn render_markdown_table<'a>(
+    table: NodeRef<'a, Node>,
+    in_interactive: bool,
+    hooks: Option<PrunedHooks<'_>>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> Option<String> {
+    struct RawCell<'a> {
+        node: NodeRef<'a, Node>,
+        is_th: bool,
+        is_scope_row: bool,
+        colspan: usize,
+        rowspan: usize,
+    }
+    struct RawRow<'a> {
+        from_thead: bool,
+        cells: Vec<RawCell<'a>>,
+    }
+
+    let mut caption_node: Option<NodeRef<'a, Node>> = None;
+    let mut rows: Vec<RawRow<'a>> = Vec::new();
+    let mut has_any_th = false;
+    let mut has_any_thead = false;
+    let mut has_spans = false;
+
+    let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
+        let mut cells = Vec::new();
+        for cell in tr.children() {
+            if let Node::Element(cel) = cell.value() {
+                if matches!(cel.name(), "th" | "td") {
+                    let is_th = cel.name() == "th";
+                    let is_scope_row = cel.attr("scope").is_some_and(|s| {
+                        matches!(s.trim().to_ascii_lowercase().as_str(), "row" | "rowgroup")
+                    });
+                    let colspan = parse_table_span_attr(cel, "colspan");
+                    let rowspan = parse_table_span_attr(cel, "rowspan");
+                    has_any_th |= is_th;
+                    has_spans |= colspan > 1 || rowspan > 1;
+                    cells.push(RawCell {
+                        node: cell,
+                        is_th,
+                        is_scope_row,
+                        colspan,
+                        rowspan,
+                    });
+                }
+            }
+        }
+        if !cells.is_empty() {
+            rows.push(RawRow { from_thead, cells });
+        }
+    };
+
+    for child in table.children() {
+        let Node::Element(el) = child.value() else {
+            continue;
+        };
+        match el.name() {
+            "caption" if caption_node.is_none() => caption_node = Some(child),
+            "thead" => {
+                has_any_thead = true;
+                for tr in child.children() {
+                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
+                        push_tr(tr, true);
+                    }
+                }
+            }
+            "tbody" | "tfoot" => {
+                for tr in child.children() {
+                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
+                        push_tr(tr, false);
+                    }
+                }
+            }
+            "tr" => push_tr(child, false),
+            _ => {}
+        }
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+
+    let row0 = &rows[0];
+    let row0_all_th = row0.cells.iter().all(|c| c.is_th);
+    let row0_has_scope_row = row0.cells.iter().any(|c| c.is_scope_row);
+    let row0_col_header = (row0.from_thead || row0_all_th) && !row0_has_scope_row;
+    let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
+    let normalized_header_table =
+        (has_any_th || has_any_thead) && (has_spans || !row0_col_header || ragged);
+
+    let mut grid: Vec<Vec<(bool, String)>> = Vec::with_capacity(rows.len());
+    let mut active_rowspans: Vec<(usize, String)> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for raw_row in &rows {
+        let mut out_row: Vec<(bool, String)> = Vec::new();
+        let mut col = 0usize;
+
+        let flush_active = |col: &mut usize,
+                            active: &mut Vec<(usize, String)>,
+                            out_row: &mut Vec<(bool, String)>| {
+            while *col < active.len() && active[*col].0 > 0 {
+                let carried = active[*col].1.clone();
+                active[*col].0 -= 1;
+                out_row.push((false, carried));
+                *col += 1;
+            }
+        };
+
+        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        for cell in &raw_row.cells {
+            flush_active(&mut col, &mut active_rowspans, &mut out_row);
+            let mut cell_md = String::new();
+            for ch in cell.node.children() {
+                let piece = render_subtree(ch, in_interactive, false, hooks, opts, seen_hrefs);
+                append_normalized(&mut cell_md, &piece, false);
+            }
+            let normalized_cell = normalize_table_cell(&cell_md);
+            let bold_row_hdr = normalized_header_table && cell.is_th && !row0_col_header;
+            for offset in 0..cell.colspan {
+                let text = if offset == 0 {
+                    normalized_cell.clone()
+                } else {
+                    String::new()
+                };
+                if col >= active_rowspans.len() {
+                    active_rowspans.resize(col + 1, (0, String::new()));
+                }
+                if cell.rowspan > 1 {
+                    active_rowspans[col] = (cell.rowspan - 1, String::new());
+                }
+                out_row.push((bold_row_hdr && offset == 0, text));
+                col += 1;
+            }
+        }
+        flush_active(&mut col, &mut active_rowspans, &mut out_row);
+        max_cols = max_cols.max(out_row.len());
+        grid.push(out_row);
+    }
+
+    if max_cols == 0 {
+        return None;
+    }
+
+    let mut out = String::from("\n\n");
+    if let Some(cap) = caption_node {
+        let mut cap_md = String::new();
+        for ch in cap.children() {
+            let piece = render_subtree(ch, in_interactive, false, hooks, opts, seen_hrefs);
+            append_normalized(&mut cap_md, &piece, false);
+        }
+        let cap_trimmed = trim_doc_ws(&cap_md);
+        if !cap_trimmed.is_empty() {
+            if normalized_header_table {
+                out.push_str("**");
+                out.push_str(cap_trimmed);
+                out.push_str("**\n\n");
+            } else {
+                out.push_str(cap_trimmed);
+                out.push('\n');
+            }
+        }
+    }
+
+    let push_row = |out: &mut String, cells: &[(bool, String)]| {
+        out.push('|');
+        for c in 0..max_cols {
+            out.push(' ');
+            if let Some((bold, text)) = cells.get(c) {
+                if *bold && !text.is_empty() {
+                    out.push_str("**");
+                    out.push_str(text);
+                    out.push_str("**");
+                } else {
+                    out.push_str(text);
+                }
+            }
+            out.push_str(" |");
+        }
+        out.push('\n');
+    };
+
+    let push_sep = |out: &mut String| {
+        out.push('|');
+        for _ in 0..max_cols {
+            out.push_str(" --- |");
+        }
+        out.push('\n');
+    };
+
+    if has_any_th || has_any_thead {
+        let body_start = if row0_col_header {
+            push_row(&mut out, &grid[0]);
+            1
+        } else {
+            push_row(&mut out, &[]);
+            0
+        };
+        push_sep(&mut out);
+        for row in &grid[body_start..] {
+            push_row(&mut out, row);
+        }
+    } else {
+        for row in &grid {
+            push_row(&mut out, row);
+        }
+    }
+
+    out.push('\n');
+    Some(out)
+}
+
+fn normalize_table_cell(raw: &str) -> String {
+    let replaced = raw
+        .replace('\n', " ")
+        .replace('\r', "")
+        .replace('|', "&#124;");
+    trim_doc_ws(&replaced).to_string()
+}
+
+fn push_inline_output(frames: &mut [Frame], s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    let top = frames.last_mut().expect("active frame");
+    append_normalized(&mut top.buf, s, top.is_pre);
+    top.trim_leading_spaces = false;
+}
+
+fn push_block_output(frames: &mut [Frame], s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    let top = frames.last_mut().expect("active frame");
+    trim_end_spaces(&mut top.buf);
+    append_normalized(&mut top.buf, s, top.is_pre);
+    top.trim_leading_spaces = !top.is_pre;
+}
+
+fn emit_text_node(text: &str, frame: &mut Frame) {
+    if text.is_empty() {
+        return;
+    }
+    if frame.is_pre {
+        frame.buf.push_str(text);
+        return;
+    }
+    let last_ends_with_space = frame.buf.ends_with(' ');
+    let escaped = escape_markdown_text(Cow::Borrowed(text));
+    let compressed = compress_ascii_whitespace(&escaped);
+    let to_add =
+        if frame.trim_leading_spaces || (compressed.starts_with(' ') && last_ends_with_space) {
+            compressed.trim_start_matches(' ')
+        } else {
+            compressed.as_ref()
+        };
+    if !to_add.is_empty() {
+        frame.buf.push_str(to_add);
+        frame.trim_leading_spaces = false;
+    }
+}
+
+fn append_normalized(output: &mut String, content: &str, is_pre: bool) {
+    if content.is_empty() {
+        return;
+    }
+    if output.is_empty() {
+        output.push_str(content);
+        return;
+    }
+
+    let last_newlines = output.bytes().rev().take_while(|&b| b == b'\n').count();
+    let content_newlines = content.bytes().take_while(|&b| b == b'\n').count();
+    let total_newlines = last_newlines + content_newlines;
+
+    let slice = if total_newlines > 2 {
+        let to_remove = (total_newlines - 2).min(content_newlines);
+        &content[to_remove..]
+    } else {
+        content
+    };
+
+    let slice = if !is_pre
+        && last_newlines == 0
+        && content_newlines == 0
+        && output.ends_with(' ')
+        && slice.starts_with(' ')
+    {
+        &slice[1..]
+    } else {
+        slice
+    };
+
+    output.push_str(slice);
+}
+
+fn escape_markdown_text(text: Cow<'_, str>) -> Cow<'_, str> {
+    let src = text.as_ref();
+    let Some(first) = src.chars().next() else {
+        return text;
+    };
+
+    let need_leading = matches!(first, '=' | '~' | '>' | '-' | '+' | '#' | '0'..='9');
+    let need_inline = src
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'*' | b'_' | b'`' | b'[' | b']'));
+
+    let escaped: Cow<'_, str> = if !need_leading && !need_inline {
+        text
+    } else {
+        let mut out = String::with_capacity(src.len() + 8);
+        for ch in src.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '*' => out.push_str("\\*"),
+                '_' => out.push_str("\\_"),
+                '`' => out.push_str("\\`"),
+                '[' => out.push_str("\\["),
+                ']' => out.push_str("\\]"),
+                _ => out.push(ch),
+            }
+        }
+        match first {
+            '=' | '~' | '>' => out.insert(0, '\\'),
+            '-' | '+' if out.as_bytes().get(1) == Some(&b' ') => out.insert(0, '\\'),
+            '#' if is_markdown_atx_prefix(&out) => out.insert(0, '\\'),
+            '0'..='9' => {
+                if let Some(dot_idx) = ordered_item_dot_index(&out) {
+                    out.replace_range(dot_idx..=dot_idx, "\\.");
+                }
+            }
+            _ => {}
+        }
+        Cow::Owned(out)
+    };
+
+    escape_html_like_tags(escaped)
+}
+
+fn escape_html_like_tags(text: Cow<'_, str>) -> Cow<'_, str> {
+    let src = text.as_ref();
+    if !src.contains('<') {
+        return text;
+    }
+    let mut out = String::with_capacity(src.len() + 4);
+    let mut modified = false;
+    let mut last = 0usize;
+    for (idx, ch) in src.char_indices() {
+        if ch != '<' {
+            continue;
+        }
+        if is_html_like_start(&src[idx..]) {
+            out.push_str(&src[last..idx]);
+            out.push_str("\\<");
+            last = idx + 1;
+            modified = true;
+        }
+    }
+    if !modified {
+        return text;
+    }
+    out.push_str(&src[last..]);
+    Cow::Owned(out)
+}
+
+fn is_html_like_start(fragment: &str) -> bool {
+    let mut chars = fragment.chars();
+    if chars.next() != Some('<') {
+        return false;
+    }
+    match chars.next() {
+        Some('!') => {
+            let rest = chars.as_str();
+            !(rest.starts_with("[CDATA[") || rest.starts_with("\\[CDATA\\["))
+        }
+        Some('?') => true,
+        Some('/') => chars.next().is_some_and(|c| c.is_ascii_alphabetic()),
+        Some(c) if c.is_ascii_alphabetic() => true,
+        _ => false,
+    }
+}
+
+fn is_markdown_atx_prefix(s: &str) -> bool {
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    hashes > 0 && s.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn ordered_item_dot_index(s: &str) -> Option<usize> {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && s.as_bytes().get(digits) == Some(&b'.')
+        && s.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn compress_ascii_whitespace(input: &str) -> Cow<'_, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut in_ws = false;
+
+    for (idx, ch) in input.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if in_ws {
+                if out.is_none() {
+                    let mut s = String::with_capacity(input.len());
+                    s.push_str(&input[..idx]);
+                    out = Some(s);
+                }
+            } else {
+                in_ws = true;
+                if ch == ' ' {
+                    if let Some(s) = &mut out {
+                        s.push(' ');
+                    }
+                } else {
+                    let s = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(input.len());
+                        s.push_str(&input[..idx]);
+                        s
+                    });
+                    s.push(' ');
+                }
+            }
+        } else {
+            in_ws = false;
+            if let Some(s) = &mut out {
+                s.push(ch);
+            }
+        }
+    }
+
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn is_doc_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+}
+
+fn trim_doc_ws(s: &str) -> &str {
+    s.trim_matches(is_doc_ws)
+}
+
+fn trim_start_doc_ws(s: &str) -> &str {
+    s.trim_start_matches(is_doc_ws)
+}
+
+fn trim_end_doc_ws(s: &str) -> &str {
+    s.trim_end_matches(is_doc_ws)
+}
+
+fn trim_end_spaces(buf: &mut String) {
+    let trimmed = buf.trim_end_matches(' ').len();
+    buf.truncate(trimmed);
+}
+
+fn is_block_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "blockquote"
+            | "body"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "legend"
+            | "li"
+            | "link"
+            | "main"
+            | "menu"
+            | "menuitem"
+            | "nav"
+            | "noframes"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "param"
+            | "pre"
+            | "script"
+            | "search"
+            | "section"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+    )
+}

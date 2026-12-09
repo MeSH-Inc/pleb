@@ -4,6 +4,7 @@ pub mod data;
 pub mod dom;
 pub mod feed;
 pub mod focus;
+mod html_markdown;
 pub mod markdown;
 pub mod native_markdown;
 mod openapi;
@@ -673,17 +674,13 @@ fn extract_document_parsed_inner(
             doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
         }
         OutputFormat::Markdown => {
-            let (pruned, resources, ui_gates) = doc.into_pruned_html_with_gates(
+            let (md, resources, ui_gates) = doc.into_markdown_with_gates(
                 options.scope,
                 options.reveal,
-                Some(&effective_base),
-            );
-            let md = markdown::html_to_compact_markdown(
-                &pruned,
                 &effective_base,
                 options.include_images,
                 options.include_links,
-            )?;
+            );
             let trimmed_md = md.trim();
             let raw_content = match &title {
                 Some(t) if !starts_with_title_heading(trimmed_md, t) => {

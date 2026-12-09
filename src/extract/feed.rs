@@ -2,7 +2,7 @@ use anyhow::Result;
 use url::Url;
 
 use super::dom::ParsedHtml;
-use super::markdown::{compact_markdown, format_destination, html_to_compact_markdown};
+use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{ExtractOptions, ExtractedDocument, ExtractionScope, OutputFormat};
 
@@ -270,13 +270,13 @@ fn clean_fragment_markdown(
     }
     if may_be_html && looks_like_html_fragment(trimmed) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
-        let pruned = ParsedHtml::parse(&wrapped).into_pruned_html(ExtractionScope::Clean);
-        let md = html_to_compact_markdown(
-            &pruned,
+        let (md, _, _) = ParsedHtml::parse(&wrapped).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            super::RevealPolicy::None,
             page_url,
             options.include_images,
             options.include_links,
-        )?;
+        );
         Ok(md.trim().to_string())
     } else {
         Ok(compact_markdown(trimmed))

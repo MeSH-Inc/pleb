@@ -1,8 +1,7 @@
 use anyhow::Result;
-use htmd::{element_handler::Handlers, Element, HtmlToMarkdown};
 use url::Url;
 
-use super::url::{resolve_and_clean_url, ResolvedUrl};
+use super::html_markdown::{render_standalone_dom_to_markdown, MarkdownRenderOptions};
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
 
 pub fn html_to_compact_markdown(
@@ -11,175 +10,19 @@ pub fn html_to_compact_markdown(
     include_images: bool,
     include_links: bool,
 ) -> Result<String> {
-    let mut tags_to_skip = vec!["script", "style", "noscript", "template"];
-    if !include_images {
-        tags_to_skip.extend(["img", "picture", "source"]);
-    }
-    let mut builder = HtmlToMarkdown::builder().skip_tags(tags_to_skip);
-
-    builder = builder.add_handler(
-        vec!["th", "td"],
-        |handlers: &dyn Handlers, element: Element| Some(handlers.walk_children(element.node)),
-    );
-
-    builder = builder.add_handler(vec!["svg"], |_handlers: &dyn Handlers, element: Element| {
-        for attr in element.attrs.iter() {
-            if attr.name.local.as_ref() == "aria-label" {
-                let label = attr.value.trim();
-                if !label.is_empty() {
-                    return Some(format!("[Diagram: {label}]").into());
-                }
-            }
-        }
-        Some(String::new().into())
-    });
-
-    builder = builder.add_handler(
-        vec!["pleb-note"],
-        |handlers: &dyn Handlers, element: Element| {
-            let mark = element
-                .attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == "data-mark")
-                .map(|a| a.value.trim())
-                .filter(|s| !s.is_empty());
-            let inner = handlers.walk_children(element.node).content;
-            let body = inner.trim();
-            if body.is_empty() {
-                return Some(String::new().into());
-            }
-            let rendered = match mark {
-                Some(m) => format!("[{m}: {body}]"),
-                None => format!("[{body}]"),
-            };
-            Some(rendered.into())
+    let doc = scraper::Html::parse_document(html);
+    let raw = render_standalone_dom_to_markdown(
+        doc.tree.root(),
+        MarkdownRenderOptions {
+            base_url,
+            include_images,
+            include_links,
         },
     );
-
-    builder = builder.add_handler(
-        vec!["pleb-depth"],
-        |_handlers: &dyn Handlers, element: Element| {
-            let depth = element
-                .attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == "data-depth")
-                .and_then(|a| a.value.trim().parse::<u8>().ok())
-                .filter(|&d| (1..=16).contains(&d))?;
-            Some(format!("\n\n[Reply depth {depth}]\n\n").into())
-        },
-    );
-
-    builder = builder.add_handler(
-        vec!["math"],
-        |_handlers: &dyn Handlers, element: Element| {
-            let mut tex: Option<&str> = None;
-            let mut display = false;
-            for attr in element.attrs.iter() {
-                let name: &str = attr.name.local.as_ref();
-                if name == "data-tex" {
-                    tex = Some(attr.value.trim());
-                } else if name == "data-display" && attr.value.as_ref() == "1" {
-                    display = true;
-                }
-            }
-            let tex = tex.filter(|s| !s.is_empty())?;
-            if display {
-                Some(format!("\n\n$$\n{tex}\n$$\n\n").into())
-            } else {
-                Some(format!("${tex}$").into())
-            }
-        },
-    );
-
-    let anchor_base = base_url.clone();
-    let seen_hrefs = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
-    builder = builder.add_handler(
-        vec!["a"],
-        move |handlers: &dyn Handlers, element: Element| {
-            let href = element
-                .attrs
-                .iter()
-                .find(|a| a.name.local.as_ref() == "href")
-                .map(|a| a.value.as_ref());
-
-            let inner = handlers.walk_children(element.node).content;
-            let (leading_ws, core, trailing_ws) = split_document_whitespace(&inner);
-            if core.is_empty() {
-                return Some(String::new().into());
-            }
-
-            if !include_links {
-                return Some(inner.into());
-            }
-
-            let Some(raw_href) = href else {
-                return Some(inner.into());
-            };
-
-            if is_compact_citation_anchor(raw_href, core) {
-                let unescaped = core.replace("\\[", "[").replace("\\]", "]");
-                return Some(format!("{leading_ws}{unescaped}{trailing_ws}").into());
-            }
-
-            match resolve_and_clean_url(raw_href, &anchor_base) {
-                ResolvedUrl::Drop | ResolvedUrl::UnwrapText => Some(inner.into()),
-                ResolvedUrl::Resolved(dest) => {
-                    let wraps_block = leading_ws.contains("\n\n") || trailing_ws.contains("\n\n");
-                    let already_linked = !seen_hrefs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(dest.clone());
-                    let body = format_anchor_markdown(
-                        core,
-                        &dest,
-                        &format_destination(&dest),
-                        wraps_block,
-                        already_linked,
-                    );
-                    Some(format!("{leading_ws}{body}{trailing_ws}").into())
-                }
-            }
-        },
-    );
-
-    if include_images {
-        let img_base = base_url.clone();
-        builder = builder.add_handler(
-            vec!["img"],
-            move |_handlers: &dyn Handlers, element: Element| {
-                let mut src: Option<&str> = None;
-                let mut alt: Option<&str> = None;
-                let mut title: Option<&str> = None;
-                for attr in element.attrs.iter() {
-                    let name: &str = attr.name.local.as_ref();
-                    if name == "src" {
-                        src = Some(&attr.value);
-                    } else if name == "alt" {
-                        alt = Some(&attr.value);
-                    } else if name == "title" {
-                        title = Some(&attr.value);
-                    }
-                }
-
-                let raw_src = src?;
-                match resolve_and_clean_url(raw_src, &img_base) {
-                    ResolvedUrl::Resolved(dest) => {
-                        let clean_alt = alt.map(clean_alt_text).unwrap_or_default();
-                        let formatted_dest = format_destination(&dest);
-                        let formatted_title = format_title(title);
-                        Some(format!("![{clean_alt}]({formatted_dest}{formatted_title})").into())
-                    }
-                    ResolvedUrl::Drop | ResolvedUrl::UnwrapText => Some(String::new().into()),
-                }
-            },
-        );
-    }
-
-    let raw = builder.build().convert(html)?;
     Ok(compact_markdown(&raw))
 }
 
-fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
+pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
     let Some(fragment) = raw_href.trim().strip_prefix('#') else {
         return false;
     };
@@ -202,7 +45,7 @@ fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
     (1..=12).contains(&char_count) && !unescaped.contains('\n') && !unescaped.contains('(')
 }
 
-fn split_document_whitespace(text: &str) -> (&str, &str, &str) {
+pub(super) fn split_document_whitespace(text: &str) -> (&str, &str, &str) {
     let trimmed_start = text.trim_start_matches(['\t', '\n', '\r', ' ']);
     let leading_ws = &text[..text.len() - trimmed_start.len()];
     let core = trimmed_start.trim_end_matches(['\t', '\n', '\r', ' ']);
@@ -219,7 +62,7 @@ pub(crate) fn split_atx_heading(trimmed_start: &str) -> Option<(u8, &str, &str)>
     (!heading_text.is_empty()).then_some((hashes as u8, &trimmed_start[..hashes + 1], heading_text))
 }
 
-fn format_anchor_markdown(
+pub(super) fn format_anchor_markdown(
     core: &str,
     dest: &str,
     formatted_dest: &str,
@@ -308,7 +151,7 @@ fn collapse_lines(raw: &str) -> String {
         .join(" ")
 }
 
-fn format_title(title: Option<&str>) -> String {
+pub(super) fn format_title(title: Option<&str>) -> String {
     let Some(raw) = title else {
         return String::new();
     };
@@ -320,7 +163,7 @@ fn format_title(title: Option<&str>) -> String {
     format!(" \"{escaped}\"")
 }
 
-fn clean_alt_text(raw: &str) -> String {
+pub(super) fn clean_alt_text(raw: &str) -> String {
     let collapsed = collapse_lines(raw);
     let mut out = String::with_capacity(collapsed.len());
     for ch in collapsed.chars() {

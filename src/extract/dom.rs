@@ -625,6 +625,31 @@ impl ParsedHtml {
         (out, resources, ui_gates)
     }
 
+    pub(crate) fn into_markdown_with_gates(
+        self,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        base_url: &Url,
+        include_images: bool,
+        include_links: bool,
+    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
+        let opts = super::html_markdown::MarkdownRenderOptions {
+            base_url,
+            include_images,
+            include_links,
+        };
+        let (raw, resources, ui_gates) = self.prune_and_render_with_gates(
+            mode,
+            reveal,
+            OutputFormat::Markdown,
+            Some(base_url),
+            |r, rescued, math_only, o| {
+                super::html_markdown::render_pruned_dom_to_markdown(r, rescued, math_only, opts, o)
+            },
+        );
+        (super::markdown::compact_markdown(&raw), resources, ui_gates)
+    }
+
     pub fn into_pruned_html(self, mode: ExtractionScope) -> String {
         self.into_pruned_html_with_gates(mode, RevealPolicy::None, None)
             .0
@@ -1531,7 +1556,7 @@ fn is_ad_wrapper_element(el: &scraper::node::Element) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum CfEmailDecoded {
+pub(super) enum CfEmailDecoded {
     InlineAddress(String),
     ShareQuery,
 }
@@ -1563,7 +1588,7 @@ fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDecoded> {
+pub(super) fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDecoded> {
     let raw_hex = if let Some(cf) = el.attr("data-cfemail") {
         cf
     } else if el.name() == "a" {
@@ -1583,7 +1608,7 @@ fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDecoded> {
     }
 }
 
-fn is_cf_email_placeholder(node: NodeRef<'_, Node>) -> bool {
+pub(super) fn is_cf_email_placeholder(node: NodeRef<'_, Node>) -> bool {
     let Some(text) = collapsed_node_text(node) else {
         return true;
     };
@@ -2246,7 +2271,7 @@ fn summary_heading_reordered_children<'a>(
     })
 }
 
-fn for_each_ordered_child<'a>(
+pub(super) fn for_each_ordered_child<'a>(
     node: NodeRef<'a, Node>,
     tag: &str,
     mut f: impl FnMut(NodeRef<'a, Node>),
@@ -2272,7 +2297,10 @@ fn emit_math_tag(tex: &str, display: bool, out: &mut String) {
     });
 }
 
-fn should_emit_rescued_heading(node: NodeRef<'_, Node>, meta: &RescuedPanelMeta) -> bool {
+pub(super) fn should_emit_rescued_heading(
+    node: NodeRef<'_, Node>,
+    meta: &RescuedPanelMeta,
+) -> bool {
     if meta.was_hidden {
         return true;
     }
@@ -2820,7 +2848,7 @@ fn parse_srcset_descriptor(desc: &str) -> Option<f64> {
     None
 }
 
-fn find_tex_annotation(node: NodeRef<'_, Node>) -> Option<String> {
+pub(super) fn find_tex_annotation(node: NodeRef<'_, Node>) -> Option<String> {
     for desc in node.descendants() {
         if let Node::Element(el) = desc.value() {
             if el.name() == "annotation"
@@ -2839,7 +2867,7 @@ fn find_tex_annotation(node: NodeRef<'_, Node>) -> Option<String> {
     None
 }
 
-fn is_display_math(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+pub(super) fn is_display_math(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
     if el
         .attr("display")
         .is_some_and(|d| d.eq_ignore_ascii_case("block"))
@@ -2889,14 +2917,14 @@ pub(crate) fn parse_html_dimension(raw: &str) -> Option<u32> {
     Some(val.round() as u32)
 }
 
-fn is_svg_chrome_ancestor(el: &scraper::node::Element) -> bool {
+pub(super) fn is_svg_chrome_ancestor(el: &scraper::node::Element) -> bool {
     matches!(el.name(), "a" | "button" | "nav" | "header" | "footer")
         || el
             .attr("role")
             .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
 }
 
-fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
+pub(super) fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
     el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
             let lower = tok.to_ascii_lowercase();
@@ -2920,7 +2948,7 @@ fn has_svg_icon_class(el: &scraper::node::Element) -> bool {
     })
 }
 
-fn extract_svg_diagram_summary(
+pub(super) fn extract_svg_diagram_summary(
     node: NodeRef<'_, Node>,
     el: &scraper::node::Element,
 ) -> Option<String> {
@@ -3049,7 +3077,10 @@ fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Op
         })
 }
 
-fn extract_cell_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Option<String> {
+pub(super) fn extract_cell_svg_label(
+    node: NodeRef<'_, Node>,
+    el: &scraper::node::Element,
+) -> Option<String> {
     if el
         .attr("aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -3142,7 +3173,7 @@ fn cell_has_non_svg_text(node: NodeRef<'_, Node>) -> bool {
     false
 }
 
-fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
+pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
     match node.value() {
         Node::Text(text) => text
             .chars()
@@ -3165,7 +3196,9 @@ fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
     }
 }
 
-fn try_extract_code_gutter_table(table: NodeRef<'_, Node>) -> Option<(Option<String>, String)> {
+pub(super) fn try_extract_code_gutter_table(
+    table: NodeRef<'_, Node>,
+) -> Option<(Option<String>, String)> {
     // Never unwrap tables that contain <thead> or <th> headers.
     if table
         .descendants()
@@ -3264,7 +3297,7 @@ fn subtree_has_code_tag(node: NodeRef<'_, Node>) -> bool {
         .any(|d| matches!(d.value(), Node::Element(el) if matches!(el.name(), "pre" | "code")))
 }
 
-fn find_code_lang<'a>(
+pub(super) fn find_code_lang<'a>(
     container: NodeRef<'a, Node>,
     inner: impl Iterator<Item = NodeRef<'a, Node>>,
 ) -> Option<String> {
@@ -3277,7 +3310,7 @@ fn find_code_lang<'a>(
         })
 }
 
-fn try_extract_equation_layout_table(
+pub(super) fn try_extract_equation_layout_table(
     table: NodeRef<'_, Node>,
 ) -> Option<Vec<(String, Option<String>)>> {
     if table.descendants().skip(1).any(|d| {
@@ -3344,7 +3377,7 @@ fn try_extract_equation_layout_table(
     (!equations.is_empty()).then_some(equations)
 }
 
-fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
+pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
     if is_hn_comment_layout_table(table) {
         return true;
     }
@@ -3386,7 +3419,7 @@ fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
     has_nested_table
 }
 
-fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
+pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
     el.attr(attr)
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
@@ -3690,7 +3723,7 @@ fn has_eqno_marker(td: NodeRef<'_, Node>) -> bool {
     })
 }
 
-fn extract_eqno_tag_inner(trimmed: &str) -> (bool, &str) {
+pub(super) fn extract_eqno_tag_inner(trimmed: &str) -> (bool, &str) {
     let enclosed = (trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2)
         || (trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2);
     let core = if enclosed {
@@ -3701,7 +3734,7 @@ fn extract_eqno_tag_inner(trimmed: &str) -> (bool, &str) {
     (enclosed, core.trim())
 }
 
-fn is_valid_eqno_inner(inner: &str) -> bool {
+pub(super) fn is_valid_eqno_inner(inner: &str) -> bool {
     !inner.is_empty()
         && inner
             .chars()
@@ -3783,7 +3816,7 @@ fn is_pre_line_wrapper(el: &scraper::node::Element) -> bool {
         })
 }
 
-fn collect_pre_code_text(node: NodeRef<'_, Node>, out: &mut String) {
+pub(super) fn collect_pre_code_text(node: NodeRef<'_, Node>, out: &mut String) {
     let mut pending_newline = false;
     collect_pre_code_inner(node, out, &mut pending_newline, false);
 }
@@ -4223,12 +4256,14 @@ fn parse_meta_refresh_target(content: &str) -> Option<&str> {
     (!unquoted.is_empty()).then_some(unquoted)
 }
 
-fn has_class_token(el: &scraper::node::Element, target: &str) -> bool {
+pub(super) fn has_class_token(el: &scraper::node::Element, target: &str) -> bool {
     el.attr("class")
         .is_some_and(|c| c.split_whitespace().any(|t| t.eq_ignore_ascii_case(target)))
 }
 
-fn find_ltx_note_parts(node: NodeRef<'_, Node>) -> Option<(Option<String>, NodeRef<'_, Node>)> {
+pub(super) fn find_ltx_note_parts(
+    node: NodeRef<'_, Node>,
+) -> Option<(Option<String>, NodeRef<'_, Node>)> {
     let content = node.descendants().skip(1).find(
         |d| matches!(d.value(), Node::Element(e) if has_class_token(e, "ltx_note_content")),
     )?;
@@ -4330,7 +4365,7 @@ fn emit_ltx_note_plain(
     true
 }
 
-fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
+pub(super) fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
     if el.name() != "article" {
         return None;
     }
@@ -4339,7 +4374,7 @@ fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
         .filter(|&d| (1..=16).contains(&d))
 }
 
-fn hn_comment_depth(tr_node: NodeRef<'_, Node>) -> Option<u8> {
+pub(super) fn hn_comment_depth(tr_node: NodeRef<'_, Node>) -> Option<u8> {
     let Node::Element(tr_el) = tr_node.value() else {
         return None;
     };
