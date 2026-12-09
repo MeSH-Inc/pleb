@@ -1,0 +1,1912 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use hayro_cmap::{BfString, CMap, CMapName, CidFamily};
+use hayro_syntax::content::ops::TypedInstruction;
+use hayro_syntax::content::TypedIter;
+use hayro_syntax::object::dict::keys;
+use hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
+use hayro_syntax::page::{Page, Resources, Rotation};
+use hayro_syntax::{LoadPdfError, Pdf};
+
+const MAX_FORM_XOBJECT_DEPTH: usize = 8;
+const MAX_XY_CUT_DEPTH: usize = 4;
+const MAX_OUTLINE_WALK_NODES: usize = 1024;
+const MAX_NAME_TREE_DEPTH: usize = 16;
+
+/// Sentinel password guaranteed not to match empty-password encrypted PDFs so
+/// `Pdf::new_with_password` fails closed on every `/Encrypt` dictionary per Spec §5.2.
+const REJECT_ENCRYPTED_PASSWORD: &str = "\x01__pleb_reject_encrypted_pdf__";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PdfOpenError {
+    Encrypted,
+    ParseError,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct OutlineNode {
+    pub(super) title: String,
+    pub(super) page_index: Option<usize>,
+    pub(super) children: Vec<OutlineNode>,
+}
+
+pub(super) struct ReadOnlyPdf {
+    pdf: Pdf,
+}
+
+impl ReadOnlyPdf {
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> Result<Self, PdfOpenError> {
+        // Pre-check encryption via impossible non-empty password: unencrypted PDFs bypass
+        // decryption immediately (`Ok(Decryptor::None)`), whereas any `/Encrypt` dictionary
+        // (including empty-password PDFs) returns `LoadPdfError::Decryption`.
+        match Pdf::new_with_password(Arc::new(bytes), REJECT_ENCRYPTED_PASSWORD) {
+            Ok(pdf) => Ok(Self { pdf }),
+            Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
+            Err(LoadPdfError::Invalid) => Err(PdfOpenError::ParseError),
+        }
+    }
+
+    pub(super) fn page_count(&self) -> usize {
+        self.pdf.pages().len()
+    }
+
+    pub(super) fn extract_outline(
+        &self,
+        max_depth: usize,
+        max_items: usize,
+    ) -> Option<Vec<OutlineNode>> {
+        let xref = self.pdf.xref();
+        let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
+        let outlines = catalog.get::<Dict<'_>>(b"Outlines")?;
+        let first_ref = outlines.get_ref(b"First")?;
+
+        let mut page_index_by_id: HashMap<ObjectIdentifier, usize> = HashMap::new();
+        for (idx, page) in self.pdf.pages().iter().enumerate() {
+            if let Some(id) = page.raw().obj_id() {
+                page_index_by_id.insert(id, idx);
+            }
+        }
+        let named_dests = collect_named_destinations(&catalog);
+
+        let mut visited = HashSet::new();
+        let mut budget = MAX_OUTLINE_WALK_NODES;
+        let items = walk_outline_chain(
+            xref,
+            first_ref.into(),
+            0,
+            max_depth,
+            max_items,
+            &page_index_by_id,
+            &named_dests,
+            &mut visited,
+            &mut budget,
+        );
+        (!items.is_empty()).then_some(items)
+    }
+
+    pub(super) fn extract_page(&self, page_idx: usize, markdown: bool) -> Result<String, ()> {
+        let page = self.pdf.pages().get(page_idx).ok_or(())?;
+        let mut extractor = PageTextExtractor::new(page);
+        if let Some(stream) = page.page_stream() {
+            extractor.run_stream(stream, page.resources(), 0);
+        }
+        let (page_w, _) = page.render_dimensions();
+        Ok(format_spans(extractor.spans, page_w, markdown))
+    }
+
+    pub(super) fn page_has_images(&self, page_idx: usize) -> bool {
+        let Some(page) = self.pdf.pages().get(page_idx) else {
+            return false;
+        };
+        let mut visited_forms = HashSet::new();
+        if resources_contain_image_xobject(page.resources(), &mut visited_forms, 0) {
+            return true;
+        }
+        if let Some(stream) = page.page_stream() {
+            let mut iter = TypedIter::new(stream);
+            while let Some(op) = iter.next() {
+                if matches!(op, TypedInstruction::InlineImage(_)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn resources_contain_image_xobject(
+    resources: &Resources<'_>,
+    visited_forms: &mut HashSet<ObjectIdentifier>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_FORM_XOBJECT_DEPTH {
+        return false;
+    }
+    for name in resources.x_objects.keys() {
+        if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref()) {
+            if let Some(subtype) = stream.dict().get::<Name<'_>>(keys::SUBTYPE) {
+                if subtype.as_str() == "Image" {
+                    return true;
+                }
+                if subtype.as_str() == "Form" {
+                    if let Some(id) = stream.dict().obj_id() {
+                        if !visited_forms.insert(id) {
+                            continue;
+                        }
+                    }
+                    if let Some(child_res_dict) = stream.dict().get::<Dict<'_>>(keys::RESOURCES) {
+                        let child_res = Resources::from_parent(child_res_dict, resources.clone());
+                        if resources_contain_image_xobject(&child_res, visited_forms, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(parent) = resources.parent() {
+        return resources_contain_image_xobject(parent, visited_forms, depth + 1);
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_outline_chain(
+    xref: &hayro_syntax::xref::XRef,
+    mut current_id: ObjectIdentifier,
+    depth: usize,
+    max_depth: usize,
+    max_items: usize,
+    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, ObjectIdentifier>,
+    visited: &mut HashSet<ObjectIdentifier>,
+    budget: &mut usize,
+) -> Vec<OutlineNode> {
+    let mut out = Vec::new();
+    if depth >= max_depth {
+        return out;
+    }
+
+    while *budget > 0 && out.len() < max_items {
+        *budget -= 1;
+        if !visited.insert(current_id) {
+            break;
+        }
+        let Some(dict) = xref.get::<Dict<'_>>(current_id) else {
+            break;
+        };
+        let title = dict
+            .get::<hayro_syntax::object::String<'_>>(b"Title")
+            .map(|s| decode_pdf_text_string(&s))
+            .unwrap_or_default();
+        let page_index = resolve_outline_page_index(&dict, page_index_by_id, named_dests);
+
+        let children = if depth + 1 < max_depth {
+            if let Some(first_child) = dict.get_ref(b"First") {
+                walk_outline_chain(
+                    xref,
+                    first_child.into(),
+                    depth + 1,
+                    max_depth,
+                    max_items,
+                    page_index_by_id,
+                    named_dests,
+                    visited,
+                    budget,
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        out.push(OutlineNode {
+            title,
+            page_index,
+            children,
+        });
+
+        let Some(next_ref) = dict.get_ref(b"Next") else {
+            break;
+        };
+        current_id = next_ref.into();
+    }
+
+    out
+}
+
+fn resolve_outline_page_index(
+    dict: &Dict<'_>,
+    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, ObjectIdentifier>,
+) -> Option<usize> {
+    if let Some(obj) = dict.get::<Object<'_>>(b"Dest") {
+        if let Some(idx) = resolve_dest_object(obj, page_index_by_id, named_dests) {
+            return Some(idx);
+        }
+    }
+    if let Some(action) = dict.get::<Dict<'_>>(b"A") {
+        let is_goto = action
+            .get::<Name<'_>>(b"S")
+            .is_some_and(|n| n.as_str() == "GoTo");
+        if is_goto {
+            if let Some(d_obj) = action.get::<Object<'_>>(b"D") {
+                return resolve_dest_object(d_obj, page_index_by_id, named_dests);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_dest_object(
+    obj: Object<'_>,
+    page_index_by_id: &HashMap<ObjectIdentifier, usize>,
+    named_dests: &HashMap<Vec<u8>, ObjectIdentifier>,
+) -> Option<usize> {
+    match obj {
+        Object::Array(arr) => {
+            if let Some(page_id) = first_array_page_ref(&arr) {
+                if let Some(&idx) = page_index_by_id.get(&page_id) {
+                    return Some(idx);
+                }
+            }
+            if let Some(page_num) = arr.iter::<i32>().next() {
+                if page_num >= 0 {
+                    return Some(page_num as usize);
+                }
+            }
+            None
+        }
+        Object::Name(name) => named_dests
+            .get(name.as_ref())
+            .and_then(|id| page_index_by_id.get(id).copied()),
+        Object::String(s) => named_dests
+            .get(s.as_ref())
+            .and_then(|id| page_index_by_id.get(id).copied()),
+        Object::Dict(d) => d
+            .get::<Object<'_>>(b"D")
+            .and_then(|inner| resolve_dest_object(inner, page_index_by_id, named_dests)),
+        _ => None,
+    }
+}
+
+fn first_array_page_ref(arr: &Array<'_>) -> Option<ObjectIdentifier> {
+    if let Some(obj_ref) = arr.raw_iter().next().and_then(|item| match item {
+        hayro_syntax::object::MaybeRef::Ref(r) => Some(ObjectIdentifier::from(r)),
+        hayro_syntax::object::MaybeRef::NotRef(Object::Dict(d)) => d.obj_id(),
+        _ => None,
+    }) {
+        return Some(obj_ref);
+    }
+    None
+}
+
+fn collect_named_destinations(catalog: &Dict<'_>) -> HashMap<Vec<u8>, ObjectIdentifier> {
+    let mut map = HashMap::new();
+    // PDF 1.1 /Dests dictionary on Catalog.
+    if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests") {
+        for key in dests_dict.keys() {
+            if let Some(page_id) = extract_dest_page_id(dests_dict.get::<Object<'_>>(key.as_ref()))
+            {
+                map.insert(key.as_ref().to_vec(), page_id);
+            }
+        }
+    }
+    // PDF 1.2+ /Names -> /Dests name tree.
+    if let Some(names) = catalog.get::<Dict<'_>>(b"Names") {
+        if let Some(dests_tree) = names.get::<Dict<'_>>(b"Dests") {
+            walk_dest_name_tree(&dests_tree, &mut map, 0);
+        }
+    }
+    map
+}
+
+fn walk_dest_name_tree(
+    node: &Dict<'_>,
+    out: &mut HashMap<Vec<u8>, ObjectIdentifier>,
+    depth: usize,
+) {
+    if depth >= MAX_NAME_TREE_DEPTH || out.len() >= 4096 {
+        return;
+    }
+    if let Some(names_arr) = node.get::<Array<'_>>(b"Names") {
+        let mut iter = names_arr.iter::<Object<'_>>();
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+            if let Object::String(key_str) = k {
+                if let Some(page_id) = extract_dest_page_id(Some(v)) {
+                    out.insert(key_str.as_ref().to_vec(), page_id);
+                }
+            }
+        }
+    }
+    if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
+        for kid in kids.iter::<Dict<'_>>() {
+            walk_dest_name_tree(&kid, out, depth + 1);
+        }
+    }
+}
+
+fn extract_dest_page_id(obj: Option<Object<'_>>) -> Option<ObjectIdentifier> {
+    match obj? {
+        Object::Array(arr) => first_array_page_ref(&arr),
+        Object::Dict(d) => d
+            .get::<Array<'_>>(b"D")
+            .and_then(|arr| first_array_page_ref(&arr)),
+        _ => None,
+    }
+}
+
+/// Decode a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, or PDFDocEncoding).
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if let Some(utf16) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = utf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(utf8) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(utf8).into_owned();
+    }
+    // PDFDocEncoding: ASCII 0x00..=0x7F matches Unicode, 0xA0..=0xFF matches Latin-1,
+    // plus standard PDFDoc punctuation in 0x80..=0x9F.
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x00..=0x7F | 0xA1..=0xFF => char::from(b),
+            0x80 => '•',
+            0x81 => '†',
+            0x82 => '‡',
+            0x83 => '…',
+            0x84 => '—',
+            0x85 => '–',
+            0x86 => 'ƒ',
+            0x87 => '⁄',
+            0x88 => '‹',
+            0x89 => '›',
+            0x8A => '−',
+            0x8B => '‰',
+            0x8C => '„',
+            0x8D => '“',
+            0x8E => '”',
+            0x8F => '‘',
+            0x90 => '’',
+            0x91 => '‚',
+            0x92 => '™',
+            0x93 => 'ﬁ',
+            0x94 => 'ﬂ',
+            0x95 => 'Ł',
+            0x96 => 'Œ',
+            0x97 => 'Š',
+            0x98 => 'Ÿ',
+            0x99 => 'Ž',
+            0x9A => 'ı',
+            0x9B => 'ł',
+            0x9C => 'œ',
+            0x9D => 'š',
+            0x9E => 'ž',
+            0x9F => continue,
+            0xA0 => '€',
+        };
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum BaseEncoding {
+    WinAnsi,
+    MacRoman,
+    Standard,
+}
+
+#[derive(Clone)]
+struct FontInfo {
+    to_unicode: Option<CMap>,
+    encoding_cmap: Option<CMap>,
+    ucs2_cmap: Option<CMap>,
+    is_type0: bool,
+    is_two_byte: bool,
+    is_bold: bool,
+    base_encoding: BaseEncoding,
+    encoding_diffs: HashMap<u8, String>,
+    simple_widths: Option<(u32, Vec<f32>)>,
+    cid_widths: HashMap<u32, f32>,
+    default_width: f32,
+}
+
+impl FontInfo {
+    fn from_dict(dict: &Dict<'_>) -> Self {
+        let subtype = dict.get::<Name<'_>>(keys::SUBTYPE);
+        let is_type0 = subtype.as_ref().is_some_and(|n| n.as_str() == "Type0");
+
+        let base_font = dict
+            .get::<Name<'_>>(keys::BASE_FONT)
+            .map(|n| n.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_bold = base_font.contains("bold")
+            || base_font.contains("-bd")
+            || base_font.contains("black")
+            || base_font.contains("heavy")
+            || base_font.contains("semibold");
+
+        let to_unicode = dict
+            .get::<Stream<'_>>(keys::TO_UNICODE)
+            .and_then(|s| s.decoded().ok())
+            .and_then(|bytes| CMap::parse(&bytes, hayro_cmap::load_embedded));
+
+        let mut encoding_cmap: Option<CMap> = None;
+        let mut ucs2_cmap: Option<CMap> = None;
+        let mut base_encoding = BaseEncoding::WinAnsi;
+        let mut encoding_diffs = HashMap::new();
+        let mut is_two_byte = is_type0;
+
+        if is_type0 {
+            if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
+                let s = enc_name.as_str();
+                if s == "Identity-H" {
+                    encoding_cmap = Some(CMap::identity_h());
+                } else if s == "Identity-V" {
+                    encoding_cmap = Some(CMap::identity_v());
+                } else if let Some(embedded) =
+                    hayro_cmap::load_embedded(CMapName::from_bytes(enc_name.as_ref()))
+                {
+                    encoding_cmap = CMap::parse(embedded, hayro_cmap::load_embedded);
+                }
+            } else if let Some(enc_stream) = dict.get::<Stream<'_>>(keys::ENCODING) {
+                if let Ok(bytes) = enc_stream.decoded() {
+                    encoding_cmap = CMap::parse(&bytes, hayro_cmap::load_embedded);
+                }
+            }
+        } else if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
+            base_encoding = match enc_name.as_str() {
+                "MacRomanEncoding" => BaseEncoding::MacRoman,
+                "StandardEncoding" => BaseEncoding::Standard,
+                _ => BaseEncoding::WinAnsi,
+            };
+            if enc_name.as_str().starts_with("Identity") {
+                is_two_byte = true;
+            }
+        } else if let Some(enc_dict) = dict.get::<Dict<'_>>(keys::ENCODING) {
+            if let Some(bn) = enc_dict.get::<Name<'_>>(keys::BASE_ENCODING) {
+                base_encoding = match bn.as_str() {
+                    "MacRomanEncoding" => BaseEncoding::MacRoman,
+                    "StandardEncoding" => BaseEncoding::Standard,
+                    _ => BaseEncoding::WinAnsi,
+                };
+            }
+            if let Some(diffs) = enc_dict.get::<Array<'_>>(keys::DIFFERENCES) {
+                let mut code: u32 = 0;
+                for item in diffs.iter::<Object<'_>>() {
+                    match item {
+                        Object::Number(n) => {
+                            code = n.as_i64().max(0) as u32;
+                        }
+                        Object::Name(glyph) => {
+                            if code <= 255 {
+                                if let Some(s) = glyph_name_to_unicode(glyph.as_str()) {
+                                    encoding_diffs.insert(code as u8, s);
+                                }
+                            }
+                            code = code.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Parse glyph advance widths (in 1/1000 text space units).
+        let mut default_width = if is_type0 { 1000.0 } else { 520.0 };
+        let mut simple_widths = None;
+        let mut cid_widths = HashMap::new();
+
+        if is_type0 {
+            if let Some(descendants) = dict.get::<Array<'_>>(keys::DESCENDANT_FONTS) {
+                if let Some(cid_font) = descendants.iter::<Dict<'_>>().next() {
+                    if let Some(dw) = cid_font.get::<f32>(keys::DW) {
+                        if dw > 0.0 && dw.is_finite() {
+                            default_width = dw;
+                        }
+                    }
+                    if let Some(w_arr) = cid_font.get::<Array<'_>>(keys::W) {
+                        parse_cid_widths(&w_arr, &mut cid_widths);
+                    }
+                    if to_unicode.is_none() {
+                        if let Some(csi) = cid_font.get::<Dict<'_>>(keys::CIDSYSTEMINFO) {
+                            if let (Some(reg), Some(ord)) = (
+                                csi.get::<hayro_syntax::object::String<'_>>(b"Registry"),
+                                csi.get::<hayro_syntax::object::String<'_>>(b"Ordering"),
+                            ) {
+                                let fam = CidFamily::from_registry_ordering(&reg, &ord);
+                                if let Some(ucs2_name) = fam.ucs2_cmap() {
+                                    if let Some(raw) = hayro_cmap::load_embedded(ucs2_name) {
+                                        ucs2_cmap = CMap::parse(raw, hayro_cmap::load_embedded);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(fd) = dict.get::<Dict<'_>>(keys::FONT_DESC) {
+                if let Some(mw) = fd.get::<f32>(keys::MISSING_WIDTH) {
+                    if mw > 0.0 && mw.is_finite() {
+                        default_width = mw;
+                    }
+                }
+            }
+            if let Some(widths_arr) = dict.get::<Array<'_>>(keys::WIDTHS) {
+                let first_char = dict.get::<u32>(keys::FIRST_CHAR).unwrap_or(0);
+                let widths: Vec<f32> = widths_arr
+                    .iter::<f32>()
+                    .map(|w| {
+                        if w.is_finite() && w >= 0.0 {
+                            w
+                        } else {
+                            default_width
+                        }
+                    })
+                    .collect();
+                if !widths.is_empty() {
+                    simple_widths = Some((first_char, widths));
+                }
+            }
+        }
+
+        Self {
+            to_unicode,
+            encoding_cmap,
+            ucs2_cmap,
+            is_type0,
+            is_two_byte,
+            is_bold,
+            base_encoding,
+            encoding_diffs,
+            simple_widths,
+            cid_widths,
+            default_width,
+        }
+    }
+
+    fn width_for_code(&self, code: u32) -> f32 {
+        if self.is_type0 {
+            self.cid_widths
+                .get(&code)
+                .copied()
+                .unwrap_or(self.default_width)
+        } else if let Some((first, widths)) = &self.simple_widths {
+            code.checked_sub(*first)
+                .and_then(|idx| widths.get(idx as usize).copied())
+                .unwrap_or(self.default_width)
+        } else {
+            self.default_width
+        }
+    }
+
+    /// Decode raw PDF string bytes into Unicode text AND total glyph advance width
+    /// (in 1/1000 text space units, plus char count and space count for Tc/Tw).
+    fn decode_and_measure(&self, bytes: &[u8]) -> (String, f32, usize, usize) {
+        let mut out = String::with_capacity(bytes.len());
+        let mut total_w = 0.0f32;
+        let mut glyphs = 0usize;
+        let mut spaces = 0usize;
+
+        if let Some(cmap) = &self.to_unicode {
+            let mut i = 0;
+            while i < bytes.len() {
+                let mut matched = false;
+                if self.is_two_byte && i + 1 < bytes.len() {
+                    let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
+                    if let Some(bf) = cmap.lookup_bf_string(code2) {
+                        let was_space = push_bf(&bf, &mut out);
+                        total_w += self.width_for_code(code2);
+                        glyphs += 1;
+                        if was_space {
+                            spaces += 1;
+                        }
+                        i += 2;
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    let code1 = u32::from(bytes[i]);
+                    if let Some(bf) = cmap.lookup_bf_string(code1) {
+                        let was_space = push_bf(&bf, &mut out);
+                        total_w += self.width_for_code(code1);
+                        glyphs += 1;
+                        if was_space || code1 == 0x20 {
+                            spaces += 1;
+                        }
+                        i += 1;
+                        matched = true;
+                    } else if !self.is_two_byte && i + 1 < bytes.len() {
+                        let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
+                        if let Some(bf) = cmap.lookup_bf_string(code2) {
+                            let was_space = push_bf(&bf, &mut out);
+                            total_w += self.width_for_code(code2);
+                            glyphs += 1;
+                            if was_space {
+                                spaces += 1;
+                            }
+                            i += 2;
+                            matched = true;
+                        }
+                    }
+                }
+                if !matched {
+                    if self.is_two_byte && i + 1 < bytes.len() {
+                        let code2 = u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]]);
+                        total_w += self.width_for_code(code2);
+                        glyphs += 1;
+                        i += 2;
+                    } else {
+                        let b = bytes[i];
+                        push_single_byte(b, &self.encoding_diffs, self.base_encoding, &mut out);
+                        total_w += self.width_for_code(u32::from(b));
+                        glyphs += 1;
+                        if b == b' ' {
+                            spaces += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            return (out, total_w, glyphs, spaces);
+        }
+
+        // Type0 CID fallback via encoding CMap + Adobe UCS2 CMap.
+        if self.is_type0 {
+            if let (Some(enc), Some(ucs2)) = (&self.encoding_cmap, &self.ucs2_cmap) {
+                let mut i = 0;
+                while i < bytes.len() {
+                    let mut decoded_step = None;
+                    for len in [2u8, 1u8] {
+                        let n = usize::from(len);
+                        if i + n <= bytes.len() {
+                            let code = if n == 2 {
+                                u32::from_be_bytes([0, 0, bytes[i], bytes[i + 1]])
+                            } else {
+                                u32::from(bytes[i])
+                            };
+                            if let Some(cid) = enc.lookup_cid_code(code, len) {
+                                if let Some(bf) = ucs2.lookup_bf_string(cid) {
+                                    decoded_step = Some((n, cid, bf));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((n, cid, bf)) = decoded_step {
+                        let was_space = push_bf(&bf, &mut out);
+                        total_w += self.width_for_code(cid);
+                        glyphs += 1;
+                        if was_space {
+                            spaces += 1;
+                        }
+                        i += n;
+                    } else {
+                        i += if i + 1 < bytes.len() { 2 } else { 1 };
+                    }
+                }
+                return (out, total_w, glyphs, spaces);
+            }
+        }
+
+        if self.is_two_byte {
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                let u = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+                if let Some(ch) = char::from_u32(u32::from(u)) {
+                    if !ch.is_control() || ch == '\t' {
+                        out.push(ch);
+                        if ch == ' ' {
+                            spaces += 1;
+                        }
+                    }
+                }
+                total_w += self.width_for_code(u32::from(u));
+                glyphs += 1;
+                i += 2;
+            }
+            return (out, total_w, glyphs, spaces);
+        }
+
+        for &b in bytes {
+            push_single_byte(b, &self.encoding_diffs, self.base_encoding, &mut out);
+            total_w += self.width_for_code(u32::from(b));
+            glyphs += 1;
+            if b == b' ' {
+                spaces += 1;
+            }
+        }
+        (out, total_w, glyphs, spaces)
+    }
+}
+
+fn parse_cid_widths(arr: &Array<'_>, out: &mut HashMap<u32, f32>) {
+    let items: Vec<Object<'_>> = arr.iter::<Object<'_>>().collect();
+    let mut i = 0;
+    while i < items.len() {
+        let Some(first) = items[i].clone().into_i32() else {
+            i += 1;
+            continue;
+        };
+        if first < 0 {
+            i += 1;
+            continue;
+        }
+        let first_cid = first as u32;
+        if let Some(Object::Array(widths)) = items.get(i + 1) {
+            for (offset, w) in widths.iter::<f32>().enumerate() {
+                if w.is_finite() && w >= 0.0 && out.len() < 65_536 {
+                    out.insert(first_cid.saturating_add(offset as u32), w);
+                }
+            }
+            i += 2;
+        } else if let (Some(Object::Number(last_n)), Some(Object::Number(w_n))) =
+            (items.get(i + 1), items.get(i + 2))
+        {
+            let last_cid = last_n.as_i64().max(i64::from(first)) as u32;
+            let w = w_n.as_f32();
+            if w.is_finite() && w >= 0.0 {
+                let count = last_cid.saturating_sub(first_cid).min(4096);
+                for off in 0..=count {
+                    if out.len() < 65_536 {
+                        out.insert(first_cid.saturating_add(off), w);
+                    }
+                }
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn push_bf(bf: &BfString, out: &mut String) -> bool {
+    match bf {
+        BfString::Char(c) => {
+            if *c != '\0' {
+                out.push(*c);
+            }
+            *c == ' '
+        }
+        BfString::String(s) => {
+            for ch in s.chars() {
+                if ch != '\0' {
+                    out.push(ch);
+                }
+            }
+            s.as_str() == " "
+        }
+    }
+}
+
+fn push_single_byte(b: u8, diffs: &HashMap<u8, String>, enc: BaseEncoding, out: &mut String) {
+    if let Some(s) = diffs.get(&b) {
+        out.push_str(s);
+        return;
+    }
+    if (0x20..=0x7E).contains(&b) {
+        out.push(b as char);
+        return;
+    }
+    let ch = match enc {
+        BaseEncoding::WinAnsi | BaseEncoding::Standard => match b {
+            0x80 => '€',
+            0x82 => '‚',
+            0x83 => 'ƒ',
+            0x84 => '„',
+            0x85 => '…',
+            0x86 => '†',
+            0x87 => '‡',
+            0x88 => 'ˆ',
+            0x89 => '‰',
+            0x8A => 'Š',
+            0x8B => '‹',
+            0x8C => 'Œ',
+            0x8E => 'Ž',
+            0x91 => '‘',
+            0x92 => '’',
+            0x93 => '“',
+            0x94 => '”',
+            0x95 => '•',
+            0x96 => '–',
+            0x97 => '—',
+            0x98 => '˜',
+            0x99 => '™',
+            0x9A => 'š',
+            0x9B => '›',
+            0x9C => 'œ',
+            0x9E => 'ž',
+            0x9F => 'Ÿ',
+            0xA0 => ' ',
+            0xA1..=0xFF => char::from(b),
+            _ => return,
+        },
+        BaseEncoding::MacRoman => match b {
+            0x80 => 'Ä',
+            0x81 => 'Å',
+            0x82 => 'Ç',
+            0x83 => 'É',
+            0x84 => 'Ñ',
+            0x85 => 'Ö',
+            0x86 => 'Ü',
+            0x87 => 'á',
+            0x88 => 'à',
+            0x89 => 'â',
+            0x8A => 'ä',
+            0x8B => 'ã',
+            0x8C => 'å',
+            0x8D => 'ç',
+            0x8E => 'é',
+            0x8F => 'è',
+            0x90 => 'ê',
+            0x91 => 'ë',
+            0x92 => 'í',
+            0x93 => 'ì',
+            0x94 => 'î',
+            0x95 => 'ï',
+            0x96 => 'ñ',
+            0x97 => 'ó',
+            0x98 => 'ò',
+            0x99 => 'ô',
+            0x9A => 'ö',
+            0x9B => 'õ',
+            0x9C => 'ú',
+            0x9D => 'ù',
+            0x9E => 'û',
+            0x9F => 'ü',
+            0xA5 => '•',
+            0xCA => ' ',
+            0xC9 => '…',
+            0xD0 => '–',
+            0xD1 => '—',
+            0xD2 => '“',
+            0xD3 => '”',
+            0xD4 => '‘',
+            0xD5 => '’',
+            _ if b >= 0x80 => char::from(b),
+            _ => return,
+        },
+    };
+    out.push(ch);
+}
+
+fn glyph_name_to_unicode(raw: &str) -> Option<String> {
+    // Strip Adobe suffix extensions like `.oldstyle`, `.sc`, `.alt`.
+    let name = raw.split('.').next().unwrap_or(raw);
+    if name.len() == 1 && name.as_bytes()[0].is_ascii_graphic() {
+        return Some(name.to_string());
+    }
+    // `uniXXXX` or `uXXXX` Adobe Glyph List convention.
+    if let Some(hex) = name.strip_prefix("uni") {
+        if hex.len() >= 4 && hex.len() % 4 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut units = Vec::with_capacity(hex.len() / 4);
+            for chunk in hex.as_bytes().as_chunks::<4>().0 {
+                if let Ok(s) = std::str::from_utf8(chunk) {
+                    if let Ok(v) = u16::from_str_radix(s, 16) {
+                        units.push(v);
+                    }
+                }
+            }
+            if !units.is_empty() {
+                return Some(String::from_utf16_lossy(&units));
+            }
+        }
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                if let Some(ch) = char::from_u32(cp) {
+                    return Some(ch.to_string());
+                }
+            }
+        }
+    }
+
+    let mapped: &str = match name {
+        "space" | "nbspace" => " ",
+        "exclam" => "!",
+        "quotedbl" => "\"",
+        "numbersign" => "#",
+        "dollar" => "$",
+        "percent" => "%",
+        "ampersand" => "&",
+        "quotesingle" => "'",
+        "parenleft" => "(",
+        "parenright" => ")",
+        "asterisk" => "*",
+        "plus" => "+",
+        "comma" => ",",
+        "hyphen" | "sfthyphen" => "-",
+        "minus" => "−",
+        "period" => ".",
+        "slash" => "/",
+        "zero" => "0",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        "colon" => ":",
+        "semicolon" => ";",
+        "less" => "<",
+        "equal" => "=",
+        "greater" => ">",
+        "question" => "?",
+        "at" => "@",
+        "bracketleft" => "[",
+        "backslash" => "\\",
+        "bracketright" => "]",
+        "asciicircum" => "^",
+        "underscore" => "_",
+        "grave" => "`",
+        "braceleft" => "{",
+        "bar" => "|",
+        "braceright" => "}",
+        "asciitilde" => "~",
+        // Ligatures & typographic punctuation
+        "fi" => "fi",
+        "fl" => "fl",
+        "ff" => "ff",
+        "ffi" => "ffi",
+        "ffl" => "ffl",
+        "endash" => "–",
+        "emdash" => "—",
+        "quoteleft" => "‘",
+        "quoteright" => "’",
+        "quotedblleft" => "“",
+        "quotedblright" => "”",
+        "quotesinglbase" => "‚",
+        "quotedblbase" => "„",
+        "guillemotleft" => "«",
+        "guillemotright" => "»",
+        "guilsinglleft" => "‹",
+        "guilsinglright" => "›",
+        "bullet" => "•",
+        "ellipsis" => "…",
+        "dagger" => "†",
+        "daggerdbl" => "‡",
+        "section" => "§",
+        "paragraph" => "¶",
+        "copyright" => "©",
+        "registered" => "®",
+        "trademark" => "™",
+        "degree" => "°",
+        "plusminus" => "±",
+        "multiply" => "×",
+        "divide" => "÷",
+        "fraction" => "/",
+        "periodcentered" | "middot" => "·",
+        "Euro" => "€",
+        "sterling" => "£",
+        "yen" => "¥",
+        "cent" => "¢",
+        // Common accented Latin
+        "Agrave" => "À",
+        "Aacute" => "Á",
+        "Acircumflex" => "Â",
+        "Atilde" => "Ã",
+        "Adieresis" => "Ä",
+        "Aring" => "Å",
+        "AE" => "Æ",
+        "Ccedilla" => "Ç",
+        "Egrave" => "È",
+        "Eacute" => "É",
+        "Ecircumflex" => "Ê",
+        "Edieresis" => "Ë",
+        "Igrave" => "Ì",
+        "Iacute" => "Í",
+        "Icircumflex" => "Î",
+        "Idieresis" => "Ï",
+        "Ntilde" => "Ñ",
+        "Ograve" => "Ò",
+        "Oacute" => "Ó",
+        "Ocircumflex" => "Ô",
+        "Otilde" => "Õ",
+        "Odieresis" => "Ö",
+        "Oslash" => "Ø",
+        "Ugrave" => "Ù",
+        "Uacute" => "Ú",
+        "Ucircumflex" => "Û",
+        "Udieresis" => "Ü",
+        "Yacute" => "Ý",
+        "Ydieresis" => "Ÿ",
+        "Lslash" => "Ł",
+        "OE" => "Œ",
+        "Scaron" => "Š",
+        "Zcaron" => "Ž",
+        "germandbls" => "ß",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acircumflex" => "â",
+        "atilde" => "ã",
+        "adieresis" => "ä",
+        "aring" => "å",
+        "ae" => "æ",
+        "ccedilla" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecircumflex" => "ê",
+        "edieresis" => "ë",
+        "igrave" => "ì",
+        "iacute" => "í",
+        "icircumflex" => "î",
+        "idieresis" => "ï",
+        "ntilde" => "ñ",
+        "ograve" => "ò",
+        "oacute" => "ó",
+        "ocircumflex" => "ô",
+        "otilde" => "õ",
+        "odieresis" => "ö",
+        "oslash" => "ø",
+        "ugrave" => "ù",
+        "uacute" => "ú",
+        "ucircumflex" => "û",
+        "udieresis" => "ü",
+        "yacute" => "ý",
+        "ydieresis" => "ÿ",
+        "lslash" => "ł",
+        "oe" => "œ",
+        "scaron" => "š",
+        "zcaron" => "ž",
+        "dotlessi" => "ı",
+        // Greek & math symbols (crucial for scientific/arXiv PDFs)
+        "Alpha" => "Α",
+        "Beta" => "Β",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Epsilon" => "Ε",
+        "Zeta" => "Ζ",
+        "Eta" => "Η",
+        "Theta" => "Θ",
+        "Iota" => "Ι",
+        "Kappa" => "Κ",
+        "Lambda" => "Λ",
+        "Mu" => "Μ",
+        "Nu" => "Ν",
+        "Xi" => "Ξ",
+        "Omicron" => "Ο",
+        "Pi" => "Π",
+        "Rho" => "Ρ",
+        "Sigma" => "Σ",
+        "Tau" => "Τ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Chi" => "Χ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" | "epsilon1" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" | "theta1" => "θ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "omicron" => "ο",
+        "pi" => "π",
+        "rho" => "ρ",
+        "sigma" => "σ",
+        "sigma1" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" | "phi1" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        "infinity" => "∞",
+        "summation" => "∑",
+        "product" => "∏",
+        "integral" => "∫",
+        "partialdiff" => "∂",
+        "lessequal" => "≤",
+        "greaterequal" => "≥",
+        "notequal" => "≠",
+        "approxequal" => "≈",
+        "equivalence" => "≡",
+        "similar" => "∼",
+        "proportional" => "∝",
+        "element" => "∈",
+        "notelement" => "∉",
+        "propersubset" => "⊂",
+        "propersuperset" => "⊃",
+        "reflexsubset" => "⊆",
+        "reflexsuperset" => "⊇",
+        "union" => "∪",
+        "intersection" => "∩",
+        "emptyset" => "∅",
+        "universal" => "∀",
+        "existential" => "∃",
+        "logicaland" => "∧",
+        "logicalor" => "∨",
+        "logicalnot" => "¬",
+        "arrowright" => "→",
+        "arrowleft" => "←",
+        "arrowboth" => "↔",
+        "arrowdblright" => "⇒",
+        "arrowdblleft" => "⇐",
+        "arrowdblboth" => "⇔",
+        "radical" => "√",
+        "perpendicular" => "⊥",
+        "therefore" => "∴",
+        "asteriskmath" => "∗",
+        "circleplus" => "⊕",
+        "circlemultiply" => "⊗",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+#[derive(Clone, Copy)]
+struct Matrix([f32; 6]);
+
+impl Matrix {
+    fn identity() -> Self {
+        Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let [a1, b1, c1, d1, e1, f1] = self.0;
+        let [a2, b2, c2, d2, e2, f2] = rhs.0;
+        Self([
+            a1 * a2 + b1 * c2,
+            a1 * b2 + b1 * d2,
+            c1 * a2 + d1 * c2,
+            c1 * b2 + d1 * d2,
+            e1 * a2 + f1 * c2 + e2,
+            e1 * b2 + f1 * d2 + f2,
+        ])
+    }
+
+    fn translate(tx: f32, ty: f32) -> Self {
+        Self([1.0, 0.0, 0.0, 1.0, tx, ty])
+    }
+
+    fn point(self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    fn scale_y(self) -> f32 {
+        self.0[2].hypot(self.0[3]).max(0.1)
+    }
+}
+
+#[derive(Clone)]
+struct GraphicsState {
+    ctm: Matrix,
+    char_spacing: f32,
+    word_spacing: f32,
+    horiz_scaling: f32,
+    leading: f32,
+    font_size: f32,
+    text_rise: f32,
+    current_font: Option<String>,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self {
+            ctm: Matrix::identity(),
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horiz_scaling: 1.0,
+            leading: 0.0,
+            font_size: 12.0,
+            text_rise: 0.0,
+            current_font: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Span {
+    x0: f32,
+    x1: f32,
+    y: f32,
+    font_size: f32,
+    is_bold: bool,
+    text: String,
+}
+
+struct PageTextExtractor {
+    state: GraphicsState,
+    state_stack: Vec<GraphicsState>,
+    tm: Matrix,
+    tlm: Matrix,
+    fonts: HashMap<String, FontInfo>,
+    rotation: Rotation,
+    page_w: f32,
+    page_h: f32,
+    spans: Vec<Span>,
+    visited_forms: HashSet<ObjectIdentifier>,
+}
+
+impl PageTextExtractor {
+    fn new(page: &Page<'_>) -> Self {
+        let (page_w, page_h) = page.base_dimensions();
+        Self {
+            state: GraphicsState::default(),
+            state_stack: Vec::new(),
+            tm: Matrix::identity(),
+            tlm: Matrix::identity(),
+            fonts: HashMap::new(),
+            rotation: page.rotation(),
+            page_w,
+            page_h,
+            spans: Vec::new(),
+            visited_forms: HashSet::new(),
+        }
+    }
+
+    fn map_page_point(&self, x: f32, y: f32) -> (f32, f32) {
+        match self.rotation {
+            Rotation::None => (x, y),
+            Rotation::Horizontal => (self.page_h - y, x),
+            Rotation::Flipped => (self.page_w - x, self.page_h - y),
+            Rotation::FlippedHorizontal => (y, self.page_w - x),
+        }
+    }
+
+    fn show_bytes(&mut self, bytes: &[u8]) {
+        let (text, width_thousandths, glyphs, spaces, is_bold) =
+            if let Some(fname) = &self.state.current_font {
+                if let Some(font) = self.fonts.get(fname) {
+                    let (t, w, g, sp) = font.decode_and_measure(bytes);
+                    (t, w, g, sp, font.is_bold)
+                } else {
+                    let t: String = bytes
+                        .iter()
+                        .filter(|&&b| (0x20..=0x7E).contains(&b))
+                        .map(|&b| b as char)
+                        .collect();
+                    let g = t.chars().count();
+                    let sp = t.bytes().filter(|&b| b == b' ').count();
+                    (t, g as f32 * 520.0, g, sp, false)
+                }
+            } else {
+                let t: String = bytes
+                    .iter()
+                    .filter(|&&b| (0x20..=0x7E).contains(&b))
+                    .map(|&b| b as char)
+                    .collect();
+                let g = t.chars().count();
+                let sp = t.bytes().filter(|&b| b == b' ').count();
+                (t, g as f32 * 520.0, g, sp, false)
+            };
+
+        let fs = self.state.font_size.abs();
+        let tz = self.state.horiz_scaling;
+        let advance = ((width_thousandths / 1000.0) * fs
+            + glyphs as f32 * self.state.char_spacing
+            + spaces as f32 * self.state.word_spacing)
+            * tz;
+
+        if !text.is_empty() {
+            let combined = self.tm.mul(self.state.ctm);
+            let (rx0, ry0) = combined.point(0.0, self.state.text_rise);
+            let (rx1, _) = combined.point(advance, self.state.text_rise);
+            let (x0, y) = self.map_page_point(rx0, ry0);
+            let (x1, _) = self.map_page_point(rx1, ry0);
+            let eff_size = (fs * combined.scale_y()).max(1.0);
+            let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+            self.spans.push(Span {
+                x0: lo_x,
+                x1: hi_x,
+                y,
+                font_size: eff_size,
+                is_bold,
+                text,
+            });
+        }
+
+        self.tm = Matrix::translate(advance, 0.0).mul(self.tm);
+    }
+
+    fn run_stream(&mut self, data: &[u8], resources: &Resources<'_>, depth: usize) {
+        if depth > MAX_FORM_XOBJECT_DEPTH {
+            return;
+        }
+        let mut iter = TypedIter::new(data);
+        while let Some(op) = iter.next() {
+            match op {
+                TypedInstruction::SaveState(_) => {
+                    self.state_stack.push(self.state.clone());
+                }
+                TypedInstruction::RestoreState(_) => {
+                    if let Some(prev) = self.state_stack.pop() {
+                        self.state = prev;
+                    }
+                }
+                TypedInstruction::Transform(t) => {
+                    let m = Matrix([
+                        t.0.as_f32(),
+                        t.1.as_f32(),
+                        t.2.as_f32(),
+                        t.3.as_f32(),
+                        t.4.as_f32(),
+                        t.5.as_f32(),
+                    ]);
+                    self.state.ctm = m.mul(self.state.ctm);
+                }
+                TypedInstruction::BeginText(_) => {
+                    self.tm = Matrix::identity();
+                    self.tlm = Matrix::identity();
+                }
+                TypedInstruction::EndText(_) => {}
+                TypedInstruction::CharacterSpacing(tc) => {
+                    self.state.char_spacing = tc.0.as_f32();
+                }
+                TypedInstruction::WordSpacing(tw) => {
+                    self.state.word_spacing = tw.0.as_f32();
+                }
+                TypedInstruction::HorizontalScaling(tz) => {
+                    let v = tz.0.as_f32() / 100.0;
+                    if v.is_finite() && v.abs() > 0.01 {
+                        self.state.horiz_scaling = v;
+                    }
+                }
+                TypedInstruction::TextRise(ts) => {
+                    self.state.text_rise = ts.0.as_f32();
+                }
+                TypedInstruction::TextFont(tf) => {
+                    let name = tf.0.as_str().to_string();
+                    self.state.font_size = tf.1.as_f32();
+                    if !self.fonts.contains_key(&name) {
+                        if let Some(fdict) = resources.get_font(tf.0) {
+                            self.fonts.insert(name.clone(), FontInfo::from_dict(&fdict));
+                        }
+                    }
+                    self.state.current_font = Some(name);
+                }
+                TypedInstruction::TextLeading(tl) => {
+                    self.state.leading = tl.0.as_f32();
+                }
+                TypedInstruction::NextLine(td) => {
+                    self.tlm = Matrix::translate(td.0.as_f32(), td.1.as_f32()).mul(self.tlm);
+                    self.tm = self.tlm;
+                }
+                TypedInstruction::NextLineAndSetLeading(td) => {
+                    self.state.leading = -td.1.as_f32();
+                    self.tlm = Matrix::translate(td.0.as_f32(), td.1.as_f32()).mul(self.tlm);
+                    self.tm = self.tlm;
+                }
+                TypedInstruction::NextLineUsingLeading(_) => {
+                    self.tlm = Matrix::translate(0.0, -self.state.leading).mul(self.tlm);
+                    self.tm = self.tlm;
+                }
+                TypedInstruction::SetTextMatrix(tm) => {
+                    let m = Matrix([
+                        tm.0.as_f32(),
+                        tm.1.as_f32(),
+                        tm.2.as_f32(),
+                        tm.3.as_f32(),
+                        tm.4.as_f32(),
+                        tm.5.as_f32(),
+                    ]);
+                    self.tm = m;
+                    self.tlm = m;
+                }
+                TypedInstruction::ShowText(st) => {
+                    self.show_bytes(st.0);
+                }
+                TypedInstruction::NextLineAndShowText(st) => {
+                    self.tlm = Matrix::translate(0.0, -self.state.leading).mul(self.tlm);
+                    self.tm = self.tlm;
+                    self.show_bytes(st.0);
+                }
+                TypedInstruction::ShowTextWithParameters(st) => {
+                    self.state.word_spacing = st.0.as_f32();
+                    self.state.char_spacing = st.1.as_f32();
+                    self.tlm = Matrix::translate(0.0, -self.state.leading).mul(self.tlm);
+                    self.tm = self.tlm;
+                    self.show_bytes(st.2);
+                }
+                TypedInstruction::ShowTexts(arr) => {
+                    let fs = self.state.font_size.abs();
+                    let tz = self.state.horiz_scaling;
+                    for item in arr.0.iter::<Object<'_>>() {
+                        match item {
+                            Object::String(s) => {
+                                self.show_bytes(&s);
+                            }
+                            Object::Number(n) => {
+                                // Negative displacement moves right in PDF horizontal text space.
+                                let tx = (-n.as_f32() / 1000.0) * fs * tz;
+                                self.tm = Matrix::translate(tx, 0.0).mul(self.tm);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TypedInstruction::XObject(xobj) => {
+                    if let Some(stream) = resources.get_x_object(xobj.0) {
+                        let is_form = stream
+                            .dict()
+                            .get::<Name<'_>>(keys::SUBTYPE)
+                            .is_some_and(|n| n.as_str() == "Form");
+                        if is_form {
+                            let form_id = stream.dict().obj_id();
+                            if let Some(id) = form_id {
+                                if !self.visited_forms.insert(id) {
+                                    continue;
+                                }
+                            }
+                            if let Ok(decoded) = stream.decoded() {
+                                let child_res = stream
+                                    .dict()
+                                    .get::<Dict<'_>>(keys::RESOURCES)
+                                    .map(|d| Resources::from_parent(d, resources.clone()))
+                                    .unwrap_or_else(|| resources.clone());
+                                self.state_stack.push(self.state.clone());
+                                if let Some(mat_arr) = stream.dict().get::<Array<'_>>(keys::MATRIX)
+                                {
+                                    let vals: Vec<f32> = mat_arr.iter::<f32>().collect();
+                                    if vals.len() == 6 {
+                                        let fm = Matrix([
+                                            vals[0], vals[1], vals[2], vals[3], vals[4], vals[5],
+                                        ]);
+                                        self.state.ctm = fm.mul(self.state.ctm);
+                                    }
+                                }
+                                let saved_fonts = self.fonts.clone();
+                                self.fonts.clear();
+                                self.run_stream(&decoded, &child_res, depth + 1);
+                                self.fonts = saved_fonts;
+                                if let Some(prev) = self.state_stack.pop() {
+                                    self.state = prev;
+                                }
+                            }
+                            if let Some(id) = form_id {
+                                self.visited_forms.remove(&id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct TextLine {
+    y: f32,
+    font_size: f32,
+    is_bold: bool,
+    text: String,
+}
+
+fn format_spans(spans: Vec<Span>, page_width: f32, markdown: bool) -> String {
+    let spans: Vec<Span> = spans
+        .into_iter()
+        .filter(|s| !s.text.trim().is_empty() && s.y.is_finite() && s.x0.is_finite())
+        .collect();
+    if spans.is_empty() {
+        return String::new();
+    }
+
+    let body_font_size = compute_median_font_size(&spans);
+    let mut regions: Vec<Vec<Span>> = Vec::new();
+    xy_cut_partition(spans, body_font_size, page_width, 0, &mut regions);
+
+    let mut blocks: Vec<String> = Vec::new();
+    for region in regions {
+        let lines = group_region_into_lines(region);
+        let formatted = format_region_lines(&lines, body_font_size, markdown);
+        if !formatted.is_empty() {
+            blocks.push(formatted);
+        }
+    }
+    blocks.join("\n\n")
+}
+
+fn compute_median_font_size(spans: &[Span]) -> f32 {
+    let mut sizes: Vec<(f32, usize)> = spans
+        .iter()
+        .map(|s| (s.font_size, s.text.trim().chars().count().max(1)))
+        .collect();
+    sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total_chars: usize = sizes.iter().map(|(_, c)| *c).sum();
+    let half = total_chars / 2;
+    let mut acc = 0usize;
+    for (sz, c) in sizes {
+        acc += c;
+        if acc >= half {
+            return sz.max(6.0);
+        }
+    }
+    10.0
+}
+
+/// Recursive XY-cut layout segmentation:
+/// 1. Try a vertical column gutter split first if two+ columns overlap vertically across >= 3 lines.
+/// 2. Otherwise try a full-width horizontal split (e.g., title/header banner above 2-column body)
+///    so nested column regions below the banner are still detected.
+fn xy_cut_partition(
+    spans: Vec<Span>,
+    body_size: f32,
+    page_width: f32,
+    depth: usize,
+    out: &mut Vec<Vec<Span>>,
+) {
+    if spans.len() < 6 || depth >= MAX_XY_CUT_DEPTH {
+        if !spans.is_empty() {
+            out.push(spans);
+        }
+        return;
+    }
+
+    if let Some(split_x) = find_vertical_column_gutter(&spans, body_size, page_width) {
+        let has_both = spans.iter().any(|s| (s.x0 + s.x1) * 0.5 < split_x)
+            && spans.iter().any(|s| (s.x0 + s.x1) * 0.5 >= split_x);
+        if has_both {
+            let (left, right): (Vec<Span>, Vec<Span>) = spans
+                .into_iter()
+                .partition(|sp| (sp.x0 + sp.x1) * 0.5 < split_x);
+            xy_cut_partition(left, body_size, page_width, depth + 1, out);
+            xy_cut_partition(right, body_size, page_width, depth + 1, out);
+            return;
+        }
+    }
+
+    if let Some(split_y) = find_horizontal_band_cut(&spans, body_size) {
+        let has_both = spans.iter().any(|s| s.y >= split_y) && spans.iter().any(|s| s.y < split_y);
+        if has_both {
+            let (top, bottom): (Vec<Span>, Vec<Span>) =
+                spans.into_iter().partition(|sp| sp.y >= split_y);
+            xy_cut_partition(top, body_size, page_width, depth + 1, out);
+            xy_cut_partition(bottom, body_size, page_width, depth + 1, out);
+            return;
+        }
+    }
+
+    out.push(spans);
+}
+
+fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
+    let min_gutter = (body_size * 1.15).max(10.0);
+    let mut intervals: Vec<(f32, f32)> =
+        spans.iter().map(|s| (s.x0, s.x1.max(s.x0 + 1.0))).collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let region_min_x = intervals.first()?.0;
+    let region_max_x = intervals
+        .iter()
+        .map(|(_, hi)| *hi)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let region_width = region_max_x - region_min_x;
+    if region_width < page_width * 0.45 {
+        return None;
+    }
+
+    // Merge overlapping X intervals to find true zero-crossing gutters.
+    let mut best_gutter: Option<(f32, f32)> = None; // (gap_width, mid_x)
+    let mut cur_max = intervals[0].1;
+    for (lo, hi) in intervals.into_iter().skip(1) {
+        if lo > cur_max + min_gutter {
+            let gap = lo - cur_max;
+            let mid = (cur_max + lo) * 0.5;
+            let left_spans: Vec<&Span> = spans.iter().filter(|s| s.x1 <= mid).collect();
+            let right_spans: Vec<&Span> = spans.iter().filter(|s| s.x0 >= mid).collect();
+            let left_width = left_spans
+                .iter()
+                .map(|s| s.x1)
+                .fold(f32::NEG_INFINITY, f32::max)
+                - left_spans
+                    .iter()
+                    .map(|s| s.x0)
+                    .fold(f32::INFINITY, f32::min);
+            let right_width = right_spans
+                .iter()
+                .map(|s| s.x1)
+                .fold(f32::NEG_INFINITY, f32::max)
+                - right_spans
+                    .iter()
+                    .map(|s| s.x0)
+                    .fold(f32::INFINITY, f32::min);
+            // Require both sides to hold real prose-width columns (>= 22% of page width),
+            // keeping narrow key-value label columns (e.g., RFC metadata headers) paired.
+            if left_width >= page_width * 0.22 && right_width >= page_width * 0.22 {
+                let left_lines = distinct_line_count(left_spans.into_iter(), body_size);
+                let right_lines = distinct_line_count(right_spans.into_iter(), body_size);
+                if left_lines >= 3
+                    && right_lines >= 3
+                    && best_gutter.is_none_or(|(best_gap, _)| gap > best_gap)
+                {
+                    best_gutter = Some((gap, mid));
+                }
+            }
+        }
+        cur_max = cur_max.max(hi);
+    }
+    best_gutter.map(|(_, mid)| mid)
+}
+
+fn find_horizontal_band_cut(spans: &[Span], body_size: f32) -> Option<f32> {
+    // Only split horizontally when a clear vertical gap separates a top band from a
+    // lower band that itself contains a multi-column gutter (avoids fragmenting normal prose).
+    let mut ys: Vec<f32> = spans.iter().map(|s| s.y).collect();
+    ys.sort_by(|a, b| b.total_cmp(a));
+    let min_gap = (body_size * 1.8).max(16.0);
+    for pair in ys.windows(2) {
+        if pair[0] - pair[1] >= min_gap {
+            let mid_y = (pair[0] + pair[1]) * 0.5;
+            let top_count = spans.iter().filter(|s| s.y >= mid_y).count();
+            let bot_count = spans.len() - top_count;
+            if top_count >= 1 && bot_count >= 6 {
+                return Some(mid_y);
+            }
+        }
+    }
+    None
+}
+
+fn distinct_line_count<'a>(spans: impl Iterator<Item = &'a Span>, body_size: f32) -> usize {
+    let mut ys: Vec<f32> = spans.map(|s| s.y).collect();
+    if ys.is_empty() {
+        return 0;
+    }
+    ys.sort_by(|a, b| b.total_cmp(a));
+    let tol = (body_size * 0.45).max(2.0);
+    let mut count = 1usize;
+    let mut last_y = ys[0];
+    for y in ys.into_iter().skip(1) {
+        if (last_y - y).abs() > tol {
+            count += 1;
+            last_y = y;
+        }
+    }
+    count
+}
+
+fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
+    spans.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x0.total_cmp(&b.x0)));
+
+    let mut bands: Vec<(f32, f32, Vec<Span>)> = Vec::new();
+    for sp in spans {
+        let tol = (sp.font_size * 0.45).max(2.0);
+        if let Some(last) = bands.last_mut() {
+            if (last.0 - sp.y).abs() <= tol.max(last.1 * 0.45) {
+                last.2.push(sp);
+                continue;
+            }
+        }
+        let y = sp.y;
+        let fs = sp.font_size;
+        bands.push((y, fs, vec![sp]));
+    }
+
+    let mut lines = Vec::with_capacity(bands.len());
+    for (y, _, mut band) in bands {
+        band.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut text = String::new();
+        let mut prev_x1: Option<f32> = None;
+        let mut max_fs = 0.0f32;
+        let mut bold_chars = 0usize;
+        let mut total_chars = 0usize;
+
+        for sp in band {
+            let trimmed_len = sp.text.trim().chars().count();
+            total_chars += trimmed_len;
+            if sp.is_bold {
+                bold_chars += trimmed_len;
+            }
+            max_fs = max_fs.max(sp.font_size);
+
+            if let Some(px1) = prev_x1 {
+                let space_gap = (sp.font_size * 0.16).max(1.2);
+                if !text.ends_with(' ') && !sp.text.starts_with(' ') && sp.x0 - px1 > space_gap {
+                    text.push(' ');
+                }
+            }
+            text.push_str(&sp.text);
+            prev_x1 = Some(prev_x1.map_or(sp.x1, |p| p.max(sp.x1)));
+        }
+
+        let clean = text.trim().to_string();
+        if !clean.is_empty() {
+            lines.push(TextLine {
+                y,
+                font_size: max_fs.max(1.0),
+                is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
+                text: clean,
+            });
+        }
+    }
+    lines
+}
+
+fn format_region_lines(lines: &[TextLine], body_size: f32, markdown: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut prev_y: Option<f32> = None;
+    let mut prev_fs = body_size;
+    let mut prev_was_heading = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let wrapped_prose = is_part_of_wrapped_block(lines, idx);
+        let heading_level = if markdown && !wrapped_prose {
+            classify_heading_level(line, body_size)
+        } else {
+            None
+        };
+
+        if let Some(py) = prev_y {
+            let dy = (py - line.y).abs();
+            let para_gap = (prev_fs.max(line.font_size) * 1.45).max(14.0);
+            if heading_level.is_some() || prev_was_heading || dy > para_gap {
+                out.push_str("\n\n");
+            } else {
+                out.push('\n');
+            }
+        }
+
+        if let Some(lvl) = heading_level {
+            for _ in 0..lvl {
+                out.push('#');
+            }
+            out.push(' ');
+            out.push_str(&line.text);
+            prev_was_heading = true;
+        } else {
+            out.push_str(&line.text);
+            prev_was_heading = false;
+        }
+        prev_y = Some(line.y);
+        prev_fs = line.font_size;
+    }
+
+    out
+}
+
+fn is_part_of_wrapped_block(lines: &[TextLine], idx: usize) -> bool {
+    let cur = &lines[idx];
+    let same_tight_line = |other: &TextLine| {
+        let same_size = (cur.font_size - other.font_size).abs() <= 0.6;
+        let dy = (cur.y - other.y).abs();
+        same_size && dy <= cur.font_size * 1.45 && other.text.len() >= 40
+    };
+    let prev_tight = idx > 0 && same_tight_line(&lines[idx - 1]);
+    let next_tight = idx + 1 < lines.len() && same_tight_line(&lines[idx + 1]);
+    prev_tight || next_tight
+}
+
+fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
+    let trimmed = line.text.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 || trimmed.ends_with([',', ';', '.']) {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.' || b == b' ')
+    {
+        return None;
+    }
+    let ratio = line.font_size / body_size;
+    if ratio >= 1.55 {
+        Some(1)
+    } else if ratio >= 1.30 {
+        Some(2)
+    } else if ratio >= 1.18 || (line.is_bold && ratio >= 1.10 && trimmed.len() <= 80) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assemble_pdf(objects: &[String], extra_trailer: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            let obj_num = idx + 1;
+            out.extend_from_slice(format!("{obj_num} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        let extra = extra_trailer.unwrap_or("");
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R {extra} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn extracts_outlines_with_page_destinations_and_utf16be_titles() {
+        let content1 = "BT /F1 18 Tf 72 720 Td (Title One) Tj ET\n";
+        let content2 = "BT /F1 12 Tf 72 720 Td (Second Page Body) Tj ET\n";
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", content1.len(), content1),
+            format!("<< /Length {} >>\nstream\n{}endstream", content2.len(), content2),
+            "<< /Type /Outlines /First 8 0 R /Last 10 0 R >>".to_string(),
+            "<< /Title (Introduction) /Parent 7 0 R /Next 10 0 R /Dest [3 0 R /Fit] >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Title <FEFF0041007000700065006E006400690078> /Parent 7 0 R /Prev 8 0 R /A << /S /GoTo /D [4 0 R /Fit] >> >>".to_string(),
+        ];
+        let bytes = assemble_pdf(&objects, None);
+        let pdf = ReadOnlyPdf::from_bytes(bytes).expect("valid PDF");
+        assert_eq!(pdf.page_count(), 2);
+        let outline = pdf.extract_outline(3, 64).expect("outline present");
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].title, "Introduction");
+        assert_eq!(outline[0].page_index, Some(0));
+        assert_eq!(outline[1].title, "Appendix");
+        assert_eq!(outline[1].page_index, Some(1));
+    }
+
+    #[test]
+    fn xy_cut_splits_two_column_layout_into_column_reading_order() {
+        let mut spans = Vec::new();
+        for row in 0..5 {
+            let y = 700.0 - row as f32 * 14.0;
+            spans.push(Span {
+                x0: 60.0,
+                x1: 260.0,
+                y,
+                font_size: 10.0,
+                is_bold: false,
+                text: format!("Left line {row}"),
+            });
+            spans.push(Span {
+                x0: 340.0,
+                x1: 540.0,
+                y,
+                font_size: 10.0,
+                is_bold: false,
+                text: format!("Right line {row}"),
+            });
+        }
+        let text = format_spans(spans, 612.0, false);
+        let left4 = text.find("Left line 4").unwrap();
+        let right0 = text.find("Right line 0").unwrap();
+        assert!(
+            left4 < right0,
+            "left column must complete before right column starts:\n{text}"
+        );
+    }
+
+    #[test]
+    fn glyph_name_lookup_decodes_greek_ligatures_and_uni_hex() {
+        assert_eq!(glyph_name_to_unicode("beta").as_deref(), Some("β"));
+        assert_eq!(glyph_name_to_unicode("fi").as_deref(), Some("fi"));
+        assert_eq!(glyph_name_to_unicode("uni03A3").as_deref(), Some("Σ"));
+        assert_eq!(glyph_name_to_unicode("A").as_deref(), Some("A"));
+    }
+}

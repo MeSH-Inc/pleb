@@ -513,7 +513,7 @@ fn sanitize_outline_title(raw: &str) -> String {
 }
 
 fn render_outline_items(
-    items: &[pdf_oxide::outline::OutlineItem],
+    items: &[super::pdf_engine::OutlineNode],
     depth: usize,
     emitted: &mut usize,
     out: &mut String,
@@ -528,11 +528,9 @@ fn render_outline_items(
         let title = sanitize_outline_title(&item.title);
         if !title.is_empty() {
             let indent = "  ".repeat(depth);
-            let page_suffix = match &item.dest {
-                Some(pdf_oxide::outline::Destination::PageIndex(idx)) => {
-                    format!(" (Page {})", idx + 1)
-                }
-                _ => String::new(),
+            let page_suffix = match item.page_index {
+                Some(idx) => format!(" (Page {})", idx + 1),
+                None => String::new(),
             };
             out.push_str(&format!("{indent}- {title}{page_suffix}\n"));
             *emitted += 1;
@@ -572,21 +570,17 @@ pub(crate) fn demote_pdf_page_headings(md: &str) -> String {
 }
 
 fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> PdfWorkerResponse {
-    let doc = match pdf_oxide::PdfDocument::from_bytes(pdf_bytes) {
+    let doc = match super::pdf_engine::ReadOnlyPdf::from_bytes(pdf_bytes) {
         Ok(d) => d,
-        Err(_) => return error_response(PdfWorkerError::ParseError),
+        Err(super::pdf_engine::PdfOpenError::Encrypted) => {
+            return error_response(PdfWorkerError::Encrypted);
+        }
+        Err(super::pdf_engine::PdfOpenError::ParseError) => {
+            return error_response(PdfWorkerError::ParseError);
+        }
     };
 
-    // Spec §5.2: check encryption BEFORE page counting or conversion; reject all
-    // encrypted PDFs (including empty-password encrypted PDFs).
-    if doc.is_encrypted() {
-        return error_response(PdfWorkerError::Encrypted);
-    }
-
-    let page_count = match doc.page_count() {
-        Ok(n) => n,
-        Err(_) => return error_response(PdfWorkerError::ParseError),
-    };
+    let page_count = doc.page_count();
 
     let max_pages = req.max_pages.min(MAX_PDF_PAGES);
     let max_text_bytes = req.max_text_bytes.min(MAX_PDF_TEXT_BYTES);
@@ -597,7 +591,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut truncated = false;
     let mut warning_kind: Option<PdfWarningKind> = None;
 
-    if let Ok(Some(outline)) = doc.get_outline() {
+    if let Some(outline) = doc.extract_outline(MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS) {
         let mut outline_buf = String::new();
         let mut emitted = 0usize;
         render_outline_items(&outline, 0, &mut emitted, &mut outline_buf);
@@ -619,50 +613,14 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         }
     }
 
-    let conv_opts = pdf_oxide::converters::ConversionOptions {
-        strip_running_headers_footers: false,
-        include_images: false,
-        reading_order_mode: pdf_oxide::converters::ReadingOrderMode::ColumnAware,
-        ..pdf_oxide::converters::ConversionOptions::default()
-    };
-
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
     let mut page_starts = Vec::new();
 
     for page_idx in 0..pages_to_inspect {
-        // The Markdown converter can fabricate an OCR notice for an empty page.
-        // Count source text before deciding whether to emit any page content.
-        let visible_chars = if is_md && req.strip_concealed_unicode {
-            doc.extract_text(page_idx).map(|text| {
-                Some(
-                    text.chars()
-                        .filter(|&ch| !ch.is_whitespace() && !super::is_concealed_unicode(ch))
-                        .count(),
-                )
-            })
-        } else {
-            Ok(None)
-        };
-        let page = visible_chars.and_then(|visible_chars| {
-            if visible_chars == Some(0) {
-                return Ok((String::new(), 0));
-            }
-            let mut page_text = if is_md {
-                doc.to_markdown(page_idx, &conv_opts)?
-            } else {
-                doc.extract_text(page_idx)?
-            };
-            if req.strip_concealed_unicode {
-                super::strip_concealed_unicode(&mut page_text);
-            }
-            let characters = visible_chars
-                .unwrap_or_else(|| page_text.chars().filter(|ch| !ch.is_whitespace()).count());
-            Ok((page_text, characters))
-        });
-        let (page_text, non_ws) = match page {
-            Ok(page) => page,
-            Err(_) => {
+        let mut page_text = match doc.extract_page(page_idx, is_md) {
+            Ok(text) => text,
+            Err(()) => {
                 failed_pages += 1;
                 if page_count <= 1 {
                     return error_response(PdfWorkerError::ParseError);
@@ -670,6 +628,10 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
                 continue;
             }
         };
+        if req.strip_concealed_unicode {
+            super::strip_concealed_unicode(&mut page_text);
+        }
+        let non_ws = page_text.chars().filter(|ch| !ch.is_whitespace()).count();
         if non_ws == 0 {
             continue;
         }
@@ -718,10 +680,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         }
         ContentOutcome::Complete
     } else if all_pages_inspected {
-        let has_images = (0..pages_to_inspect).any(|idx| {
-            doc.page_image_handles(idx)
-                .is_ok_and(|imgs| !imgs.is_empty())
-        });
+        let has_images = (0..pages_to_inspect).any(|idx| doc.page_has_images(idx));
         if has_images {
             warning_kind = Some(PdfWarningKind::ImageOnly);
             ContentOutcome::ImageOnlyDocument
