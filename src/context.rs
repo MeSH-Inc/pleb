@@ -507,9 +507,15 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT_ENCODING,
+            reqwest::header::HeaderValue::from_static("gzip, deflate, br"),
+        );
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(crate::transport::shared_reqwest_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
+            .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().first().map(http_origin) != Some(http_origin(attempt.url())) {
                     return attempt.error(SearchRedirectError::OriginChanged);

@@ -71,17 +71,27 @@ pub(crate) async fn execute_provider_request(
         )
     };
     if status.is_success() {
-        if resp
-            .headers()
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-            .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
+        let is_encoded = crate::transport::encoding::parse_content_encodings(resp.headers())
+            .ok()
+            .flatten()
+            .is_some();
+        if !is_encoded
+            && resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+                .is_some_and(|length| length > MAX_SEARCH_RESPONSE_BYTES as u64)
         {
             return Err(oversized());
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|err| {
-            ProviderFailure::new(
+        let body = crate::transport::encoding::read_reqwest_body_bounded(
+            &mut resp,
+            MAX_SEARCH_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::transport::encoding::BodyReadError::TooLarge { .. } => oversized(),
+            crate::transport::encoding::BodyReadError::Transport(err) => ProviderFailure::new(
                 Some(status_code),
                 60,
                 format!(
@@ -89,13 +99,13 @@ pub(crate) async fn execute_provider_request(
                     provider.as_str(),
                     err.without_url()
                 ),
-            )
-        })? {
-            if chunk.len() > MAX_SEARCH_RESPONSE_BYTES - body.len() {
-                return Err(oversized());
-            }
-            body.extend_from_slice(&chunk);
-        }
+            ),
+            crate::transport::encoding::BodyReadError::Decode(msg) => ProviderFailure::new(
+                Some(status_code),
+                60,
+                format!("{} search body read failed: {msg}", provider.as_str()),
+            ),
+        })?;
         return Ok(String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()));
     }

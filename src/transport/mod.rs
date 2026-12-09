@@ -4,6 +4,7 @@ pub mod cef;
 pub mod cronet;
 #[cfg(feature = "cronet")]
 pub mod cronet_ffi;
+pub(crate) mod encoding;
 pub mod reveal;
 pub mod web_bot_auth;
 
@@ -595,10 +596,7 @@ fn build_reqwest_client(proxy: Option<&str>, http1_only: bool) -> Result<reqwest
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(shared_reqwest_tls_config()?)
         .user_agent(chrome_user_agent())
-        .redirect(reqwest::redirect::Policy::none())
-        .gzip(true)
-        .brotli(true)
-        .deflate(true);
+        .redirect(reqwest::redirect::Policy::none());
 
     if http1_only {
         builder = builder.http1_only();
@@ -1311,23 +1309,20 @@ async fn execute_reqwest_get(
     }
     let effective_limit =
         effective_response_body_limit(limits, content_type.as_deref(), &final_url);
-    let body = async {
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_send_error)? {
-            if body.len().saturating_add(chunk.len()) > effective_limit {
-                return Err(anyhow::Error::new(ResponseTooLargeError {
-                    limit_bytes: effective_limit,
-                }));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
-    }
-    .await
-    .map_err(|error| match refusal {
-        Some(refusal) => PublicCaptureDisallowedError { refusal }.into(),
-        None => error,
-    })?;
+    let body = encoding::read_reqwest_body_bounded(&mut resp, effective_limit)
+        .await
+        .map_err(|error| match refusal {
+            Some(refusal) => PublicCaptureDisallowedError { refusal }.into(),
+            None => match error {
+                encoding::BodyReadError::Transport(err) => map_reqwest_send_error(err),
+                encoding::BodyReadError::TooLarge { limit_bytes } => {
+                    anyhow::Error::new(ResponseTooLargeError { limit_bytes })
+                }
+                encoding::BodyReadError::Decode(msg) => {
+                    anyhow::Error::new(TransportError::new(TransportErrorKind::Network, msg))
+                }
+            },
+        })?;
     Ok(HttpResponse {
         status,
         final_url,
@@ -1834,9 +1829,6 @@ async fn execute_public_only_get(
             .user_agent(chrome_user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .gzip(true)
-            .brotli(true)
-            .deflate(true)
             .resolve_to_addrs(host, &resolved);
         let builder = if opts.force_http1 {
             builder.http1_only()
