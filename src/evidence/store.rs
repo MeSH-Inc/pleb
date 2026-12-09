@@ -585,7 +585,31 @@ impl EvidenceStore {
             drop(registry);
             collection.manifest.require_access(required_access)?;
             check_existing(&collection.manifest)?;
-            let verified = collection.verify_membership()?;
+            let accounting = if collection.has_orphans()? {
+                let verified = collection.verify_membership()?;
+                CommitAccounting {
+                    total_bytes: verified.total_bytes,
+                    blob_exists: verified.blob_sizes.contains_key(&record.acquired_sha256),
+                    orphan_live_blobs: Some(verified.blob_sizes),
+                }
+            } else {
+                if collection.manifest.total_bytes > collection.manifest.max_total_bytes {
+                    return Err(integrity("committed members exceed the collection budget"));
+                }
+                let blob_exists = collection
+                    .manifest
+                    .snapshots
+                    .values()
+                    .any(|entry| entry.acquired_sha256 == record.acquired_sha256);
+                if blob_exists {
+                    collection.verify_blob(&record.acquired_sha256, record.source_bytes)?;
+                }
+                CommitAccounting {
+                    total_bytes: collection.manifest.total_bytes,
+                    blob_exists,
+                    orphan_live_blobs: None,
+                }
+            };
             let directories = (
                 &collection.directory,
                 &collection.blobs,
@@ -593,7 +617,7 @@ impl EvidenceStore {
             );
             self.commit_to(
                 &mut collection.manifest,
-                verified,
+                accounting,
                 Some(directories),
                 params,
                 record,
@@ -603,7 +627,7 @@ impl EvidenceStore {
             let _lock = self.create_collection_lock(name)?;
             self.commit_to(
                 &mut manifest,
-                VerifiedMembership::default(),
+                CommitAccounting::default(),
                 None,
                 params,
                 record,
@@ -614,7 +638,7 @@ impl EvidenceStore {
     fn commit_to(
         &self,
         manifest: &mut CollectionManifest,
-        verified: VerifiedMembership,
+        accounting: CommitAccounting,
         directories: Option<(&Directory, &Directory, &Directory)>,
         params: CommitSnapshot<'_>,
         mut record: SnapshotRecord,
@@ -664,9 +688,9 @@ impl EvidenceStore {
             }
         }
         let encoded = encode_record(&record)?;
-        let blob_is_new = !verified.blob_sizes.contains_key(&record.acquired_sha256);
+        let blob_is_new = !accounting.blob_exists;
         let bytes_on_disk = encoded.len() as u64 + record.projected_bytes;
-        let total_bytes = verified
+        let total_bytes = accounting
             .total_bytes
             .checked_add(bytes_on_disk)
             .and_then(|total| total.checked_add(if blob_is_new { record.source_bytes } else { 0 }))
@@ -694,7 +718,9 @@ impl EvidenceStore {
         let prepared;
         let (directory, blobs, snapshots) = if let Some((directory, blobs, snapshots)) = directories
         {
-            collect_orphans(directory, blobs, snapshots, manifest, &verified.blob_sizes)?;
+            if let Some(live_blobs) = &accounting.orphan_live_blobs {
+                collect_orphans(directory, blobs, snapshots, manifest, live_blobs)?;
+            }
             (directory, blobs, snapshots)
         } else {
             prepared = self.prepare_collection(name)?;
@@ -806,8 +832,13 @@ impl EvidenceStore {
         let mut collection = self.open_collection(name, true)?;
         drop(registry);
         collection.manifest.require_access(required_access)?;
-        let verified = collection.verify_membership()?;
-        collection.collect_orphans(&verified.blob_sizes)?;
+        let verified = if collection.has_orphans()? {
+            let v = collection.verify_membership()?;
+            collection.collect_orphans(&v.blob_sizes)?;
+            Some(v)
+        } else {
+            None
+        };
         let removed = collection
             .manifest
             .snapshots
@@ -818,10 +849,21 @@ impl EvidenceStore {
             .snapshots
             .values()
             .any(|entry| entry.acquired_sha256 == removed.acquired_sha256);
-        collection.manifest.total_bytes = verified.total_bytes - removed.bytes_on_disk;
-        if unreferenced {
-            collection.manifest.total_bytes -= verified.blob_sizes[&removed.acquired_sha256];
-        }
+        let base_total_bytes = verified
+            .as_ref()
+            .map_or(collection.manifest.total_bytes, |v| v.total_bytes);
+        let blob_bytes = if unreferenced {
+            if let Some(v) = verified.as_ref() {
+                v.blob_sizes[&removed.acquired_sha256]
+            } else {
+                collection.read_record(snapshot_id, &removed)?.source_bytes
+            }
+        } else {
+            0
+        };
+        collection.manifest.total_bytes = base_total_bytes
+            .saturating_sub(removed.bytes_on_disk)
+            .saturating_sub(blob_bytes);
         collection.write_manifest()?;
         collection.snapshots.unlink(&record_filename(snapshot_id))?;
         collection
@@ -839,19 +881,17 @@ impl EvidenceStore {
 
     pub fn delete_collection(&self, name: &CollectionName) -> Result<(), EvidenceError> {
         let _registry = self.locks.lock(REGISTRY_LOCK, true)?;
-        let collection = match self.open_collection(name, true) {
-            Ok(collection) => collection,
-            Err(EvidenceError::NotFound(_))
-                if self.directory.exists(&retired_name(name, "delete"))? =>
-            {
+        let dir = self.directory.open_optional(name.as_str())?;
+        if dir.is_none() {
+            if self.directory.exists(&retired_name(name, "delete"))? {
                 let _lock = self.collection_lock(name, true)?;
                 self.set_exposure(name, McpAccess::None)?;
                 return self.clear_retired_collection(name, "delete");
             }
-            Err(error) => return Err(error),
-        };
-        let verified = collection.verify_membership()?;
-        collection.collect_orphans(&verified.blob_sizes)?;
+            return Err(EvidenceError::NotFound(name.to_string()));
+        }
+        let _lock = self.collection_lock(name, true)?;
+        drop(dir);
         self.clear_retired_collection(name, "delete")?;
         self.directory
             .rename(name.as_str(), &retired_name(name, "delete"))?;
@@ -926,6 +966,13 @@ impl EvidenceStore {
 struct VerifiedMembership {
     total_bytes: u64,
     blob_sizes: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+struct CommitAccounting {
+    total_bytes: u64,
+    blob_exists: bool,
+    orphan_live_blobs: Option<BTreeMap<String, u64>>,
 }
 
 impl LockedCollection {
@@ -1097,6 +1144,42 @@ impl LockedCollection {
     fn verify_blob(&self, digest: &str, size: u64) -> Result<(), EvidenceError> {
         self.blobs
             .verify_sha256_exact(&blob_filename(digest), size, digest)
+    }
+
+    fn has_orphans(&self) -> Result<bool, EvidenceError> {
+        if self
+            .directory
+            .names()?
+            .iter()
+            .any(|name| name.starts_with(".tmp-"))
+        {
+            return Ok(true);
+        }
+        if self.snapshots.names()?.iter().any(|name| {
+            name.starts_with(".tmp-")
+                || [".json", ".md"].into_iter().any(|suffix| {
+                    name.strip_suffix(suffix).is_some_and(|id| {
+                        SnapshotId::parse(id).is_ok() && !self.manifest.snapshots.contains_key(id)
+                    })
+                })
+        }) {
+            return Ok(true);
+        }
+        let live_blobs: std::collections::HashSet<&str> = self
+            .manifest
+            .snapshots
+            .values()
+            .map(|entry| entry.acquired_sha256.as_str())
+            .collect();
+        if self.blobs.names()?.iter().any(|name| {
+            name.starts_with(".tmp-")
+                || name
+                    .strip_suffix(".blob")
+                    .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains(digest))
+        }) {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {

@@ -324,9 +324,9 @@ pub async fn project_representation_offline(
     } else {
         ProjectionUnitsHint::OpenApi { spans }
     };
-    let incomplete = document.content.trim().is_empty()
-        || matches!(recipe, ProjectionRecipe::Html { .. })
-            && matches!(
+    let incomplete = matches!(recipe, ProjectionRecipe::Html { .. })
+        && (document.content.trim().is_empty()
+            || matches!(
                 crate::policy::classify_response_with_headers(
                     200,
                     true,
@@ -337,7 +337,7 @@ pub async fn project_representation_offline(
                     &mut None,
                 ),
                 crate::policy::ResponseClassification::JavaScriptShell { .. }
-            );
+            ));
     Ok(ProjectedRepresentation {
         document,
         content_outcome: if incomplete {

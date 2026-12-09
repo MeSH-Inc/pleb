@@ -721,15 +721,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 if is_authenticated {
                     read_bounded_auth_batch_stdin()?
                 } else {
-                    let mut stdin_buf = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut stdin_buf)
-                        .map_err(|e| CliError::runtime("io_error", e))?;
-                    let parsed = fetch::parse_batch_stdin(&stdin_buf);
-                    if parsed.is_empty() {
-                        return Err(CliError::invalid_input("no URLs provided on stdin"));
-                    }
-                    parsed
+                    read_bounded_batch_stdin()?
                 }
             } else {
                 urls
@@ -2283,6 +2275,28 @@ fn install_bundled_skill_targets(
         });
     }
     Ok(entries)
+}
+
+const MAX_BATCH_STDIN_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_batch_stdin() -> Result<Vec<String>, CliError> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_BATCH_STDIN_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| CliError::runtime("io_error", e))?;
+    if raw.len() > MAX_BATCH_STDIN_BYTES {
+        return Err(CliError::invalid_input(format!(
+            "batch stdin exceeds {MAX_BATCH_STDIN_BYTES} byte limit"
+        )));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|_| CliError::invalid_input("batch stdin must be valid UTF-8"))?;
+    let parsed = fetch::parse_batch_stdin(&text);
+    if parsed.is_empty() {
+        return Err(CliError::invalid_input("no URLs provided on stdin"));
+    }
+    Ok(parsed)
 }
 
 fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {

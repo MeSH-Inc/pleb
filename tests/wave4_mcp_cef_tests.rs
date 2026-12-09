@@ -679,6 +679,15 @@ async fn mcp_serve_io_recovers_from_oversized_frame_and_continues_serving_ping()
     let err_val: Value = serde_json::from_str(err_line.trim()).unwrap();
     assert_eq!(err_val["error"]["code"], json!(-32600));
 
+    // Invalid UTF-8 line must return JSON-RPC -32700 without terminating serve_io.
+    writer.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+    writer.flush().await.unwrap();
+    let mut utf8_err_line = String::new();
+    let n_utf8 = reader.read_line(&mut utf8_err_line).await.unwrap();
+    assert!(n_utf8 > 0);
+    let utf8_err_val: Value = serde_json::from_str(utf8_err_line.trim()).unwrap();
+    assert_eq!(utf8_err_val["error"]["code"], json!(-32700));
+
     // Server loop MUST remain alive and answer a subsequent ping cleanly.
     let ping_resp = send_rpc(
         &mut writer,

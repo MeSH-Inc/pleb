@@ -526,20 +526,89 @@ pub(super) fn inline_comment_start(s: &str) -> Option<usize> {
     None
 }
 
+const MAX_INLINE_NESTING: usize = 32;
+
+struct BracketIndex {
+    matches: HashMap<usize, usize>,
+}
+
+impl BracketIndex {
+    fn build(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let mut stack: Vec<usize> = Vec::new();
+        let mut matches = HashMap::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    let next_ch = s[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                }
+                b'`' => {
+                    let run = count_byte_run(bytes, i, b'`');
+                    if let Some(close_end) = find_closing_backticks(bytes, i + run, run) {
+                        i = close_end;
+                    } else {
+                        i += run;
+                    }
+                }
+                b'[' => {
+                    stack.push(i);
+                    i += 1;
+                }
+                b']' => {
+                    if let Some(open) = stack.pop() {
+                        matches.insert(open, i);
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        Self { matches }
+    }
+
+    fn matching_close(&self, open_idx: usize) -> Option<usize> {
+        self.matches.get(&open_idx).copied()
+    }
+}
+
 fn rewrite_inline_segment(
     s: &str,
     rewrite: &LinkRewrite<'_>,
     uses: &mut HashMap<String, bool>,
     out: &mut String,
 ) {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
+    let brackets = BracketIndex::build(s);
+    rewrite_inline_segment_slice(s, 0, s.len(), &brackets, 0, rewrite, uses, out);
+}
 
-    while i < bytes.len() {
+#[allow(clippy::too_many_arguments)]
+fn rewrite_inline_segment_slice(
+    full: &str,
+    start: usize,
+    end: usize,
+    brackets: &BracketIndex,
+    depth: usize,
+    rewrite: &LinkRewrite<'_>,
+    uses: &mut HashMap<String, bool>,
+    out: &mut String,
+) {
+    if depth >= MAX_INLINE_NESTING {
+        out.push_str(&full[start..end]);
+        return;
+    }
+    let s = &full[..end];
+    let bytes = s.as_bytes();
+    let mut i = start;
+
+    while i < end {
         let b = bytes[i];
 
         // Preserve backslash escapes verbatim.
-        if b == b'\\' && i + 1 < bytes.len() {
+        if b == b'\\' && i + 1 < end {
             let next_ch = s[i + 1..].chars().next().unwrap();
             let step = 1 + next_ch.len_utf8();
             out.push_str(&s[i..i + step]);
@@ -561,22 +630,20 @@ fn rewrite_inline_segment(
         }
 
         if bytes[i..].starts_with(b"<!--") {
-            let end = s[i + 4..]
-                .find("-->")
-                .map_or(s.len(), |close| i + 7 + close);
-            out.push_str(&s[i..end]);
-            i = end;
+            let comment_end = s[i + 4..].find("-->").map_or(end, |close| i + 7 + close);
+            out.push_str(&s[i..comment_end]);
+            i = comment_end;
             continue;
         }
 
-        let is_image = b == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        let is_image = b == b'!' && i + 1 < end && bytes[i + 1] == b'[';
         let is_link = b == b'[';
 
         if is_image || is_link {
             let bracket_start = if is_image { i + 1 } else { i };
-            if let Some(bracket_end) = find_matching_bracket(s, bracket_start) {
+            if let Some(bracket_end) = brackets.matching_close(bracket_start).filter(|&e| e < end) {
                 let raw_label = &s[bracket_start + 1..bracket_end];
-                if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'(' {
+                if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
                     if let Ok(parsed) = parse_paren_destination(s, bracket_end + 1) {
                         if is_image {
                             if rewrite.include_images {
@@ -592,8 +659,17 @@ fn rewrite_inline_segment(
                                 }
                             }
                         } else {
-                            let mut rewritten_label = String::with_capacity(raw_label.len());
-                            rewrite_inline_segment(raw_label, rewrite, uses, &mut rewritten_label);
+                            let mut rewritten_label = String::new();
+                            rewrite_inline_segment_slice(
+                                full,
+                                bracket_start + 1,
+                                bracket_end,
+                                brackets,
+                                depth + 1,
+                                rewrite,
+                                uses,
+                                &mut rewritten_label,
+                            );
                             if !rewrite.include_links {
                                 out.push_str(&rewritten_label);
                             } else if rewritten_label.trim().is_empty()
@@ -620,19 +696,28 @@ fn rewrite_inline_segment(
                         continue;
                     }
                 }
-                let (label, end) = reference_label(s, raw_label, bracket_end + 1);
+                let (label, ref_end) = reference_label(s, raw_label, bracket_end + 1);
                 let label = normalize_ref_label(label);
                 if let Some(definition) = rewrite.definitions.get(&label) {
                     let available = definition.is_some();
                     uses.entry(label.clone()).or_insert(false);
                     if is_image {
                         if rewrite.include_images && available {
-                            out.push_str(&s[i..end]);
+                            out.push_str(&s[i..ref_end]);
                             uses.insert(label, true);
                         }
                     } else {
-                        let mut display = String::with_capacity(raw_label.len());
-                        rewrite_inline_segment(raw_label, rewrite, uses, &mut display);
+                        let mut display = String::new();
+                        rewrite_inline_segment_slice(
+                            full,
+                            bracket_start + 1,
+                            bracket_end,
+                            brackets,
+                            depth + 1,
+                            rewrite,
+                            uses,
+                            &mut display,
+                        );
                         if rewrite.include_links
                             && available
                             && (!display.trim().is_empty() || raw_label.trim().is_empty())
@@ -640,7 +725,7 @@ fn rewrite_inline_segment(
                             out.push('[');
                             out.push_str(&display);
                             out.push(']');
-                            let suffix = &s[bracket_end + 1..end];
+                            let suffix = &s[bracket_end + 1..ref_end];
                             if display == raw_label || (!suffix.is_empty() && suffix != "[]") {
                                 out.push_str(suffix);
                             } else {
@@ -653,7 +738,7 @@ fn rewrite_inline_segment(
                             out.push_str(&display);
                         }
                     }
-                    i = end;
+                    i = ref_end;
                     continue;
                 }
             }
@@ -956,6 +1041,8 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
     let mut fence = FenceTracker::default();
     let mut i = 0usize;
     let mut at_line_start = true;
+    let mut no_close_script = false;
+    let mut no_close_style = false;
 
     while i < bytes.len() {
         if at_line_start {
@@ -998,7 +1085,9 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
             let prev_is_ident = i > 0
                 && matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b':');
             if !prev_is_ident {
-                if let Some((tag_len, block_break)) = match_html_or_mdx_tag(&md[i..]) {
+                if let Some((tag_len, block_break)) =
+                    match_html_or_mdx_tag(&md[i..], &mut no_close_script, &mut no_close_style)
+                {
                     if block_break && !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
@@ -1014,7 +1103,20 @@ fn strip_markdown_html_mdx_tags(md: &str) -> String {
     out
 }
 
-fn match_html_or_mdx_tag(s: &str) -> Option<(usize, bool)> {
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn match_html_or_mdx_tag(
+    s: &str,
+    no_close_script: &mut bool,
+    no_close_style: &mut bool,
+) -> Option<(usize, bool)> {
     const INLINE_HTML_TAGS: &[&str] = &[
         "a", "abbr", "b", "code", "del", "em", "font", "i", "ins", "kbd", "mark", "q", "s",
         "small", "span", "strong", "sub", "sup", "u",
@@ -1115,9 +1217,22 @@ fn match_html_or_mdx_tag(s: &str) -> Option<(usize, bool)> {
             None if brace_depth == 0 && b == b'>' => {
                 let mut total = j + 1;
                 if !is_close && matches!(lower.as_str(), "script" | "style") {
-                    let close_pat = format!("</{lower}>");
-                    if let Some(rel) = s[total..].to_ascii_lowercase().find(&close_pat) {
-                        total += rel + close_pat.len();
+                    let missing = if lower == "script" {
+                        no_close_script
+                    } else {
+                        no_close_style
+                    };
+                    if !*missing {
+                        let close_pat: &[u8] = if lower == "script" {
+                            b"</script>"
+                        } else {
+                            b"</style>"
+                        };
+                        if let Some(rel) = find_ascii_ci(&bytes[total..], close_pat) {
+                            total += rel + close_pat.len();
+                        } else {
+                            *missing = true;
+                        }
                     }
                 }
                 let block_break = is_mdx || !is_inline_html;
@@ -1160,9 +1275,29 @@ fn strip_line_markdown(line: &str, defined_refs: &HashSet<String>) -> String {
 }
 
 fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut String) {
+    let brackets = BracketIndex::build(s);
+    strip_inline_markdown_slice(s, 0, s.len(), &brackets, 0, defined_refs, out);
+}
+
+fn strip_inline_markdown_slice(
+    full: &str,
+    start: usize,
+    end: usize,
+    brackets: &BracketIndex,
+    depth: usize,
+    defined_refs: &HashSet<String>,
+    out: &mut String,
+) {
+    if depth >= MAX_INLINE_NESTING {
+        out.push_str(&full[start..end]);
+        return;
+    }
+    let s = &full[..end];
     let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
+    let mut i = start;
+    let mut no_more_bold = false;
+    let mut no_more_strike = false;
+    while i < end {
         if bytes[i] == b'`' {
             let run = count_byte_run(bytes, i, b'`');
             if let Some(close_end) = find_closing_backticks(bytes, i + run, run) {
@@ -1174,33 +1309,66 @@ fn strip_inline_markdown(s: &str, defined_refs: &HashSet<String>, out: &mut Stri
             continue;
         }
         if matches!(bytes.get(i..i + 2), Some(b"**" | b"~~")) {
-            let marker = &bytes[i..i + 2];
-            if let Some(rel) = s[i + 2..].find(std::str::from_utf8(marker).unwrap()) {
-                let inner = &s[i + 2..i + 2 + rel];
-                if !inner.is_empty() {
-                    strip_inline_markdown(inner, defined_refs, out);
-                    i = i + 2 + rel + 2;
-                    continue;
+            let is_bold = &bytes[i..i + 2] == b"**";
+            let exhausted = if is_bold {
+                &mut no_more_bold
+            } else {
+                &mut no_more_strike
+            };
+            if !*exhausted {
+                let marker = if is_bold { "**" } else { "~~" };
+                if let Some(rel) = s[i + 2..].find(marker) {
+                    if rel > 0 {
+                        strip_inline_markdown_slice(
+                            full,
+                            i + 2,
+                            i + 2 + rel,
+                            brackets,
+                            depth + 1,
+                            defined_refs,
+                            out,
+                        );
+                        i = i + 2 + rel + 2;
+                        continue;
+                    }
+                } else {
+                    *exhausted = true;
                 }
             }
         }
-        let is_image = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        let is_image = bytes[i] == b'!' && i + 1 < end && bytes[i + 1] == b'[';
         let is_link = bytes[i] == b'[';
         if is_image || is_link {
             let bracket_start = if is_image { i + 1 } else { i };
-            if let Some(bracket_end) = find_matching_bracket(s, bracket_start) {
+            if let Some(bracket_end) = brackets.matching_close(bracket_start).filter(|&e| e < end) {
                 let label = &s[bracket_start + 1..bracket_end];
-                if bracket_end + 1 < bytes.len() && bytes[bracket_end + 1] == b'(' {
+                if bracket_end + 1 < end && bytes[bracket_end + 1] == b'(' {
                     if let Ok(parsed) = parse_paren_destination(s, bracket_end + 1) {
-                        strip_inline_markdown(label, defined_refs, out);
+                        strip_inline_markdown_slice(
+                            full,
+                            bracket_start + 1,
+                            bracket_end,
+                            brackets,
+                            depth + 1,
+                            defined_refs,
+                            out,
+                        );
                         i = parsed.close_paren + 1;
                         continue;
                     }
                 } else {
-                    let (reference, end) = reference_label(s, label, bracket_end + 1);
+                    let (reference, ref_end) = reference_label(s, label, bracket_end + 1);
                     if defined_refs.contains(&normalize_ref_label(reference)) {
-                        strip_inline_markdown(label, defined_refs, out);
-                        i = end;
+                        strip_inline_markdown_slice(
+                            full,
+                            bracket_start + 1,
+                            bracket_end,
+                            brackets,
+                            depth + 1,
+                            defined_refs,
+                            out,
+                        );
+                        i = ref_end;
                         continue;
                     }
                 }

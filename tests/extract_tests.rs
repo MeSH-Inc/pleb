@@ -6151,3 +6151,91 @@ fn html_provenance_metadata_and_soft_paywall_warning_respect_inverses() {
     .unwrap();
     assert!(free_doc.warning.is_none(), "{:?}", free_doc.warning);
 }
+
+#[test]
+fn deeply_nested_html_and_pathological_markdown_complete_without_stack_overflow_or_quadratic_stall()
+{
+    let url = Url::parse("https://example.com/deep").unwrap();
+
+    // 1. 8,000 nested <div>s in both Markdown and Text modes (previously overflowed OS stack).
+    let deep_html = format!(
+        "<!doctype html><html><body>{}<p>Deep surviving paragraph.</p>{}</body></html>",
+        "<div>".repeat(8_000),
+        "</div>".repeat(8_000),
+    );
+    let md_doc = extract_document(
+        &deep_html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        md_doc.content.contains("Deep surviving paragraph."),
+        "{}",
+        md_doc.content
+    );
+    let text_opts = ExtractOptions {
+        format: OutputFormat::Text,
+        ..Default::default()
+    };
+    let text_doc = extract_document(&deep_html, &url, Some("text/html"), &text_opts).unwrap();
+    assert!(
+        text_doc.content.contains("Deep surviving paragraph."),
+        "{}",
+        text_doc.content
+    );
+
+    // 2. 2,000 nested hidden divs exercise iterative ui_gates analysis without O(D^2) cloning.
+    let nested_hidden = format!(
+        "<!doctype html><html><body><main><p>Visible prose.</p>{}<p>Hidden</p>{}</main></body></html>",
+        "<div hidden>".repeat(2_000),
+        "</div>".repeat(2_000),
+    );
+    let hidden_doc = extract_document(
+        &nested_hidden,
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(hidden_doc.content.contains("Visible prose."));
+
+    // 3. Deeply nested Markdown links + unclosed brackets + unclosed <script> in O(N) time.
+    let started = std::time::Instant::now();
+    let nested_links = format!(
+        "{}anchor{}",
+        "[".repeat(4_000),
+        "](https://a.example)".repeat(4_000)
+    );
+    let nested_md = extract_document(
+        &nested_links,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(nested_md.content.contains("anchor"));
+    let nested_txt =
+        extract_document(&nested_links, &url, Some("text/markdown"), &text_opts).unwrap();
+    assert!(nested_txt.content.contains("anchor"));
+
+    let unclosed_brackets = "[".repeat(100_000);
+    let _ = extract_document(
+        &unclosed_brackets,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    let _ = extract_document(&unclosed_brackets, &url, Some("text/markdown"), &text_opts).unwrap();
+
+    let unclosed_scripts = "<script>".repeat(50_000);
+    let _ = extract_document(&unclosed_scripts, &url, Some("text/markdown"), &text_opts).unwrap();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "pathological markdown inputs took {:?} (expected linear time)",
+        started.elapsed()
+    );
+}

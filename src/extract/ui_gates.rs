@@ -437,7 +437,7 @@ struct NodeAnalysis {
     enclosing_landmark: Option<NodeId>,
     nearest_tablist: Option<NodeId>,
     ancestor_hard_excluded: bool,
-    ancestor_hidden_chain: Vec<NodeId>,
+    nearest_hidden_ancestor: Option<NodeId>,
     visible_text_bytes: usize,
     structural_text_bytes: usize,
 }
@@ -494,7 +494,6 @@ struct AnalyzerState<'a> {
     seq: u32,
     current_heading_level: u8,
     current_section_heading: Option<String>,
-    hidden_chain_stack: Vec<NodeId>,
     parent_tab_counts: HashMap<NodeId, usize>,
 }
 
@@ -503,6 +502,7 @@ struct WalkContext {
     enclosing_landmark: Option<NodeId>,
     enclosing_section: Option<NodeId>,
     nearest_tablist: Option<NodeId>,
+    nearest_hidden_ancestor: Option<NodeId>,
     in_boilerplate: bool,
     in_form: bool,
     ancestor_hard_excluded: bool,
@@ -546,7 +546,6 @@ pub(crate) fn plan_disclosures_and_gates(
         seq: 0,
         current_heading_level: 2,
         current_section_heading: None,
-        hidden_chain_stack: Vec::new(),
         parent_tab_counts: HashMap::new(),
     };
 
@@ -554,6 +553,7 @@ pub(crate) fn plan_disclosures_and_gates(
         enclosing_landmark: None,
         enclosing_section: None,
         nearest_tablist: None,
+        nearest_hidden_ancestor: None,
         in_boilerplate: false,
         in_form: false,
         ancestor_hard_excluded: false,
@@ -650,7 +650,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 if let Some(p_id) = resolved_panel {
                     if let Some(p_meta) = state.nodes.get(&p_id) {
                         if p_meta.visibility == ElementVisibility::Visible
-                            && p_meta.ancestor_hidden_chain.is_empty()
+                            && p_meta.nearest_hidden_ancestor.is_none()
                         {
                             active_panel_candidate = Some((p_id, label.clone()));
                         }
@@ -663,7 +663,7 @@ pub(crate) fn plan_disclosures_and_gates(
                 if let Some(p_id) = resolved_panel {
                     if let Some(p_meta) = state.nodes.get(&p_id) {
                         if p_meta.visibility == ElementVisibility::Visible
-                            && p_meta.ancestor_hidden_chain.is_empty()
+                            && p_meta.nearest_hidden_ancestor.is_none()
                         {
                             if active_panel_candidate.is_none() {
                                 active_panel_candidate = Some((p_id, label.clone()));
@@ -690,15 +690,12 @@ pub(crate) fn plan_disclosures_and_gates(
             };
 
             if p_meta.visibility == ElementVisibility::Visible
-                && p_meta.ancestor_hidden_chain.is_empty()
+                && p_meta.nearest_hidden_ancestor.is_none()
             {
                 continue;
             }
 
-            let chain_ok = p_meta
-                .ancestor_hidden_chain
-                .iter()
-                .all(|anc| rescued_panels.contains_key(anc));
+            let chain_ok = hidden_ancestors_all_rescued(p_meta, &state.nodes, &rescued_panels);
             let panel_eligible = !p_meta.ancestor_hard_excluded
                 && p_meta.visibility != ElementVisibility::HardExcluded
                 && chain_ok
@@ -817,13 +814,10 @@ pub(crate) fn plan_disclosures_and_gates(
                     let Some(pm) = state.nodes.get(pid) else {
                         return false;
                     };
-                    let chain_ok = pm
-                        .ancestor_hidden_chain
-                        .iter()
-                        .all(|anc| rescued_panels.contains_key(anc));
+                    let chain_ok = hidden_ancestors_all_rescued(pm, &state.nodes, &rescued_panels);
                     let hidden_or_collapsed = pm.visibility
                         == ElementVisibility::StructuralDisclosureHidden
-                        || !pm.ancestor_hidden_chain.is_empty()
+                        || pm.nearest_hidden_ancestor.is_some()
                         || (!doc_has_landmark
                             && doc
                                 .tree
@@ -924,7 +918,7 @@ pub(crate) fn plan_disclosures_and_gates(
         if !node_inside(m_meta, baseline_root_id, &state.nodes)
             || m_meta.has_boilerplate_attr
             || m_meta.ancestor_hard_excluded
-            || !m_meta.ancestor_hidden_chain.is_empty()
+            || m_meta.nearest_hidden_ancestor.is_some()
             || m_meta.visibility != ElementVisibility::Visible
         {
             continue;
@@ -1185,315 +1179,422 @@ pub fn reconcile_revealed_gates(
     *ui_gates = updated;
 }
 
+fn hidden_ancestors_all_rescued(
+    meta: &NodeAnalysis,
+    nodes: &HashMap<NodeId, NodeAnalysis>,
+    rescued_panels: &HashMap<NodeId, RescuedPanelMeta>,
+) -> bool {
+    let mut cur = meta.nearest_hidden_ancestor;
+    while let Some(anc) = cur {
+        if !rescued_panels.contains_key(&anc) {
+            return false;
+        }
+        cur = nodes.get(&anc).and_then(|m| m.nearest_hidden_ancestor);
+    }
+    true
+}
+
 fn analyze_tree<'a>(
-    node: NodeRef<'a, Node>,
-    ctx: WalkContext,
+    root: NodeRef<'a, Node>,
+    root_ctx: WalkContext,
     state: &mut AnalyzerState<'a>,
 ) -> (NodeMetrics, usize, usize) {
-    match node.value() {
-        Node::Text(text) => {
-            let bytes: usize = text.split_whitespace().map(str::len).sum();
-            let mut m = NodeMetrics::default();
-            if ctx.in_visible_subtree {
-                if ctx.in_code {
-                    m.code_bytes = bytes;
-                } else {
-                    m.prose_bytes = bytes;
-                    if ctx.in_link {
-                        m.link_text_bytes = bytes;
-                    }
+    struct AccFrame {
+        metrics: NodeMetrics,
+        vis_bytes: usize,
+        struct_bytes: usize,
+        propagate_metrics: bool,
+    }
+
+    struct ExitElement {
+        node_id: NodeId,
+        acc_idx: usize,
+        parent_acc_idx: usize,
+        enter: u32,
+        visibility: ElementVisibility,
+        has_bp_attr: bool,
+        in_boilerplate_ancestor: bool,
+        enclosing_landmark: Option<NodeId>,
+        nearest_tablist: Option<NodeId>,
+        ancestor_hard_excluded: bool,
+        nearest_hidden_ancestor: Option<NodeId>,
+        child_in_visible: bool,
+        saved_heading_state: Option<(u8, Option<String>)>,
+    }
+
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            ctx: WalkContext,
+            parent_acc_idx: usize,
+        },
+        Exit(ExitElement),
+    }
+
+    let mut accs = vec![AccFrame {
+        metrics: NodeMetrics::default(),
+        vis_bytes: 0,
+        struct_bytes: 0,
+        propagate_metrics: true,
+    }];
+    let mut stack: Vec<Step<'a>> = vec![Step::Enter {
+        node: root,
+        ctx: root_ctx,
+        parent_acc_idx: 0,
+    }];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(frame) => {
+                let acc = accs.pop().expect("balanced analyze_tree accumulator");
+                debug_assert_eq!(accs.len(), frame.acc_idx);
+
+                if let Some((prev_lvl, prev_heading)) = frame.saved_heading_state {
+                    state.current_heading_level = prev_lvl;
+                    state.current_section_heading = prev_heading;
                 }
-            }
-            let vis_bytes = if ctx.in_visible_subtree { bytes } else { 0 };
-            let struct_bytes = if ctx.in_structural_subtree { bytes } else { 0 };
-            (m, vis_bytes, struct_bytes)
-        }
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_inert_tag(tag) || tag == "svg" {
-                return (NodeMetrics::default(), 0, 0);
-            }
 
-            let enter = state.seq;
-            state.seq += 1;
+                let exit = state.seq;
+                state.seq += 1;
 
-            if let Some(id) = el.attr("id").filter(|id| !id.is_empty()) {
-                let cnt = state.id_counts.entry(id).or_insert(0);
-                *cnt += 1;
-                if *cnt == 1 {
-                    state.unique_id_to_node.insert(id, node.id());
-                } else {
-                    state.unique_id_to_node.remove(id);
+                if frame.child_in_visible {
+                    state.baseline_metrics.insert(frame.node_id, acc.metrics);
                 }
-            }
 
-            let visibility = classify_element_visibility(el);
-            let has_bp_attr = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
-            let role = el.attr("role").map(str::trim);
-
-            let is_open_modal = (tag == "dialog" && el.attr("open").is_some())
-                || (role.is_some_and(|r| r.eq_ignore_ascii_case("dialog"))
-                    && el
-                        .attr("aria-modal")
-                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("true")));
-            if is_open_modal {
-                state.open_modals.push(ModalCandidate {
-                    node_id: node.id(),
-                    section_heading: state.current_section_heading.clone(),
-                });
-            }
-
-            let is_bp_el = matches!(tag, "nav" | "footer" | "aside")
-                || (tag == "header" && !has_h1_descendant(node))
-                || role.is_some_and(|r| {
-                    r.eq_ignore_ascii_case("navigation")
-                        || r.eq_ignore_ascii_case("search")
-                        || r.eq_ignore_ascii_case("banner")
-                        || r.eq_ignore_ascii_case("contentinfo")
-                        || r.eq_ignore_ascii_case("complementary")
-                        || r.eq_ignore_ascii_case("menu")
-                        || r.eq_ignore_ascii_case("menubar")
-                        || r.eq_ignore_ascii_case("dialog")
-                        || r.eq_ignore_ascii_case("tooltip")
-                })
-                || has_bp_attr;
-
-            let is_landmark = is_landmark_element(el);
-            let saved_heading_state = if is_landmark {
-                let prev = (
-                    state.current_heading_level,
-                    state.current_section_heading.clone(),
+                state.nodes.insert(
+                    frame.node_id,
+                    NodeAnalysis {
+                        enter: frame.enter,
+                        exit,
+                        visibility: frame.visibility,
+                        has_boilerplate_attr: frame.has_bp_attr,
+                        in_boilerplate_ancestor: frame.in_boilerplate_ancestor,
+                        enclosing_landmark: frame.enclosing_landmark,
+                        nearest_tablist: frame.nearest_tablist,
+                        ancestor_hard_excluded: frame.ancestor_hard_excluded,
+                        nearest_hidden_ancestor: frame.nearest_hidden_ancestor,
+                        visible_text_bytes: acc.vis_bytes,
+                        structural_text_bytes: acc.struct_bytes,
+                    },
                 );
-                state.current_heading_level = 2;
-                state.current_section_heading = None;
-                Some(prev)
-            } else {
-                None
-            };
-            let enclosing_landmark = if is_landmark {
-                Some(node.id())
-            } else {
-                ctx.enclosing_landmark
-            };
-            let enclosing_section = if is_landmark || tag == "section" {
-                Some(node.id())
-            } else {
-                ctx.enclosing_section
-            };
 
-            let is_tablist = role.is_some_and(|r| r.eq_ignore_ascii_case("tablist"))
-                || (matches!(tag, "ul" | "ol" | "div") && has_bootstrap_tablist_class(el));
-            let nearest_tablist = if is_tablist {
-                Some(node.id())
-            } else {
-                ctx.nearest_tablist
-            };
-
-            let ancestor_hard_excluded = ctx.ancestor_hard_excluded;
-            let ancestor_hidden_chain = state.hidden_chain_stack.clone();
-            let in_boilerplate_ancestor = ctx.in_boilerplate;
-
-            let child_in_visible =
-                ctx.in_visible_subtree && visibility == ElementVisibility::Visible;
-            let child_in_structural =
-                ctx.in_structural_subtree && visibility != ElementVisibility::HardExcluded;
-
-            if child_in_visible && !in_boilerplate_ancestor && !is_bp_el && is_heading_tag(tag) {
-                if let Some(h_lvl) = tag.as_bytes().get(1).and_then(|b| b.checked_sub(b'0')) {
-                    state.current_heading_level = h_lvl;
+                let parent = &mut accs[frame.parent_acc_idx];
+                if parent.propagate_metrics {
+                    parent.metrics.accumulate(acc.metrics);
                 }
-                if let Some(h_txt) = extract_bounded_visible_text(node, MAX_UI_GATE_HEADING_BYTES) {
-                    state.current_section_heading = Some(h_txt);
-                }
+                parent.vis_bytes += acc.vis_bytes;
+                parent.struct_bytes += acc.struct_bytes;
             }
+            Step::Enter {
+                node,
+                ctx,
+                parent_acc_idx,
+            } => match node.value() {
+                Node::Text(text) => {
+                    let bytes: usize = text.split_whitespace().map(str::len).sum();
+                    let mut m = NodeMetrics::default();
+                    if ctx.in_visible_subtree {
+                        if ctx.in_code {
+                            m.code_bytes = bytes;
+                        } else {
+                            m.prose_bytes = bytes;
+                            if ctx.in_link {
+                                m.link_text_bytes = bytes;
+                            }
+                        }
+                    }
+                    let vis_bytes = if ctx.in_visible_subtree { bytes } else { 0 };
+                    let struct_bytes = if ctx.in_structural_subtree { bytes } else { 0 };
+                    let parent = &mut accs[parent_acc_idx];
+                    if parent.propagate_metrics {
+                        parent.metrics.accumulate(m);
+                    }
+                    parent.vis_bytes += vis_bytes;
+                    parent.struct_bytes += struct_bytes;
+                }
+                Node::Element(el) => {
+                    let tag = el.name();
+                    if is_inert_tag(tag) || tag == "svg" {
+                        continue;
+                    }
 
-            if role.is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
-                || has_class_token(el, "tab-pane")
-            {
-                state.tabpanels.insert(node.id());
-                if let Some(labelled) = el.attr("aria-labelledby") {
-                    for tok in labelled.split_whitespace() {
-                        state
-                            .aria_labelledby_panels
-                            .entry(tok)
-                            .or_default()
-                            .push(node.id());
+                    let enter = state.seq;
+                    state.seq += 1;
+
+                    if let Some(id) = el.attr("id").filter(|id| !id.is_empty()) {
+                        let cnt = state.id_counts.entry(id).or_insert(0);
+                        *cnt += 1;
+                        if *cnt == 1 {
+                            state.unique_id_to_node.insert(id, node.id());
+                        } else {
+                            state.unique_id_to_node.remove(id);
+                        }
+                    }
+
+                    let visibility = classify_element_visibility(el);
+                    let has_bp_attr = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
+                    let role = el.attr("role").map(str::trim);
+
+                    let is_open_modal = (tag == "dialog" && el.attr("open").is_some())
+                        || (role.is_some_and(|r| r.eq_ignore_ascii_case("dialog"))
+                            && el
+                                .attr("aria-modal")
+                                .is_some_and(|m| m.trim().eq_ignore_ascii_case("true")));
+                    if is_open_modal {
+                        state.open_modals.push(ModalCandidate {
+                            node_id: node.id(),
+                            section_heading: state.current_section_heading.clone(),
+                        });
+                    }
+
+                    let is_bp_el = matches!(tag, "nav" | "footer" | "aside")
+                        || (tag == "header" && !has_h1_descendant(node))
+                        || role.is_some_and(|r| {
+                            r.eq_ignore_ascii_case("navigation")
+                                || r.eq_ignore_ascii_case("search")
+                                || r.eq_ignore_ascii_case("banner")
+                                || r.eq_ignore_ascii_case("contentinfo")
+                                || r.eq_ignore_ascii_case("complementary")
+                                || r.eq_ignore_ascii_case("menu")
+                                || r.eq_ignore_ascii_case("menubar")
+                                || r.eq_ignore_ascii_case("dialog")
+                                || r.eq_ignore_ascii_case("tooltip")
+                        })
+                        || has_bp_attr;
+
+                    let is_landmark = is_landmark_element(el);
+                    let saved_heading_state = if is_landmark {
+                        let prev = (
+                            state.current_heading_level,
+                            state.current_section_heading.clone(),
+                        );
+                        state.current_heading_level = 2;
+                        state.current_section_heading = None;
+                        Some(prev)
+                    } else {
+                        None
+                    };
+                    let enclosing_landmark = if is_landmark {
+                        Some(node.id())
+                    } else {
+                        ctx.enclosing_landmark
+                    };
+                    let enclosing_section = if is_landmark || tag == "section" {
+                        Some(node.id())
+                    } else {
+                        ctx.enclosing_section
+                    };
+
+                    let is_tablist = role.is_some_and(|r| r.eq_ignore_ascii_case("tablist"))
+                        || (matches!(tag, "ul" | "ol" | "div") && has_bootstrap_tablist_class(el));
+                    let nearest_tablist = if is_tablist {
+                        Some(node.id())
+                    } else {
+                        ctx.nearest_tablist
+                    };
+
+                    let ancestor_hard_excluded = ctx.ancestor_hard_excluded;
+                    let nearest_hidden_ancestor = ctx.nearest_hidden_ancestor;
+                    let in_boilerplate_ancestor = ctx.in_boilerplate;
+
+                    let child_in_visible =
+                        ctx.in_visible_subtree && visibility == ElementVisibility::Visible;
+                    let child_in_structural =
+                        ctx.in_structural_subtree && visibility != ElementVisibility::HardExcluded;
+
+                    if child_in_visible
+                        && !in_boilerplate_ancestor
+                        && !is_bp_el
+                        && is_heading_tag(tag)
+                    {
+                        if let Some(h_lvl) = tag.as_bytes().get(1).and_then(|b| b.checked_sub(b'0'))
+                        {
+                            state.current_heading_level = h_lvl;
+                        }
+                        if let Some(h_txt) =
+                            extract_bounded_visible_text(node, MAX_UI_GATE_HEADING_BYTES)
+                        {
+                            state.current_section_heading = Some(h_txt);
+                        }
+                    }
+
+                    if role.is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
+                        || has_class_token(el, "tab-pane")
+                    {
+                        state.tabpanels.insert(node.id());
+                        if let Some(labelled) = el.attr("aria-labelledby") {
+                            for tok in labelled.split_whitespace() {
+                                state
+                                    .aria_labelledby_panels
+                                    .entry(tok)
+                                    .or_default()
+                                    .push(node.id());
+                            }
+                        }
+                    }
+
+                    let is_disabled = el.attr("disabled").is_some()
+                        || el
+                            .attr("aria-disabled")
+                            .is_some_and(|d| d.trim().eq_ignore_ascii_case("true"));
+
+                    let is_aria_tab = role.is_some_and(|r| r.eq_ignore_ascii_case("tab"));
+                    let is_bs_tab = !is_aria_tab && is_bootstrap_tab_trigger(el);
+                    if (is_aria_tab || is_bs_tab) && !is_disabled {
+                        let aria_selected = el
+                            .attr("aria-selected")
+                            .and_then(|v| {
+                                let t = v.trim();
+                                if t.eq_ignore_ascii_case("true") {
+                                    Some(true)
+                                } else if t.eq_ignore_ascii_case("false") {
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                if !is_bs_tab {
+                                    return None;
+                                }
+                                let self_active = has_class_token(el, "active");
+                                let li_active = node.parent().is_some_and(|p| {
+                                    matches!(p.value(), Node::Element(pe) if pe.name() == "li" && has_class_token(pe, "active"))
+                                });
+                                Some(self_active || li_active)
+                            });
+                        let group_key = if let Some(tl) = ctx.nearest_tablist {
+                            TabGroupKey::Tablist(tl)
+                        } else {
+                            let pid = node.parent().map(|p| p.id()).unwrap_or(node.id());
+                            *state.parent_tab_counts.entry(pid).or_insert(0) += 1;
+                            TabGroupKey::Parent(pid)
+                        };
+                        state.tabs.push(TabCandidate {
+                            node_id: node.id(),
+                            group_key,
+                            heading_level: state.current_heading_level,
+                            section_heading: state.current_section_heading.clone(),
+                            aria_selected,
+                        });
+                    }
+
+                    let is_button_ctrl =
+                        tag == "button" || role.is_some_and(|r| r.eq_ignore_ascii_case("button"));
+                    if is_button_ctrl && !is_disabled {
+                        if el
+                            .attr("aria-expanded")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+                            && el.attr("aria-haspopup").is_none()
+                        {
+                            state.disclosure_buttons.push(DisclosureCandidate {
+                                node_id: node.id(),
+                                heading_level: state.current_heading_level,
+                                section_heading: state.current_section_heading.clone(),
+                            });
+                        }
+                        let is_submit = ctx.in_form
+                            && tag == "button"
+                            && el
+                                .attr("type")
+                                .is_none_or(|t| t.trim().eq_ignore_ascii_case("submit"));
+                        if !is_submit {
+                            state.pagination_buttons.push(PaginationCandidate {
+                                node_id: node.id(),
+                                section_heading: state.current_section_heading.clone(),
+                            });
+                        }
+                    }
+
+                    if tag == "canvas" {
+                        state.canvases.push(CanvasCandidate {
+                            node_id: node.id(),
+                            section_heading: state.current_section_heading.clone(),
+                            enclosing_section: ctx.enclosing_section,
+                        });
+                    }
+
+                    let is_nav_control = matches!(tag, "a" | "button");
+                    let entering_link = child_in_visible && is_nav_control && !ctx.in_link;
+                    let child_hidden_ancestor =
+                        if visibility == ElementVisibility::StructuralDisclosureHidden {
+                            Some(node.id())
+                        } else {
+                            nearest_hidden_ancestor
+                        };
+                    let child_ctx = WalkContext {
+                        enclosing_landmark,
+                        enclosing_section,
+                        nearest_tablist,
+                        nearest_hidden_ancestor: child_hidden_ancestor,
+                        in_boilerplate: ctx.in_boilerplate || is_bp_el,
+                        in_form: ctx.in_form || tag == "form",
+                        ancestor_hard_excluded: ctx.ancestor_hard_excluded
+                            || visibility == ElementVisibility::HardExcluded,
+                        in_link: ctx.in_link || is_nav_control,
+                        in_code: ctx.in_code || matches!(tag, "pre" | "code"),
+                        in_visible_subtree: child_in_visible,
+                        in_structural_subtree: child_in_structural,
+                    };
+
+                    let init_metrics = if child_in_visible {
+                        NodeMetrics {
+                            link_count: usize::from(entering_link),
+                            heading_count: usize::from(is_heading_tag(tag)),
+                            form_count: usize::from(tag == "form"),
+                            has_landmark: is_protected_container(el),
+                            ..Default::default()
+                        }
+                    } else {
+                        NodeMetrics::default()
+                    };
+                    let acc_idx = accs.len();
+                    accs.push(AccFrame {
+                        metrics: init_metrics,
+                        vis_bytes: 0,
+                        struct_bytes: 0,
+                        propagate_metrics: child_in_visible,
+                    });
+                    stack.push(Step::Exit(ExitElement {
+                        node_id: node.id(),
+                        acc_idx,
+                        parent_acc_idx,
+                        enter,
+                        visibility,
+                        has_bp_attr,
+                        in_boilerplate_ancestor,
+                        enclosing_landmark,
+                        nearest_tablist,
+                        ancestor_hard_excluded,
+                        nearest_hidden_ancestor,
+                        child_in_visible,
+                        saved_heading_state,
+                    }));
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            ctx: child_ctx,
+                            parent_acc_idx: acc_idx,
+                        });
                     }
                 }
-            }
-
-            let is_disabled = el.attr("disabled").is_some()
-                || el
-                    .attr("aria-disabled")
-                    .is_some_and(|d| d.trim().eq_ignore_ascii_case("true"));
-
-            let is_aria_tab = role.is_some_and(|r| r.eq_ignore_ascii_case("tab"));
-            let is_bs_tab = !is_aria_tab && is_bootstrap_tab_trigger(el);
-            if (is_aria_tab || is_bs_tab) && !is_disabled {
-                let aria_selected = el
-                    .attr("aria-selected")
-                    .and_then(|v| {
-                        let t = v.trim();
-                        if t.eq_ignore_ascii_case("true") {
-                            Some(true)
-                        } else if t.eq_ignore_ascii_case("false") {
-                            Some(false)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        if !is_bs_tab {
-                            return None;
-                        }
-                        let self_active = has_class_token(el, "active");
-                        let li_active = node.parent().is_some_and(|p| {
-                            matches!(p.value(), Node::Element(pe) if pe.name() == "li" && has_class_token(pe, "active"))
+                _ => {
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            ctx,
+                            parent_acc_idx,
                         });
-                        Some(self_active || li_active)
-                    });
-                let group_key = if let Some(tl) = ctx.nearest_tablist {
-                    TabGroupKey::Tablist(tl)
-                } else {
-                    let pid = node.parent().map(|p| p.id()).unwrap_or(node.id());
-                    *state.parent_tab_counts.entry(pid).or_insert(0) += 1;
-                    TabGroupKey::Parent(pid)
-                };
-                state.tabs.push(TabCandidate {
-                    node_id: node.id(),
-                    group_key,
-                    heading_level: state.current_heading_level,
-                    section_heading: state.current_section_heading.clone(),
-                    aria_selected,
-                });
-            }
-
-            let is_button_ctrl =
-                tag == "button" || role.is_some_and(|r| r.eq_ignore_ascii_case("button"));
-            if is_button_ctrl && !is_disabled {
-                if el
-                    .attr("aria-expanded")
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
-                    && el.attr("aria-haspopup").is_none()
-                {
-                    state.disclosure_buttons.push(DisclosureCandidate {
-                        node_id: node.id(),
-                        heading_level: state.current_heading_level,
-                        section_heading: state.current_section_heading.clone(),
-                    });
+                    }
                 }
-                let is_submit = ctx.in_form
-                    && tag == "button"
-                    && el
-                        .attr("type")
-                        .is_none_or(|t| t.trim().eq_ignore_ascii_case("submit"));
-                if !is_submit {
-                    state.pagination_buttons.push(PaginationCandidate {
-                        node_id: node.id(),
-                        section_heading: state.current_section_heading.clone(),
-                    });
-                }
-            }
-
-            if tag == "canvas" {
-                state.canvases.push(CanvasCandidate {
-                    node_id: node.id(),
-                    section_heading: state.current_section_heading.clone(),
-                    enclosing_section: ctx.enclosing_section,
-                });
-            }
-
-            let is_nav_control = matches!(tag, "a" | "button");
-            let entering_link = child_in_visible && is_nav_control && !ctx.in_link;
-            let child_ctx = WalkContext {
-                enclosing_landmark,
-                enclosing_section,
-                nearest_tablist,
-                in_boilerplate: ctx.in_boilerplate || is_bp_el,
-                in_form: ctx.in_form || tag == "form",
-                ancestor_hard_excluded: ctx.ancestor_hard_excluded
-                    || visibility == ElementVisibility::HardExcluded,
-                in_link: ctx.in_link || is_nav_control,
-                in_code: ctx.in_code || matches!(tag, "pre" | "code"),
-                in_visible_subtree: child_in_visible,
-                in_structural_subtree: child_in_structural,
-            };
-
-            let pushed_hidden = visibility == ElementVisibility::StructuralDisclosureHidden;
-            if pushed_hidden {
-                state.hidden_chain_stack.push(node.id());
-            }
-
-            let mut acc = if child_in_visible {
-                NodeMetrics {
-                    link_count: usize::from(entering_link),
-                    heading_count: usize::from(is_heading_tag(tag)),
-                    form_count: usize::from(tag == "form"),
-                    has_landmark: is_protected_container(el),
-                    ..Default::default()
-                }
-            } else {
-                NodeMetrics::default()
-            };
-            let mut vis_bytes = 0usize;
-            let mut struct_bytes = 0usize;
-
-            for child in node.children() {
-                let (cm, cv, cs) = analyze_tree(child, child_ctx, state);
-                if child_in_visible {
-                    acc.accumulate(cm);
-                }
-                vis_bytes += cv;
-                struct_bytes += cs;
-            }
-
-            if pushed_hidden {
-                state.hidden_chain_stack.pop();
-            }
-            if let Some((prev_lvl, prev_heading)) = saved_heading_state {
-                state.current_heading_level = prev_lvl;
-                state.current_section_heading = prev_heading;
-            }
-
-            let exit = state.seq;
-            state.seq += 1;
-
-            if child_in_visible {
-                state.baseline_metrics.insert(node.id(), acc);
-            }
-
-            state.nodes.insert(
-                node.id(),
-                NodeAnalysis {
-                    enter,
-                    exit,
-                    visibility,
-                    has_boilerplate_attr: has_bp_attr,
-                    in_boilerplate_ancestor,
-                    enclosing_landmark,
-                    nearest_tablist,
-                    ancestor_hard_excluded,
-                    ancestor_hidden_chain,
-                    visible_text_bytes: vis_bytes,
-                    structural_text_bytes: struct_bytes,
-                },
-            );
-
-            (acc, vis_bytes, struct_bytes)
-        }
-        _ => {
-            let mut acc = NodeMetrics::default();
-            let mut vis_bytes = 0usize;
-            let mut struct_bytes = 0usize;
-            for child in node.children() {
-                let (cm, cv, cs) = analyze_tree(child, ctx, state);
-                acc.accumulate(cm);
-                vis_bytes += cv;
-                struct_bytes += cs;
-            }
-            (acc, vis_bytes, struct_bytes)
+            },
         }
     }
+
+    let root_acc = &accs[0];
+    (root_acc.metrics, root_acc.vis_bytes, root_acc.struct_bytes)
 }
 
 fn node_inside(
@@ -1517,7 +1618,7 @@ fn is_visible_in_landmark_control(
         && !meta.in_boilerplate_ancestor
         && !meta.has_boilerplate_attr
         && !meta.ancestor_hard_excluded
-        && meta.ancestor_hidden_chain.is_empty()
+        && meta.nearest_hidden_ancestor.is_none()
         && meta.visibility == ElementVisibility::Visible
         && (!doc_has_landmark || meta.enclosing_landmark.is_some())
 }

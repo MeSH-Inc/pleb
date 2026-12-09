@@ -232,101 +232,171 @@ impl ResourceIndexContext<'_> {
 }
 
 fn walk_for_resources(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     in_figure: bool,
     figure_caption: Option<&str>,
     ctx: &mut ResourceIndexContext<'_>,
 ) {
-    let Node::Element(el) = node.value() else {
-        for child in node.children() {
-            walk_for_resources(child, in_figure, figure_caption, ctx);
-        }
-        return;
-    };
-
-    let tag = el.name();
-    if matches!(tag, "script" | "style" | "noscript" | "template") {
-        return;
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            in_figure: bool,
+            caption_idx: Option<usize>,
+        },
+        RestoreHeading(Option<String>),
+        PopCaption,
     }
 
-    if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-        if let Some(heading) = collapsed_node_text(node) {
-            ctx.current_heading = Some(heading);
-        }
-    }
+    let mut captions: Vec<String> = Vec::new();
+    let initial_caption_idx = figure_caption.map(|c| {
+        captions.push(c.to_string());
+        0
+    });
+    let mut stack: Vec<Step<'_>> = vec![Step::Enter {
+        node: root,
+        in_figure,
+        caption_idx: initial_caption_idx,
+    }];
 
-    if matches!(tag, "article" | "li") {
-        let saved_heading = ctx.current_heading.clone();
-        if tag == "article" {
-            if let Some(heading) = first_article_heading(node) {
+    while let Some(step) = stack.pop() {
+        let (node, in_figure, caption_idx) = match step {
+            Step::RestoreHeading(saved) => {
+                ctx.current_heading = saved;
+                continue;
+            }
+            Step::PopCaption => {
+                captions.pop();
+                continue;
+            }
+            Step::Enter {
+                node,
+                in_figure,
+                caption_idx,
+            } => (node, in_figure, caption_idx),
+        };
+
+        let Node::Element(el) = node.value() else {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_figure,
+                    caption_idx,
+                });
+            }
+            continue;
+        };
+
+        let tag = el.name();
+        if matches!(tag, "script" | "style" | "noscript" | "template") {
+            continue;
+        }
+
+        if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+            if let Some(heading) = collapsed_node_text(node) {
                 ctx.current_heading = Some(heading);
             }
         }
-        for child in node.children() {
-            walk_for_resources(child, in_figure, figure_caption, ctx);
-        }
-        ctx.current_heading = saved_heading;
-        return;
-    }
 
-    if tag == "figure" {
-        let caption = find_figcaption_text(node);
-        for child in node.children() {
-            walk_for_resources(child, true, caption.as_deref(), ctx);
+        if matches!(tag, "article" | "li") {
+            let saved_heading = ctx.current_heading.clone();
+            if tag == "article" {
+                if let Some(heading) = first_article_heading(node) {
+                    ctx.current_heading = Some(heading);
+                }
+            }
+            stack.push(Step::RestoreHeading(saved_heading));
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_figure,
+                    caption_idx,
+                });
+            }
+            continue;
         }
-        return;
-    }
 
-    if tag == "picture" {
-        if let Some((src, alt, title)) = resolve_picture_image(node) {
-            let img_el = node.children().find_map(|child| match child.value() {
-                Node::Element(e) if e.name() == "img" => Some(e),
-                _ => None,
+        if tag == "figure" {
+            let next_caption_idx = if let Some(caption) = find_figcaption_text(node) {
+                let idx = captions.len();
+                captions.push(caption);
+                stack.push(Step::PopCaption);
+                Some(idx)
+            } else {
+                None
+            };
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_figure: true,
+                    caption_idx: next_caption_idx,
+                });
+            }
+            continue;
+        }
+
+        let current_caption = caption_idx.and_then(|idx| captions.get(idx).map(String::as_str));
+
+        if tag == "picture" {
+            if let Some((src, alt, title)) = resolve_picture_image(node) {
+                let img_el = node.children().find_map(|child| match child.value() {
+                    Node::Element(e) if e.name() == "img" => Some(e),
+                    _ => None,
+                });
+                maybe_index_image(
+                    &src,
+                    alt.as_deref(),
+                    title.as_deref(),
+                    img_el,
+                    in_figure,
+                    current_caption,
+                    ctx,
+                );
+            }
+            continue;
+        }
+
+        if tag == "img" {
+            if let Some(src) = resolve_img_src(el) {
+                maybe_index_image(
+                    &src,
+                    el.attr("alt"),
+                    el.attr("title"),
+                    Some(el),
+                    in_figure,
+                    current_caption,
+                    ctx,
+                );
+            }
+            continue;
+        }
+
+        if tag == "track" {
+            maybe_index_track(el, ctx);
+            continue;
+        }
+
+        if tag == "a" {
+            maybe_index_anchor(node, el, ctx);
+        }
+
+        let children: Vec<_> = node.children().collect();
+        for child in children.into_iter().rev() {
+            stack.push(Step::Enter {
+                node: child,
+                in_figure,
+                caption_idx,
             });
-            maybe_index_image(
-                &src,
-                alt.as_deref(),
-                title.as_deref(),
-                img_el,
-                in_figure,
-                figure_caption,
-                ctx,
-            );
         }
-        return;
-    }
-
-    if tag == "img" {
-        if let Some(src) = resolve_img_src(el) {
-            maybe_index_image(
-                &src,
-                el.attr("alt"),
-                el.attr("title"),
-                Some(el),
-                in_figure,
-                figure_caption,
-                ctx,
-            );
-        }
-        return;
-    }
-
-    if tag == "track" {
-        maybe_index_track(el, ctx);
-        return;
-    }
-
-    if tag == "a" {
-        maybe_index_anchor(node, el, ctx);
-    }
-
-    for child in node.children() {
-        walk_for_resources(child, in_figure, figure_caption, ctx);
     }
 }
 
-fn first_article_heading(node: NodeRef<'_, Node>) -> Option<String> {
-    for child in node.children() {
+fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
+    let mut stack: Vec<NodeRef<'_, Node>> = root.children().collect();
+    stack.reverse();
+    while let Some(child) = stack.pop() {
         if let Node::Element(el) = child.value() {
             let tag = el.name();
             if matches!(
@@ -348,8 +418,9 @@ fn first_article_heading(node: NodeRef<'_, Node>) -> Option<String> {
                 }
             }
         }
-        if let Some(heading) = first_article_heading(child) {
-            return Some(heading);
+        let grand_children: Vec<_> = child.children().collect();
+        for gc in grand_children.into_iter().rev() {
+            stack.push(gc);
         }
     }
     None

@@ -60,6 +60,7 @@ enum McpLine {
     Eof,
     Line(String),
     Oversized,
+    InvalidUtf8,
 }
 
 async fn read_mcp_line_recoverable<R: AsyncBufRead + Unpin>(
@@ -104,8 +105,10 @@ async fn read_mcp_line_recoverable<R: AsyncBufRead + Unpin>(
     while buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    let line = String::from_utf8(buf)?;
-    Ok(McpLine::Line(line))
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(McpLine::Line(line)),
+        Err(_) => Ok(McpLine::InvalidUtf8),
+    }
 }
 
 pub async fn serve_stdio(ctx: Arc<RuntimeContext>) -> Result<()> {
@@ -134,6 +137,16 @@ where
                     Value::Null,
                     -32600,
                     format!("invalid request: message exceeded {MAX_MCP_LINE_BYTES} byte limit"),
+                )
+                .await?;
+                continue;
+            }
+            McpLine::InvalidUtf8 => {
+                write_json_error(
+                    &mut writer,
+                    Value::Null,
+                    -32700,
+                    "parse error: input line is not valid UTF-8",
                 )
                 .await?;
                 continue;
@@ -2671,27 +2684,43 @@ async fn call_evidence(
             evidence_metadata(Capture, &receipt)
         }
         Read => {
-            let output = ops::read_evidence_citation_with_access(
-                state_dir,
-                &args.citation.expect("validated citation"),
-                args.offset.as_usize(),
-                max_bytes,
-                args.verify_blob,
-                read_access,
-            )?;
+            let state_dir = state_dir.to_path_buf();
+            let citation = args.citation.expect("validated citation");
+            let offset = args.offset.as_usize();
+            let verify_blob = args.verify_blob;
+            let output = tokio::task::spawn_blocking(move || {
+                ops::read_evidence_citation_with_access(
+                    &state_dir,
+                    &citation,
+                    offset,
+                    max_bytes,
+                    verify_blob,
+                    read_access,
+                )
+            })
+            .await
+            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             return fit_evidence_read(budget, output);
         }
-        Search => evidence_metadata(
-            Search,
-            &search_evidence_collection_with_access(
-                state_dir,
-                &args.collection.expect("validated collection"),
-                args.query.expect("validated query").as_str(),
-                args.limit.as_usize(),
-                max_bytes,
-                read_access,
-            )?,
-        ),
+        Search => {
+            let state_dir = state_dir.to_path_buf();
+            let collection = args.collection.expect("validated collection");
+            let query = args.query.expect("validated query");
+            let limit = args.limit.as_usize();
+            let output = tokio::task::spawn_blocking(move || {
+                search_evidence_collection_with_access(
+                    &state_dir,
+                    &collection,
+                    query.as_str(),
+                    limit,
+                    max_bytes,
+                    read_access,
+                )
+            })
+            .await
+            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            evidence_metadata(Search, &output)
+        }
         Diff => {
             let target = match args.left {
                 Some(left) => DiffTarget::Pair {
@@ -2714,10 +2743,16 @@ async fn call_evidence(
             .await?;
             evidence_metadata(Diff, &output)
         }
-        List => evidence_metadata(
-            List,
-            &ops::list_evidence_with_access(state_dir, args.collection.as_ref(), read_access)?,
-        ),
+        List => {
+            let state_dir = state_dir.to_path_buf();
+            let collection = args.collection;
+            let output = tokio::task::spawn_blocking(move || {
+                ops::list_evidence_with_access(&state_dir, collection.as_ref(), read_access)
+            })
+            .await
+            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            evidence_metadata(List, &output)
+        }
         Delete => {
             let receipt = DeleteOutput {
                 collection: args.collection.expect("validated collection"),
@@ -2727,11 +2762,14 @@ async fn call_evidence(
                 total_bytes: u64::MAX,
             };
             preflight_evidence_receipt(budget, &evidence_metadata(Delete, &receipt))?;
-            let output = ops::delete_mcp_snapshot(
-                state_dir,
-                &receipt.collection,
-                receipt.deleted_snapshot_id.expect("validated snapshot ID"),
-            )?;
+            let state_dir = state_dir.to_path_buf();
+            let collection = receipt.collection;
+            let snapshot_id = receipt.deleted_snapshot_id.expect("validated snapshot ID");
+            let output = tokio::task::spawn_blocking(move || {
+                ops::delete_mcp_snapshot(&state_dir, &collection, snapshot_id)
+            })
+            .await
+            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
             return Ok(evidence_success(
                 budget,
                 &evidence_metadata(Delete, &output),

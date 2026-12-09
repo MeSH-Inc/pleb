@@ -1053,7 +1053,7 @@ impl NodeMetrics {
 }
 
 fn walk_node_metrics(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     in_link: bool,
     in_code: bool,
     in_hidden: bool,
@@ -1061,99 +1061,144 @@ fn walk_node_metrics(
     visits: &mut usize,
     mut scan: Option<&mut TextMetricsScan>,
 ) -> NodeMetrics {
-    *visits += 1;
-    match node.value() {
-        Node::Text(text) => {
-            let bytes: usize = text.split_whitespace().map(str::len).sum();
-            if !in_hidden {
-                if let Some(s) = scan.as_deref_mut() {
-                    s.unhidden_visible_text_len += bytes;
-                }
-            }
-            let mut m = NodeMetrics::default();
-            if in_code {
-                m.code_bytes = bytes;
-            } else {
-                m.prose_bytes = bytes;
-                if in_link {
-                    m.link_text_bytes = bytes;
-                }
-            }
-            m
-        }
-        Node::Element(el) => {
-            let tag = el.name();
-            if tag == "script" {
-                if let Some(s) = scan.as_deref_mut() {
-                    s.script_count += 1;
-                }
-                return NodeMetrics::default();
-            }
-            if is_inert_tag(tag) || tag == "svg" {
-                return NodeMetrics::default();
-            }
-            let child_in_hidden = in_hidden
-                || tag == "head"
-                || classify_element_visibility(el) != ElementVisibility::Visible;
-            if let Some(s) = scan.as_deref_mut() {
-                if tag == "input"
-                    && el
-                        .attr("type")
-                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
-                {
-                    s.has_password_input = true;
-                }
-                if is_spa_root(el) {
-                    s.spa_root_ids.push(node.id());
-                }
-            }
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            in_link: bool,
+            in_code: bool,
+            in_hidden: bool,
+            parent_acc_idx: usize,
+        },
+        ExitElement {
+            node_id: NodeId,
+            acc_idx: usize,
+            parent_acc_idx: usize,
+        },
+    }
 
-            let is_nav_control = matches!(tag, "a" | "button");
-            let entering_link = is_nav_control && !in_link;
-            let child_in_link = in_link || is_nav_control;
-            let child_in_code = in_code || matches!(tag, "pre" | "code");
+    let mut accumulators: Vec<NodeMetrics> = vec![NodeMetrics::default()];
+    let mut stack: Vec<Step<'_>> = vec![Step::Enter {
+        node: root,
+        in_link,
+        in_code,
+        in_hidden,
+        parent_acc_idx: 0,
+    }];
 
-            let mut acc = NodeMetrics {
-                link_count: usize::from(entering_link),
-                heading_count: usize::from(is_heading_tag(tag)),
-                form_count: usize::from(tag == "form"),
-                has_landmark: is_protected_container(el),
-                ..Default::default()
-            };
-
-            for child in node.children() {
-                let cm = walk_node_metrics(
-                    child,
-                    child_in_link,
-                    child_in_code,
-                    child_in_hidden,
-                    map,
-                    visits,
-                    scan.as_deref_mut(),
-                );
-                acc.accumulate(cm);
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::ExitElement {
+                node_id,
+                acc_idx,
+                parent_acc_idx,
+            } => {
+                let acc = accumulators.pop().expect("balanced metrics accumulator");
+                debug_assert_eq!(accumulators.len(), acc_idx);
+                map.insert(node_id, acc);
+                accumulators[parent_acc_idx].accumulate(acc);
             }
+            Step::Enter {
+                node,
+                in_link,
+                in_code,
+                in_hidden,
+                parent_acc_idx,
+            } => {
+                *visits += 1;
+                match node.value() {
+                    Node::Text(text) => {
+                        let bytes: usize = text.split_whitespace().map(str::len).sum();
+                        if !in_hidden {
+                            if let Some(s) = scan.as_deref_mut() {
+                                s.unhidden_visible_text_len += bytes;
+                            }
+                        }
+                        let mut m = NodeMetrics::default();
+                        if in_code {
+                            m.code_bytes = bytes;
+                        } else {
+                            m.prose_bytes = bytes;
+                            if in_link {
+                                m.link_text_bytes = bytes;
+                            }
+                        }
+                        accumulators[parent_acc_idx].accumulate(m);
+                    }
+                    Node::Element(el) => {
+                        let tag = el.name();
+                        if tag == "script" {
+                            if let Some(s) = scan.as_deref_mut() {
+                                s.script_count += 1;
+                            }
+                            continue;
+                        }
+                        if is_inert_tag(tag) || tag == "svg" {
+                            continue;
+                        }
+                        let child_in_hidden = in_hidden
+                            || tag == "head"
+                            || classify_element_visibility(el) != ElementVisibility::Visible;
+                        if let Some(s) = scan.as_deref_mut() {
+                            if tag == "input"
+                                && el
+                                    .attr("type")
+                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+                            {
+                                s.has_password_input = true;
+                            }
+                            if is_spa_root(el) {
+                                s.spa_root_ids.push(node.id());
+                            }
+                        }
 
-            map.insert(node.id(), acc);
-            acc
-        }
-        _ => {
-            let mut acc = NodeMetrics::default();
-            for child in node.children() {
-                let cm = walk_node_metrics(
-                    child,
-                    in_link,
-                    in_code,
-                    in_hidden,
-                    map,
-                    visits,
-                    scan.as_deref_mut(),
-                );
-                acc.accumulate(cm);
+                        let is_nav_control = matches!(tag, "a" | "button");
+                        let entering_link = is_nav_control && !in_link;
+                        let child_in_link = in_link || is_nav_control;
+                        let child_in_code = in_code || matches!(tag, "pre" | "code");
+
+                        let acc = NodeMetrics {
+                            link_count: usize::from(entering_link),
+                            heading_count: usize::from(is_heading_tag(tag)),
+                            form_count: usize::from(tag == "form"),
+                            has_landmark: is_protected_container(el),
+                            ..Default::default()
+                        };
+                        let acc_idx = accumulators.len();
+                        accumulators.push(acc);
+                        stack.push(Step::ExitElement {
+                            node_id: node.id(),
+                            acc_idx,
+                            parent_acc_idx,
+                        });
+                        let children: Vec<_> = node.children().collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter {
+                                node: child,
+                                in_link: child_in_link,
+                                in_code: child_in_code,
+                                in_hidden: child_in_hidden,
+                                parent_acc_idx: acc_idx,
+                            });
+                        }
+                    }
+                    _ => {
+                        let children: Vec<_> = node.children().collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(Step::Enter {
+                                node: child,
+                                in_link,
+                                in_code,
+                                in_hidden,
+                                parent_acc_idx,
+                            });
+                        }
+                    }
+                }
             }
-            acc
         }
     }
+
+    accumulators[0]
 }
 
 fn prune_dom(
@@ -1410,42 +1455,47 @@ fn detach_nodes(doc: &mut Html, ids: Vec<NodeId>) {
 }
 
 fn collect_link_density_prune_ids(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     in_protected: bool,
     in_header: bool,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
-    let Node::Element(el) = node.value() else {
-        for child in node.children() {
-            collect_link_density_prune_ids(child, in_protected, in_header, metrics, out);
-        }
-        return;
-    };
+    let mut stack = vec![(root, in_protected, in_header)];
+    while let Some((node, in_protected, in_header)) = stack.pop() {
+        let Node::Element(el) = node.value() else {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push((child, in_protected, in_header));
+            }
+            continue;
+        };
 
-    let tag = el.name();
-    let now_protected = in_protected || is_protected_container(el);
-    let now_header = in_header || tag == "header";
+        let tag = el.name();
+        let now_protected = in_protected || is_protected_container(el);
+        let now_header = in_header || tag == "header";
 
-    if !now_protected && !matches!(tag, "html" | "body" | "head" | "header") {
-        if let Some(m) = metrics.get(&node.id()) {
-            let min_links = if in_header { 2 } else { 3 };
-            if !m.has_landmark
-                && m.heading_count == 0
-                && m.code_bytes == 0
-                && m.link_count >= min_links
-                && m.prose_bytes > 0
-                && m.link_text_bytes * 100 > m.prose_bytes * 65
-                && (m.link_text_bytes / m.link_count) <= 32
-            {
-                out.push(node.id());
-                return;
+        if !now_protected && !matches!(tag, "html" | "body" | "head" | "header") {
+            if let Some(m) = metrics.get(&node.id()) {
+                let min_links = if in_header { 2 } else { 3 };
+                if !m.has_landmark
+                    && m.heading_count == 0
+                    && m.code_bytes == 0
+                    && m.link_count >= min_links
+                    && m.prose_bytes > 0
+                    && m.link_text_bytes * 100 > m.prose_bytes * 65
+                    && (m.link_text_bytes / m.link_count) <= 32
+                {
+                    out.push(node.id());
+                    continue;
+                }
             }
         }
-    }
 
-    for child in node.children() {
-        collect_link_density_prune_ids(child, now_protected, now_header, metrics, out);
+        let children: Vec<_> = node.children().collect();
+        for child in children.into_iter().rev() {
+            stack.push((child, now_protected, now_header));
+        }
     }
 }
 
@@ -1609,40 +1659,45 @@ fn count_recirculation_cards(node: NodeRef<'_, Node>) -> (usize, usize) {
 }
 
 fn collect_article_recirculation_prune_ids(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
-    let Node::Element(el) = node.value() else {
-        for child in node.children() {
-            collect_article_recirculation_prune_ids(child, metrics, out);
-        }
-        return;
-    };
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let Node::Element(el) = node.value() else {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+            continue;
+        };
 
-    let tag = el.name();
-    if matches!(tag, "div" | "section" | "aside" | "ul") && !has_h1_descendant(node) {
-        if let Some(m) = metrics.get(&node.id()) {
-            if m.code_bytes == 0
-                && (has_recirculation_attr(el.attr("id"), el.attr("class"))
-                    || leading_recirculation_heading(node))
-            {
-                let non_link_prose = m.prose_bytes.saturating_sub(m.link_text_bytes);
-                let link_heavy = m.link_count >= 1
-                    && m.prose_bytes > 0
-                    && m.link_text_bytes * 100 >= m.prose_bytes * 40;
-                let (article_cards, linked_headings) = count_recirculation_cards(node);
-                let card_grid = article_cards >= 2 || linked_headings >= 2;
-                if non_link_prose <= 80 || link_heavy || card_grid {
-                    out.push(node.id());
-                    return;
+        let tag = el.name();
+        if matches!(tag, "div" | "section" | "aside" | "ul") && !has_h1_descendant(node) {
+            if let Some(m) = metrics.get(&node.id()) {
+                if m.code_bytes == 0
+                    && (has_recirculation_attr(el.attr("id"), el.attr("class"))
+                        || leading_recirculation_heading(node))
+                {
+                    let non_link_prose = m.prose_bytes.saturating_sub(m.link_text_bytes);
+                    let link_heavy = m.link_count >= 1
+                        && m.prose_bytes > 0
+                        && m.link_text_bytes * 100 >= m.prose_bytes * 40;
+                    let (article_cards, linked_headings) = count_recirculation_cards(node);
+                    let card_grid = article_cards >= 2 || linked_headings >= 2;
+                    if non_link_prose <= 80 || link_heavy || card_grid {
+                        out.push(node.id());
+                        continue;
+                    }
                 }
             }
         }
-    }
 
-    for child in node.children() {
-        collect_article_recirculation_prune_ids(child, metrics, out);
+        let children: Vec<_> = node.children().collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -1793,58 +1848,57 @@ pub(crate) fn extract_bounded_visible_text(
 }
 
 fn walk_bounded_visible_text(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     max_bytes: usize,
     out: &mut String,
     pending_space: &mut bool,
 ) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    match node.value() {
-        Node::Text(text) => {
-            for ch in text.chars() {
-                if super::webmcp::is_stripped_control(ch) {
-                    if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
-                        *pending_space = true;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if out.len() >= max_bytes {
+            return;
+        }
+        match node.value() {
+            Node::Text(text) => {
+                for ch in text.chars() {
+                    if super::webmcp::is_stripped_control(ch) {
+                        if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
+                            *pending_space = true;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if ch.is_whitespace() {
-                    if !out.is_empty() {
-                        *pending_space = true;
+                    if ch.is_whitespace() {
+                        if !out.is_empty() {
+                            *pending_space = true;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if *pending_space {
-                    if out.len() + 1 > max_bytes {
+                    if *pending_space {
+                        if out.len() + 1 > max_bytes {
+                            return;
+                        }
+                        out.push(' ');
+                        *pending_space = false;
+                    }
+                    if out.len() + ch.len_utf8() > max_bytes {
                         return;
                     }
-                    out.push(' ');
-                    *pending_space = false;
-                }
-                if out.len() + ch.len_utf8() > max_bytes {
-                    return;
-                }
-                out.push(ch);
-            }
-        }
-        Node::Element(el) => {
-            if classify_element_visibility(el) != ElementVisibility::Visible {
-                return;
-            }
-            for child in node.children() {
-                walk_bounded_visible_text(child, max_bytes, out, pending_space);
-                if out.len() >= max_bytes {
-                    return;
+                    out.push(ch);
                 }
             }
-        }
-        _ => {
-            for child in node.children() {
-                walk_bounded_visible_text(child, max_bytes, out, pending_space);
-                if out.len() >= max_bytes {
-                    return;
+            Node::Element(el) => {
+                if classify_element_visibility(el) != ElementVisibility::Visible {
+                    continue;
+                }
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
                 }
             }
         }
@@ -2237,272 +2291,334 @@ fn should_emit_rescued_heading(node: NodeRef<'_, Node>, meta: &RescuedPanelMeta)
     })
 }
 
+const MAX_HTML_SERIALIZE_DEPTH: usize = 96;
+
 fn serialize_pruned_html(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     in_interactive: bool,
     in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
     math_only_nodes: &HashSet<NodeId>,
     out: &mut String,
 ) {
-    if in_math_only {
-        match node.value() {
-            Node::Text(_) => return,
-            Node::Element(el) => {
-                if is_inert_tag(el.name()) || el.name() == "track" {
-                    return;
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            in_interactive: bool,
+            in_math_only: bool,
+            emit_depth: usize,
+        },
+        CloseTag(&'a str),
+        Literal(&'static str),
+    }
+
+    let mut stack: Vec<Step<'_>> = vec![Step::Enter {
+        node: root,
+        in_interactive,
+        in_math_only,
+        emit_depth: 0,
+    }];
+
+    while let Some(step) = stack.pop() {
+        let (node, in_interactive, in_math_only, emit_depth) = match step {
+            Step::CloseTag(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+                continue;
+            }
+            Step::Literal(lit) => {
+                out.push_str(lit);
+                continue;
+            }
+            Step::Enter {
+                node,
+                in_interactive,
+                in_math_only,
+                emit_depth,
+            } => (node, in_interactive, in_math_only, emit_depth),
+        };
+
+        if in_math_only {
+            match node.value() {
+                Node::Text(_) => continue,
+                Node::Element(el) => {
+                    if is_inert_tag(el.name()) || el.name() == "track" {
+                        continue;
+                    }
+                    if el.name() == "math" {
+                        if let Some(tex) = find_tex_annotation(node) {
+                            emit_math_tag(&tex, is_display_math(node, el), out);
+                        }
+                        continue;
+                    }
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            in_interactive,
+                            in_math_only: true,
+                            emit_depth,
+                        });
+                    }
+                    continue;
                 }
-                if el.name() == "math" {
+                _ => {
+                    let children: Vec<_> = node.children().collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Step::Enter {
+                            node: child,
+                            in_interactive,
+                            in_math_only: true,
+                            emit_depth,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if math_only_nodes.contains(&node.id()) {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_interactive,
+                    in_math_only: true,
+                    emit_depth,
+                });
+            }
+            continue;
+        }
+
+        match node.value() {
+            Node::Text(text) => push_escaped_text(text, out),
+            Node::Element(el) => {
+                let tag = el.name();
+                if is_inert_tag(tag) || tag == "track" {
+                    continue;
+                }
+
+                if tag == "svg" {
+                    if !in_interactive {
+                        if let Some(summary) = extract_svg_diagram_summary(node, el) {
+                            out.push_str("<svg aria-label=\"");
+                            push_escaped_attr(&summary, out);
+                            out.push_str("\"></svg>");
+                        } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                            push_escaped_text(&cell_label, out);
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(cf) = extract_cf_email(el) {
+                    match cf {
+                        CfEmailDecoded::ShareQuery => continue,
+                        CfEmailDecoded::InlineAddress(addr) => {
+                            if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
+                                push_escaped_text(&addr, out);
+                                continue;
+                            }
+                            if tag == "a" {
+                                let emit_wrapper = emit_depth < MAX_HTML_SERIALIZE_DEPTH;
+                                if emit_wrapper {
+                                    out.push_str("<a href=\"mailto:");
+                                    push_escaped_attr(&addr, out);
+                                    out.push_str("\">");
+                                    stack.push(Step::CloseTag("a"));
+                                }
+                                let child_interactive =
+                                    in_interactive || is_svg_chrome_ancestor(el);
+                                let mut ordered = Vec::new();
+                                for_each_ordered_child(node, tag, |child| ordered.push(child));
+                                for child in ordered.into_iter().rev() {
+                                    stack.push(Step::Enter {
+                                        node: child,
+                                        in_interactive: child_interactive,
+                                        in_math_only: false,
+                                        emit_depth: emit_depth + usize::from(emit_wrapper),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if has_class_token(el, "ltx_note")
+                    && emit_ltx_note_html(node, in_interactive, rescued, math_only_nodes, out)
+                {
+                    continue;
+                }
+                if tag == "math" {
                     if let Some(tex) = find_tex_annotation(node) {
                         emit_math_tag(&tex, is_display_math(node, el), out);
+                        continue;
                     }
-                    return;
                 }
-                for child in node.children() {
-                    serialize_pruned_html(
-                        child,
+
+                if tag == "picture" {
+                    if let Some((src, alt, title)) = resolve_picture_image(node) {
+                        emit_img_tag(&src, alt.as_deref(), title.as_deref(), out);
+                    }
+                    continue;
+                }
+
+                if tag == "img" {
+                    if let Some(src) = resolve_img_src(el) {
+                        emit_img_tag(&src, el.attr("alt"), el.attr("title"), out);
+                    }
+                    continue;
+                }
+
+                if tag == "pre" {
+                    let mut code = String::new();
+                    collect_pre_code_text(node, &mut code);
+                    if !code.trim().is_empty() {
+                        let lang = find_code_lang(
+                            node,
+                            node.descendants().filter(
+                                |n| matches!(n.value(), Node::Element(e) if e.name() == "code"),
+                            ),
+                        );
+                        emit_code_block(lang.as_deref(), &code, out);
+                        continue;
+                    }
+                }
+
+                if tag == "table" {
+                    if !subtree_has_table_content(node) {
+                        continue;
+                    }
+                    if let Some((lang, code)) = try_extract_code_gutter_table(node) {
+                        emit_code_block(lang.as_deref(), &code, out);
+                        continue;
+                    }
+                    if let Some(equations) = try_extract_equation_layout_table(node) {
+                        for (tex, eqno) in equations {
+                            let tagged = match eqno.as_deref() {
+                                Some(raw_eq) if !tex.contains("\\tag") => {
+                                    let (_, inner) = extract_eqno_tag_inner(raw_eq);
+                                    if is_valid_eqno_inner(inner) {
+                                        std::borrow::Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(tex.as_str())
+                                    }
+                                }
+                                _ => std::borrow::Cow::Borrowed(tex.as_str()),
+                            };
+                            emit_math_tag(tagged.as_ref(), true, out);
+                        }
+                        continue;
+                    }
+                    if is_nested_layout_table(node) {
+                        emit_unwrapped_layout_table(
+                            node,
+                            in_interactive,
+                            rescued,
+                            math_only_nodes,
+                            out,
+                        );
+                        continue;
+                    }
+                    if try_emit_normalized_span_table(
+                        node,
                         in_interactive,
-                        true,
                         rescued,
                         math_only_nodes,
                         out,
-                    );
+                    ) {
+                        continue;
+                    }
                 }
-                return;
+
+                let is_void = is_void_element(tag);
+                let emit_wrapper = emit_depth < MAX_HTML_SERIALIZE_DEPTH;
+                if emit_wrapper || is_void {
+                    out.push('<');
+                    out.push_str(tag);
+                    for (name, value) in el.attrs() {
+                        out.push(' ');
+                        out.push_str(name);
+                        out.push_str("=\"");
+                        push_escaped_attr(value, out);
+                        out.push('"');
+                    }
+                    out.push('>');
+                }
+
+                if is_void {
+                    continue;
+                }
+
+                if let Some(meta) = rescued.get(&node.id()) {
+                    if should_emit_rescued_heading(node, meta) {
+                        let lvl = meta.heading_level.clamp(2, 6);
+                        let prefix = match meta.kind {
+                            RescuedPanelKind::Tab => "Tab",
+                            RescuedPanelKind::Disclosure => "Disclosure",
+                        };
+                        out.push_str(&format!("<h{lvl}>{prefix}: "));
+                        push_escaped_text(&meta.label, out);
+                        out.push_str(&format!("</h{lvl}>"));
+                    }
+                }
+
+                if let Some(depth) = article_reply_depth(el) {
+                    out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
+                }
+
+                if emit_wrapper {
+                    stack.push(Step::CloseTag(tag));
+                }
+
+                let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+                let separate_breadcrumbs = is_css_breadcrumb_container(el);
+                let next_depth = emit_depth + usize::from(emit_wrapper);
+                let mut child_steps: Vec<Step<'_>> = Vec::new();
+                let mut saw_breadcrumb_item = false;
+                let mut saw_text_since_breadcrumb_item = false;
+                for_each_ordered_child(node, tag, |child| {
+                    if separate_breadcrumbs {
+                        match child.value() {
+                            Node::Text(t) if !t.trim().is_empty() => {
+                                saw_text_since_breadcrumb_item = true;
+                            }
+                            Node::Element(child_el)
+                                if matches!(child_el.name(), "span" | "a" | "li")
+                                    && collapsed_node_text(child).is_some() =>
+                            {
+                                if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
+                                    child_steps.push(Step::Literal(" / "));
+                                }
+                                saw_breadcrumb_item = true;
+                                saw_text_since_breadcrumb_item = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    child_steps.push(Step::Enter {
+                        node: child,
+                        in_interactive: child_interactive,
+                        in_math_only: false,
+                        emit_depth: next_depth,
+                    });
+                });
+                for child_step in child_steps.into_iter().rev() {
+                    stack.push(child_step);
+                }
             }
             _ => {
-                for child in node.children() {
-                    serialize_pruned_html(
-                        child,
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(Step::Enter {
+                        node: child,
                         in_interactive,
-                        true,
-                        rescued,
-                        math_only_nodes,
-                        out,
-                    );
+                        in_math_only: false,
+                        emit_depth,
+                    });
                 }
-                return;
-            }
-        }
-    }
-
-    if math_only_nodes.contains(&node.id()) {
-        for child in node.children() {
-            serialize_pruned_html(child, in_interactive, true, rescued, math_only_nodes, out);
-        }
-        return;
-    }
-
-    match node.value() {
-        Node::Text(text) => push_escaped_text(text, out),
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_inert_tag(tag) || tag == "track" {
-                return;
-            }
-
-            if tag == "svg" {
-                if !in_interactive {
-                    if let Some(summary) = extract_svg_diagram_summary(node, el) {
-                        out.push_str("<svg aria-label=\"");
-                        push_escaped_attr(&summary, out);
-                        out.push_str("\"></svg>");
-                    } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                        push_escaped_text(&cell_label, out);
-                    }
-                }
-                return;
-            }
-
-            if let Some(cf) = extract_cf_email(el) {
-                match cf {
-                    CfEmailDecoded::ShareQuery => return,
-                    CfEmailDecoded::InlineAddress(addr) => {
-                        if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                            push_escaped_text(&addr, out);
-                            return;
-                        }
-                        if tag == "a" {
-                            out.push_str("<a href=\"mailto:");
-                            push_escaped_attr(&addr, out);
-                            out.push_str("\">");
-                            let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-                            for_each_ordered_child(node, tag, |child| {
-                                serialize_pruned_html(
-                                    child,
-                                    child_interactive,
-                                    false,
-                                    rescued,
-                                    math_only_nodes,
-                                    out,
-                                );
-                            });
-                            out.push_str("</a>");
-                            return;
-                        }
-                    }
-                }
-            }
-
-            if has_class_token(el, "ltx_note")
-                && emit_ltx_note_html(node, in_interactive, rescued, math_only_nodes, out)
-            {
-                return;
-            }
-            if tag == "math" {
-                if let Some(tex) = find_tex_annotation(node) {
-                    emit_math_tag(&tex, is_display_math(node, el), out);
-                    return;
-                }
-            }
-
-            if tag == "picture" {
-                if let Some((src, alt, title)) = resolve_picture_image(node) {
-                    emit_img_tag(&src, alt.as_deref(), title.as_deref(), out);
-                }
-                return;
-            }
-
-            if tag == "img" {
-                if let Some(src) = resolve_img_src(el) {
-                    emit_img_tag(&src, el.attr("alt"), el.attr("title"), out);
-                }
-                return;
-            }
-
-            if tag == "pre" {
-                let mut code = String::new();
-                collect_pre_code_text(node, &mut code);
-                if !code.trim().is_empty() {
-                    let lang = find_code_lang(
-                        node,
-                        node.descendants().filter(
-                            |n| matches!(n.value(), Node::Element(e) if e.name() == "code"),
-                        ),
-                    );
-                    emit_code_block(lang.as_deref(), &code, out);
-                    return;
-                }
-            }
-
-            if tag == "table" {
-                if !subtree_has_table_content(node) {
-                    return;
-                }
-                if let Some((lang, code)) = try_extract_code_gutter_table(node) {
-                    emit_code_block(lang.as_deref(), &code, out);
-                    return;
-                }
-                if let Some(equations) = try_extract_equation_layout_table(node) {
-                    for (tex, eqno) in equations {
-                        let tagged = match eqno.as_deref() {
-                            Some(raw_eq) if !tex.contains("\\tag") => {
-                                let (_, inner) = extract_eqno_tag_inner(raw_eq);
-                                if is_valid_eqno_inner(inner) {
-                                    std::borrow::Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
-                                } else {
-                                    std::borrow::Cow::Borrowed(tex.as_str())
-                                }
-                            }
-                            _ => std::borrow::Cow::Borrowed(tex.as_str()),
-                        };
-                        emit_math_tag(tagged.as_ref(), true, out);
-                    }
-                    return;
-                }
-                if is_nested_layout_table(node) {
-                    emit_unwrapped_layout_table(
-                        node,
-                        in_interactive,
-                        rescued,
-                        math_only_nodes,
-                        out,
-                    );
-                    return;
-                }
-                if try_emit_normalized_span_table(
-                    node,
-                    in_interactive,
-                    rescued,
-                    math_only_nodes,
-                    out,
-                ) {
-                    return;
-                }
-            }
-
-            out.push('<');
-            out.push_str(tag);
-            for (name, value) in el.attrs() {
-                out.push(' ');
-                out.push_str(name);
-                out.push_str("=\"");
-                push_escaped_attr(value, out);
-                out.push('"');
-            }
-            out.push('>');
-
-            if is_void_element(tag) {
-                return;
-            }
-
-            if let Some(meta) = rescued.get(&node.id()) {
-                if should_emit_rescued_heading(node, meta) {
-                    let lvl = meta.heading_level.clamp(2, 6);
-                    let prefix = match meta.kind {
-                        RescuedPanelKind::Tab => "Tab",
-                        RescuedPanelKind::Disclosure => "Disclosure",
-                    };
-                    out.push_str(&format!("<h{lvl}>{prefix}: "));
-                    push_escaped_text(&meta.label, out);
-                    out.push_str(&format!("</h{lvl}>"));
-                }
-            }
-
-            if let Some(depth) = article_reply_depth(el) {
-                out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
-            }
-
-            let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-            let separate_breadcrumbs = is_css_breadcrumb_container(el);
-            let mut saw_breadcrumb_item = false;
-            let mut saw_text_since_breadcrumb_item = false;
-            for_each_ordered_child(node, tag, |child| {
-                if separate_breadcrumbs {
-                    match child.value() {
-                        Node::Text(t) if !t.trim().is_empty() => {
-                            saw_text_since_breadcrumb_item = true;
-                        }
-                        Node::Element(child_el)
-                            if matches!(child_el.name(), "span" | "a" | "li")
-                                && collapsed_node_text(child).is_some() =>
-                        {
-                            if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
-                                out.push_str(" / ");
-                            }
-                            saw_breadcrumb_item = true;
-                            saw_text_since_breadcrumb_item = false;
-                        }
-                        _ => {}
-                    }
-                }
-                serialize_pruned_html(
-                    child,
-                    child_interactive,
-                    false,
-                    rescued,
-                    math_only_nodes,
-                    out,
-                );
-            });
-
-            out.push_str("</");
-            out.push_str(tag);
-            out.push('>');
-        }
-        _ => {
-            for child in node.children() {
-                serialize_pruned_html(child, in_interactive, false, rescued, math_only_nodes, out);
             }
         }
     }
@@ -3635,13 +3751,17 @@ fn extract_lang_from_element(el: &scraper::node::Element) -> Option<String> {
     None
 }
 
-pub(crate) fn collect_raw_text(node: NodeRef<'_, Node>, out: &mut String) {
-    match node.value() {
-        Node::Text(text) => out.push_str(text),
-        Node::Element(el) if is_inert_tag(el.name()) => {}
-        _ => {
-            for child in node.children() {
-                collect_raw_text(child, out);
+pub(crate) fn collect_raw_text(root: NodeRef<'_, Node>, out: &mut String) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) => out.push_str(text),
+            Node::Element(el) if is_inert_tag(el.name()) => {}
+            _ => {
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -3669,268 +3789,350 @@ fn collect_pre_code_text(node: NodeRef<'_, Node>, out: &mut String) {
 }
 
 fn collect_pre_code_inner(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     out: &mut String,
     pending_newline: &mut bool,
     in_line: bool,
 ) {
-    match node.value() {
-        Node::Text(text) => {
-            if std::mem::take(pending_newline)
-                && !text.starts_with('\n')
-                && !text.starts_with("\r\n")
-            {
-                out.push('\n');
-            }
-            out.push_str(text);
-            return;
-        }
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_inert_tag(tag) {
-                return;
-            }
-            if tag == "br" {
-                if in_line && node.next_sibling().is_none() {
-                    return;
-                }
-                if std::mem::take(pending_newline) {
-                    out.push('\n');
-                }
-                out.push('\n');
-                return;
-            }
-            if is_pre_line_wrapper(el) {
-                if std::mem::take(pending_newline) || (!out.is_empty() && !out.ends_with('\n')) {
-                    out.push('\n');
-                }
-                let start = out.len();
-                for child in node.children() {
-                    collect_pre_code_inner(child, out, pending_newline, true);
-                }
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            in_line: bool,
+        },
+        EndLine(usize),
+    }
+
+    let mut stack = vec![Step::Enter {
+        node: root,
+        in_line,
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::EndLine(start) => {
                 if out.len() == start || !out.ends_with('\n') {
                     *pending_newline = true;
                 }
-                return;
+            }
+            Step::Enter { node, in_line } => {
+                match node.value() {
+                    Node::Text(text) => {
+                        if std::mem::take(pending_newline)
+                            && !text.starts_with('\n')
+                            && !text.starts_with("\r\n")
+                        {
+                            out.push('\n');
+                        }
+                        out.push_str(text);
+                        continue;
+                    }
+                    Node::Element(el) => {
+                        let tag = el.name();
+                        if is_inert_tag(tag) {
+                            continue;
+                        }
+                        if tag == "br" {
+                            if in_line && node.next_sibling().is_none() {
+                                continue;
+                            }
+                            if std::mem::take(pending_newline) {
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                            continue;
+                        }
+                        if is_pre_line_wrapper(el) {
+                            if std::mem::take(pending_newline)
+                                || (!out.is_empty() && !out.ends_with('\n'))
+                            {
+                                out.push('\n');
+                            }
+                            stack.push(Step::EndLine(out.len()));
+                            let children: Vec<_> = node.children().collect();
+                            for child in children.into_iter().rev() {
+                                stack.push(Step::Enter {
+                                    node: child,
+                                    in_line: true,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(Step::Enter {
+                        node: child,
+                        in_line,
+                    });
+                }
             }
         }
-        _ => {}
-    }
-    for child in node.children() {
-        collect_pre_code_inner(child, out, pending_newline, in_line);
     }
 }
 
 fn collect_plain_text(
-    node: NodeRef<'_, Node>,
+    root: NodeRef<'_, Node>,
     in_interactive: bool,
     in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
     math_only_nodes: &HashSet<NodeId>,
     out: &mut String,
 ) {
-    if in_math_only {
-        match node.value() {
-            Node::Text(_) => return,
-            Node::Element(el) if is_inert_tag(el.name()) => return,
-            Node::Element(el) if el.name() == "math" => {
-                if let Some(tex) = find_tex_annotation(node) {
-                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                        out.push(' ');
-                    }
-                    out.push('$');
-                    out.push_str(&tex);
-                    out.push('$');
-                }
-                return;
-            }
-            _ => {}
-        }
-        for child in node.children() {
-            collect_plain_text(child, in_interactive, true, rescued, math_only_nodes, out);
-        }
-        return;
+    enum Step<'a> {
+        Enter {
+            node: NodeRef<'a, Node>,
+            in_interactive: bool,
+            in_math_only: bool,
+        },
+        AfterCell,
+        AfterBlock,
     }
 
-    if math_only_nodes.contains(&node.id()) {
-        for child in node.children() {
-            collect_plain_text(child, in_interactive, true, rescued, math_only_nodes, out);
-        }
-        return;
-    }
-
-    match node.value() {
-        Node::Text(text) => {
-            let collapsed = collapse_inline_whitespace(text);
-            if !collapsed.is_empty() {
-                if collapsed.starts_with(' ') && out.ends_with([' ', '\n']) {
-                    out.push_str(collapsed.trim_start_matches(' '));
-                } else {
-                    out.push_str(&collapsed);
+    let mut stack = vec![Step::Enter {
+        node: root,
+        in_interactive,
+        in_math_only,
+    }];
+    while let Some(step) = stack.pop() {
+        let (node, in_interactive, in_math_only) = match step {
+            Step::AfterCell => {
+                if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                    out.push(' ');
                 }
+                continue;
             }
-        }
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_inert_tag(tag) {
-                return;
-            }
-            if tag == "svg" {
-                if !in_interactive {
-                    if let Some(summary) = extract_svg_diagram_summary(node, el) {
-                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                            out.push(' ');
-                        }
-                        out.push_str("[Diagram: ");
-                        out.push_str(&summary);
-                        out.push(']');
-                    } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                            out.push(' ');
-                        }
-                        out.push_str(&cell_label);
-                    }
-                }
-                return;
-            }
-            if tag == "table" && !subtree_has_table_content(node) {
-                return;
-            }
-            if let Some(cf) = extract_cf_email(el) {
-                match cf {
-                    CfEmailDecoded::ShareQuery => return,
-                    CfEmailDecoded::InlineAddress(addr)
-                        if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) =>
-                    {
-                        if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[', '"', '\'']) {
-                            out.push(' ');
-                        }
-                        out.push_str(&addr);
-                        return;
-                    }
-                    CfEmailDecoded::InlineAddress(_) => {}
-                }
-            }
-            if has_class_token(el, "ltx_note")
-                && emit_ltx_note_plain(node, in_interactive, rescued, math_only_nodes, out)
-            {
-                return;
-            }
-            if tag == "math" {
-                if let Some(tex) = find_tex_annotation(node) {
-                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                        out.push(' ');
-                    }
-                    out.push('$');
-                    out.push_str(&tex);
-                    out.push('$');
-                    return;
-                }
-            }
-            if tag == "br" {
-                trim_trailing_spaces(out);
-                out.push('\n');
-                return;
-            }
-            if tag == "pre" {
+            Step::AfterBlock => {
                 if !out.is_empty() && !out.ends_with('\n') {
                     trim_trailing_spaces(out);
                     out.push('\n');
                 }
-                collect_pre_code_text(node, out);
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                continue;
+            }
+            Step::Enter {
+                node,
+                in_interactive,
+                in_math_only,
+            } => (node, in_interactive, in_math_only),
+        };
+
+        if in_math_only {
+            match node.value() {
+                Node::Text(_) => continue,
+                Node::Element(el) if is_inert_tag(el.name()) => continue,
+                Node::Element(el) if el.name() == "math" => {
+                    if let Some(tex) = find_tex_annotation(node) {
+                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                            out.push(' ');
+                        }
+                        out.push('$');
+                        out.push_str(&tex);
+                        out.push('$');
+                    }
+                    continue;
                 }
-                return;
+                _ => {}
             }
-
-            let is_block = matches!(
-                tag,
-                "p" | "div"
-                    | "section"
-                    | "article"
-                    | "main"
-                    | "header"
-                    | "footer"
-                    | "aside"
-                    | "nav"
-                    | "blockquote"
-                    | "pre"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "li"
-                    | "ul"
-                    | "ol"
-                    | "tr"
-                    | "dt"
-                    | "dd"
-                    | "figcaption"
-                    | "figure"
-                    | "details"
-                    | "summary"
-                    | "hr"
-            );
-            let is_cell = matches!(tag, "td" | "th");
-
-            if is_block && !out.is_empty() && !out.ends_with('\n') {
-                trim_trailing_spaces(out);
-                out.push('\n');
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_interactive,
+                    in_math_only: true,
+                });
             }
+            continue;
+        }
 
-            if let Some(meta) = rescued.get(&node.id()) {
-                if should_emit_rescued_heading(node, meta) {
+        if math_only_nodes.contains(&node.id()) {
+            let children: Vec<_> = node.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    node: child,
+                    in_interactive,
+                    in_math_only: true,
+                });
+            }
+            continue;
+        }
+
+        match node.value() {
+            Node::Text(text) => {
+                let collapsed = collapse_inline_whitespace(text);
+                if !collapsed.is_empty() {
+                    if collapsed.starts_with(' ') && out.ends_with([' ', '\n']) {
+                        out.push_str(collapsed.trim_start_matches(' '));
+                    } else {
+                        out.push_str(&collapsed);
+                    }
+                }
+            }
+            Node::Element(el) => {
+                let tag = el.name();
+                if is_inert_tag(tag) {
+                    continue;
+                }
+                if tag == "svg" {
+                    if !in_interactive {
+                        if let Some(summary) = extract_svg_diagram_summary(node, el) {
+                            if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                                out.push(' ');
+                            }
+                            out.push_str("[Diagram: ");
+                            out.push_str(&summary);
+                            out.push(']');
+                        } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                            if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                                out.push(' ');
+                            }
+                            out.push_str(&cell_label);
+                        }
+                    }
+                    continue;
+                }
+                if tag == "table" && !subtree_has_table_content(node) {
+                    continue;
+                }
+                if let Some(cf) = extract_cf_email(el) {
+                    match cf {
+                        CfEmailDecoded::ShareQuery => continue,
+                        CfEmailDecoded::InlineAddress(addr)
+                            if el.attr("data-cfemail").is_some()
+                                || is_cf_email_placeholder(node) =>
+                        {
+                            if !out.is_empty() && !out.ends_with([' ', '\n', '(', '[', '"', '\'']) {
+                                out.push(' ');
+                            }
+                            out.push_str(&addr);
+                            continue;
+                        }
+                        CfEmailDecoded::InlineAddress(_) => {}
+                    }
+                }
+                if has_class_token(el, "ltx_note")
+                    && emit_ltx_note_plain(node, in_interactive, rescued, math_only_nodes, out)
+                {
+                    continue;
+                }
+                if tag == "math" {
+                    if let Some(tex) = find_tex_annotation(node) {
+                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                            out.push(' ');
+                        }
+                        out.push('$');
+                        out.push_str(&tex);
+                        out.push('$');
+                        continue;
+                    }
+                }
+                if tag == "br" {
+                    trim_trailing_spaces(out);
+                    out.push('\n');
+                    continue;
+                }
+                if tag == "pre" {
                     if !out.is_empty() && !out.ends_with('\n') {
                         trim_trailing_spaces(out);
                         out.push('\n');
                     }
-                    if !out.is_empty() && !out.ends_with("\n\n") {
+                    collect_pre_code_text(node, out);
+                    if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
-                    let prefix = match meta.kind {
-                        RescuedPanelKind::Tab => "Tab",
-                        RescuedPanelKind::Disclosure => "Disclosure",
-                    };
-                    out.push_str(prefix);
-                    out.push_str(": ");
-                    out.push_str(&meta.label);
-                    out.push_str("\n\n");
+                    continue;
                 }
-            }
 
-            if let Some(depth) = article_reply_depth(el).or_else(|| hn_comment_depth(node)) {
-                if !out.is_empty() && !out.ends_with('\n') {
+                let is_block = matches!(
+                    tag,
+                    "p" | "div"
+                        | "section"
+                        | "article"
+                        | "main"
+                        | "header"
+                        | "footer"
+                        | "aside"
+                        | "nav"
+                        | "blockquote"
+                        | "pre"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                        | "li"
+                        | "ul"
+                        | "ol"
+                        | "tr"
+                        | "dt"
+                        | "dd"
+                        | "figcaption"
+                        | "figure"
+                        | "details"
+                        | "summary"
+                        | "hr"
+                );
+                let is_cell = matches!(tag, "td" | "th");
+
+                if is_block && !out.is_empty() && !out.ends_with('\n') {
                     trim_trailing_spaces(out);
                     out.push('\n');
                 }
-                out.push_str(&format!("[Reply depth {depth}]\n"));
-            }
 
-            let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-            for_each_ordered_child(node, tag, |child| {
-                collect_plain_text(
-                    child,
-                    child_interactive,
-                    false,
-                    rescued,
-                    math_only_nodes,
-                    out,
-                );
-            });
+                if let Some(meta) = rescued.get(&node.id()) {
+                    if should_emit_rescued_heading(node, meta) {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            trim_trailing_spaces(out);
+                            out.push('\n');
+                        }
+                        if !out.is_empty() && !out.ends_with("\n\n") {
+                            out.push('\n');
+                        }
+                        let prefix = match meta.kind {
+                            RescuedPanelKind::Tab => "Tab",
+                            RescuedPanelKind::Disclosure => "Disclosure",
+                        };
+                        out.push_str(prefix);
+                        out.push_str(": ");
+                        out.push_str(&meta.label);
+                        out.push_str("\n\n");
+                    }
+                }
 
-            if is_cell && !out.is_empty() && !out.ends_with([' ', '\n']) {
-                out.push(' ');
-            } else if is_block && !out.is_empty() && !out.ends_with('\n') {
-                trim_trailing_spaces(out);
-                out.push('\n');
+                if let Some(depth) = article_reply_depth(el).or_else(|| hn_comment_depth(node)) {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        trim_trailing_spaces(out);
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("[Reply depth {depth}]\n"));
+                }
+
+                if is_cell {
+                    stack.push(Step::AfterCell);
+                } else if is_block {
+                    stack.push(Step::AfterBlock);
+                }
+
+                let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+                let mut ordered = Vec::new();
+                for_each_ordered_child(node, tag, |child| ordered.push(child));
+                for child in ordered.into_iter().rev() {
+                    stack.push(Step::Enter {
+                        node: child,
+                        in_interactive: child_interactive,
+                        in_math_only: false,
+                    });
+                }
             }
-        }
-        _ => {
-            for child in node.children() {
-                collect_plain_text(child, in_interactive, false, rescued, math_only_nodes, out);
+            _ => {
+                let children: Vec<_> = node.children().collect();
+                for child in children.into_iter().rev() {
+                    stack.push(Step::Enter {
+                        node: child,
+                        in_interactive,
+                        in_math_only: false,
+                    });
+                }
             }
         }
     }

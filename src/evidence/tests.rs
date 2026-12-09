@@ -1654,3 +1654,30 @@ fn evidence_search_replays_exact_unicode_match_ranges() {
         assert_eq!(&read.projection[range], expected, "{query}");
     }
 }
+
+#[test]
+fn corrupted_evidence_collection_remains_deletable() {
+    let state = StateDirectory::new();
+    let store = EvidenceStore::new(state.path()).unwrap();
+    let name = CollectionName::parse("broken").unwrap();
+    store
+        .init_collection(&name, DEFAULT_MAX_TOTAL_BYTES, 10, McpAccess::None)
+        .unwrap();
+    let projection = document("# Title\n\nEvidence body.");
+    let record = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(b"# Title\n\nEvidence body.", &projection),
+        )
+        .unwrap();
+    let blob_path = state
+        .path()
+        .join("evidence/broken/blobs")
+        .join(format!("{}.blob", record.acquired_sha256));
+    fs::write(&blob_path, b"corrupted bytes").unwrap();
+
+    // Deleting the entire collection must succeed even when a stored blob is corrupted.
+    store.delete_collection(&name).unwrap();
+    assert!(!state.path().join("evidence/broken").exists());
+    assert!(store.list_collections().unwrap().is_empty());
+}
