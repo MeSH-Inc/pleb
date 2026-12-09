@@ -1,26 +1,4 @@
-use anyhow::Result;
-use url::Url;
-
-use super::html_markdown::{render_standalone_dom_to_markdown, MarkdownRenderOptions};
 use super::{choose_boundary_cut, floor_char_boundary, TRUNCATED_SUFFIX};
-
-pub fn html_to_compact_markdown(
-    html: &str,
-    base_url: &Url,
-    include_images: bool,
-    include_links: bool,
-) -> Result<String> {
-    let doc = scraper::Html::parse_document(html);
-    let raw = render_standalone_dom_to_markdown(
-        doc.tree.root(),
-        MarkdownRenderOptions {
-            base_url,
-            include_images,
-            include_links,
-        },
-    );
-    Ok(compact_markdown(&raw))
-}
 
 pub(super) fn is_compact_citation_anchor(raw_href: &str, core: &str) -> bool {
     let Some(fragment) = raw_href.trim().strip_prefix('#') else {

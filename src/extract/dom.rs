@@ -657,26 +657,18 @@ impl ParsedHtml {
         (super::markdown::compact_markdown(&raw), resources, ui_gates)
     }
 
-    pub fn into_pruned_html(self, mode: ExtractionScope) -> String {
-        self.into_pruned_html_with_gates(mode, RevealPolicy::None, None)
-            .0
-    }
-
-    pub(crate) fn into_pruned_html_with_gates(
+    pub(crate) fn into_sanitized_html_fragment(
         self,
-        mode: ExtractionScope,
-        reveal: RevealPolicy,
-        base_url: Option<&Url>,
-    ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        self.prune_and_render_with_gates(
-            mode,
-            reveal,
-            OutputFormat::Markdown,
-            base_url,
-            |r, rescued, math_only, o| {
-                serialize_pruned_html(r, false, false, rescued, math_only, o)
-            },
-        )
+        base_url: &Url,
+    ) -> (String, Vec<ResourceDescriptor>) {
+        let (html, resources, _) = self.prune_and_render_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            OutputFormat::Html,
+            Some(base_url),
+            |root, _, _, out| serialize_sanitized_html_fragment(root, out),
+        );
+        (html, resources)
     }
 
     pub fn into_plain_text(self, mode: ExtractionScope) -> String {
@@ -2325,16 +2317,6 @@ pub(super) fn for_each_ordered_child_rev<'a>(
     }
 }
 
-fn emit_math_tag(tex: &str, display: bool, out: &mut String) {
-    out.push_str("<math data-tex=\"");
-    push_escaped_attr(tex, out);
-    out.push_str(if display {
-        "\" data-display=\"1\"></math>"
-    } else {
-        "\" data-display=\"0\"></math>"
-    });
-}
-
 pub(super) fn should_emit_rescued_heading(
     node: NodeRef<'_, Node>,
     meta: &RescuedPanelMeta,
@@ -2359,333 +2341,79 @@ pub(super) fn should_emit_rescued_heading(
 
 const MAX_HTML_SERIALIZE_DEPTH: usize = 96;
 
-fn serialize_pruned_html(
-    root: NodeRef<'_, Node>,
-    in_interactive: bool,
-    in_math_only: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
-    out: &mut String,
-) {
+/// Minimal iterative HTML serializer for browser-revealed panel fragments after `prune_dom`.
+fn serialize_sanitized_html_fragment(root: NodeRef<'_, Node>, out: &mut String) {
     enum Step<'a> {
         Enter {
             node: NodeRef<'a, Node>,
-            in_interactive: bool,
-            in_math_only: bool,
-            emit_depth: usize,
+            depth: usize,
         },
-        CloseTag(&'a str),
-        Literal(&'static str),
+        Close(&'a str),
     }
 
-    let mut stack: Vec<Step<'_>> = vec![Step::Enter {
+    let mut stack = vec![Step::Enter {
         node: root,
-        in_interactive,
-        in_math_only,
-        emit_depth: 0,
+        depth: 0,
     }];
-
     while let Some(step) = stack.pop() {
-        let (node, in_interactive, in_math_only, emit_depth) = match step {
-            Step::CloseTag(tag) => {
+        match step {
+            Step::Close(tag) => {
                 out.push_str("</");
                 out.push_str(tag);
                 out.push('>');
-                continue;
             }
-            Step::Literal(lit) => {
-                out.push_str(lit);
-                continue;
-            }
-            Step::Enter {
-                node,
-                in_interactive,
-                in_math_only,
-                emit_depth,
-            } => (node, in_interactive, in_math_only, emit_depth),
-        };
-
-        if in_math_only {
-            match node.value() {
-                Node::Text(_) => continue,
+            Step::Enter { node, depth } => match node.value() {
+                Node::Text(text) => push_escaped_text(text, out),
                 Node::Element(el) => {
-                    if is_inert_tag(el.name()) || el.name() == "track" {
+                    let tag = el.name();
+                    if is_inert_tag(tag) || matches!(tag, "track" | "head" | "meta" | "link") {
                         continue;
                     }
-                    if el.name() == "math" {
-                        if let Some(tex) = find_tex_annotation(node) {
-                            emit_math_tag(&tex, is_display_math(node, el), out);
+                    let emit_tag =
+                        !matches!(tag, "html" | "body") && depth < MAX_HTML_SERIALIZE_DEPTH;
+                    if emit_tag {
+                        out.push('<');
+                        out.push_str(tag);
+                        for (name, val) in el.attrs() {
+                            if matches!(
+                                name,
+                                "href"
+                                    | "src"
+                                    | "alt"
+                                    | "title"
+                                    | "colspan"
+                                    | "rowspan"
+                                    | "lang"
+                                    | "dir"
+                                    | "role"
+                            ) {
+                                out.push(' ');
+                                out.push_str(name);
+                                out.push_str("=\"");
+                                push_escaped_attr(val, out);
+                                out.push('"');
+                            }
                         }
-                        continue;
+                        out.push('>');
+                        if is_void_element(tag) {
+                            continue;
+                        }
+                        stack.push(Step::Close(tag));
                     }
-                    let children: Vec<_> = node.children().collect();
-                    for child in children.into_iter().rev() {
+                    let next_depth = if emit_tag { depth + 1 } else { depth };
+                    for child in node.children().rev() {
                         stack.push(Step::Enter {
                             node: child,
-                            in_interactive,
-                            in_math_only: true,
-                            emit_depth,
+                            depth: next_depth,
                         });
                     }
-                    continue;
                 }
                 _ => {
-                    let children: Vec<_> = node.children().collect();
-                    for child in children.into_iter().rev() {
-                        stack.push(Step::Enter {
-                            node: child,
-                            in_interactive,
-                            in_math_only: true,
-                            emit_depth,
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
-
-        if math_only_nodes.contains(&node.id()) {
-            let children: Vec<_> = node.children().collect();
-            for child in children.into_iter().rev() {
-                stack.push(Step::Enter {
-                    node: child,
-                    in_interactive,
-                    in_math_only: true,
-                    emit_depth,
-                });
-            }
-            continue;
-        }
-
-        match node.value() {
-            Node::Text(text) => push_escaped_text(text, out),
-            Node::Element(el) => {
-                let tag = el.name();
-                if is_inert_tag(tag) || tag == "track" {
-                    continue;
-                }
-
-                if tag == "svg" {
-                    if !in_interactive {
-                        if let Some(summary) = extract_svg_diagram_summary(node, el) {
-                            out.push_str("<svg aria-label=\"");
-                            push_escaped_attr(&summary, out);
-                            out.push_str("\"></svg>");
-                        } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                            push_escaped_text(&cell_label, out);
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(cf) = extract_cf_email(el) {
-                    match cf {
-                        CfEmailDecoded::ShareQuery => continue,
-                        CfEmailDecoded::InlineAddress(addr) => {
-                            if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                                push_escaped_text(&addr, out);
-                                continue;
-                            }
-                            if tag == "a" {
-                                let emit_wrapper = emit_depth < MAX_HTML_SERIALIZE_DEPTH;
-                                if emit_wrapper {
-                                    out.push_str("<a href=\"mailto:");
-                                    push_escaped_attr(&addr, out);
-                                    out.push_str("\">");
-                                    stack.push(Step::CloseTag("a"));
-                                }
-                                let child_interactive =
-                                    in_interactive || is_svg_chrome_ancestor(el);
-                                let mut ordered = Vec::new();
-                                for_each_ordered_child(node, tag, |child| ordered.push(child));
-                                for child in ordered.into_iter().rev() {
-                                    stack.push(Step::Enter {
-                                        node: child,
-                                        in_interactive: child_interactive,
-                                        in_math_only: false,
-                                        emit_depth: emit_depth + usize::from(emit_wrapper),
-                                    });
-                                }
-                                continue;
-                            }
-                        }
+                    for child in node.children().rev() {
+                        stack.push(Step::Enter { node: child, depth });
                     }
                 }
-
-                if has_class_token(el, "ltx_note")
-                    && emit_ltx_note_html(node, in_interactive, rescued, math_only_nodes, out)
-                {
-                    continue;
-                }
-                if tag == "math" {
-                    if let Some(tex) = find_tex_annotation(node) {
-                        emit_math_tag(&tex, is_display_math(node, el), out);
-                        continue;
-                    }
-                }
-
-                if tag == "picture" {
-                    if let Some((src, alt, title)) = resolve_picture_image(node) {
-                        emit_img_tag(&src, alt.as_deref(), title.as_deref(), out);
-                    }
-                    continue;
-                }
-
-                if tag == "img" {
-                    if let Some(src) = resolve_img_src(el) {
-                        emit_img_tag(&src, el.attr("alt"), el.attr("title"), out);
-                    }
-                    continue;
-                }
-
-                if tag == "pre" {
-                    let mut code = String::new();
-                    collect_pre_code_text(node, &mut code);
-                    if !code.trim().is_empty() {
-                        let lang = find_code_lang(
-                            node,
-                            node.descendants().filter(
-                                |n| matches!(n.value(), Node::Element(e) if e.name() == "code"),
-                            ),
-                        );
-                        emit_code_block(lang.as_deref(), &code, out);
-                        continue;
-                    }
-                }
-
-                if tag == "table" {
-                    if !subtree_has_table_content(node) {
-                        continue;
-                    }
-                    if let Some((lang, code)) = try_extract_code_gutter_table(node) {
-                        emit_code_block(lang.as_deref(), &code, out);
-                        continue;
-                    }
-                    if let Some(equations) = try_extract_equation_layout_table(node) {
-                        for (tex, eqno) in equations {
-                            let tagged = match eqno.as_deref() {
-                                Some(raw_eq) if !tex.contains("\\tag") => {
-                                    let (_, inner) = extract_eqno_tag_inner(raw_eq);
-                                    if is_valid_eqno_inner(inner) {
-                                        std::borrow::Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
-                                    } else {
-                                        std::borrow::Cow::Borrowed(tex.as_str())
-                                    }
-                                }
-                                _ => std::borrow::Cow::Borrowed(tex.as_str()),
-                            };
-                            emit_math_tag(tagged.as_ref(), true, out);
-                        }
-                        continue;
-                    }
-                    if is_nested_layout_table(node) {
-                        emit_unwrapped_layout_table(
-                            node,
-                            in_interactive,
-                            rescued,
-                            math_only_nodes,
-                            out,
-                        );
-                        continue;
-                    }
-                    if try_emit_normalized_span_table(
-                        node,
-                        in_interactive,
-                        rescued,
-                        math_only_nodes,
-                        out,
-                    ) {
-                        continue;
-                    }
-                }
-
-                let is_void = is_void_element(tag);
-                let emit_wrapper = emit_depth < MAX_HTML_SERIALIZE_DEPTH;
-                if emit_wrapper || is_void {
-                    out.push('<');
-                    out.push_str(tag);
-                    for (name, value) in el.attrs() {
-                        out.push(' ');
-                        out.push_str(name);
-                        out.push_str("=\"");
-                        push_escaped_attr(value, out);
-                        out.push('"');
-                    }
-                    out.push('>');
-                }
-
-                if is_void {
-                    continue;
-                }
-
-                if let Some(meta) = rescued.get(&node.id()) {
-                    if should_emit_rescued_heading(node, meta) {
-                        let lvl = meta.heading_level.clamp(2, 6);
-                        let prefix = match meta.kind {
-                            RescuedPanelKind::Tab => "Tab",
-                            RescuedPanelKind::Disclosure => "Disclosure",
-                        };
-                        out.push_str(&format!("<h{lvl}>{prefix}: "));
-                        push_escaped_text(&meta.label, out);
-                        out.push_str(&format!("</h{lvl}>"));
-                    }
-                }
-
-                if let Some(depth) = article_reply_depth(el) {
-                    out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
-                }
-
-                if emit_wrapper {
-                    stack.push(Step::CloseTag(tag));
-                }
-
-                let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-                let separate_breadcrumbs = is_css_breadcrumb_container(el);
-                let next_depth = emit_depth + usize::from(emit_wrapper);
-                let mut child_steps: Vec<Step<'_>> = Vec::new();
-                let mut saw_breadcrumb_item = false;
-                let mut saw_text_since_breadcrumb_item = false;
-                for_each_ordered_child(node, tag, |child| {
-                    if separate_breadcrumbs {
-                        match child.value() {
-                            Node::Text(t) if !t.trim().is_empty() => {
-                                saw_text_since_breadcrumb_item = true;
-                            }
-                            Node::Element(child_el)
-                                if matches!(child_el.name(), "span" | "a" | "li")
-                                    && collapsed_node_text(child).is_some() =>
-                            {
-                                if saw_breadcrumb_item && !saw_text_since_breadcrumb_item {
-                                    child_steps.push(Step::Literal(" / "));
-                                }
-                                saw_breadcrumb_item = true;
-                                saw_text_since_breadcrumb_item = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                    child_steps.push(Step::Enter {
-                        node: child,
-                        in_interactive: child_interactive,
-                        in_math_only: false,
-                        emit_depth: next_depth,
-                    });
-                });
-                for child_step in child_steps.into_iter().rev() {
-                    stack.push(child_step);
-                }
-            }
-            _ => {
-                let children: Vec<_> = node.children().collect();
-                for child in children.into_iter().rev() {
-                    stack.push(Step::Enter {
-                        node: child,
-                        in_interactive,
-                        in_math_only: false,
-                        emit_depth,
-                    });
-                }
-            }
+            },
         }
     }
 }
@@ -2728,34 +2456,6 @@ fn push_escaped(val: &str, escape_quote: bool, out: &mut String) {
             _ => out.push(ch),
         }
     }
-}
-
-fn emit_code_block(lang: Option<&str>, code: &str, out: &mut String) {
-    out.push_str("<pre><code");
-    if let Some(lang) = lang {
-        out.push_str(" class=\"language-");
-        push_escaped_attr(lang, out);
-        out.push('"');
-    }
-    out.push('>');
-    push_escaped_text(code, out);
-    out.push_str("</code></pre>");
-}
-
-fn emit_img_tag(src: &str, alt: Option<&str>, title: Option<&str>, out: &mut String) {
-    out.push_str("<img src=\"");
-    push_escaped_attr(src, out);
-    out.push('"');
-    for (name, val) in [("alt", alt), ("title", title)] {
-        if let Some(v) = val {
-            out.push(' ');
-            out.push_str(name);
-            out.push_str("=\"");
-            push_escaped_attr(v, out);
-            out.push('"');
-        }
-    }
-    out.push('>');
 }
 
 fn is_data_uri(url: &str) -> bool {
@@ -3465,263 +3165,6 @@ pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> 
         .unwrap_or(1)
 }
 
-/// Normalize HTML data tables that use `colspan`/`rowspan`, `<th scope="row">`,
-/// mixed `<th>`/`<td>` first rows, or ragged row widths into an explicit uniform
-/// HTML table grid before `htmd` converts it to Markdown so cells are never dropped
-/// or shifted under spanning headers.
-fn try_emit_normalized_span_table<'a>(
-    table: NodeRef<'a, Node>,
-    in_interactive: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
-    out: &mut String,
-) -> bool {
-    struct RawCell<'a> {
-        node: NodeRef<'a, Node>,
-        is_th: bool,
-        is_scope_row: bool,
-        colspan: usize,
-        rowspan: usize,
-    }
-    struct RawRow<'a> {
-        from_thead: bool,
-        cells: Vec<RawCell<'a>>,
-    }
-
-    let mut caption_node: Option<NodeRef<'a, Node>> = None;
-    let mut rows: Vec<RawRow<'a>> = Vec::new();
-    let mut has_any_th = false;
-    let mut has_any_thead = false;
-    let mut has_spans = false;
-
-    let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
-        let mut cells = Vec::new();
-        for cell in tr.children() {
-            if let Node::Element(cel) = cell.value() {
-                if matches!(cel.name(), "th" | "td") {
-                    let is_th = cel.name() == "th";
-                    let is_scope_row = cel.attr("scope").is_some_and(|s| {
-                        matches!(s.trim().to_ascii_lowercase().as_str(), "row" | "rowgroup")
-                    });
-                    let colspan = parse_table_span_attr(cel, "colspan");
-                    let rowspan = parse_table_span_attr(cel, "rowspan");
-                    has_any_th |= is_th;
-                    has_spans |= colspan > 1 || rowspan > 1;
-                    cells.push(RawCell {
-                        node: cell,
-                        is_th,
-                        is_scope_row,
-                        colspan,
-                        rowspan,
-                    });
-                }
-            }
-        }
-        if !cells.is_empty() {
-            rows.push(RawRow { from_thead, cells });
-        }
-    };
-
-    for child in table.children() {
-        let Node::Element(el) = child.value() else {
-            continue;
-        };
-        match el.name() {
-            "caption" if caption_node.is_none() => caption_node = Some(child),
-            "thead" => {
-                has_any_thead = true;
-                for tr in child.children() {
-                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
-                        push_tr(tr, true);
-                    }
-                }
-            }
-            "tbody" | "tfoot" => {
-                for tr in child.children() {
-                    if matches!(tr.value(), Node::Element(e) if e.name() == "tr") {
-                        push_tr(tr, false);
-                    }
-                }
-            }
-            "tr" => push_tr(child, false),
-            _ => {}
-        }
-    }
-
-    if rows.is_empty() || (!has_any_th && !has_any_thead) {
-        return false;
-    }
-
-    let row0 = &rows[0];
-    let row0_all_th = row0.cells.iter().all(|c| c.is_th);
-    let row0_has_scope_row = row0.cells.iter().any(|c| c.is_scope_row);
-    let row0_col_header = (row0.from_thead || row0_all_th) && !row0_has_scope_row;
-    let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
-    if !has_spans && row0_col_header && !ragged {
-        return false;
-    }
-
-    let mut grid: Vec<Vec<(bool, String)>> = Vec::with_capacity(rows.len());
-    let mut active_rowspans: Vec<(usize, String)> = Vec::new();
-    let mut max_cols = 0usize;
-
-    for raw_row in &rows {
-        let mut out_row: Vec<(bool, String)> = Vec::new();
-        let mut col = 0usize;
-
-        let flush_active = |col: &mut usize,
-                            active: &mut Vec<(usize, String)>,
-                            out_row: &mut Vec<(bool, String)>| {
-            while *col < active.len() && active[*col].0 > 0 {
-                let carried = active[*col].1.clone();
-                active[*col].0 -= 1;
-                out_row.push((false, carried));
-                *col += 1;
-            }
-        };
-
-        flush_active(&mut col, &mut active_rowspans, &mut out_row);
-        for cell in &raw_row.cells {
-            flush_active(&mut col, &mut active_rowspans, &mut out_row);
-            let mut cell_html = String::new();
-            for ch in cell.node.children() {
-                serialize_pruned_html(
-                    ch,
-                    in_interactive,
-                    false,
-                    rescued,
-                    math_only_nodes,
-                    &mut cell_html,
-                );
-            }
-            let bold_row_hdr = cell.is_th && !row0_col_header;
-            for offset in 0..cell.colspan {
-                let text = if offset == 0 {
-                    cell_html.clone()
-                } else {
-                    String::new()
-                };
-                if col >= active_rowspans.len() {
-                    active_rowspans.resize(col + 1, (0, String::new()));
-                }
-                if cell.rowspan > 1 {
-                    active_rowspans[col] = (cell.rowspan - 1, String::new());
-                }
-                out_row.push((bold_row_hdr && offset == 0, text));
-                col += 1;
-            }
-        }
-        flush_active(&mut col, &mut active_rowspans, &mut out_row);
-        max_cols = max_cols.max(out_row.len());
-        grid.push(out_row);
-    }
-
-    if max_cols == 0 {
-        return false;
-    }
-
-    if let Some(cap) = caption_node {
-        let mut cap_html = String::new();
-        for ch in cap.children() {
-            serialize_pruned_html(
-                ch,
-                in_interactive,
-                false,
-                rescued,
-                math_only_nodes,
-                &mut cap_html,
-            );
-        }
-        if !cap_html.trim().is_empty() {
-            out.push_str("<p><strong>");
-            out.push_str(cap_html.trim());
-            out.push_str("</strong></p>");
-        }
-    }
-
-    out.push_str("<table><thead><tr>");
-    let body_start = if row0_col_header {
-        for c in 0..max_cols {
-            out.push_str("<th>");
-            if let Some((_, html)) = grid[0].get(c) {
-                out.push_str(html);
-            }
-            out.push_str("</th>");
-        }
-        1
-    } else {
-        for _ in 0..max_cols {
-            out.push_str("<th></th>");
-        }
-        0
-    };
-    out.push_str("</tr></thead><tbody>");
-    for row in &grid[body_start..] {
-        out.push_str("<tr>");
-        for c in 0..max_cols {
-            out.push_str("<td>");
-            if let Some((bold, html)) = row.get(c) {
-                if *bold && !html.trim().is_empty() {
-                    out.push_str("<strong>");
-                    out.push_str(html);
-                    out.push_str("</strong>");
-                } else {
-                    out.push_str(html);
-                }
-            }
-            out.push_str("</td>");
-        }
-        out.push_str("</tr>");
-    }
-    out.push_str("</tbody></table>");
-    true
-}
-
-fn emit_unwrapped_layout_table(
-    node: NodeRef<'_, Node>,
-    in_interactive: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
-    out: &mut String,
-) {
-    for child in node.children() {
-        let Some(tag) = child.value().as_element().map(|e| e.name()) else {
-            continue;
-        };
-        match tag {
-            "tbody" => {
-                emit_unwrapped_layout_table(child, in_interactive, rescued, math_only_nodes, out)
-            }
-            "tr" => {
-                if let Some(depth) = hn_comment_depth(child) {
-                    out.push_str(&format!("<pleb-depth data-depth=\"{depth}\"></pleb-depth>"));
-                }
-                emit_unwrapped_layout_table(child, in_interactive, rescued, math_only_nodes, out)
-            }
-            "td" => {
-                let mut inner = String::new();
-                for cell_child in child.children() {
-                    serialize_pruned_html(
-                        cell_child,
-                        in_interactive,
-                        false,
-                        rescued,
-                        math_only_nodes,
-                        &mut inner,
-                    );
-                }
-                if !inner.trim().is_empty() {
-                    out.push_str("<div>");
-                    out.push_str(&inner);
-                    out.push_str("</div>");
-                }
-            }
-            "colgroup" | "col" => {}
-            _ => serialize_pruned_html(child, in_interactive, false, rescued, math_only_nodes, out),
-        }
-    }
-}
-
 fn collect_td_math_cell(node: NodeRef<'_, Node>, out: &mut Vec<String>) -> bool {
     match node.value() {
         Node::Text(text) => text
@@ -4303,54 +3746,6 @@ pub(super) fn find_ltx_note_parts(
         .find(|d| matches!(d.value(), Node::Element(e) if has_class_token(e, "ltx_note_mark")))
         .and_then(collapsed_node_text);
     Some((mark, content))
-}
-
-fn serialize_ltx_note_content_html(
-    node: NodeRef<'_, Node>,
-    in_interactive: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
-    out: &mut String,
-) {
-    for child in node.children() {
-        if let Node::Element(el) = child.value() {
-            if has_class_token(el, "ltx_note_mark") || has_class_token(el, "ltx_note_type") {
-                continue;
-            }
-        }
-        serialize_pruned_html(child, in_interactive, false, rescued, math_only_nodes, out);
-    }
-}
-
-fn emit_ltx_note_html(
-    node: NodeRef<'_, Node>,
-    in_interactive: bool,
-    rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
-    out: &mut String,
-) -> bool {
-    let Some((mark, content)) = find_ltx_note_parts(node) else {
-        return false;
-    };
-    let mut body = String::new();
-    serialize_ltx_note_content_html(content, in_interactive, rescued, math_only_nodes, &mut body);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if node.prev_sibling().is_some() && !out.is_empty() && !out.ends_with(char::is_whitespace) {
-        out.push(' ');
-    }
-    out.push_str("<pleb-note");
-    if let Some(m) = mark {
-        out.push_str(" data-mark=\"");
-        push_escaped_attr(&m, out);
-        out.push('"');
-    }
-    out.push('>');
-    out.push_str(trimmed);
-    out.push_str("</pleb-note>");
-    true
 }
 
 fn emit_ltx_note_plain(

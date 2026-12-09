@@ -46,21 +46,12 @@ pub(crate) fn render_pruned_dom_to_markdown(
     out: &mut String,
 ) {
     let mut seen_hrefs = HashSet::new();
-    let hooks = Some(PrunedHooks {
+    let hooks = PrunedHooks {
         rescued,
         math_only_nodes,
-    });
+    };
     let rendered = render_subtree(root, false, false, hooks, opts, &mut seen_hrefs);
     out.push_str(&rendered);
-}
-
-/// Render a standalone parsed `scraper::Html` tree into Markdown (for `html_to_compact_markdown`).
-pub(crate) fn render_standalone_dom_to_markdown(
-    root: NodeRef<'_, Node>,
-    opts: MarkdownRenderOptions<'_>,
-) -> String {
-    let mut seen_hrefs = HashSet::new();
-    render_subtree(root, false, false, None, opts, &mut seen_hrefs)
 }
 
 enum FrameKind {
@@ -73,7 +64,6 @@ enum FrameKind {
     Italic,
     InlineCode,
     Anchor { href: Option<String> },
-    PlebNote { mark: Option<String> },
     List { parent_is_li: bool },
     ListItem { ordered_prefix: Option<String> },
 }
@@ -112,7 +102,7 @@ fn render_subtree(
     root: NodeRef<'_, Node>,
     in_interactive: bool,
     in_math_only: bool,
-    hooks: Option<PrunedHooks<'_>>,
+    hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
     seen_hrefs: &mut HashSet<String>,
 ) -> String {
@@ -163,7 +153,7 @@ fn render_subtree(
                     handle_math_only_node(node, in_interactive, &mut frames, &mut work);
                     continue;
                 }
-                if hooks.is_some_and(|h| h.math_only_nodes.contains(&node.id())) {
+                if hooks.math_only_nodes.contains(&node.id()) {
                     for child in node.children().rev() {
                         work.push(Step::Enter {
                             node: child,
@@ -263,7 +253,7 @@ fn handle_element<'a>(
     el: &scraper::node::Element,
     in_interactive: bool,
     ordered_li_prefix: Option<String>,
-    hooks: Option<PrunedHooks<'_>>,
+    hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
     seen_hrefs: &mut HashSet<String>,
     frames: &mut Vec<Frame>,
@@ -285,95 +275,55 @@ fn handle_element<'a>(
 
     // SVG diagrams & table-cell icon labels.
     if tag == "svg" {
-        if hooks.is_some() {
-            if !in_interactive {
-                if let Some(summary) = extract_svg_diagram_summary(node, el) {
-                    let trimmed = summary.trim();
-                    if !trimmed.is_empty() {
-                        push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
-                    }
-                } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                    let top = frames.last_mut().expect("active frame");
-                    emit_text_node(&cell_label, top);
+        if !in_interactive {
+            if let Some(summary) = extract_svg_diagram_summary(node, el) {
+                let trimmed = summary.trim();
+                if !trimmed.is_empty() {
+                    push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
                 }
+            } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                let top = frames.last_mut().expect("active frame");
+                emit_text_node(&cell_label, top);
             }
-        } else if let Some(label) = el
-            .attr("aria-label")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            push_inline_output(frames, &format!("[Diagram: {label}]"));
         }
-        return;
-    }
-
-    // Standalone synthetic tags (when html_to_compact_markdown is called on pruned HTML).
-    if tag == "pleb-depth" {
-        if let Some(depth) = el
-            .attr("data-depth")
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .filter(|&d| (1..=16).contains(&d))
-        {
-            push_block_output(frames, &format!("\n\n[Reply depth {depth}]\n\n"));
-        }
-        return;
-    }
-    if tag == "pleb-note" {
-        let mark = el
-            .attr("data-mark")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-        push_frame_and_children(
-            node,
-            el,
-            Frame::new(FrameKind::PlebNote { mark }, false, false),
-            child_interactive,
-            hooks,
-            frames,
-            work,
-        );
         return;
     }
 
     // Pruned-DOM Cloudflare email decoding.
-    if hooks.is_some() {
-        if let Some(cf) = extract_cf_email(el) {
-            match cf {
-                CfEmailDecoded::ShareQuery => return,
-                CfEmailDecoded::InlineAddress(addr) => {
-                    if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                        let top = frames.last_mut().expect("active frame");
-                        emit_text_node(&addr, top);
-                        return;
-                    }
-                    if tag == "a" {
-                        let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-                        push_frame_and_children(
-                            node,
-                            el,
-                            Frame::new(
-                                FrameKind::Anchor {
-                                    href: Some(format!("mailto:{addr}")),
-                                },
-                                false,
-                                false,
-                            ),
-                            child_interactive,
-                            hooks,
-                            frames,
-                            work,
-                        );
-                        return;
-                    }
+    if let Some(cf) = extract_cf_email(el) {
+        match cf {
+            CfEmailDecoded::ShareQuery => return,
+            CfEmailDecoded::InlineAddress(addr) => {
+                if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
+                    let top = frames.last_mut().expect("active frame");
+                    emit_text_node(&addr, top);
+                    return;
+                }
+                if tag == "a" {
+                    let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
+                    push_frame_and_children(
+                        node,
+                        el,
+                        Frame::new(
+                            FrameKind::Anchor {
+                                href: Some(format!("mailto:{addr}")),
+                            },
+                            false,
+                            false,
+                        ),
+                        child_interactive,
+                        hooks,
+                        frames,
+                        work,
+                    );
+                    return;
                 }
             }
         }
     }
 
     // Pruned-DOM LaTeXML footnotes (`ltx_note`).
-    if hooks.is_some() && has_class_token(el, "ltx_note") {
+    if has_class_token(el, "ltx_note") {
         if let Some((mark, content)) = find_ltx_note_parts(node) {
             let mut body = String::new();
             for child in content.children() {
@@ -409,20 +359,9 @@ fn handle_element<'a>(
 
     // MathML / TeX annotations.
     if tag == "math" {
-        if hooks.is_some() {
-            if let Some(tex) = find_tex_annotation(node) {
-                let rendered = format_math_markdown(&tex, is_display_math(node, el));
-                if rendered.starts_with('\n') {
-                    push_block_output(frames, &rendered);
-                } else {
-                    push_inline_output(frames, &rendered);
-                }
-                return;
-            }
-        } else if let Some(tex) = el.attr("data-tex").map(str::trim).filter(|s| !s.is_empty()) {
-            let display = el.attr("data-display") == Some("1");
-            let rendered = format_math_markdown(tex, display);
-            if display {
+        if let Some(tex) = find_tex_annotation(node) {
+            let rendered = format_math_markdown(&tex, is_display_math(node, el));
+            if rendered.starts_with('\n') {
                 push_block_output(frames, &rendered);
             } else {
                 push_inline_output(frames, &rendered);
@@ -441,12 +380,7 @@ fn handle_element<'a>(
         return;
     }
     if tag == "img" {
-        let src = if hooks.is_some() {
-            resolve_img_src(el)
-        } else {
-            el.attr("src").map(str::to_string)
-        };
-        if let Some(raw_src) = src {
+        if let Some(raw_src) = resolve_img_src(el) {
             if let Some(md) =
                 format_image_markdown(&raw_src, el.attr("alt"), el.attr("title"), opts)
             {
@@ -470,56 +404,39 @@ fn handle_element<'a>(
             push_block_output(frames, &fenced);
             return;
         }
-        if hooks.is_none() {
-            // Standalone <pre> with only whitespace or non-code content.
-            if !code.is_empty() {
-                let fenced = format_fenced_code_block(None, &code);
-                push_block_output(frames, &fenced);
-            }
-            return;
-        }
     }
 
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
     if tag == "table" {
-        if hooks.is_some() {
-            if !subtree_has_table_content(node) {
-                return;
-            }
-            if let Some((lang, code)) = try_extract_code_gutter_table(node) {
-                let fenced = format_fenced_code_block(lang.as_deref(), &code);
-                push_block_output(frames, &fenced);
-                return;
-            }
-            if let Some(equations) = try_extract_equation_layout_table(node) {
-                for (tex, eqno) in equations {
-                    let tagged = match eqno.as_deref() {
-                        Some(raw_eq) if !tex.contains("\\tag") => {
-                            let (_, inner) = extract_eqno_tag_inner(raw_eq);
-                            if is_valid_eqno_inner(inner) {
-                                Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
-                            } else {
-                                Cow::Borrowed(tex.as_str())
-                            }
+        if !subtree_has_table_content(node) {
+            return;
+        }
+        if let Some((lang, code)) = try_extract_code_gutter_table(node) {
+            let fenced = format_fenced_code_block(lang.as_deref(), &code);
+            push_block_output(frames, &fenced);
+            return;
+        }
+        if let Some(equations) = try_extract_equation_layout_table(node) {
+            for (tex, eqno) in equations {
+                let tagged = match eqno.as_deref() {
+                    Some(raw_eq) if !tex.contains("\\tag") => {
+                        let (_, inner) = extract_eqno_tag_inner(raw_eq);
+                        if is_valid_eqno_inner(inner) {
+                            Cow::Owned(format!("{tex} \\tag{{{inner}}}"))
+                        } else {
+                            Cow::Borrowed(tex.as_str())
                         }
-                        _ => Cow::Borrowed(tex.as_str()),
-                    };
-                    let rendered = format_math_markdown(tagged.as_ref(), true);
-                    push_block_output(frames, &rendered);
-                }
-                return;
+                    }
+                    _ => Cow::Borrowed(tex.as_str()),
+                };
+                let rendered = format_math_markdown(tagged.as_ref(), true);
+                push_block_output(frames, &rendered);
             }
-            if is_nested_layout_table(node) {
-                render_unwrapped_layout_table(
-                    node,
-                    in_interactive,
-                    hooks,
-                    opts,
-                    seen_hrefs,
-                    frames,
-                );
-                return;
-            }
+            return;
+        }
+        if is_nested_layout_table(node) {
+            render_unwrapped_layout_table(node, in_interactive, hooks, opts, seen_hrefs, frames);
+            return;
         }
         if let Some(table_md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs)
         {
@@ -543,22 +460,20 @@ fn handle_element<'a>(
 
     // Emit rescued tab/disclosure heading and reply-depth cue into current/child context.
     let mut prefix_blocks: Vec<String> = Vec::new();
-    if let Some(h) = hooks {
-        if let Some(meta) = h.rescued.get(&node.id()) {
-            if should_emit_rescued_heading(node, meta) {
-                let lvl = usize::from(meta.heading_level.clamp(2, 6));
-                let kind_label = match meta.kind {
-                    RescuedPanelKind::Tab => "Tab",
-                    RescuedPanelKind::Disclosure => "Disclosure",
-                };
-                let hashes = "#".repeat(lvl);
-                let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()));
-                prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
-            }
+    if let Some(meta) = hooks.rescued.get(&node.id()) {
+        if should_emit_rescued_heading(node, meta) {
+            let lvl = usize::from(meta.heading_level.clamp(2, 6));
+            let kind_label = match meta.kind {
+                RescuedPanelKind::Tab => "Tab",
+                RescuedPanelKind::Disclosure => "Disclosure",
+            };
+            let hashes = "#".repeat(lvl);
+            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()));
+            prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
         }
-        if let Some(depth) = article_reply_depth(el) {
-            prefix_blocks.push(format!("\n\n[Reply depth {depth}]\n\n"));
-        }
+    }
+    if let Some(depth) = article_reply_depth(el) {
+        prefix_blocks.push(format!("\n\n[Reply depth {depth}]\n\n"));
     }
 
     let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
@@ -693,7 +608,7 @@ fn push_frame_and_children<'a>(
     el: &scraper::node::Element,
     frame: Frame,
     child_interactive: bool,
-    hooks: Option<PrunedHooks<'_>>,
+    hooks: PrunedHooks<'_>,
     frames: &mut Vec<Frame>,
     work: &mut Vec<Step<'a>>,
 ) {
@@ -706,11 +621,11 @@ fn push_ordered_children<'a>(
     node: NodeRef<'a, Node>,
     el: &scraper::node::Element,
     child_interactive: bool,
-    hooks: Option<PrunedHooks<'_>>,
+    _hooks: PrunedHooks<'_>,
     work: &mut Vec<Step<'a>>,
 ) {
     let tag = el.name();
-    let separate_breadcrumbs = hooks.is_some() && is_css_breadcrumb_container(el);
+    let separate_breadcrumbs = is_css_breadcrumb_container(el);
     if !separate_breadcrumbs {
         for_each_ordered_child_rev(node, tag, |child| {
             work.push(Step::Enter {
@@ -814,16 +729,6 @@ fn finalize_frame(
             opts,
             seen_hrefs,
         )),
-        FrameKind::PlebNote { mark } => {
-            let body = content.trim();
-            if body.is_empty() {
-                return Some(String::new());
-            }
-            Some(match mark {
-                Some(m) => format!("[{m}: {body}]"),
-                None => format!("[{body}]"),
-            })
-        }
         FrameKind::List { parent_is_li } => {
             let trimmed = content.trim_matches('\n');
             if trimmed.is_empty() {
@@ -1013,7 +918,7 @@ fn format_anchor_frame(
 fn render_unwrapped_layout_table(
     node: NodeRef<'_, Node>,
     in_interactive: bool,
-    hooks: Option<PrunedHooks<'_>>,
+    hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
     seen_hrefs: &mut HashSet<String>,
     frames: &mut [Frame],
@@ -1071,7 +976,7 @@ fn render_unwrapped_layout_table(
 fn render_markdown_table<'a>(
     table: NodeRef<'a, Node>,
     in_interactive: bool,
-    hooks: Option<PrunedHooks<'_>>,
+    hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
     seen_hrefs: &mut HashSet<String>,
 ) -> Option<String> {

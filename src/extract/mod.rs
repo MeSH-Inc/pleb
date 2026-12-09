@@ -793,21 +793,33 @@ pub fn merge_revealed_panels(
             "<!doctype html><html><body><main>{}</main></body></html>",
             snap.html
         );
-        let Ok(mut panel_doc) = extract_document_parsed(
-            &wrapped,
-            None,
-            base_url,
-            Some("text/html; charset=utf-8"),
-            &panel_opts,
-        ) else {
-            continue;
-        };
-        for res in panel_doc.resources.drain(..) {
-            if seen_res_ids.insert(res.identifier.clone()) {
-                doc.resources.push(res);
+        let panel_content = if format == OutputFormat::Html {
+            let (pruned, panel_resources) =
+                dom::ParsedHtml::parse(&wrapped).into_sanitized_html_fragment(base_url);
+            for res in panel_resources {
+                if seen_res_ids.insert(res.identifier.clone()) {
+                    doc.resources.push(res);
+                }
             }
-        }
-        let body = panel_doc.content.trim();
+            pruned
+        } else {
+            let Ok(mut panel_doc) = extract_document_parsed(
+                &wrapped,
+                None,
+                base_url,
+                Some("text/html; charset=utf-8"),
+                &panel_opts,
+            ) else {
+                continue;
+            };
+            for res in panel_doc.resources.drain(..) {
+                if seen_res_ids.insert(res.identifier.clone()) {
+                    doc.resources.push(res);
+                }
+            }
+            panel_doc.content
+        };
+        let body = panel_content.trim();
         if body.is_empty() {
             continue;
         }
@@ -838,17 +850,12 @@ pub fn merge_revealed_panels(
                 appended.push_str(&format!("\n\n[{heading}]\n\n{body}"));
             }
             OutputFormat::Html => {
-                let (pruned, _, _) = dom::ParsedHtml::parse(&wrapped).into_pruned_html_with_gates(
-                    ExtractionScope::Clean,
-                    RevealPolicy::None,
-                    Some(base_url),
-                );
                 let escaped_h = heading
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");
                 appended.push_str(&format!(
-                    "\n<section data-pleb-revealed=\"true\"><h{level}>{escaped_h}</h{level}>\n{pruned}\n</section>"
+                    "\n<section data-pleb-revealed=\"true\"><h{level}>{escaped_h}</h{level}>\n{body}\n</section>"
                 ));
             }
             OutputFormat::Axtree => unreachable!(),
