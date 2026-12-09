@@ -46,6 +46,11 @@ int main(int argc, char* argv[]) {
     new_argv[new_argc++] = (char*)"--mute-audio";
     new_argv[new_argc++] = (char*)"--use-mock-keychain";
     new_argv[new_argc++] = (char*)"--password-store=basic";
+    // Chromium clones the app bundle into $TMPDIR/../X at startup so in-place updates cannot
+    // break a running browser; the clone is removed only on orderly shutdown, so every killed
+    // renderer leaks one. pleb stops the daemon before replacing the bundle, so the clone
+    // protects nothing here.
+    new_argv[new_argc++] = (char*)"--disable-features=MacAppCodeSignClone";
     new_argv[new_argc] = NULL;
 
     // Dynamically load Chromium Embedded Framework from the app bundle.
