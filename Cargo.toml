@@ -41,7 +41,6 @@ pdf_oxide = { version = "0.3", default-features = false }
 psl = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "gzip", "brotli", "deflate", "socks", "cookies"] }
 ring = "0.17"
-robotstxt = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 scraper = { version = "0.26.0", default-features = false, features = ["atomic"] }

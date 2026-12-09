@@ -1,4 +1,3 @@
-use robotstxt::DefaultMatcher;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,9 +7,157 @@ use crate::transport::TransportClient;
 const TTL: Duration = Duration::from_secs(3600);
 const MAX_HOSTS: usize = 500;
 const MAX_CRAWL_DELAY_SECS: f64 = 30.0;
+const AGENT_NAME: &str = "pleb";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RobotsRule {
+    pattern: String,
+    allow: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RobotsRules {
+    rules: Vec<RobotsRule>,
+    sitemaps: Vec<String>,
+    crawl_delay: Option<Duration>,
+}
+
+impl RobotsRules {
+    fn parse(body: &str, agent: &str) -> Self {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GroupMatch {
+            None,
+            Wildcard,
+            Specific,
+        }
+
+        let mut current = GroupMatch::None;
+        let mut saw_group_directive = false;
+        let mut has_specific_group = false;
+        let mut specific_rules: Vec<RobotsRule> = Vec::new();
+        let mut wildcard_rules: Vec<RobotsRule> = Vec::new();
+        let mut specific_delay: Option<Duration> = None;
+        let mut wildcard_delay: Option<Duration> = None;
+        let mut sitemaps: Vec<String> = Vec::new();
+        let mut seen_sitemaps: HashSet<String> = HashSet::new();
+
+        let body = body.strip_prefix('\u{FEFF}').unwrap_or(body);
+        for raw_line in body.split(['\n', '\r']) {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let Some((raw_key, raw_value)) = line.split_once(':') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let value = raw_value.trim();
+
+            if key.eq_ignore_ascii_case("sitemap") {
+                if let Ok(parsed) = url::Url::parse(value) {
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && seen_sitemaps.insert(value.to_string())
+                    {
+                        sitemaps.push(value.to_string());
+                    }
+                }
+                continue;
+            }
+
+            if key.eq_ignore_ascii_case("user-agent") {
+                if saw_group_directive {
+                    current = GroupMatch::None;
+                    saw_group_directive = false;
+                }
+                let token = extract_product_token(value);
+                if token.eq_ignore_ascii_case(agent) {
+                    current = GroupMatch::Specific;
+                    has_specific_group = true;
+                } else if token == "*" && current != GroupMatch::Specific {
+                    current = GroupMatch::Wildcard;
+                }
+                continue;
+            }
+
+            saw_group_directive = true;
+            if current == GroupMatch::None {
+                continue;
+            }
+
+            if key.eq_ignore_ascii_case("allow") || key.eq_ignore_ascii_case("disallow") {
+                if value.is_empty() {
+                    continue;
+                }
+                let allow = key.eq_ignore_ascii_case("allow");
+                let normalized = normalize_robots_path(value);
+                let rule = RobotsRule {
+                    pattern: normalized,
+                    allow,
+                };
+                match current {
+                    GroupMatch::Specific => specific_rules.push(rule),
+                    GroupMatch::Wildcard => wildcard_rules.push(rule),
+                    GroupMatch::None => {}
+                }
+            } else if key.eq_ignore_ascii_case("crawl-delay") {
+                if let Ok(secs) = value.parse::<f64>() {
+                    if secs.is_finite() && secs >= 0.0 {
+                        let dur = Duration::from_secs_f64(secs.min(MAX_CRAWL_DELAY_SECS));
+                        match current {
+                            GroupMatch::Specific => specific_delay = Some(dur),
+                            GroupMatch::Wildcard => wildcard_delay = Some(dur),
+                            GroupMatch::None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // RFC 9309 §2.2.1: specific user-agent groups completely override `*` groups.
+        let rules = if has_specific_group {
+            specific_rules
+        } else {
+            wildcard_rules
+        };
+        let crawl_delay = specific_delay.or(wildcard_delay);
+
+        Self {
+            rules,
+            sitemaps,
+            crawl_delay,
+        }
+    }
+
+    fn is_url_allowed(&self, url: &str) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        let target = extract_target_path_and_query(url);
+        let normalized_target = normalize_robots_path(&target);
+
+        let mut best_allow: Option<usize> = None;
+        let mut best_disallow: Option<usize> = None;
+
+        for rule in &self.rules {
+            if pattern_matches(&rule.pattern, &normalized_target) {
+                let specificity = rule.pattern.len();
+                if rule.allow {
+                    best_allow = Some(best_allow.map_or(specificity, |prev| prev.max(specificity)));
+                } else {
+                    best_disallow =
+                        Some(best_disallow.map_or(specificity, |prev| prev.max(specificity)));
+                }
+            }
+        }
+
+        match (best_allow, best_disallow) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            // RFC 9309 §2.2.2: longest match wins; on equal length, Allow wins.
+            (Some(allow_len), Some(disallow_len)) => allow_len >= disallow_len,
+        }
+    }
+}
 
 struct CacheEntry {
-    body: String,
+    rules: Arc<RobotsRules>,
     fetched_at: Instant,
 }
 
@@ -50,17 +197,14 @@ impl RobotsCache {
             return true;
         };
 
-        let Some(robots_body) = self
+        let Some(rules) = self
             .get_robots(client, &origin, public_only, fresh_since)
             .await
         else {
             return true;
         };
 
-        let mut matcher = DefaultMatcher::default();
-        // RFC 9309 §2.2.1: robotstxt's one_agent_allowed_by_robots evaluates the most specific
-        // matching `pleb` group and falls back to `*` only when no `pleb` group exists.
-        matcher.one_agent_allowed_by_robots(&robots_body, "pleb", url)
+        rules.is_url_allowed(url)
     }
 
     /// Extract `Sitemap:` directive URLs (case-insensitive) from the origin's cached `robots.txt`.
@@ -77,10 +221,10 @@ impl RobotsCache {
         let Some(origin) = origin_for_url(url) else {
             return Vec::new();
         };
-        let Some(robots_body) = self.get_robots(client, &origin, public_only, None).await else {
+        let Some(rules) = self.get_robots(client, &origin, public_only, None).await else {
             return Vec::new();
         };
-        parse_sitemap_directives(&robots_body)
+        rules.sitemaps.clone()
     }
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
@@ -91,8 +235,8 @@ impl RobotsCache {
         public_only: bool,
     ) -> Option<Duration> {
         let origin = origin_for_url(url)?;
-        let robots_body = self.get_robots(client, &origin, public_only, None).await?;
-        parse_crawl_delay(&robots_body)
+        let rules = self.get_robots(client, &origin, public_only, None).await?;
+        rules.crawl_delay
     }
 
     async fn get_robots(
@@ -101,7 +245,7 @@ impl RobotsCache {
         origin: &str,
         public_only: bool,
         fresh_since: Option<Instant>,
-    ) -> Option<String> {
+    ) -> Option<Arc<RobotsRules>> {
         let cache_key = if public_only {
             format!("pub:{origin}")
         } else {
@@ -141,18 +285,19 @@ impl RobotsCache {
             _ => return None,
         };
 
+        let rules = Arc::new(RobotsRules::parse(&robots_body, AGENT_NAME));
         let mut cache = self.entries.lock().ok()?;
-        cache_robots(&mut cache, cache_key, robots_body.clone(), Instant::now());
-        Some(robots_body)
+        cache_robots(&mut cache, cache_key, Arc::clone(&rules), Instant::now());
+        Some(rules)
     }
 
-    fn get_cached(&self, origin: &str, fresh_since: Option<Instant>) -> Option<String> {
+    fn get_cached(&self, origin: &str, fresh_since: Option<Instant>) -> Option<Arc<RobotsRules>> {
         let cache = self.entries.lock().ok()?;
         let entry = cache.get(origin)?;
         if entry.fetched_at.elapsed() < TTL
             && fresh_since.is_none_or(|since| entry.fetched_at >= since)
         {
-            Some(entry.body.clone())
+            Some(Arc::clone(&entry.rules))
         } else {
             None
         }
@@ -175,7 +320,7 @@ impl RobotsCache {
 fn cache_robots(
     cache: &mut HashMap<String, CacheEntry>,
     cache_key: String,
-    body: String,
+    rules: Arc<RobotsRules>,
     fetched_at: Instant,
 ) {
     if cache.len() >= MAX_HOSTS {
@@ -190,7 +335,7 @@ fn cache_robots(
             }
         }
     }
-    cache.insert(cache_key, CacheEntry { body, fetched_at });
+    cache.insert(cache_key, CacheEntry { rules, fetched_at });
 }
 
 fn origin_for_url(url: &str) -> Option<String> {
@@ -203,78 +348,129 @@ fn origin_for_url(url: &str) -> Option<String> {
     }
 }
 
-fn parse_sitemap_directives(robots_body: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-
-    for raw_line in robots_body.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case("sitemap") {
-            continue;
-        }
-        let candidate = value.trim();
-        if let Ok(parsed) = url::Url::parse(candidate) {
-            if matches!(parsed.scheme(), "http" | "https") && seen.insert(candidate.to_string()) {
-                urls.push(candidate.to_string());
-            }
-        }
+/// Extract RFC 9309 §2.2.1 product token (`*` or leading `[A-Za-z_-]+`, stripping any `/version`).
+fn extract_product_token(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed == "*" {
+        return "*";
     }
-
-    urls
+    let end = trimmed
+        .bytes()
+        .position(|b| !(b.is_ascii_alphabetic() || b == b'-' || b == b'_'))
+        .unwrap_or(trimmed.len());
+    &trimmed[..end]
 }
 
-fn parse_crawl_delay(robots_body: &str) -> Option<Duration> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum GroupMatch {
-        None,
-        Wildcard,
-        Specific,
+fn extract_target_path_and_query(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return "/".to_string();
+    };
+    let path = parsed.path();
+    let path = if path.is_empty() { "/" } else { path };
+    match parsed.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
     }
+}
 
-    let mut current = GroupMatch::None;
-    let mut saw_rule_in_group = false;
-    let mut specific_delay: Option<Duration> = None;
-    let mut wildcard_delay: Option<Duration> = None;
-
-    for raw_line in robots_body.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-
-        if key.eq_ignore_ascii_case("user-agent") {
-            if saw_rule_in_group {
-                current = GroupMatch::None;
-                saw_rule_in_group = false;
-            }
-            if value.eq_ignore_ascii_case("pleb") {
-                current = GroupMatch::Specific;
-            } else if value == "*" && current != GroupMatch::Specific {
-                current = GroupMatch::Wildcard;
-            }
-        } else {
-            saw_rule_in_group = true;
-            if key.eq_ignore_ascii_case("crawl-delay") && current != GroupMatch::None {
-                if let Ok(secs) = value.parse::<f64>() {
-                    if secs.is_finite() && secs >= 0.0 {
-                        let dur = Duration::from_secs_f64(secs.min(MAX_CRAWL_DELAY_SECS));
-                        match current {
-                            GroupMatch::Specific => specific_delay = Some(dur),
-                            GroupMatch::Wildcard => wildcard_delay = Some(dur),
-                            GroupMatch::None => {}
-                        }
-                    }
+/// Normalize a robots.txt rule pattern or target path per RFC 9309 §2.2.2:
+/// - Decode percent-encoded unreserved ASCII bytes (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+/// - Uppercase hex digits in remaining valid `%XX` escapes (preserving reserved escapes like `%2F`).
+/// - Percent-encode non-ASCII bytes as uppercase `%XX`.
+fn normalize_robots_path(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex_nibble),
+                bytes.get(i + 2).copied().and_then(hex_nibble),
+            ) {
+                let decoded = (hi << 4) | lo;
+                if is_unreserved_uri_byte(decoded) {
+                    out.push(decoded as char);
+                } else {
+                    out.push('%');
+                    out.push(HEX[hi as usize] as char);
+                    out.push(HEX[lo as usize] as char);
                 }
+                i += 3;
+                continue;
             }
+            out.push('%');
+            i += 1;
+        } else if b >= 0x80 {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+            i += 1;
+        } else {
+            out.push(b as char);
+            i += 1;
         }
     }
+    out
+}
 
-    specific_delay.or(wildcard_delay)
+fn is_unreserved_uri_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Linear-time RFC 9309 wildcard matcher (`*` matches any sequence, trailing `$` anchors to end).
+fn pattern_matches(pattern: &str, path: &str) -> bool {
+    let (anchored_end, pat_str) = match pattern.strip_suffix('$') {
+        Some(prefix) => (true, prefix),
+        None => (false, pattern),
+    };
+    let pat = pat_str.as_bytes();
+    let txt = path.as_bytes();
+
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while pi < pat.len() || (anchored_end && ti < txt.len()) {
+        if pi < pat.len() && pat[pi] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            if !anchored_end && pi == pat.len() {
+                return true;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            continue;
+        }
+        if pi < pat.len() && ti < txt.len() && pat[pi] == txt[ti] {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if let Some(sp) = star_pi {
+            if star_ti < txt.len() {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp;
+                continue;
+            }
+        }
+        return false;
+    }
+
+    true
 }
 
 #[cfg(test)]
@@ -289,7 +485,7 @@ mod cache_tests {
             cache_robots(
                 &mut cache,
                 format!("https://site-{index:03}.example"),
-                String::new(),
+                Arc::new(RobotsRules::default()),
                 now + Duration::from_millis(index as u64),
             );
             assert!(cache.len() <= MAX_HOSTS);
@@ -297,27 +493,68 @@ mod cache_tests {
         assert_eq!(cache.len(), MAX_HOSTS);
         assert!(!cache.contains_key("https://site-000.example"));
         let retained = "https://site-001.example";
+        let updated = Arc::new(RobotsRules::parse(
+            "User-agent: *\nDisallow: /secret\n",
+            AGENT_NAME,
+        ));
         cache_robots(
             &mut cache,
             retained.into(),
-            "updated".into(),
+            updated,
             now + Duration::from_secs(1),
         );
         assert_eq!(cache.len(), MAX_HOSTS);
-        assert_eq!(cache[retained].body, "updated");
+        assert!(!cache[retained]
+            .rules
+            .is_url_allowed("https://site-001.example/secret/doc"));
     }
 
     #[test]
     fn rfc9309_pleb_group_overrides_wildcard_disallow() {
         let robots = "User-agent: *\nDisallow: /\n\nUser-agent: pleb\nAllow: /\n";
-        let mut matcher = DefaultMatcher::default();
-        assert!(matcher.one_agent_allowed_by_robots(robots, "pleb", "https://example.com/docs"));
+        let rules = RobotsRules::parse(robots, AGENT_NAME);
+        assert!(rules.is_url_allowed("https://example.com/docs"));
+
+        // Empty specific group also overrides wildcard disallow.
+        let empty_specific = "User-agent: *\nDisallow: /\n\nUser-agent: pleb/1.0\nDisallow:\n";
+        assert!(RobotsRules::parse(empty_specific, AGENT_NAME)
+            .is_url_allowed("https://example.com/anything"));
 
         let fallback_disallow = "User-agent: *\nDisallow: /private\n";
-        assert!(!matcher.one_agent_allowed_by_robots(
-            fallback_disallow,
-            "pleb",
-            "https://example.com/private/page"
-        ));
+        assert!(!RobotsRules::parse(fallback_disallow, AGENT_NAME)
+            .is_url_allowed("https://example.com/private/page"));
+    }
+
+    #[test]
+    fn rfc9309_specificity_ties_wildcards_anchors_and_percent_encoding() {
+        let robots = "\u{FEFF}\
+            User-agent: *\n\
+            Disallow: /docs/\n\
+            Allow: /docs/public/\n\
+            Disallow: /docs/public/secret$\n\
+            Allow: /tie\n\
+            Disallow: /tie\n\
+            Disallow: /*.pdf$\n\
+            Disallow: /café/\n\
+            Disallow: /a%2Fb\n\
+            Sitemap: https://example.com/sitemap.xml\n\
+            Crawl-delay: 2.5\n";
+        let rules = RobotsRules::parse(robots, AGENT_NAME);
+
+        assert!(!rules.is_url_allowed("https://example.com/docs/internal"));
+        assert!(rules.is_url_allowed("https://example.com/docs/public/guide"));
+        assert!(!rules.is_url_allowed("https://example.com/docs/public/secret"));
+        assert!(rules.is_url_allowed("https://example.com/docs/public/secret/more"));
+        // Tie goes to Allow.
+        assert!(rules.is_url_allowed("https://example.com/tie/page"));
+        // Wildcard + end anchor.
+        assert!(!rules.is_url_allowed("https://example.com/files/report.pdf"));
+        assert!(rules.is_url_allowed("https://example.com/files/report.pdf?download=1"));
+        // Percent-encoding normalization: UTF-8 and unreserved match; reserved %2F stays distinct.
+        assert!(!rules.is_url_allowed("https://example.com/caf%c3%a9/menu"));
+        assert!(!rules.is_url_allowed("https://example.com/a%2fb"));
+        assert!(rules.is_url_allowed("https://example.com/a/b"));
+        assert_eq!(rules.sitemaps, vec!["https://example.com/sitemap.xml"]);
+        assert_eq!(rules.crawl_delay, Some(Duration::from_secs_f64(2.5)));
     }
 }
