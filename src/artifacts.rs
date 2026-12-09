@@ -352,18 +352,9 @@ fn sanitize_stem(url: &Url) -> String {
 }
 
 fn fnv1a_64(url_bytes: &[u8], payload: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in url_bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash ^= 0u64;
-    hash = hash.wrapping_mul(0x100000001b3);
-    for &b in payload {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    let hash = crate::fnv1a_64_extend(crate::FNV1A_64_OFFSET_BASIS, url_bytes);
+    let hash = crate::fnv1a_64_extend(hash, &[0]);
+    crate::fnv1a_64_extend(hash, payload)
 }
 
 #[cfg(test)]

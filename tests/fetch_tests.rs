@@ -746,7 +746,8 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
             format!("{base}/secret/{i}")
         };
         handles.push(tokio::spawn(async move {
-            ctx_clone.robots.is_allowed(&ctx_clone.client, &url).await
+            let client = ctx_clone.client().unwrap();
+            ctx_clone.robots.is_allowed(&client, &url).await
         }));
     }
 
@@ -758,10 +759,8 @@ async fn robots_cache_coalesces_concurrent_cold_requests() {
         assert_eq!(allowed, i % 2 == 0);
     }
 
-    let sitemaps = ctx
-        .robots
-        .sitemap_urls(&ctx.client, &format!("{base}/"))
-        .await;
+    let client = ctx.client().unwrap();
+    let sitemaps = ctx.robots.sitemap_urls(&client, &format!("{base}/")).await;
     assert_eq!(sitemaps, vec![format!("{base}/custom-map.xml")]);
     assert_eq!(
         robots_hits.load(Ordering::SeqCst),

@@ -185,7 +185,7 @@ impl FetchError {
         match self {
             Self::Blocked { reason, .. } => Some(*reason),
             Self::Challenge { reason, .. } => {
-                if reason.to_ascii_lowercase().contains("cloudflare") {
+                if crate::contains_ascii_ci(reason.as_bytes(), b"cloudflare") {
                     Some(BlockReason::CloudflareChallenge)
                 } else {
                     Some(BlockReason::BotChallenge)
@@ -1327,7 +1327,7 @@ async fn fetch_navigated_with_links(
 
     let page = acquire_page(
         ctx,
-        &ctx.client,
+        None,
         &effective,
         effective_render,
         effective_source_mode,
@@ -1685,9 +1685,10 @@ pub async fn fetch_raw(
             .max_response_bytes
             .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
         let req_opts = RequestHeaderOptions::default();
+        let client = ctx.client().map_err(FetchError::Transport)?;
         let resp = execute_ctx_http_get(
             ctx,
-            &ctx.client,
+            &client,
             parsed.as_str(),
             ctx.config.timeout,
             max_bytes,
@@ -1700,20 +1701,17 @@ pub async fn fetch_raw(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
-        if respect_robots
-            && resp.final_url != parsed.as_str()
-            && !ctx
-                .robots
-                .is_allowed(ctx.robots_client(), &resp.final_url)
-                .await
-        {
-            return Err(FetchError::RobotsDisallowed {
-                host: url::Url::parse(&resp.final_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .unwrap_or(host),
-                url: resp.final_url,
-            });
+        if respect_robots && resp.final_url != parsed.as_str() {
+            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+            if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
+                return Err(FetchError::RobotsDisallowed {
+                    host: url::Url::parse(&resp.final_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or(host),
+                    url: resp.final_url,
+                });
+            }
         }
 
         if resp.status >= 400 {
@@ -1725,7 +1723,7 @@ pub async fn fetch_raw(
         }
 
         ctx.site_cache
-            .record(&host, ctx.client.transport_name(), timing_ms);
+            .record(&host, client.transport_name(), timing_ms);
 
         Ok(FetchRawResult {
             bytes: resp.body,
@@ -1777,9 +1775,10 @@ pub async fn fetch_staged_asset(
             .config
             .max_response_bytes
             .unwrap_or(DEFAULT_RAW_MAX_RESPONSE_BYTES);
+        let client = ctx.client().map_err(FetchError::Transport)?;
         let resp = execute_ctx_http_get(
             ctx,
-            &ctx.client,
+            &client,
             parsed.as_str(),
             ctx.config.timeout,
             max_bytes,
@@ -1792,20 +1791,17 @@ pub async fn fetch_staged_asset(
         .map_err(|e| map_transport_error(parsed.as_str(), e, max_bytes))?;
         let timing_ms = start.elapsed().as_millis() as u64;
 
-        if respect_robots
-            && resp.final_url != parsed.as_str()
-            && !ctx
-                .robots
-                .is_allowed(ctx.robots_client(), &resp.final_url)
-                .await
-        {
-            return Err(FetchError::RobotsDisallowed {
-                host: url::Url::parse(&resp.final_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .unwrap_or(host),
-                url: resp.final_url,
-            });
+        if respect_robots && resp.final_url != parsed.as_str() {
+            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+            if !ctx.robots.is_allowed(&robots_client, &resp.final_url).await {
+                return Err(FetchError::RobotsDisallowed {
+                    host: url::Url::parse(&resp.final_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or(host),
+                    url: resp.final_url,
+                });
+            }
         }
 
         if resp.status >= 400 {
@@ -1827,7 +1823,7 @@ pub async fn fetch_staged_asset(
         .map_err(FetchError::Transport)?;
 
         ctx.site_cache
-            .record(&host, ctx.client.transport_name(), timing_ms);
+            .record(&host, client.transport_name(), timing_ms);
 
         Ok(StagedAssetOutput {
             url: url.to_string(),

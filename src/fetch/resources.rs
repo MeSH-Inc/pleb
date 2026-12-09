@@ -192,14 +192,29 @@ async fn fetch_single_subresource(
     respect_robots: bool,
     public_only: bool,
 ) -> SubresourceFetchOutcome {
-    if respect_robots
-        && !ctx
+    let explicit = item.explicit;
+    if respect_robots {
+        let Ok(robots_client) = ctx.robots_client() else {
+            return SubresourceFetchOutcome::Skipped;
+        };
+        if !ctx
             .robots
-            .is_allowed_with_policy(ctx.robots_client(), item.url.as_str(), public_only)
+            .is_allowed_with_policy(&robots_client, item.url.as_str(), public_only)
             .await
-    {
-        return SubresourceFetchOutcome::Skipped;
+        {
+            return SubresourceFetchOutcome::Skipped;
+        }
     }
+    let client = match ctx.client() {
+        Ok(client) => client,
+        Err(err) => {
+            return if explicit {
+                SubresourceFetchOutcome::ExplicitError(FetchError::Transport(err))
+            } else {
+                SubresourceFetchOutcome::Skipped
+            };
+        }
+    };
     let req_opts = RequestHeaderOptions {
         accept_markdown: false,
         referer: compute_safe_referer(final_url, &item.url),
@@ -210,10 +225,9 @@ async fn fetch_single_subresource(
         public_only,
         ..Default::default()
     };
-    let explicit = item.explicit;
     match execute_ctx_http_get(
         ctx,
-        &ctx.client,
+        &client,
         item.url.as_str(),
         ctx.config.timeout,
         max_sub_bytes,
@@ -481,9 +495,9 @@ pub(super) async fn enrich_document_resources(
         if item.kind == ResourceKind::Transcript {
             let ct = match resp.content_type.as_deref() {
                 Some(raw)
-                    if raw.to_ascii_lowercase().contains("vtt")
-                        || raw.to_ascii_lowercase().contains("subrip")
-                        || raw.to_ascii_lowercase().contains("srt") =>
+                    if crate::contains_ascii_ci(raw.as_bytes(), b"vtt")
+                        || crate::contains_ascii_ci(raw.as_bytes(), b"subrip")
+                        || crate::contains_ascii_ci(raw.as_bytes(), b"srt") =>
                 {
                     Some(raw)
                 }

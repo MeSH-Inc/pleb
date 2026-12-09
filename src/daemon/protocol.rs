@@ -34,11 +34,7 @@ pub fn storage_key(proxy: Option<&str>) -> String {
     let Some(proxy_url) = trimmed else {
         return "direct".to_string();
     };
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in proxy_url.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::fnv1a_64_extend(crate::FNV1A_64_OFFSET_BASIS, proxy_url.as_bytes());
     format!("proxy-{hash:016x}")
 }
 

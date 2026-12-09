@@ -326,8 +326,11 @@ async fn resolve_polite_spacing(
     public_only: bool,
 ) -> Duration {
     if respect_robots {
+        let Ok(robots_client) = ctx.robots_client() else {
+            return DEFAULT_POLITE_SPACING;
+        };
         ctx.robots
-            .crawl_delay_with_policy(ctx.robots_client(), seed_url.as_str(), public_only)
+            .crawl_delay_with_policy(&robots_client, seed_url.as_str(), public_only)
             .await
             .unwrap_or(DEFAULT_POLITE_SPACING)
     } else {
@@ -1574,9 +1577,16 @@ async fn fetch_sitemap(
     let mut page_urls: Vec<String> = Vec::new();
     let mut sitemaps_fetched: usize = 0;
 
+    let Ok(robots_client) = ctx.robots_client() else {
+        return SitemapDiscovery {
+            page_urls,
+            sitemaps_fetched,
+        };
+    };
+
     for robots_sitemap in ctx
         .robots
-        .sitemap_urls_with_policy(ctx.robots_client(), base_url.as_str(), options.public_only)
+        .sitemap_urls_with_policy(&robots_client, base_url.as_str(), options.public_only)
         .await
     {
         queue.push_back((robots_sitemap, 0));
@@ -1628,7 +1638,7 @@ async fn fetch_sitemap(
                                 && !ctx
                                     .robots
                                     .is_allowed_with_policy(
-                                        ctx.robots_client(),
+                                        &robots_client,
                                         &url,
                                         options.public_only,
                                     )
@@ -1658,7 +1668,7 @@ async fn fetch_sitemap(
                                 && !ctx
                                     .robots
                                     .is_allowed_with_policy(
-                                        ctx.robots_client(),
+                                        &robots_client,
                                         &url,
                                         options.public_only,
                                     )
@@ -1693,7 +1703,7 @@ async fn get_sitemap(
         disable_redirects: true,
         ..Default::default()
     };
-    let client = ctx.robots_client();
+    let client = ctx.robots_client().ok()?;
     let deadline = tokio::time::Instant::now() + client.default_timeout();
     for _ in 0..=10 {
         if !is_safe_sitemap_url(base_url, &url, policy) {

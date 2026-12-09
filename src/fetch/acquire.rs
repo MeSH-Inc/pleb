@@ -57,7 +57,7 @@ pub(super) fn ensure_public_only_url(url: &url::Url) -> std::result::Result<(), 
     Ok(())
 }
 
-fn validate_capture_url(url: &url::Url, public_only: bool) -> Result<(), FetchError> {
+pub(super) fn validate_capture_url(url: &url::Url, public_only: bool) -> Result<(), FetchError> {
     if public_only {
         ensure_public_only_url(url)?;
     }
@@ -276,16 +276,18 @@ pub(super) async fn resolve_and_check_robots(
         .ok_or_else(|| FetchError::InvalidUrl("missing host".to_string()))?
         .to_string();
 
-    if respect_robots
-        && !ctx
+    if respect_robots {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx
             .robots
-            .is_allowed_with_policy(ctx.robots_client(), effective.as_str(), public_only)
+            .is_allowed_with_policy(&robots_client, effective.as_str(), public_only)
             .await
-    {
-        return Err(FetchError::RobotsDisallowed {
-            host,
-            url: effective.to_string(),
-        });
+        {
+            return Err(FetchError::RobotsDisallowed {
+                host,
+                url: effective.to_string(),
+            });
+        }
     }
 
     Ok((effective, host))
@@ -332,7 +334,7 @@ fn page_cache_accept_and_encoding(
     } else {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
     };
-    let encoding = if ctx.client.transport_name() == "cronet" {
+    let encoding = if ctx.primary_transport_name() == "cronet" {
         "gzip, deflate, br, zstd"
     } else {
         "gzip, deflate, br"
@@ -351,13 +353,14 @@ async fn check_cached_robots(
         return Ok(());
     }
     let fresh_since = Some(Instant::now());
+    let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
     for candidate in std::iter::once(entry.request_url.as_str())
         .chain(std::iter::once(entry.final_url.as_str()))
         .chain(entry.extract_base_url.as_deref())
     {
         if !ctx
             .robots
-            .is_allowed_since(ctx.robots_client(), candidate, public_only, fresh_since)
+            .is_allowed_since(&robots_client, candidate, public_only, fresh_since)
             .await
         {
             let host = url::Url::parse(candidate)
@@ -478,7 +481,7 @@ pub(super) async fn try_fetch_raw_source(
 ) -> Result<Option<FetchOutput>, FetchError> {
     let Some(representation) = acquire_raw_source(
         ctx,
-        &ctx.client,
+        None,
         requested_url,
         effective_url,
         candidate,
@@ -507,7 +510,7 @@ pub(super) async fn try_fetch_raw_source(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_raw_source(
     ctx: &RuntimeContext,
-    client: &TransportClient,
+    override_client: Option<&TransportClient>,
     original_url: &str,
     effective_url: &url::Url,
     candidate: &RawSourceCandidate,
@@ -527,14 +530,15 @@ pub(super) async fn acquire_raw_source(
     if evidence_capture {
         validate_capture_url(&candidate.raw_url, options.public_only)?;
     }
-    if !evidence_capture
-        && options.respect_robots
-        && !ctx
+    if !evidence_capture && options.respect_robots {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx
             .robots
-            .is_allowed_with_policy(ctx.robots_client(), raw_str, options.public_only)
+            .is_allowed_with_policy(&robots_client, raw_str, options.public_only)
             .await
-    {
-        return Ok(None);
+        {
+            return Ok(None);
+        }
     }
 
     let max_bytes = ctx
@@ -647,6 +651,14 @@ pub(super) async fn acquire_raw_source(
         }
         error
     };
+    let lazy_client;
+    let client = match override_client {
+        Some(c) => c,
+        None => {
+            lazy_client = ctx.client().map_err(FetchError::Transport)?;
+            &lazy_client
+        }
+    };
     let mut resp = match execute_acquisition_get(
         ctx,
         client,
@@ -753,21 +765,21 @@ pub(super) async fn acquire_raw_source(
 
     let binary_or_html =
         probe_is_binary_or_html(&resp, evidence_capture).inspect_err(|_| evict_raw_stale())?;
-    if !evidence_capture
-        && options.respect_robots
-        && resp.final_url != raw_str
-        && !ctx
+    if !evidence_capture && options.respect_robots && resp.final_url != raw_str {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx
             .robots
-            .is_allowed_with_policy(ctx.robots_client(), &resp.final_url, options.public_only)
+            .is_allowed_with_policy(&robots_client, &resp.final_url, options.public_only)
             .await
-    {
-        return Err(FetchError::RobotsDisallowed {
-            host: url::Url::parse(&resp.final_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| candidate.raw_url.host_str().unwrap_or("").to_string()),
-            url: resp.final_url,
-        });
+        {
+            return Err(FetchError::RobotsDisallowed {
+                host: url::Url::parse(&resp.final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| candidate.raw_url.host_str().unwrap_or("").to_string()),
+                url: resp.final_url,
+            });
+        }
     }
 
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
@@ -911,7 +923,7 @@ async fn raw_source_output(
         if let Some(host) = effective_url.host_str() {
             ctx.site_cache.record(
                 host,
-                ctx.client.transport_name(),
+                ctx.primary_transport_name(),
                 start.elapsed().as_millis() as u64,
             );
         }
@@ -1009,14 +1021,15 @@ async fn fetch_validated_mirror(
                 ),
             )));
         }
-        if !evidence_capture
-            && respect_robots
-            && !ctx
+        if !evidence_capture && respect_robots {
+            let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+            if !ctx
                 .robots
-                .is_allowed_with_policy(ctx.robots_client(), current_mirror.as_str(), public_only)
+                .is_allowed_with_policy(&robots_client, current_mirror.as_str(), public_only)
                 .await
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
         }
         let req_opts = RequestHeaderOptions {
             accept_markdown: true,
@@ -1192,7 +1205,7 @@ async fn try_fetch_markdown_mirror(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire_page(
     ctx: &RuntimeContext,
-    client: &TransportClient,
+    override_client: Option<&TransportClient>,
     parsed: &url::Url,
     render_mode: RenderMode,
     source_mode: SourceMode,
@@ -1432,6 +1445,14 @@ pub(super) async fn acquire_page(
     let mut previous_network_evidence = HttpCacheEvidence {
         cache_evidence_complete: true,
         ..Default::default()
+    };
+    let lazy_client;
+    let client = match override_client {
+        Some(c) => c,
+        None => {
+            lazy_client = ctx.client().map_err(FetchError::Transport)?;
+            &lazy_client
+        }
     };
     let mut network_strategy = if public_only {
         "reqwest"
@@ -1675,21 +1696,23 @@ pub(super) async fn acquire_page(
                                 ),
                             )));
                         }
-                        if !evidence_capture
-                            && respect_robots
-                            && !ctx
+                        if !evidence_capture && respect_robots {
+                            let robots_client =
+                                ctx.robots_client().map_err(FetchError::Transport)?;
+                            if !ctx
                                 .robots
                                 .is_allowed_with_policy(
-                                    ctx.robots_client(),
+                                    &robots_client,
                                     target.as_str(),
                                     public_only,
                                 )
                                 .await
-                        {
-                            return Err(FetchError::RobotsDisallowed {
-                                host: target.host_str().unwrap_or(host).to_string(),
-                                url: target.to_string(),
-                            });
+                            {
+                                return Err(FetchError::RobotsDisallowed {
+                                    host: target.host_str().unwrap_or(host).to_string(),
+                                    url: target.to_string(),
+                                });
+                            }
                         }
                         conditional_redirects += 1;
                         retried_unconditional = true;
@@ -1739,21 +1762,21 @@ pub(super) async fn acquire_page(
                 continue;
             }
 
-            if !evidence_capture
-                && respect_robots
-                && final_url != url_str
-                && !ctx
+            if !evidence_capture && respect_robots && final_url != url_str {
+                let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+                if !ctx
                     .robots
-                    .is_allowed_with_policy(ctx.robots_client(), &final_url, public_only)
+                    .is_allowed_with_policy(&robots_client, &final_url, public_only)
                     .await
-            {
-                return Err(FetchError::RobotsDisallowed {
-                    host: url::Url::parse(&final_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_else(|| host.to_string()),
-                    url: final_url,
-                });
+                {
+                    return Err(FetchError::RobotsDisallowed {
+                        host: url::Url::parse(&final_url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                            .unwrap_or_else(|| host.to_string()),
+                        url: final_url,
+                    });
+                }
             }
 
             let declared_html = matches!(
@@ -1955,21 +1978,19 @@ pub(super) async fn acquire_page(
                         }
                         let next_str = next_url.to_string();
                         if visited_refresh.insert(next_str.clone()) {
-                            if !evidence_capture
-                                && respect_robots
-                                && !ctx
+                            if !evidence_capture && respect_robots {
+                                let robots_client =
+                                    ctx.robots_client().map_err(FetchError::Transport)?;
+                                if !ctx
                                     .robots
-                                    .is_allowed_with_policy(
-                                        ctx.robots_client(),
-                                        &next_str,
-                                        public_only,
-                                    )
+                                    .is_allowed_with_policy(&robots_client, &next_str, public_only)
                                     .await
-                            {
-                                return Err(FetchError::RobotsDisallowed {
-                                    host: next_url.host_str().unwrap_or(host).to_string(),
-                                    url: next_str,
-                                });
+                                {
+                                    return Err(FetchError::RobotsDisallowed {
+                                        host: next_url.host_str().unwrap_or(host).to_string(),
+                                        url: next_str,
+                                    });
+                                }
                             }
                             current_url = next_str;
                             hop += 1;

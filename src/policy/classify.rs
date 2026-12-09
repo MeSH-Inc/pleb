@@ -113,15 +113,13 @@ pub(crate) fn classify_definitive_challenge_headers(
         && headers
             .cf_mitigated
             .as_deref()
-            .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+            .is_some_and(|value| crate::contains_ascii_ci(value.as_bytes(), b"challenge"))
     {
         return Some(DefinitiveChallenge::Cloudflare);
     }
     if headers.waf_action.as_deref().is_some_and(|value| {
-        matches!(
-            (status, value.to_ascii_lowercase().as_str()),
-            (202 | 403 | 503, "aws-waf:challenge") | (405 | 403 | 503, "aws-waf:captcha")
-        )
+        (matches!(status, 202 | 403 | 503) && value.eq_ignore_ascii_case("aws-waf:challenge"))
+            || (matches!(status, 405 | 403 | 503) && value.eq_ignore_ascii_case("aws-waf:captcha"))
     }) {
         return Some(DefinitiveChallenge::AwsWaf);
     }

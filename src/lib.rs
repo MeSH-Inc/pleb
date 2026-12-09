@@ -27,6 +27,25 @@ macro_rules! error_kinds {
 #[cfg(unix)]
 mod anchored_file;
 
+pub(crate) const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+
+pub(crate) fn fnv1a_64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 pub mod arguments;
 pub mod artifacts;
 pub mod auth;

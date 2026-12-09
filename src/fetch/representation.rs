@@ -128,11 +128,20 @@ async fn acquire_public_representation_for_evidence_inner(
             "evidence capture forbids browser actions, manifests and referer".into(),
         ));
     }
+    let requested = super::parse_http_url(request.url())?;
+    let effective = super::resolve_target_url(ctx, &requested, options.applies_rewrites());
+    let raw_source = options
+        .applies_rewrites()
+        .then(|| crate::policy::resolve_raw_source_candidate(&effective))
+        .flatten();
+    super::acquire::validate_capture_url(&requested, options.public_only)?;
     // Public transport uses an isolated, DNS-pinned client for every hop.
     // The permitted localhost test egress also needs a fresh, cookieless client.
+    let shared_client;
     let local_client;
-    let client = if options.public_only {
-        &ctx.client
+    let client: &crate::transport::TransportClient = if options.public_only {
+        shared_client = ctx.client().map_err(FetchError::Transport)?;
+        &shared_client
     } else {
         local_client =
             crate::transport::TransportClient::new_anonymous_cookieless(None, ctx.config.timeout)?;
@@ -141,12 +150,6 @@ async fn acquire_public_representation_for_evidence_inner(
     let mode = AcquisitionMode::PublicEvidenceCapture {
         robots_client: client,
     };
-    let requested = super::parse_http_url(request.url())?;
-    let effective = super::resolve_target_url(ctx, &requested, options.applies_rewrites());
-    let raw_source = options
-        .applies_rewrites()
-        .then(|| crate::policy::resolve_raw_source_candidate(&effective))
-        .flatten();
     if effective != requested || raw_source.is_some() {
         check_capture_robots(ctx, client, &requested, options.public_only).await?;
     }
@@ -156,7 +159,7 @@ async fn acquire_public_representation_for_evidence_inner(
     let representation = if let Some(raw) = raw_source {
         acquire_raw_source(
             ctx,
-            client,
+            Some(client),
             request.url(),
             &effective,
             &raw,
@@ -173,7 +176,7 @@ async fn acquire_public_representation_for_evidence_inner(
         None => {
             acquire_page(
                 ctx,
-                client,
+                Some(client),
                 &effective,
                 RenderMode::Cronet,
                 options.source,
@@ -657,7 +660,7 @@ mod tests {
         .unwrap();
         let result = acquire_raw_source(
             &context,
-            &client,
+            Some(&client),
             logical.as_str(),
             &logical,
             &candidate,

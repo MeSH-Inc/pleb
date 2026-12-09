@@ -1477,7 +1477,8 @@ async fn localhost_capture_keeps_a_header_confirmed_challenge_after_a_short_body
                 .unwrap()
                 .insert(path.clone(), first_reply());
             let error = context
-                .client
+                .client()
+                .unwrap()
                 .get_with_request_options(
                     &origin.url(&path),
                     context.config.timeout,
@@ -1785,10 +1786,10 @@ async fn localhost_ordinary_transports_report_challenges_before_reading_failed_o
     let state = TempStateDir::new();
     let config = real_runtime(state.path());
     let origin = Origin::start().await;
-    let clients = [
-        TransportClient::new_http1(None, config.timeout).unwrap(),
-        RuntimeContext::new(config).unwrap().client,
-    ];
+    let timeout = config.timeout;
+    let ctx_client = RuntimeContext::new(config).unwrap().client().unwrap();
+    let http1_client = TransportClient::new_http1(None, timeout).unwrap();
+    let clients: [&TransportClient; 2] = [&http1_client, &ctx_client];
     for (index, client) in clients.iter().enumerate() {
         for (status, action, body, limit) in [
             ("202 Accepted", "challenge", "short", 4096),
@@ -1826,7 +1827,8 @@ async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
 
     let state = TempStateDir::new();
     let context = RuntimeContext::new(real_runtime(state.path())).unwrap();
-    assert_eq!(context.client.transport_name(), "cronet");
+    let client = context.client().unwrap();
+    assert_eq!(client.transport_name(), "cronet");
     let origin = Origin::start().await;
     for (path, reply, message) in [
         (
@@ -1846,7 +1848,7 @@ async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
         ),
     ] {
         origin.first_replies.lock().unwrap().insert(path.into(), reply.as_bytes().to_vec());
-        let error = context.client.get_with_request_options(
+        let error = client.get_with_request_options(
             &origin.url(path),
             context.config.timeout,
             4096,

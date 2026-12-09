@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 use url::Url;
 
+use crate::contains_ascii_ci;
+
 use super::resources::{
     index_resources_in_subtree, is_prunable_avatar_or_camo_badge_src, ResourceDescriptor,
 };
@@ -429,11 +431,15 @@ impl ParsedHtml {
         for form in self.doc.select(&FORM_SEL) {
             let form_hidden = form.value().attr("hidden").is_some()
                 || form.value().attr("style").is_some_and(|style| {
-                    let compact: String = style
-                        .chars()
-                        .filter(|ch| !ch.is_ascii_whitespace())
-                        .collect();
-                    compact.to_ascii_lowercase().contains("display:none")
+                    style.split(';').any(|decl| {
+                        decl.split_once(':').is_some_and(|(prop, val)| {
+                            prop.trim().eq_ignore_ascii_case("display")
+                                && val
+                                    .split_whitespace()
+                                    .next()
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+                        })
+                    })
                 });
             let mut hidden_input_count = 0usize;
             let mut has_solution_input = false;
@@ -2712,23 +2718,21 @@ pub(super) fn is_svg_chrome_ancestor(el: &scraper::node::Element) -> bool {
 pub(super) fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
     el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
-            let lower = tok.to_ascii_lowercase();
-            lower == "breadcrumb" || lower == "breadcrumbs"
+            tok.eq_ignore_ascii_case("breadcrumb") || tok.eq_ignore_ascii_case("breadcrumbs")
         })
     }) || el
         .attr("aria-label")
-        .is_some_and(|label| label.to_ascii_lowercase().contains("breadcrumb"))
+        .is_some_and(|label| crate::contains_ascii_ci(label.as_bytes(), b"breadcrumb"))
 }
 
 fn has_svg_icon_class(el: &scraper::node::Element) -> bool {
     el.attr("class").is_some_and(|cls| {
-        cls.split_whitespace().any(|raw| {
-            let tok = raw.to_ascii_lowercase();
-            matches!(tok.as_str(), "icon" | "octicon" | "lucide" | "feather")
+        cls.split_whitespace().any(|tok| {
+            eq_any_ci(tok, &["icon", "octicon", "lucide", "feather"])
                 || ["icon-", "octicon-", "lucide-", "feather-", "fa-"]
                     .iter()
-                    .any(|p| tok.starts_with(p))
-                || tok.ends_with("-icon")
+                    .any(|p| starts_with_ascii_ci(tok, p))
+                || ends_with_ascii_ci(tok, "-icon")
         })
     })
 }
@@ -3746,12 +3750,6 @@ pub fn may_contain_meta_refresh(html: &str) -> bool {
     }
     let bytes = html.as_bytes();
     contains_ascii_ci(bytes, b"http-equiv") && contains_ascii_ci(bytes, b"refresh")
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn parse_meta_refresh_target(content: &str) -> Option<&str> {

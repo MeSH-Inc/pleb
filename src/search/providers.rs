@@ -545,11 +545,17 @@ pub(crate) async fn search_ddg(
         search_url.push_str("&df=");
         search_url.push_str(f.ddg_param());
     }
-    let resp = ctx
-        .client
+    let client = ctx.client().map_err(|err| {
+        ProviderFailure::new(
+            None,
+            60,
+            format!("duckduckgo search client init failed: {err}"),
+        )
+    })?;
+    let resp = client
         .get_with_options(
             &search_url,
-            ctx.client.default_timeout(),
+            client.default_timeout(),
             MAX_SEARCH_RESPONSE_BYTES,
             false,
         )

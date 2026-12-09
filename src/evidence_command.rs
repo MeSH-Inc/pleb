@@ -164,13 +164,8 @@ pub async fn run(
                     "public requests cannot run when an explicit proxy is configured",
                 ));
             }
-            // Public capture dispatches to in-process, DNS-pinned HTTP. Use a
-            // lazy context so request validation runs before transport setup.
-            let context = RuntimeContext::new(RuntimeConfig {
-                use_daemon: true,
-                ..config
-            })
-            .map_err(|error| CliError::runtime("runtime_error", error))?;
+            let context = RuntimeContext::new(config)
+                .map_err(|error| CliError::runtime("runtime_error", error))?;
             let result = capture_public_snapshot(
                 &context,
                 &args.collection,

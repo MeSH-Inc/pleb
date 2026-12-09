@@ -313,13 +313,13 @@ pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result
 
 pub struct RuntimeContext {
     pub config: RuntimeConfig,
-    pub client: TransportClient,
+    client: Mutex<Option<Arc<TransportClient>>>,
     pub cef: CefRenderer,
     pub rules: SiteRules,
     pub site_cache: SiteCache,
     pub page_cache: crate::policy::PageCache,
     pub robots: RobotsCache,
-    robots_client: Option<TransportClient>,
+    robots_client: Mutex<Option<Arc<TransportClient>>>,
     auth_session: Option<Arc<AuthenticatedSession>>,
     http_client: Mutex<Option<reqwest::Client>>,
     http1_client: Mutex<Option<Arc<TransportClient>>>,
@@ -342,21 +342,16 @@ impl RuntimeContext {
         config.use_daemon = false;
         config.no_web_bot_auth = true;
 
-        let client =
-            TransportClient::new_ephemeral_direct(config.proxy.as_deref(), config.timeout)?;
-        let robots_client =
-            TransportClient::new_anonymous_cookieless(config.proxy.as_deref(), config.timeout)?;
-
         let page_cache = crate::policy::PageCache::new(config.state_dir.clone());
         Ok(Self {
             config,
-            client,
+            client: Mutex::new(None),
             cef: CefRenderer::disabled(),
             rules: SiteRules::empty(),
             site_cache: SiteCache::disabled(),
             page_cache,
             robots: RobotsCache::new(),
-            robots_client: Some(robots_client),
+            robots_client: Mutex::new(None),
             auth_session: Some(Arc::new(AuthenticatedSession::new(jar, output_dir))),
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),
@@ -373,10 +368,86 @@ impl RuntimeContext {
         self.auth_session.is_some()
     }
 
+    /// Name of the primary transport that `client()` uses without triggering
+    /// lazy Cronet/reqwest initialization.
+    pub fn primary_transport_name(&self) -> &'static str {
+        #[cfg(feature = "cronet")]
+        {
+            "cronet"
+        }
+        #[cfg(not(feature = "cronet"))]
+        {
+            "reqwest"
+        }
+    }
+
+    /// Lazily initialize the primary `TransportClient` on first network use so
+    /// cached fetches, CDP renders, API searches, and validation errors never
+    /// pay Cronet/TLS startup cost.
+    pub fn client(&self) -> Result<Arc<TransportClient>> {
+        let mut guard = self
+            .client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("transport client lock poisoned"))?;
+        if let Some(ref client) = *guard {
+            return Ok(Arc::clone(client));
+        }
+        let client = if self.is_authenticated() {
+            TransportClient::new_ephemeral_direct(
+                self.config.proxy.as_deref(),
+                self.config.timeout,
+            )?
+        } else {
+            #[cfg(unix)]
+            if self.config.use_daemon {
+                TransportClient::new_daemon(
+                    self.config.state_dir.clone(),
+                    self.config.proxy.clone(),
+                    self.config.timeout,
+                    self.config.daemon_idle_timeout,
+                    self.config.verbose,
+                )
+                .with_daemon_executable(self.config.daemon_executable.clone())
+            } else {
+                TransportClient::new_direct(
+                    &self.config.state_dir.join("data"),
+                    self.config.proxy.as_deref(),
+                    self.config.timeout,
+                )?
+            }
+            #[cfg(not(unix))]
+            {
+                TransportClient::new_direct(
+                    &self.config.state_dir.join("data"),
+                    self.config.proxy.as_deref(),
+                    self.config.timeout,
+                )?
+            }
+        };
+        let client = Arc::new(client);
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
+
     /// Returns the transport client to use for `robots.txt` fetches (a separate
     /// anonymous cookieless client in authenticated mode).
-    pub fn robots_client(&self) -> &TransportClient {
-        self.robots_client.as_ref().unwrap_or(&self.client)
+    pub fn robots_client(&self) -> Result<Arc<TransportClient>> {
+        if !self.is_authenticated() {
+            return self.client();
+        }
+        let mut guard = self
+            .robots_client
+            .lock()
+            .map_err(|_| anyhow::anyhow!("robots client lock poisoned"))?;
+        if let Some(ref client) = *guard {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(TransportClient::new_anonymous_cookieless(
+            self.config.proxy.as_deref(),
+            self.config.timeout,
+        )?);
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
     }
 
     pub fn new(config: RuntimeConfig) -> Result<Self> {
@@ -389,31 +460,6 @@ impl RuntimeContext {
                 config.state_dir.display()
             );
         }
-
-        #[cfg(unix)]
-        let client = if config.use_daemon {
-            TransportClient::new_daemon(
-                config.state_dir.clone(),
-                config.proxy.clone(),
-                config.timeout,
-                config.daemon_idle_timeout,
-                config.verbose,
-            )
-            .with_daemon_executable(config.daemon_executable.clone())
-        } else {
-            TransportClient::new_direct(
-                &config.state_dir.join("data"),
-                config.proxy.as_deref(),
-                config.timeout,
-            )?
-        };
-
-        #[cfg(not(unix))]
-        let client = TransportClient::new_direct(
-            &config.state_dir.join("data"),
-            config.proxy.as_deref(),
-            config.timeout,
-        )?;
 
         let cef = CefRenderer::new(
             config.state_dir.clone(),
@@ -431,13 +477,13 @@ impl RuntimeContext {
 
         Ok(Self {
             config,
-            client,
+            client: Mutex::new(None),
             cef,
             rules,
             site_cache,
             page_cache,
             robots,
-            robots_client: None,
+            robots_client: Mutex::new(None),
             auth_session: None,
             http_client: Mutex::new(None),
             http1_client: Mutex::new(None),

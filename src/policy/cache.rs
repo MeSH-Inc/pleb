@@ -22,7 +22,7 @@ pub struct SiteCacheEntry {
 
 pub struct SiteCache {
     path: Option<PathBuf>,
-    entries: Mutex<HashMap<String, SiteCacheEntry>>,
+    entries: Mutex<Option<HashMap<String, SiteCacheEntry>>>,
 }
 
 impl SiteCache {
@@ -31,31 +31,42 @@ impl SiteCache {
     pub fn disabled() -> Self {
         Self {
             path: None,
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(Some(HashMap::new())),
         }
     }
 
+    /// Defers reading `site-cache.json` until the first cache lookup or write so
+    /// commands that never consult host strategies perform zero cache disk I/O.
     pub fn load(path: PathBuf) -> Self {
-        let mut entries = match read_cache_map(&path) {
-            Ok(map) => map,
-            Err(CacheReadError::Corrupt(err)) => {
-                tracing::warn!(
-                    "site cache {} contains corrupted JSON, starting empty: {}",
-                    path.display(),
-                    err
-                );
-                HashMap::new()
-            }
-            Err(CacheReadError::Io(err)) => {
-                tracing::warn!("failed to read site cache {}: {}", path.display(), err);
-                HashMap::new()
-            }
-        };
-        bound_hosts(&mut entries);
         Self {
             path: Some(path),
-            entries: Mutex::new(entries),
+            entries: Mutex::new(None),
         }
+    }
+
+    fn ensure_loaded<'a>(
+        path: &Path,
+        slot: &'a mut Option<HashMap<String, SiteCacheEntry>>,
+    ) -> &'a mut HashMap<String, SiteCacheEntry> {
+        slot.get_or_insert_with(|| {
+            let mut entries = match read_cache_map(path) {
+                Ok(map) => map,
+                Err(CacheReadError::Corrupt(err)) => {
+                    tracing::warn!(
+                        "site cache {} contains corrupted JSON, starting empty: {}",
+                        path.display(),
+                        err
+                    );
+                    HashMap::new()
+                }
+                Err(CacheReadError::Io(err)) => {
+                    tracing::warn!("failed to read site cache {}: {}", path.display(), err);
+                    HashMap::new()
+                }
+            };
+            bound_hosts(&mut entries);
+            entries
+        })
     }
 
     pub fn get(&self, host: &str) -> Option<SiteCacheEntry> {
@@ -63,11 +74,12 @@ impl SiteCache {
     }
 
     pub fn get_at(&self, host: &str, now_secs: u64) -> Option<SiteCacheEntry> {
-        self.path.as_ref()?;
-        let guard = self.entries.lock().ok()?;
-        let entry = guard
+        let path = self.path.as_ref()?;
+        let mut guard = self.entries.lock().ok()?;
+        let entries = Self::ensure_loaded(path, &mut guard);
+        let entry = entries
             .get(host)
-            .or_else(|| parent_domain(host).and_then(|p| guard.get(p)))?;
+            .or_else(|| parent_domain(host).and_then(|p| entries.get(p)))?;
         if is_expired(entry, now_secs) {
             None
         } else {
@@ -86,14 +98,16 @@ impl SiteCache {
         // Avoid lock/read/fsync churn on repeated fetches to the same host when
         // the cached strategy is unchanged and freshly persisted on disk.
         if let Ok(mut guard) = self.entries.lock() {
-            if let Some(existing) = guard.get_mut(host) {
-                if existing.strategy == strategy
-                    && now_secs.saturating_sub(existing.updated_at_epoch_secs)
-                        < DISK_REFRESH_INTERVAL_SECS
-                {
-                    existing.successes = existing.successes.saturating_add(1);
-                    existing.avg_time_ms = (existing.avg_time_ms * 3 + time_ms) / 4;
-                    return;
+            if let Some(entries) = guard.as_mut() {
+                if let Some(existing) = entries.get_mut(host) {
+                    if existing.strategy == strategy
+                        && now_secs.saturating_sub(existing.updated_at_epoch_secs)
+                            < DISK_REFRESH_INTERVAL_SECS
+                    {
+                        existing.successes = existing.successes.saturating_add(1);
+                        existing.avg_time_ms = (existing.avg_time_ms * 3 + time_ms) / 4;
+                        return;
+                    }
                 }
             }
         }
@@ -147,7 +161,7 @@ impl SiteCache {
         }
 
         if let Ok(mut guard) = self.entries.lock() {
-            *guard = merged;
+            *guard = Some(merged);
         }
         drop(lock_file);
     }
@@ -158,7 +172,7 @@ impl SiteCache {
         };
         let lock_file = acquire_cache_lock(path)?;
         if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
+            *guard = Some(HashMap::new());
         }
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -260,8 +274,9 @@ mod tests {
         cache.record_at("new.example", "reqwest", 1, 4);
         cache.record_at("newer.example", "reqwest", 1, 5);
         let guard = cache.entries.lock().unwrap();
+        let mem = guard.as_ref().unwrap();
         let persisted = read_cache_map(&path).ok().unwrap();
-        for entries in [&*guard, &persisted] {
+        for entries in [mem, &persisted] {
             assert_eq!(entries.len(), MAX_SITE_CACHE_HOSTS);
             assert!(!entries.contains_key("site-001.example"));
             assert!(!entries.contains_key("site-000.example"));
