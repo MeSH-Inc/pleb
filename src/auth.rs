@@ -631,11 +631,16 @@ fn keychain_set_vault_key(key: &[u8]) -> Result<ZeroizingBytes> {
         .spawn()
         .map_err(|err| anyhow::anyhow!("failed to spawn /usr/bin/security: {err}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&cmd_buf.0)?;
-        stdin.flush()?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&cmd_buf.0).and_then(|()| stdin.flush())
+    } else {
+        Ok(())
+    };
     drop(cmd_buf);
+    if let Err(err) = write_res {
+        let _ = child.wait();
+        return Err(err.into());
+    }
 
     let output = child.wait_with_output()?;
     if output.status.success() {

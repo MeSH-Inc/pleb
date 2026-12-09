@@ -1037,3 +1037,79 @@ fn is_safe_subresource_url_rejects_userinfo_credentials() {
     ));
     assert!(pleb::policy::is_safe_subresource_url(&parent, &clean));
 }
+
+#[test]
+fn page_cache_honors_expires_zero_and_past_date_without_date_header() {
+    use pleb::fetch::ContentOutcome;
+    use pleb::policy::page_cache::evaluate_admission_expiry;
+    use pleb::transport::HttpCacheEvidence;
+
+    let now = 1_750_000_000u64;
+    let ev_zero = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        expires: Some("0".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_admission_expiry(
+            &ev_zero,
+            200,
+            ContentOutcome::Complete,
+            128,
+            None,
+            None,
+            now
+        ),
+        None
+    );
+
+    let ev_past = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        expires: Some("Thu, 01 Jan 1970 00:00:00 GMT".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_admission_expiry(
+            &ev_past,
+            200,
+            ContentOutcome::Complete,
+            128,
+            None,
+            None,
+            now
+        ),
+        None
+    );
+
+    // With ETag validator, Expires: 0 without Date admits immediately-stale (expires_at == now).
+    assert_eq!(
+        evaluate_admission_expiry(
+            &ev_zero,
+            200,
+            ContentOutcome::Complete,
+            128,
+            Some("\"v1\""),
+            None,
+            now
+        ),
+        Some(now)
+    );
+
+    // Future Expires without Date falls back to local receipt clock (now).
+    let ev_future = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        expires: Some("Wed, 21 Oct 2026 07:28:00 GMT".to_string()),
+        ..Default::default()
+    };
+    let future_exp = evaluate_admission_expiry(
+        &ev_future,
+        200,
+        ContentOutcome::Complete,
+        128,
+        None,
+        None,
+        now,
+    )
+    .expect("future Expires without Date must still compute bounded TTL");
+    assert!(future_exp > now);
+}

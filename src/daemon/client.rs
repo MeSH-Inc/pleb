@@ -182,7 +182,7 @@ pub async fn daemon_http_get_with_request_options(
             body,
         })
     } else {
-        Err(map_daemon_error(&hdr, "daemon HTTP request failed"))
+        Err(map_daemon_error(&hdr, "daemon HTTP request failed", false))
     }
 }
 
@@ -274,11 +274,11 @@ pub async fn daemon_cef_render_with_executable(
             capture_meta,
         })
     } else {
-        Err(map_daemon_error(&hdr, "daemon CEF render failed"))
+        Err(map_daemon_error(&hdr, "daemon CEF render failed", true))
     }
 }
 
-fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str) -> anyhow::Error {
+fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool) -> anyhow::Error {
     let msg = hdr.error.as_deref().unwrap_or(default_msg).to_string();
     if let Some(startup_failure) = hdr.cef_startup_failure {
         return match startup_failure {
@@ -291,8 +291,10 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str) -> anyhow::Er
         };
     }
     match hdr.error_kind {
-        Some(TransportErrorKind::Timeout) => anyhow::Error::new(CefTimeoutError(msg)),
-        Some(TransportErrorKind::ProtocolMismatch) => anyhow::Error::new(CefProtocolError(msg)),
+        Some(TransportErrorKind::Timeout) if is_cef => anyhow::Error::new(CefTimeoutError(msg)),
+        Some(TransportErrorKind::ProtocolMismatch) if is_cef => {
+            anyhow::Error::new(CefProtocolError(msg))
+        }
         Some(TransportErrorKind::ResponseTooLarge) => anyhow::Error::new(ResponseTooLargeError {
             limit_bytes: hdr.limit_bytes.unwrap_or(0),
         }),
@@ -527,7 +529,7 @@ mod challenge_tests {
         };
         let frame = serde_json::to_vec(&DaemonResponseHeader::challenge(&challenge)).unwrap();
         let header = serde_json::from_slice(&frame).unwrap();
-        let error = map_daemon_error(&header, "daemon HTTP request failed");
+        let error = map_daemon_error(&header, "daemon HTTP request failed", false);
         let decoded = error.downcast_ref::<ChallengeTransportError>().unwrap();
         assert_eq!(decoded.url, challenge.url);
         assert_eq!(decoded.status, challenge.status);

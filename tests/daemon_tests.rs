@@ -488,9 +488,15 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
         (TransportErrorKind::ResponseTooLarge, Some(4096), false),
     ];
 
+    let cef_cases = vec![
+        (TransportErrorKind::Timeout, None, false),
+        (TransportErrorKind::ProtocolMismatch, None, false),
+    ];
+
     let server_cases = cases.clone();
+    let server_cef_cases = cef_cases.clone();
     let server = tokio::spawn(async move {
-        for (kind, limit, retryable) in server_cases {
+        for (kind, limit, retryable) in server_cases.into_iter().chain(server_cef_cases) {
             let (stream, _) = listener.accept().await.unwrap();
             let (read_half, mut write_half) = stream.into_split();
             let mut reader = BufReader::new(read_half);
@@ -520,8 +526,6 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
         .unwrap_err();
 
         match kind {
-            TransportErrorKind::Timeout => assert!(err.is::<CefTimeoutError>()),
-            TransportErrorKind::ProtocolMismatch => assert!(err.is::<CefProtocolError>()),
             TransportErrorKind::ResponseTooLarge => {
                 let rtl = err
                     .downcast_ref::<ResponseTooLargeError>()
@@ -529,6 +533,10 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
                 assert_eq!(rtl.limit_bytes, limit.unwrap());
             }
             other => {
+                assert!(
+                    !err.is::<CefTimeoutError>() && !err.is::<CefProtocolError>(),
+                    "HTTP daemon errors must not be wrapped in CEF-specific error types: {err:?}"
+                );
                 let te = err
                     .downcast_ref::<TransportError>()
                     .expect("expected TransportError");
@@ -539,6 +547,27 @@ async fn daemon_round_trips_structured_transport_error_kinds() {
                     other == TransportErrorKind::Network && retryable
                 );
             }
+        }
+    }
+
+    for (kind, _, _) in cef_cases {
+        let err = pleb::daemon::client::daemon_cef_render_with_executable(
+            dir.path(),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            false,
+            "http://127.0.0.1/err",
+            &pleb::transport::cef::CefRenderOptions::default(),
+            Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        )
+        .await
+        .unwrap_err();
+
+        match kind {
+            TransportErrorKind::Timeout => assert!(err.is::<CefTimeoutError>()),
+            TransportErrorKind::ProtocolMismatch => assert!(err.is::<CefProtocolError>()),
+            other => panic!("unexpected CEF case {other:?}"),
         }
     }
 
@@ -1323,7 +1352,7 @@ for raw in sys.stdin:
             Duration::from_secs(30),
             false,
             "https://mock.example/slow",
-            &CefRenderOptions::default(),
+            &pleb::transport::cef::CefRenderOptions::default(),
         )
         .await
     });

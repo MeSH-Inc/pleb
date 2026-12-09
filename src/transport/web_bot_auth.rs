@@ -338,8 +338,19 @@ pub async fn execute_signed_get(
             subresource_dest: opts.subresource_dest,
             web_bot_auth: wba,
             disable_redirects: true,
+            if_none_match: if hop == 0 {
+                opts.if_none_match.clone()
+            } else {
+                None
+            },
+            if_modified_since: if hop == 0 {
+                opts.if_modified_since.clone()
+            } else {
+                None
+            },
             stateless_anonymous: opts.stateless_anonymous,
             public_only: opts.public_only,
+            force_http1: opts.force_http1,
             pdf_max_body_bytes: opts.pdf_max_body_bytes,
             ..Default::default()
         };

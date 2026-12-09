@@ -85,6 +85,11 @@ static int g_req_is_local = 0;
 static char g_req_host[256];
 static int g_blocked_redirect = 0;
 static char g_blocked_redirect_reason[256];
+static int g_allow_blank_reset = 0;
+static char g_last_loaded_url[4096];
+
+#define PLEB_MAX_HTML_BYTES (64u * 1024u * 1024u)
+#define PLEB_MAX_FINAL_URL_BYTES (16u * 1024u)
 
 static void pleb_clear_datasets(void) {
     pthread_mutex_lock(&g_dataset_mutex);
@@ -655,20 +660,24 @@ static int pleb_url_allowed_for_active_render(
 
     int has_active = 0;
     int req_is_local = 0;
+    int allow_blank_reset = 0;
     char req_host[256];
     req_host[0] = '\0';
     pthread_mutex_lock(&g_nav_policy_mutex);
     has_active = g_req_has_active;
     req_is_local = g_req_is_local;
+    allow_blank_reset = g_allow_blank_reset;
     snprintf(req_host, sizeof(req_host), "%s", g_req_host);
     pthread_mutex_unlock(&g_nav_policy_mutex);
 
-    if (!has_active) {
+    if (!has_active || allow_blank_reset) {
         if (pleb_streq_ascii_ci(url, "about:blank")) return 1;
-        if (reason_out && reason_cap > 0) {
-            snprintf(reason_out, reason_cap, "blocked CEF navigation outside active request");
+        if (!has_active) {
+            if (reason_out && reason_cap > 0) {
+                snprintf(reason_out, reason_cap, "blocked CEF navigation outside active request");
+            }
+            return 0;
         }
-        return 0;
     }
 
     if (!is_main_frame &&
@@ -1547,6 +1556,16 @@ static char* pleb_build_combined_meta_json(size_t* out_len) {
     return sb.data;
 }
 
+static int pleb_same_document_hash_transition(const char* prev_url, const char* next_url) {
+    if (!prev_url || !prev_url[0] || !next_url || !next_url[0]) return 0;
+    const char* prev_hash = strchr(prev_url, '#');
+    const char* next_hash = strchr(next_url, '#');
+    if (!prev_hash && !next_hash) return 0;
+    size_t prev_base_len = prev_hash ? (size_t)(prev_hash - prev_url) : strlen(prev_url);
+    size_t next_base_len = next_hash ? (size_t)(next_hash - next_url) : strlen(next_url);
+    return prev_base_len == next_base_len && memcmp(prev_url, next_url, prev_base_len) == 0;
+}
+
 static void render_url_v6(const PlebRenderRequest* req) {
     pleb_init_markers();
 
@@ -1583,6 +1602,27 @@ static void render_url_v6(const PlebRenderRequest* req) {
     if (!frame) {
         pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, "main frame unavailable", "network");
         return;
+    }
+
+    if (pleb_same_document_hash_transition(g_last_loaded_url, req->url)) {
+        pthread_mutex_lock(&g_nav_policy_mutex);
+        g_allow_blank_reset = 1;
+        pthread_mutex_unlock(&g_nav_policy_mutex);
+        cef_string_t blank_url = {};
+        cef_string_utf8_to_utf16("about:blank", 11, &blank_url);
+        frame->load_url(frame, &blank_url);
+        cef_string_clear(&blank_url);
+        for (int i = 0; i < 40 && !g_load_done; i++) {
+            cef_do_message_loop_work();
+            usleep(10000);
+        }
+        pthread_mutex_lock(&g_nav_policy_mutex);
+        g_allow_blank_reset = 0;
+        pthread_mutex_unlock(&g_nav_policy_mutex);
+        g_load_done = 0;
+        g_source_done = 0;
+        g_committed_main_frame = 0;
+        g_load_error = 0;
     }
 
     cef_string_t cef_url = {};
@@ -1695,7 +1735,7 @@ static void render_url_v6(const PlebRenderRequest* req) {
         snprintf(err_msg, sizeof(err_msg),
                  "render process terminated (status=%d, error_code=%d)",
                  g_render_termination_status, g_render_termination_error);
-        pleb_write_response(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error");
+        pleb_write_response_ext(stdout, 0, req->url, NULL, 0, NULL, 0, err_msg, "load_error", 1);
         return;
     }
 
@@ -1738,6 +1778,25 @@ static void render_url_v6(const PlebRenderRequest* req) {
 
     char* final_url = saved_final_url ? saved_final_url : copy_main_frame_url();
     const char* out_url = (final_url && final_url[0]) ? final_url : req->url;
+    if (strlen(out_url) > PLEB_MAX_FINAL_URL_BYTES) {
+        out_url = req->url;
+    }
+    snprintf(g_last_loaded_url, sizeof(g_last_loaded_url), "%s", out_url);
+    if (g_html_len > PLEB_MAX_HTML_BYTES) {
+        free(final_url);
+        pleb_write_response(
+            stdout,
+            g_status_code,
+            req->url,
+            NULL,
+            0,
+            NULL,
+            0,
+            "rendered HTML exceeded 64 MiB limit",
+            "response_too_large"
+        );
+        return;
+    }
     size_t meta_len = 0;
     char* meta_json = pleb_build_combined_meta_json(&meta_len);
     pleb_write_response(stdout, g_status_code, out_url, g_html, g_html_len, meta_json, meta_len, NULL, NULL);
@@ -1975,6 +2034,11 @@ static void pleb_run_request_loop(void) {
 
         render_url_v6(&req);
         pleb_render_request_free(&req);
+        if (g_render_process_terminated) {
+            // Exit immediately after reporting a render-process crash so the caller
+            // spawns a fresh, sandbox-verified browser process instead of reusing a poisoned slot.
+            break;
+        }
     }
 
     free(g_html);

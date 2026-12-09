@@ -58,10 +58,9 @@ impl RobotsCache {
         };
 
         let mut matcher = DefaultMatcher::default();
-        if !matcher.one_agent_allowed_by_robots(&robots_body, "pleb", url) {
-            return false;
-        }
-        matcher.one_agent_allowed_by_robots(&robots_body, "*", url)
+        // RFC 9309 §2.2.1: robotstxt's one_agent_allowed_by_robots evaluates the most specific
+        // matching `pleb` group and falls back to `*` only when no `pleb` group exists.
+        matcher.one_agent_allowed_by_robots(&robots_body, "pleb", url)
     }
 
     /// Extract `Sitemap:` directive URLs (case-insensitive) from the origin's cached `robots.txt`.
@@ -119,24 +118,23 @@ impl RobotsCache {
             return Some(cached);
         }
 
+        // RFC 9309 §2.5 recommends parsing at least the first 500 KiB; cap at 512 KiB
+        // so long-lived servers bound per-host robots.txt RAM usage.
+        const MAX_ROBOTS_BYTES: usize = 512 * 1024;
         let robots_url = format!("{}/robots.txt", origin);
-        let resp = if public_only {
-            let opts = crate::transport::RequestHeaderOptions {
-                public_only: true,
-                ..Default::default()
-            };
-            client
-                .get_with_request_options(
-                    &robots_url,
-                    client.default_timeout(),
-                    crate::transport::DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
-                    &opts,
-                )
-                .await
-                .ok()?
-        } else {
-            client.get(&robots_url).await.ok()?
+        let opts = crate::transport::RequestHeaderOptions {
+            public_only,
+            ..Default::default()
         };
+        let resp = client
+            .get_with_request_options(
+                &robots_url,
+                client.default_timeout(),
+                MAX_ROBOTS_BYTES,
+                &opts,
+            )
+            .await
+            .ok()?;
         let robots_body = match resp.status {
             200 => resp.text(),
             404 | 410 => String::new(),
@@ -307,5 +305,19 @@ mod cache_tests {
         );
         assert_eq!(cache.len(), MAX_HOSTS);
         assert_eq!(cache[retained].body, "updated");
+    }
+
+    #[test]
+    fn rfc9309_pleb_group_overrides_wildcard_disallow() {
+        let robots = "User-agent: *\nDisallow: /\n\nUser-agent: pleb\nAllow: /\n";
+        let mut matcher = DefaultMatcher::default();
+        assert!(matcher.one_agent_allowed_by_robots(robots, "pleb", "https://example.com/docs"));
+
+        let fallback_disallow = "User-agent: *\nDisallow: /private\n";
+        assert!(!matcher.one_agent_allowed_by_robots(
+            fallback_disallow,
+            "pleb",
+            "https://example.com/private/page"
+        ));
     }
 }

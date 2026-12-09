@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
 
 use super::protocol::{
@@ -78,7 +78,7 @@ impl Drop for SlotLease {
 
 struct ProxySlot {
     client: Arc<TransportClient>,
-    cef: Arc<AsyncMutex<CefRenderer>>,
+    cef: Arc<CefRenderer>,
     in_flight: Arc<AtomicUsize>,
     last_used: Mutex<Instant>,
 }
@@ -86,10 +86,28 @@ struct ProxySlot {
 #[derive(Default)]
 struct SlotPool {
     slots: Mutex<HashMap<String, Arc<ProxySlot>>>,
+    /// Serializes slot construction/eviction asynchronously so two concurrent requests
+    /// never start duplicate Cronet engines on the same `storage_path` directory.
+    init_lock: tokio::sync::Mutex<()>,
 }
 
 impl SlotPool {
-    fn acquire(
+    fn try_get_existing(&self, key: &str) -> Result<Option<(Arc<ProxySlot>, SlotLease)>> {
+        let guard = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("daemon slot pool lock poisoned"))?;
+        if let Some(slot) = guard.get(key) {
+            if let Ok(mut ts) = slot.last_used.lock() {
+                *ts = Instant::now();
+            }
+            let lease = SlotLease::acquire(&slot.in_flight);
+            return Ok(Some((Arc::clone(slot), lease)));
+        }
+        Ok(None)
+    }
+
+    async fn acquire(
         &self,
         state_dir: &Path,
         proxy: Option<&str>,
@@ -99,21 +117,20 @@ impl SlotPool {
         let normalized_proxy = proxy.map(str::trim).filter(|s| !s.is_empty());
         let key = storage_key(normalized_proxy);
 
-        let evicted = {
+        if let Some(found) = self.try_get_existing(&key)? {
+            return Ok(found);
+        }
+
+        let _init_guard = self.init_lock.lock().await;
+        if let Some(found) = self.try_get_existing(&key)? {
+            return Ok(found);
+        }
+
+        let evicted_slot = {
             let mut guard = self
                 .slots
                 .lock()
                 .map_err(|_| anyhow::anyhow!("daemon slot pool lock poisoned"))?;
-
-            if let Some(slot) = guard.get(&key) {
-                if let Ok(mut ts) = slot.last_used.lock() {
-                    *ts = Instant::now();
-                }
-                let lease = SlotLease::acquire(&slot.in_flight);
-                return Ok((Arc::clone(slot), lease));
-            }
-
-            let mut evicted_slot = None;
             if guard.len() >= MAX_PROXY_SLOTS {
                 let lru_key = guard
                     .iter()
@@ -132,38 +149,50 @@ impl SlotPool {
                         MAX_PROXY_SLOTS
                     );
                 };
-                evicted_slot = guard.remove(&evict_key);
+                guard.remove(&evict_key)
+            } else {
+                None
             }
+        };
 
-            let data_dir = state_dir.join("data").join(&key);
+        if let Some(discarded) = evicted_slot {
+            let _ = tokio::task::spawn_blocking(move || drop(discarded)).await;
+        }
+
+        let data_dir = state_dir.join("data").join(&key);
+        let cef_cache_dir = state_dir.join("cef-cache").join(&key);
+        let proxy_owned = normalized_proxy.map(str::to_string);
+        let state_dir_owned = state_dir.to_path_buf();
+        let new_slot = tokio::task::spawn_blocking(move || -> Result<Arc<ProxySlot>> {
             ensure_private_dir(&data_dir)?;
-            let cef_cache_dir = state_dir.join("cef-cache").join(&key);
             let client = Arc::new(TransportClient::new_direct(
                 &data_dir,
-                normalized_proxy,
+                proxy_owned.as_deref(),
                 default_timeout,
             )?);
-            let cef = Arc::new(AsyncMutex::new(
-                CefRenderer::new_direct(
-                    state_dir.to_path_buf(),
-                    normalized_proxy.map(str::to_string),
-                    verbose,
-                )
-                .with_cache_dir(cef_cache_dir),
-            ));
-            let slot = Arc::new(ProxySlot {
+            let cef = Arc::new(
+                CefRenderer::new_direct(state_dir_owned, proxy_owned, verbose)
+                    .with_cache_dir(cef_cache_dir),
+            );
+            Ok(Arc::new(ProxySlot {
                 client,
                 cef,
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 last_used: Mutex::new(Instant::now()),
-            });
-            let lease = SlotLease::acquire(&slot.in_flight);
-            guard.insert(key, Arc::clone(&slot));
-            (slot, lease, evicted_slot)
-        };
+            }))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to construct daemon transport slot: {err}"))??;
 
-        drop(evicted.2);
-        Ok((evicted.0, evicted.1))
+        let lease = SlotLease::acquire(&new_slot.in_flight);
+        {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| anyhow::anyhow!("daemon slot pool lock poisoned"))?;
+            guard.insert(key, Arc::clone(&new_slot));
+        }
+        Ok((new_slot, lease))
     }
 
     fn stats(&self) -> (usize, usize) {
@@ -173,11 +202,7 @@ impl SlotPool {
         let cronet_slots = guard.len();
         let cef_alive = guard
             .values()
-            .filter(|slot| {
-                slot.cef
-                    .try_lock()
-                    .is_ok_and(|renderer| renderer.has_live_process())
-            })
+            .filter(|slot| slot.cef.has_live_process())
             .count();
         (cronet_slots, cef_alive)
     }
@@ -457,7 +482,9 @@ async fn handle_connection(
             }
             let _active = ActiveRequestGuard::new(active_requests, idle_notify);
             let timeout = Duration::from_millis(timeout_ms.max(1));
-            let (slot, _lease) = match pool.acquire(&state_dir, proxy.as_deref(), timeout, verbose)
+            let (slot, _lease) = match pool
+                .acquire(&state_dir, proxy.as_deref(), timeout, verbose)
+                .await
             {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -547,7 +574,9 @@ async fn handle_connection(
             let timeout = Duration::from_millis(timeout_ms.max(1));
             let deadline = tokio::time::Instant::now() + timeout;
 
-            let (slot, _lease) = match pool.acquire(&state_dir, proxy.as_deref(), timeout, verbose)
+            let (slot, _lease) = match pool
+                .acquire(&state_dir, proxy.as_deref(), timeout, verbose)
+                .await
             {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -555,23 +584,6 @@ async fn handle_connection(
                     let _ = write_frame(&mut write_half, &hdr, &[]).await;
                     return Ok(());
                 }
-            };
-
-            let renderer_guard = tokio::select! {
-                biased;
-                _ = wait_for_client_disconnect(&mut reader) => {
-                    return Ok(());
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    let hdr = DaemonResponseHeader::err(
-                        format!("CEF render timed out waiting for browser slot after {:?}", timeout),
-                        Some(TransportErrorKind::Timeout),
-                        None,
-                    );
-                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
-                    return Ok(());
-                }
-                guard = slot.cef.lock() => guard,
             };
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -590,7 +602,7 @@ async fn handle_connection(
                 reveal,
                 scroll_steps,
             };
-            let render_fut = renderer_guard.render(&url, &opts, remaining);
+            let render_fut = slot.cef.render(&url, &opts, remaining);
             tokio::select! {
                 biased;
                 _ = wait_for_client_disconnect(&mut reader) => {
@@ -626,13 +638,19 @@ async fn handle_connection(
                         }
                         Err(err) => {
                             let startup_failure = cef_startup_failure_kind(&err);
+                            let limit_bytes = err
+                                .downcast_ref::<ResponseTooLargeError>()
+                                .map(|e| e.limit_bytes);
                             let kind = if startup_failure.is_some() {
                                 TransportErrorKind::LoadError
+                            } else if limit_bytes.is_some() {
+                                TransportErrorKind::ResponseTooLarge
                             } else {
                                 transport_error_kind(&err).unwrap_or(TransportErrorKind::Network)
                             };
-                            let hdr = DaemonResponseHeader::err(err.to_string(), Some(kind), None)
-                                .with_cef_startup_failure(startup_failure);
+                            let hdr =
+                                DaemonResponseHeader::err(err.to_string(), Some(kind), limit_bytes)
+                                    .with_cef_startup_failure(startup_failure);
                             let _ = write_frame(&mut write_half, &hdr, &[]).await;
                         }
                     }

@@ -522,15 +522,19 @@ pub fn evaluate_admission_expiry(
         0
     } else if let Some(max_age) = cc.max_age_secs {
         max_age
-    } else if let (Some(exp_raw), Some(date_raw)) =
-        (evidence.expires.as_deref(), evidence.date.as_deref())
-    {
-        match (
-            parse_http_date_unix(exp_raw),
-            parse_http_date_unix(date_raw),
-        ) {
-            (Some(exp), Some(date)) => exp.saturating_sub(date),
-            _ => 0,
+    } else if let Some(exp_raw) = evidence.expires.as_deref() {
+        // RFC 9111 §5.3: invalid/non-date Expires values (e.g. "0", "-1") are already expired.
+        // Fall back to local receipt clock when Date is absent.
+        match parse_http_date_unix(exp_raw) {
+            Some(exp) => {
+                let reference = evidence
+                    .date
+                    .as_deref()
+                    .and_then(parse_http_date_unix)
+                    .unwrap_or(now_unix);
+                exp.saturating_sub(reference)
+            }
+            None => 0,
         }
     } else {
         PAGE_CACHE_DEFAULT_TTL_SECS

@@ -817,7 +817,16 @@ unsafe extern "C" fn on_redirect_received(
         if let Some(target) = resolved {
             *lock_unpoisoned(&state.final_url) = target.into();
         }
-        ffi::Cronet_UrlRequest_FollowRedirect(request);
+        let follow_res = ffi::Cronet_UrlRequest_FollowRedirect(request);
+        if follow_res != ffi::RESULT_SUCCESS {
+            complete(
+                state,
+                Err(anyhow::anyhow!(
+                    "Cronet FollowRedirect failed: result={follow_res}"
+                )),
+            );
+            cancel_state_request(state);
+        }
     });
 }
 

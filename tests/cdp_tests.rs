@@ -327,8 +327,9 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
     assert!(!methods.contains(&"DOM.enable"));
     assert!(!methods.contains(&"Browser.close"));
     assert_eq!(
-        methods[..9],
+        methods[..10],
         [
+            "Target.createBrowserContext",
             "Target.createTarget",
             "Target.attachToTarget",
             "Page.enable",
@@ -340,6 +341,7 @@ async fn cdp_browser_mode_layout_off_domain_init_and_target_teardown() {
             "Kitesurf.getPageState",
         ]
     );
+    assert_eq!(guard.rpcs[0].params["disposeOnDetach"], json!(true));
     assert_eq!(methods.last().copied(), Some("Target.closeTarget"));
 
     let ps_rpc = guard

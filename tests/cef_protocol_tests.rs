@@ -1633,3 +1633,81 @@ async fn live_cef_renderer_blocks_imds_ssrf_redirect() {
         "expected RedirectBlocked for 127.0.0.1 -> 169.254.169.254 CEF redirect, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn cef_renderer_preserves_typed_size_protocol_errors_and_recycles_on_crash() {
+    let platform = if cfg!(target_os = "macos") {
+        "macos_seatbelt"
+    } else {
+        "linux_namespace_seccomp"
+    };
+    let ready = format!(
+        r#"{{"ready":true,"protocol":"v6-meta","sandbox_capability":"sandbox-v1","renderer_sandbox":{{"verified":true,"platform":"{}","detail":"mock"}}}}"#,
+        platform
+    );
+
+    // 1. Oversized html_bytes returns typed ResponseTooLargeError (not untyped Network error).
+    let dir_big = state_dir_with_cef();
+    let bin_big = dir_big.path().join("cef/pleb-renderer");
+    let big_hdr = r#"{"status_code":200,"final_url":"https://example.com/big","html_bytes":134217728,"meta_bytes":0,"error":null,"error_kind":null}"#;
+    write_executable(
+        &bin_big,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\nprintf '%s\\n' '{}'\nIFS= read -r _line\nprintf '%s\\n' '{}'\n",
+            ready, big_hdr
+        ),
+    );
+    let r_big = CefRenderer::new_direct(dir_big.path().to_path_buf(), None, false);
+    let err_big = r_big
+        .render(
+            "https://example.com/big",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err_big),
+        Some(TransportErrorKind::ResponseTooLarge),
+        "expected ResponseTooLarge, got {err_big:?}"
+    );
+
+    // 2. Render-process termination (renderer_terminated=true) drops the child so the next render spawns fresh.
+    let dir_crash = state_dir_with_cef();
+    let bin_crash = dir_crash.path().join("cef/pleb-renderer");
+    let launch_log = dir_crash.path().join("launches.log");
+    let crash_hdr = r#"{"status_code":0,"final_url":"https://example.com/crash","html_bytes":0,"meta_bytes":0,"error":"render process terminated (status=3, error_code=11)","error_kind":"load_error","renderer_terminated":true}"#;
+    write_executable(
+        &bin_crash,
+        &format!(
+            "#!/bin/sh\n# PLEB_RENDERER_PROTOCOL=v6-meta\n# PLEB_RENDERER_SANDBOX=sandbox-v1\necho launch >> {:?}\nprintf '%s\\n' '{}'\nwhile IFS= read -r _line; do\n  printf '%s\\n' '{}'\ndone\n",
+            launch_log, ready, crash_hdr
+        ),
+    );
+    let r_crash = CefRenderer::new_direct(dir_crash.path().to_path_buf(), None, false);
+    let _ = r_crash
+        .render(
+            "https://example.com/crash",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !r_crash.has_live_process(),
+        "crashed renderer must be evicted immediately"
+    );
+    let _ = r_crash
+        .render(
+            "https://example.com/crash",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fs::read_to_string(&launch_log).unwrap(),
+        "launch\nlaunch\n",
+        "crashed renderer must not be reused across renders"
+    );
+}

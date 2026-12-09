@@ -500,6 +500,40 @@ __attribute__((unused)) static void pleb_write_ready(FILE* out, int ok, const ch
     );
 }
 
+static void pleb_write_response_ext(
+    FILE* out,
+    int status_code,
+    const char* final_url,
+    const char* html,
+    size_t html_len,
+    const char* meta_json,
+    size_t meta_len,
+    const char* error,
+    const char* error_kind,
+    int renderer_terminated
+) {
+    int has_err = (error && error[0]) ? 1 : 0;
+    fprintf(out, "{\"status_code\":%d,\"final_url\":", status_code);
+    pleb_write_json_escaped(out, final_url ? final_url : "");
+    fprintf(out, ",\"html_bytes\":%zu,\"meta_bytes\":%zu,\"error\":",
+            has_err ? (size_t)0 : html_len,
+            (has_err || !meta_json) ? (size_t)0 : meta_len);
+    pleb_write_json_escaped(out, has_err ? error : NULL);
+    fputs(",\"error_kind\":", out);
+    pleb_write_json_escaped(out, (error_kind && error_kind[0]) ? error_kind : NULL);
+    if (renderer_terminated) {
+        fputs(",\"renderer_terminated\":true", out);
+    }
+    fputs("}\n", out);
+    if (!has_err && html && html_len > 0) {
+        fwrite(html, 1, html_len, out);
+    }
+    if (!has_err && meta_json && meta_len > 0) {
+        fwrite(meta_json, 1, meta_len, out);
+    }
+    fflush(out);
+}
+
 static void pleb_write_response(
     FILE* out,
     int status_code,
@@ -511,23 +545,18 @@ static void pleb_write_response(
     const char* error,
     const char* error_kind
 ) {
-    int has_err = (error && error[0]) ? 1 : 0;
-    fprintf(out, "{\"status_code\":%d,\"final_url\":", status_code);
-    pleb_write_json_escaped(out, final_url ? final_url : "");
-    fprintf(out, ",\"html_bytes\":%zu,\"meta_bytes\":%zu,\"error\":",
-            has_err ? (size_t)0 : html_len,
-            (has_err || !meta_json) ? (size_t)0 : meta_len);
-    pleb_write_json_escaped(out, has_err ? error : NULL);
-    fputs(",\"error_kind\":", out);
-    pleb_write_json_escaped(out, (error_kind && error_kind[0]) ? error_kind : NULL);
-    fputs("}\n", out);
-    if (!has_err && html && html_len > 0) {
-        fwrite(html, 1, html_len, out);
-    }
-    if (!has_err && meta_json && meta_len > 0) {
-        fwrite(meta_json, 1, meta_len, out);
-    }
-    fflush(out);
+    pleb_write_response_ext(
+        out,
+        status_code,
+        final_url,
+        html,
+        html_len,
+        meta_json,
+        meta_len,
+        error,
+        error_kind,
+        0
+    );
 }
 
 static void pleb_clamp_timeouts(

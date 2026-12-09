@@ -790,11 +790,7 @@ impl PinnedCookieJar {
         let mut total_storage_bytes = 0usize;
 
         for raw_origin in parsed.origins {
-            let parsed_url = match Url::parse(&raw_origin.origin) {
-                Ok(u) => u,
-                Err(_) => continue,
-            };
-            let canonical_origin = match pin.validate_target_url(&parsed_url) {
+            let canonical_origin = match pin.validate_target_url_str(&raw_origin.origin) {
                 Ok(origin) => origin,
                 Err(_) => continue,
             };
@@ -2237,5 +2233,28 @@ mod tests {
         );
         assert!(!dbg_all.contains("SUPER_SECRET_SENTINEL_999"));
         assert!(!dbg_all.contains("LOCAL_STORAGE_SECRET_888"));
+    }
+
+    #[test]
+    fn import_preserves_explicit_localhost_port_80_local_storage_origin() {
+        let json = serde_json::json!({
+            "cookies": [],
+            "origins": [{
+                "origin": "http://localhost:80",
+                "localStorage": [{ "name": "theme", "value": "dark" }]
+            }]
+        });
+        let pin = CookieDomainPin::parse("localhost").unwrap();
+        let jar =
+            PinnedCookieJar::from_json_bytes_at(&serde_json::to_vec(&json).unwrap(), pin, NOW)
+                .unwrap();
+        let origin =
+            CanonicalOrigin::from_url(&Url::parse("http://localhost:80").unwrap()).unwrap();
+        let entries = jar
+            .local_storage_for(&origin)
+            .expect("expected localhost:80 localStorage");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "theme");
+        assert_eq!(entries[0].value.as_str(), "dark");
     }
 }

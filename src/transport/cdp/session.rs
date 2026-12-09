@@ -1329,12 +1329,23 @@ impl CdpSession {
             self.session_id = Some(attached.session_id);
             let _ = auth;
         } else if !self.is_page_endpoint {
-            let created: CreateTargetReply = self
-                .call_required(
-                    "Target.createTarget",
-                    serde_json::json!({ "url": "about:blank" }),
+            let mut create_params = serde_json::json!({ "url": "about:blank" });
+            if let Ok(RpcCallOutcome::Ok(ctx)) = self
+                .call_typed::<_, CreateBrowserContextReply>(
+                    "Target.createBrowserContext",
+                    serde_json::json!({ "disposeOnDetach": true }),
                     false,
                 )
+                .await
+            {
+                if !ctx.browser_context_id.is_empty() {
+                    create_params["browserContextId"] =
+                        serde_json::Value::String(ctx.browser_context_id.clone());
+                    self.created_browser_context_id = Some(ctx.browser_context_id);
+                }
+            }
+            let created: CreateTargetReply = self
+                .call_required("Target.createTarget", create_params, false)
                 .await?;
             self.created_target_id = Some(created.target_id.clone());
             self.owns_target = true;

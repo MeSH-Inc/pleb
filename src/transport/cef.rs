@@ -17,6 +17,7 @@ pub const EXPECTED_SANDBOX_CAPABILITY: &str = "sandbox-v1";
 const PROTOCOL_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_PROTOCOL=";
 const SANDBOX_MARKER_PREFIX: &[u8] = b"PLEB_RENDERER_SANDBOX=";
 const MAX_READY_LINE_BYTES: usize = 64 * 1024;
+const MAX_RENDER_HEADER_LINE_BYTES: usize = 64 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 64 * 1024;
 const MAX_HTML_BYTES: usize = 64 * 1024 * 1024;
 
@@ -195,6 +196,8 @@ struct RendererResponseHeader {
     error: Option<String>,
     #[serde(default)]
     error_kind: Option<crate::transport::TransportErrorKind>,
+    #[serde(default)]
+    renderer_terminated: bool,
 }
 
 struct DaemonProcess {
@@ -204,13 +207,27 @@ struct DaemonProcess {
     stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
+fn kill_child_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: child was spawned in its own process group (`process_group(0)`).
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 struct KillOnDrop(Option<Child>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child_process_group(&mut child);
         }
     }
 }
@@ -418,21 +435,33 @@ impl CefRenderer {
 
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok((stdin, stdout, Ok(page_res)))) => {
-                let child = kill_guard.0.take().expect("child still owned");
-                *guard = Some(DaemonProcess {
-                    child,
-                    stdin,
-                    stdout,
-                    stderr_tail,
-                });
+                let child_exited = kill_guard
+                    .0
+                    .as_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+                    .is_some();
+                if child_exited {
+                    drop(kill_guard);
+                } else {
+                    let child = kill_guard.0.take().expect("child still owned");
+                    *guard = Some(DaemonProcess {
+                        child,
+                        stdin,
+                        stdout,
+                        stderr_tail,
+                    });
+                }
                 page_res
             }
             Ok(Ok((_, _, Err(e)))) => {
                 drop(kill_guard);
-                Err(anyhow::anyhow!(append_stderr_tail(
-                    e.to_string(),
-                    &stderr_tail
-                )))
+                match renderer_stderr_tail(&stderr_tail) {
+                    Some(stderr) => {
+                        let message = format!("{e}\nRenderer stderr:\n{stderr}");
+                        Err(e.context(message))
+                    }
+                    None => Err(e),
+                }
             }
             Ok(Err(_)) => {
                 drop(kill_guard);
@@ -498,6 +527,11 @@ impl CefRenderer {
             &renderer_path
         };
         let mut cmd = Command::new(launch_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         crate::auth::scrub_sensitive_env(&mut cmd);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -655,8 +689,7 @@ impl Drop for CefRenderer {
                     _ => break,
                 }
             }
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
+            kill_child_process_group(&mut proc.child);
         }
     }
 }
@@ -671,6 +704,16 @@ fn reap_child_status(kill_guard: &mut KillOnDrop) -> Option<String> {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        // SAFETY: child was spawned in its own process group (`process_group(0)`).
+                        unsafe {
+                            let _ = libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
                 let _ = child.kill();
                 break child.wait().ok();
             }
@@ -692,6 +735,7 @@ fn reap_child_status(kill_guard: &mut KillOnDrop) -> Option<String> {
 fn read_bounded_sync_line(
     reader: &mut BufReader<ChildStdout>,
     max_bytes: usize,
+    label: &str,
 ) -> Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -705,7 +749,7 @@ fn read_bounded_sync_line(
         if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
             if buf.len() + nl_pos > max_bytes {
                 return Err(anyhow::Error::new(CefProtocolError(format!(
-                    "pleb-renderer ready banner exceeded {max_bytes} byte limit"
+                    "pleb-renderer {label} exceeded {max_bytes} byte limit"
                 ))));
             }
             buf.extend_from_slice(&chunk[..nl_pos]);
@@ -714,7 +758,7 @@ fn read_bounded_sync_line(
         }
         if buf.len() + chunk.len() > max_bytes {
             return Err(anyhow::Error::new(CefProtocolError(format!(
-                "pleb-renderer ready banner exceeded {max_bytes} byte limit"
+                "pleb-renderer {label} exceeded {max_bytes} byte limit"
             ))));
         }
         buf.extend_from_slice(chunk);
@@ -726,13 +770,13 @@ fn read_bounded_sync_line(
     }
     String::from_utf8(buf).map(Some).map_err(|e| {
         anyhow::Error::new(CefProtocolError(format!(
-            "pleb-renderer ready banner was not valid UTF-8: {e}"
+            "pleb-renderer {label} was not valid UTF-8: {e}"
         )))
     })
 }
 
 fn read_ready_banner(stdout: &mut BufReader<ChildStdout>) -> Result<()> {
-    let Some(line) = read_bounded_sync_line(stdout, MAX_READY_LINE_BYTES)? else {
+    let Some(line) = read_bounded_sync_line(stdout, MAX_READY_LINE_BYTES, "ready banner")? else {
         return Err(anyhow::Error::new(ReadyEarlyEofError));
     };
     let trimmed = line.trim();
@@ -842,28 +886,33 @@ fn perform_render(
     writeln!(stdin, "{}", encoded)?;
     stdin.flush()?;
 
-    let mut header_line = String::new();
-    let n = stdout.read_line(&mut header_line)?;
-    if n == 0 {
+    let Some(header_line) =
+        read_bounded_sync_line(stdout, MAX_RENDER_HEADER_LINE_BYTES, "response header")?
+    else {
         bail!("pleb-renderer closed stdout without a response");
-    }
+    };
 
-    let header: RendererResponseHeader = serde_json::from_str(header_line.trim())
-        .map_err(|e| anyhow::anyhow!("bad CEF response header '{}': {}", header_line.trim(), e))?;
+    let header: RendererResponseHeader = serde_json::from_str(header_line.trim()).map_err(|e| {
+        anyhow::Error::new(CefProtocolError(format!(
+            "bad CEF response header '{}': {}",
+            header_line.trim(),
+            e
+        )))
+    })?;
 
     if header.html_bytes > MAX_HTML_BYTES {
-        bail!(
-            "pleb-renderer response exceeded {} byte limit ({} bytes)",
-            MAX_HTML_BYTES,
-            header.html_bytes
-        );
+        return Err(anyhow::Error::new(
+            crate::transport::ResponseTooLargeError {
+                limit_bytes: MAX_HTML_BYTES,
+            },
+        ));
     }
     if header.meta_bytes > MAX_TOTAL_REVEAL_META_BYTES {
-        bail!(
-            "pleb-renderer capture metadata exceeded {} byte limit ({} bytes)",
-            MAX_TOTAL_REVEAL_META_BYTES,
-            header.meta_bytes
-        );
+        return Err(anyhow::Error::new(
+            crate::transport::ResponseTooLargeError {
+                limit_bytes: MAX_TOTAL_REVEAL_META_BYTES,
+            },
+        ));
     }
 
     let mut html_buf = vec![0u8; header.html_bytes];
@@ -881,26 +930,36 @@ fn perform_render(
         let kind = header
             .error_kind
             .unwrap_or(crate::transport::TransportErrorKind::Network);
-        return Ok(Err(match kind {
+        let err = match kind {
             crate::transport::TransportErrorKind::Timeout => {
                 anyhow::Error::new(CefTimeoutError(formatted))
             }
             crate::transport::TransportErrorKind::ProtocolMismatch => {
                 anyhow::Error::new(CefProtocolError(formatted))
             }
+            crate::transport::TransportErrorKind::ResponseTooLarge => {
+                anyhow::Error::new(crate::transport::ResponseTooLargeError {
+                    limit_bytes: MAX_HTML_BYTES,
+                })
+            }
             other => anyhow::Error::new(crate::transport::TransportError::new(other, formatted)),
-        }));
+        };
+        return if header.renderer_terminated {
+            Err(err)
+        } else {
+            Ok(Err(err))
+        };
     }
 
     let mut capture_meta: BrowserCaptureMetadata = if meta_buf.is_empty() {
         BrowserCaptureMetadata::default()
     } else {
         serde_json::from_slice(&meta_buf).map_err(|e| {
-            anyhow::anyhow!(
+            anyhow::Error::new(CefProtocolError(format!(
                 "bad CEF capture metadata JSON ({} bytes): {}",
                 meta_buf.len(),
                 e
-            )
+            )))
         })?
     };
     capture_meta.enforce_bounds();
