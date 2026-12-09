@@ -50,6 +50,10 @@ Chromium Cronet embeds BoringSSL (ISC/OpenSSL/SSLeay permissive licenses) and st
 
 Direct and transitive Rust crates compiled into `pleb` are pinned in `Cargo.lock` and distributed under permissive licenses (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0).
 
-## 4. Optional Chromium Embedded Framework (CEF)
+## 4. Mozilla Public Suffix List (`data/public_suffix_list.txt.gz`)
+
+`pleb` embeds a compressed snapshot of the Mozilla Public Suffix List (https://publicsuffix.org/) for offline cookie domain and RFC 6265bis `SameSite` evaluation. The Public Suffix List is distributed under the Mozilla Public License, v. 2.0 (https://mozilla.org/MPL/2.0/).
+
+## 5. Optional Chromium Embedded Framework (CEF)
 
 Prebuilt `pleb` archives do NOT bundle CEF binaries. Users who opt into installing the local CEF `v6-meta` renderer via `share/pleb/scripts/install-cef-mac.sh` or `share/pleb/scripts/install-cef-linux.sh` download official CEF minimal distributions (BSD 3-Clause License, https://github.com/chromiumembedded/cef) directly from Spotify's CEF CDN.

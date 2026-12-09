@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod classify;
 pub mod page_cache;
+pub mod public_suffix;
 pub mod robots;
 pub mod rules;
 pub mod source;
