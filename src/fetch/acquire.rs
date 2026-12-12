@@ -11,6 +11,7 @@ use super::{
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
+use crate::policy::classify::classify_rendered_html;
 use crate::policy::page_cache::{
     now_unix_secs, CachedPageEntry, PublicCaptureRefusal, Refresh304Outcome,
 };
@@ -861,6 +862,13 @@ fn raw_representation(
 ) -> AcquiredRepresentation {
     let final_url = effective_url.to_string();
     let recipe = match candidate.kind {
+        RawSourceKind::StructuredData(format) => ProjectionRecipe::StructuredData {
+            content_type: Some(super::representation::data_content_type(
+                format,
+                content_type.as_deref(),
+            )),
+            base_url: Some(raw_url.clone()),
+        },
         RawSourceKind::Code { language } if !is_markdown_content_type(content_type.as_deref()) => {
             ProjectionRecipe::RawForgeCode {
                 filename: candidate.filename.clone(),
@@ -2615,13 +2623,11 @@ fn classify_rendered_result(
 
     let mut parsed_html = None;
     let empty_headers = DiagnosticHeaders::default();
-    match classify_response_with_headers(
+    match classify_rendered_html(
         status_code,
-        true,
         Some(requested_url),
-        Some(&final_url),
+        &final_url,
         &html,
-        &empty_headers,
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => {
@@ -2743,13 +2749,11 @@ pub(super) fn classify_cdp_attach_result(
         .or_else(|| Some("text/html".to_string()));
     let mut parsed_html = None;
     let empty_headers = DiagnosticHeaders::default();
-    match classify_response_with_headers(
+    match classify_rendered_html(
         200,
-        true,
         expected_origin,
-        Some(&res.final_url),
+        &res.final_url,
         &res.html,
-        &empty_headers,
         &mut parsed_html,
     ) {
         ResponseClassification::Ok => Ok(AcquiredPage {
@@ -3062,6 +3066,125 @@ fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[test]
+    fn rendered_landmarks_distinguish_hydrated_pages_from_js_shells() {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let url = "https://example.org/app";
+        let classify = |html: &str| {
+            classify_rendered_result(
+                &ctx,
+                "example.org",
+                url,
+                Instant::now(),
+                "cef",
+                url.into(),
+                200,
+                html.into(),
+                Some("text/html".into()),
+                None,
+                Vec::new(),
+                Default::default(),
+                true,
+            )
+            .unwrap()
+            .content_outcome
+        };
+        let soft_404 = concat!(
+            "<noscript>It is necessary to enable JavaScript</noscript>",
+            "<main><h1>Crate not found</h1><p>This crate does not exist on crates.io.</p></main>",
+        );
+        assert_eq!(classify(soft_404), ContentOutcome::Complete);
+        for tag in ["noscript", "script", "template"] {
+            let html = format!("<main><{tag}>Please enable JavaScript to continue</{tag}><h1>Item not found</h1><p>The requested package is unavailable.</p></main><script></script><script></script><script></script>");
+            assert_eq!(classify(&html), ContentOutcome::Complete);
+        }
+        for shell in [
+            "<div id='root'></div><noscript>Please enable JavaScript</noscript>",
+            "<main>Please enable JavaScript to continue</main>",
+            "<main><nav>Search Help Contact About Legal and Privacy</nav></main><noscript>Please enable JavaScript to continue</noscript>",
+            "<div hidden><main>The requested package is unavailable.</main></div><noscript>Please enable JavaScript to continue</noscript>",
+        ] {
+            assert_eq!(classify(shell), ContentOutcome::IncompleteShell);
+        }
+    }
+
+    #[test]
+    fn github_blob_data_uses_structured_projection_and_preserves_raw_bytes() {
+        let project = |ext: &str, body: &str, options: &extract::ExtractOptions| {
+            let url = url::Url::parse(&format!("https://github.com/org/repo/blob/main/file.{ext}"))
+                .unwrap();
+            let candidate = crate::policy::resolve_raw_source_candidate(&url).unwrap();
+            let raw = raw_representation(
+                url.as_str(),
+                &url,
+                &candidate,
+                body.as_bytes().to_vec(),
+                candidate.raw_url.to_string(),
+                200,
+                Some("text/plain; charset=utf-8".into()),
+                sha256_hex(body.as_bytes()),
+                Default::default(),
+                false,
+            );
+            assert_eq!(raw.raw_bytes, body.as_bytes());
+            raw_forge_draft(
+                &raw.raw_bytes,
+                &raw.recipe,
+                raw.content_type.as_deref(),
+                options,
+            )
+            .unwrap()
+            .finalize(options, false, false)
+        };
+        let clean = extract::ExtractOptions::default();
+        let csv = "id,name\n1,alpha\n";
+        for (ext, body) in [
+            ("csv", csv),
+            ("TSV", "id\tname\n1\talpha\n"),
+            ("json", r#"[{"id":1,"name":"alpha"}]"#),
+            ("ndjson", r#"{"id":1,"name":"alpha"}"#),
+            ("jsonl", r#"{"id":1,"name":"alpha"}"#),
+        ] {
+            let doc = project(ext, body, &clean);
+            assert!(doc.content.contains("## Summary"), "{}", doc.content);
+            assert!(doc.content.contains("alpha"));
+            if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+                assert!(doc.content.contains("## Table"));
+            }
+        }
+        let broken = project("json", "malformed JSON input", &clean);
+        assert!(broken.warning.unwrap().contains("malformed JSON"));
+        assert!(broken.content.contains("malformed JSON input"));
+        let full = extract::ExtractOptions {
+            scope: extract::ExtractionScope::Full,
+            ..Default::default()
+        };
+        for (ext, body) in [
+            ("csv", csv),
+            ("json", "{ \"id\": 42 }\r\n"),
+            ("json", "{broken"),
+        ] {
+            assert_eq!(project(ext, body, &full).content, body);
+        }
+        for (ext, lang) in [
+            ("rs", "rust"),
+            ("py", "python"),
+            ("toml", "toml"),
+            ("yaml", "yaml"),
+            ("jsonc", "json"),
+        ] {
+            assert!(project(ext, "example", &clean)
+                .content
+                .contains(&format!("```{lang}")));
+        }
+        assert_eq!(project("md", "# Title", &clean).content.trim(), "# Title");
+    }
 
     #[test]
     fn aws_waf_status_pairs_are_terminal_in_ordinary_and_public_acquisition() {

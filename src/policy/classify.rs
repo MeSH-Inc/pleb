@@ -135,6 +135,57 @@ pub fn classify_response_with_headers(
     headers: &DiagnosticHeaders,
     parsed: &mut Option<dom::ParsedHtml>,
 ) -> ResponseClassification {
+    let kind = if is_html {
+        ResponseBody::Html
+    } else {
+        ResponseBody::Other
+    };
+    classify_body(
+        status,
+        kind,
+        requested_url,
+        final_url,
+        body,
+        headers,
+        parsed,
+    )
+}
+
+pub(crate) fn classify_rendered_html(
+    status: u16,
+    requested_url: Option<&str>,
+    final_url: &str,
+    body: &str,
+    parsed: &mut Option<dom::ParsedHtml>,
+) -> ResponseClassification {
+    classify_body(
+        status,
+        ResponseBody::RenderedHtml,
+        requested_url,
+        Some(final_url),
+        body,
+        &DiagnosticHeaders::default(),
+        parsed,
+    )
+}
+
+enum ResponseBody {
+    Other,
+    Html,
+    RenderedHtml,
+}
+
+fn classify_body(
+    status: u16,
+    kind: ResponseBody,
+    requested_url: Option<&str>,
+    final_url: Option<&str>,
+    body: &str,
+    headers: &DiagnosticHeaders,
+    parsed: &mut Option<dom::ParsedHtml>,
+) -> ResponseClassification {
+    let is_html = !matches!(kind, ResponseBody::Other);
+    let rendered = matches!(kind, ResponseBody::RenderedHtml);
     if let Some(reason) = classify_definitive_challenge_headers(status, headers) {
         return ResponseClassification::Challenge {
             status,
@@ -234,7 +285,7 @@ pub fn classify_response_with_headers(
                 };
             }
         }
-        if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed) {
+        if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed, rendered) {
             return ResponseClassification::JavaScriptShell { reason };
         }
 
@@ -413,13 +464,14 @@ fn detect_interstitial_challenge_lower(
 pub fn detect_js_shell(body: &str) -> Option<String> {
     let mut parsed = None;
     let lower = body.to_ascii_lowercase();
-    detect_js_shell_with_parsed_lower(body, &lower, &mut parsed)
+    detect_js_shell_with_parsed_lower(body, &lower, &mut parsed, false)
 }
 
 fn detect_js_shell_with_parsed_lower(
     body: &str,
     lower: &str,
     parsed: &mut Option<dom::ParsedHtml>,
+    rendered: bool,
 ) -> Option<String> {
     if body.len() > 2_000_000 {
         return None;
@@ -441,27 +493,40 @@ fn detect_js_shell_with_parsed_lower(
         "enable javascript to see google maps",
         "when you have eliminated the javascript",
     ];
-    for sig in SIGNALS {
-        if lower.contains(sig) {
-            return Some(format!("noscript signal ({})", sig));
-        }
+    let signal = SIGNALS
+        .iter()
+        .find(|sig| lower.contains(**sig))
+        .map(|sig| format!("noscript signal ({sig})"));
+    if !rendered && signal.is_some() {
+        return signal;
     }
-
     let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
     let metrics = doc.text_metrics();
     let effective_visible = metrics
         .visible_text_len
         .min(metrics.unhidden_visible_text_len);
-    if (effective_visible == 0 && metrics.script_count >= 1)
-        || (effective_visible < 200 && (metrics.has_empty_spa_root || metrics.script_count >= 3))
-    {
-        return Some(format!(
-            "empty SPA shell (visible_text_len={}, scripts={}, empty_root={})",
-            effective_visible, metrics.script_count, metrics.has_empty_spa_root
-        ));
+    let empty_shell = (effective_visible == 0 && metrics.script_count >= 1)
+        || (effective_visible < 200 && (metrics.has_empty_spa_root || metrics.script_count >= 3));
+    if signal.is_none() && !empty_shell {
+        return None;
     }
-
-    None
+    // Hydration leaves inert JS prompts and script bundles in the DOM. Only
+    // discount them when a visible landmark contains independent content.
+    if rendered {
+        if let Some(text) = doc.visible_main_text().filter(|text| text.len() >= 30) {
+            let visible = text.to_ascii_lowercase();
+            if !SIGNALS.iter().any(|sig| visible.contains(sig)) {
+                return None;
+            }
+        }
+    }
+    if signal.is_some() {
+        return signal;
+    }
+    Some(format!(
+        "empty SPA shell (visible_text_len={}, scripts={}, empty_root={})",
+        effective_visible, metrics.script_count, metrics.has_empty_spa_root
+    ))
 }
 
 #[cfg(test)]

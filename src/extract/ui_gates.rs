@@ -567,6 +567,25 @@ pub(crate) fn plan_disclosures_and_gates(
         analyze_tree(root, root_ctx, &mut state);
     }
 
+    // A modal can make the whole application inert, including tab panels.
+    if state.open_modals.iter().any(|modal| {
+        state.nodes.get(&modal.node_id).is_some_and(|m| {
+            m.visibility == ElementVisibility::Visible
+                && !m.ancestor_hard_excluded
+                && m.nearest_hidden_ancestor.is_none()
+        })
+    }) {
+        for (id, meta) in &mut state.nodes {
+            if doc
+                .tree
+                .get(*id)
+                .and_then(|n| n.value().as_element())
+                .is_some_and(|e| e.attr("inert").is_some())
+            {
+                meta.visibility = ElementVisibility::HardExcluded;
+            }
+        }
+    }
     let baseline_root_id = select_root_id(doc, mode, &state.baseline_metrics);
     let doc_has_landmark = doc_has_content_landmark(doc);
 
@@ -762,6 +781,36 @@ pub(crate) fn plan_disclosures_and_gates(
     }
 
     // 2. Resolve disclosure buttons (`aria-expanded="false"`, no `aria-haspopup`), grouped by section_heading.
+    // Explicit references win regardless of document order. Count all plausible
+    // implicit owners, even if one control itself has two neighbors.
+    let mut reserved = HashSet::new();
+    let mut owners = HashMap::new();
+    for disc in &state.disclosure_buttons {
+        let Some(node) = doc.tree.get(disc.node_id) else {
+            continue;
+        };
+        if let Some(ids) = node
+            .value()
+            .as_element()
+            .and_then(|e| e.attr("aria-controls"))
+        {
+            reserved.extend(
+                ids.split_whitespace()
+                    .filter_map(|id| state.unique_id_to_node.get(id).copied()),
+            );
+        } else if state.nodes.get(&disc.node_id).is_some_and(|meta| {
+            is_visible_in_landmark_control(meta, baseline_root_id, doc_has_landmark, &state.nodes)
+        }) {
+            for panel in disclosure_neighbors(node, &state).into_iter().flatten() {
+                *owners.entry(panel).or_insert(0usize) += 1;
+            }
+        }
+    }
+    reserved.extend(
+        owners
+            .into_iter()
+            .filter_map(|(id, count)| (count > 1).then_some(id)),
+    );
     let mut pending_disclosures: Option<PendingUiGate> = None;
     for disc in &state.disclosure_buttons {
         let Some(c_meta) = state.nodes.get(&disc.node_id) else {
@@ -784,6 +833,7 @@ pub(crate) fn plan_disclosures_and_gates(
             doc_has_landmark,
             &state,
             &claimed_panels,
+            &reserved,
         );
 
         let mut flush_group = false;
@@ -1331,7 +1381,6 @@ fn analyze_tree<'a>(
                         }
                     }
 
-                    let visibility = classify_element_visibility(el);
                     let has_bp_attr = has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
                     let role = el.attr("role").map(str::trim);
 
@@ -1363,6 +1412,17 @@ fn analyze_tree<'a>(
                         || has_bp_attr;
 
                     let is_landmark = is_landmark_element(el);
+                    let visibility = if el.attr("inert").is_some()
+                        && (ctx.enclosing_landmark.is_none()
+                            || is_landmark
+                            || is_bp_el
+                            || ctx.in_boilerplate
+                            || tag == "dialog")
+                    {
+                        ElementVisibility::HardExcluded
+                    } else {
+                        classify_element_visibility(el)
+                    };
                     let saved_heading_state = if is_landmark {
                         let prev = (
                             state.current_heading_level,
@@ -1486,6 +1546,21 @@ fn analyze_tree<'a>(
                             .attr("aria-expanded")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
                             && el.attr("aria-haspopup").is_none()
+                            && !role.is_some_and(|r| {
+                                matches!(
+                                    r.to_ascii_lowercase().as_str(),
+                                    "tab"
+                                        | "combobox"
+                                        | "listbox"
+                                        | "menuitem"
+                                        | "menuitemcheckbox"
+                                        | "menuitemradio"
+                                        | "option"
+                                        | "switch"
+                                        | "spinbutton"
+                                        | "slider"
+                                )
+                            })
                         {
                             state.disclosure_buttons.push(DisclosureCandidate {
                                 node_id: node.id(),
@@ -1705,6 +1780,53 @@ fn resolve_tab_panel(
     Some(candidate_id)
 }
 
+fn disclosure_neighbors(
+    ctrl_node: NodeRef<'_, Node>,
+    state: &AnalyzerState<'_>,
+) -> Option<Vec<NodeId>> {
+    // Ignore one presentational wrapper whose only content is the button.
+    let parent = ctrl_node.parent()?;
+    let el = parent.value().as_element()?;
+    let anchor = if matches!(el.name(), "div" | "span")
+        && el.attr("role").is_none()
+        && parent
+            .children()
+            .all(|n| n == ctrl_node || matches!(n.value(), Node::Text(t) if t.trim().is_empty()))
+    {
+        parent
+    } else {
+        ctrl_node
+    };
+    let wrapper = anchor.parent()?.value().as_element()?;
+    if ctrl_node.value().as_element()?.name() != "button"
+        || !matches!(wrapper.name(), "div" | "section" | "li" | "span")
+        || is_landmark_element(wrapper)
+    {
+        return None;
+    }
+    // Never guess between two plausible adjacent panels.
+    let siblings = [
+        anchor.prev_siblings().find(|n| n.value().is_element()),
+        anchor.next_siblings().find(|n| n.value().is_element()),
+    ];
+    Some(
+        siblings
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                s.value()
+                    .as_element()
+                    .is_some_and(|e| e.attr("hidden").is_some() || e.attr("inert").is_some())
+                    && state
+                        .nodes
+                        .get(&s.id())
+                        .is_some_and(|m| m.structural_text_bytes >= 32)
+            })
+            .map(|s| s.id())
+            .collect(),
+    )
+}
+
 fn resolve_disclosure_targets(
     ctrl_node: NodeRef<'_, Node>,
     ctrl_meta: &NodeAnalysis,
@@ -1712,19 +1834,26 @@ fn resolve_disclosure_targets(
     doc_has_landmark: bool,
     state: &AnalyzerState<'_>,
     claimed_panels: &HashSet<NodeId>,
+    reserved: &HashSet<NodeId>,
 ) -> Option<Vec<NodeId>> {
     let ctrl_el = ctrl_node.value().as_element()?;
-    let raw_ctrls = ctrl_el.attr("aria-controls")?.trim();
-    if raw_ctrls.is_empty() {
-        return None;
-    }
-
-    let mut targets = Vec::new();
-    for tok in raw_ctrls.split_whitespace() {
-        if state.id_counts.get(tok) != Some(&1) {
+    let candidates = if let Some(ids) = ctrl_el.attr("aria-controls") {
+        ids.split_whitespace()
+            .map(|tok| state.unique_id_to_node.get(tok).copied())
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        let mut possible = disclosure_neighbors(ctrl_node, state)?.into_iter();
+        let panel = possible.next()?;
+        if possible.next().is_some() || reserved.contains(&panel) {
             return None;
         }
-        let pid = *state.unique_id_to_node.get(tok)?;
+        vec![panel]
+    };
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for pid in candidates {
         if claimed_panels.contains(&pid) || targets.contains(&pid) {
             return None;
         }

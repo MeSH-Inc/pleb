@@ -266,6 +266,7 @@ impl ContentOutcome {
 fn mime_for_known_extension(ext: &str) -> Option<&'static str> {
     match ext {
         "pdf" => Some("application/pdf"),
+        "svg" => Some("image/svg+xml"),
         "json" => Some("application/json"),
         "ndjson" | "jsonl" => Some("application/x-ndjson"),
         "csv" => Some("text/csv"),

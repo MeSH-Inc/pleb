@@ -221,6 +221,20 @@ async function __plebRevealAndScroll(cfg) {
     return str.length;
   }
 
+  function structuralTextBytes(panel) {
+    var stack = [panel], bytes = 0;
+    while (stack.length && bytes < 32) {
+      var n = stack.pop();
+      if (n.nodeType === 3) bytes += utf8Len(n.nodeValue.replace(/\p{White_Space}/gu, ""));
+      else if (n.nodeType === 1 && !/^(script|style|template|noscript|svg)$/i.test(n.tagName) &&
+               !/(^|\s)(sr-only|visually-hidden|screen-reader-text)(\s|$)/i.test(n.className || "")) {
+        if (!n.childNodes) bytes += utf8Len((n.textContent || "").replace(/\p{White_Space}/gu, ""));
+        else for (var i = 0; i < n.childNodes.length; i++) stack.push(n.childNodes[i]);
+      }
+    }
+    return bytes;
+  }
+
   function uniqueElementById(id) {
     if (!id || !document.querySelectorAll) return null;
     try {
@@ -236,7 +250,7 @@ async function __plebRevealAndScroll(cfg) {
     if (!el) return false;
     var text = String(el.textContent || "").trim();
     if (!text) return false;
-    var hasHiddenAttr = typeof el.hasAttribute === "function" && el.hasAttribute("hidden");
+    var hasHiddenAttr = typeof el.hasAttribute === "function" && (el.hasAttribute("hidden") || el.hasAttribute("inert"));
     var dispNone = el.style && el.style.display === "none";
     var cls = String(el.className || "");
     var clsHidden = /(?:^|\s)(hidden|d-none|sr-only|visually-hidden)(?:\s|$)/.test(cls);
@@ -663,11 +677,33 @@ async function __plebRevealAndScroll(cfg) {
         break;
       }
       var btn = disclosures[di];
-      if (!btn || (typeof btn.getAttribute === "function" && btn.getAttribute("role") === "tab")) continue;
+      if (!btn || typeof btn.getAttribute !== "function") continue;
+      var role = (btn.getAttribute("role") || "").trim().toLowerCase();
+      if (!/^button$/i.test(btn.tagName) && role !== "button") continue;
+      if (/^(tab|combobox|listbox|menuitem|menuitemcheckbox|menuitemradio|option|switch|spinbutton|slider)$/.test(role)) continue;
+      if (btn.hasAttribute("aria-haspopup")) continue;
       if (!isInLandmarkScope(btn, landmarks) || !isSafeInteractiveControl(btn)) continue;
       var dLabel = extractVisibleText(btn, 64);
       if (!dLabel) continue;
       var dCtrl = typeof btn.getAttribute === "function" ? String(btn.getAttribute("aria-controls") || "").trim() : "";
+      // Leave adjacent static panels to the in-DOM extractor.
+      if (!btn.hasAttribute("aria-controls") && btn.parentElement && /^button$/i.test(btn.tagName)) {
+        var anchor = btn;
+        var parent = btn.parentElement;
+        if (/^(div|span)$/i.test(parent.tagName) && !parent.hasAttribute("role") &&
+            Array.prototype.every.call(parent.childNodes || [], function (n) {
+              return n === btn || (n.nodeType === 3 && !n.nodeValue.trim());
+            })) anchor = parent;
+        var wrapper = anchor.parentElement;
+        if (wrapper && /^(div|section|li|span)$/i.test(wrapper.tagName) &&
+            !/^main$/i.test((wrapper.getAttribute("role") || "").trim())) {
+          var neighbors = [anchor.previousElementSibling, anchor.nextElementSibling].filter(function (panel) {
+            return panel && (panel.hasAttribute("inert") || panel.hasAttribute("hidden")) &&
+              isStructHiddenInDom(panel) && structuralTextBytes(panel) >= 32;
+          });
+          if (neighbors.length === 1) continue;
+        }
+      }
       if (dCtrl && dCtrl.indexOf(" ") < 0) {
         var staticTarget = uniqueElementById(dCtrl);
         if (staticTarget && isStructHiddenInDom(staticTarget)) {

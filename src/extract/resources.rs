@@ -6,8 +6,8 @@ use std::sync::LazyLock;
 use url::Url;
 
 use super::dom::{
-    collapse_inline_whitespace, collapse_non_empty, collapsed_node_text, parse_html_dimension,
-    resolve_img_src, resolve_picture_image,
+    collapse_inline_whitespace, collapse_non_empty, collapsed_node_text, has_class_token,
+    parse_html_dimension, resolve_img_src, resolve_picture_image,
 };
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 
@@ -145,6 +145,8 @@ const TECHNICAL_VISUAL_EXACT_TOKENS: &[&str] = &[
 
 static HEAD_META_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("head meta[name][content]").unwrap());
+static HEAD_LINK_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("head link[rel][type][href]").unwrap());
 
 pub(crate) fn index_resources_in_subtree(
     doc: &Html,
@@ -158,7 +160,37 @@ pub(crate) fn index_resources_in_subtree(
         resources: Vec::new(),
     };
     walk_for_resources(root, false, None, &mut ctx);
+    ctx.current_heading = None;
     index_head_citation_pdf(doc, &mut ctx);
+    for link in doc.select(&HEAD_LINK_SEL) {
+        let el = link.value();
+        if !el.attr("rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("alternate"))
+        }) {
+            continue;
+        }
+        let mime = super::extract_mime(el.attr("type"));
+        if !matches!(
+            mime.as_deref(),
+            Some("application/rss+xml" | "application/atom+xml" | "application/feed+json")
+        ) {
+            continue;
+        }
+        if let Some(url) = el
+            .attr("href")
+            .and_then(|raw| resolve_http_url(raw, base_url))
+        {
+            ctx.push(
+                ResourceKind::Document,
+                url.to_string(),
+                mime,
+                el.attr("title").and_then(collapse_non_empty),
+                None,
+                ResourceSalience::Medium,
+            );
+        }
+    }
     ctx.resources
 }
 
@@ -183,7 +215,6 @@ fn index_head_citation_pdf(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
     let Some(resolved_url) = pdf_url.and_then(|raw| resolve_http_url(raw, ctx.base_url)) else {
         return;
     };
-    ctx.current_heading = None;
     ctx.push(
         ResourceKind::Document,
         resolved_url.to_string(),
@@ -315,7 +346,7 @@ fn walk_for_resources(
             continue;
         }
 
-        if tag == "figure" {
+        if tag == "figure" || has_class_token(el, "figure") {
             let next_caption_idx = if let Some(caption) = find_figcaption_text(node) {
                 let idx = captions.len();
                 captions.push(caption);
@@ -370,6 +401,23 @@ fn walk_for_resources(
             continue;
         }
 
+        if matches!(tag, "object" | "embed") {
+            if let Some(url) = embedded_svg_src(el, ctx.base_url)
+                .and_then(|src| resolve_http_url(src, ctx.base_url))
+            {
+                let label = embedded_svg_label(el, current_caption);
+                ctx.push(
+                    ResourceKind::Diagram,
+                    url.to_string(),
+                    Some("image/svg+xml".to_owned()),
+                    label,
+                    None,
+                    ResourceSalience::High,
+                );
+                continue;
+            }
+        }
+
         if tag == "track" {
             maybe_index_track(el, ctx);
             continue;
@@ -418,6 +466,46 @@ fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
         }
     }
     None
+}
+
+pub(super) fn embedded_svg_src<'a>(
+    el: &'a scraper::node::Element,
+    base_url: &Url,
+) -> Option<&'a str> {
+    let src = el.attr(if el.name() == "object" { "data" } else { "src" })?;
+    let src = src.trim();
+    if src.is_empty() || src.starts_with('#') {
+        return None;
+    }
+    let url = base_url.join(src).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        && !(base_url.scheme() == "pleb-offline" && Url::parse(src).is_err())
+    {
+        return None;
+    }
+    if (super::extract_mime(el.attr("type")).as_deref() != Some("image/svg+xml")
+        && !url.path().to_ascii_lowercase().ends_with(".svg"))
+        || ["width", "height"].iter().any(|attr| {
+            el.attr(attr)
+                .and_then(parse_html_dimension)
+                .is_some_and(|px| px <= 1)
+        })
+        || has_image_noise_class(el)
+        || is_image_noise_url(&url)
+    {
+        return None;
+    }
+    Some(src)
+}
+
+pub(super) fn embedded_svg_label(
+    el: &scraper::node::Element,
+    caption: Option<&str>,
+) -> Option<String> {
+    caption
+        .map(str::to_owned)
+        .or_else(|| el.attr("aria-label").and_then(collapse_non_empty))
+        .or_else(|| el.attr("title").and_then(collapse_non_empty))
 }
 
 fn maybe_index_image(
@@ -819,7 +907,7 @@ pub(crate) fn infer_image_mime(path: &str) -> Option<String> {
     Some(mime.to_string())
 }
 
-fn find_figcaption_text(figure: NodeRef<'_, Node>) -> Option<String> {
+pub(super) fn find_figcaption_text(figure: NodeRef<'_, Node>) -> Option<String> {
     for desc in figure.descendants() {
         if let Node::Element(el) = desc.value() {
             if el.name() == "figcaption" {
@@ -829,7 +917,10 @@ fn find_figcaption_text(figure: NodeRef<'_, Node>) -> Option<String> {
             }
         }
     }
-    None
+    figure.children().find_map(|child| match child.value() {
+        Node::Element(el) if has_class_token(el, "title") => collapsed_node_text(child),
+        _ => None,
+    })
 }
 
 pub(crate) fn sanitize_dataset_stem(url: &Url) -> String {

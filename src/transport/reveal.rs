@@ -37,6 +37,10 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
 
 const NOISE_DATASET_FILENAMES: &[&str] = &[
     "manifest.json",
+    "version.json",
+    "build-manifest.json",
+    "site_metadata",
+    "config.json",
     "site.webmanifest",
     "asset-manifest.json",
     "robots.json",
@@ -47,6 +51,7 @@ const NOISE_DATASET_FILENAMES: &[&str] = &[
 
 const NOISE_DATASET_SEGMENTS: &[&str] = &[
     ".well-known",
+    "_app",
     "telemetry",
     "analytics",
     "metrics",
@@ -166,10 +171,12 @@ fn is_noise_dataset_url(url: &Url) -> bool {
     let mut non_empty = segments.filter(|s| !s.is_empty());
     let mut last = "";
     if non_empty.any(|seg| {
+        let next_static = last.eq_ignore_ascii_case("_next") && seg.eq_ignore_ascii_case("static");
         last = seg;
-        NOISE_DATASET_SEGMENTS
-            .iter()
-            .any(|p| seg.eq_ignore_ascii_case(p))
+        next_static
+            || NOISE_DATASET_SEGMENTS
+                .iter()
+                .any(|p| seg.eq_ignore_ascii_case(p))
     }) {
         return true;
     }
@@ -277,6 +284,28 @@ pub fn build_cdp_reveal_eval_js(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framework_plumbing_is_not_an_xhr_dataset() {
+        let page = Url::parse("https://example.org/").unwrap();
+        for path in [
+            "_app/build.json",
+            "_next/static/chunks/data.json",
+            "version.json",
+            "build-manifest.json",
+            "api/v1/site_metadata",
+            "config.json",
+        ] {
+            assert!(is_noise_dataset_url(&page.join(path).unwrap()), "{path}");
+        }
+        for path in [
+            "_next/data/build/products.json",
+            "api/config.json/records",
+            "versions.json",
+        ] {
+            assert!(!is_noise_dataset_url(&page.join(path).unwrap()), "{path}");
+        }
+    }
 
     #[test]
     fn indexable_json_mime_and_xhr_dataset_filtering() {

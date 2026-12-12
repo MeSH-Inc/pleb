@@ -140,7 +140,7 @@ pub enum RevealPolicy {
     None,
     /// In-landmark `[role="tabpanel"]` tabs.
     Tabs,
-    /// Collapsed in-landmark `[aria-expanded="false"][aria-controls]` disclosures.
+    /// Collapsed disclosures with explicit targets or an unambiguous hidden sibling.
     Disclosures,
     /// Tabs and disclosures.
     All,
@@ -657,6 +657,17 @@ fn extract_document_parsed_inner(
     mime: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
+    if mime == Some("image/svg+xml")
+        || (matches!(
+            mime,
+            None | Some("text/plain" | "text/xml" | "application/xml" | "application/octet-stream")
+        ) && ends_with_ascii_ignore_case(page_url.path().as_bytes(), b".svg")
+            && !has_positive_html_prefix(body.as_bytes(), None))
+    {
+        if let Some(doc) = standalone_svg(body, options) {
+            return Ok(doc);
+        }
+    }
     let is_transcript = if mime == Some("application/octet-stream") {
         transcript::octet_transcript(page_url.path(), body.as_bytes())
     } else {
@@ -736,6 +747,52 @@ fn extract_document_parsed_inner(
         ui_gates,
         ..ExtractedDocument::default()
     })
+}
+
+fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocument> {
+    let doc = scraper::Html::parse_document(body);
+    let root = doc.tree.get(dom::body_or_root_id(&doc))?;
+    let svg = root.children().find(|child| child.value().is_element())?;
+    let el = svg.value().as_element()?;
+    if el.name() != "svg" {
+        return None;
+    }
+    if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
+        return Some(ExtractedDocument::plain(None, body.to_owned(), false));
+    }
+    let child_text = |tag| {
+        svg.children()
+            .filter(|child| {
+                child
+                    .value()
+                    .as_element()
+                    .is_some_and(|el| el.name() == tag)
+            })
+            .find_map(dom::collapsed_node_text)
+    };
+    let title =
+        child_text("title").or_else(|| el.attr("aria-label").and_then(dom::collapse_non_empty));
+    let description = child_text("desc");
+    // Standalone diagrams can have just one label. Only inline SVGs need
+    // the icon and minimum-label heuristics.
+    let labels = dom::collect_svg_text_segments(svg, true);
+    let content = if title.is_none() && description.is_none() && labels.is_empty() {
+        "[SVG graphic: no embedded text labels; pass --scope full for XML]".to_owned()
+    } else {
+        let heading = title.as_deref().unwrap_or("SVG Diagram");
+        let mut parts = vec![if options.format == OutputFormat::Markdown {
+            format!("# {heading}")
+        } else {
+            heading.to_owned()
+        }];
+        parts.extend(description);
+        if !labels.is_empty() {
+            parts.push(labels.join(", "));
+        }
+        parts.push("Vector paths omitted; pass --scope full or --raw for raw SVG XML".to_owned());
+        parts.join("\n\n")
+    };
+    Some(ExtractedDocument::plain(title, content, false))
 }
 
 fn looks_paywall_truncated(content: &str) -> bool {
@@ -1620,6 +1677,134 @@ fn is_passthrough_non_html(content_type: Option<&str>) -> bool {
 #[cfg(test)]
 mod document_tests {
     use super::*;
+
+    #[test]
+    fn standalone_svg_keeps_labels_and_preserves_full_xml() {
+        let url = ::url::Url::parse("https://example.org/diagram.svg").unwrap();
+        let svg = r#"<?xml version="1.0"?><svg><title>Architecture</title><desc>Request flow</desc>
+            <defs><text>Unused</text></defs><path d="M0 0"/><text><tspan>SQL</tspan><tspan>Compiler</tspan></text></svg>"#;
+        for scope in [
+            ExtractionScope::Clean,
+            ExtractionScope::Article,
+            ExtractionScope::Full,
+        ] {
+            let options = ExtractOptions {
+                scope,
+                ..Default::default()
+            };
+            let doc = extract_document(svg, &url, Some("image/svg+xml"), &options).unwrap();
+            if scope == ExtractionScope::Full {
+                assert_eq!(doc.content, svg);
+            } else {
+                assert_eq!(doc.title.as_deref(), Some("Architecture"));
+                assert!(
+                    doc.content
+                        .starts_with("# Architecture\n\nRequest flow\n\nSQL Compiler"),
+                    "{}",
+                    doc.content
+                );
+                assert!(!doc.content.contains("Unused"));
+                assert!(!doc.content.contains("<path"));
+            }
+        }
+        let label = "Long chart label ".repeat(7);
+        let mime = crate::fetch::infer_offline_content_type(None, url.path());
+        assert_eq!(mime, "image/svg+xml");
+        assert_eq!(
+            crate::fetch::infer_offline_content_type(Some("svg"), ""),
+            mime
+        );
+        let chart = format!("<svg><text>{label}</text></svg>");
+        assert!(
+            extract_document(&chart, &url, Some(mime), &Default::default())
+                .unwrap()
+                .content
+                .contains(label.trim())
+        );
+        let icon = extract_document(
+            "<svg><path d='M1 1'/></svg>",
+            &url,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            icon.content,
+            "[SVG graphic: no embedded text labels; pass --scope full for XML]"
+        );
+    }
+
+    #[test]
+    fn offline_relative_embeds_render_without_indexing() {
+        let base = ::url::Url::parse(super::url::OFFLINE_NO_BASE_URL).unwrap();
+        let doc = extract_document(
+            r#"<object data="object.svg"></object><embed src="graphic.svg">"#,
+            &base,
+            Some("text/html"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(
+            doc.content.contains("![diagram](object.svg)")
+                && doc.content.contains("![diagram](graphic.svg)"),
+            "{}",
+            doc.content
+        );
+        assert!(doc.resources.is_empty());
+    }
+
+    #[test]
+    fn embedded_svg_uses_docbook_caption_and_skips_non_diagrams() {
+        let url = ::url::Url::parse("https://example.org/manual").unwrap();
+        let html = r#"<main><div class="figure"><p class="title">Page Layout</p>
+            <div class="mediaobject"><object type="image/svg+xml" width="100%" data="/layout"></object></div></div>
+            <embed src="/flow.SVG?v=1"><object type="application/x-shockwave-flash" data="/bad"></object>
+            <object type="image/svg+xml" data=""></object><embed width="1" src="/tracker.svg">
+            <object type="image/svg+xml" data="javascript:void(0)"></object></main>"#;
+        let doc = extract_document(html, &url, Some("text/html"), &Default::default()).unwrap();
+        assert_eq!(doc.resources.len(), 2, "{:?}", doc.resources);
+        assert_eq!(doc.resources[0].label.as_deref(), Some("Page Layout"));
+        assert!(doc
+            .resources
+            .iter()
+            .all(|r| r.kind == ResourceKind::Diagram && r.salience == ResourceSalience::High));
+        assert!(
+            doc.content
+                .contains("![Page Layout](https://example.org/layout)"),
+            "{}",
+            doc.content
+        );
+        assert!(doc
+            .content
+            .contains("![diagram](https://example.org/flow.SVG?v=1)"));
+        assert_eq!(doc.content.matches("![").count(), 2);
+    }
+
+    #[test]
+    fn feed_links_require_alternate_rel_and_feed_mime() {
+        let url = ::url::Url::parse("https://example.org/manual").unwrap();
+        let html = r#"<head>
+            <link rel="alternate" type="application/rss+xml" href="/rss">
+            <link rel="alternate" type="application/feed+json" href="/json">
+            <link rel="next Alternate" type="Application/Atom+XML; charset=UTF-8" href="/atom" title="News">
+            <link rel="alternate" type="text/html" href="/de">
+            <link rel="not-alternate" type="application/rss+xml" href="/wrong">
+            <link rel="alternate" type="application/rss+xml" href="javascript:void(0)">
+            </head><main><h1>Blog</h1></main>"#;
+        let doc = extract_document(html, &url, Some("text/html"), &Default::default()).unwrap();
+        assert_eq!(doc.resources.len(), 3);
+        assert_eq!(doc.resources[2].label.as_deref(), Some("News"));
+        assert_eq!(
+            doc.resources[2].mime_hint.as_deref(),
+            Some("application/atom+xml")
+        );
+        assert!(doc
+            .resources
+            .iter()
+            .all(|r| r.kind == ResourceKind::Document
+                && r.salience == ResourceSalience::Medium
+                && r.section_heading.is_none()));
+    }
 
     #[test]
     fn headings_and_all_unmatched_selectors_survive_projection() {

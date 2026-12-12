@@ -33,9 +33,13 @@ pub struct NodeMetrics {
     pub form_count: usize,
     pub has_landmark: bool,
     pub has_h1: bool,
+    pub has_table_header: bool,
 }
 
 const BOILERPLATE_ATTR_PATTERNS: &[&str] = &[
+    "searchmenu",
+    "search-form",
+    "searchbox",
     "cookie-banner",
     "cookie-consent",
     "cookie-notice",
@@ -170,7 +174,7 @@ impl ParsedHtml {
     /// paywall declaration (`isAccessibleForFree: false`) from HTML `<meta>` tags and JSON-LD.
     pub fn document_metadata(&self) -> DocumentMetadata {
         let mut citation_authors: Vec<String> = Vec::new();
-        let mut meta_author: Option<String> = None;
+        let mut meta_authors: Vec<String> = Vec::new();
         let mut meta_date_primary: Option<String> = None;
         let mut meta_date_secondary: Option<String> = None;
 
@@ -187,9 +191,10 @@ impl ParsedHtml {
             match key.as_str() {
                 "citation_author" => {
                     if let Some(author) = normalize_meta_author(raw_content) {
-                        if !citation_authors
-                            .iter()
-                            .any(|existing| existing.eq_ignore_ascii_case(&author))
+                        if citation_authors.len() < 4
+                            && !citation_authors
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(&author))
                         {
                             citation_authors.push(author);
                         }
@@ -197,8 +202,12 @@ impl ParsedHtml {
                 }
                 "author" | "article:author" | "dc.creator" | "dcterms.creator"
                 | "parsely-author" | "byl" => {
-                    if meta_author.is_none() {
-                        meta_author = normalize_meta_author(raw_content);
+                    if let Some(name) = normalize_meta_author(raw_content) {
+                        if meta_authors.len() < 4
+                            && !meta_authors.iter().any(|v| v.eq_ignore_ascii_case(&name))
+                        {
+                            meta_authors.push(name);
+                        }
                     }
                 }
                 "article:published_time"
@@ -279,7 +288,9 @@ impl ParsedHtml {
         let author = if !citation_authors.is_empty() {
             format_author_list(&citation_authors)
         } else {
-            ld_person_author.or(meta_author).or(ld_fallback_author)
+            ld_person_author
+                .or_else(|| format_author_list(&meta_authors))
+                .or(ld_fallback_author)
         };
 
         let published_date = match (meta_date_primary, ld_date) {
@@ -409,6 +420,20 @@ impl ParsedHtml {
         *self
             .text_metrics_cache
             .get_or_init(|| self.compute_text_metrics())
+    }
+
+    pub(crate) fn visible_main_text(&self) -> Option<String> {
+        let landmark = self
+            .doc
+            .select(&MAIN_SEL)
+            .chain(self.doc.select(&ARTICLE_SEL))
+            .find(|node| !is_hidden_or_inert(**node))?;
+        let mut text = String::new();
+        walk_bounded_visible_text(*landmark, 4096, &mut text, |el| {
+            matches!(el.name(), "nav" | "footer" | "aside" | "form" | "button")
+                || matches!(el.attr("role"), Some("navigation" | "search" | "banner"))
+        });
+        Some(text)
     }
 
     /// Detects an active hidden JavaScript/proof-of-work challenge form paired with scripts.
@@ -549,18 +574,18 @@ impl ParsedHtml {
         render: impl FnOnce(
             NodeRef<'_, Node>,
             &HashMap<NodeId, RescuedPanelMeta>,
-            &HashSet<NodeId>,
+            &RenderHints,
             &mut String,
         ),
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         let mut plan = plan_disclosures_and_gates(&self.doc, mode, reveal, format);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
-        let mut math_only_nodes = HashSet::new();
+        let mut hints = RenderHints::default();
         let metrics = prune_dom(
             &mut self.doc,
             mode,
             &rescued_ids,
-            &mut math_only_nodes,
+            &mut hints,
             plan.baseline_root_id,
         );
 
@@ -595,7 +620,7 @@ impl ParsedHtml {
             if let Some(base) = resources_base {
                 resources = index_resources_in_subtree(&self.doc, root, base);
             }
-            render(root, &plan.rescued_panels, &math_only_nodes, &mut out);
+            render(root, &plan.rescued_panels, &hints, &mut out);
         }
         (out, resources, ui_gates)
     }
@@ -618,8 +643,8 @@ impl ParsedHtml {
             reveal,
             OutputFormat::Markdown,
             Some(base_url),
-            |r, rescued, math_only, o| {
-                super::html_markdown::render_pruned_dom_to_markdown(r, rescued, math_only, opts, o)
+            |r, rescued, hints, o| {
+                super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
         );
         (super::markdown::compact_markdown(&raw), resources, ui_gates)
@@ -655,7 +680,7 @@ impl ParsedHtml {
             reveal,
             OutputFormat::Text,
             base_url,
-            |r, rescued, math_only, o| collect_plain_text(r, false, false, rescued, math_only, o),
+            |r, rescued, hints, o| collect_plain_text(r, false, false, rescued, hints, o),
         );
         (normalize_plain_text(&raw), resources, ui_gates)
     }
@@ -1042,6 +1067,7 @@ impl NodeMetrics {
         self.form_count += child.form_count;
         self.has_landmark |= child.has_landmark;
         self.has_h1 |= child.has_h1;
+        self.has_table_header |= child.has_table_header;
     }
 }
 
@@ -1155,6 +1181,7 @@ fn walk_node_metrics(
                             form_count: usize::from(tag == "form"),
                             has_landmark: is_protected_container(el),
                             has_h1: tag == "h1",
+                            has_table_header: matches!(tag, "th" | "thead"),
                             ..Default::default()
                         };
                         let acc_idx = accumulators.len();
@@ -1195,6 +1222,7 @@ fn walk_node_metrics(
 
 #[derive(Clone, Copy, Default)]
 struct PruneAncestors {
+    cell: Option<NodeId>,
     in_pre: bool,
     in_heading: bool,
     in_landmark: bool,
@@ -1297,15 +1325,142 @@ fn is_prunable_img(el: &scraper::node::Element, in_button: bool, in_figure: bool
                 .is_some_and(|a| ends_with_ascii_ci(a.trim(), " avatar")))
 }
 
+fn is_chrome_header(
+    node: NodeRef<'_, Node>,
+    landmarks: &mut HashMap<NodeId, Option<bool>>,
+) -> bool {
+    // A hero can contain navigation alongside the article's only headline and byline.
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let Some(has_headline) = *landmarks.entry(parent.id()).or_insert_with(|| {
+        parent
+            .children()
+            .find(|n| n.value().as_element().is_some_and(is_landmark_element))
+            .map(has_h1_descendant)
+    }) else {
+        return false;
+    };
+    if !has_headline
+        && node
+            .descendants()
+            .any(|n| matches!(n.value(), Node::Element(e) if e.name() == "p"))
+    {
+        return false;
+    }
+    let mut links = 0;
+    let mut prose = 0;
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.value() {
+            Node::Element(e)
+                if e.name() == "nav"
+                    || (e.name() == "form" && e.attr("role") == Some("search")) =>
+            {
+                return true
+            }
+            Node::Element(e) if e.name() == "a" && e.attr("href").is_some() => links += 1,
+            Node::Text(t) => prose += t.trim().len(),
+            _ => stack.extend(n.children()),
+        }
+    }
+    links >= 3 && prose < 120
+}
+
+fn is_control_form(node: NodeRef<'_, Node>, in_landmark: bool) -> bool {
+    if node
+        .descendants()
+        .any(|n| n.value().as_element().is_some_and(is_landmark_element))
+    {
+        return false;
+    }
+    // Keep labelled actions and task checkboxes embedded in article prose.
+    let mut article_control = false;
+    let mut search_or_picker = false;
+    let mut stack = vec![node];
+    let mut bytes = 0;
+    while let Some(n) = stack.pop() {
+        match n.value() {
+            Node::Element(e) => match e.name() {
+                "table" | "pre" | "h1" | "h2" | "h3" => return false,
+                "select" | "datalist" => search_or_picker = true,
+                "input" => match e.attr("type") {
+                    Some("search") => search_or_picker = true,
+                    Some("checkbox") => article_control = true,
+                    _ => {}
+                },
+                "button" | "label" => article_control = true,
+                "option" | "optgroup" | "textarea" => {}
+                tag if is_inert_tag(tag) => {}
+                _ => stack.extend(n.children()),
+            },
+            Node::Text(t) => {
+                bytes += t.trim().len();
+                if bytes >= 80 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    search_or_picker || !in_landmark || !article_control
+}
+
+pub(super) fn grid_column(el: &scraper::node::Element) -> Option<&str> {
+    ["data-column", "data-plan", "aria-colindex"]
+        .into_iter()
+        .find_map(|key| el.attr(key))
+        .map(str::trim)
+}
+
+pub(super) fn is_table_cell(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "th" | "td")
+        || (el.attr("data-grid-cell").is_some() && grid_column(el).is_some())
+        || matches!(
+            el.attr("role"),
+            Some("columnheader" | "rowheader" | "cell" | "gridcell")
+        )
+}
+
+#[derive(Default)]
+pub(super) struct RenderHints {
+    pub(super) math_only_nodes: HashSet<NodeId>,
+    cells: HashSet<NodeId>,
+    empty_cells: HashSet<NodeId>,
+}
+
+fn orphan_navigation(node: NodeRef<'_, Node>) -> bool {
+    let mut stack: Vec<_> = node.children().collect();
+    while let Some(child) = stack.pop() {
+        match child.value() {
+            Node::Text(t)
+                if t.chars().all(|c| c.is_whitespace() || "|·•/-".contains(c))
+                    || matches!(t.trim(), "[-]" | "[–]" | "[+]") => {}
+            Node::Element(e)
+                if matches!(e.name(), "a" | "button")
+                    && collapsed_node_text(child)
+                        .is_some_and(|s| matches!(s.as_str(), "[-]" | "[–]" | "[+]")) => {}
+            Node::Element(e) if matches!(e.name(), "span" | "i" | "b") => {
+                stack.extend(child.children())
+            }
+            Node::Comment(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
     rescued_ids: &HashSet<NodeId>,
-    math_only_nodes: &mut HashSet<NodeId>,
+    hints: &mut RenderHints,
     baseline_root_id: Option<NodeId>,
 ) -> HashMap<NodeId, NodeMetrics> {
     let clean_or_article = matches!(mode, ExtractionScope::Clean | ExtractionScope::Article);
     let mut to_detach: Vec<NodeId> = Vec::new();
+    let mut orphan_candidates = HashSet::new();
+    let mut landmarks = HashMap::new();
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
         let collapsed_ids = if clean_or_article {
@@ -1326,6 +1481,18 @@ fn prune_dom(
             let tag = el.name();
             let id = node.id();
 
+            super::html_markdown::register_cells(node, el, &mut hints.cells);
+            let cell = if hints.cells.contains(&id) {
+                if !cell_has_visible_text(node) {
+                    hints.empty_cells.insert(id);
+                }
+                Some(id)
+            } else if is_table_cell(el) {
+                None
+            } else {
+                ctx.cell
+            };
+
             // Always strip inert elements and pre/heading noise controls.
             if is_inert_tag(tag)
                 || (ctx.in_pre
@@ -1340,12 +1507,18 @@ fn prune_dom(
 
             if clean_or_article {
                 let is_root_tag = matches!(tag, "html" | "body");
-                let mut detach_self = matches!(tag, "nav" | "footer" | "aside")
+                let mut detach_self = matches!(
+                    tag,
+                    "nav" | "footer" | "aside" | "select" | "option" | "optgroup" | "datalist"
+                ) || (tag == "form"
+                    && is_control_form(node, ctx.in_landmark))
                     || (tag == "form"
                         && el.attr("toolname").is_some()
                         && el.attr("tooldescription").is_some())
-                    || (!is_root_tag && el.attr("inert").is_some())
-                    || (tag == "header" && !has_h1_descendant(node));
+                    || (!is_root_tag && el.attr("inert").is_some() && !rescued_ids.contains(&id))
+                    || (tag == "header"
+                        && (!has_h1_descendant(node)
+                            || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
 
                 let mut mark_math_only = false;
                 let is_rescued = !detach_self && rescued_ids.contains(&id);
@@ -1371,7 +1544,14 @@ fn prune_dom(
                     && (el.attr("id").is_some() || el.attr("class").is_some())
                 {
                     let has_sr = el.attr("class").is_some_and(has_sr_only_class);
-                    if has_sr {
+                    // Consume the empty slot once, in document order.
+                    if has_sr
+                        && !cell.is_some_and(|id| {
+                            hints.empty_cells.contains(&id)
+                                && collapsed_node_text(node).is_some_and(|s| s.len() <= 64)
+                                && hints.empty_cells.remove(&id)
+                        })
+                    {
                         if is_math_container(el) && find_tex_annotation(node).is_some() {
                             mark_math_only = true;
                         } else {
@@ -1488,15 +1668,28 @@ fn prune_dom(
                 }
 
                 if detach_self {
+                    if el
+                        .attr("aria-hidden")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    {
+                        if let Some(parent) = node.parent().filter(|p| {
+                            p.value()
+                                .as_element()
+                                .is_some_and(|el| matches!(el.name(), "span" | "div"))
+                        }) {
+                            orphan_candidates.insert(parent.id());
+                        }
+                    }
                     to_detach.push(id);
                     continue;
                 }
                 if mark_math_only {
-                    math_only_nodes.insert(id);
+                    hints.math_only_nodes.insert(id);
                 }
             }
 
             let child_ctx = PruneAncestors {
+                cell,
                 in_pre: ctx.in_pre || tag == "pre",
                 in_heading: ctx.in_heading || is_heading_tag(tag),
                 in_landmark: ctx.in_landmark || is_landmark_element(el),
@@ -1511,6 +1704,11 @@ fn prune_dom(
     }
 
     detach_nodes(doc, to_detach);
+    let orphans = orphan_candidates
+        .into_iter()
+        .filter(|id| doc.tree.get(*id).is_some_and(orphan_navigation))
+        .collect();
+    detach_nodes(doc, orphans);
 
     // Full scope never runs link-density pruning or metric-based root selection.
     if !clean_or_article {
@@ -1522,7 +1720,7 @@ fn prune_dom(
 
     let mut density_detach = Vec::new();
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
-        collect_link_density_prune_ids(root, false, false, &metrics, &mut density_detach);
+        collect_link_density_prune_ids(root, &metrics, &mut density_detach);
         if mode == ExtractionScope::Article {
             collect_article_recirculation_prune_ids(root, &metrics, &mut density_detach);
         }
@@ -1552,16 +1750,14 @@ fn detach_nodes(doc: &mut Html, ids: Vec<NodeId>) {
 
 fn collect_link_density_prune_ids(
     root: NodeRef<'_, Node>,
-    in_protected: bool,
-    in_header: bool,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
-    let mut stack = vec![(root, in_protected, in_header)];
-    while let Some((node, in_protected, in_header)) = stack.pop() {
+    let mut stack = vec![(root, false, false, false)];
+    while let Some((node, in_protected, in_header, in_content)) = stack.pop() {
         let Node::Element(el) = node.value() else {
             for child in node.children().rev() {
-                stack.push((child, in_protected, in_header));
+                stack.push((child, in_protected, in_header, in_content));
             }
             continue;
         };
@@ -1569,6 +1765,23 @@ fn collect_link_density_prune_ids(
         let tag = el.name();
         let now_protected = in_protected || is_protected_container(el);
         let now_header = in_header || tag == "header";
+        let content = in_content
+            || is_landmark_element(el)
+            || (tag == "table" && metrics.get(&node.id()).is_some_and(|m| m.has_table_header));
+        if !content
+            && matches!(tag, "center" | "span")
+            && metrics.get(&node.id()).is_some_and(|m| {
+                m.link_count >= 5
+                    && m.link_text_bytes <= 20 * m.link_count
+                    && m.link_text_bytes * 100 > m.prose_bytes * 80
+                    && m.heading_count == 0
+                    && m.code_bytes == 0
+            })
+            && collapsed_node_text(node).is_some_and(|text| !text.contains(['.', '!', '?']))
+        {
+            out.push(node.id());
+            continue;
+        }
 
         if !now_protected && !matches!(tag, "html" | "body" | "head" | "header") {
             if let Some(m) = metrics.get(&node.id()) {
@@ -1588,7 +1801,7 @@ fn collect_link_density_prune_ids(
         }
 
         for child in node.children().rev() {
-            stack.push((child, now_protected, now_header));
+            stack.push((child, now_protected, now_header, content));
         }
     }
 }
@@ -1794,10 +2007,7 @@ fn collect_article_recirculation_prune_ids(
 }
 
 pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> ElementVisibility {
-    if is_inert_tag(el.name())
-        || (el.name() == "dialog" && el.attr("open").is_none())
-        || el.attr("inert").is_some()
-    {
+    if is_inert_tag(el.name()) || (el.name() == "dialog" && el.attr("open").is_none()) {
         return ElementVisibility::HardExcluded;
     }
 
@@ -1811,7 +2021,8 @@ pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> Elemen
         return ElementVisibility::HardExcluded;
     }
 
-    if el.attr("hidden").is_some()
+    if el.attr("inert").is_some()
+        || el.attr("hidden").is_some()
         || el
             .attr("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -1933,8 +2144,7 @@ pub(crate) fn extract_bounded_visible_text(
     max_bytes: usize,
 ) -> Option<String> {
     let mut out = String::with_capacity(max_bytes.min(128));
-    let mut pending_space = false;
-    walk_bounded_visible_text(node, max_bytes, &mut out, &mut pending_space);
+    walk_bounded_visible_text(node, max_bytes, &mut out, |_| false);
     let trimmed = out.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -1943,8 +2153,9 @@ fn walk_bounded_visible_text(
     root: NodeRef<'_, Node>,
     max_bytes: usize,
     out: &mut String,
-    pending_space: &mut bool,
+    skip: impl Fn(&scraper::node::Element) -> bool,
 ) {
+    let mut pending_space = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if out.len() >= max_bytes {
@@ -1955,22 +2166,22 @@ fn walk_bounded_visible_text(
                 for ch in text.chars() {
                     if super::webmcp::is_stripped_control(ch) {
                         if matches!(ch, '\t' | '\n' | '\r') && !out.is_empty() {
-                            *pending_space = true;
+                            pending_space = true;
                         }
                         continue;
                     }
                     if ch.is_whitespace() {
                         if !out.is_empty() {
-                            *pending_space = true;
+                            pending_space = true;
                         }
                         continue;
                     }
-                    if *pending_space {
+                    if pending_space {
                         if out.len() + 1 > max_bytes {
                             return;
                         }
                         out.push(' ');
-                        *pending_space = false;
+                        pending_space = false;
                     }
                     if out.len() + ch.len_utf8() > max_bytes {
                         return;
@@ -1979,7 +2190,7 @@ fn walk_bounded_visible_text(
                 }
             }
             Node::Element(el) => {
-                if classify_element_visibility(el) != ElementVisibility::Visible {
+                if skip(el) || classify_element_visibility(el) != ElementVisibility::Visible {
                     continue;
                 }
                 for child in node.children().rev() {
@@ -2855,7 +3066,7 @@ pub(super) fn extract_svg_diagram_summary(
     }
 
     let svg_label = extract_svg_label(node, el);
-    let segments = collect_svg_text_segments(node);
+    let segments = collect_svg_text_segments(node, false);
 
     match svg_label {
         Some(label) if segments.is_empty() => Some(label),
@@ -2871,11 +3082,37 @@ pub(super) fn extract_svg_diagram_summary(
     }
 }
 
-fn collect_svg_text_segments(svg_node: NodeRef<'_, Node>) -> Vec<String> {
+pub(super) fn collect_svg_text_segments(
+    svg_node: NodeRef<'_, Node>,
+    standalone: bool,
+) -> Vec<String> {
     const MAX_SEGMENTS: usize = 32;
     let mut segments = Vec::new();
     let mut seen = HashSet::new();
-    walk_svg_text_segments(svg_node, &mut segments, &mut seen, MAX_SEGMENTS);
+    let mut stack: Vec<_> = svg_node.children().rev().collect();
+    while let Some(child) = stack.pop() {
+        let Node::Element(el) = child.value() else {
+            continue;
+        };
+        let tag = el.name();
+        if is_svg_non_content_tag(tag) || is_element_hidden_or_inert(el) {
+            continue;
+        }
+        if eq_any_ci(tag, &["text", "foreignobject"]) {
+            let mut raw = String::new();
+            collect_svg_visible_text(child, &mut raw);
+            if let Some(seg) = collapse_non_empty(&raw) {
+                if (standalone || !is_ignored_svg_segment(&seg)) && seen.insert(seg.clone()) {
+                    segments.push(seg);
+                    if segments.len() == MAX_SEGMENTS {
+                        break;
+                    }
+                }
+            }
+        } else {
+            stack.extend(child.children().rev());
+        }
+    }
     segments
 }
 
@@ -2883,63 +3120,26 @@ fn is_svg_non_content_tag(tag: &str) -> bool {
     eq_any_ci(tag, &["style", "script", "defs", "title", "desc"])
 }
 
-fn walk_svg_text_segments(
-    node: NodeRef<'_, Node>,
-    segments: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    max_segments: usize,
-) {
-    if segments.len() >= max_segments {
-        return;
-    }
-    for child in node.children() {
-        if segments.len() >= max_segments {
-            return;
-        }
-        let Node::Element(el) = child.value() else {
-            continue;
-        };
-        let tag = el.name();
-        if is_svg_non_content_tag(tag) {
-            continue;
-        }
-        if eq_any_ci(tag, &["text", "foreignobject"]) {
-            let mut raw = String::new();
-            collect_svg_visible_text(child, &mut raw);
-            if let Some(seg) = collapse_non_empty(&raw) {
-                if !is_ignored_svg_segment(&seg) && seen.insert(seg.clone()) {
-                    segments.push(seg);
-                }
-            }
-        } else {
-            walk_svg_text_segments(child, segments, seen, max_segments);
-        }
-    }
-}
-
 fn collect_svg_visible_text(node: NodeRef<'_, Node>, out: &mut String) {
-    match node.value() {
-        Node::Text(text) => out.push_str(text),
-        Node::Element(el) => {
-            let tag = el.name();
-            if is_svg_non_content_tag(tag) {
-                return;
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        match node.value() {
+            Node::Text(text) => out.push_str(text),
+            Node::Element(el)
+                if is_svg_non_content_tag(el.name()) || is_element_hidden_or_inert(el) =>
+            {
+                continue
             }
-            if eq_any_ci(tag, &["tspan", "div", "p", "br", "li"])
-                && !out.is_empty()
-                && !out.ends_with(char::is_whitespace)
+            Node::Element(el)
+                if eq_any_ci(el.name(), &["tspan", "div", "p", "br", "li"])
+                    && !out.is_empty()
+                    && !out.ends_with(char::is_whitespace) =>
             {
                 out.push(' ');
             }
-            for child in node.children() {
-                collect_svg_visible_text(child, out);
-            }
+            _ => {}
         }
-        _ => {
-            for child in node.children() {
-                collect_svg_visible_text(child, out);
-            }
-        }
+        stack.extend(node.children().rev());
     }
 }
 
@@ -2961,6 +3161,7 @@ fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Op
 pub(super) fn extract_cell_svg_label(
     node: NodeRef<'_, Node>,
     el: &scraper::node::Element,
+    hints: &RenderHints,
 ) -> Option<String> {
     if el
         .attr("aria-hidden")
@@ -2981,7 +3182,7 @@ pub(super) fn extract_cell_svg_label(
             continue;
         };
         match anc_el.name() {
-            "td" | "th" => {
+            _ if is_table_cell(anc_el) => {
                 cell_node = Some(anc);
                 break;
             }
@@ -2990,11 +3191,28 @@ pub(super) fn extract_cell_svg_label(
         }
     }
     let cell = cell_node?;
-    if cell_has_non_svg_text(cell) {
+    if !hints.cells.contains(&cell.id()) {
+        return None;
+    }
+    if node.descendants().any(|n| {
+        matches!(n.value(), Node::Element(e) if eq_any_ci(e.name(), &["text", "foreignobject"]))
+    }) {
+        // Small SVG values can be meaningful even below the diagram threshold.
+        if extract_svg_diagram_summary(node, el).is_some() {return None;}
+        let text = collect_svg_text_segments(node,false).join(", ");
+        return (!text.is_empty()).then_some(text);
+    }
+    if !hints.empty_cells.contains(&cell.id()) {
         return None;
     }
 
-    let label = extract_svg_label(node, el)?;
+    let label = extract_svg_label(node, el)
+        .or_else(|| {
+            el.attr("data-icon")
+                .or_else(|| el.attr("data-glyph"))
+                .and_then(collapse_non_empty)
+        })
+        .unwrap_or_else(|| "[icon]".into());
     if label.chars().count() > 48 {
         return None;
     }
@@ -3024,37 +3242,30 @@ pub(super) fn extract_cell_svg_label(
     Some(label)
 }
 
-fn cell_has_non_svg_text(node: NodeRef<'_, Node>) -> bool {
-    for child in node.children() {
-        match child.value() {
-            Node::Text(text) => {
-                if text
-                    .chars()
-                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}'))
-                {
+fn cell_has_visible_text(node: NodeRef<'_, Node>) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.value() {
+            Node::Text(t)
+                if t.chars()
+                    .any(|c| !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{feff}')) =>
+            {
+                return true
+            }
+            Node::Element(e) if is_element_hidden_or_inert(e) => continue,
+            Node::Element(e) if e.name() == "svg" => {
+                if !collect_svg_text_segments(n, false).is_empty() {
                     return true;
                 }
             }
-            Node::Element(el) => {
-                let tag = el.name();
-                if tag == "svg" || is_inert_tag(tag) {
-                    continue;
-                }
-                if cell_has_non_svg_text(child) {
-                    return true;
-                }
-            }
-            _ => {
-                if cell_has_non_svg_text(child) {
-                    return true;
-                }
-            }
+            Node::Element(e) if n != node && e.name() == "table" => return true,
+            _ => stack.extend(n.children()),
         }
     }
     false
 }
 
-pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
+pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>, hints: &RenderHints) -> bool {
     match node.value() {
         Node::Text(text) => text
             .chars()
@@ -3069,11 +3280,11 @@ pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>) -> bool {
             }
             if tag == "svg" {
                 return extract_svg_diagram_summary(node, el).is_some()
-                    || extract_cell_svg_label(node, el).is_some();
+                    || extract_cell_svg_label(node, el, hints).is_some();
             }
-            node.children().any(subtree_has_table_content)
+            node.children().any(|c| subtree_has_table_content(c, hints))
         }
-        _ => node.children().any(subtree_has_table_content),
+        _ => node.children().any(|c| subtree_has_table_content(c, hints)),
     }
 }
 
@@ -3263,6 +3474,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
         return true;
     }
     let mut has_nested_table = false;
+    let mut cell_count = 0;
     for section in table.children() {
         let Some(tag) = section.value().as_element().map(|e| e.name()) else {
             continue;
@@ -3283,6 +3495,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
                 let Some(ctag) = cell.value().as_element().map(|e| e.name()) else {
                     continue;
                 };
+                cell_count += usize::from(ctag == "td");
                 if ctag == "th" {
                     return false;
                 }
@@ -3297,7 +3510,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
             }
         }
     }
-    has_nested_table
+    has_nested_table || cell_count == 1
 }
 
 pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
@@ -3384,6 +3597,16 @@ fn normalize_lang_token(raw: &str) -> Option<String> {
 }
 
 fn extract_lang_from_element(el: &scraper::node::Element) -> Option<String> {
+    for key in ["data-lang", "data-language", "data-code-language"] {
+        if let Some(lang) = el
+            .attr(key)
+            .map(str::trim)
+            .filter(|v| v.chars().all(is_valid_lang_char))
+            .and_then(normalize_lang_token)
+        {
+            return Some(lang);
+        }
+    }
     let cls = el.attr("class")?;
     let mut tokens = cls.split_whitespace().peekable();
     while let Some(tok) = tokens.next() {
@@ -3530,7 +3753,7 @@ fn collect_plain_text(
     in_interactive: bool,
     in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
+    hints: &RenderHints,
     out: &mut String,
 ) {
     enum Step<'a> {
@@ -3597,7 +3820,7 @@ fn collect_plain_text(
             continue;
         }
 
-        if math_only_nodes.contains(&node.id()) {
+        if hints.math_only_nodes.contains(&node.id()) {
             for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
@@ -3633,7 +3856,7 @@ fn collect_plain_text(
                             out.push_str("[Diagram: ");
                             out.push_str(&summary);
                             out.push(']');
-                        } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
+                        } else if let Some(cell_label) = extract_cell_svg_label(node, el, hints) {
                             if !out.is_empty() && !out.ends_with([' ', '\n']) {
                                 out.push(' ');
                             }
@@ -3642,7 +3865,7 @@ fn collect_plain_text(
                     }
                     continue;
                 }
-                if tag == "table" && !subtree_has_table_content(node) {
+                if tag == "table" && !subtree_has_table_content(node, hints) {
                     continue;
                 }
                 if let Some(cf) = extract_cf_email(el) {
@@ -3662,7 +3885,7 @@ fn collect_plain_text(
                     }
                 }
                 if has_class_token(el, "ltx_note")
-                    && emit_ltx_note_plain(node, in_interactive, rescued, math_only_nodes, out)
+                    && emit_ltx_note_plain(node, in_interactive, rescued, hints, out)
                 {
                     continue;
                 }
@@ -3889,7 +4112,7 @@ fn emit_ltx_note_plain(
     node: NodeRef<'_, Node>,
     in_interactive: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
+    hints: &RenderHints,
     out: &mut String,
 ) -> bool {
     let Some((mark, content)) = find_ltx_note_parts(node) else {
@@ -3902,14 +4125,7 @@ fn emit_ltx_note_plain(
                 continue;
             }
         }
-        collect_plain_text(
-            child,
-            in_interactive,
-            false,
-            rescued,
-            math_only_nodes,
-            &mut body,
-        );
+        collect_plain_text(child, in_interactive, false, rescued, hints, &mut body);
     }
     let Some(trimmed) = collapse_non_empty(&body) else {
         return true;

@@ -1009,7 +1009,7 @@ const revealSrc = __SCRIPT_JSON__;
 
 function runReveal(setupFn, cfg) {
     const sandbox = vm.createContext({
-        Date, Math, Number, String, Array, JSON, Promise, Set,
+        Date, Math, Number, String, Array, JSON, Promise, Set, TextEncoder,
         setTimeout, clearTimeout,
         requestAnimationFrame: (cb) => setTimeout(cb, 5),
         MutationObserver: class { observe() {} disconnect() {} },
@@ -1115,6 +1115,34 @@ function runReveal(setupFn, cfg) {
     }
     if (res.revealed_panels.length < 2 || !res.revealed_panels.some(p => p.label === 'Go')) {
         throw new Error('tab panels not captured: ' + JSON.stringify(res));
+    }
+
+    const disclosureClicks = [];
+    function neighborCase(label, role, text, wrapper = 'DIV', both = false) {
+        const btn = mkBtn(label, {role, 'aria-expanded':'false'}, () => null, () => disclosureClicks.push(label));
+        const panel = {nodeType:1, tagName:'DIV', textContent:text, childNodes:[{nodeType:3,nodeValue:text}],
+            hasAttribute:k => k === 'hidden', getAttribute:() => null};
+        btn.parentElement = {nodeType:1, tagName:wrapper, childNodes:[btn,panel], getAttribute:() => null, hasAttribute:() => false};
+        btn.nextElementSibling = panel;
+        if (both) btn.previousElementSibling = panel;
+        return btn;
+    }
+    const substantial = 'Refunds are allowed within thirty days of purchase.';
+    const controls = [
+        neighborCase('Widget', ' combobox ', 'short'),
+        neighborCase('Tab', ' tab ', 'short'),
+        neighborCase('Static', '', substantial),
+        neighborCase('Unicode', '', 'é'.repeat(16)),
+        neighborCase('Whitespace', '', 'Some detailed information is here.'),
+        neighborCase('Ambiguous', '', substantial, 'DIV', true),
+        neighborCase('Wrapper', '', substantial, 'P'),
+    ];
+    await runReveal(sb => {
+        sb.document.querySelectorAll = sel => sel.includes('main') ? [{contains:() => true}]
+            : sel === '[aria-expanded="false"]' ? controls : [];
+    }, {mode:'disclosures',scrollSteps:0,budgetMs:4000});
+    if (disclosureClicks.join(',') !== 'Whitespace,Ambiguous,Wrapper') {
+        throw new Error('disclosure eligibility: ' + JSON.stringify(disclosureClicks));
     }
 
     // 3. Multi-tablist synchronized container scoping (Docusaurus pattern): each tablist resolves its own tightest container, not the whole article.

@@ -6377,3 +6377,216 @@ fn copy_page_action_buttons_prune_with_inverse_guards() {
     assert!(full.content.contains("Copy as Markdown"));
     assert!(full.content.contains("Copy for LLM"));
 }
+
+#[test]
+fn numbered_section_preserves_distinct_meta_authors() {
+    let html = r##"<head><meta name="author" content="A. Writer">
+        <meta name="author" content="B. Editor"><meta name="author" content="a. writer"></head>
+        <main><h2><a href="#section-2">2.</a> Message Components</h2><p>Signatures cover individual message components.</p></main>"##;
+    let url = Url::parse("https://example.org/spec").unwrap();
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert_eq!(doc.author.as_deref(), Some("A. Writer, B. Editor"));
+    assert!(doc.content.contains("Message Components") && !doc.content.contains("2\\."));
+}
+
+#[test]
+fn grids_require_short_uniform_cells_and_keep_decorations_outside() {
+    let url = Url::parse("https://example.org/plans").unwrap();
+    for card in [
+        "<h3>Offer</h3>".to_owned(),
+        "<ul><li>Offer</li></ul>".into(),
+        "Offer ".repeat(40),
+    ] {
+        let html = format!(
+            r#"<main><svg><path/></svg><div role="grid">
+            <div role="row"><div role="gridcell">Plans</div><div role="gridcell">Benefits</div></div>
+            <div role="row"><div role="gridcell">Basic</div><div role="gridcell">{card}</div></div>
+            </div></main>"#
+        );
+        let doc =
+            extract_document(&html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+        assert!(doc.content.contains("Offer"));
+        assert!(
+            !doc.content.contains("| ---") && !doc.content.contains("[icon]"),
+            "{}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn disclosure_sibling_rescue_requires_an_unambiguous_panel_outside_modal_backgrounds() {
+    let url = Url::parse("https://example.org/details").unwrap();
+    let opts = ExtractOptions {
+        reveal: pleb::extract::RevealPolicy::All,
+        ..Default::default()
+    };
+    for body in [
+        "<div><button aria-expanded=false>Details</button><div inert>Private background information behind a modal</div></div><dialog open>Continue</dialog>",
+        "<div><div hidden>Private previous unrelated panel of descriptive text</div><button aria-expanded=false>Details</button><div inert>Private next unrelated panel of descriptive text</div></div>",
+        "<div><button aria-expanded=false aria-controls=missing>Details</button><div hidden>Private adjacent panel without the requested identifier</div></div>",
+        "<div><button aria-expanded=false>Details</button><div hidden>Private short label</div></div>",
+    ] {
+        let doc=extract_document(&format!("<main><h1>Plans</h1>{body}</main>"),&url,Some("text/html"),&opts).unwrap();
+        assert!(!doc.content.contains("Private"),"{}",doc.content);
+    }
+}
+
+#[test]
+fn data_table_links_and_punctuation_survive_footer_cleanup() {
+    let url = Url::parse("https://example.org/table").unwrap();
+    let html = r#"<table><thead><tr><th>Sources</th></tr></thead><tr><td><span><a href="/1">One</a> <a href="/2">Two</a> <a href="/3">Three</a> <a href="/4">Four</a> <a href="/5">Five</a></span></td></tr></table>"#;
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        doc.content.contains("One")
+            && doc.content.contains("Five")
+            && doc.content.contains("| Sources |")
+    );
+}
+
+#[test]
+fn cell_alternatives_scale_through_pruning_and_rendering() {
+    let url = Url::parse("https://example.org/plans").unwrap();
+    let measure = |count| {
+        let html = format!(
+            "<table><tr><td>{}</td></tr></table>",
+            "<span class=sr-only>Included</span>".repeat(count)
+        );
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let doc =
+                    extract_document(&html, &url, Some("text/html"), &Default::default()).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(doc.content.matches("Included").count(), 1);
+                elapsed
+            })
+            .min()
+            .unwrap()
+    };
+    let small = measure(1000);
+    let large = measure(10000);
+    eprintln!("cell extraction 1k={small:?} 10k={large:?}");
+    assert!(large < small * 25, "1k={small:?}, 10k={large:?}");
+}
+
+#[test]
+fn short_form_landmarks_survive_without_headings() {
+    let url = Url::parse("https://example.org/").unwrap();
+    for (open, close) in [
+        ("main", "main"),
+        ("article", "article"),
+        ("div role=main", "div"),
+    ] {
+        let html = format!("<form><{open}><p>Maintenance starts tomorrow.</p></{close}></form>");
+        for scope in [ExtractionScope::Clean, ExtractionScope::Article] {
+            let doc = extract_document(
+                &html,
+                &url,
+                Some("text/html"),
+                &ExtractOptions {
+                    scope,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                doc.content.contains("Maintenance starts tomorrow."),
+                "{html}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disclosures_reserve_explicit_owners_and_ignore_closed_modals() {
+    let url = Url::parse("https://example.org/").unwrap();
+    let extract = |body: &str| {
+        extract_document(
+            &format!("<main>{body}</main>"),
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                reveal: pleb::extract::RevealPolicy::All,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .content
+    };
+    let body = r#"<div><button aria-expanded="false">Features</button><div id="refunds" hidden>Refunds are allowed within thirty days of purchase.</div><button aria-expanded="false" aria-controls="refunds">Refund policy</button></div>"#;
+    let text = extract(body);
+    assert!(
+        text.contains("Disclosure: Refund policy")
+            && text.contains("Refunds are allowed")
+            && !text.contains("Disclosure: Features"),
+        "{text}"
+    );
+    assert!(
+        !extract(&body.replace(" aria-controls=\"refunds\"", "")).contains("Refunds are allowed")
+    );
+    for modal in [
+        "<div role=dialog aria-modal=true hidden>Closed</div>",
+        "<div hidden><div role=dialog aria-modal=true>Closed</div></div>",
+    ] {
+        let text = extract(&format!("{modal}<div><button aria-expanded=false>Details</button><div inert>Refunds are allowed within thirty days of purchase.</div></div>"));
+        assert!(text.contains("Refunds are allowed"), "{text}");
+    }
+    for role in [" tab ", " combobox "] {
+        assert!(!extract(&format!("<div><button role='{role}' aria-expanded=false>Details</button><div hidden>Refunds are allowed within thirty days of purchase.</div></div>")).contains("Refunds are allowed"));
+    }
+    for (tag, label) in [
+        ("div", "Some detailed information is here."),
+        ("aside", "Some detailed information is here and more."),
+        ("p", "Some detailed information is here and more."),
+    ] {
+        assert!(!extract(&format!("<{tag}><button aria-expanded=false>Details</button><span hidden>{label}</span></{tag}>")).contains(label));
+    }
+}
+
+#[test]
+fn invalid_grids_preserve_text_without_cell_exceptions() {
+    let url = Url::parse("https://example.org/").unwrap();
+    let render = |body: &str| {
+        extract_document(body, &url, Some("text/html"), &Default::default())
+            .unwrap()
+            .content
+    };
+    let fake = "<div data-grid-cell data-column=Pro><span class=sr-only>Secret</span><svg><path/></svg></div>";
+    let text = render(&format!(
+        "{fake}<div data-grid>{fake}<div data-grid-cell><h3>Offer</h3></div></div>"
+    ));
+    assert!(
+        !text.contains("Secret") && !text.contains("[icon]"),
+        "{text}"
+    );
+    let grid = "<div role=grid><div role=rowgroup><div role=row><div role=columnheader>Plan</div><div role=columnheader>Cost</div></div><div role=row><div role=cell>Free</div><div role=cell VALUE><span class=sr-only>Secret</span><svg><path/></svg></div></div></div></div>";
+    for attr in ["aria-colspan=2", "aria-rowspan=1", "aria-colindex=1"] {
+        let text = render(&grid.replace("VALUE", attr));
+        assert!(
+            text.contains("Free")
+                && !text.contains("| ---")
+                && !text.contains("Secret")
+                && !text.contains("[icon]"),
+            "{text}"
+        );
+    }
+    for role in ["grid", "rowgroup", "row"] {
+        let text =
+            render(&grid.replacen(&format!("role={role}>"), &format!("role={role}>Caption"), 1));
+        assert!(
+            text.contains("Caption") && text.contains("Free") && !text.contains("| ---"),
+            "{text}"
+        );
+    }
+    let value = render("<table><tr><td><span class=sr-only>Duplicate</span><svg><text>Available</text></svg></td></tr></table>");
+    assert!(
+        value.contains("Available") && !value.contains("Duplicate"),
+        "{value}"
+    );
+    let text = render("<table><tr><td><span class=sr-only>Duplicate</span><svg><text>Compiler</text><text>Parser</text><text>Output</text></svg></td></tr></table>");
+    assert!(
+        text.contains("Compiler") && !text.contains("Duplicate"),
+        "{text}"
+    );
+}

@@ -222,7 +222,9 @@ async fn fetch_pipeline_end_to_end_against_local_server() {
     let svg = fetch_document(&ctx, &format!("{base}/logo.svg"), &cronet_opts)
         .await
         .unwrap();
-    assert!(svg.content.contains("<svg"));
+    assert!(svg
+        .content
+        .contains("[SVG graphic: no embedded text labels"));
 
     let latin1 = fetch_document(&ctx, &format!("{base}/latin1"), &cronet_opts)
         .await
@@ -274,7 +276,10 @@ async fn fetch_concurrent_requests_and_clean_teardown() {
     assert!(r2_doc.content.contains("| count | 42 |"));
     assert!(r2_doc.content.contains("| ok | true |"));
     assert!(r3.unwrap().final_url.ends_with("/docs/sub/entry"));
-    assert!(r4.unwrap().content.contains("<svg"));
+    assert!(r4
+        .unwrap()
+        .content
+        .contains("[SVG graphic: no embedded text labels"));
 
     drop(ctx);
 }

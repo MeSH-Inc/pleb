@@ -455,7 +455,15 @@ pub fn focus_document(
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
 
-    if sections[0].level == 1 {
+    // An empty parent is context only. Add it together with a selected
+    // child, never as a standalone ranked section.
+    let empty_parent = |idx: usize| {
+        sections[idx].body.is_empty()
+            && sections
+                .get(idx + 1)
+                .is_some_and(|next| next.level > sections[idx].level)
+    };
+    if sections[0].level == 1 && !empty_parent(0) {
         let is_toc_intro = sections[0].body.len() > 512
             && is_link_heavy_markdown(&sections[0].body)
             && ranked.first().copied() != Some(0);
@@ -468,7 +476,7 @@ pub fn focus_document(
         }
     }
     for &idx in &ranked {
-        if selection.selected[idx] {
+        if selection.selected[idx] || empty_parent(idx) {
             continue;
         }
         let parent = selection.metadata[idx].parent;
@@ -478,13 +486,19 @@ pub fn focus_document(
             continue;
         }
         if scores[idx] > 0.0 {
+            let context = parent.filter(|&p| empty_parent(p) && !selection.selected[p]);
+            let cost = context.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
             let rem = max_bytes
-                .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + 48);
+                .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + cost + 48);
             if rem >= 400 {
                 if let Some(compressed) =
                     compress_blocks(&sections[idx].body, &query_terms, rem, true)
                 {
-                    if selection.try_add(&[idx], Some(compressed.len()), max_bytes) {
+                    if selection.try_add(
+                        &added[..1 + usize::from(context.is_some())],
+                        Some(compressed.len()),
+                        max_bytes,
+                    ) {
                         overrides.insert(idx, compressed);
                     }
                 }
@@ -493,8 +507,20 @@ pub fn focus_document(
     }
 
     if selection.selected_count == 0 {
-        let top = ranked[0];
-        let body_budget = max_bytes.saturating_sub(sections[top].heading.len() + toc_budget + 48);
+        let top = ranked
+            .into_iter()
+            .find(|&idx| !empty_parent(idx))
+            .unwrap_or(0);
+        let parent = selection.metadata[top].parent.filter(|&p| {
+            empty_parent(p)
+                && sections[p].heading.len()
+                    + sections[top].heading.len()
+                    + 2 * PART_SEPARATOR.len()
+                    < max_bytes
+        });
+        let cost = parent.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
+        let body_budget =
+            max_bytes.saturating_sub(sections[top].heading.len() + cost + toc_budget + 48);
         if body_budget >= 200 {
             if let Some(compressed) =
                 compress_blocks(&sections[top].body, &query_terms, body_budget, true)
@@ -502,7 +528,12 @@ pub fn focus_document(
                 overrides.insert(top, compressed);
             }
         }
-        selection.try_add(&[top], overrides.get(&top).map(String::len), usize::MAX);
+        let added = [top, parent.unwrap_or(top)];
+        selection.try_add(
+            &added[..1 + usize::from(parent.is_some())],
+            overrides.get(&top).map(String::len),
+            usize::MAX,
+        );
     }
 
     let rendered = selection.render(preamble, &sections, &overrides);
@@ -604,7 +635,11 @@ impl FocusSelection {
         let mut added_bytes = 0;
         for &index in indices.iter().filter(|&&index| !self.selected[index]) {
             let section = &self.metadata[index];
-            let body = body_override.unwrap_or(section.body_bytes);
+            let body = if index == indices[0] {
+                body_override.unwrap_or(section.body_bytes)
+            } else {
+                section.body_bytes
+            };
             added_bytes += section.heading_bytes + PART_SEPARATOR.len();
             if body != 0 {
                 added_bytes += PART_SEPARATOR.len() + body;
@@ -1754,4 +1789,33 @@ fn finalize_bm25_scores(
             score
         })
         .collect()
+}
+
+#[test]
+fn focus_keeps_empty_page_headings_only_with_selected_children() {
+    let input = format!("## Page 1\n\n### Background\n\n{}\n\n## Page 2\n\n### Results\n\nBLEU improved.\n\n## Page 3\n\n### Appendix\n\n{}", "history ".repeat(200), "extra ".repeat(200));
+    let (text, _) = focus_document(&input, "BLEU", 300, true);
+    assert!(text.contains("## Page 2\n\n### Results"), "{text}");
+    assert!(
+        !text.contains("## Page 1") && !text.contains("## Page 3"),
+        "{text}"
+    );
+}
+
+#[test]
+fn compressed_and_fallback_focus_keep_page_attribution() {
+    let input = format!(
+        "## Page 1\n\n### Background\n\n{}\n\n## Page 2\n\n### Results\n\nBLEU improved.\n\n{}",
+        "history ".repeat(200),
+        "extra ".repeat(200)
+    );
+    for budget in [660, 180] {
+        let (text, truncated) = focus_document(&input, "BLEU", budget, true);
+        assert!(
+            truncated
+                && text.len() <= budget
+                && text.contains("## Page 2\n\n### Results\n\nBLEU improved."),
+            "{text}"
+        );
+    }
 }

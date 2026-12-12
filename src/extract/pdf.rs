@@ -108,6 +108,8 @@ struct PdfWorkerRequestHeader {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PdfWorkerResponseMeta {
+    #[serde(default)]
+    title: Option<String>,
     ok: bool,
     #[serde(default)]
     error: Option<PdfWorkerError>,
@@ -371,7 +373,7 @@ async fn extract_pdf_worker(
     };
 
     let draft = super::ExtractedDocumentDraft::from(
-        ExtractedDocument::plain(None, raw_content, resp.meta.truncated)
+        ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
             .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string())),
     );
     let doc = draft.finish(options, false, false, redact_authenticated_misses);
@@ -457,6 +459,7 @@ fn read_worker_request() -> std::result::Result<(PdfWorkerRequestHeader, Vec<u8>
 fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
+            title: None,
             ok: false,
             error: Some(err),
             page_count: 0,
@@ -549,6 +552,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     };
 
     let page_count = doc.page_count();
+    let mut title = doc.metadata_title();
 
     let max_pages = req.max_pages.min(MAX_PDF_PAGES);
     let max_text_bytes = req.max_text_bytes.min(MAX_PDF_TEXT_BYTES);
@@ -586,7 +590,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut page_starts = Vec::new();
 
     for page_idx in 0..pages_to_inspect {
-        let mut page_text = match doc.extract_page(page_idx, is_md) {
+        let (mut page_text, heading) = match doc.extract_page(page_idx, is_md) {
             Ok(text) => text,
             Err(()) => {
                 failed_pages += 1;
@@ -596,6 +600,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
                 continue;
             }
         };
+        title = title.or(heading);
         if req.strip_concealed_unicode {
             super::strip_concealed_unicode(&mut page_text);
         }
@@ -666,10 +671,16 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         ContentOutcome::IncompleteShell
     };
 
+    if req.strip_concealed_unicode {
+        if let Some(title) = title.as_mut() {
+            super::strip_concealed_unicode(title);
+        }
+    }
     let content = out.trim_end().to_owned();
     page_starts.retain(|&(_, start)| start < content.len());
     PdfWorkerResponse {
         meta: PdfWorkerResponseMeta {
+            title: title.filter(|s| !s.trim().is_empty()),
             ok: true,
             error: None,
             page_count,

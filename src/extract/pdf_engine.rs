@@ -90,7 +90,24 @@ impl ReadOnlyPdf {
         (!items.is_empty()).then_some(items)
     }
 
-    pub(super) fn extract_page(&self, page_idx: usize, markdown: bool) -> Result<String, ()> {
+    pub(super) fn metadata_title(&self) -> Option<String> {
+        let bytes = self.pdf.metadata().title.as_deref()?;
+        // Bound untrusted metadata before decoding and serializing to the worker pipe.
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let title = decode_pdf_text_string(bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!title.is_empty() && !title.eq_ignore_ascii_case("untitled")).then_some(title)
+    }
+
+    pub(super) fn extract_page(
+        &self,
+        page_idx: usize,
+        markdown: bool,
+    ) -> Result<(String, Option<String>), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
         let mut font_cache = self.font_cache.borrow_mut();
         let mut extractor = PageTextExtractor::new(page, &mut font_cache);
@@ -98,7 +115,19 @@ impl ReadOnlyPdf {
             extractor.run_stream(stream, page.resources(), 0);
         }
         let (page_w, _) = page.render_dimensions();
-        Ok(format_spans(extractor.spans, page_w, markdown))
+        let (mut text, title) = format_spans(extractor.spans, page_w, markdown, page_idx == 0);
+        // Keep rotated labels outside the prose layout and heading hierarchy.
+        for spans in [extractor.figure_spans, extractor.vertical_spans] {
+            let mut labels = group_region_into_lines(spans);
+            retain_aligned_columns(&mut labels);
+            for label in labels {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&label.text);
+            }
+        }
+        Ok((text, title))
     }
 
     pub(super) fn page_has_images(&self, page_idx: usize) -> bool {
@@ -1246,6 +1275,8 @@ struct PageTextExtractor<'a> {
     page_w: f32,
     page_h: f32,
     spans: Vec<Span>,
+    vertical_spans: Vec<Span>,
+    figure_spans: Vec<Span>,
     visited_forms: HashSet<ObjectIdentifier>,
 }
 
@@ -1266,6 +1297,8 @@ impl<'a> PageTextExtractor<'a> {
             page_w,
             page_h,
             spans: Vec::new(),
+            vertical_spans: Vec::new(),
+            figure_spans: Vec::new(),
             visited_forms: HashSet::new(),
         }
     }
@@ -1309,10 +1342,18 @@ impl<'a> PageTextExtractor<'a> {
             let (rx0, ry0) = combined.point(0.0, self.state.text_rise);
             let (rx1, ry1) = combined.point(advance, self.state.text_rise);
             let (x0, y) = self.map_page_point(rx0, ry0);
-            let (x1, _) = self.map_page_point(rx1, ry1);
+            let (x1, y1) = self.map_page_point(rx1, ry1);
+            // Test orientation after both CTM and /Rotate. Normalize the writing
+            // direction so the same line assembler groups glyphs along shared x.
+            let (spans, x0, x1, y) = if (y1 - y).abs() > (x1 - x0).abs() * 2.0 {
+                let direction = (y1 - y).signum();
+                (&mut self.vertical_spans, direction * y, direction * y1, -x0)
+            } else {
+                (&mut self.spans, x0, x1, y)
+            };
             let eff_size = (fs * combined.scale_y()).max(1.0);
             let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-            self.spans.push(Span {
+            spans.push(Span {
                 x0: lo_x,
                 x1: hi_x,
                 y,
@@ -1481,7 +1522,15 @@ impl<'a> PageTextExtractor<'a> {
                                     }
                                 }
                                 let saved_inline_fonts = std::mem::take(&mut self.inline_fonts);
+                                let start = self.spans.len();
+                                let vertical_start = self.vertical_spans.len();
                                 self.run_stream(&decoded, &child_res, depth + 1);
+                                // An embedded form dominated by rotated labels is
+                                // typically a plot. Its labels may overlap body text.
+                                let vertical = self.vertical_spans.len() - vertical_start;
+                                if vertical >= 3 && vertical > self.spans.len() - start {
+                                    self.figure_spans.extend(self.spans.drain(start..));
+                                }
                                 self.inline_fonts = saved_inline_fonts;
                                 if let Some(prev) = self.state_stack.pop() {
                                     self.state = prev;
@@ -1500,19 +1549,25 @@ impl<'a> PageTextExtractor<'a> {
 }
 
 struct TextLine {
+    column_starts: Vec<f32>,
     y: f32,
     font_size: f32,
     is_bold: bool,
     text: String,
 }
 
-fn format_spans(spans: Vec<Span>, page_width: f32, markdown: bool) -> String {
+fn format_spans(
+    spans: Vec<Span>,
+    page_width: f32,
+    markdown: bool,
+    first_page: bool,
+) -> (String, Option<String>) {
     let spans: Vec<Span> = spans
         .into_iter()
         .filter(|s| !s.text.trim().is_empty() && s.y.is_finite() && s.x0.is_finite())
         .collect();
     if spans.is_empty() {
-        return String::new();
+        return (String::new(), None);
     }
 
     let body_font_size = compute_median_font_size(&spans);
@@ -1520,14 +1575,52 @@ fn format_spans(spans: Vec<Span>, page_width: f32, markdown: bool) -> String {
     xy_cut_partition(spans, body_font_size, page_width, 0, &mut regions);
 
     let mut blocks: Vec<String> = Vec::new();
+    let mut title = None;
+    let mut largest = 0.0;
+    // A horizontal XY cut can fall between adjacent rows of a sparse table.
+    // Check alignment in reading order across cuts before formatting regions.
+    let mut lines = Vec::new();
+    let mut ranges = Vec::new();
     for region in regions {
-        let lines = group_region_into_lines(region);
-        let formatted = format_region_lines(&lines, body_font_size, markdown);
+        let start = lines.len();
+        lines.extend(group_region_into_lines(region));
+        ranges.push(start..lines.len());
+    }
+    retain_aligned_columns(&mut lines);
+    if first_page {
+        for (idx, line) in lines.iter().enumerate() {
+            if line.font_size > largest
+                && classify_heading_level(line, body_font_size).is_some()
+                && !matches!(
+                    line.text.to_ascii_lowercase().as_str(),
+                    "abstract" | "contents" | "table of contents" | "introduction" | "untitled"
+                )
+            {
+                let mut block = line.text.clone();
+                if let Some(next) = lines.get(idx + 1) {
+                    if (next.font_size - line.font_size).abs() < 0.5
+                        && (line.y - next.y).abs() < line.font_size * 1.6
+                        && classify_heading_level(next, body_font_size).is_some()
+                    {
+                        block.push(' ');
+                        block.push_str(&next.text);
+                    }
+                }
+                if block == line.text && is_part_of_wrapped_block(&lines, idx) {
+                    continue;
+                }
+                largest = line.font_size;
+                title = Some(block);
+            }
+        }
+    }
+    for range in ranges {
+        let formatted = format_region_lines(&lines[range], body_font_size, markdown);
         if !formatted.is_empty() {
             blocks.push(formatted);
         }
     }
-    blocks.join("\n\n")
+    (blocks.join("\n\n"), title)
 }
 
 fn compute_median_font_size(spans: &[Span]) -> f32 {
@@ -1710,6 +1803,7 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
     for (y, _, mut band) in bands {
         band.sort_by(|a, b| a.x0.total_cmp(&b.x0));
         let mut text = String::new();
+        let mut column_starts = vec![band[0].x0];
         let mut prev_x1: Option<f32> = None;
         let mut max_fs = 0.0f32;
         let mut bold_chars = 0usize;
@@ -1725,7 +1819,13 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
 
             if let Some(px1) = prev_x1 {
                 let space_gap = (sp.font_size * 0.16).max(1.2);
-                if !text.ends_with(' ') && !sp.text.starts_with(' ') && sp.x0 - px1 > space_gap {
+                if sp.x0 - px1 > (sp.font_size * 3.0).max(24.0) {
+                    column_starts.push(sp.x0);
+                    text.push('\t');
+                } else if !text.ends_with(' ')
+                    && !sp.text.starts_with(' ')
+                    && sp.x0 - px1 > space_gap
+                {
                     text.push(' ');
                 }
             }
@@ -1736,6 +1836,7 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
         let clean = text.trim().to_string();
         if !clean.is_empty() {
             lines.push(TextLine {
+                column_starts,
                 y,
                 font_size: max_fs.max(1.0),
                 is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
@@ -1744,6 +1845,32 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
         }
     }
     lines
+}
+
+fn retain_aligned_columns(lines: &mut [TextLine]) {
+    // Keep tabs only for runs of at least three aligned rows. A single
+    // oversized space in justified prose does not establish a table.
+    let mut aligned_until = 0;
+    for idx in 0..lines.len() {
+        if lines[idx].column_starts.len() > 1 {
+            if let Some(rows) = lines.get(idx..idx + 3) {
+                let starts = &rows[0].column_starts;
+                if rows[1..].iter().all(|row| {
+                    row.column_starts.len() == starts.len()
+                        && row
+                            .column_starts
+                            .iter()
+                            .zip(starts)
+                            .all(|(a, b)| (a - b).abs() <= 3.0)
+                }) {
+                    aligned_until = idx + 3;
+                }
+            }
+            if idx >= aligned_until {
+                lines[idx].text = lines[idx].text.replace('\t', " ");
+            }
+        }
+    }
 }
 
 fn format_region_lines(lines: &[TextLine], body_size: f32, markdown: bool) -> String {
@@ -1808,9 +1935,18 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
     if trimmed.is_empty() || trimmed.len() > 100 || trimmed.ends_with([',', ';', '.']) {
         return None;
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b'.' || b == b' ')
+    if line.column_starts.len() >= 3
+        || trimmed
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .take(2)
+            .count()
+            < 2
+        || trimmed.contains('=')
+        || (trimmed.contains(['+', '×', '−', '÷', '^', '∑', '≤', '≥'])
+            && !trimmed
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| word.chars().count() > 1))
     {
         return None;
     }
@@ -1854,6 +1990,78 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    fn paper(content: &str, title: Option<&str>) -> ReadOnlyPdf {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!("<< /Title {} >>", title.unwrap_or("()")),
+        ];
+        ReadOnlyPdf::from_bytes(assemble_pdf(&objects, title.map(|_| "/Info 6 0 R"))).unwrap()
+    }
+
+    #[test]
+    fn paper_title_prefers_metadata_then_largest_real_heading() {
+        let content = concat!(
+            "BT /F1 24 Tf 72 750 Td (Abstract) Tj ET\n",
+            "BT /F1 14 Tf 72 700 Td (Introduction) Tj ET\n",
+            "BT /F1 18 Tf 72 650 Td (Title on Page) Tj ET\n",
+            "BT /F1 18 Tf 72 629 Td (Second Line) Tj ET\n",
+            "BT /F1 10 Tf 72 600 Td (A paragraph long enough to determine the body font size and serve as an example.) Tj ET\n",
+        );
+        for (info, expected) in [
+            (None, "Title on Page Second Line"),
+            (Some("()"), "Title on Page Second Line"),
+            (Some("<FEFF00430061006600E9>"), "Café"),
+        ] {
+            let pdf = paper(content, info);
+            let (_, heading) = pdf.extract_page(0, false).unwrap();
+            assert_eq!(pdf.metadata_title().or(heading).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn long_wrapped_title_precedes_prose_suppression() {
+        let first = "Understanding the Structure of Complex Networks";
+        let second = "Through the Study of Distributed Algorithms";
+        let content=format!("BT /F1 20 Tf 72 750 Td ({first}) Tj ET\nBT /F1 20 Tf 72 726 Td ({second}) Tj ET\nBT /F1 10 Tf 72 600 Td ({}) Tj ET\n","ordinary body text ".repeat(8));
+        assert_eq!(
+            paper(&content, None).extract_page(0, true).unwrap().1,
+            Some(format!("{first} {second}"))
+        );
+    }
+
+    #[test]
+    fn paper_axis_labels_columns_and_justified_text_stay_distinct() {
+        let content = concat!(
+            "BT /F1 18 Tf 0 1 -1 0 24 430 Tm (A) Tj (x) Tj (i) Tj (s) Tj ET\n",
+            "BT /F1 18 Tf 0 1 -1 0 24 600 Tm (Label) Tj ET\n",
+            "BT /F1 20 Tf 72 780 Td (E = mc2) Tj ET\n",
+            "BT /F1 16 Tf 72 750 Td (x + y) Tj ET\n",
+            "BT /F1 16 Tf 72 720 Td (Z) Tj ET\n",
+            "BT /F1 16 Tf 72 650 Td (Model) Tj 100 0 Td (Score) Tj 100 0 Td (Rank) Tj ET\n",
+            "BT /F1 10 Tf 72 630 Td (Small) Tj 100 0 Td (3) Tj 100 0 Td (2) Tj ET\n",
+            "BT /F1 10 Tf 72 610 Td (Large) Tj 100 0 Td (7) Tj 100 0 Td (1) Tj ET\n",
+            "BT /F1 10 Tf 72 540 Td (Justified) Tj 64 0 Td (words in a long paragraph of ordinary body text.) Tj ET\n",
+        );
+        let (text, title) = paper(content, None).extract_page(0, true).unwrap();
+        assert!(
+            text.contains("Axis")
+                && text
+                    .lines()
+                    .filter(|l| l.contains("Axis"))
+                    .all(|l| !l.contains('\t')),
+            "{text}"
+        );
+        assert!(text.contains("Model\tScore\tRank"), "{text}");
+        assert!(text.contains("Small\t3\t2"), "{text}");
+        assert!(text.contains("Justified words"), "{text}");
+        assert!(!text.contains('#'), "{text}");
+        assert_eq!(title, None);
     }
 
     #[test]
@@ -1905,7 +2113,7 @@ mod tests {
                 text: format!("Right line {row}"),
             });
         }
-        let text = format_spans(spans, 612.0, false);
+        let (text, _) = format_spans(spans, 612.0, false, true);
         let left4 = text.find("Left line 4").unwrap();
         let right0 = text.find("Right line 0").unwrap();
         assert!(
@@ -1958,7 +2166,7 @@ mod tests {
             format!("<< /Length {} >>\nstream\n{}endstream", cmap.len(), cmap),
         ];
         let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid CJK PDF");
-        let text = pdf.extract_page(0, false).expect("extract CJK page");
+        let (text, _) = pdf.extract_page(0, false).expect("extract CJK page");
         assert_eq!(text.trim(), "中文 测试");
     }
 
@@ -1987,7 +2195,7 @@ mod tests {
         ];
         let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).expect("valid rotated PDF");
 
-        let page0 = pdf.extract_page(0, false).expect("extract /Rotate 90 page");
+        let (page0, _) = pdf.extract_page(0, false).expect("extract /Rotate 90 page");
         let h_pos = page0.find("First Heading").expect("missing heading");
         let b_pos = page0
             .find("Rotated Body Line")
@@ -1997,7 +2205,7 @@ mod tests {
             "heading must precede body on /Rotate 90 page:\n{page0}"
         );
 
-        let page1 = pdf
+        let (page1, _) = pdf
             .extract_page(1, false)
             .expect("extract /Rotate 270 page");
         let top_pos = page1.find("Top 270").expect("missing top 270");

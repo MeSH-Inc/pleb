@@ -370,6 +370,15 @@ pub(super) fn raw_forge_draft(
     options: &ExtractOptions,
 ) -> Result<extract::ExtractedDocumentDraft, FetchError> {
     match recipe {
+        ProjectionRecipe::StructuredData { .. }
+            if options.scope == extract::ExtractionScope::Full && options.sections.is_empty() =>
+        {
+            // Preserve source whitespace and JSON key order, without Markdown fences.
+            let text = std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .unwrap_or_else(|_| extract::decode_text_bytes(bytes, content_type));
+            Ok(ExtractedDocument::plain(None, text, false).into())
+        }
         ProjectionRecipe::RawForgeCode { filename, language } => Ok(extract::raw_code_draft(
             filename,
             &extract::decode_text_bytes(bytes, content_type),
@@ -386,6 +395,15 @@ pub(super) fn raw_forge_draft(
             &super::parse_http_url(logical_url)?,
             options,
         ),
+        ProjectionRecipe::StructuredData {
+            content_type: mime,
+            base_url: Some(url),
+        } => Ok(extract::extract_document_bytes_draft(
+            bytes,
+            &super::parse_http_url(url)?,
+            mime.as_deref(),
+            options,
+        )?),
         _ => unreachable!("expected forge recipe"),
     }
 }
@@ -406,6 +424,23 @@ pub(super) fn network_recipe(
     document_recipe(body, final_url, Some(final_url.to_string()), content_type)
 }
 
+pub(super) fn data_content_type(
+    format: extract::data::DataFormat,
+    original: Option<&str>,
+) -> String {
+    use extract::data::DataFormat;
+    let mime = match format {
+        DataFormat::Json => "application/json",
+        DataFormat::Ndjson => "application/x-ndjson",
+        DataFormat::Csv => "text/csv",
+        DataFormat::Tsv => "text/tab-separated-values",
+    };
+    match original.and_then(|s| s.split_once(';')) {
+        Some((_, parameters)) => format!("{mime};{parameters}"),
+        None => mime.to_owned(),
+    }
+}
+
 pub(crate) fn document_recipe(
     body: &[u8],
     format_url: &url::Url,
@@ -423,24 +458,9 @@ pub(crate) fn document_recipe(
         ProjectionRecipe::NegotiatedMarkdown { base_url }
     } else {
         let data = extract::effective_data_format(mime.as_deref(), format_url, body);
-        let inferred_mime = match (mime.as_deref(), data) {
-            (Some("text/plain"), Some(extract::data::DataFormat::Json)) => Some("application/json"),
-            (Some("text/plain"), Some(extract::data::DataFormat::Ndjson)) => {
-                Some("application/x-ndjson")
-            }
-            (Some("text/plain"), Some(extract::data::DataFormat::Csv)) => Some("text/csv"),
-            (Some("text/plain"), Some(extract::data::DataFormat::Tsv)) => {
-                Some("text/tab-separated-values")
-            }
-            _ => None,
-        };
-        let content_type = if let (Some(mime), Some(original)) = (inferred_mime, content_type) {
-            Some(original.split_once(';').map_or_else(
-                || mime.to_owned(),
-                |(_, parameters)| format!("{mime};{parameters}"),
-            ))
-        } else {
-            content_type.map(str::to_owned)
+        let content_type = match (mime.as_deref(), data) {
+            (Some("text/plain"), Some(format)) => Some(data_content_type(format, content_type)),
+            _ => content_type.map(str::to_owned),
         };
         if data.is_some()
             || matches!(

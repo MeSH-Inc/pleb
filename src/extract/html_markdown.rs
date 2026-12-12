@@ -33,7 +33,8 @@ pub(crate) struct MarkdownRenderOptions<'a> {
 #[derive(Clone, Copy)]
 struct PrunedHooks<'a> {
     rescued: &'a HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &'a HashSet<NodeId>,
+    hints: &'a super::dom::RenderHints,
+    captions: &'a std::cell::RefCell<HashMap<NodeId, Option<String>>>,
 }
 
 /// Render a pruned `ego_tree` DOM subtree directly into Markdown in one pass,
@@ -41,14 +42,15 @@ struct PrunedHooks<'a> {
 pub(crate) fn render_pruned_dom_to_markdown(
     root: NodeRef<'_, Node>,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
-    math_only_nodes: &HashSet<NodeId>,
+    hints: &super::dom::RenderHints,
     opts: MarkdownRenderOptions<'_>,
     out: &mut String,
 ) {
     let mut seen_hrefs = HashSet::new();
     let hooks = PrunedHooks {
         rescued,
-        math_only_nodes,
+        hints,
+        captions: &Default::default(),
     };
     let rendered = render_subtree(root, false, false, hooks, opts, &mut seen_hrefs);
     out.push_str(&rendered);
@@ -60,6 +62,8 @@ enum FrameKind {
     Heading(u8),
     Blockquote,
     Bold,
+    Strike,
+    Term,
     Italic,
     InlineCode,
     Anchor { href: Option<String> },
@@ -222,7 +226,7 @@ fn render_steps<'a>(
                     handle_math_only_node(node, in_interactive, &mut frames, &mut work);
                     continue;
                 }
-                if hooks.math_only_nodes.contains(&node.id()) {
+                if hooks.hints.math_only_nodes.contains(&node.id()) {
                     for child in node.children().rev() {
                         work.push(Step::Enter {
                             node: child,
@@ -348,13 +352,17 @@ fn handle_element<'a>(
     // SVG diagrams & table-cell icon labels.
     if tag == "svg" {
         if !in_interactive {
-            if let Some(summary) = extract_svg_diagram_summary(node, el) {
+            if let Some(cell_label) = extract_cell_svg_label(node, el, hooks.hints) {
+                if cell_label == "[icon]" {
+                    push_inline_output(frames, &cell_label);
+                } else {
+                    emit_text_node(&cell_label, frames);
+                }
+            } else if let Some(summary) = extract_svg_diagram_summary(node, el) {
                 let trimmed = summary.trim();
                 if !trimmed.is_empty() {
                     push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
                 }
-            } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                emit_text_node(&cell_label, frames);
             }
         }
         return;
@@ -453,6 +461,34 @@ fn handle_element<'a>(
         }
         return;
     }
+    if matches!(tag, "object" | "embed") {
+        if let Some(src) = super::resources::embedded_svg_src(el, opts.base_url) {
+            if opts.include_images {
+                let mut captions = hooks.captions.borrow_mut();
+                let figure = node.ancestors().find(|n| {
+                    n.value()
+                        .as_element()
+                        .is_some_and(|e| e.name() == "figure" || has_class_token(e, "figure"))
+                });
+                let caption = figure.and_then(|figure| {
+                    captions
+                        .entry(figure.id())
+                        .or_insert_with(|| super::resources::find_figcaption_text(figure))
+                        .as_deref()
+                });
+                let label = super::resources::embedded_svg_label(el, caption);
+                if let Some(md) = format_image_markdown(
+                    src,
+                    Some(label.as_deref().unwrap_or("diagram")),
+                    None,
+                    opts,
+                ) {
+                    push_inline_output(frames, &md);
+                }
+            }
+            return;
+        }
+    }
     if tag == "img" {
         if let Some(raw_src) = resolve_img_src(el) {
             if let Some(md) =
@@ -480,9 +516,35 @@ fn handle_element<'a>(
         }
     }
 
+    if el.attr("data-grid").is_some() && el.attr("role").is_none() {
+        if let Some(rows) = labelled_grid_rows(node) {
+            for row in rows {
+                let mut cells = row.into_iter().map(|cell| {
+                    let value =
+                        render_children(cell.children(), in_interactive, hooks, opts, seen_hrefs);
+                    let value = normalize_table_cell(&value);
+                    match cell.value().as_element().and_then(super::dom::grid_column) {
+                        Some(label) => format!("{label}={value}"),
+                        None => value,
+                    }
+                });
+                let feature = cells.next().expect("validated grid row");
+                let values = cells.collect::<Vec<_>>().join(", ");
+                push_block_output(frames, &format!("\n\n{feature}: {values}\n\n"));
+            }
+            return;
+        }
+    }
+
     // Tables (code gutters, equation layout, nested layout, and normalized GFM pipe tables).
+    if tag != "table" && matches!(el.attr("role"), Some("table" | "grid" | "treegrid")) {
+        if let Some(md) = render_markdown_table(node, in_interactive, hooks, opts, seen_hrefs) {
+            push_block_output(frames, &md);
+            return;
+        }
+    }
     if tag == "table" {
-        if !subtree_has_table_content(node) {
+        if !subtree_has_table_content(node, hooks.hints) {
             return;
         }
         if let Some((lang, code)) = try_extract_code_gutter_table(node) {
@@ -606,6 +668,20 @@ fn handle_element<'a>(
         return;
     }
 
+    if tag == "span"
+        && matches!(node.parent().map(|p| p.value()), Some(Node::Element(p)) if p.name() == "figcaption")
+        && matches!(node.prev_sibling().map(|p| p.value()), Some(Node::Element(p)) if p.name() == "span")
+        && frames
+            .last()
+            .is_some_and(|f| f.buf.ends_with(char::is_alphanumeric))
+        && node
+            .descendants()
+            .find_map(|n| n.value().as_text())
+            .is_some_and(|t| t.starts_with(char::is_alphanumeric))
+    {
+        push_inline_output(frames, " ");
+    }
+
     // Classify remaining elements into FrameKind.
     let frame_kind = match tag {
         "p" => Some((FrameKind::Paragraph, true, false)),
@@ -616,6 +692,8 @@ fn handle_element<'a>(
         "h5" => Some((FrameKind::Heading(5), true, false)),
         "h6" => Some((FrameKind::Heading(6), true, false)),
         "blockquote" => Some((FrameKind::Blockquote, true, false)),
+        "s" | "del" | "strike" => Some((FrameKind::Strike, false, false)),
+        "dt" => Some((FrameKind::Term, true, false)),
         "strong" | "b" => Some((FrameKind::Bold, false, false)),
         "em" | "i" => Some((FrameKind::Italic, false, false)),
         "code" => Some((FrameKind::InlineCode, false, true)),
@@ -791,6 +869,8 @@ fn finalize_frame(
             out.push_str("\n\n");
             Some(out)
         }
+        FrameKind::Strike => format_emphasis(&content, "~~"),
+        FrameKind::Term => format_emphasis(content.trim(), "**").map(|t| format!("\n\n{t}\n\n")),
         FrameKind::Bold => format_emphasis(&content, "**"),
         FrameKind::Italic => format_emphasis(&content, "*"),
         FrameKind::InlineCode => format_inline_code(&content),
@@ -1042,37 +1122,129 @@ fn render_unwrapped_layout_table(
     }
 }
 
-fn render_markdown_table<'a>(
-    table: NodeRef<'a, Node>,
-    in_interactive: bool,
-    hooks: PrunedHooks<'_>,
-    opts: MarkdownRenderOptions<'_>,
-    seen_hrefs: &mut HashSet<String>,
-) -> Option<String> {
-    struct RawCell<'a> {
-        node: NodeRef<'a, Node>,
-        is_th: bool,
-        is_scope_row: bool,
-        colspan: usize,
-        rowspan: usize,
+// Flat CSS matrices have one unlabelled feature followed by the same
+// explicit, ordered column names in every row. Validate before rendering.
+fn labelled_grid_rows(node: NodeRef<'_, Node>) -> Option<Vec<Vec<NodeRef<'_, Node>>>> {
+    let mut rows: Vec<Vec<_>> = Vec::new();
+    let mut columns = Vec::new();
+    for cell in node.children() {
+        if matches!(cell.value(), Node::Text(t) if !t.trim().is_empty()) {
+            return None;
+        }
+        let Some(el) = cell.value().as_element() else {
+            continue;
+        };
+        el.attr("data-grid-cell")?;
+        if !is_short_grid_cell(cell) {
+            return None;
+        }
+        if let Some(label) = super::dom::grid_column(el) {
+            let index = rows.last()?.len() - 1;
+            if index >= 7
+                || label.is_empty()
+                || label.len() > 48
+                || !label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -_.".contains(c))
+            {
+                return None;
+            }
+            if rows.len() == 1 {
+                if columns.contains(&label) {
+                    return None;
+                }
+                columns.push(label);
+            } else if columns.get(index) != Some(&label) {
+                return None;
+            }
+            rows.last_mut()?.push(cell);
+        } else {
+            collapsed_node_text(cell)?;
+            rows.push(vec![cell]);
+        }
     }
-    struct RawRow<'a> {
-        from_thead: bool,
-        cells: Vec<RawCell<'a>>,
-    }
+    (rows.len() >= 2 && columns.len() >= 2 && rows.iter().all(|row| row.len() == columns.len() + 1))
+        .then_some(rows)
+}
 
+fn is_short_grid_cell(cell: NodeRef<'_, Node>) -> bool {
+    !cell
+        .descendants()
+        .filter_map(|n| n.value().as_element())
+        .any(|e| {
+            e.attr("data-grid").is_some()
+                || super::dom::is_heading_tag(e.name())
+                || matches!(e.name(), "ul" | "ol" | "dl" | "table")
+                || matches!(
+                    e.attr("role"),
+                    Some("grid" | "treegrid" | "table" | "heading" | "list")
+                )
+        })
+        && collapsed_node_text(cell).is_none_or(|t| t.len() <= 200)
+}
+
+struct RawCell<'a> {
+    node: NodeRef<'a, Node>,
+    is_th: bool,
+    is_scope_row: bool,
+    colspan: usize,
+    rowspan: usize,
+}
+struct RawRow<'a> {
+    from_thead: bool,
+    cells: Vec<RawCell<'a>>,
+}
+
+struct TableRows<'a> {
+    rows: Vec<RawRow<'a>>,
+    caption_node: Option<NodeRef<'a, Node>>,
+    has_any_th: bool,
+    has_any_thead: bool,
+    has_spans: bool,
+}
+
+fn direct_text(node: NodeRef<'_, Node>) -> bool {
+    node.children()
+        .any(|n| matches!(n.value(),Node::Text(t) if !t.trim().is_empty()))
+}
+
+fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
     let mut caption_node: Option<NodeRef<'a, Node>> = None;
     let mut rows: Vec<RawRow<'a>> = Vec::new();
     let mut has_any_th = false;
     let mut has_any_thead = false;
     let mut has_spans = false;
 
+    let aria = table.value().as_element()?.name() != "table";
+    if aria && direct_text(table) {
+        return None;
+    }
+    let mut invalid_row = false;
     let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
         let mut cells = Vec::new();
+        if aria
+            && (direct_text(tr)
+                || tr
+                    .value()
+                    .as_element()
+                    .is_some_and(|e| e.attr("aria-colindex").is_some_and(|i| i.trim() != "1")))
+        {
+            invalid_row = true;
+        }
         for cell in tr.children() {
             if let Node::Element(cel) = cell.value() {
-                if matches!(cel.name(), "th" | "td") {
-                    let is_th = cel.name() == "th";
+                if matches!(cel.name(), "th" | "td") || (aria && super::dom::is_table_cell(cel)) {
+                    if aria
+                        && (cel.attr("aria-colspan").is_some()
+                            || cel.attr("aria-rowspan").is_some()
+                            || cel.attr("aria-colindex").is_some_and(|i| {
+                                i.trim().parse::<usize>().ok() != Some(cells.len() + 1)
+                            }))
+                    {
+                        invalid_row = true;
+                    }
+                    let is_th =
+                        cel.name() == "th" || (aria && cel.attr("role") == Some("columnheader"));
                     let is_scope_row = cel.attr("scope").is_some_and(|s| {
                         matches!(s.trim().to_ascii_lowercase().as_str(), "row" | "rowgroup")
                     });
@@ -1087,10 +1259,14 @@ fn render_markdown_table<'a>(
                         colspan,
                         rowspan,
                     });
+                } else if aria {
+                    invalid_row = true;
                 }
             }
         }
-        if !cells.is_empty() {
+        if cells.is_empty() {
+            invalid_row = true;
+        } else {
             rows.push(RawRow { from_thead, cells });
         }
     };
@@ -1099,6 +1275,24 @@ fn render_markdown_table<'a>(
         let Node::Element(el) = child.value() else {
             continue;
         };
+        if aria {
+            match el.attr("role") {
+                Some("row") => push_tr(child, false),
+                Some("rowgroup") => {
+                    if direct_text(child) {
+                        return None;
+                    }
+                    for tr in child.children().filter(|n| n.value().is_element()) {
+                        if tr.value().as_element()?.attr("role") != Some("row") {
+                            return None;
+                        }
+                        push_tr(tr, false);
+                    }
+                }
+                _ => return None,
+            }
+            continue;
+        }
         match el.name() {
             "caption" if caption_node.is_none() => caption_node = Some(child),
             "thead" => {
@@ -1125,6 +1319,65 @@ fn render_markdown_table<'a>(
         return None;
     }
 
+    if aria {
+        let cols = rows[0].cells.len();
+        if invalid_row
+            || rows.len() < 2
+            || !(2..=12).contains(&cols)
+            || has_spans
+            || rows.iter().any(|row| {
+                row.cells.len() != cols
+                    || row.cells.iter().any(|cell| !is_short_grid_cell(cell.node))
+            })
+        {
+            return None;
+        }
+        has_any_th = true;
+    }
+    Some(TableRows {
+        rows,
+        caption_node,
+        has_any_th,
+        has_any_thead,
+        has_spans,
+    })
+}
+
+pub(super) fn register_cells(
+    node: NodeRef<'_, Node>,
+    el: &scraper::node::Element,
+    cells: &mut HashSet<NodeId>,
+) {
+    if el.name() == "table" || matches!(el.attr("role"), Some("grid" | "treegrid" | "table")) {
+        if let Some(table) = table_rows(node) {
+            cells.extend(
+                table
+                    .rows
+                    .into_iter()
+                    .flat_map(|row| row.cells.into_iter().map(|cell| cell.node.id())),
+            );
+        }
+    } else if el.attr("data-grid").is_some() && el.attr("role").is_none() {
+        if let Some(rows) = labelled_grid_rows(node) {
+            cells.extend(rows.into_iter().flatten().map(|n| n.id()));
+        }
+    }
+}
+
+fn render_markdown_table<'a>(
+    table: NodeRef<'a, Node>,
+    in_interactive: bool,
+    hooks: PrunedHooks<'_>,
+    opts: MarkdownRenderOptions<'_>,
+    seen_hrefs: &mut HashSet<String>,
+) -> Option<String> {
+    let TableRows {
+        rows,
+        caption_node,
+        has_any_th,
+        has_any_thead,
+        has_spans,
+    } = table_rows(table)?;
     let row0 = &rows[0];
     let row0_all_th = row0.cells.iter().all(|c| c.is_th);
     let row0_has_scope_row = row0.cells.iter().any(|c| c.is_scope_row);

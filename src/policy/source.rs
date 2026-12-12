@@ -1,11 +1,13 @@
 use std::net::IpAddr;
 use url::Url;
 
+use crate::extract::data::DataFormat;
 use crate::policy::parent_domain;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawSourceKind {
     Markdown,
+    StructuredData(DataFormat),
     Code { language: Option<&'static str> },
 }
 
@@ -245,10 +247,12 @@ fn classify_filename(filename: &str) -> Option<RawSourceKind> {
         if is_binary_extension(ext) {
             return None;
         }
-        if matches!(ext, "md" | "markdown" | "mdx") {
-            return Some(RawSourceKind::Markdown);
-        }
         let language = match ext {
+            "md" | "markdown" | "mdx" => return Some(RawSourceKind::Markdown),
+            "csv" => return Some(RawSourceKind::StructuredData(DataFormat::Csv)),
+            "tsv" => return Some(RawSourceKind::StructuredData(DataFormat::Tsv)),
+            "json" => return Some(RawSourceKind::StructuredData(DataFormat::Json)),
+            "ndjson" | "jsonl" => return Some(RawSourceKind::StructuredData(DataFormat::Ndjson)),
             "rs" => Some("rust"),
             "py" => Some("python"),
             "js" | "mjs" | "cjs" => Some("javascript"),
@@ -267,7 +271,7 @@ fn classify_filename(filename: &str) -> Option<RawSourceKind> {
             "zsh" => Some("zsh"),
             "toml" => Some("toml"),
             "yaml" | "yml" => Some("yaml"),
-            "json" | "jsonc" => Some("json"),
+            "jsonc" => Some("json"),
             "sql" => Some("sql"),
             "css" | "scss" => Some("css"),
             "html" | "htm" => Some("html"),

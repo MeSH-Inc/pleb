@@ -702,7 +702,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |
 | `--no-navigate` | `no_navigate` | boolean | — | Read the CDP tab in place. Never navigates or mutates the page. Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected origin. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
-| `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed in-landmark `[aria-expanded="false"][aria-controls]` disclosures. `all`: Tabs and disclosures. |
+| `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP manifest. |
 | `--no-images` | `no_images` | boolean | — | Drop Markdown images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap Markdown links. |
@@ -723,7 +723,7 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 <!-- /pleb:reference -->
 
 - `--raw` writes the response bytes without extraction or host rewrites. It rejects extraction and projection flags, `--json`, `--jsonl`, `--stage`, batch mode, and writing to a TTY without `-o`.
-- `--reveal` reveals hidden in-landmark panels: `tabs` (`[role="tabpanel"]`), `disclosures` (paired `[aria-expanded="false"][aria-controls]`), or `all`, up to 32 panels. Browser renders (`--render auto`, `cef`, `cdp`) click controls inside `<main>`/`[role="main"]` before capture, skip navigation, form, authentication and destructive labels, and stop cleanly on navigation. `--render cronet`, `--no-navigate` and `pleb extract` rescue only panels already in the DOM.
+- `--reveal` reveals hidden in-landmark panels: `tabs` (`[role="tabpanel"]`), `disclosures` (`[aria-expanded="false"]`), or `all`, up to 32 panels. Disclosures use `aria-controls` when present. Without it, a button can reveal one adjacent hidden or inert panel with at least 32 bytes of text in the same wrapper. Browser renders (`--render auto`, `cef`, `cdp`) click controls inside `<main>`/`[role="main"]` before capture, skip navigation, form, authentication and destructive labels, and stop cleanly on navigation. `--render cronet`, `--no-navigate` and `pleb extract` rescue only panels already in the DOM.
 - `--scroll` runs progressive downward viewport scrolls over CEF `v6-meta` or navigated CDP, with quiet-window waits and an early exit when the page stops growing.
 - `--no-navigate` takes a passive snapshot of an already-loaded loopback `ws://127.0.0.1|localhost|[::1]/.../devtools/page/<id>` tab. An optional positional URL asserts the expected origin. The result has `strategy: "cdp_attach"` and `status_code: 0`; the tab is never navigated or mutated, and `Fetch.enable`, `Page.navigate` and `site-cache.json` writes never happen.
 - `--no-cache` bypasses `<state_dir>/page-cache/`, the strictly anonymous RFC 9111 HTTP cache (`64 MiB` LRU with conditional `304` revalidation). The cache is never used for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, or `private`/`no-store` responses.
@@ -769,7 +769,7 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--url` | `url` | HTTP(S) URL | — | Base URL; never fetched. Resolves relative links and supplies the base href fallback and metadata; relative links stay unexpanded without it. |
 | `--content-type` | `content_type` | string | — | Input MIME type. Inferred from the file or URL extension when omitted; defaults to `text/html`. |
 | `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
-| `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed in-landmark `[aria-expanded="false"][aria-controls]` disclosures. `all`: Tabs and disclosures. |
+| `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP manifest. |
 | `--no-images` | `no_images` | boolean | — | Drop Markdown images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap Markdown links. |

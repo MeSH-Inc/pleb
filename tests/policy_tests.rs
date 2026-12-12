@@ -360,6 +360,19 @@ fn response_classifier_covers_challenges_js_shells_and_normal_pages() {
     ));
     assert!(parsed.is_none());
 
+    let loading = r#"<main><div id="root"></div><p>Loading your personalized dashboard...</p></main><noscript>Please enable JavaScript to continue</noscript><script src="/app.js"></script>"#;
+    assert!(matches!(
+        classify_response_with_parsed(200, true, loading, &mut parsed),
+        ResponseClassification::JavaScriptShell { .. }
+    ));
+    assert!(parsed.is_none());
+
+    // The empty SPA root is also sufficient without a recognized phrase.
+    assert!(matches!(
+        classify_response_with_parsed(200, true, &loading.replace(" to continue", ""), &mut None),
+        ResponseClassification::JavaScriptShell { .. }
+    ));
+
     assert_eq!(
         classify_response_with_parsed(200, true, normal_page, &mut parsed),
         ResponseClassification::Ok
