@@ -64,13 +64,16 @@ async fn spawn_auth_test_server() -> (u16, RequestLog) {
                 let resp = match path.as_str() {
                     "/robots.txt" => {
                         // Sets a trap cookie to verify robots.txt never pollutes the auth jar.
-                        "HTTP/1.1 200 OK\r\n\
-                         Set-Cookie: robots_trap=evil_1; Path=/\r\n\
-                         Content-Type: text/plain\r\n\
-                         Content-Length: 26\r\n\
-                         Connection: close\r\n\r\n\
-                         User-agent: *\nAllow: /\n"
-                            .to_string()
+                        let body = "User-agent: *\nAllow: /\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Set-Cookie: robots_trap=evil_1; Path=/\r\n\
+                             Content-Type: text/plain\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
                     }
                     "/start" => {
                         if cookie_str.contains("sid=init_secret_1") {
