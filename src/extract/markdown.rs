@@ -370,6 +370,14 @@ pub(crate) fn demote_nested_headings(md: &str) -> String {
 }
 
 pub fn compact_markdown(md: &str) -> String {
+    compact_rows(md, false, false)
+}
+
+pub(super) fn compact_html_markdown(md: &str, full: bool) -> String {
+    compact_rows(md, true, full)
+}
+
+fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
     let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut pending_table: Vec<CompactTableRow> = Vec::new();
     let mut fence = FenceTracker::default();
@@ -387,7 +395,7 @@ pub fn compact_markdown(md: &str) -> String {
         }
         let has_data_row = pending.iter().any(|r| !r.is_sep);
         let all_data_empty = has_data_row && pending.iter().all(|r| r.is_sep || r.all_empty);
-        if all_data_empty {
+        if all_data_empty && !full {
             pending.clear();
             if out.last().is_some_and(|l| l.is_empty()) {
                 *blank_run = 1;
@@ -401,7 +409,8 @@ pub fn compact_markdown(md: &str) -> String {
             .drain(..)
             .enumerate()
             .filter_map(|(idx, row)| {
-                (row.is_sep || !row.all_empty || (idx == 0 && keep_row0_for_sep)).then_some(row)
+                (preserve_rows || row.is_sep || !row.all_empty || (idx == 0 && keep_row0_for_sep))
+                    .then_some(row)
             })
             .collect();
         if kept_rows.is_empty() {

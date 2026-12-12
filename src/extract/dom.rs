@@ -150,19 +150,46 @@ pub enum LinkPriority {
     Chrome,
 }
 
-fn link_priority(element: NodeRef<'_>) -> LinkPriority {
-    for ancestor in element.ancestors() {
-        let Some(tag) = ancestor.value().as_element() else {
-            continue;
-        };
-        if matches!(tag.name(), "nav" | "header" | "footer") {
-            return LinkPriority::Chrome;
-        }
-        if matches!(tag.name(), "main" | "article") || tag.attr("role") == Some("main") {
-            return LinkPriority::Content;
-        }
+fn inherited_priority(node: NodeRef<'_>, tag: &Element, parent: LinkPriority) -> LinkPriority {
+    if parent == LinkPriority::Chrome {
+        return parent;
     }
-    LinkPriority::Normal
+    let role = tag.attr("role").unwrap_or_default();
+    if matches!(tag.name(), "nav" | "header" | "footer" | "menu")
+        || eq_any_ci(
+            role,
+            &["navigation", "menubar", "menu", "banner", "contentinfo"],
+        )
+        || [tag.attr("class"), tag.attr("id")]
+            .into_iter()
+            .flatten()
+            .flat_map(str::split_ascii_whitespace)
+            .any(|t| {
+                eq_any_ci(
+                    t,
+                    &[
+                        "navbar",
+                        "nav-bar",
+                        "topbar",
+                        "top-bar",
+                        "menu",
+                        "mainmenu",
+                        "main-menu",
+                        "submenu",
+                        "site-nav",
+                        "topnav",
+                        "nav",
+                    ],
+                )
+            })
+        || (tag.name() == "table" && navigation_table(node, true))
+    {
+        LinkPriority::Chrome
+    } else if matches!(tag.name(), "main" | "article") || eq_any_ci(role, &["main", "article"]) {
+        LinkPriority::Content
+    } else {
+        parent
+    }
 }
 
 impl ParsedHtml {
@@ -622,8 +649,19 @@ impl ParsedHtml {
         let base = self.effective_base_url(page_url);
         let mut links: Vec<(Url, Option<String>, LinkPriority)> = Vec::new();
         let mut seen = HashMap::<String, usize>::new();
-
-        for (element, el) in self.doc.elements() {
+        let mut stack = vec![(self.doc.root_element(), LinkPriority::Normal)];
+        while let Some((element, parent)) = stack.pop() {
+            let Some(el) = element.value().as_element() else {
+                continue;
+            };
+            let inherited = inherited_priority(element, el, parent);
+            stack.extend(
+                element
+                    .children()
+                    .rev()
+                    .filter(|n| n.value().is_element())
+                    .map(|n| (n, inherited)),
+            );
             if el.name() != "a" {
                 continue;
             }
@@ -640,7 +678,9 @@ impl ParsedHtml {
                         continue;
                     }
                     let norm = normalize_crawl_url(&resolved);
-                    let priority = link_priority(element);
+                    let priority = if parent == LinkPriority::Normal && element.child_elements().any(|n| matches!(n.value(), Node::Element(e) if e.name()=="img" && has_class_token(e,"logo"))) {
+                        LinkPriority::Chrome
+                    } else { parent };
                     if let Some(&index) = seen.get(&norm) {
                         links[index].2 = links[index].2.min(priority);
                     } else {
@@ -751,6 +791,7 @@ impl ParsedHtml {
         include_links: bool,
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         let opts = super::html_markdown::MarkdownRenderOptions {
+            full: mode == ExtractionScope::Full,
             base_url,
             include_images,
             include_links,
@@ -764,7 +805,11 @@ impl ParsedHtml {
                 super::html_markdown::render_pruned_dom_to_markdown(r, rescued, hints, opts, o)
             },
         );
-        (super::markdown::compact_markdown(&raw), resources, ui_gates)
+        (
+            super::markdown::compact_html_markdown(&raw, opts.full),
+            resources,
+            ui_gates,
+        )
     }
 
     pub(crate) fn into_sanitized_html_fragment(
@@ -1891,20 +1936,44 @@ fn editorial_widget(node: NodeRef<'_>, el: &Element) -> bool {
             || (social && (links >= 2 || control)))
 }
 
-fn navigation_table(node: NodeRef<'_>) -> bool {
-    let top = node.prev_siblings().all(|n| !n.value().is_element())
-        && node
-            .parent()
-            .and_then(|p| p.value().as_element())
-            .is_some_and(|e| matches!(e.name(), "main" | "body" | "header" | "nav" | "td"));
-    if !top {
-        return false;
+fn navigation_table(node: NodeRef<'_>, ranking: bool) -> bool {
+    let mut current = node;
+    loop {
+        let mut previous = current.prev_siblings().filter(|n| {
+            n.value().is_element() || n.value().as_text().is_some_and(|t| !t.trim().is_empty())
+        });
+        if let Some(logo) = previous.next() {
+            if previous.next().is_some()
+                || !logo.value().as_element().is_some_and(|e| {
+                    matches!(e.name(), "header" | "img")
+                        || e.attr("role") == Some("banner")
+                        || has_class_token(e, "logo")
+                        || has_class_token(e, "banner")
+                        || (e.name() == "a"
+                            && logo.child_elements().any(
+                                |n| matches!(n.value(),Node::Element(img) if img.name()=="img"),
+                            ))
+                })
+            {
+                return false;
+            }
+        }
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        match parent.value().as_element().map(Element::name) {
+            Some("main" | "body" | "header" | "nav" | "td") => break,
+            Some("div" | "center") if ranking => current = parent,
+            _ => return false,
+        }
     }
+    let mut cells = 0;
     let mut account_link = false;
     let (mut rows, mut links, mut pipes) = (0, 0, 0);
     for n in node.descendants().skip(1) {
         match n.value() {
             Node::Element(e) => match e.name() {
+                "td" => cells += 1,
                 "table" | "th" | "caption" | "pre" | "code" => return false,
                 "tr" => {
                     rows += 1;
@@ -1930,7 +1999,76 @@ fn navigation_table(node: NodeRef<'_>) -> bool {
             _ => {}
         }
     }
-    account_link && rows == 1 && links >= 5 && pipes >= 3
+    // Ranking can demote a link strip without the stronger account-menu
+    // evidence required to remove a table from extracted content.
+    if ranking {
+        rows == 1 && links >= 3 && (pipes >= 2 || links == cells)
+    } else {
+        account_link && rows == 1 && links >= 5 && pipes >= 3
+    }
+}
+
+fn wiki_edit_link(node: NodeRef<'_>, el: &Element) -> bool {
+    let href = el.attr("href").unwrap_or_default();
+    let edit = href
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|p| p == "action=edit"));
+    let mut icon = false;
+    for (_, image) in node.elements().skip(1) {
+        if image.name() == "span" {
+            continue;
+        }
+        if image.name() != "img" || icon {
+            return false;
+        }
+        let src = image.attr("src").unwrap_or_default();
+        let file = src
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let name = file.split_once("px-").map_or(file, |(_, name)| name);
+        let alt = image.attr("alt").unwrap_or_default().trim();
+        if !name.starts_with("OOjs_UI_icon_edit")
+            || !(edit || href.ends_with("/wiki/Edit") || has_class_token(image, "mw-file-element"))
+            || !(alt.is_empty()
+                || eq_any_ci(
+                    alt,
+                    &[
+                        "edit",
+                        "edit data",
+                        "edit section",
+                        "edit on wikidata",
+                        "ウィキデータを編集",
+                    ],
+                ))
+        {
+            return false;
+        }
+        icon = true;
+    }
+    (icon || edit)
+        && matches!(
+            (icon, node_raw_text(node).trim()),
+            (true, "") | (false, "[±]")
+        )
+}
+
+fn wiki_categories(node: NodeRef<'_>, el: &Element) -> bool {
+    matches!(el.name(), "div" | "aside" | "nav")
+        && has_class_token(el, "catlinks")
+        && (el.attr("id") == Some("catlinks")
+            || node.elements().any(|(_, e)| {
+                has_class_token(e, "mw-normal-catlinks")
+                    || (e.name() == "a"
+                        && e.attr("href")
+                            .is_some_and(|h| h == "/category" || h.contains("/wiki/Category:")))
+            }))
+        && !node
+            .elements()
+            .any(|(_, e)| matches!(e.name(), "table" | "article" | "main" | "p"))
 }
 
 fn prune_dom(
@@ -1992,7 +2130,11 @@ fn prune_dom(
             }
             if (!ctx.in_headered_table && source_gutter(node, el))
                 || (clean_or_article
-                    && ((tag == "table" && navigation_table(node)) || editorial_widget(node, el)))
+                    && ((tag == "table" && navigation_table(node, false))
+                        || editorial_widget(node, el)
+                        || wiki_categories(node, el)
+                        || has_class_token(el, "mw-editsection")
+                        || (tag == "a" && wiki_edit_link(node, el))))
             {
                 to_detach.push(id);
                 continue;
@@ -2253,7 +2395,7 @@ fn prune_dom(
         return HashMap::new();
     }
 
-    super::html_markdown::dedup_responsive_tables(doc);
+    super::html_markdown::dedup_responsive_tables(doc, rescued_ids);
 
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
     let (mut metrics, _) = collect_doc_metrics(doc, None);

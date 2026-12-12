@@ -6815,11 +6815,20 @@ fn plan_cells_use_semantics_only_in_valid_grids() {
 }
 
 fn e2_render(body: &str, scope: ExtractionScope) -> String {
+    render_reveal(body, scope, Default::default())
+}
+
+fn render_reveal(
+    body: &str,
+    scope: ExtractionScope,
+    reveal: pleb::extract::RevealPolicy,
+) -> String {
     extract_document(
         body,
         &Url::parse("https://example.org/").unwrap(),
         Some("text/html"),
         &ExtractOptions {
+            reveal,
             scope,
             ..Default::default()
         },
@@ -7013,21 +7022,26 @@ fn directory_and_chrome_do_not_displace_content() {
 
 #[test]
 fn responsive_tables_keep_unique_data_and_flex_preserves_punctuation() {
-    let wide =
+    use pleb::extract::RevealPolicy::{All, Disclosures, None};
+    for reveal in [None, All, Disclosures] {
+        let render = |html: &str| render_reveal(html, ExtractionScope::Clean, reveal);
+
+        let wide =
         "<table class='hidden md:table'><tr><th>Name</th></tr><tr><td>Original</td></tr></table>";
-    let mobile = wide.replace("hidden md:table", "md:hidden");
-    let both = format!("{wide}{mobile}");
-    assert_eq!(e2_clean(&both).matches("Original").count(), 1);
-    for changed in [
-        mobile.replace("Original", "Unique"),
-        mobile.replace("Original", "<a href='/extra'>Original</a>"),
-        mobile.replace("md:hidden", "other"),
-    ] {
-        let md = e2_clean(&format!("{wide}{changed}"));
-        assert_eq!(md.matches("Name").count(), 2, "{md}");
+        let mobile = wide.replace("hidden md:table", "md:hidden");
+        let both = format!("{wide}{mobile}");
+        assert_eq!(render(&both).matches("Original").count(), 1);
+        for changed in [
+            mobile.replace("Original", "Unique"),
+            mobile.replace("Original", "<a href='/extra'>Original</a>"),
+            mobile.replace("md:hidden", "other"),
+        ] {
+            let md = render(&format!("{wide}{changed}"));
+            assert_eq!(md.matches("Name").count(), 2, "{md}");
+        }
+        let md=render("<main><div class=inline-flex>First</div><div class=inline-flex>Second</div><span class=inline-flex>,</span> (<a href='/a'>1</a><a href='/b'>2</a>)</main>");
+        assert!(md.contains("First Second,") && md.contains(")[2]("), "{md}");
     }
-    let md=e2_clean("<main><div class=inline-flex>First</div><div class=inline-flex>Second</div><span class=inline-flex>,</span> (<a href='/a'>1</a><a href='/b'>2</a>)</main>");
-    assert!(md.contains("First Second,") && md.contains(")[2]("), "{md}");
 }
 
 #[test]
@@ -7124,26 +7138,31 @@ fn f2_nested_radios_have_one_label_walk() {
 
 #[test]
 fn f2_responsive_tables_keep_distinct_semantics() {
-    let wide =
-        "<table class='hidden md:table'><tr><th>Name</th></tr><tr><td>Same</td></tr></table>";
-    let mobile = wide.replace("hidden md:table", "md:hidden");
-    for attr in ["aria-label", "aria-labelledby", "summary"] {
-        let md = e2_clean(&format!(
-            "{}{}",
-            wide.replace("<table", &format!("<table {attr}=Basic")),
-            mobile.replace("<table", &format!("<table {attr}=Enterprise"))
-        ));
-        assert_eq!(md.matches("Same").count(), 2, "{attr} {md}");
-    }
-    for other in [
-        mobile.replace("<th>", "<th scope=row>"),
-        mobile.replace("<td>", "<td role=rowheader>"),
-        mobile.replace("<td>", "<th>").replace("</td>", "</th>"),
-        mobile.replace("<tr>", "<caption>Enterprise</caption><tr>"),
-        format!("<h3>Enterprise</h3>{mobile}"),
-    ] {
-        let md = e2_clean(&format!("<h3>Basic</h3>{wide}{other}"));
-        assert_eq!(md.matches("Same").count(), 2, "{md}");
+    use pleb::extract::RevealPolicy::{All, Disclosures, None};
+    for reveal in [None, All, Disclosures] {
+        let render = |html: &str| render_reveal(html, ExtractionScope::Clean, reveal);
+
+        let wide =
+            "<table class='hidden md:table'><tr><th>Name</th></tr><tr><td>Same</td></tr></table>";
+        let mobile = wide.replace("hidden md:table", "md:hidden");
+        for attr in ["aria-label", "aria-labelledby", "summary"] {
+            let md = render(&format!(
+                "{}{}",
+                wide.replace("<table", &format!("<table {attr}=Basic")),
+                mobile.replace("<table", &format!("<table {attr}=Enterprise"))
+            ));
+            assert_eq!(md.matches("Same").count(), 2, "{attr} {md}");
+        }
+        for other in [
+            mobile.replace("<th>", "<th scope=row>"),
+            mobile.replace("<td>", "<td role=rowheader>"),
+            mobile.replace("<td>", "<th>").replace("</td>", "</th>"),
+            mobile.replace("<tr>", "<caption>Enterprise</caption><tr>"),
+            format!("<h3>Enterprise</h3>{mobile}"),
+        ] {
+            let md = render(&format!("<h3>Basic</h3>{wide}{other}"));
+            assert_eq!(md.matches("Same").count(), 2, "{md}");
+        }
     }
 }
 
@@ -7181,5 +7200,132 @@ fn f2_diagram_dimensions_and_filename_stems() {
         )
         .unwrap();
         assert_eq!(doc.resources.len(), expected, "{name} {style}");
+    }
+}
+
+#[test]
+fn wiki_and_documentation_cleanup_keeps_content_links_and_real_headers() {
+    for scope in [ExtractionScope::Article, ExtractionScope::Clean] {
+        let md = e2_render(
+            r##"<main><article>
+            <h2><a href="/chapter" class="headerlink">Chapter</a> and <a href="#related">Related topics</a></h2>
+            <p>Read <a href="/wiki/Edit">Editing instructions</a> and <a href="/math">[±]</a>.</p>
+            <dl><dt>Plain term</dt><dd><strong>Important definition</strong></dd></dl>
+            <table><thead><tr><th></th><th></th></tr><tr><th>Item</th><th>Cost</th></tr></thead>
+            <tr><td>Setup</td><td>Free</td></tr></table>
+            </article></main>"##,
+            scope,
+        );
+        for required in [
+            "[Chapter](",
+            "[Related topics](",
+            "[Editing instructions](",
+            "±",
+            "**Plain term**",
+            "**Important definition**",
+            "| Item | Cost |\n| --- | --- |\n| Setup | Free |",
+        ] {
+            assert!(md.contains(required), "{required}: {md}");
+        }
+        assert!(!md.contains("|  |  |"), "{md}");
+    }
+}
+
+#[test]
+fn responsive_reveal_keeps_independent_panels_records_and_corner_labels() {
+    use pleb::extract::RevealPolicy::{All, Disclosures};
+    for reveal in [All, Disclosures] {
+        let render = |body: &str| {
+            render_reveal(
+                &format!("<main>{body}</main>"),
+                ExtractionScope::Clean,
+                reveal,
+            )
+        };
+        let desktop="<div class='hidden lg:block'><table><tr><th>Basic</th><td>10 GB</td></tr></table></div>";
+        for (mobile,expected) in [
+            ("<div class='lg:hidden'><table><tr><th>Enterprise</th><td><a href='/extra'>Unlimited</a></td></tr></table></div>","/extra"),
+            ("<div class='lg:hidden'><button aria-controls='p' aria-expanded='false'>Details</button><div hidden id=p>Mobile terms</div></div>","Mobile terms"),
+            ("<button aria-controls='p' aria-expanded='false'>Details</button><div class='lg:hidden' hidden id=p>Mobile terms</div>","Mobile terms")
+        ] {
+            let md=render(&format!("{mobile}{desktop}"));
+            assert!(md.contains(expected) && md.contains("Basic"),"{md}");
+        }
+        let mobile = desktop.replace("hidden lg:block", "md:hidden lg:hidden");
+        for wide in [
+            desktop.to_string(),
+            desktop.replace("<div", "<div style='display:none'"),
+            desktop.replace("hidden lg:block", "hidden"),
+        ] {
+            let md = render(&format!("{mobile}{wide}"));
+            assert_eq!(md.matches("Basic").count(), 1, "{md}");
+        }
+        let md=render("<table class='hidden lg:table'><tr><th></th><th>Price</th></tr><tr><td>Micro</td><td>$10</td></tr></table><table class='md:hidden lg:hidden'><tr><th>Size</th><td>Micro</td></tr><tr><th>Price</th><td>$10</td></tr></table>");
+        assert!(md.contains("| Size | Price |"), "{md}");
+        assert_eq!(md.matches("Micro").count(), 1);
+    }
+}
+
+#[test]
+fn html_table_headers_do_not_consume_records_or_body_spacers() {
+    let html="<table><thead><tr><th></th><th></th></tr><tr><th>Name</th><th>Cost</th></tr></thead><tbody><tr><td>Blue</td><td>1</td></tr><tr><td></td><td></td></tr><tr><td>Red</td><td>2</td></tr></tbody></table>";
+    for scope in [ExtractionScope::Clean, ExtractionScope::Full] {
+        let md = e2_render(html, scope);
+        assert!(md.contains("| Blue | 1 |\n|  |  |\n| Red | 2 |"), "{md}");
+        assert_eq!(
+            md.matches("|  |  |").count(),
+            if scope == ExtractionScope::Full { 2 } else { 1 },
+            "{md}"
+        );
+    }
+    let md=e2_clean("<table><tr><th scope=row>Release</th><td>Stable</td></tr><tr><th>Site</th><td>Home</td></tr></table>");
+    assert!(
+        md.contains("| **Release** | Stable |\n| **Site** | Home |"),
+        "{md}"
+    );
+}
+
+#[test]
+fn wiki_lookalikes_and_cross_section_links_keep_destinations() {
+    let md = e2_clean(
+        r##"<main><article class="catlinks"><h2 id="first"><a class="headerlink" href="#other">See other</a></h2>
+    <section id="topic"><h3><a class="headerlink" href="#topic">Topic</a></h3></section>
+    <table class="catlinks"><tr><th>Release</th><td>Production</td></tr></table>
+    <a href="/wiki/Edit"><img src="/OOjs_UI_icon_edit.svg" alt="Map legend"></a>
+    <a href="/more?action=edit"><img src="/OOjs_UI_icon_edit.svg" alt="Edit"><img src="/photo.png" alt="Photo"></a>
+    <a href="/icons"><img src="/OOjs_UI_icon_edit.svg" alt="Edit"></a></article></main>"##,
+    );
+    for expected in [
+        "[See other](",
+        "#other",
+        "### Topic",
+        "Production",
+        "/wiki/Edit",
+        "/more?action=edit",
+        "/icons",
+    ] {
+        assert!(md.contains(expected), "{expected}: {md}");
+    }
+}
+
+#[test]
+fn responsive_plan_projection_requires_every_value_and_preserves_controls() {
+    let mobile = "<div class='md:hidden lg:hidden'><h2>Basic</h2><button aria-controls='more' aria-expanded='false'>Terms</button><div hidden id='more'>Annual contract</div>
+    <table id='storage-mobile'><caption>Storage</caption><thead><tr><th class='sr-only'>Feature</th><th class='sr-only'>Included</th></tr></thead>
+    <tbody><tr><th>Read</th><td>Yes</td></tr><tr><th>Write</th><td>No</td></tr></tbody></table></div>";
+    let wide = "<div class='hidden lg:block'><table><tr><th>Mode</th><th><h3>Basic</h3></th><th>Enterprise</th></tr><tr id='storage-desktop'><th colspan='3'>Storage</th></tr><tr><th>Read</th><td>Yes</td><td>Yes</td></tr><tr><th>Write</th><td>No</td><td>Yes</td></tr></table></div>";
+    for (html, count) in [
+        (mobile.replace("<tr><th>Write</th><td>No</td></tr>", ""), 1),
+        (mobile.to_owned(), 1),
+        (mobile.replace(">No<", ">Private<"), 2),
+        (mobile.replace("Yes", "<a href='/read'>Yes</a>"), 2),
+    ] {
+        let md = render_reveal(
+            &format!("<main>{html}{wide}</main>"),
+            ExtractionScope::Clean,
+            pleb::extract::RevealPolicy::All,
+        );
+        assert!(md.contains("Annual contract"), "{md}");
+        assert_eq!(md.matches("Read").count(), count, "{md}");
     }
 }

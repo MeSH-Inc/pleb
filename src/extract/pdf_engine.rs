@@ -1792,6 +1792,85 @@ struct TextLine {
     text: String,
 }
 
+fn mathematical_base(prefix: &str, exponent: &str) -> bool {
+    let digits = exponent.strip_prefix(['-', '−']).unwrap_or(exponent);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let boundary = |c: char| c.is_whitespace() || "+=*/×÷(<>≈".contains(c);
+    let base = prefix.rsplit(boundary).next().unwrap_or_default();
+    let before = &prefix[..prefix.len() - base.len()];
+    if base.is_empty() || !(base == "e" || base.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let context = before.trim_end();
+    let label = context
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_end_matches(['.', ':']);
+    if [
+        "table", "figure", "fig", "section", "page", "version", "chapter", "appendix", "eq",
+        "equation",
+    ]
+    .iter()
+    .any(|l| label.eq_ignore_ascii_case(l))
+    {
+        return false;
+    }
+    exponent != "1"
+        || (matches!(base, "10" | "2" | "e")
+            && context.ends_with(|c: char| "+=*/×÷<>≈".contains(c)))
+}
+
+// Reconstruct a baseline in content-stream order before XY cuts can separate
+// a raised run. Fence recognition and token boundaries both span Tj operations.
+fn bind_exponents(spans: &mut [Span]) {
+    let mut fence = FenceTracker::default();
+    let mut start = 0;
+    let mut line = String::new();
+    let mut candidates = Vec::new();
+    while start < spans.len() {
+        line.clear();
+        candidates.clear();
+        line.push_str(&spans[start].text);
+        let mut end = start + 1;
+        while end < spans.len() {
+            let base = &spans[end - 1];
+            let power = &spans[end];
+            let size = base.font_size;
+            let gap = power.x0 - base.x1;
+            if (0.5..=0.85).contains(&(power.font_size / size))
+                && (0.2..=0.65).contains(&((power.y - base.y) / size))
+                && (-0.08..=0.17).contains(&(gap / size))
+                && mathematical_base(&line, &power.text)
+            {
+                candidates.push(end);
+            } else if (power.y - spans[start].y).abs() > spans[start].font_size * 0.45
+                || power.x0 < base.x0
+            {
+                break;
+            } else if gap > (power.font_size * 0.16).max(1.2) {
+                line.push(' ');
+            }
+            line.push_str(&power.text);
+            end += 1;
+        }
+        if fence.step(&line) == FenceLine::Outside {
+            for &i in &candidates {
+                let (prior, rest) = spans.split_at_mut(i);
+                let base = &mut prior[i - 1];
+                let power = &mut rest[0];
+                base.text.push('^');
+                base.text.push_str(&power.text);
+                base.x1 = power.x1;
+                power.text.clear();
+            }
+        }
+        start = end;
+    }
+}
+
 fn format_spans(
     spans: Vec<Span>,
     page_width: f32,
@@ -1807,6 +1886,8 @@ fn format_spans(
     if spans.is_empty() {
         return (String::new(), None);
     }
+
+    bind_exponents(&mut spans);
 
     // Some fonts emit the accent itself as a separate text run.
     for i in 0..spans.len().saturating_sub(1) {
@@ -1867,12 +1948,23 @@ fn format_spans(
     let mut fence = FenceTracker::default();
     // Corroborate ambiguous ASCII line breaks with intact words on this page.
     let mut dictionary_fence = FenceTracker::default();
-    let words: HashSet<_> = lines
-        .iter()
-        .filter(|line| dictionary_fence.step(&line.text) == FenceLine::Outside)
-        .flat_map(|l| l.text.split(|c: char| !c.is_alphabetic() && c != '-'))
-        .filter(|w| w.len() >= 4)
-        .collect();
+    let mut words = HashSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        if dictionary_fence.step(&line.text) != FenceLine::Outside {
+            continue;
+        }
+        // Neither half of a wrapped word is independent lexical evidence.
+        let continuation = i > 0 && lines[i - 1].text.ends_with(['-', '\u{ad}']);
+        for (j, word) in line
+            .text
+            .split(|c: char| !c.is_alphabetic() && c != '-')
+            .enumerate()
+        {
+            if !(continuation && j == 0) && word.len() >= 2 && !word.ends_with('-') {
+                words.insert(word.to_owned());
+            }
+        }
+    }
     for range in ranges {
         let formatted =
             format_region_lines(&lines[range], body_font_size, markdown, &mut fence, &words);
@@ -2358,7 +2450,7 @@ fn retain_aligned_columns(lines: &mut [TextLine]) {
 fn wrap_separator(
     previous: &TextLine,
     next: &TextLine,
-    words: &HashSet<&str>,
+    words: &HashSet<String>,
 ) -> Option<&'static str> {
     let prefix = previous.text.strip_suffix(['-', '\u{ad}'])?;
     if previous.column_starts.len() != 1
@@ -2368,14 +2460,25 @@ fn wrap_separator(
     {
         return None;
     }
-    let left = prefix.split_whitespace().next_back().unwrap_or_default();
+    if prefix.ends_with(char::is_whitespace) {
+        return (prefix.trim_end().ends_with(|c: char| c.is_ascii_digit())
+            && next.text.starts_with(|c: char| c.is_ascii_digit()))
+        .then_some("- ");
+    }
+    let left = prefix
+        .split_whitespace()
+        .next_back()
+        .unwrap_or_default()
+        .trim_start_matches(['(', '[', '"', '“']);
     let right = next
         .text
         .split(|c: char| !c.is_alphabetic())
         .next()
         .unwrap_or_default();
     if left.len() >= 2
-        && left.bytes().all(|b| b.is_ascii_uppercase())
+        && left.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (left.bytes().all(|b| b.is_ascii_uppercase())
+            || left.ends_with(|c: char| c.is_ascii_digit()))
         && next.text.starts_with(|c: char| c.is_ascii_digit())
     {
         return Some("-");
@@ -2389,14 +2492,20 @@ fn wrap_separator(
     if left.len() < 2 || !left.chars().all(char::is_alphabetic) {
         return None;
     }
-    let compound = format!("{left}-{right}");
-    if words.contains(compound.as_str())
+    // Preserve acronyms even if the following word resembles a suffix.
+    if left.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Some("-");
+    }
+    let compound = format!("{left}-{right}").to_ascii_lowercase();
+    if (words.contains(left) && words.contains(right))
+        || words.contains(compound.as_str())
         || matches!(
-            compound.to_ascii_lowercase().as_str(),
+            compound.as_str(),
             "read-only"
                 | "write-only"
                 | "read-write"
                 | "two-phase"
+                | "client-server"
                 | "real-time"
                 | "run-time"
                 | "long-term"
@@ -2409,18 +2518,30 @@ fn wrap_separator(
         return Some("-");
     }
     let joined = format!("{left}{right}");
-    if words.contains(joined.as_str())
+    if words.contains(&joined)
         || matches!(
-            joined.to_ascii_lowercase().as_str(),
+            joined
+                .strip_suffix('s')
+                .unwrap_or(&joined)
+                .to_ascii_lowercase()
+                .as_str(),
             "therefore"
+                | "terabyte"
+                | "gigabyte"
+                | "petabyte"
+                | "parallel"
+                | "parallelism"
+                | "parallelize"
+                | "parallelized"
+                | "parallelization"
+                | "external"
+                | "internal"
+                | "failure"
                 | "guarantee"
-                | "guarantees"
                 | "control"
                 | "controlled"
                 | "program"
-                | "programs"
                 | "machine"
-                | "machines"
         )
         || matches!(
             right,
@@ -2429,6 +2550,10 @@ fn wrap_separator(
                 | "tency"
                 | "tion"
                 | "tions"
+                | "tional"
+                | "tionally"
+                | "tioned"
+                | "tioning"
                 | "ation"
                 | "ations"
                 | "ment"
@@ -2458,7 +2583,7 @@ fn format_region_lines(
     body_size: f32,
     markdown: bool,
     fence: &mut FenceTracker,
-    words: &HashSet<&str>,
+    words: &HashSet<String>,
 ) -> String {
     if lines.is_empty() {
         return String::new();
@@ -2667,6 +2792,69 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_prose_guards_compounds_acronyms_and_code() {
+        let lines = concat!(
+            "Many ter-\nabytes with exter-\nnal access. Paral-\nlel fail-\nures in read-\n",
+            "only two-\nphase client-\nserver lock-\nfree UTF-\n8 x86-\n64 API-\nble.\n",
+            "```\nter-\nabytes\n```"
+        );
+        let stream = format!(
+            "BT /F1 10 Tf 60 700 Td ({}) Tj ET\n",
+            lines.replace('\n', ") Tj 0 -12 Td (")
+        );
+        let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+        assert!(text.contains("Many terabytes with external access. Parallel failures in read-only two-phase client-server lock-free UTF-8 x86-64 API-ble."), "{text}");
+        assert!(text.contains("```\nter-\nabytes\n```"), "{text}");
+    }
+
+    #[test]
+    fn numeric_superscripts_require_adjacent_raised_smaller_digits() {
+        for (base, size, rise, gap, power, expected) in [
+            ("10", 7, 4, 0, "10", "10^10"),
+            ("2", 7, 5, 0, "32", "2^32"),
+            ("word", 7, 4, 0, "1", "word1"),
+            ("sentence.", 7, 4, 0, "1", "sentence.1"),
+            ("id2", 7, 4, 0, "1", "id21"),
+            ("10", 7, 0, 0, "10", "1010"),
+            ("10", 10, 4, 0, "10", "1010"),
+            ("10", 7, 4, 6, "10", "10 10"),
+            ("10", 7, 4, 0, "x", "10x"),
+        ] {
+            let stream = format!("BT /F1 10 Tf 60 700 Td ({base}) Tj /F1 {size} Tf {rise} Ts [{gap} ({power})] TJ ET\n", gap=-gap*143);
+            let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn raised_footnotes_and_split_fences_are_literal() {
+        for base in [
+            "Version v1.2.3",
+            "Table 12",
+            "2025-11-07",
+            "1,000",
+            "id) Tj (2",
+            "Figure 2",
+            "Section 10",
+            "Page 3",
+            "Version 2",
+        ] {
+            for power in ["1", "3"] {
+                let stream =
+                    format!("BT /F1 10 Tf 60 700 Td ({base}) Tj /F1 7 Tf 4 Ts ({power}) Tj ET");
+                let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+                assert_eq!(text, format!("{}{power}", base.replace(") Tj (", "")));
+            }
+        }
+        let stream = "BT /F1 10 Tf 60 700 Td (`) Tj (``) Tj 0 -12 Td (10) Tj /F1 7 Tf 4 Ts (2) Tj 0 Ts /F1 10 Tf 0 -12 Td (```) Tj ET";
+        let text = paper(stream, None).extract_page(0, true).unwrap().0;
+        assert!(
+            text.starts_with("```\n102\n") && text.ends_with("```"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn f2_compounds_and_fenced_identifiers() {
         for (lines, expected) in [
             (
@@ -2678,7 +2866,11 @@ mod tests {
                 "A custom-\nword here\n```\ncustomword\n```",
                 "custom-word here",
             ),
+            ("Resign and re-\nsign here", "re-sign"),
+            ("Recreation and re-\ncreation here", "re-creation"),
+            ("Subtract 123 -\n4 here", "123 - 4"),
             ("Encoded as UTF-\n8 text", "UTF-8 text"),
+            ("A. MAR-\nTIN, B. DOE", "MAR-\nTIN"),
             (
                 "there-\nfore guaran-\ntee con-\ntrol pro-\ngram ma-\nchine",
                 "therefore guarantee control program machine",

@@ -372,10 +372,13 @@ async fn extract_pdf_worker(
         resp.content
     };
 
-    let draft = super::ExtractedDocumentDraft::from(
+    let mut draft = super::ExtractedDocumentDraft::from(
         ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
             .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string())),
     );
+    if !page_starts.is_empty() {
+        draft.selection = super::AppliedSelection::PdfPages;
+    }
     let doc = draft.finish(options, false, false, redact_authenticated_misses);
 
     Ok(PdfExtractionResult {

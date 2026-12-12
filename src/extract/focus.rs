@@ -217,9 +217,10 @@ pub(super) fn format_byte_size(bytes: usize) -> String {
 pub(super) fn extract_section_with_redaction(
     markdown: &str,
     selector: &str,
+    pdf_pages: bool,
     redact_authenticated_misses: bool,
 ) -> SectionExtractResult {
-    let (_, sections) = split_sections(markdown);
+    let (_, mut sections) = split_sections(markdown);
     let (membership, mut matches, available) = select_sections(
         sections
             .iter()
@@ -227,11 +228,12 @@ pub(super) fn extract_section_with_redaction(
         std::slice::from_ref(&selector),
         redact_authenticated_misses,
     );
+    let emission = section_emission(&mut sections, membership, pdf_pages);
     let matched = matches.remove(0);
     let mut content = String::new();
     if matched.matched {
-        for (section, mask) in sections.iter().zip(membership) {
-            if mask != 0 {
+        for (section, mask) in sections.iter().zip(emission) {
+            if mask.is_some() {
                 append_section(&mut content, section);
             }
         }
@@ -352,6 +354,54 @@ pub(super) fn select_sections(
     (membership, matches, availability)
 }
 
+// Carry only the page label for nested matches. A directly selected page
+// keeps its own prose and is already accounted for by select_sections.
+// None skips the block. Some(0) spends output bytes on context only.
+fn section_emission(
+    sections: &mut [SectionBlock<'_>],
+    membership: Vec<u16>,
+    pdf_pages: bool,
+) -> Vec<Option<u16>> {
+    let mut emission: Vec<_> = membership
+        .into_iter()
+        .map(|m| (m != 0).then_some(m))
+        .collect();
+    if pdf_pages {
+        let mut selected_child = false;
+        for (section, mask) in sections.iter_mut().zip(&mut emission).rev() {
+            if section.level > 2 {
+                selected_child |= mask.is_some();
+            } else {
+                if selected_child && mask.is_none() && page_heading(section) {
+                    section.body = Cow::Borrowed("");
+                    *mask = Some(0);
+                }
+                selected_child = false;
+            }
+        }
+    }
+    emission
+}
+
+#[test]
+fn page_context_does_not_credit_child_sections() {
+    let md = "## Page 1\n\nintro\n\n### Alpha\n\nA\n\n### Beta\n\nB";
+    let selectors = ["Alpha".into(), "Beta".into()];
+    let (out, cut, hits) = extract_sections(md, &selectors, Some(9), true, false);
+    assert_eq!(out, "## Page 1");
+    assert!(
+        cut && hits.iter().all(|h| h.matched
+            && h.truncated
+            && h.content_bytes == 0
+            && h.delivered_ranges.is_empty())
+    );
+    let (out, cut, hits) = extract_sections(md, &selectors, None, true, false);
+    assert_eq!(out, md.replace("intro\n\n", ""));
+    assert!(!cut);
+    assert_eq!(hits[0].content_bytes, "### Alpha\n\nA".len());
+    assert_eq!(hits[1].content_bytes, "### Beta\n\nB".len());
+}
+
 fn append_section(content: &mut String, section: &SectionBlock<'_>) -> std::ops::Range<usize> {
     if !content.is_empty() {
         content.push_str("\n\n");
@@ -386,9 +436,10 @@ pub(super) fn extract_sections(
     markdown: &str,
     selectors: &[String],
     max_bytes: Option<usize>,
+    pdf_pages: bool,
     redact_authenticated_misses: bool,
 ) -> (String, bool, Vec<SectionMatch>) {
-    let (_, sections) = split_sections(markdown);
+    let (_, mut sections) = split_sections(markdown);
     let (membership, mut matches, _) = select_sections(
         sections
             .iter()
@@ -396,12 +447,12 @@ pub(super) fn extract_sections(
         selectors,
         redact_authenticated_misses,
     );
+    let emission = section_emission(&mut sections, membership, pdf_pages);
     let mut union = String::new();
     let blocks: Vec<_> = sections
         .iter()
-        .zip(membership)
-        .filter(|(_, mask)| *mask != 0)
-        .map(|(section, mask)| (mask, append_section(&mut union, section)))
+        .zip(emission)
+        .filter_map(|(section, mask)| mask.map(|m| (m, append_section(&mut union, section))))
         .collect();
     let (content, truncated, _, delivered) =
         truncate_markdown_with_source(&union, max_bytes.unwrap_or(union.len()));
@@ -3114,4 +3165,22 @@ fn umbrella_sections_cue_includes_child_headings() {
     }
     assert!(cue(1000, 12000).contains("Detail"));
     assert!(!cue(7000, 7000).contains("Detail"));
+}
+
+#[test]
+fn nested_section_only_adds_page_context_for_pdf_documents() {
+    let md = "## Page 1\n\n### Other\n\n## Page 2\n\nUnselected prose\n\n### Parent\n\n#### Types\n\nDetails\n\n### More\n\nNext";
+    let select = |pdf| extract_section_with_redaction(md, "Types", pdf, false).content;
+    assert_eq!(select(true), "## Page 2\n\n#### Types\n\nDetails");
+    assert_eq!(select(false), "#### Types\n\nDetails");
+    let (both, _, matches) =
+        extract_sections(md, &["Types".into(), "More".into()], None, true, false);
+    assert_eq!(
+        both,
+        "## Page 2\n\n#### Types\n\nDetails\n\n### More\n\nNext"
+    );
+    assert!(matches.iter().all(|m| m.matched && !m.truncated));
+    assert!(extract_section_with_redaction(md, "Page 2", true, false)
+        .content
+        .contains("Unselected prose"));
 }

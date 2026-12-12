@@ -1536,7 +1536,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     }
     Ok(MapResult {
         prefix_counts: if stop_reason != TraversalStopReason::FrontierExhausted {
-            top_prefixes(prefixes)
+            top_prefixes(prefixes, policy.path_filter)
         } else {
             Vec::new()
         },
@@ -1668,7 +1668,15 @@ fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url, filter: Optio
     *prefixes.entry(prefix.to_owned()).or_default() += 1;
 }
 
-fn top_prefixes(prefixes: HashMap<String, usize>) -> Vec<PrefixCount> {
+fn top_prefixes(prefixes: HashMap<String, usize>, filter: Option<&str>) -> Vec<PrefixCount> {
+    // record_prefix retains the trailing slash for directory buckets.
+    if filter.is_some()
+        && prefixes
+            .iter()
+            .all(|(path, count)| *count == 1 && !path.ends_with('/'))
+    {
+        return Vec::new();
+    }
     let mut counts: Vec<_> = prefixes
         .into_iter()
         .map(|(prefix, count)| PrefixCount { prefix, count })
@@ -2186,6 +2194,92 @@ mod tests {
     }
 
     #[test]
+    fn flat_filtered_leaf_counts_are_silent_unless_a_bucket_is_useful() {
+        let counts = |paths: &[&str]| {
+            let mut buckets = HashMap::new();
+            let filter = Some("/docs/");
+            for path in paths {
+                let url = Url::parse(&format!("https://example.org/docs/{path}")).unwrap();
+                record_prefix(&mut buckets, &url, filter);
+            }
+            top_prefixes(buckets, filter)
+        };
+        assert!(counts(&["a.html", "b.html"]).is_empty());
+        assert_eq!(counts(&["a.html", "api/item"]).len(), 2);
+        let repeated = counts(&["a.html?v=1", "a.html?v=2", "b.html"]);
+        assert_eq!(repeated.len(), 2);
+        assert_eq!(repeated[0].count, 2);
+        assert_eq!(
+            top_prefixes(HashMap::from([("/a.html".into(), 1)]), None).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn deep_link_priority_propagates_and_wrapped_navbars_rank_last() {
+        let url = Url::parse("https://example.org").unwrap();
+        let links = (0..2000)
+            .map(|i| format!("<a href='/{i}'>Item</a>"))
+            .collect::<String>();
+        let deep = format!(
+            "<nav><article>{}{links}{} </article></nav><main><a href='/first'>First</a></main>",
+            "<div>".repeat(4000),
+            "</div>".repeat(4000)
+        );
+        let ranked = extract::ParsedHtml::parse(&deep).navigation_links(&url);
+        assert_eq!(ranked.len(), 2001);
+        assert_eq!(ranked[0].2, LinkPriority::Content);
+        assert!(ranked[1..].iter().all(|l| l.2 == LinkPriority::Chrome));
+        let row = "<tr><td><a href='/a'>A</a> | <a href='/b'>B</a> | <a href='/c'>C</a></td></tr>";
+        for prefix in [
+            "<div><center>",
+            "<img class=logo>",
+            "<a href='/'><img class=logo></a><div>",
+            "<header>Banner</header>",
+        ] {
+            for (extra, priority) in [
+                ("", LinkPriority::Chrome),
+                ("<tr><td>Data</td></tr>", LinkPriority::Normal),
+                ("<tr><th>Label</th></tr>", LinkPriority::Normal),
+            ] {
+                let html =
+                    format!("{prefix}<table>{row}{extra}</table><p><a href='/story'>Story</a></p>");
+                let ranked = extract::ParsedHtml::parse(&html).navigation_links(&url);
+                assert_eq!(
+                    ranked.iter().find(|l| l.0.path() == "/a").unwrap().2,
+                    priority,
+                    "{html}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_navigation_prefers_content_over_legacy_and_nested_menus() {
+        let url = Url::parse("https://example.org/").unwrap();
+        let html = extract::ParsedHtml::parse(
+            r#"
+            <table><tr><td><a href="/home">Home</a></td><td><a href="/about">About</a></td><td><a href="/download">Download</a></td></tr></table>
+            <a href="/home"><img class="logo" alt="Home"></a>
+            <div class="menu mainmenu"><a href="/docs">Docs</a></div>
+            <div class="menu submenu"><a href="/more">More</a></div>
+            <nav><article><a href="/promo">Promo</a></article></nav>
+            <p><a href="/prose">Prose</a></p>
+            <main><header><a href="/banner">Banner</a></header>
+            <table><tr><th>Item</th><td><a href="/data">Data</a></td></tr></table>
+            <article><a href="/details">Details</a></article>
+            <footer><a href="/contact">Contact</a></footer></main>"#,
+        );
+        let links = html.navigation_links(&url);
+        assert_eq!(
+            links.iter().take(3).map(|l| l.0.path()).collect::<Vec<_>>(),
+            ["/data", "/details", "/prose"]
+        );
+        assert_eq!(links.len(), 11);
+        assert!(links[3..].iter().all(|l| l.2 == LinkPriority::Chrome));
+    }
+
+    #[test]
     fn cross_parent_promotion_and_eviction_at_capacity() {
         use LinkPriority::*;
         let mut wave = PendingWave::default();
@@ -2264,7 +2358,10 @@ mod tests {
 
     #[test]
     fn prefix_length_is_bounded_at_unicode_boundary() {
-        let counts = top_prefixes(HashMap::from([(format!("/{}/", "界".repeat(100)), 1)]));
+        let counts = top_prefixes(
+            HashMap::from([(format!("/{}/", "界".repeat(100)), 1)]),
+            None,
+        );
         assert!(counts[0].prefix.len() <= 128 && counts[0].prefix.ends_with('…'));
     }
 
@@ -2282,7 +2379,7 @@ mod tests {
         for n in 0..10 {
             discovery.prefixes.insert(format!("/topic{n}/"), n + 1);
         }
-        let counts = top_prefixes(discovery.prefixes.clone());
+        let counts = top_prefixes(discovery.prefixes.clone(), None);
         assert_eq!(counts.len(), 8);
         assert_eq!(counts[0].prefix, "/docs/");
         assert_eq!(counts[7].count, 4);

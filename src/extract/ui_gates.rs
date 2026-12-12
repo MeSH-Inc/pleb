@@ -2178,6 +2178,48 @@ mod tests {
     use url::Url;
 
     #[test]
+    fn reveal_keeps_real_disclosures_and_tabs_alongside_viewport_mirrors() {
+        let url = Url::parse("https://example.org").unwrap();
+        for bp in ["sm", "md", "lg", "xl", "2xl"] {
+            let html = format!(
+                r#"<main>
+                <div class="hidden {bp}:grid">Wide layout</div>
+                <div class="{bp}:hidden"><h3>Mobile heading</h3></div>
+                <button aria-expanded="false" aria-controls="one">Summary</button>
+                <div id="one" hidden>First panel</div>
+                <button aria-expanded="false" aria-controls="two">Billing</button>
+                <div id="two" style="display:none">Second panel</div>
+                <button role="tab" aria-controls="rust" aria-selected="false">Rust</button>
+                <div id="rust" role="tabpanel" class="hidden">Install cargo</div>
+                <p class="md:hidden">Unique content</p></main>"#
+            );
+            for reveal in [RevealPolicy::Disclosures, RevealPolicy::All] {
+                let opts = ExtractOptions {
+                    reveal,
+                    ..Default::default()
+                };
+                let md = extract_document_parsed(&html, None, &url, Some("text/html"), &opts)
+                    .unwrap()
+                    .content;
+                for label in [
+                    "Wide layout",
+                    "First panel",
+                    "Second panel",
+                    "Unique content",
+                ] {
+                    assert_eq!(md.matches(label).count(), 1, "{md}");
+                }
+                assert!(md.contains("Mobile heading"), "{md}");
+                assert_eq!(
+                    md.contains("Install cargo"),
+                    reveal == RevealPolicy::All,
+                    "{md}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lone_paired_tab_expands_and_missing_panel_escalates() {
         let html = "<main>
             <button role=tab aria-controls=rust aria-selected=false>Rust</button>

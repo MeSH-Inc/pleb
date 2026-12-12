@@ -1,0 +1,8 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/pricing","content_type":"text/html","variants":[{"name":"all","reveal":"all","scope":"clean","expected_substrings":["Desktop comparison","Storage allowance","Billing details","Annual discount"],"forbidden_substrings":["**Desktop comparison**","**Storage allowance**","**Annual discount**"]},{"name":"disclosures","reveal":"disclosures","scope":"clean","expected_substrings":["Desktop comparison","Annual discount"],"forbidden_substrings":["**Desktop comparison**","**Storage allowance**","**Annual discount**"]}]} -->
+<main><h1>Plans</h1>
+<div class="lg:hidden"><table><tr><th>Desktop comparison</th><td>Basic</td></tr><tr><th>Storage allowance</th><td>10 GB</td></tr></table></div>
+<div class="hidden lg:block"><table><tr><th>Desktop comparison</th><th>Storage allowance</th></tr><tr><td>Basic</td><td>10 GB</td></tr></table></div>
+<button aria-controls="billing" aria-expanded="false">Billing details</button>
+<div hidden id="billing"><table class="md:hidden"><tr><th>Annual discount</th><td>10%</td></tr><tr><th>Term</th><td>Year</td></tr></table>
+<table class="hidden md:table"><tr><th>Annual discount</th><th>Term</th></tr><tr><td>10%</td><td>Year</td></tr></table></div>
+</main>

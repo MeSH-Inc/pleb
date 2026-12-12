@@ -20,10 +20,36 @@ use super::markdown::{
 };
 use super::url::{resolve_and_clean_url, ResolvedUrl};
 
+fn heading_backlink(node: NodeRef<'_>, el: &Element) -> bool {
+    let Some(fragment) = el.attr("href").and_then(|h| h.strip_prefix('#')) else {
+        return false;
+    };
+    let toc = has_class_token(el, "toc-backref");
+    if !toc && !has_class_token(el, "headerlink") {
+        return false;
+    }
+    let Some((heading, tag)) = node.ancestors().find_map(|n| {
+        n.value()
+            .as_element()
+            .filter(|e| super::dom::is_heading_tag(e.name()))
+            .map(|e| (n, e))
+    }) else {
+        return false;
+    };
+    toc || tag.attr("id") == Some(fragment)
+        || heading
+            .ancestors()
+            .filter_map(|n| n.value().as_element())
+            .find(|e| e.name() == "section")
+            .and_then(|e| e.attr("id"))
+            == Some(fragment)
+}
+
 const MAX_FRAME_DEPTH: usize = 96;
 
 #[derive(Clone, Copy)]
 pub(crate) struct MarkdownRenderOptions<'a> {
+    pub(crate) full: bool,
     pub(crate) base_url: &'a Url,
     pub(crate) include_images: bool,
     pub(crate) include_links: bool,
@@ -764,9 +790,11 @@ fn handle_element<'a>(
         "blockquote" => Some((FrameKind::Blockquote, true, false)),
         "s" | "del" | "strike" => Some((FrameKind::Strike, false, false)),
         "dt" => Some((FrameKind::Term, true, false)),
+        "strong" | "b" if matches!(frames.last().map(|f| &f.kind), Some(FrameKind::Term)) => None,
         "strong" | "b" => Some((FrameKind::Bold, false, false)),
         "em" | "i" => Some((FrameKind::Italic, false, false)),
         "code" => Some((FrameKind::InlineCode, false, true)),
+        "a" if heading_backlink(node, el) => None,
         "a" => Some((
             FrameKind::Anchor {
                 href: el.attr("href").map(str::to_string),
@@ -1284,10 +1312,13 @@ struct ResponsiveCell {
 
 // Compare plain responsive tables only. Stop on nested tables, controls,
 // links or icons whose semantics would be lost in a text comparison.
-fn responsive_rows(table: NodeRef<'_>) -> Option<Vec<Vec<ResponsiveCell>>> {
+fn responsive_rows(table: NodeRef<'_>, wide: bool) -> Option<Vec<Vec<ResponsiveCell>>> {
     for n in table.descendants() {
         if let Node::Element(e) = n.value() {
             if [
+                "id",
+                "aria-controls",
+                "aria-expanded",
                 "aria-label",
                 "aria-labelledby",
                 "summary",
@@ -1301,11 +1332,16 @@ fn responsive_rows(table: NodeRef<'_>) -> Option<Vec<Vec<ResponsiveCell>>> {
             {
                 return None;
             }
+            if super::dom::is_element_hidden_or_inert(e) {
+                return None;
+            }
             if n.id() != table.id()
+                && !(wide && e.name() == "a")
                 && !matches!(
                     e.name(),
                     "thead"
                         | "tbody"
+                        | "div"
                         | "tfoot"
                         | "tr"
                         | "td"
@@ -1354,19 +1390,30 @@ fn responsive_rows(table: NodeRef<'_>) -> Option<Vec<Vec<ResponsiveCell>>> {
 
 // Mobile tables often repeat the column name next to each value. Match
 // every pair in row-major order, retaining any missing corner heading.
-fn responsive_clone(desktop: NodeRef<'_>, mobile: NodeRef<'_>) -> Option<Vec<(NodeId, NodeId)>> {
-    let wide = responsive_rows(desktop)?;
-    let narrow = responsive_rows(mobile)?;
+enum HeaderEdit {
+    Move(NodeId, NodeId),
+    Append(NodeId, String),
+}
+fn responsive_clone(desktop: NodeRef<'_>, mobile: NodeRef<'_>) -> Option<Vec<HeaderEdit>> {
+    let wide = responsive_rows(desktop, true)?;
+    let narrow = responsive_rows(mobile, false)?;
     if wide == narrow {
         return Some(Vec::new());
     }
     let (header, rows) = wide.split_first()?;
     let width = header.len();
+    // Some matrices put a shared note immediately before the first record.
+    let (note, rows) = match rows.split_first()? {
+        (note, rest) if note.len() == 1 && !note[0].header => (Some(&note[0].text), rest),
+        _ => (None, rows),
+    };
     if width < 2 || rows.is_empty() || rows.len().checked_mul(width)? != narrow.len() {
         return None;
     }
+    let targets = table_rows(desktop)?;
     let corner = header[0].text.is_empty();
-    for (row, pairs) in rows.iter().zip(narrow.chunks_exact(width)) {
+    let mut moves = Vec::new();
+    for (index, (row, pairs)) in rows.iter().zip(narrow.chunks_exact(width)).enumerate() {
         if row.len() != width {
             return None;
         }
@@ -1375,13 +1422,37 @@ fn responsive_clone(desktop: NodeRef<'_>, mobile: NodeRef<'_>) -> Option<Vec<(No
                 return None;
             };
             let missing = i == 0 && corner;
-            if !key.header
-                || value.header
-                || row[i].header
-                || !header[i].header
-                || key != (if missing { &narrow[0][0] } else { &header[i] })
-            {
+            if !key.header || value.header || row[i].header || !header[i].header {
                 return None;
+            }
+            if index > 1 && key != &narrow[width + i][0] {
+                return None;
+            }
+            let expected = if missing { &narrow[0][0] } else { &header[i] };
+            if key != expected {
+                // A repeated alternate label is still information. Carry it
+                // into the wide heading only when all remaining records agree.
+                if index == 0 || rows.len() < 3 || key.text.is_empty() || missing || note.is_none()
+                {
+                    return None;
+                }
+                if index == 1 {
+                    let target = targets.rows[0].cells[i].node.id();
+                    let suffix = key
+                        .text
+                        .strip_prefix(&expected.text)
+                        .filter(|s| s.starts_with(" ("))
+                        .map_or_else(|| format!(" / {}", key.text), str::to_owned);
+                    moves.push(HeaderEdit::Append(target, suffix));
+                }
+            }
+            if index == 0
+                && i == 0
+                && note.is_some_and(|text| {
+                    value.text.strip_prefix(&row[i].text) == Some(text.as_str())
+                })
+            {
+                continue;
             }
             // A desktop row label may include a second descriptive line.
             if value != &row[i]
@@ -1396,50 +1467,274 @@ fn responsive_clone(desktop: NodeRef<'_>, mobile: NodeRef<'_>) -> Option<Vec<(No
             }
         }
     }
-    let mut moves = Vec::new();
     if corner {
-        let target = table_rows(desktop)?.rows[0].cells[0].node.id();
+        let target = targets.rows[0].cells[0].node.id();
         let source = table_rows(mobile)?.rows[0].cells[0].node;
-        moves.extend(source.children().map(|n| (target, n.id())));
+        moves.extend(source.children().map(|n| HeaderEdit::Move(target, n.id())));
     }
     Some(moves)
 }
 
-pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html) {
+fn complementary(mobile: &Element, desktop: &Element) -> bool {
+    !has_class_token(mobile, "hidden")
+        && has_class_token(desktop, "hidden")
+        && !super::dom::is_element_hidden_or_inert(desktop)
+        && desktop
+            .classes()
+            .filter_map(|c| c.split_once(':'))
+            .any(|(bp, display)| {
+                matches!(bp, "xs" | "sm" | "md" | "lg" | "xl" | "2xl")
+                    && matches!(
+                        display,
+                        "block"
+                            | "table"
+                            | "flex"
+                            | "grid"
+                            | "inline"
+                            | "inline-block"
+                            | "inline-flex"
+                            | "contents"
+                    )
+                    && has_class_token(mobile, &format!("{bp}:hidden"))
+            })
+}
+
+// A narrow comparison may show a single plan from a grouped matrix.
+// Require the same named section, column and every label/value pair.
+fn projected_column(
+    rows: &[RawRow<'_>],
+    column: usize,
+    mobile: NodeRef<'_>,
+    plan: &str,
+) -> Option<()> {
+    let mut rows = rows.iter();
+    let heading = rows.next()?;
+    if mobile
+        .value()
+        .as_element()?
+        .attrs()
+        .any(|(key, _)| !matches!(key, "id" | "class"))
+        || mobile.elements().skip(1).any(|(_, e)| {
+            e.attr("id").is_some()
+                || e.attr("role").is_some()
+                || e.attr("aria-controls").is_some()
+                || e.attr("aria-label").is_some()
+                || e.attr("title").is_some()
+                || (e.name() == "svg" && e.attr("aria-hidden") != Some("true"))
+                || !matches!(
+                    e.name(),
+                    "caption"
+                        | "thead"
+                        | "tbody"
+                        | "tr"
+                        | "th"
+                        | "td"
+                        | "span"
+                        | "div"
+                        | "p"
+                        | "br"
+                        | "svg"
+                        | "path"
+                        | "circle"
+                        | "rect"
+                )
+        })
+    {
+        return None;
+    }
+    let narrow = table_rows(mobile)?;
+    let caption = collapsed_node_text(narrow.caption_node?)?;
+    if narrow.has_spans || narrow.rows.len() < 2 {
+        return None;
+    }
+    if collapsed_node_text(heading.cells.first()?.node)? != caption {
+        return None;
+    }
+    let (header, body) = narrow.rows.split_first()?;
+    if !header.from_thead
+        || !header.cells.iter().all(|c| {
+            c.is_th
+                && c.node
+                    .value()
+                    .as_element()
+                    .is_some_and(super::dom::is_element_hidden_or_inert)
+        })
+    {
+        return None;
+    }
+    for row in body {
+        let [key, value] = row.cells.as_slice() else {
+            return None;
+        };
+        let other = rows.next()?;
+        let label = collapsed_node_text(key.node)?;
+        let name = other.cells.first()?.node;
+        if !key.is_th
+            || value.is_th
+            || !(collapsed_node_text(name).as_ref() == Some(&label)
+                || name
+                    .child_elements()
+                    .any(|n| collapsed_node_text(n).as_ref() == Some(&label)))
+        {
+            return None;
+        }
+        let expected = collapsed_node_text(other.cells.get(column)?.node)?;
+        let actual = collapsed_node_text(value.node)?;
+        if actual != expected && !actual.eq_ignore_ascii_case(&format!("{expected} {plan}")) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Index the wide table once, even with many narrow section tables.
+fn projected_tables(wide: NodeRef<'_>, mobile: NodeRef<'_>, plan: &str) -> Vec<NodeId> {
+    let Some(matrix) = table_rows(wide) else {
+        return Vec::new();
+    };
+    let Some(column) = matrix.rows[0]
+        .cells
+        .iter()
+        .position(|c| {
+            c.node.elements().any(|(n, e)| {
+                super::dom::is_heading_tag(e.name())
+                    && collapsed_node_text(n).as_deref() == Some(plan)
+            })
+        })
+        .filter(|&i| i != 0)
+    else {
+        return Vec::new();
+    };
+    let mut sections = HashMap::new();
+    for (index, row) in matrix.rows.iter().enumerate() {
+        if let Some(id) = row
+            .cells
+            .first()
+            .and_then(|c| c.node.parent())
+            .and_then(|n| n.value().as_element())
+            .and_then(|e| e.attr("id"))
+            .and_then(|s| s.strip_suffix("-desktop"))
+        {
+            sections.insert(id, index);
+        }
+    }
+    mobile
+        .child_elements()
+        .filter_map(|table| {
+            let el = table.value().as_element()?;
+            if el.name() != "table" {
+                return None;
+            }
+            let id = el.attr("id")?.strip_suffix("-mobile")?;
+            let index = *sections.get(id)?;
+            projected_column(&matrix.rows[index..], column, table, plan)?;
+            Some(table.id())
+        })
+        .collect()
+}
+
+fn single_table(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
+    if node.value().as_element()?.name() == "table" {
+        return Some(node);
+    }
+    if direct_text(node)
+        || node
+            .value()
+            .as_element()?
+            .attrs()
+            .any(|(name, _)| name != "class")
+    {
+        return None;
+    }
+    let mut children = node.child_elements();
+    let first = children.next()?;
+    (children.next().is_none() && first.value().as_element()?.name() == "table").then_some(first)
+}
+
+pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued: &HashSet<NodeId>) {
     let mut clones = Vec::new();
     for (mobile, el) in doc.elements() {
-        if el.name() != "table" {
-            continue;
-        }
-        let Some(bp) = el
-            .attr("class")
-            .into_iter()
-            .flat_map(str::split_ascii_whitespace)
-            .find_map(|s| s.strip_suffix(":hidden"))
-        else {
-            continue;
-        };
-        if !matches!(bp, "xs" | "sm" | "md" | "lg" | "xl" | "2xl") {
-            continue;
-        }
-        let Some(desktop) = mobile.prev_siblings().find(|n| n.value().is_element()) else {
-            continue;
-        };
-        let Some(d) = desktop.value().as_element() else {
-            continue;
-        };
-        if d.name() == "table"
-            && has_class_token(d, "hidden")
-            && has_class_token(d, &format!("{bp}:table"))
+        if !el.classes().any(|c| c.ends_with(":hidden"))
+            || rescued.contains(&mobile.id())
+            || super::dom::is_element_hidden_or_inert(el)
         {
-            if let Some(moves) = responsive_clone(desktop, mobile) {
-                clones.push((mobile.id(), moves));
+            continue;
+        }
+        for sibling in [
+            mobile.prev_siblings().find(|n| n.value().is_element()),
+            mobile.next_siblings().find(|n| n.value().is_element()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if sibling
+                .value()
+                .as_element()
+                .is_none_or(super::dom::is_element_hidden_or_inert)
+            {
+                continue;
+            }
+            let Some(desktop) = std::iter::once(sibling)
+                .chain(sibling.child_elements())
+                .find(|n| n.value().as_element().is_some_and(|d| complementary(el, d)))
+            else {
+                continue;
+            };
+            let d = desktop.value().as_element().unwrap();
+            if matches!(el.name(), "div" | "p" | "span")
+                && d.name() == el.name()
+                && el.attrs().all(|(key, _)| key == "class")
+                && mobile.child_elements().next().is_none()
+                && desktop.child_elements().next().is_none()
+                && mobile.text().eq(desktop.text())
+            {
+                clones.push((mobile.id(), Vec::new()));
+                break;
+            }
+            if let (Some(wide), Some(narrow)) = (single_table(desktop), single_table(mobile)) {
+                if rescued.contains(&narrow.id()) {
+                    continue;
+                }
+                if let Some(moves) = responsive_clone(wide, narrow) {
+                    clones.push((narrow.id(), moves));
+                    break;
+                }
+            } else if let Some(plan) = mobile
+                .descendants()
+                .find(|n| {
+                    n.value()
+                        .as_element()
+                        .is_some_and(|e| super::dom::is_heading_tag(e.name()))
+                })
+                .and_then(collapsed_node_text)
+            {
+                let Some(wide) = desktop
+                    .child_elements()
+                    .find(|n| matches!(n.value(),Node::Element(e) if e.name()=="table"))
+                else {
+                    continue;
+                };
+                for id in projected_tables(wide, mobile, &plan) {
+                    if !rescued.contains(&id) {
+                        clones.push((id, Vec::new()));
+                    }
+                }
             }
         }
     }
     for (id, moves) in clones {
-        for (parent, child) in moves {
-            doc.tree.get_mut(parent).unwrap().append_id(child);
+        for edit in moves {
+            match edit {
+                HeaderEdit::Move(parent, child) => {
+                    doc.tree.get_mut(parent).unwrap().append_id(child)
+                }
+                HeaderEdit::Append(parent, text) => {
+                    doc.tree
+                        .get_mut(parent)
+                        .unwrap()
+                        .append(Node::Text(super::html_tree::Text { text }));
+                }
+            }
         }
         doc.tree.get_mut(id).unwrap().detach();
     }
@@ -1455,6 +1750,13 @@ struct RawCell<'a> {
 struct RawRow<'a> {
     from_thead: bool,
     cells: Vec<RawCell<'a>>,
+}
+
+impl RawRow<'_> {
+    fn column_header(&self) -> bool {
+        (self.from_thead || self.cells.iter().all(|c| c.is_th))
+            && !self.cells.iter().any(|c| c.is_scope_row)
+    }
 }
 
 struct TableRows<'a> {
@@ -1731,9 +2033,7 @@ fn render_markdown_table<'a>(
         has_spans,
     } = table_rows(table)?;
     let row0 = &rows[0];
-    let row0_all_th = row0.cells.iter().all(|c| c.is_th);
-    let row0_has_scope_row = row0.cells.iter().any(|c| c.is_scope_row);
-    let row0_col_header = (row0.from_thead || row0_all_th) && !row0_has_scope_row;
+    let row0_col_header = row0.column_header();
     let ragged = rows.iter().any(|r| r.cells.len() != row0.cells.len());
     let normalized_header_table =
         (has_any_th || has_any_thead) && (has_spans || !row0_col_header || ragged);
@@ -1743,6 +2043,7 @@ fn render_markdown_table<'a>(
     let mut max_cols = 0usize;
 
     for raw_row in &rows {
+        let column_header = raw_row.column_header();
         let mut out_row: Vec<(bool, String)> = Vec::new();
         let mut col = 0usize;
 
@@ -1768,7 +2069,7 @@ fn render_markdown_table<'a>(
                 seen_hrefs,
             );
             let normalized_cell = normalize_table_cell(&cell_md);
-            let bold_row_hdr = normalized_header_table && cell.is_th && !row0_col_header;
+            let bold_row_hdr = cell.is_th && !column_header;
             for offset in 0..cell.colspan {
                 let text = if offset == 0 {
                     normalized_cell.clone()
@@ -1836,21 +2137,23 @@ fn render_markdown_table<'a>(
         out.push('\n');
     };
 
-    if has_any_th || has_any_thead {
-        let body_start = if row0_col_header {
-            push_row(&mut out, &grid[0]);
-            1
-        } else {
-            push_row(&mut out, &[]);
-            0
-        };
-        push_sep(&mut out);
-        for row in &grid[body_start..] {
-            push_row(&mut out, row);
+    let mut first = 0;
+    if !opts.full {
+        while first < rows.len()
+            && rows[first].column_header()
+            && grid[first].iter().all(|(_, s)| s.is_empty())
+        {
+            first += 1;
         }
-    } else {
-        for row in &grid {
-            push_row(&mut out, row);
+    }
+    if opts.full && (has_any_th || has_any_thead) && !row0_col_header {
+        push_row(&mut out, &[]);
+        push_sep(&mut out);
+    }
+    for (idx, row) in grid.iter().enumerate().skip(first) {
+        push_row(&mut out, row);
+        if idx == first && rows[idx].column_header() {
+            push_sep(&mut out);
         }
     }
 

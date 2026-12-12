@@ -784,3 +784,33 @@ async fn hardening_data_truncation_mime_precedence_auth_warning_and_pdf_cancel()
     assert!(r1.unwrap().document.content.contains("Cancel Recovery OK"));
     assert!(r2.unwrap().document.content.contains("Cancel Recovery OK"));
 }
+
+#[test]
+fn offline_nested_pdf_section_retains_only_its_page_label_and_body() {
+    let state = common::TempStateDir::new();
+    let stream = "BT /F1 10 Tf 60 720 Td (Unrelated introductory prose.) Tj 0 -40 Td /F1 16 Tf (2.2 Types) Tj 0 -32 Td /F1 10 Tf (A set of 10) Tj /F1 7 Tf 4 Ts (10) Tj 0 Ts /F1 10 Tf ( records.) Tj 0 -12 Td (Many ter-) Tj 0 -12 Td (abytes of data.) Tj ET\n";
+    let pdf = assemble_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into()
+    ], None);
+    let input = state.path().join("nested.pdf");
+    std::fs::write(&input, pdf).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", state.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .args(["extract", "--section", "2.2 Types"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let md = String::from_utf8(output.stdout).unwrap();
+    assert!(md.starts_with("## Page 1\n\n### 2.2 Types"), "{md}");
+    assert!(
+        md.contains("10^10 records.") && md.contains("Many terabytes of data."),
+        "{md}"
+    );
+    assert!(!md.contains("Unrelated"), "{md}");
+}

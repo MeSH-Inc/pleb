@@ -568,6 +568,7 @@ pub(crate) fn extract_document_parsed_draft(
 }
 
 enum AppliedSelection {
+    PdfPages,
     Rows {
         matched: bool,
     },
@@ -1060,11 +1061,13 @@ fn finalize_document(
             return;
         }
     }
+    let pdf_pages = matches!(selection, AppliedSelection::PdfPages);
     let (selection, section_truncated) = match (selection, options.sections.as_slice()) {
-        (AppliedSelection::None, [selector]) => {
+        (AppliedSelection::None | AppliedSelection::PdfPages, [selector]) => {
             let section = focus::extract_section_with_redaction(
                 &doc.content,
                 selector,
+                pdf_pages,
                 redact_authenticated_misses,
             );
             doc.content = section.content;
@@ -1076,11 +1079,14 @@ fn finalize_document(
                 false,
             )
         }
-        (AppliedSelection::None, selectors) if !selectors.is_empty() => {
+        (AppliedSelection::None | AppliedSelection::PdfPages, selectors)
+            if !selectors.is_empty() =>
+        {
             let (content, truncated, matches) = focus::extract_sections(
                 &doc.content,
                 selectors,
                 options.max_bytes,
+                pdf_pages,
                 redact_authenticated_misses,
             );
             doc.content = content;
@@ -1179,7 +1185,7 @@ fn finalize_document(
         AppliedSelection::Outline => options
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
-        AppliedSelection::None => options
+        AppliedSelection::None | AppliedSelection::PdfPages => options
             .has_projection_or_slice()
             .then(|| project(&doc.content)),
     };
@@ -1982,6 +1988,7 @@ mod document_tests {
         let section = focus::extract_section_with_redaction(
             r"## 5\. \[Read\-Only\] **Files** __API__ \#1",
             "5. [Read-Only] Files API #1",
+            false,
             false,
         );
         assert!(section.matched);
