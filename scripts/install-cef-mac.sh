@@ -107,7 +107,7 @@ CEF_API_VERSION="15400"
 CEF_PLATFORM="macosarm64"
 CEF_DIR="cef_binary_${CEF_VERSION}_${CEF_PLATFORM}_minimal"
 CEF_URL="https://cef-builds.spotifycdn.com/${CEF_DIR}.tar.bz2"
-CEF_SHA1="b7081f6609e5edccf07be96b5d7977329fbe1bdf"
+CEF_SHA256="b7efb24bcce34b94e836a9f545005aea210e08abdf4ee1483ea03b8daf93f080"
 
 SDK_CACHE_DIR="${HOME}/.cache/pleb/cef-sdk"
 SDK_TARBALL="${SDK_CACHE_DIR}/${CEF_DIR}.tar.bz2"
@@ -175,9 +175,9 @@ trap 'exit 143' TERM
 python3 "$SCRIPT_DIR/generate-reveal-header.py" \
     "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
 
-verify_sha1() {
+verify_sha256() {
     local file="$1"
-    echo "$CEF_SHA1  $file" | shasum -a 1 -c --status 2>/dev/null
+    echo "$CEF_SHA256  $file" | shasum -a 256 -c --status 2>/dev/null
 }
 
 prepare_sdk() {
@@ -186,15 +186,15 @@ prepare_sdk() {
         return 0
     fi
 
-    if [[ ! -f "$SDK_TARBALL" ]] || ! verify_sha1 "$SDK_TARBALL"; then
+    if [[ ! -f "$SDK_TARBALL" ]] || ! verify_sha256 "$SDK_TARBALL"; then
         TMP_TAR="$(mktemp "${SDK_CACHE_DIR}/cef.tar.bz2.XXXXXX")"
         echo "Downloading CEF SDK (${CEF_VERSION}) into ${SDK_CACHE_DIR}..."
         curl -fL --progress-bar -o "$TMP_TAR" "$CEF_URL"
-        echo "Verifying CEF SDK SHA-1 checksum..."
-        if ! verify_sha1 "$TMP_TAR"; then
-            echo "Error: CEF SDK SHA-1 verification failed!" >&2
-            echo "Expected: $CEF_SHA1" >&2
-            echo "Got:      $(shasum -a 1 "$TMP_TAR" | cut -d' ' -f1)" >&2
+        echo "Verifying CEF SDK SHA-256 checksum..."
+        if ! verify_sha256 "$TMP_TAR"; then
+            echo "Error: CEF SDK SHA-256 verification failed!" >&2
+            echo "Expected: $CEF_SHA256" >&2
+            echo "Got:      $(shasum -a 256 "$TMP_TAR" | cut -d' ' -f1)" >&2
             exit 1
         fi
         mv -f "$TMP_TAR" "$SDK_TARBALL"

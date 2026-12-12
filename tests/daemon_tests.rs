@@ -1706,3 +1706,122 @@ async fn daemon_refuses_symlinked_lock_socket_and_log_paths() {
     assert!(daemon_stop(ok_dir.path()).await.unwrap());
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn daemon_enforces_concurrent_connection_cap_and_rotates_oversized_log() {
+    use std::os::unix::fs::symlink;
+    use tokio::net::UnixStream;
+
+    // 1. Concurrent connection cap: saturate all 64 slots and verify the 65th fails fast
+    // with a bounded error frame instead of hanging or exhausting file descriptors.
+    let cap_dir = TempStateDir::new();
+    let state_dir = cap_dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let _ = run_daemon(state_dir, Duration::from_secs(30), false).await;
+    });
+    wait_for_ping(cap_dir.path()).await;
+
+    let sock = socket_path(cap_dir.path());
+    let mut held_streams = Vec::with_capacity(64);
+    for _ in 0..64 {
+        held_streams.push(UnixStream::connect(&sock).await.unwrap());
+    }
+    // Give the accept loop a moment to admit all 64 connections into the semaphore.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut overflow = UnixStream::connect(&sock).await.unwrap();
+    let mut line = String::new();
+    let read_n = tokio::time::timeout(
+        Duration::from_secs(2),
+        BufReader::new(&mut overflow).read_line(&mut line),
+    )
+    .await
+    .expect("65th connection must fail immediately rather than hanging")
+    .unwrap();
+    assert!(
+        read_n > 0,
+        "expected bounded error header frame on overflow"
+    );
+    let hdr: DaemonResponseHeader = serde_json::from_str(line.trim()).unwrap();
+    assert!(!hdr.ok);
+    assert!(
+        hdr.error
+            .as_deref()
+            .is_some_and(|m| m.contains("connection limit")),
+        "unexpected overflow error header: {hdr:?}"
+    );
+
+    // Releasing held connections restores normal daemon responsiveness.
+    drop(held_streams);
+    let mut recovered = false;
+    for _ in 0..40 {
+        if daemon_ping(cap_dir.path()).await.is_some() {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(recovered, "daemon should recover after held sockets close");
+    assert!(daemon_stop(cap_dir.path()).await.unwrap());
+    let _ = handle.await;
+
+    // 2. Oversized daemon.log (> 4 MiB) rotates to daemon.log.1 on detached auto-spawn.
+    let (base, _slow) = spawn_daemon_test_server().await;
+    let rot_dir = TempStateDir::new();
+    let log_file = rot_dir.path().join("daemon.log");
+    let oversized = vec![b'x'; 4 * 1024 * 1024 + 128];
+    std::fs::write(&log_file, &oversized).unwrap();
+
+    let resp = daemon_http_get_with_executable(
+        rot_dir.path(),
+        None,
+        Duration::from_secs(5),
+        1024,
+        Duration::from_secs(30),
+        false,
+        &format!("{base}/fast-a"),
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.text(), "alpha");
+
+    let rotated = rot_dir.path().join("daemon.log.1");
+    assert!(
+        rotated.exists(),
+        "oversized daemon.log must rotate to daemon.log.1"
+    );
+    assert_eq!(
+        std::fs::metadata(&rotated).unwrap().len(),
+        oversized.len() as u64
+    );
+    assert!(
+        std::fs::metadata(&log_file).unwrap().len() < oversized.len() as u64,
+        "fresh daemon.log should be smaller than the rotated file"
+    );
+    assert!(daemon_stop(rot_dir.path()).await.unwrap());
+
+    // 3. Symlinked daemon.log.1 backup is refused before rotating oversized daemon.log.
+    let sym_dir = TempStateDir::new();
+    let protected = sym_dir.path().join("protected-backup.txt");
+    std::fs::write(&protected, b"do-not-overwrite").unwrap();
+    std::fs::write(sym_dir.path().join("daemon.log"), &oversized).unwrap();
+    symlink(&protected, sym_dir.path().join("daemon.log.1")).unwrap();
+    let err = daemon_http_get_with_executable(
+        sym_dir.path(),
+        None,
+        Duration::from_secs(5),
+        1024,
+        Duration::from_secs(30),
+        false,
+        &format!("{base}/fast-a"),
+        Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("daemon log backup") || err.to_string().contains("daemon"),
+        "unexpected symlink backup error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&protected).unwrap(), b"do-not-overwrite");
+}

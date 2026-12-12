@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "cronet": {
+    "chromium_major": 154,
+    "chromium_version": "154.0.8037.49",
+    "upstream_repo": "SagerNet/cronet-go",
+    "upstream_branch": "go",
+    "upstream_commit": "2767273ce7ab",
+    "mirror_base_url": "https://github.com/MeSH-Inc/pleb/releases/download/native-cronet-154.0.8037.49",
+    "upstream_base_url": "https://raw.githubusercontent.com/SagerNet/cronet-go/2767273ce7ab/lib",
+    "license": "BSD-3-Clause (Chromium) + GPLv3/MIT wrapper build provenance; see THIRD_PARTY_NOTICES.md",
+    "artifacts": {
+      "darwin_arm64": {
+        "filename": "libcronet.a",
+        "mirror_asset": "libcronet-darwin_arm64.a",
+        "sha256": "d25cd5f048901cc16abbf875a9ca79ad542656e34c44d184acf4ef8823733be9"
+      },
+      "linux_amd64": {
+        "filename": "libcronet.so",
+        "mirror_asset": "libcronet-linux_amd64.so",
+        "sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9"
+      },
+      "linux_arm64": {
+        "filename": "libcronet.so",
+        "mirror_asset": "libcronet-linux_arm64.so",
+        "sha256": "9633c2d0e1e4a41d9ba5da72810d87d6211e12cb6ce126ed5043f288023196b9"
+      }
+    }
+  },
+  "cef": {
+    "chromium_major": 154,
+    "cef_version": "154.0.34+g14c5a08+chromium-154.0.8037.98",
+    "cef_api_version": "15400",
+    "base_url": "https://cef-builds.spotifycdn.com",
+    "license": "BSD-3-Clause (CEF / Chromium)",
+    "artifacts": {
+      "macosarm64": {
+        "filename": "cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_macosarm64_minimal.tar.bz2",
+        "sha256": "b7efb24bcce34b94e836a9f545005aea210e08abdf4ee1483ea03b8daf93f080"
+      },
+      "linux64": {
+        "filename": "cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_linux64_minimal.tar.bz2",
+        "sha256": "e87e2c76304372dd28b899ceb6efa4b353f52700594ddc358a8237ec07ec6492"
+      },
+      "linuxarm64": {
+        "filename": "cef_binary_154.0.34+g14c5a08+chromium-154.0.8037.98_linuxarm64_minimal.tar.bz2",
+        "sha256": "4598b350e5a43519dbb9f1c732e8b184333572da53244ff55cc063003c34c5e4"
+      }
+    }
+  }
+}

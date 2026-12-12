@@ -26,6 +26,44 @@ use crate::transport::{
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 const DAEMON_STOP_TIMEOUT: Duration = DRAIN_TIMEOUT.saturating_add(Duration::from_secs(3));
 const CLIENT_IO_GRACE: Duration = Duration::from_secs(5);
+const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn rotate_daemon_log_if_oversized(log_path: &Path, max_bytes: u64) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(log_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing to rotate non-regular daemon log {}",
+            log_path.display()
+        );
+    }
+    let current_uid = unsafe { libc::geteuid() };
+    if meta.uid() != current_uid {
+        bail!(
+            "refusing to rotate daemon log not owned by current user: {}",
+            log_path.display()
+        );
+    }
+    if meta.len() < max_bytes {
+        return Ok(());
+    }
+    let backup = log_path.with_extension("log.1");
+    if let Ok(backup_meta) = std::fs::symlink_metadata(&backup) {
+        if backup_meta.file_type().is_symlink() || !backup_meta.is_file() {
+            bail!(
+                "refusing to overwrite non-regular daemon log backup {}",
+                backup.display()
+            );
+        }
+    }
+    std::fs::rename(log_path, &backup)
+        .with_context(|| format!("failed to rotate daemon log {}", log_path.display()))?;
+    Ok(())
+}
 
 pub fn is_daemon_running(state_dir: &Path) -> bool {
     let lp = lock_path(state_dir);
@@ -425,6 +463,7 @@ fn spawn_detached_daemon(
     let idle_secs = idle_timeout.as_secs().max(1).to_string();
 
     let lp = log_path(state_dir);
+    rotate_daemon_log_if_oversized(&lp, MAX_DAEMON_LOG_BYTES)?;
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)

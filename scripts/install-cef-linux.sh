@@ -109,11 +109,11 @@ ARCH="$(uname -m)"
 case "$ARCH" in
     x86_64|amd64)
         CEF_PLATFORM="linux64"
-        CEF_SHA1="15c91ad767097217b2e82ba8b933fe30b134be69"
+        CEF_SHA256="e87e2c76304372dd28b899ceb6efa4b353f52700594ddc358a8237ec07ec6492"
         ;;
     aarch64|arm64)
         CEF_PLATFORM="linuxarm64"
-        CEF_SHA1="fa85793519eef199e6b6fa8cc8d6f0eb45c6dac2"
+        CEF_SHA256="4598b350e5a43519dbb9f1c732e8b184333572da53244ff55cc063003c34c5e4"
         ;;
     *)
         echo "Error: unsupported Linux architecture: $ARCH" >&2
@@ -193,12 +193,12 @@ trap 'exit 143' TERM
 python3 "$SCRIPT_DIR/generate-reveal-header.py" \
     "$RENDERER_SRC/reveal_script.js" "$GEN_DIR/reveal_script.h"
 
-verify_sha1() {
+verify_sha256() {
     local file="$1"
-    if command -v sha1sum >/dev/null 2>&1; then
-        echo "$CEF_SHA1  $file" | sha1sum -c --status 2>/dev/null
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "$CEF_SHA256  $file" | sha256sum -c --status 2>/dev/null
     else
-        echo "$CEF_SHA1  $file" | shasum -a 1 -c --status 2>/dev/null
+        echo "$CEF_SHA256  $file" | shasum -a 256 -c --status 2>/dev/null
     fi
 }
 
@@ -208,13 +208,13 @@ prepare_sdk() {
         return 0
     fi
 
-    if [[ ! -f "$SDK_TARBALL" ]] || ! verify_sha1 "$SDK_TARBALL"; then
+    if [[ ! -f "$SDK_TARBALL" ]] || ! verify_sha256 "$SDK_TARBALL"; then
         TMP_TAR="$(mktemp "${SDK_CACHE_DIR}/cef.tar.bz2.XXXXXX")"
         echo "Downloading CEF SDK (${CEF_VERSION}) into ${SDK_CACHE_DIR}..."
         curl -fL --progress-bar -o "$TMP_TAR" "$CEF_URL"
-        echo "Verifying CEF SDK SHA-1 checksum..."
-        if ! verify_sha1 "$TMP_TAR"; then
-            echo "Error: CEF SDK SHA-1 verification failed!" >&2
+        echo "Verifying CEF SDK SHA-256 checksum..."
+        if ! verify_sha256 "$TMP_TAR"; then
+            echo "Error: CEF SDK SHA-256 verification failed!" >&2
             exit 1
         fi
         mv -f "$TMP_TAR" "$SDK_TARBALL"

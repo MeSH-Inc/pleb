@@ -23,6 +23,7 @@ use crate::transport::{
 };
 
 const MAX_PROXY_SLOTS: usize = 4;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -331,6 +332,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     };
 
     let pool = Arc::new(SlotPool::default());
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let active_requests = Arc::new(AtomicUsize::new(0));
     let idle_notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -367,12 +369,27 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                         if active_requests.load(Ordering::Acquire) == 0 {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                         }
+                        let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            let (_, mut write_half) = stream.into_split();
+                            let hdr = DaemonResponseHeader::err(
+                                "daemon connection limit reached; retry shortly",
+                                Some(TransportErrorKind::Network),
+                                None,
+                            );
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(100),
+                                write_frame(&mut write_half, &hdr, &[]),
+                            )
+                            .await;
+                            continue;
+                        };
                         let state_dir_c = state_dir.clone();
                         let pool_c = Arc::clone(&pool);
                         let active_c = Arc::clone(&active_requests);
                         let notify_c = Arc::clone(&idle_notify);
                         let shutdown_tx_c = shutdown_tx.clone();
                         tasks.spawn(async move {
+                            let _conn_permit = conn_permit;
                             if let Err(err) = handle_connection(
                                 stream,
                                 state_dir_c,

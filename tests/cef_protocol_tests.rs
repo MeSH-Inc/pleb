@@ -823,6 +823,67 @@ fn chromium_cronet_cef_version_and_keyring_parity() {
         !cef_rs.contains("Command::new(\"Xvfb\")") && !cef_rs.contains("cmd.env(\"DISPLAY\", \":99\")"),
         "src/transport/cef.rs must not unconditionally inject DISPLAY=:99 / Xvfb and break Ozone headless"
     );
+
+    // Cross-verify data/native-deps.json against every Cronet & CEF installer script
+    // and enforce SHA-256 (zero SHA-1 remnants) across all native dependency downloads.
+    let manifest_raw = fs::read_to_string(root.join("data/native-deps.json"))
+        .expect("missing data/native-deps.json manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("data/native-deps.json must be valid JSON");
+    assert_eq!(manifest["schema_version"], 1);
+
+    let cronet = &manifest["cronet"];
+    assert_eq!(cronet["chromium_major"], chrome_major as u64);
+    assert_eq!(cronet["chromium_version"], chrome_full);
+    assert_eq!(cronet["upstream_commit"], mac_commit);
+    let mirror_base = cronet["mirror_base_url"]
+        .as_str()
+        .expect("cronet.mirror_base_url string");
+    assert!(
+        cronet_mac.contains(mirror_base) && cronet_linux.contains(mirror_base),
+        "Cronet download scripts must reference mirror_base_url ({mirror_base}) from data/native-deps.json"
+    );
+    let mac_cronet_sha = cronet["artifacts"]["darwin_arm64"]["sha256"]
+        .as_str()
+        .unwrap();
+    let linux_amd64_sha = cronet["artifacts"]["linux_amd64"]["sha256"]
+        .as_str()
+        .unwrap();
+    let linux_arm64_sha = cronet["artifacts"]["linux_arm64"]["sha256"]
+        .as_str()
+        .unwrap();
+    assert_eq!(mac_cronet_sha.len(), 64);
+    assert_eq!(linux_amd64_sha.len(), 64);
+    assert_eq!(linux_arm64_sha.len(), 64);
+    assert!(cronet_mac.contains(mac_cronet_sha));
+    assert!(cronet_linux.contains(linux_amd64_sha));
+    assert!(cronet_linux.contains(linux_arm64_sha));
+
+    let cef = &manifest["cef"];
+    assert_eq!(cef["chromium_major"], chrome_major as u64);
+    assert_eq!(cef["cef_version"], mac_cef_ver);
+    assert_eq!(cef["cef_api_version"], expected_api);
+    let mac_cef_sha = cef["artifacts"]["macosarm64"]["sha256"].as_str().unwrap();
+    let linux64_cef_sha = cef["artifacts"]["linux64"]["sha256"].as_str().unwrap();
+    let linuxarm64_cef_sha = cef["artifacts"]["linuxarm64"]["sha256"].as_str().unwrap();
+    assert_eq!(mac_cef_sha.len(), 64);
+    assert_eq!(linux64_cef_sha.len(), 64);
+    assert_eq!(linuxarm64_cef_sha.len(), 64);
+    assert!(cef_mac.contains(mac_cef_sha));
+    assert!(cef_linux.contains(linux64_cef_sha));
+    assert!(cef_linux.contains(linuxarm64_cef_sha));
+
+    for (name, script) in [
+        ("scripts/install-cef-mac.sh", &cef_mac),
+        ("scripts/install-cef-linux.sh", &cef_linux),
+    ] {
+        assert!(
+            !script.contains("CEF_SHA1")
+                && !script.contains("sha1sum")
+                && !script.contains("shasum -a 1"),
+            "{name} must use SHA-256 verification with zero SHA-1 remnants"
+        );
+    }
 }
 
 #[cfg(unix)]
