@@ -36,6 +36,9 @@ pub struct BatchItemSuccess {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     #[serde(skip)]
+    /// Complete rendered feed part boundaries, for subsequent wire cuts.
+    pub feed_ends: Option<Vec<usize>>,
+    #[serde(skip)]
     pub slice_origin: crate::extract::SliceOrigin,
     pub timing_ms: u64,
     pub content_bytes: usize,
@@ -51,6 +54,51 @@ pub struct BatchItemSuccess {
     pub tools: Vec<crate::extract::WebMcpToolDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_gates: Vec<crate::extract::UiGateDescriptor>,
+}
+
+impl BatchItemSuccess {
+    /// A final wire cut may be needed even after projection, due to JSON escaping.
+    pub fn limit_content(&mut self, limit: usize, markdown: bool) {
+        let Some(text) = self.content.as_ref().filter(|text| text.len() > limit) else {
+            return;
+        };
+        if let Some(ends) = &self.feed_ends {
+            let end = ends
+                .iter()
+                .copied()
+                .take_while(|&n| n <= limit)
+                .last()
+                .unwrap_or(0);
+            self.content = Some(text[..end].to_owned());
+            self.content_bytes = end;
+            self.truncated = true;
+            self.next_offset = None;
+            for section in &mut self.sections {
+                section.retain_prefix(end);
+            }
+            return;
+        }
+        use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
+        let cut = apply_projection_or_slice(
+            text,
+            &ExtractOptions {
+                max_bytes: Some(limit),
+                format: if markdown {
+                    OutputFormat::Markdown
+                } else {
+                    OutputFormat::Text
+                },
+                ..Default::default()
+            },
+        );
+        for section in &mut self.sections {
+            section.retain_prefix(cut.slice_origin.source_bytes);
+        }
+        self.content_bytes = cut.content.len();
+        self.content = Some(cut.content);
+        self.next_offset = None;
+        self.truncated = true;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +143,7 @@ impl BatchItemResult {
                 cached: out.cached,
                 truncated: out.truncated,
                 next_offset: out.next_offset,
+                feed_ends: out.feed_ends,
                 slice_origin: out.slice_origin,
                 timing_ms: out.timing_ms,
                 content_bytes: out.content_bytes,
@@ -193,6 +242,10 @@ impl BatchFetchOptions {
 
 pub enum BatchRequestSource {
     Channel(mpsc::Receiver<io::Result<BatchRequest>>),
+    Buffered(
+        std::vec::IntoIter<BatchRequest>,
+        mpsc::Receiver<io::Result<BatchRequest>>,
+    ),
     List(std::vec::IntoIter<BatchRequest>),
 }
 
@@ -201,15 +254,52 @@ impl BatchRequestSource {
         Self::List(requests.into_iter().collect::<Vec<_>>().into_iter())
     }
 
+    /// Count short, already supplied pipes without waiting for an interactive
+    /// producer to close stdin. Both lookahead time and queued URLs are bounded.
+    pub async fn preview_stdin(self) -> io::Result<(Self, Option<usize>)> {
+        let Self::Channel(mut rx) = self else {
+            return Ok((self, None));
+        };
+        let mut pending = Vec::new();
+        let Some(first) = rx.recv().await else {
+            return Ok((Self::List(pending.into_iter()), Some(0)));
+        };
+        pending.push(first?);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(15);
+        while pending.len() <= 512 {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(request)) => pending.push(request?),
+                Ok(None) => {
+                    let len = pending.len();
+                    return Ok((Self::List(pending.into_iter()), Some(len)));
+                }
+                Err(_) => break,
+            }
+        }
+        Ok((Self::Buffered(pending.into_iter(), rx), None))
+    }
+
+    fn buffered(&self) -> usize {
+        match self {
+            Self::Channel(rx) => rx.len(),
+            Self::Buffered(iter, rx) => iter.len() + rx.len(),
+            Self::List(iter) => iter.len(),
+        }
+    }
+
     async fn next(&mut self) -> Option<io::Result<BatchRequest>> {
         match self {
             Self::Channel(receiver) => receiver.recv().await,
+            Self::Buffered(iter, rx) => match iter.next() {
+                Some(request) => Some(Ok(request)),
+                None => rx.recv().await,
+            },
             Self::List(iter) => iter.next().map(Ok),
         }
     }
 }
 
-/// Bridge blocking process stdin to an async stream with one queued URL.
+/// Bridge blocking stdin to a bounded queue with room for the preview.
 /// A dedicated reader avoids making Tokio runtime shutdown wait for stdin EOF
 /// after the output pipe closes.
 pub fn batch_stdin_requests(
@@ -223,7 +313,7 @@ pub fn batch_stdin_requests(
         let descriptor = io::stdin().as_fd().try_clone_to_owned()?;
         io::BufReader::new(std::fs::File::from(descriptor))
     };
-    let (sender, receiver) = mpsc::channel(1);
+    let (sender, receiver) = mpsc::channel(512);
     std::thread::Builder::new()
         .name("batch-stdin".to_string())
         .spawn(move || {
@@ -309,7 +399,7 @@ where
         ctx,
         BatchRequestSource::from_requests(requests),
         concurrency,
-        |index, item| {
+        |index, item, _| {
             on_complete(index, &item);
             collected.push((index, item));
             Ok(())
@@ -329,8 +419,24 @@ pub async fn fetch_batch_stream<F>(
 where
     F: FnMut(usize, &BatchItemResult) -> io::Result<()>,
 {
-    run_batch(ctx, requests, concurrency, |index, item| {
-        on_complete(index, &item)
+    fetch_batch_stream_with_pending(ctx, requests, concurrency, |index, item, _| {
+        on_complete(index, item)
+    })
+    .await
+}
+
+/// The third callback argument counts other queued and in-flight requests.
+pub async fn fetch_batch_stream_with_pending<F>(
+    ctx: Arc<RuntimeContext>,
+    requests: BatchRequestSource,
+    concurrency: usize,
+    mut on_complete: F,
+) -> io::Result<BatchSummary>
+where
+    F: FnMut(usize, &BatchItemResult, usize) -> io::Result<()>,
+{
+    run_batch(ctx, requests, concurrency, |index, item, outstanding| {
+        on_complete(index, &item, outstanding)
     })
     .await
 }
@@ -339,7 +445,7 @@ async fn run_batch(
     ctx: Arc<RuntimeContext>,
     mut requests: BatchRequestSource,
     concurrency: usize,
-    mut on_complete: impl FnMut(usize, BatchItemResult) -> io::Result<()>,
+    mut on_complete: impl FnMut(usize, BatchItemResult, usize) -> io::Result<()>,
 ) -> io::Result<BatchSummary> {
     // Set-Cookie rotation through the shared authenticated jar requires serial execution.
     let concurrency = if ctx.is_authenticated() {
@@ -380,7 +486,7 @@ async fn run_batch(
                     exit_code: 1,
                 }));
                 summary.record(&item);
-                if let Err(error) = on_complete(index, item) {
+                if let Err(error) = on_complete(index, item, pending.len() + requests.buffered()) {
                     break Err(error);
                 }
             }

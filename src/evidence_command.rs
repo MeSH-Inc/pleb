@@ -120,6 +120,24 @@ pub fn try_run_sync(
             })?;
             Ok(ExitCode::SUCCESS)
         })(),
+        EvidenceAction::Outline(args) => (|| {
+            let result = pleb::evidence::ops::outline_snapshot(
+                state_dir,
+                args.snapshot,
+                args.offset,
+                args.limit.as_usize(),
+            )?;
+            emit(json, &result, |r| {
+                print_units(
+                    &r.units,
+                    r.offset,
+                    r.unit_count,
+                    &r.collection,
+                    &r.snapshot_id,
+                )
+            })?;
+            Ok(ExitCode::SUCCESS)
+        })(),
         EvidenceAction::List(args) => (|| {
             let result = list_evidence(state_dir, args.collection.as_ref())?;
             emit(json, &result, |result| match result {
@@ -222,6 +240,7 @@ pub async fn run(
         EvidenceAction::Init(_)
         | EvidenceAction::Read(_)
         | EvidenceAction::Search(_)
+        | EvidenceAction::Outline(_)
         | EvidenceAction::List(_)
         | EvidenceAction::Delete(_) => unreachable!("sync evidence actions handled above"),
     }
@@ -256,13 +275,43 @@ fn print_capture(json: bool, result: CaptureOutput) -> Result<(), CliError> {
         return print_json(&result.into_preview());
     }
     println!("`{}`\n", result.citation);
-    for unit in &result.units {
-        println!("- `{}` {}", unit.citation, unit.heading);
-    }
+    print_units(
+        &result.units[..result.units.len().min(50)],
+        0,
+        result.unit_count,
+        &result.collection,
+        &result.snapshot_id,
+    );
     Ok(())
 }
 
+fn print_units(
+    units: &[pleb::evidence::ops::PassageUnitSummary],
+    offset: usize,
+    total: usize,
+    collection: &pleb::evidence::CollectionName,
+    id: &pleb::evidence::SnapshotId,
+) {
+    for unit in units {
+        println!("- `{}` {}", unit.citation, unit.heading);
+    }
+    let next = offset + units.len();
+    if next < total {
+        println!(
+            "... {} more units (run pleb evidence outline {collection}/{id} --offset {next})",
+            total - next
+        );
+    }
+}
+
 fn print_diff(result: &DiffOutput) {
+    println!(
+        "{}",
+        match result.details {
+            DiffDetails::Snapshot { .. } => "Snapshot alignment",
+            DiffDetails::Passage { .. } => "Passage diff",
+        }
+    );
     println!(
         "`{}` → `{}` ({:?})\n",
         result.left_citation, result.right_citation, result.comparison_mode
@@ -283,14 +332,14 @@ fn print_diff(result: &DiffOutput) {
             line_diff,
             line_diff_truncated,
             line_diff_total_bytes,
-            line_diff_window_bytes,
+            line_diff_skipped,
             ..
         } => {
             print_line_diff(
                 line_diff,
                 *line_diff_truncated,
                 *line_diff_total_bytes,
-                *line_diff_window_bytes,
+                *line_diff_skipped,
                 0,
             );
         }
@@ -302,7 +351,7 @@ fn print_diff(result: &DiffOutput) {
             unchanged_unit_count,
         } => {
             println!("- Unchanged passages: {unchanged_unit_count}");
-            let mut prior_bytes = 0;
+            let combined: usize = changed_units.iter().map(|u| u.line_diff_window_bytes).sum();
             for unit in changed_units {
                 println!(
                     "\nChanged `{}` ({}) → `{}` ({})",
@@ -312,10 +361,9 @@ fn print_diff(result: &DiffOutput) {
                     &unit.line_diff,
                     unit.line_diff_truncated,
                     unit.line_diff_total_bytes,
-                    unit.line_diff_window_bytes,
-                    prior_bytes,
+                    unit.line_diff_skipped,
+                    combined,
                 );
-                prior_bytes += unit.line_diff_window_bytes;
             }
             for unit in added_units {
                 println!("- Added `{}` ({})", unit.citation, unit.heading);
@@ -340,8 +388,8 @@ fn print_line_diff(
     diff: &str,
     truncated: bool,
     total: Option<usize>,
-    window: usize,
-    prior_bytes: usize,
+    skipped: Option<pleb::evidence::diff::DiffLimit>,
+    combined: usize,
 ) {
     if !diff.is_empty() {
         println!();
@@ -352,15 +400,17 @@ fn print_line_diff(
     if truncated {
         let shown = diff.len();
         if let Some(total) = total {
-            let recommended = prior_bytes + total;
+            let recommended = combined.max(total);
             println!("\n> Line diff truncated at {shown} of {total} bytes — pass --max-bytes {recommended} for more.");
         } else {
-            let reason = if shown < window {
-                "byte and comparison line limits"
-            } else {
-                "comparison line limit"
+            use pleb::evidence::diff::DiffLimit;
+            let reason = match skipped {
+                Some(DiffLimit::Lines) => "comparison line limit",
+                Some(DiffLimit::EditWork) => "comparison work limit",
+                Some(DiffLimit::OutputBytes) => "shared output byte limit",
+                None => "comparison limit",
             };
-            println!("\n> Line diff truncated at the {reason} ({shown} of {window} bytes in the comparison window). The tail was not compared.");
+            println!("\n> Line diff unavailable due to the {reason}.");
         }
     }
 }

@@ -99,7 +99,16 @@ impl Parser for Cli {
             args.push(arg);
         }
         let mut matches = cmd.try_get_matches_from_mut(args)?;
-        Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut cmd))
+        let cli = Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut cmd))?;
+        if cli.global.json
+            && matches!(&cli.command, Command::Fetch {command_line,..} if command_line.jsonl)
+        {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--json' cannot be used with '--jsonl'",
+            ));
+        }
+        Ok(cli)
     }
 }
 
@@ -160,6 +169,24 @@ fn query_switch_collisions() {
         );
         Cli::try_parse_from(["pleb", cmd, "--focus", "-v", "https://example.org"]).unwrap();
     }
+}
+
+#[test]
+fn json_conflicts_with_stream_in_both_positions() {
+    let mut errors = Vec::new();
+    for args in [["--json", "fetch"], ["fetch", "--json"]] {
+        let err = Cli::try_parse_from(
+            ["pleb"]
+                .into_iter()
+                .chain(args)
+                .chain(["--jsonl", "a", "b"]),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        errors.push(err.to_string());
+    }
+    assert_eq!(errors[0], errors[1]);
 }
 
 /// Options every subcommand accepts, before or after its name.
@@ -439,15 +466,18 @@ pub struct FetchCommandLine {
     /// Write the raw response bytes, without extraction, to stdout or `--output`.
     #[arg(long, conflicts_with_all = [
         "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
-        "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
     ])]
     pub raw: bool,
     /// Stage one fetched asset into `<state_dir>/artifacts/` and print its local path.
     #[arg(long, conflicts_with_all = [
         "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
-        "metadata_only", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
     ])]
     pub stage: bool,
+    /// Maximum feed entries (default 50). Byte limits keep whole entries.
+    #[arg(long, value_name = "N")]
+    pub max_entries: Option<Bounded<1, 10000>>,
     /// Write output to this file instead of stdout, only after success.
     #[arg(short = 'o', long, conflicts_with = "metadata_only")]
     pub output: Option<PathBuf>,
@@ -455,7 +485,7 @@ pub struct FetchCommandLine {
     #[arg(long, default_value_t)]
     pub concurrency: BatchConcurrency,
     /// Stream one JSON object per completed URL in batch mode.
-    #[arg(long, conflicts_with = "json")]
+    #[arg(long)]
     pub jsonl: bool,
     #[command(flatten)]
     #[schemars(flatten)]
@@ -472,6 +502,9 @@ pub struct ExtractCommandLine {
     /// Input file path, or `-` to read stdin.
     #[arg(value_name = "INPUT")]
     pub input: Option<PathBuf>,
+    /// Maximum feed entries (default 50). Byte limits keep whole entries.
+    #[arg(long, value_name = "N")]
+    pub max_entries: Option<Bounded<1, 10000>>,
     /// Write output to this file instead of stdout, only after success.
     #[arg(short = 'o', long, conflicts_with = "metadata_only")]
     pub output: Option<PathBuf>,
@@ -492,6 +525,8 @@ pub enum EvidenceAction {
     Capture(EvidenceCaptureArguments),
     /// Import a local file or stdin
     Import(EvidenceImportArguments),
+    /// List stored passage handles offline.
+    Outline(crate::arguments::evidence::EvidenceOutlineArguments),
     /// Replay and verify an exact citation
     Read(EvidenceReadArguments),
     /// Search the passages in a collection

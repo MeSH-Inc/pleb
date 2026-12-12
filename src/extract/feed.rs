@@ -48,32 +48,187 @@ pub fn extract_feed(
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
 
+    let limit = options.max_entries.unwrap_or(MAX_FEED_ITEMS);
     let parsed = if matches!(mime, Some("application/feed+json" | "application/json")) {
-        parse_json_feed(body)
+        parse_json_feed(body, limit)
     } else {
-        parse_xml_feed(body)
+        parse_xml_feed(body, limit)
     };
 
     let Some(feed) = parsed else {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     };
 
-    let shown = feed.items.len();
+    let inner = options.without_projection_or_slice();
+    let budget = if options.focus.is_none()
+        && options.sections.is_empty()
+        && !options.outline
+        && options.offset == 0
+    {
+        options.max_bytes.unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
     let total = feed.total_entries;
-    let truncated = total > MAX_FEED_ITEMS;
-    let mut rendered = match options.format {
+    let parts = match options.format {
         // Fragments are compacted separately so adjacent equal entry titles survive.
-        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, options)?,
-        OutputFormat::Text => render_feed_text(&feed, page_url, options),
+        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner)?,
+        OutputFormat::Text => render_feed_text(&feed, page_url, &inner),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     };
+    let header = parts.len() - feed.items.len();
+    let mut rendered = String::new();
+    let mut ends = Vec::new();
+    let mut clipped = false;
+    let mut shown = 0;
+    for (i, mut part) in parts.into_iter().enumerate() {
+        if super::strips_concealed_unicode(options) {
+            super::strip_concealed_unicode(&mut part);
+        }
+        if part.is_empty() {
+            continue;
+        }
+        let separator = if rendered.is_empty() { "" } else { "\n\n" };
+        if rendered.len() + separator.len() + part.len() > budget {
+            clipped = true;
+            break;
+        }
+        rendered.push_str(separator);
+        rendered.push_str(&part);
+        ends.push(rendered.len());
+        shown += usize::from(i >= header);
+    }
+    let truncated = clipped || shown < total;
     let warning = truncated.then(|| {
-        if options.format == OutputFormat::Markdown {
-            rendered.push_str(&format!("\n\n_Showing {shown} of {total} entries._"));
+        if options.format == OutputFormat::Markdown
+            && shown < total
+            && options.focus.is_none()
+            && options.sections.is_empty()
+            && options.offset == 0
+        {
+            let separator = if rendered.is_empty() { "" } else { "\n\n" };
+            let note = format!("{separator}_Showing {shown} of {total} entries._");
+            if rendered.len() + note.len() <= budget {
+                rendered.push_str(&note);
+                ends.push(rendered.len());
+            }
         }
         format!("feed contains {total} entries; showing first {shown}")
     });
-    Ok(ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning))
+    let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
+    if !options.outline {
+        doc.feed_ends = Some(ends);
+    }
+    Ok(doc)
+}
+
+// The header and each entry are atomic, including embedded headings and
+// paragraph breaks. Select parts before spending any of the output budget.
+pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, redact: bool) {
+    use super::focus;
+    if options.sections.is_empty() && options.focus.is_none() && options.offset == 0 {
+        doc.slice_origin.source_bytes = doc.content.len();
+        return;
+    }
+    let ends = doc.feed_ends.take().unwrap();
+    let source = std::mem::take(&mut doc.content);
+    let mut start = 0;
+    let parts: Vec<_> = ends
+        .iter()
+        .map(|&end| {
+            let part = (start, &source[start..end]);
+            start = end + 2;
+            part
+        })
+        .collect();
+    let mut masks = vec![1; parts.len()];
+    let mut budget = options.max_bytes.unwrap_or(usize::MAX);
+    if !options.sections.is_empty() {
+        // Map nested heading hits back to their enclosing entry.
+        let headings: Vec<_> = focus::heading_boundaries(&source).collect();
+        let (membership, matches, _) = focus::select_sections(
+            headings.iter().map(|h| (h.label.as_ref(), h.level)),
+            &options.sections,
+            redact,
+        );
+        if !matches.iter().any(|m| m.matched) {
+            doc.content = source;
+            return;
+        }
+        masks.fill(0);
+        for (h, mask) in headings.iter().zip(membership) {
+            let idx = ends.partition_point(|&end| end <= h.start);
+            masks[idx] |= mask;
+        }
+        doc.section_matches = matches;
+    } else if let Some(query) = &options.focus {
+        budget = options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES);
+        let terms: std::collections::HashSet<_> =
+            focus::tokenize_query_terms(query).into_iter().collect();
+        let phrase = focus::priority_phrase(query);
+        let mut best = 0;
+        for (mask, (_, part)) in masks.iter_mut().zip(&parts) {
+            *mask = 0;
+            focus::for_each_term_span(part, |_, _, term| {
+                if terms.contains(term) {
+                    *mask = 1;
+                }
+            });
+            if focus::phrase_span(part, phrase.as_deref()).is_some() {
+                *mask = 2;
+            }
+            best = best.max(*mask);
+        }
+        if best == 0 {
+            if options.condense_focus_misses {
+                doc.truncated = false;
+                super::apply_document_projection(doc, super::focus_stub(budget));
+                doc.feed_ends = Some(vec![doc.content.len()]);
+                return;
+            }
+            doc.warning = Some("focus query matched no entries, showing feed prefix".into());
+        }
+        for mask in &mut masks {
+            *mask = u16::from(*mask == best);
+        }
+    }
+    let mut output_ends = Vec::new();
+    let mut clipped = false;
+    let mut section_offset = 0;
+    for ((start, part), mask) in parts.into_iter().zip(masks) {
+        if mask == 0 || (options.sections.is_empty() && start < options.offset) {
+            continue;
+        }
+        if !options.sections.is_empty() {
+            let offset = section_offset;
+            section_offset += part.len() + 2;
+            if offset < options.offset {
+                continue;
+            }
+        }
+        let sep = if doc.content.is_empty() { "" } else { "\n\n" };
+        let begin = doc.content.len() + sep.len();
+        if clipped || begin + part.len() > budget {
+            clipped = true;
+            focus::account_section(&mut doc.section_matches, mask, 0..0, true);
+            continue;
+        }
+        if doc.content.is_empty() {
+            doc.slice_origin.start_offset = start;
+        }
+        doc.content.push_str(sep);
+        doc.content.push_str(part);
+        output_ends.push(doc.content.len());
+        focus::account_section(
+            &mut doc.section_matches,
+            mask,
+            begin..doc.content.len(),
+            false,
+        );
+    }
+    doc.truncated |= clipped;
+    doc.slice_origin.source_bytes = doc.content.len();
+    doc.feed_ends = Some(output_ends);
 }
 
 struct ParsedFeed {
@@ -162,7 +317,7 @@ fn render_feed_markdown(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-) -> Result<String> {
+) -> Result<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(title) = &feed.title {
         parts.push(format!("# {title}"));
@@ -215,10 +370,10 @@ fn render_feed_markdown(
         parts.push(section);
     }
 
-    Ok(parts.join("\n\n"))
+    Ok(parts)
 }
 
-fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions) -> String {
+fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(title) = &feed.title {
         parts.push(title.clone());
@@ -255,7 +410,7 @@ fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions)
         parts.push(lines.join("\n"));
     }
 
-    parts.join("\n\n")
+    parts
 }
 
 fn clean_fragment_markdown(
@@ -321,7 +476,7 @@ fn json_trimmed_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str)
         .map(str::to_string)
 }
 
-fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
+fn parse_json_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = val.as_object()?;
     let title = json_trimmed_str(obj, "title").map(|s| collapse_inline(&s));
@@ -331,7 +486,7 @@ fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
     let arr = obj.get("items")?.as_array()?;
     let entries = arr.iter().filter_map(serde_json::Value::as_object);
     let total_entries = entries.clone().count();
-    for item_obj in entries.take(MAX_FEED_ITEMS) {
+    for item_obj in entries.take(limit) {
         let item_title = json_trimmed_str(item_obj, "title")
             .map(|s| collapse_inline(&s))
             .unwrap_or_else(|| "Untitled".to_string());
@@ -395,18 +550,18 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
+fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
     let root = parse_xml_root(body)?;
     let root_name = root.name.to_ascii_lowercase();
 
     if root_name == "rss" {
         let channel = root.child("channel")?;
-        return Some(parse_rss_channel(channel, channel));
+        return Some(parse_rss_channel(channel, channel, limit));
     }
 
     if root_name == "rdf:rdf" {
         let channel = root.child("channel").unwrap_or(&root);
-        return Some(parse_rss_channel(channel, &root));
+        return Some(parse_rss_channel(channel, &root, limit));
     }
 
     if root_name == "feed" {
@@ -421,7 +576,7 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
             .map(str::to_string);
 
         let mut items = Vec::new();
-        for entry in root.children_named("entry").take(MAX_FEED_ITEMS) {
+        for entry in root.children_named("entry").take(limit) {
             let item_title = entry
                 .child_text("title")
                 .map(collapse_inline)
@@ -456,7 +611,11 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
     None
 }
 
-fn parse_rss_channel(channel: &XmlElement, item_container: &XmlElement) -> ParsedFeed {
+fn parse_rss_channel(
+    channel: &XmlElement,
+    item_container: &XmlElement,
+    limit: usize,
+) -> ParsedFeed {
     let title = channel
         .child_text("title")
         .map(collapse_inline)
@@ -468,7 +627,7 @@ fn parse_rss_channel(channel: &XmlElement, item_container: &XmlElement) -> Parse
         .map(str::to_string);
 
     let mut items = Vec::new();
-    for item in item_container.children_named("item").take(MAX_FEED_ITEMS) {
+    for item in item_container.children_named("item").take(limit) {
         let item_title = item
             .child_text("title")
             .map(collapse_inline)
@@ -859,6 +1018,20 @@ mod tests {
             ("application/feed+json", json, None),
         ] {
             let doc = extract_feed(&body, &url, Some(mime), &ExtractOptions::default()).unwrap();
+            for format in [OutputFormat::Markdown, OutputFormat::Text] {
+                let mut options = ExtractOptions {
+                    format,
+                    max_entries: Some(1),
+                    ..Default::default()
+                };
+                let one = extract_feed(&body, &url, Some(mime), &options).unwrap();
+                assert_eq!(one.content.matches("Story").count(), 1);
+                options.max_entries = Some(51);
+                let entry = one.content.split("\n\n_Showing ").next().unwrap();
+                options.max_bytes = Some(entry.len() + 4);
+                let cut = extract_feed(&body, &url, Some(mime), &options).unwrap();
+                assert!(cut.truncated && cut.content == entry, "{}", cut.content);
+            }
             assert!(doc.truncated && doc.warning.unwrap().contains("51"));
             assert!(doc.content.contains("_Showing 50 of 51 entries._"));
             assert_eq!(doc.content.matches("## Story").count(), 50);
@@ -893,4 +1066,66 @@ mod tests {
         let xml2 = "<ééééé/>";
         assert_eq!(detect_xml_feed_root(xml2), None);
     }
+}
+
+#[test]
+fn projections_never_split_entries_or_hide_header_truncation() {
+    let url = Url::parse("https://example.org/feed").unwrap();
+    let items = (0..3)
+        .map(
+            |i| serde_json::json!({"title":format!("Entry {i}"),"content_text":"body ".repeat(40)}),
+        )
+        .collect::<Vec<_>>();
+    let body = serde_json::json!({"title":"Digest","items":items}).to_string();
+    for (focus, sections, offset) in [
+        (Some("Entry"), vec![], 0),
+        (Some("absent"), vec![], 0),
+        (None, vec!["Entry 0".to_owned()], 0),
+        (None, vec![], 9),
+    ] {
+        let opts = ExtractOptions {
+            max_bytes: Some(90),
+            focus: focus.map(String::from),
+            sections,
+            offset,
+            ..Default::default()
+        };
+        let doc =
+            super::extract_document(&body, &url, Some("application/feed+json"), &opts).unwrap();
+        assert!(
+            doc.truncated && !doc.content.contains("Entry") && !doc.content.contains("body"),
+            "{doc:?}"
+        );
+    }
+    let selected = super::extract_document(
+        &body,
+        &url,
+        Some("application/feed+json"),
+        &ExtractOptions {
+            sections: vec!["Entry 1".into()],
+            max_bytes: Some(256),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        selected.content.starts_with("## Entry 1")
+            && selected.content.matches("body").count() == 40
+    );
+    assert!(selected.section_matches[0].matched && !selected.section_matches[0].truncated);
+    let rss = format!(
+        "<rss><channel><title>{}</title></channel></rss>",
+        "large".repeat(50)
+    );
+    let doc = super::extract_document(
+        &rss,
+        &url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            max_bytes: Some(20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(doc.truncated && doc.content.is_empty());
 }

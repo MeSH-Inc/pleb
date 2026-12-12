@@ -157,7 +157,7 @@ pub struct CaptureOutput {
 }
 
 impl CaptureOutput {
-    /// Bound only the CLI JSON preview. Plain output and the archived index stay complete.
+    /// Bound only the CLI JSON preview. The archived index stays complete.
     pub fn into_preview(mut self) -> Self {
         const BUDGET: usize = 40 * 1024 - 2; // Reserve the CLI newline and stay strictly below 40 KiB.
         let units = std::mem::take(&mut self.units);
@@ -319,7 +319,12 @@ async fn capture_public_snapshot_checked(
     )
     .map_err(FetchError::from)?;
     // Capture always uses the anonymous HTTP transport. CDP is never consulted.
-    let acquired = fetch::acquire_public_representation_for_evidence(ctx, &request).await?;
+    let acquired = fetch::acquire_for_collection(
+        ctx,
+        &request,
+        matches!(authority, CaptureAuthority::Local(_)).then_some(collection),
+    )
+    .await?;
     if acquired.content_outcome != ContentOutcome::Complete {
         return Err(EvidenceError::IncompleteDocument(
             acquired.content_outcome.as_str().into(),
@@ -815,5 +820,69 @@ fn delete_snapshot(
         deleted_snapshot_id: Some(snapshot_id),
         remaining_snapshots: manifest.snapshots.len(),
         total_bytes: manifest.total_bytes,
+    })
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OutlineOutput {
+    pub collection: CollectionName,
+    pub snapshot_id: SnapshotId,
+    pub offset: usize,
+    pub unit_count: usize,
+    pub units: Vec<PassageUnitSummary>,
+}
+
+pub fn outline_snapshot(
+    state_dir: &Path,
+    reference: super::diff::DiffReference,
+    offset: usize,
+    limit: usize,
+) -> Result<OutlineOutput, EvidenceError> {
+    let super::diff::DiffReference::Snapshot {
+        collection,
+        snapshot_id,
+    } = reference
+    else {
+        return Err(EvidenceError::InvalidInput(
+            "outline expects collection/snapshot_id".into(),
+        ));
+    };
+    outline_with_access(
+        state_dir,
+        collection,
+        snapshot_id,
+        offset,
+        limit,
+        McpAccess::None,
+    )
+}
+
+pub(crate) fn outline_with_access(
+    state_dir: &Path,
+    collection: CollectionName,
+    snapshot_id: SnapshotId,
+    offset: usize,
+    limit: usize,
+    access: McpAccess,
+) -> Result<OutlineOutput, EvidenceError> {
+    let store = existing_store(state_dir, &collection, access)?;
+    let read = store
+        .lock_collection_with_access(&collection, access)?
+        .read_snapshot_and_projection(&snapshot_id, false)?;
+    let unit_count = read.record.units.len();
+    let units = read
+        .record
+        .units
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|unit| PassageUnitSummary::new(&collection, &snapshot_id, unit))
+        .collect();
+    Ok(OutlineOutput {
+        collection,
+        snapshot_id,
+        offset,
+        unit_count,
+        units,
     })
 }

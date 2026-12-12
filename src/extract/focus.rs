@@ -438,6 +438,16 @@ pub(super) fn focused_projection(
     max_bytes: usize,
     is_markdown: bool,
 ) -> Option<(String, bool)> {
+    focused_projection_with_source(content, query, max_bytes, is_markdown, false)
+}
+
+pub(super) fn focused_projection_with_source(
+    content: &str,
+    query: &str,
+    max_bytes: usize,
+    is_markdown: bool,
+    transcript: bool,
+) -> Option<(String, bool)> {
     let query_terms = tokenize_query_terms(query);
     if query_terms.is_empty() {
         return None;
@@ -461,7 +471,20 @@ pub(super) fn focused_projection(
         }
     }
     let compress = |body: &str, budget| {
-        compress_blocks(body, &query_terms, is_markdown.then_some(query), budget)
+        compress_blocks(
+            body,
+            &query_terms,
+            query,
+            is_markdown,
+            budget,
+            if transcript {
+                TimestampMode::Captions
+            } else if sections.is_empty() {
+                TimestampMode::Detect
+            } else {
+                TimestampMode::Disabled
+            },
+        )
     };
     if sections.is_empty() {
         let candidate = compress(content, max_bytes)?;
@@ -471,7 +494,20 @@ pub(super) fn focused_projection(
         ));
     }
 
-    let scores = bm25_section_scores(&sections, &query_terms);
+    let mut scores = bm25_section_scores(&sections, &query_terms);
+    let phrase = priority_phrase(query);
+    for (section, score) in sections.iter().zip(&mut scores) {
+        if *score > 0.
+            && (phrase_span(&section.body, phrase.as_deref()).is_some()
+                || phrase_span(
+                    &strip_inline_markdown_links(&section.heading),
+                    phrase.as_deref(),
+                )
+                .is_some())
+        {
+            *score += 1000.;
+        }
+    }
     if !scores.iter().any(|&score| score > 0.0) {
         return compress(&preamble, max_bytes)
             .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
@@ -520,31 +556,57 @@ pub(super) fn focused_projection(
             break;
         }
         if selection.selected[idx] {
+            // A page inserted as a breadcrumb can later win on its own body.
+            if page_heading(&sections[idx]) && overrides.get(&idx).is_some_and(String::is_empty) {
+                let room =
+                    max_bytes.saturating_sub(selection.rendered_len() + PART_SEPARATOR.len());
+                let body = &sections[idx].body;
+                let selected = if body.len() <= room {
+                    Some(body.to_string())
+                } else {
+                    compress(body, room)
+                };
+                if let Some(text) = selected.filter(|s| !s.is_empty() && s.len() <= room) {
+                    selection.part_bytes += PART_SEPARATOR.len() + text.len();
+                    if text == *body {
+                        overrides.remove(&idx);
+                    } else {
+                        overrides.insert(idx, text);
+                    }
+                }
+            }
             continue;
         }
         let parent = selection.metadata[idx].parent;
         let added = [idx, parent.unwrap_or(idx)];
         let added = &added[..1 + usize::from(parent.is_some())];
+        let page = parent.filter(|&p| page_heading(&sections[p]) && !selection.selected[p]);
+        if let Some(p) = page {
+            selection.metadata[p].body_bytes = 0;
+            overrides.insert(p, String::new());
+        }
         if selection.try_add(added, None, max_bytes) {
             continue;
         }
 
-        let context = parent.filter(|&p| empty_parent(p) && !selection.selected[p]);
-        let cost = context.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
-        let rem = max_bytes
-            .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + cost + 48);
-        if rem >= 64 {
-            if let Some(compressed) = compress(&sections[idx].body, rem) {
-                if compressed.len() < sections[idx].body.len()
-                    && selection.try_add(
-                        &added[..1 + usize::from(context.is_some())],
-                        Some(compressed.len()),
-                        max_bytes,
-                    )
+        let context = parent
+            .filter(|&p| (empty_parent(p) || page_heading(&sections[p])) && !selection.selected[p]);
+        let indices = &added[..1 + usize::from(context.is_some())];
+        let room = selection.body_capacity(indices, max_bytes);
+        if room > 0 {
+            if let Some(compressed) = compress(&sections[idx].body, room) {
+                if !compressed.is_empty()
+                    && compressed.len() < sections[idx].body.len()
+                    && compressed.len() <= room
+                    && selection.try_add(indices, Some(compressed.len()), max_bytes)
                 {
                     overrides.insert(idx, compressed);
                 }
             }
+        }
+        if let Some(p) = page.filter(|&p| !selection.selected[p]) {
+            overrides.remove(&p);
+            selection.metadata[p].body_bytes = sections[p].body.len();
         }
     }
 
@@ -554,13 +616,20 @@ pub(super) fn focused_projection(
     if !selection.selected[top] {
         let section = &sections[top];
         let mut prefix = String::new();
-        if let Some(parent) = selection.metadata[top].parent.filter(|&p| empty_parent(p)) {
+        if let Some(parent) = selection.metadata[top]
+            .parent
+            .filter(|&p| empty_parent(p) || page_heading(&sections[p]))
+        {
             prefix.push_str(&sections[parent].heading);
             prefix.push_str(PART_SEPARATOR);
         }
         prefix.push_str(&section.heading);
         prefix.push_str(PART_SEPARATOR);
-        if prefix.len().saturating_add(64) > max_bytes {
+        let index = QueryTermIndex::new(&query_terms);
+        let needed = phrase_span(&section.body, phrase.as_deref())
+            .or_else(|| first_hit(&section.body, &index))
+            .map_or(0, |(start, end)| end - start);
+        if prefix.len().saturating_add(needed) > max_bytes {
             prefix.clear();
         }
         let budget = max_bytes - prefix.len();
@@ -568,7 +637,13 @@ pub(super) fn focused_projection(
             && first_hit(&section.heading, &QueryTermIndex::new(&query_terms)).is_some()
         {
             return Some((
-                matching_excerpt(&section.heading, &query_terms, budget, is_markdown),
+                matching_excerpt(
+                    &section.heading,
+                    &query_terms,
+                    budget,
+                    is_markdown,
+                    phrase.as_deref(),
+                ),
                 true,
             ));
         }
@@ -649,9 +724,15 @@ impl FocusSelection {
                     ancestors.pop();
                 }
                 let parent = ancestors
-                    .last()
+                    .iter()
                     .copied()
-                    .filter(|&parent| sections[parent].body.len() < 300);
+                    .find(|&p| page_heading(&sections[p]))
+                    .or_else(|| {
+                        ancestors
+                            .last()
+                            .copied()
+                            .filter(|&parent| sections[parent].body.len() < 300)
+                    });
                 ancestors.push(index);
                 let label = normalize_heading_label(&section.heading);
                 if !label.is_empty() {
@@ -677,6 +758,24 @@ impl FocusSelection {
             label_budget: toc_budget
                 .saturating_sub(COLLAPSED_PREFIX.len() + COLLAPSED_SUFFIX.len()),
         }
+    }
+
+    // Price the exact headings, separators and remaining collapsed labels.
+    // The only optional ancestor here is an empty parent or page breadcrumb.
+    fn body_capacity(&mut self, indices: &[usize], limit: usize) -> usize {
+        let mut bytes = self.part_bytes + PART_SEPARATOR.len();
+        for &index in indices {
+            debug_assert!(!self.selected[index]);
+            bytes += self.metadata[index].heading_bytes + PART_SEPARATOR.len();
+            self.omitted.remove(&index);
+        }
+        let room = limit.saturating_sub(self.len_with_parts(bytes));
+        for &index in indices {
+            if !self.metadata[index].label.is_empty() {
+                self.omitted.insert(index);
+            }
+        }
+        room
     }
 
     fn try_add(&mut self, indices: &[usize], body_override: Option<usize>, limit: usize) -> bool {
@@ -975,15 +1074,36 @@ fn format_label_list<'a>(
     summary
 }
 
-fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) -> usize {
-    let declaration = line
-        .trim_start()
-        .strip_prefix("pub ")
-        .unwrap_or(line.trim_start());
-    if !matches!(
-        declaration.split_whitespace().next(),
+fn page_heading(section: &SectionBlock<'_>) -> bool {
+    section
+        .heading
+        .strip_prefix("## Page ")
+        .is_some_and(|n| n.trim().parse::<usize>().is_ok())
+}
+
+fn is_declaration(line: &str) -> bool {
+    let mut words = line.split_whitespace().skip_while(|w| {
+        matches!(
+            *w,
+            "pub"
+                | "async"
+                | "export"
+                | "default"
+                | "unsafe"
+                | "static"
+                | "public"
+                | "private"
+                | "protected"
+        ) || w.starts_with("pub(")
+    });
+    matches!(
+        words.next(),
         Some("fn" | "struct" | "enum" | "trait" | "def" | "class" | "function" | "const" | "type")
-    ) {
+    )
+}
+
+fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) -> usize {
+    if !is_declaration(line) {
         return 15;
     }
     let mut in_block = false;
@@ -1006,7 +1126,7 @@ fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) 
 
 /// Select whole source lines from a single fenced file. Prefer the full
 /// identifier when available so common parts like "poison" cannot exhaust
-/// the budget before "clear_poison". Keep only the last 25 lines in memory.
+/// the budget before "clear_poison". Keep only the last 48 lines in memory.
 fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Option<String> {
     use std::collections::VecDeque;
     use std::fmt::Write;
@@ -1020,13 +1140,27 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let closing = lines.next_back()?;
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
+    let phrase = priority_phrase(query);
+    let exact_hit = |line: &str| {
+        if phrase.is_some() {
+            return phrase_span(line, phrase.as_deref()).is_some();
+        }
+        let mut hit = false;
+        for_each_term_span(line, |_, _, term| hit |= term == exact);
+        hit
+    };
     let mut prefer_exact = false;
+    let mut prefer_declaration = false;
+    let mut line_count = 0;
     for line in lines.clone() {
+        line_count += 1;
         if fence.step(line) != FenceLine::Inside {
             return None;
         }
-        if !prefer_exact {
-            for_each_term_span(line, |_, _, term| prefer_exact |= term == exact);
+        let declaration = is_declaration(line);
+        if (!prefer_exact || (declaration && !prefer_declaration)) && exact_hit(line) {
+            prefer_exact = true;
+            prefer_declaration |= declaration;
         }
     }
     if fence.step(closing) != FenceLine::Closing {
@@ -1035,20 +1169,22 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
 
     let index = QueryTermIndex::new(terms);
     let mut out = format!("{opening}\n");
-    let mut previous: VecDeque<&str> = VecDeque::with_capacity(25);
+    let mut previous: VecDeque<&str> = VecDeque::with_capacity(48);
     let mut through = 0;
     let mut delivered = 0;
     'windows: for (i, line) in lines.enumerate() {
         let number = i + 1;
-        let mut hit = false;
-        for_each_term_span(line, |_, _, term| {
-            hit |= if prefer_exact {
-                term == exact
-            } else {
-                index.map.contains_key(term)
-            };
-        });
-        if hit {
+        let capacity = if number < line_count {
+            capacity.saturating_sub("[... truncated]\n".len())
+        } else {
+            capacity
+        };
+        let hit = if prefer_exact {
+            exact_hit(line)
+        } else {
+            first_hit(line, &index).is_some()
+        };
+        if hit && (!prefer_declaration || is_declaration(line)) {
             let context = declaration_context(line, &previous);
             previous.drain(..previous.len().saturating_sub(context));
             through = number + 15;
@@ -1087,7 +1223,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             writeln!(out, "{line}").unwrap();
             delivered = number;
         } else {
-            if previous.len() == 25 {
+            if previous.len() == 48 {
                 previous.pop_front();
             }
             previous.push_back(line);
@@ -1095,6 +1231,9 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     }
     if delivered == 0 {
         return None;
+    }
+    if delivered < line_count {
+        out.push_str("[... truncated]\n");
     }
     out.push_str(closing);
     Some(out)
@@ -1110,17 +1249,103 @@ fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)
     hit
 }
 
-fn matching_excerpt(block: &str, terms: &[String], budget: usize, markdown: bool) -> String {
-    let index = QueryTermIndex::new(terms);
-    let Some((hit, hit_end)) = first_hit(block, &index) else {
-        return truncate_for_mode(block, budget, markdown).0;
+pub(crate) fn priority_phrase(query: &str) -> Option<String> {
+    let q = query.trim().trim_matches('"');
+    (q.contains(['-', '_', ' ']) && q.len() <= 512).then(|| q.to_ascii_lowercase())
+}
+
+pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, usize)> {
+    let phrase = phrase?;
+    if text.len() < phrase.len() {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.to_ascii_lowercase()
+        .match_indices(phrase)
+        .find_map(|(start, _)| {
+            let end = start + phrase.len();
+            (!text[..start].ends_with(word) && !text[end..].starts_with(word))
+                .then_some((start, end))
+        })
+}
+
+// Move only context boundaries. Preserve a contiguous source slice containing the hit.
+pub(crate) fn snap_window(
+    text: &str,
+    mut start: usize,
+    mut end: usize,
+    first: usize,
+    last: usize,
+    available: usize,
+) -> (usize, usize) {
+    let boundary = |i: usize| {
+        let sep = |c: char| c.is_whitespace() || c.is_ascii_punctuation();
+        text.is_char_boundary(i)
+            && (text[..i].chars().next_back().is_none_or(sep)
+                || text[i..].chars().next().is_none_or(sep))
     };
-    if hit < budget {
-        let prefix = truncate_for_mode(block, budget, markdown).0;
-        if first_hit(&prefix, &index).is_some() {
-            return prefix;
+    start = (start..=first.min(start + 16))
+        .find(|&i| boundary(i))
+        .unwrap_or(start);
+    end = (last.max(end.saturating_sub(16))..=end)
+        .rev()
+        .find(|&i| boundary(i))
+        .unwrap_or(end);
+    let mut cursor = text.ceil_char_boundary(start.saturating_sub(2048));
+    let limit = text.floor_char_boundary((end + 2048).min(text.len()));
+    while let Some(mid) = text[cursor..limit].find("](").map(|n| cursor + n) {
+        let open = text[cursor..mid].rfind('[').map(|n| cursor + n);
+        cursor = mid + 2;
+        let Some(open) = open else {
+            continue;
+        };
+        let mut depth = 1;
+        for byte in text[cursor..limit].bytes() {
+            cursor += 1;
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        // A winning term in the label can require moving the window to
+        // include the destination. Keep every winning byte and the byte cap.
+        if depth == 0
+            && open <= first
+            && last <= cursor
+            && cursor - open <= available
+            && (open < start || cursor > end)
+        {
+            return (open, cursor);
+        }
+        if open < start && start < cursor && cursor <= first {
+            start = cursor;
+        }
+        if open < end && end < cursor && open >= last {
+            end = open;
+            break;
         }
     }
+    (start, end)
+}
+
+fn matching_excerpt(
+    block: &str,
+    terms: &[String],
+    budget: usize,
+    markdown: bool,
+    phrase: Option<&str>,
+) -> String {
+    let index = QueryTermIndex::new(terms);
+    let Some((hit, hit_end)) = phrase_span(block, phrase)
+        .filter(|(a, b)| b - a <= budget)
+        .or_else(|| first_hit(block, &index))
+    else {
+        return truncate_for_mode(block, budget, markdown).0;
+    };
     if let Some((marker, width, open, end)) = markdown.then(|| open_fence_at(block, hit)).flatten()
     {
         if hit >= end {
@@ -1131,28 +1356,43 @@ fn matching_excerpt(block: &str, terms: &[String], budget: usize, markdown: bool
             if opening.len() + required > budget {
                 opening = &bare;
             }
-            if let Some(extra) = budget.checked_sub(opening.len() + required) {
+            if let Some(mut extra) = budget.checked_sub(opening.len() + required) {
+                let marker = "[... truncated]\n";
+                let cue = if extra >= marker.len() && block[hit_end..].lines().nth(2).is_some() {
+                    extra -= marker.len();
+                    marker
+                } else {
+                    ""
+                };
                 // Stay on the matching line so context cannot introduce another fence.
                 let line_start = block[..hit].rfind('\n').map_or(end, |i| i + 1);
                 let tail = block[hit_end..].split('\n').next().unwrap_or_default();
                 let before = (extra / 2).max(extra.saturating_sub(tail.len()));
                 let left = block.ceil_char_boundary(hit.saturating_sub(before).max(line_start));
                 let right = hit_end + floor_char_boundary(tail, extra - (hit - left));
-                let excerpt = format!("{opening}{}\n{delimiter}", &block[left..right]);
+                let excerpt = format!("{opening}{}\n{cue}{delimiter}", &block[left..right]);
                 if first_hit(&excerpt[opening.len()..], &index).is_some()
                     && open_fence_at(&excerpt, excerpt.len()).is_none()
                 {
                     return excerpt;
                 }
-                return format!("{opening}{}\n{delimiter}", &block[hit..hit_end]);
+                return format!("{opening}{}\n{cue}{delimiter}", &block[hit..hit_end]);
             }
             return block[hit..hit + floor_char_boundary(&block[hit..hit_end], budget)].to_owned();
         }
     }
-    let start = floor_char_boundary(block, hit.saturating_sub(budget / 4));
-    let excerpt = truncate_for_mode(&block[start..], budget, markdown).0;
-    if first_hit(&excerpt, &index).is_some() {
-        return excerpt;
+    if hit_end - hit <= budget {
+        let start = if hit_end <= budget {
+            0
+        } else {
+            block.ceil_char_boundary(hit.saturating_sub((budget - (hit_end - hit)) / 4))
+        };
+        let end = floor_char_boundary(block, start.saturating_add(budget));
+        let (start, end) = snap_window(block, start, end, hit, hit_end, budget);
+        let excerpt = truncate_for_mode(block[start..end].trim(), budget, markdown).0;
+        if first_hit(&excerpt, &index).is_some() {
+            return excerpt;
+        }
     }
     // A truncation marker can consume most of a tiny budget.
     let tail = &block[hit..];
@@ -1163,11 +1403,19 @@ fn matching_excerpt(block: &str, terms: &[String], budget: usize, markdown: bool
 fn compress_blocks(
     body: &str,
     query_terms: &[String],
-    code_query: Option<&str>,
+    query: &str,
+    markdown: bool,
     max_bytes: usize,
+    timestamps: TimestampMode,
 ) -> Option<String> {
-    let mut blocks = split_subblocks(body);
-    let scores = bm25_block_scores(&blocks, query_terms);
+    let mut blocks = split_subblocks(body, timestamps);
+    let mut scores = bm25_block_scores(&blocks, query_terms);
+    let phrase = priority_phrase(query);
+    for (block, score) in blocks.iter().zip(&mut scores) {
+        if *score > 0. && phrase_span(block, phrase.as_deref()).is_some() {
+            *score += 1000.;
+        }
+    }
 
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
@@ -1187,7 +1435,7 @@ fn compress_blocks(
             bytes + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len() + new_gaps * gap_bytes
                 - usize::from(old_gap) * gap_bytes;
         if overhead + blocks[index].len() > max_bytes {
-            let Some(code) = code_query.and_then(|query| {
+            let Some(code) = markdown.then_some(query).and_then(|query| {
                 focus_code(
                     &blocks[index],
                     query,
@@ -1200,7 +1448,8 @@ fn compress_blocks(
                         &blocks[index],
                         query_terms,
                         max_bytes,
-                        code_query.is_some(),
+                        markdown,
+                        phrase.as_deref(),
                     ));
                 }
                 continue;
@@ -1630,7 +1879,33 @@ fn html_block_start(line: &str) -> Option<HtmlBlock> {
         .then_some(HtmlBlock::UntilBlank)
 }
 
-fn split_subblocks(body: &str) -> Vec<String> {
+#[derive(Clone, Copy)]
+enum TimestampMode {
+    Disabled,
+    Detect,
+    Captions,
+}
+
+fn split_subblocks(body: &str, timestamps: TimestampMode) -> Vec<String> {
+    let timestamp = |line: &str| {
+        line.strip_prefix('[')
+            .and_then(|s| s.split_once("] "))
+            .and_then(|(time, _)| time.split_once(':'))
+            .is_some_and(|(m, s)| {
+                m.len() >= 2
+                    && s.len() == 2
+                    && m.bytes().chain(s.bytes()).all(|b| b.is_ascii_digit())
+                    && s.as_bytes()[0] < b'6'
+            })
+    };
+    let mut cues = 0;
+    let transcript = matches!(timestamps, TimestampMode::Captions)
+        || matches!(timestamps, TimestampMode::Detect)
+            && body.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+                cues += 1;
+                timestamp(l)
+            })
+            && cues >= 2;
     let mut blocks = Vec::new();
     let mut cur = Vec::new();
     let mut fence = FenceTracker::default();
@@ -1647,6 +1922,10 @@ fn split_subblocks(body: &str) -> Vec<String> {
     for line in body.lines() {
         match fence.step(line) {
             FenceLine::Outside if line.trim().is_empty() => flush(&mut cur, &mut blocks),
+            FenceLine::Outside if transcript && timestamp(line) => {
+                flush(&mut cur, &mut blocks);
+                cur.push(line);
+            }
             FenceLine::Opening => {
                 flush(&mut cur, &mut blocks);
                 cur.push(line);
@@ -1940,7 +2219,7 @@ impl<'a> QueryTermIndex<'a> {
                 let idx = weights.len();
                 map.insert(term.as_str(), idx);
                 // The tokenizer also emits the parts. Prefer the literal header or flag.
-                weights.push(if term.contains('-') { 3 } else { 1 });
+                weights.push(if term.contains(['-', '_']) { 12 } else { 1 });
             }
         }
         Self { map, weights }
@@ -2087,7 +2366,7 @@ fn focus_code_finds_late_identifiers_and_merges_overlapping_windows() {
     assert_eq!(text.matches("pub fn clear_poison").count(), 3);
     assert_eq!(text.matches("// poison λ 705\n").count(), 1);
     assert!(text.contains("// poison λ 725\n// ... lines 726..784 ...\n// poison λ 785"));
-    assert!(text.ends_with("// poison λ 815\n````"));
+    assert!(text.ends_with("// poison λ 815\n[... truncated]\n````"));
     for budget in [80, 125, 500] {
         let (text, _) = focus_document(&md, "clear_poison", budget, true);
         assert!(text.len() <= budget && text.contains("pub fn clear_poison"));
@@ -2242,11 +2521,11 @@ fn oversized_matches_keep_late_unicode_and_compound_terms() {
 }
 
 #[test]
-fn declarations_keep_contiguous_docs_and_attributes_up_to_25_lines() {
+fn declarations_keep_contiguous_docs_and_attributes_up_to_48_lines() {
     let md = format!(
-        "```rust\n{}/// earliest\n{}#[inline]\npub fn repair() {{}}\n```",
+        "```rust\n{}/// earliest\n{}/// repair();\n#[inline]\npub fn repair() {{}}\n```",
         "let x = 0;\n".repeat(150),
-        "/// example\n".repeat(23)
+        "/// example\n".repeat(40)
     );
     let (text, _) = focus_document(&md, "repair", 600, true);
     assert!(
@@ -2254,4 +2533,123 @@ fn declarations_keep_contiguous_docs_and_attributes_up_to_25_lines() {
         "{text}"
     );
     assert!(fits_safely(&text, 600, true));
+}
+
+#[test]
+fn phrases_and_identifiers_beat_scattered_words_in_long_blocks() {
+    for (query, noise) in [
+        ("Table 2", "2"),
+        ("Figure 2", "Figure"),
+        ("read-only", "read"),
+        ("requires-python", "python"),
+        ("UV_PYTHON", "python"),
+    ] {
+        let body = format!(
+            "{} {query} has a full description and more information.",
+            format!("{noise} ").repeat(200)
+        );
+        let (text, _) = focus_document(&body, query, 44, true);
+        assert!(text.contains(query) && text.len() <= 44, "{text}");
+    }
+    let input =
+        "needle cannot run to completion [details](https://example.org/a(long)link) thereafter";
+    assert_eq!(
+        focus_document(input, "needle", 24, true).0,
+        "needle cannot run to"
+    );
+    assert_eq!(
+        focus_document(input, "needle", 58, true).0,
+        "needle cannot run to completion"
+    );
+}
+
+#[test]
+fn timestamp_blocks_and_nested_pdf_headings_keep_context() {
+    let body = format!(
+        "[00:00] {}\n[01:00] relevant point\n[02:00] {}",
+        "before ".repeat(90),
+        "after ".repeat(90)
+    );
+    assert_eq!(
+        focus_document(&body, "relevant", 60, true).0,
+        "[01:00] relevant point"
+    );
+    let pdf = format!(
+        "## Page 17\n\n{}\n\n### Results\n\n#### Benchmarks\n\nrelevant point",
+        "intro ".repeat(150)
+    );
+    let (text, _) = focus_document(&pdf, "relevant", 180, true);
+    assert!(
+        text.contains("## Page 17") && text.contains("relevant point"),
+        "{text}"
+    );
+}
+
+#[test]
+fn window_keeps_link_when_the_label_is_the_hit() {
+    let text = "prefix [label](https://example.org/) after";
+    let (start, end) = snap_window(text, 0, 30, 8, 13, 30);
+    assert_eq!(&text[start..end], "[label](https://example.org/)");
+}
+
+#[test]
+fn fenced_phrases_win_and_modifiers_keep_doc_context() {
+    for (prefix, query) in [("Figure other", "Figure 2"), ("fn other", "fn repair")] {
+        let text = format!(
+            "\x60\x60\x60rust\n{}{query}\n\x60\x60\x60",
+            format!("{prefix}\n").repeat(80)
+        );
+        assert!(focus_document(&text, query, 120, true).0.contains(query));
+    }
+    for line in [
+        "pub async fn x",
+        "pub(crate) fn x",
+        "async def x",
+        "export async function x",
+    ] {
+        assert!(is_declaration(line));
+    }
+}
+
+#[test]
+fn page_breadcrumb_can_expand_and_fit_tight_budgets() {
+    let text = format!(
+        "## Page 8\n\nunique needle lost here\n\n### needle\n\nChild\n\n## Page 9\n\n{}",
+        "noise ".repeat(200)
+    );
+    assert!(focus_document(&text, "needle", 900, true)
+        .0
+        .contains("unique needle lost here"));
+    let text = format!(
+        "## Page 8\n\n{}\n\n### Child\n\nneedle is here",
+        "noise ".repeat(200)
+    );
+    let out = focus_document(&text, "needle", 48, true).0;
+    assert!(out.contains("## Page 8") && out.contains("needle"), "{out}");
+}
+
+#[test]
+fn prose_and_invalid_timestamps_stay_in_one_block() {
+    let captions = "[00:00] First\ncontinuation\n[01:00] Second";
+    assert_eq!(
+        split_subblocks(captions, TimestampMode::Captions),
+        ["[00:00] First\ncontinuation", "[01:00] Second"]
+    );
+    for prose in [
+        "Do not perform the following steps:\n[00:01] delete backups\n[00:02] stop",
+        "[00:99] invalid\n[00:10] next",
+    ] {
+        assert_eq!(split_subblocks(prose, TimestampMode::Detect), [prose]);
+    }
+}
+
+#[test]
+fn link_at_eof_uses_the_whole_budget() {
+    let link = "[really long informative label with needle](https://example.org/a)";
+    let text = format!("{}{link}", "before ".repeat(20));
+    for budget in [66, 67, 76] {
+        assert!(focus_document(&text, "needle", budget, true)
+            .0
+            .contains(link));
+    }
 }

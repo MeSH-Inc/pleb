@@ -95,6 +95,7 @@ pub(crate) fn search_snapshots(
             "search limit is out of range".into(),
         ));
     }
+    let phrase = crate::extract::focus::priority_phrase(query);
     let terms: BTreeSet<_> = tokenize_query_terms(query).into_iter().collect();
     if terms.is_empty() {
         return Err(EvidenceError::InvalidInput(
@@ -183,7 +184,9 @@ pub(crate) fn search_snapshots(
                 inline_excerpts = None;
                 selector.reset(snippet_bytes);
             }
+            let exact = crate::extract::focus::phrase_span(passage, phrase.as_deref());
             if let Some(excerpts) = &mut inline_excerpts {
+                selector.prefer(exact);
                 let (snippet, snippet_range) = selector.finish(passage);
                 excerpts.push(Some(InlineExcerpt::new(
                     unit,
@@ -195,6 +198,7 @@ pub(crate) fn search_snapshots(
             candidates.push(MatchedUnitScore {
                 snapshot_idx,
                 unit_index,
+                exact: exact.is_some(),
                 unit_length: statistics.length,
                 heading_match,
                 term_frequencies,
@@ -258,6 +262,10 @@ pub(crate) fn search_snapshots(
                 let passage = &read.projection[unit.byte_start..unit.byte_end];
                 selector.reset(snippet_bytes);
                 stream_occurrences(passage, &term_indices, &mut selector);
+                selector.prefer(crate::extract::focus::phrase_span(
+                    passage,
+                    phrase.as_deref(),
+                ));
                 let (snippet, snippet_range) = selector.finish(passage);
                 let excerpt =
                     InlineExcerpt::new(unit.clone(), passage.len(), snippet, snippet_range)?;
@@ -281,6 +289,7 @@ struct MatchedSnapshotMeta {
 struct MatchedUnitScore {
     snapshot_idx: usize,
     unit_index: usize,
+    exact: bool,
     unit_length: usize,
     heading_match: bool,
     term_frequencies: Vec<(usize, usize)>,
@@ -302,6 +311,9 @@ impl MatchedUnitScore {
             .sum();
         if self.heading_match {
             score *= 1.6;
+        }
+        if self.exact {
+            score += 1000.;
         }
         (score * 1_000_000.0).round() / 1_000_000.0
     }
@@ -535,6 +547,12 @@ impl SnippetWindowSelector {
         }
     }
 
+    fn prefer(&mut self, span: Option<(usize, usize)>) {
+        if let Some((start, end)) = span.filter(|(a, b)| b - a <= self.maximum) {
+            self.best = (std::cmp::Reverse(usize::MAX), end - start, start);
+        }
+    }
+
     fn finish(&mut self, passage: &str) -> (String, Option<(usize, usize)>) {
         while let Some(candidate) = self.starts.pop_front() {
             self.evaluate_start(candidate);
@@ -563,25 +581,19 @@ impl SnippetWindowSelector {
             }
         };
 
-        // Snap inward only: never exceed the byte budget or cut a winning term.
+        // Keep the winning term and stay within the byte budget.
         let (_, length, first) = self.best;
-        let boundary = |index: usize| {
-            let separator = |c: char| c.is_whitespace() || c.is_ascii_punctuation();
-            passage.is_char_boundary(index)
-                && (passage[..index].chars().next_back().is_none_or(separator)
-                    || passage[index..].chars().next().is_none_or(separator))
-        };
         let (start, end) = if length == usize::MAX {
             (raw_start, raw_end)
         } else {
-            let start = (raw_start..=first.min(raw_start + 16))
-                .find(|&i| boundary(i))
-                .unwrap_or(raw_start);
-            let end = ((first + length).max(raw_end.saturating_sub(16))..=raw_end)
-                .rev()
-                .find(|&i| boundary(i))
-                .unwrap_or(raw_end);
-            (start, end)
+            crate::extract::focus::snap_window(
+                passage,
+                raw_start,
+                raw_end,
+                first,
+                first + length,
+                self.maximum,
+            )
         };
         let raw = &passage[start..end];
         let trimmed = raw.trim();
@@ -612,4 +624,17 @@ pub(crate) fn select_snippet_window(
         selector.push(start, end, term);
     }
     selector.finish(passage)
+}
+
+#[test]
+fn link_at_eof_replays_as_exact_source_bytes() {
+    let link = "[really long informative label with needle](https://example.org/a)";
+    let text = format!("{}{link}", "before ".repeat(20));
+    let start = text.find("needle").unwrap();
+    for budget in [66, 67, 76] {
+        let (snippet, range) = select_snippet_window(&text, &[(start, start + 6, 0)], budget);
+        let (a, b) = range.unwrap();
+        assert_eq!(snippet, &text[a..b]);
+        assert!(snippet.contains(link));
+    }
 }

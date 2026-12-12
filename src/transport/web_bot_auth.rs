@@ -303,9 +303,10 @@ pub async fn execute_signed_get(
     };
     if opts.require_public_capture_headers {
         return Err(anyhow::Error::new(
-            crate::transport::PublicCaptureDisallowedError {
-                refusal: PublicCaptureRefusal::AuthenticatedRequest,
-            },
+            crate::transport::PublicCaptureDisallowedError::new(
+                PublicCaptureRefusal::AuthenticatedRequest,
+                None,
+            ),
         ));
     }
 

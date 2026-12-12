@@ -1758,11 +1758,16 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
         assert_eq!(response["jsonrpc"], "2.0");
         if id == 508 {
             assert_eq!(response["result"]["isError"], true);
-            let payload: Value =
-                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
+            let result = &response["result"];
+            let payload = &result["structuredContent"];
             assert_eq!(payload["kind"], "robots_disallowed");
-            assert_eq!(payload["exit_code"], 2);
+            assert!(payload.get("exit_code").is_none());
+            let text = result["content"][0]["text"].as_str().unwrap();
+            for key in ["kind", "error", "hint"] {
+                let value = payload[key].as_str().unwrap();
+                assert!(!value.is_empty() && text.contains(value), "{key}");
+            }
+            assert!(!text.starts_with('{'));
             assert!(payload["error"].as_str().unwrap().ends_with('…'));
         } else {
             assert_eq!(response["error"]["code"], -32602);

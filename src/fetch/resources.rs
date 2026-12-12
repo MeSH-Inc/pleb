@@ -526,6 +526,7 @@ pub(super) async fn enrich_document_resources(
         ..Default::default()
     };
 
+    let mut empty_tracks = std::collections::HashSet::new();
     for outcome in fetched {
         let (item, resp) = match outcome {
             SubresourceFetchOutcome::Fetched(item, resp) => (item, *resp),
@@ -535,7 +536,11 @@ pub(super) async fn enrich_document_resources(
         let res_final_url = url::Url::parse(&resp.final_url).unwrap_or_else(|_| item.url.clone());
 
         if item.kind == ResourceKind::Transcript {
-            super::merge_warning(warning, transcript_warning(resp.status, &resp.body));
+            super::merge_warning(
+                warning,
+                transcript_warning(resp.status, &resp.body)
+                    .filter(|_| empty_tracks.insert(resp.body.len())),
+            );
             let ct = match resp.content_type.as_deref() {
                 Some(raw)
                     if crate::contains_ascii_ci(raw.as_bytes(), b"vtt")

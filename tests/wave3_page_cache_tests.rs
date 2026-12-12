@@ -1898,7 +1898,20 @@ async fn cross_policy_replay(verified: bool) {
     assert!((31_000..33_000).contains(&plain.len()));
     assert!(!plain.contains("Last paragraph."));
     assert!(batch(&["--max-bytes", "512"]).len() < 1600);
-    for flags in [&["--scope", "full"][..], &["--json"], &["--jsonl"]] {
+    let capped = batch(&["--jsonl"]);
+    assert!(capped.len() <= 32 * 1024 && !capped.contains("Last paragraph."));
+    assert_eq!(capped.lines().count(), 2);
+    for row in capped.lines() {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(row).unwrap()["truncated"],
+            true
+        );
+    }
+    for flags in [
+        &["--scope", "full"][..],
+        &["--json"],
+        &["--jsonl", "--max-bytes", "65536"],
+    ] {
         let full = batch(flags);
         assert_eq!(full.matches("Last paragraph.").count(), 2, "{flags:?}");
     }

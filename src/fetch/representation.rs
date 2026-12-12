@@ -84,10 +84,11 @@ pub struct ProjectedRepresentation {
 
 pub(super) fn require_public_capture_evidence(
     evidence: &HttpCacheEvidence,
+    mime: Option<&str>,
 ) -> Result<(), FetchError> {
     if let Some(refusal) = classify_hop_evidence_refusal(evidence) {
-        return Err(FetchError::InvalidInput(
-            PublicCaptureDisallowedError { refusal }.to_string(),
+        return Err(FetchError::Transport(
+            PublicCaptureDisallowedError::new(refusal, mime).into(),
         ));
     }
     Ok(())
@@ -112,9 +113,82 @@ pub async fn acquire_public_representation_for_evidence(
     ctx: &RuntimeContext,
     request: &PublicFetchRequest,
 ) -> Result<AcquiredRepresentation, FetchError> {
+    acquire_for_collection(ctx, request, None).await
+}
+
+pub(crate) async fn acquire_for_collection(
+    ctx: &RuntimeContext,
+    request: &PublicFetchRequest,
+    collection: Option<&crate::evidence::CollectionName>,
+) -> Result<AcquiredRepresentation, FetchError> {
     acquire_public_representation_for_evidence_inner(ctx, request)
         .await
-        .map_err(super::sanitize_public_capture_error)
+        .map_err(|err| match &err {
+            FetchError::Transport(source) if source.is::<PublicCaptureDisallowedError>() => {
+                let refusal = source
+                    .downcast_ref::<PublicCaptureDisallowedError>()
+                    .unwrap();
+                FetchError::InvalidInput(capture_refusal_message(
+                    refusal,
+                    request.url(),
+                    collection,
+                ))
+            }
+            _ => super::sanitize_public_capture_error(err),
+        })
+}
+
+fn capture_refusal_message(
+    error: &PublicCaptureDisallowedError,
+    requested_url: &str,
+    collection: Option<&crate::evidence::CollectionName>,
+) -> String {
+    let (crate::policy::page_cache::PublicCaptureRefusal::SetCookie, Some(name)) =
+        (error.refusal, collection)
+    else {
+        return error.to_string();
+    };
+    let url = if url::Url::parse(requested_url).is_ok_and(|u| {
+        u.fragment().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && !crate::policy::page_cache::credential_query(&u)
+    }) {
+        super::shell_quote(requested_url)
+    } else {
+        "<url>".into()
+    };
+    let mime = error.mime.as_deref().unwrap_or("<mime>");
+    format!("public capture refused (set_cookie): response set a cookie; hint: if permitted, pin bytes offline with \
+        pleb fetch --raw {url} | pleb evidence import {name} - --url {url} --content-type '{mime}' \
+        (add --allow-mcp-exposure only if safe for MCP readers)")
+}
+
+#[test]
+fn refusal_uses_only_the_requested_url_and_validated_mime() {
+    use crate::policy::page_cache::PublicCaptureRefusal;
+    let error = PublicCaptureDisallowedError::new(
+        PublicCaptureRefusal::SetCookie,
+        Some("text/html; boundary=private"),
+    );
+    let message = capture_refusal_message(
+        &error,
+        "https://example.org/a'b?c=1&d=2",
+        Some(&"audit".parse().unwrap()),
+    );
+    assert!(message.contains(
+        r"pleb fetch --raw 'https://example.org/a'\''b?c=1&d=2' | pleb evidence import audit -"
+    ));
+    assert!(message.contains("--content-type 'text/html'") && !message.contains("private"));
+    for suffix in ["?access_token=SECRET", "#SECRET"] {
+        let hint = capture_refusal_message(
+            &error,
+            &format!("https://example.org/{suffix}"),
+            Some(&"audit".parse().unwrap()),
+        );
+        assert!(!hint.contains("SECRET") && hint.matches("<url>").count() == 2);
+    }
+    assert!(!capture_refusal_message(&error, "private", None).contains("private"));
 }
 
 async fn acquire_public_representation_for_evidence_inner(
@@ -202,7 +276,10 @@ async fn acquire_public_representation_for_evidence_inner(
             status: representation.status_code,
         });
     }
-    require_public_capture_evidence(&representation.cache_evidence)?;
+    require_public_capture_evidence(
+        &representation.cache_evidence,
+        representation.content_type.as_deref(),
+    )?;
     Ok(representation)
 }
 
@@ -238,6 +315,7 @@ pub async fn project_representation_offline(
         || options.include_images != canonical.include_images
         || options.include_links != canonical.include_links
         || options.max_bytes.is_some()
+        || options.max_entries.is_some()
         || options.focus.is_some()
         || !options.sections.is_empty()
         || !options.resource_kinds.is_empty()
@@ -506,7 +584,7 @@ mod tests {
             vary: vec!["Accept-Encoding, accept".into()],
             ..Default::default()
         };
-        assert!(require_public_capture_evidence(&public).is_ok());
+        assert!(require_public_capture_evidence(&public, None).is_ok());
         for evidence in [
             HttpCacheEvidence {
                 cache_evidence_complete: false,
@@ -549,10 +627,10 @@ mod tests {
                 ..public.clone()
             },
         ] {
-            assert!(require_public_capture_evidence(&evidence).is_err());
+            assert!(require_public_capture_evidence(&evidence, None).is_err());
             let mut mirror = public.clone();
             combine_evidence(&mut mirror, &evidence);
-            assert!(require_public_capture_evidence(&mirror).is_err());
+            assert!(require_public_capture_evidence(&mirror, None).is_err());
         }
         let mut mirror = public;
         combine_evidence(
@@ -564,7 +642,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(require_public_capture_evidence(&mirror).is_ok());
+        assert!(require_public_capture_evidence(&mirror, None).is_ok());
         assert_eq!(mirror.cache_control, ["max-age=0, no-cache"]);
     }
 

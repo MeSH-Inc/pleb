@@ -1421,14 +1421,20 @@ fn verify_search_ranking_and_reads(snapshot_count: usize, units_per_snapshot: us
         expected_scan.push(id.to_string());
         for (index, unit) in read.record.units.iter().enumerate() {
             let passage = &read.projection[unit.byte_start..unit.byte_end];
-            units.push((id.clone(), index, unit.clone(), tokenize_terms(passage)));
+            units.push((
+                id.clone(),
+                index,
+                unit.clone(),
+                tokenize_terms(passage),
+                passage.contains("omega alpha omega"),
+            ));
         }
     }
     let count = units.len() as f64;
     let average_length = units.iter().map(|unit| unit.3.len()).sum::<usize>() as f64 / count;
     let query = ["alpha", "omega"];
     let mut expected = Vec::new();
-    for (id, index, unit, tokens) in &units {
+    for (id, index, unit, tokens, exact) in &units {
         let matching: Vec<_> = tokens
             .iter()
             .map(String::as_str)
@@ -1458,6 +1464,9 @@ fn verify_search_ranking_and_reads(snapshot_count: usize, units_per_snapshot: us
             .any(|token| seen.contains(token.as_str()))
         {
             score *= 1.6;
+        }
+        if *exact {
+            score += 1000.;
         }
         let score = (score * 1_000_000.0).round() / 1_000_000.0;
         expected.push((id, *index, &unit.locator, score));
@@ -1934,4 +1943,13 @@ fn receipt_budget_includes_escaped_metadata() {
         receipt.provenance.acquired_sha256,
         crate::fetch::sha256_hex(md.as_bytes())
     );
+}
+
+#[test]
+fn citation_window_drops_partial_markdown_links() {
+    let text = "[past](https://example.org/old) needle [future](https://example.org/next)";
+    let first = text.find("needle").unwrap();
+    let (excerpt, range) = search::select_snippet_window(text, &[(first, first + 6, 0)], 35);
+    assert_eq!(excerpt, "needle");
+    assert_eq!(range, Some((first, first + 6)));
 }

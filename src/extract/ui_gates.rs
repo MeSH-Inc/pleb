@@ -168,15 +168,19 @@ fn collect_cue_labels(visible_labels: &mut Vec<String>, gate: &UiGateDescriptor)
         // Omit aria-label-only opaque widget names from the cue.
         UiGateKind::ModalOverlay | UiGateKind::VisualCanvas => return,
     };
-    let remaining = MAX_CUE_LABELS.saturating_sub(visible_labels.len());
-    visible_labels.extend(
-        in_dom_labels
-            .iter()
-            .chain(&gate.unmounted_labels)
-            .filter_map(|label| sanitize_cue_label(label))
-            .take(remaining)
-            .map(|clean| format!("\"{clean}\"")),
-    );
+    for label in in_dom_labels
+        .iter()
+        .chain(&gate.unmounted_labels)
+        .filter_map(|s| sanitize_cue_label(s))
+    {
+        if visible_labels.len() >= MAX_CUE_LABELS {
+            break;
+        }
+        let quoted = format!("\"{label}\"");
+        if !visible_labels.contains(&quoted) {
+            visible_labels.push(quoted);
+        }
+    }
 }
 
 /// How a caller can rescue gated panels that are already in the DOM.

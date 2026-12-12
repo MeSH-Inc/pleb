@@ -3355,3 +3355,219 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
         "--format axtree cannot be combined with --proxy"
     );
 }
+
+#[tokio::test]
+async fn offline_four_url_batch_stdout_budget() {
+    use pleb::policy::page_cache::{
+        now_unix_secs, AcceptClass, PageCache, PageCacheKey, PageCacheStoreInput,
+    };
+    use pleb::transport::HttpCacheEvidence;
+    use std::process::Stdio;
+
+    let state = TempStateDir::new();
+    let cache = PageCache::new(state.path().to_owned());
+    let body = "Example \"café\" and \\ slash.\n".repeat(1500);
+    let urls: Vec<_> = (0..4)
+        .map(|n| format!("https://example.org/sample/{n}"))
+        .collect();
+    for url in &urls {
+        let key = PageCacheKey::build(&url.parse().unwrap(), AcceptClass::Html).key_hex();
+        assert!(cache
+            .store(
+                cache.current_generation(),
+                None,
+                &key,
+                &PageCacheStoreInput {
+                    request_url: url.clone(),
+                    final_url: url.clone(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/plain".into()),
+                    strategy: "cronet".into(),
+                    content_outcome: pleb::fetch::ContentOutcome::Complete,
+                    body: body.as_bytes()
+                },
+                &HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    anonymous_cache_request: true,
+                    markdown_discovery_checked: true,
+                    cache_control: vec!["public, max-age=300".into()],
+                    ..Default::default()
+                },
+                now_unix_secs()
+            )
+            .unwrap());
+    }
+    for flags in [
+        &["--scope", "full"][..],
+        &["--json"],
+        &["--jsonl", "--max-bytes", "65536"],
+        &["--jsonl", "--scope", "full"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "fetch",
+                "--render",
+                "cronet",
+                "--no-daemon",
+                "--source",
+                "literal",
+                "--no-web-bot-auth",
+            ])
+            .args(flags)
+            .args(&urls[..2])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{flags:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .matches("Example")
+                .count(),
+            3000,
+            "{flags:?}"
+        );
+    }
+    use tokio::io::AsyncBufReadExt;
+    for count in [2, 4, 20, 512] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "fetch",
+                "--render",
+                "cronet",
+                "--no-daemon",
+                "--source",
+                "literal",
+                "--no-web-bot-auth",
+                "--jsonl",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut bytes = 0;
+        let mut ids = std::collections::HashSet::new();
+        let mut send = Some(input);
+        if count == 512 {
+            let mut pipe = send.take().unwrap();
+            let batch = format!("{}\n", urls[0]).repeat(count);
+            tokio::spawn(async move { pipe.write_all(batch.as_bytes()).await.unwrap() });
+        }
+        for i in 0..count {
+            if let Some(pipe) = send.as_mut() {
+                pipe.write_all(format!("{}\n", urls[i % 4]).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            bytes += line.len() + 1;
+            let row: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if row["omitted"] == true {
+                let index = row["index"].as_u64().unwrap() as usize;
+                assert!(index < count && ids.insert(index));
+                if count != 512 {
+                    assert_eq!(index, i);
+                }
+            } else {
+                assert_eq!(row["cached"], true);
+            }
+        }
+        drop(send);
+        assert!(bytes <= 32768);
+        assert!(child.wait().await.unwrap().success());
+    }
+    for (stdin, jsonl, explicit) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "fetch",
+                "--render",
+                "cronet",
+                "--no-daemon",
+                "--source",
+                "literal",
+                "--no-web-bot-auth",
+            ]);
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        if explicit {
+            cmd.args(["--max-bytes", "12000"]);
+        }
+        if stdin {
+            cmd.arg("-").stdin(Stdio::piped());
+        } else {
+            cmd.args(&urls);
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(urls.join("\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if explicit {
+            assert!(output.stdout.len() > 40 * 1024);
+        } else {
+            assert!(output.stdout.len() <= 32 * 1024);
+        }
+        let text = String::from_utf8(output.stdout).unwrap();
+        if jsonl {
+            assert_eq!(text.lines().count(), 4);
+            for line in text.lines() {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(row["cached"], true);
+                assert_eq!(row["truncated"], true);
+                let n = row["content"].as_str().unwrap().len();
+                assert!(n > 4000 && n <= 12000);
+                assert_eq!(row["content_bytes"], n);
+            }
+        } else {
+            assert_eq!(text.matches("Truncated: true").count(), 4);
+        }
+    }
+}

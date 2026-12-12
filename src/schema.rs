@@ -61,8 +61,8 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
             (
                 "mcp_tool_error",
                 json!({
-                    "description": "Decoded JSON payload in content[0].text of an MCP tool result with isError=true.",
-                    "$ref": "#/$defs/ErrorEnvelope"
+                    "description": "Structured error for MCP 2025-06-18.",
+                    "$ref": "#/$defs/McpToolError"
                 }),
             ),
             ("batch_item_failure", reference("BatchItemFailure")),
@@ -100,7 +100,10 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("cli_json", reference("FetchOutput")),
                 ("cli_metadata_json", reference("FetchMetadataOutput")),
                 ("cli_batch_json", array(reference("BatchItemResult"))),
-                ("cli_jsonl_item", reference("BatchItemResult")),
+                (
+                    "cli_jsonl_item",
+                    json!({"oneOf":[reference("BatchItemResult"),object(json!({"index":{"type":"integer","minimum":0},"omitted":{"const":true}}),json!({"kind":{"type":"string"},"ok":{"type":"boolean"},"truncated":{"const":true},"url":{"type":"string"}}))]}),
+                ),
                 ("cli_stage_json", reference("StagedAssetOutput")),
             ],
         ),
@@ -121,6 +124,7 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
                 ("cli_init_json", reference("InitOutput")),
                 ("cli_capture_json", reference("CaptureOutput")),
                 ("cli_import_json", reference("CaptureOutput")),
+                ("cli_outline_json", reference("OutlineOutput")),
                 ("cli_read_json", reference("ReadOutput")),
                 ("cli_search_json", reference("EvidenceSearchOutput")),
                 ("cli_diff_json", reference("DiffOutput")),
@@ -139,7 +143,7 @@ fn operation_entry(operation: SchemaOperation, definitions: &Value) -> Value {
         Status => reference("McpStatusJson"),
         Evidence => json!({"oneOf": [
             reference("McpEvidenceCapture"), reference("McpEvidenceRead"),
-            reference("McpEvidenceSearch"), reference("McpEvidenceDiff"),
+            reference("McpEvidenceOutline"),reference("McpEvidenceSearch"), reference("McpEvidenceDiff"),
             reference("McpEvidenceList"), reference("McpEvidenceDelete"),
         ]}),
         All => unreachable!("all is a catalog selector"),
@@ -241,11 +245,15 @@ pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
                 input["properties"][key]["description"] =
                     json!(description_summary(&schema["properties"][key]));
             }
-            json!({
+            let mut tool = json!({
                 "name": format!("pleb_{}", operation.name()),
                 "description": description_summary(schema),
                 "inputSchema": input,
-            })
+            });
+            if operation == SchemaOperation::Status {
+                tool["annotations"] = json!({"readOnlyHint":true});
+            }
+            tool
         })
     })
 }
@@ -573,7 +581,7 @@ fn output_definitions() -> Value {
         "published_date": string,
         "resources": nonempty_array(reference("ResourceDescriptor")),
         "sections": {
-            "type": "array", "minItems": 2, "maxItems": MAX_SECTION_SELECTORS,
+            "type": "array", "minItems": 1, "maxItems": MAX_SECTION_SELECTORS,
             "items": reference("SectionMatch")
         },
         "tools": nonempty_array(reference("WebMcpToolDescriptor")),
@@ -608,6 +616,7 @@ fn output_definitions() -> Value {
         "omitted_document_leaves": positive_count, "sitemaps_fetched": positive_count,
     });
     let mut crawl_optional = traversal_optional.clone();
+    crawl_optional["path_filter_hint"] = string.clone();
     crawl_optional["seed_final_origin"] = string.clone();
     crawl_optional["remaining_frontier"] = positive_count.clone();
     let mut map_optional = traversal_optional;
@@ -703,6 +712,7 @@ fn output_definitions() -> Value {
     mcp_crawl_required["pages_fetched"] = count.clone();
     mcp_crawl_required["pages"] = array(reference("McpCrawlPage"));
     let mut mcp_crawl_optional = mcp_traversal_optional.clone();
+    mcp_crawl_optional["path_filter_hint"] = string.clone();
     mcp_crawl_optional["wire_omitted_pages"] = positive_count.clone();
     let mut mcp_map_required = mcp_traversal_required;
     mcp_map_required["total_urls"] = count.clone();
@@ -746,7 +756,8 @@ fn output_definitions() -> Value {
         "BatchItemResult": {"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]},
         "BatchItemSuccess": object(batch_success_required, batch_success_optional),
         "BatchItemFailure": object(batch_failure_required, error_optional.clone()),
-        "ErrorEnvelope": object(error_required, error_optional),
+
+        "ErrorEnvelope": object(error_required.clone(), error_optional.clone()),
         "BlockReason": {
             "enum": ["cloudflare_challenge", "bot_challenge", "edge_waf_block", "origin_forbidden",
                 "login_wall", "cookie_wall", "rate_limited"]
@@ -861,6 +872,13 @@ fn output_definitions() -> Value {
         unreachable!("structured schema definitions are an object");
     };
     let entries = definitions.as_object_mut().unwrap();
+    entries.insert(
+        "McpToolError".into(),
+        object(
+            json!({"kind":error_required["kind"],"error":string,"hint":string}),
+            error_optional.clone(),
+        ),
+    );
     entries.extend(structured);
     entries.extend(evidence_output_definitions());
     definitions
@@ -921,6 +939,7 @@ fn evidence_output_definitions() -> Map<String, Value> {
     mcp_delete["properties"]["deleted_snapshot_id"]["type"] = json!("string");
 
     let mut definitions = json!({
+        "OutlineOutput": evidence_output_schema::<crate::evidence::ops::OutlineOutput>(),
         "InitOutput": evidence_output_schema::<InitOutput>(),
         "CaptureOutput": capture,
         "ReadOutput": read,
@@ -928,6 +947,7 @@ fn evidence_output_definitions() -> Map<String, Value> {
         "DiffOutput": diff,
         "ListOutput": list,
         "DeleteOutput": delete,
+        "McpEvidenceOutline": evidence_action_output(evidence_output_schema::<crate::evidence::ops::OutlineOutput>(),EvidenceActionKind::Outline,Some("omitted_units")),
         "McpEvidenceCapture": evidence_action_output(capture, EvidenceActionKind::Capture, Some("omitted_units")),
         "McpEvidenceRead": mcp_read,
         "McpEvidenceSearch": evidence_action_output(search, EvidenceActionKind::Search, Some("omitted_matches")),

@@ -176,6 +176,7 @@ pub struct ExtractOptions {
     pub include_images: bool,
     pub include_links: bool,
     pub max_bytes: Option<usize>,
+    pub max_entries: Option<usize>,
     pub focus: Option<String>,
     /// Crawls keep page metadata but omit unrelated body text.
     pub condense_focus_misses: bool,
@@ -194,6 +195,7 @@ impl Default for ExtractOptions {
             include_images: true,
             include_links: true,
             max_bytes: None,
+            max_entries: None,
             focus: None,
             condense_focus_misses: false,
             sections: Vec::new(),
@@ -304,6 +306,10 @@ pub struct ExtractedDocument {
     pub content: String,
     pub truncated: bool,
     pub next_offset: Option<usize>,
+    /// Complete rendered feed part boundaries, for subsequent wire cuts.
+    pub feed_ends: Option<Vec<usize>>,
+    /// Captions can have untimed continuation lines between timestamp anchors.
+    pub transcript: bool,
     pub slice_origin: SliceOrigin,
     pub pre_slice_sections: Option<PreSliceSections>,
     pub warning: Option<String>,
@@ -635,7 +641,7 @@ pub(crate) fn extract_document_core(
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
     } else if feed::is_feed_document(mime.as_deref(), body) {
-        feed::extract_feed(body, page_url, mime.as_deref(), &inner)?.into()
+        feed::extract_feed(body, page_url, mime.as_deref(), options)?.into()
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
@@ -1013,6 +1019,12 @@ fn finalize_document(
     } else {
         None
     };
+    if doc.feed_ends.is_some() {
+        feed::project(doc, options, redact_authenticated_misses);
+        if doc.feed_ends.is_some() {
+            return;
+        }
+    }
     let (selection, section_truncated) = match (selection, options.sections.as_slice()) {
         (AppliedSelection::None, [selector]) => {
             let section = focus::extract_section_with_redaction(
@@ -1041,8 +1053,19 @@ fn finalize_document(
         }
         (selection, _) => (selection, false),
     };
+    let single = match &selection {
+        AppliedSelection::SingleSection { matched, .. } => Some(*matched),
+        _ => None,
+    };
     let is_outline = matches!(selection, AppliedSelection::Outline);
-    let project = |content: &str| project_document(content, options, redact_authenticated_misses);
+    let project = |content: &str| {
+        project_document(
+            content,
+            options,
+            redact_authenticated_misses,
+            doc.transcript,
+        )
+    };
     let projection = match selection {
         AppliedSelection::Rows { matched: false } if options.condense_focus_misses => Some(
             focus_stub(options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES)),
@@ -1126,9 +1149,35 @@ fn finalize_document(
             .then(|| project(&doc.content)),
     };
     if let Some(projection) = projection {
+        if options.condense_focus_misses && projection.content == "[No focus matches]" {
+            doc.truncated = false;
+        }
         apply_document_projection(doc, projection);
     } else if !is_outline {
         doc.slice_origin.source_bytes = doc.content.len();
+    }
+    if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
+        let bytes = if matched {
+            doc.slice_origin.source_bytes
+        } else {
+            0
+        };
+        let start = doc.slice_origin.prefix_bytes;
+        doc.section_matches.push(SectionMatch {
+            selector: if !matched && redact_authenticated_misses {
+                "[redacted]".into()
+            } else {
+                selector.clone()
+            },
+            matched,
+            content_bytes: bytes,
+            truncated: matched && doc.truncated,
+            warning: if matched { None } else { doc.warning.clone() },
+            delivered_ranges: (bytes > 0)
+                .then_some(start..start + bytes)
+                .into_iter()
+                .collect(),
+        });
     }
 }
 
@@ -1335,33 +1384,33 @@ fn bounded_markdown_projection(
 }
 
 fn focus_stub(budget: usize) -> ProjectionResult {
-    let mut stub = bounded_markdown_projection("[No focus matches]", Some(budget), None);
-    stub.truncated = true;
-    stub
+    bounded_markdown_projection("[No focus matches]", Some(budget), None)
 }
 
 pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
 ) -> ProjectionResult {
-    project_document(content, options, false)
+    project_document(content, options, false, false)
 }
 
 fn project_document(
     content: &str,
     options: &ExtractOptions,
     authenticated: bool,
+    transcript: bool,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
     let mut warning = None;
     if let Some(query) = options.focus.as_deref() {
         if matches!(options.format, OutputFormat::Markdown | OutputFormat::Text) {
             let budget = *max_bytes.get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
-            if let Some((content, truncated)) = focus::focused_projection(
+            if let Some((content, truncated)) = focus::focused_projection_with_source(
                 content,
                 query,
                 budget,
                 options.format == OutputFormat::Markdown,
+                transcript,
             ) {
                 return ProjectionResult {
                     content,

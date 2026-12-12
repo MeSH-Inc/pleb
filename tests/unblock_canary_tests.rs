@@ -407,6 +407,7 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         truncated: false,
         next_offset: None,
         slice_origin: Default::default(),
+        feed_ends: None,
         pre_slice_sections: None,
         timing_ms: 0,
         warning: None,

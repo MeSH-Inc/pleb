@@ -67,7 +67,10 @@ pub struct SelectionArguments {
     ///
     /// MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP
     /// batch items default to 12000 bytes and share at most 120000 bytes.
-    #[arg(long, long_help = "Limit output bytes.")]
+    #[arg(
+        long,
+        long_help = "Limit output bytes per URL. Multi-URL plain and JSONL batches default to 32 KiB total on stdout. Fetch a single URL for more."
+    )]
     pub max_bytes: Option<ByteCount>,
     /// Resource kinds to keep.
     #[arg(long = "resource-kind", value_name = "KIND", value_enum)]
@@ -113,6 +116,7 @@ impl SelectionArguments {
             reveal: text.reveal,
             include_images: !text.no_images,
             include_links: !text.no_links,
+            max_entries: None,
             max_bytes: self.max_bytes.map(ByteCount::as_usize),
             condense_focus_misses: false,
             focus: self.focus.map(NonblankString::into_string),

@@ -424,6 +424,7 @@ fn fetch_output() -> FetchOutput {
         truncated: true,
         next_offset: Some(9),
         slice_origin: Default::default(),
+        feed_ends: None,
         pre_slice_sections: None,
         timing_ms: 1,
         warning: None,
@@ -778,8 +779,14 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             metadata_success,
             failure.clone(),
             digest_failure.clone(),
+            json!({"omitted":true,"index":4,"kind":"transport"}),
+            json!({"omitted":true,"index":0,"ok":true,"truncated":true}),
         ],
-        &[without(&success, "ok"), invalid_batch_match],
+        &[
+            without(&success, "ok"),
+            invalid_batch_match,
+            json!({"omitted":true,"ok":false}),
+        ],
     );
     check_entry(
         "stage",
@@ -861,6 +868,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         error: "404".into(),
     };
     let crawl = serialized(CrawlResult {
+        path_filter_hint: None,
         seed_final_origin: Some("https://example.com".into()),
         pages: vec![CrawlPage {
             url: FINAL_URL.into(),
@@ -944,11 +952,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     assert_eq!(status_result["isError"], false);
     assert_eq!(error_result["isError"], true, "{error_result}");
     assert_eq!(responses[3]["result"]["isError"], false);
-    let decode = |result: &Value| {
-        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
-    };
-    let mcp_status = decode(status_result);
-    let mcp_error = decode(error_result);
+    let mcp_status = status_result["structuredContent"].clone();
+    let mcp_error = error_result["structuredContent"].clone();
     check_entry(
         "status",
         &operations["status"]["outputs"]["cli_json"],
@@ -992,7 +997,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         "MCP error",
         &errors["mcp_tool_error"],
         std::slice::from_ref(&mcp_error),
-        &[without(&mcp_error, "exit_code")],
+        &[without(&mcp_error, "hint")],
     );
     let mut invalid_failure = failure.clone();
     invalid_failure["ok"] = json!(true);
@@ -1009,7 +1014,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         ("crawl", 2),
         ("map", 2),
         ("status", 3),
-        ("evidence", 9),
+        ("evidence", 10),
     ] {
         assert_eq!(
             operations[operation]["outputs"].as_object().unwrap().len(),
@@ -1134,6 +1139,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             if id.is_string() {
                 assert!(bytes < 9050, "tools/list response grew to {bytes} bytes");
             }
+
             eprintln!(
                 "tools/list response with {}-byte ID: {bytes} bytes",
                 id.to_string().len()
@@ -1159,7 +1165,14 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             .find(|tool| tool["name"] == operation["tool"])
             .unwrap();
         assert!(tool.get("outputSchema").is_none(), "{name}");
-        assert_eq!(tool.as_object().unwrap().len(), 3, "{name}");
+        if name == "status" {
+            assert_eq!(tool["annotations"], json!({"readOnlyHint":true}));
+        }
+        assert_eq!(
+            tool.as_object().unwrap().len(),
+            3 + usize::from(name == "status"),
+            "{name}"
+        );
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
             assert!(bytes <= 1170, "evidence descriptor grew to {bytes} bytes");
@@ -1730,6 +1743,7 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
     let citation = "cite:audit/ev_0123456789abcdef#doc@0..5";
     let reference = "audit/ev_0123456789abcdef";
     let valid = [
+        json!({"action":"outline","collection":"audit","snapshot_id":"ev_0123456789abcdef","offset":1,"limit":5}),
         json!({"action": "capture", "collection": "audit", "url": URL, "expected_sha256": "0".repeat(64), "max_collection_bytes": 1024, "verify_blob": false, "reextract": false}),
         json!({"action": "read", "citation": citation, "offset": 0, "max_bytes": 5, "verify_blob": true}),
         json!({"action": "search", "collection": "audit", "query": "term", "limit": 8, "max_bytes": 5}),
@@ -1751,6 +1765,8 @@ fn evidence_input_constraints_agree_with_rpc_validation() {
     let mut invalid = vec![
         json!({}),
         json!({"action": "import"}),
+        json!({"action":"outline","collection":"audit"}),
+        json!({"action":"outline","snapshot_id":"ev_0123456789abcdef"}),
         json!({"action": "read", "citation": "bad"}),
         json!({"action": "read", "citation": citation, "offset": -1}),
         json!({"action": "read", "citation": citation, "max_bytes": 0}),
@@ -1839,6 +1855,19 @@ fn offline_evidence_outputs_validate_against_their_schema() {
     let citation = first["citation"].as_str().unwrap();
     let other = second["citation"].as_str().unwrap();
     let id = first["snapshot_id"].as_str().unwrap();
+    let outline = cli(&[
+        "outline",
+        &format!("audit/{id}"),
+        "--offset",
+        "0",
+        "--limit",
+        "1",
+    ]);
+    check_evidence_output(&catalog, "cli_outline_json", &outline);
+    assert_eq!(
+        outline["units"][0]["citation"],
+        first["units"][0]["citation"]
+    );
     let read = cli(&["read", citation, "--verify-blob"]);
     let mut nested_extra = read.clone();
     nested_extra["provenance"]["unexpected"] = json!(true);
@@ -1862,6 +1891,7 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         check_evidence_output(&catalog, name, &output);
     }
     let requests = [
+        json!({"action":"outline","collection":"audit","snapshot_id":id,"offset":0,"limit":1}),
         json!({"action": "read", "citation": citation, "verify_blob": true, "max_bytes": 6}),
         json!({"action": "search", "collection": "audit", "query": "latency"}),
         json!({"action": "diff", "left": citation, "right": other}),
@@ -1896,9 +1926,8 @@ fn offline_evidence_outputs_validate_against_their_schema() {
     }
     let result = &responses.last().unwrap()["result"];
     assert_eq!(result["isError"], true, "{result}");
-    assert!(result.get("structuredContent").is_none());
-    let error: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let error = result["structuredContent"].clone();
+    assert!(error["hint"].is_string() && error.get("exit_code").is_none());
     assert_eq!(error["kind"], "not_found");
     check_entry(
         "evidence MCP error",

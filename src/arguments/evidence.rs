@@ -195,3 +195,23 @@ impl EvidenceDeleteArguments {
         Ok((self.collection, target))
     }
 }
+
+fn outline_reference(s: &str) -> Result<crate::evidence::diff::DiffReference, String> {
+    match s.parse() {
+        Ok(r @ crate::evidence::diff::DiffReference::Snapshot { .. }) => Ok(r),
+        _ => Err("outline expects collection/snapshot_id".into()),
+    }
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct EvidenceOutlineArguments {
+    /// Collection and snapshot ID, separated by a slash.
+    #[arg(value_parser = outline_reference)]
+    pub snapshot: crate::evidence::diff::DiffReference,
+    /// Skip this many units.
+    #[arg(long, default_value_t)]
+    pub offset: usize,
+    /// Maximum number of units to list.
+    #[arg(long, default_value_t)]
+    pub limit: Bounded<1, 10000, 50>,
+}

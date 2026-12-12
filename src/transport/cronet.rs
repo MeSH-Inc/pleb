@@ -317,7 +317,9 @@ impl Engine {
                 active_request: Arc::clone(&active_request),
             };
 
-            let first_refusal = Arc::new(Mutex::new(request_refusal));
+            let first_refusal = Arc::new(Mutex::new(
+                request_refusal.map(|r| PublicCaptureDisallowedError::new(r, None)),
+            ));
             self.start_request(
                 url,
                 headers,
@@ -334,14 +336,14 @@ impl Engine {
 
             let outcome = tokio::time::timeout(remaining, rx).await;
             drop(guard);
-            let refusal = *lock_unpoisoned(&first_refusal);
+            let refusal = lock_unpoisoned(&first_refusal).clone();
             let refusal = refusal.filter(|_| require_public_capture_headers);
             match (outcome, refusal) {
                 (Ok(Ok(Ok(resp))), _) => return Ok(resp),
                 (Ok(Ok(Err(error))), _) if error.is::<ChallengeTransportError>() => {
                     return Err(error)
                 }
-                (_, Some(refusal)) => return Err(PublicCaptureDisallowedError { refusal }.into()),
+                (_, Some(refusal)) => return Err(refusal.into()),
                 (Ok(Ok(Err(err))), None) => {
                     let remaining_after =
                         deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -381,7 +383,7 @@ impl Engine {
         limits: super::BodySizeLimits,
         disable_redirects: bool,
         require_public_capture_headers: bool,
-        first_refusal: Arc<Mutex<Option<PublicCaptureRefusal>>>,
+        first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
         tx: oneshot::Sender<Result<CronetResponse>>,
         active_request: Arc<(Mutex<ActiveRequestInner>, Condvar)>,
     ) -> Result<()> {
@@ -615,7 +617,7 @@ struct RequestState {
     effective_max_body_bytes: std::sync::atomic::AtomicUsize,
     disable_redirects: bool,
     require_public_capture_headers: bool,
-    first_refusal: Arc<Mutex<Option<PublicCaptureRefusal>>>,
+    first_refusal: Arc<Mutex<Option<PublicCaptureDisallowedError>>>,
     overflowed: AtomicBool,
     read_failed: AtomicBool,
     had_set_cookie_any_hop: AtomicBool,
@@ -761,12 +763,17 @@ unsafe extern "C" fn executor_execute(
     ffi::Cronet_Runnable_Destroy(command);
 }
 
-fn record_hop_refusal(state: &RequestState, evidence: &mut super::HttpCacheEvidence) -> bool {
+fn record_hop_refusal(
+    state: &RequestState,
+    evidence: &mut super::HttpCacheEvidence,
+    mime: Option<&str>,
+) -> bool {
     let mut first_refusal = lock_unpoisoned(&state.first_refusal);
     if first_refusal.is_none() {
         // The request header and URL checks seed first_refusal before dispatch.
         evidence.anonymous_cache_request = !state.require_public_capture_headers;
-        *first_refusal = classify_hop_evidence_refusal(evidence);
+        *first_refusal = classify_hop_evidence_refusal(evidence)
+            .map(|r| PublicCaptureDisallowedError::new(r, mime));
     }
     state.require_public_capture_headers && first_refusal.is_some()
 }
@@ -779,7 +786,11 @@ unsafe extern "C" fn on_redirect_received(
 ) {
     with_state(callback, |state| {
         let mut hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
-        if record_hop_refusal(state, &mut hop_headers.cache_evidence) {
+        if record_hop_refusal(
+            state,
+            &mut hop_headers.cache_evidence,
+            hop_headers.content_type.as_deref(),
+        ) {
             cancel_state_request(state);
             return;
         }
@@ -802,7 +813,10 @@ unsafe extern "C" fn on_redirect_received(
             if state.had_set_cookie_any_hop.load(Ordering::SeqCst) {
                 headers.cache_evidence.had_set_cookie_any_hop = true;
             }
-            if let Some(refusal) = *lock_unpoisoned(&state.first_refusal) {
+            if let Some(refusal) = lock_unpoisoned(&state.first_refusal)
+                .as_ref()
+                .map(|e| e.refusal)
+            {
                 headers.cache_evidence.record_refusal(refusal);
             }
             *lock_unpoisoned(&state.intercepted_redirect) = Some(InterceptedRedirect {
@@ -881,8 +895,11 @@ unsafe extern "C" fn on_response_started(
             cancel_state_request(state);
             return;
         }
-        if record_hop_refusal(state, &mut parsed_headers.cache_evidence)
-            && !matches!(code, 403 | 503)
+        if record_hop_refusal(
+            state,
+            &mut parsed_headers.cache_evidence,
+            parsed_headers.content_type.as_deref(),
+        ) && !matches!(code, 403 | 503)
         {
             cancel_state_request(state);
             return;
@@ -1017,7 +1034,10 @@ unsafe extern "C" fn on_succeeded(
     if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
         headers.cache_evidence.had_set_cookie_any_hop = true;
     }
-    if let Some(refusal) = *lock_unpoisoned(&boxed.first_refusal) {
+    if let Some(refusal) = lock_unpoisoned(&boxed.first_refusal)
+        .as_ref()
+        .map(|e| e.refusal)
+    {
         headers.cache_evidence.record_refusal(refusal);
     }
     complete(&boxed, Ok(headers.into_response(code, final_url, body)));

@@ -6,14 +6,14 @@ mod resources;
 
 pub use batch::{
     batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,
-    parse_batch_stdin, BatchFetchOptions, BatchItemFailure, BatchItemResult, BatchItemSuccess,
-    BatchRequest, BatchRequestSource, BatchSummary,
+    fetch_batch_stream_with_pending, parse_batch_stdin, BatchFetchOptions, BatchItemFailure,
+    BatchItemResult, BatchItemSuccess, BatchRequest, BatchRequestSource, BatchSummary,
 };
 pub use public::{
     fetch_public_batch, fetch_public_document, PublicFetchRequest, PublicRequestError, PublicUrl,
 };
 pub(crate) use public::{public_egress, validate_public_format, validate_public_runtime};
-pub(crate) use representation::document_recipe;
+pub(crate) use representation::{acquire_for_collection, document_recipe};
 pub use representation::{
     acquire_public_representation_for_evidence, project_representation,
     project_representation_offline, AcquiredRepresentation, ProjectedRepresentation,
@@ -75,6 +75,10 @@ impl std::fmt::Display for UnsupportedContentReason {
     }
 }
 
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn format_unsupported_content(
     url: &str,
     content_type: Option<&str>,
@@ -82,12 +86,13 @@ fn format_unsupported_content(
     reason: UnsupportedContentReason,
 ) -> String {
     let ct = content_type.unwrap_or("unknown");
+    let quoted = shell_quote(url);
     match reason {
         UnsupportedContentReason::BinaryPayload => format!(
-            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {url}`"
+            "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
         ),
         other => format!(
-            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {url}`"
+            "unsupported content ({other}, {ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
         ),
     }
 }
@@ -442,6 +447,9 @@ pub struct FetchOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     #[serde(skip)]
+    /// Complete rendered feed part boundaries, for subsequent wire cuts.
+    pub feed_ends: Option<Vec<usize>>,
+    #[serde(skip)]
     pub slice_origin: crate::extract::SliceOrigin,
     #[serde(skip)]
     pub pre_slice_sections: Option<crate::extract::PreSliceSections>,
@@ -497,6 +505,7 @@ impl FetchOutput {
             cached,
             truncated: document.truncated,
             next_offset: document.next_offset,
+            feed_ends: document.feed_ends,
             slice_origin: document.slice_origin,
             pre_slice_sections: document.pre_slice_sections,
             timing_ms: start.elapsed().as_millis() as u64,

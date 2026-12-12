@@ -88,7 +88,10 @@ pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<Extrac
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     }
     let cleaned = clean_transcript_text(body, options.format == OutputFormat::Markdown);
-    Ok(ExtractedDocument::plain(None, cleaned, false))
+    Ok(ExtractedDocument {
+        transcript: true,
+        ..ExtractedDocument::plain(None, cleaned, false)
+    })
 }
 
 fn clean_transcript_text(body: &str, is_markdown: bool) -> String {

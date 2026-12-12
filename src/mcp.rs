@@ -288,13 +288,16 @@ async fn write_json_result<W: AsyncWrite + Unpin>(
     let envelope = |result: &Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
     let mut response = envelope(&result);
     if result["isError"] == true && json_line_len(&response) > MAX_MCP_BATCH_RESPONSE_BYTES {
-        let payload: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or(""))?;
+        let structured = result.get("structuredContent").is_some();
+        let payload: Value = match result.get("structuredContent") {
+            Some(value) => value.clone(),
+            None => serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or(""))?,
+        };
         if let Some(message) = payload["error"].as_str().map(str::to_owned) {
             response = fit_diagnostic(message, |diagnostic| {
                 let mut payload = payload.clone();
                 payload["error"] = json!(diagnostic);
-                envelope(&tool_error(payload))
+                envelope(&tool_error(structured, payload))
             });
         }
     }
@@ -439,11 +442,14 @@ async fn call_tool(
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
         ToolCall::Status => match build_mcp_status(ctx) {
             Ok(status) => format_mcp_status(budget, status),
-            Err(err) => Ok(tool_error(json!({
-                "error": format!("{err:#}"),
-                "kind": "status_error",
-                "exit_code": 1,
-            }))),
+            Err(err) => Ok(tool_error(
+                budget.structured,
+                json!({
+                    "error": format!("{err:#}"),
+                    "kind": "status_error",
+                    "exit_code": 1,
+                }),
+            )),
         },
         ToolCall::Evidence(arguments) => Ok(call_evidence(ctx, budget, *arguments)
             .await
@@ -597,6 +603,7 @@ pub struct MapToolArguments {
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceActionKind {
     Capture,
+    Outline,
     Read,
     Search,
     Diff,
@@ -610,7 +617,7 @@ pub enum EvidenceActionKind {
 /// representation, while all other actions operate on local snapshots.
 #[derive(Deserialize, JsonSchema)]
 pub struct EvidenceToolArguments {
-    /// One operation.
+    /// Action.
     action: EvidenceActionKind,
     /// Requires CLI --mcp-access.
     collection: Option<CollectionName>,
@@ -630,7 +637,7 @@ pub struct EvidenceToolArguments {
     query: Option<NonblankString>,
     /// Limit.
     ///
-    /// Maximum number of matching passages; the default is eight passages.
+    /// Maximum matching passages or outline units (default 8).
     #[serde(default)]
     limit: EvidenceSearchLimit,
     /// cite: or col/id.
@@ -647,7 +654,7 @@ pub struct EvidenceToolArguments {
     snapshot_id: Option<SnapshotId>,
     /// Offset.
     ///
-    /// Start byte offset within the cited passage.
+    /// Start byte offset within the cited passage or unit offset for outline.
     #[serde(default)]
     offset: ByteOffset,
     /// Cap.
@@ -673,7 +680,7 @@ pub(crate) struct EvidenceActionContract {
 }
 
 impl EvidenceActionContract {
-    pub const CASES: [Self; 7] = {
+    pub const CASES: [Self; 8] = {
         use EvidenceActionKind::*;
         [
             Self {
@@ -700,6 +707,11 @@ impl EvidenceActionContract {
                 action: Diff,
                 required: &["collection", "url"],
                 optional: &["reextract", "max_bytes"],
+            },
+            Self {
+                action: Outline,
+                required: &["collection", "snapshot_id"],
+                optional: &["offset", "limit"],
             },
             Self {
                 action: List,
@@ -1128,7 +1140,7 @@ async fn call_fetch(
             };
             Ok(tool_success(text, bounded))
         }
-        Err(err) => Ok(tool_error_from_fetch(&err)),
+        Err(err) => Ok(tool_error_from_fetch(budget.structured, &err)),
     }
 }
 
@@ -1414,6 +1426,7 @@ fn preflight_mcp_batch<'a>(
                     cached: false,
                     truncated: true,
                     next_offset: None,
+                    feed_ends: None,
                     slice_origin: Default::default(),
                     timing_ms: 0,
                     content_bytes: 0,
@@ -1735,18 +1748,24 @@ async fn call_extract(
     {
         Ok(res) => res,
         Err(fetch::OfflineExtractError::UnsupportedContent(error)) => {
-            return Ok(tool_error(json!({
-                "error": error,
-                "kind": "unsupported_content_type",
-                "exit_code": 5,
-            })));
+            return Ok(tool_error(
+                structured,
+                json!({
+                    "error": error,
+                    "kind": "unsupported_content_type",
+                    "exit_code": 5,
+                }),
+            ));
         }
         Err(fetch::OfflineExtractError::Extract(err)) => {
-            return Ok(tool_error(json!({
-                "error": err.to_string(),
-                "kind": "extract_error",
-                "exit_code": 1,
-            })));
+            return Ok(tool_error(
+                structured,
+                json!({
+                    "error": err.to_string(),
+                    "kind": "extract_error",
+                    "exit_code": 1,
+                }),
+            ));
         }
     };
     let fetch::OfflineExtractResult {
@@ -2130,11 +2149,14 @@ async fn call_search(
     let limit = opts.limit.as_usize();
     match search::search(ctx, &query, &opts).await {
         Ok(response) => format_mcp_search(budget, response, urls_only, limit),
-        Err(err) => Ok(tool_error(json!({
-            "error": err.to_string(),
-            "kind": "search_error",
-            "exit_code": 1,
-        }))),
+        Err(err) => Ok(tool_error(
+            budget.structured,
+            json!({
+                "error": err.to_string(),
+                "kind": "search_error",
+                "exit_code": 1,
+            }),
+        )),
     }
 }
 
@@ -2184,9 +2206,11 @@ fn format_mcp_search(
 }
 
 fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, RpcError> {
-    let text = serde_json::to_string_pretty(&status).expect("status is serializable");
-    if let Some(pretty) = budget.fitting(budget.success(text, || status.clone())) {
-        return Ok(pretty);
+    if !budget.structured {
+        let text = serde_json::to_string_pretty(&status).expect("status is serializable");
+        if let Some(pretty) = budget.fitting(budget.success(text, || status.clone())) {
+            return Ok(pretty);
+        }
     }
     let configured_providers = status["search_providers"]
         .as_object()
@@ -2328,6 +2352,9 @@ fn format_mcp_crawl_output(
         if result.remaining_frontier > 0 {
             let _ = write!(text, " | Remaining-Frontier: {}", result.remaining_frontier);
         }
+        if let Some(hint) = &result.path_filter_hint {
+            let _ = write!(text, "\n{}", clamp_meta_field(hint, 512));
+        }
         let mut retained = Vec::new();
         let mut truncated = result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
             || pages < total
@@ -2420,6 +2447,7 @@ fn format_mcp_crawl_output(
                 "document_leaves": &result.document_leaves[..leaves], "failed_pages": &result.failed_pages[..failures],
             });
             set_optional(&mut metadata, "seed_final_origin", seed_origin.as_ref());
+            set_optional(&mut metadata,"path_filter_hint",result.path_filter_hint.as_deref().map(|s|clamp_meta_field(s,512)));
             set_omission(&mut metadata, "traversal_omitted_leaves", result.omitted_document_leaves);
             set_omission(&mut metadata, "wire_omitted_pages", total - pages);
             set_omission(&mut metadata, "wire_omitted_leaves", total_leaves - leaves);
@@ -2652,12 +2680,15 @@ async fn call_crawl(
     match crawl::crawl_public(ctx, request).await {
         Ok(result) => format_mcp_crawl_output(budget, &result, &url),
         Err(err) => match err.downcast::<FetchError>() {
-            Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
-            Err(other) => Ok(tool_error(json!({
-                "error": other.to_string(),
-                "kind": "crawl_error",
-                "exit_code": 1,
-            }))),
+            Ok(fetch_err) => Ok(tool_error_from_fetch(budget.structured, &fetch_err)),
+            Err(other) => Ok(tool_error(
+                budget.structured,
+                json!({
+                    "error": other.to_string(),
+                    "kind": "crawl_error",
+                    "exit_code": 1,
+                }),
+            )),
         },
     }
 }
@@ -2676,12 +2707,15 @@ async fn call_map(
             budget.require_fit(tool_ok(format_mcp_map_output(budget.id, &result, &host)))
         }
         Err(err) => match err.downcast::<FetchError>() {
-            Ok(fetch_err) => Ok(tool_error_from_fetch(&fetch_err)),
-            Err(other) => Ok(tool_error(json!({
-                "error": other.to_string(),
-                "kind": "map_error",
-                "exit_code": 1,
-            }))),
+            Ok(fetch_err) => Ok(tool_error_from_fetch(budget.structured, &fetch_err)),
+            Err(other) => Ok(tool_error(
+                budget.structured,
+                json!({
+                    "error": other.to_string(),
+                    "kind": "map_error",
+                    "exit_code": 1,
+                }),
+            )),
         },
     }
 }
@@ -2790,6 +2824,22 @@ async fn call_evidence(
             .await?;
             evidence_metadata(Diff, &output)
         }
+        Outline => {
+            let state_dir = state_dir.to_path_buf();
+            let output = tokio::task::spawn_blocking(move || {
+                ops::outline_with_access(
+                    &state_dir,
+                    args.collection.expect("validated collection"),
+                    args.snapshot_id.expect("validated snapshot"),
+                    args.offset.as_usize(),
+                    args.limit.as_usize(),
+                    read_access,
+                )
+            })
+            .await
+            .map_err(|err| EvidenceError::Storage(std::io::Error::other(err)))??;
+            evidence_metadata(Outline, &output)
+        }
         List => {
             let state_dir = state_dir.to_path_buf();
             let collection = args.collection;
@@ -2825,7 +2875,7 @@ async fn call_evidence(
     };
 
     let (fields, omitted): (&[&str], _) = match args.action {
-        Capture => (&["units"], "omitted_units"),
+        Capture | Outline => (&["units"], "omitted_units"),
         Search => (&["matches"], "omitted_matches"),
         List if metadata.get("collections").is_some() => (&["collections"], "omitted_collections"),
         List => (&["snapshots"], "omitted_snapshots"),
@@ -2905,6 +2955,28 @@ fn evidence_summary(budget: WireBudget<'_>, metadata: &Value, original: &[(&str,
                     i + 1,
                     field(hit, "heading"),
                     field(hit, "snippet")
+                )
+                .unwrap();
+                row_ends.push(text.len());
+            }
+        }
+        "outline" => {
+            total = count("units");
+            writeln!(
+                text,
+                "{}/{} ({} units, offset {})",
+                field(metadata, "collection"),
+                field(metadata, "snapshot_id"),
+                metadata["unit_count"],
+                metadata["offset"]
+            )
+            .unwrap();
+            for unit in rows("units").iter().take(40) {
+                writeln!(
+                    text,
+                    "{} {:.200}",
+                    field(unit, "citation"),
+                    field(unit, "heading")
                 )
                 .unwrap();
                 row_ends.push(text.len());
@@ -3259,7 +3331,7 @@ fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
         } else {
             format!("{}…", &message[..end])
         });
-        tool_error(payload.clone())
+        tool_error(budget.structured, payload.clone())
     };
     fit_evidence(budget, message.len(), &mut candidate).expect("bounded evidence error envelope")
 }
@@ -3310,7 +3382,31 @@ fn tool_success(text: String, structured: Option<Value>) -> Value {
     result
 }
 
-fn tool_error(payload: Value) -> Value {
+fn tool_error(structured: bool, mut payload: Value) -> Value {
+    if structured {
+        payload.as_object_mut().unwrap().remove("exit_code");
+        let hint = match payload["kind"].as_str().unwrap_or_default() {
+            "challenge" | "blocked" => {
+                "Do not retry through pleb. Use an authorized alternative source."
+            }
+            "unsupported_content_type" | "extract_error" => {
+                "Check the input MIME type and supply supported text."
+            }
+            "not_found" | "invalid_citation" => {
+                "List the collection and check the snapshot or citation."
+            }
+            "timeout" | "network" | "transport" => "Check connectivity and retry later.",
+            "robots_disallowed" => "Choose a source that permits access.",
+            _ => "Check the tool arguments and access permissions.",
+        };
+        payload["hint"] = json!(hint);
+        let text = format!(
+            "{}: {} {hint}",
+            payload["kind"].as_str().unwrap_or("error"),
+            payload["error"].as_str().unwrap_or_default()
+        );
+        return json!({"content":[{"type":"text","text":text}],"isError":true,"structuredContent":payload});
+    }
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -3318,7 +3414,7 @@ fn tool_error(payload: Value) -> Value {
     })
 }
 
-fn tool_error_from_fetch(err: &FetchError) -> Value {
+fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value {
     let mut payload = json!({
         "error": err.to_string(),
         "kind": err.kind(),
@@ -3327,7 +3423,7 @@ fn tool_error_from_fetch(err: &FetchError) -> Value {
     if let Some(reason) = err.block_reason() {
         payload["block_reason"] = json!(reason);
     }
-    tool_error(payload)
+    tool_error(structured, payload)
 }
 
 #[cfg(test)]
@@ -3362,6 +3458,7 @@ mod wire_tests {
                 timing_ms: 1,
                 warning: None,
                 representation_url: None,
+                feed_ends: None,
                 pre_slice_sections: None,
                 resources: Vec::new(),
                 sections: Vec::new(),
@@ -3583,6 +3680,7 @@ mod wire_tests {
             })
             .collect();
         let crawl = crawl::CrawlResult {
+            path_filter_hint: None,
             seed_final_origin: Some("https://canonical.example.com".to_owned()),
             pages,
             scope: ExtractionScope::Clean,
@@ -3969,11 +4067,9 @@ mod wire_tests {
         assert!(budget.response_len(&result) < 262_144);
         let result = emitted_result(&id, Ok(result)).await;
         assert_eq!(result["isError"], true);
-        assert!(result.get("structuredContent").is_none());
-        let payload: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let payload = &result["structuredContent"];
         assert_eq!(payload["kind"], "blocked");
-        assert_eq!(payload["exit_code"], 2);
+        assert!(payload.get("exit_code").is_none() && payload["hint"].is_string());
         assert_eq!(payload["block_reason"], "origin_forbidden");
         assert_eq!(payload.as_object().unwrap().len(), 4);
     }

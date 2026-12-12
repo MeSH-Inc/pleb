@@ -133,6 +133,7 @@ These apply to every subcommand, before or after its name.
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
 | `--raw` | — | boolean | — | Write the raw response bytes, without extraction, to stdout or `--output`. |
 | `--stage` | — | boolean | — | Stage one fetched asset into `<state_dir>/artifacts/` and print its local path. |
+| `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--concurrency` | — | integer `1..=16` | `4` | Concurrent requests in batch mode. |
 | `--jsonl` | — | boolean | — | Stream one JSON object per completed URL in batch mode. |
@@ -176,8 +177,8 @@ These apply to every subcommand, before or after its name.
 - `--stage-resources`, `--stage` and `--referer` write content-addressed `0o600` files into `<state_dir>/artifacts/` (magic-byte validated, `256 MiB` LRU eviction). Copy resource IDs from the current page's manifest or cue.
 - `--max-bytes` emits `Next-Offset:` / `next_offset` when more content remains; `--focus` uses it or a `16,000`-byte budget.
 - First-class formats: HTML, native Markdown, PDF (isolated supervised child worker with `## Page <n>` sections; scanned/image-only PDFs emit `content_outcome: "image_only_document"`, encrypted/corrupt PDFs exit `5`), structured JSON/NDJSON/CSV/TSV data (bounded Markdown tables/summaries in `clean`/`article`, fenced pretty blocks in `full`, verbatim via `--raw`), RSS/Atom/JSON feeds, WebVTT/SRT transcripts, and YouTube watch metadata/captions. OpenAPI 3.x and Swagger 2.0 JSON use individual method and path sections with parameters, request bodies, and response schemas.
-- Plain clean and article batches default to 16,000 bytes per URL within a shared 36 KiB body budget unless you set `--max-bytes`. Full scope, JSON and JSONL keep their own defaults.
-- Evidence capture and import JSON preview up to 50 units. `unit_count` covers the complete archive and `units_omitted` counts hidden units.
+- Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
+- MCP `pleb_evidence` accepts `action: "outline"` with `collection`, `snapshot_id`, optional unit `offset` and `limit` (1–50, default 8). Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output. `unit_count` covers the complete archive and `units_omitted` counts hidden units.
 - YouTube watch pages on `youtube.com` provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. pleb warns when that happens.
 - Authenticated handoff (CLI-only, omitted from MCP): `--storage-state` with a mandatory `--cookie-domain` (offline Mozilla PSL validated bare DNS host, or exact `localhost` with explicit port) runs in an isolated `AuthenticatedRuntime` with zero `~/.pleb`, `daemon.sock`, `site-cache.json`, CEF, or Web Bot Auth access; serializes batch/crawl requests for deterministic `Set-Cookie` rotation; and isolates `--render cdp` inside a disposable `Target.createBrowserContext` / `Target.disposeBrowserContext` on `/devtools/browser` endpoints. `--output-dir` receives authenticated staged files.
 - Batch mode caps concurrent fetches per host at `2`; `--jsonl` flushes anonymous stdin results before input EOF, while authenticated batches preflight all URLs and then stream serially. Non-JSON `stderr` emits `UI-Gated: ... | untrusted labels: ...` when gated controls exist (`cloudflare_challenge`/`bot_challenge` -> human pane; `login_wall`/`cookie_wall` -> Playwright; `in DOM` -> `--render cronet --reveal tabs`; `unmounted`/`visual canvas`/`modal` -> Playwright; returning -> `pleb extract` or `--no-navigate`).
@@ -192,6 +193,7 @@ These apply to every subcommand, before or after its name.
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | File in `<state_dir>/artifacts`. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
+| `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
 | `--format` | `format` | `markdown`, `html`, `text` | `markdown` | Delivered format. |
@@ -297,6 +299,7 @@ pleb evidence read <citation> [--offset <N>] [--max-bytes <N>] [--verify-blob]
 pleb evidence search <collection> <query> [--limit <N>] [--max-bytes <N>]
 pleb evidence diff <left> <right> [--reextract] [--max-bytes <N>]
 pleb evidence diff --collection <collection> --url <url> [--reextract] [--max-bytes <N>]
+pleb evidence outline <collection>/<snapshot_id> [--offset <N>] [--limit <N>]
 pleb evidence list [collection]
 pleb evidence delete <collection> <snapshot_id>
 pleb evidence delete <collection> --all
@@ -311,6 +314,7 @@ pleb evidence import audit './notes.md' --content-type text/markdown
 pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob --json
 pleb evidence search audit 'example domain' -n 5 --json
 pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc' --json
+pleb evidence outline audit/ev_0123456789abcdef --limit 10 --json
 pleb evidence list audit
 pleb evidence delete audit ev_0123456789abcdef
 ```
@@ -329,11 +333,11 @@ The read `IntegrityReport` reports `record_verified`, `projection_verified`, and
 
 Offline BM25 search ranks only passages with normalized query-token overlap. Each hit includes a whole-passage `citation` and a sliced `snippet_citation` that replays the displayed `snippet` byte-for-byte through evidence read. An empty snippet carries an explicit `snippet_citation: null`, including after MCP wire trimming. Plain-text CLI search displays the sliced citation when available and the whole-passage citation otherwise. A search with no overlap returns `match_outcome: "no_match"` and an empty hit list.
 
-Diff compares exact cited slices or aligns whole-snapshot passages using two `<collection>/<snapshot_id>` references. The URL form compares the latest two snapshots for that URL in the collection. Results distinguish changed source bytes, projected text, and cited passage where applicable. The default `stored` mode compares saved projections. `--reextract` verifies both source blobs and runs the current extractor in memory, reporting `reextracted` without changing the stored snapshots.
+Diff emits unified `@@` hunks with three context lines. It compares exact cited slices or aligns whole-snapshot passages using two `<collection>/<snapshot_id>` references. The URL form compares the latest two snapshots for that URL in the collection. Results distinguish changed source bytes, projected text, and cited passage where applicable. The default `stored` mode compares saved projections. `--reextract` verifies both source blobs and runs the current extractor in memory, reporting `reextracted` without changing the stored snapshots.
 
 ### Evidence MCP Access and Schemas
 
-Opt in at collection initialization. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`, stored as `none`, `read_only`, or `read_write` in `mcp_access`. Both exposed modes permit `list`, `read`, `search`, and `diff` through `pleb_evidence`. Capture and single-snapshot deletion require `read_write` on an explicitly initialized collection. Initialization, `import`, and `delete --all` are CLI-only. A named request for an absent or unexposed collection returns `evidence_access_denied`. Global list visits only exposed collections. Cross-collection diff checks access to both collections.
+Opt in at collection initialization. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`, stored as `none`, `read_only`, or `read_write` in `mcp_access`. Both exposed modes permit `list`, `outline`, `read`, `search`, and `diff` through `pleb_evidence`. Capture and single-snapshot deletion require `read_write` on an explicitly initialized collection. Initialization, `import`, and `delete --all` are CLI-only. A named request for an absent or unexposed collection returns `evidence_access_denied`. Global list visits only exposed collections. Cross-collection diff checks access to both collections.
 
 Initialize a collection before calling MCP capture.
 
@@ -377,7 +381,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 
 Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `1`. This flag conflicts with batch mode, `--stage`, and `--raw`.
 
-MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
@@ -419,7 +423,7 @@ Known `kind` values: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_
 
 Evidence-specific `kind` values are `budget_exceeded`, `integrity_mismatch`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
 
-Key JSON schemas (`--json` / `--jsonl`). Run `pleb schema [operation]` for the full CLI and MCP contracts for fetch, extract, search, crawl, map, evidence, and status. For example, `pleb schema fetch` includes the single-fetch and batch contracts. Validate an MCP tool error against the catalog after decoding `content[0].text` when `isError` is true.
+Key JSON schemas (`--json` / `--jsonl`). Run `pleb schema [operation]` for the full CLI and MCP contracts for fetch, extract, search, crawl, map, evidence, and status. For example, `pleb schema fetch` includes the single-fetch and batch contracts. When `isError` is true, validate `structuredContent` for MCP `2025-06-18`. For older sessions, decode the JSON in `content[0].text` first.
 
 - `FetchOutput` and `ExtractOutput` report `content_outcome` and `acquired_sha256`, the SHA-256 of raw bytes before extraction. `representation_url` appears only when it differs from `final_url`, as with a Markdown mirror. Passive `cdp_attach` uses status code `0`.
 - `--metadata-only` omits `content` and retains `content_bytes`. Use `next_offset` with `--offset` for continuation. Lengths and offsets are in bytes, and `timing_ms` is in milliseconds.

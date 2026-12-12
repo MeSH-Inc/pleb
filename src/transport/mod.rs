@@ -426,10 +426,33 @@ pub(crate) struct ChallengeTransportError {
     pub(crate) reason: String,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{refusal}")]
 pub(crate) struct PublicCaptureDisallowedError {
     pub(crate) refusal: PublicCaptureRefusal,
+    pub(crate) mime: Option<String>,
+}
+
+impl PublicCaptureDisallowedError {
+    pub(crate) fn new(refusal: PublicCaptureRefusal, content_type: Option<&str>) -> Self {
+        // Keep only a bounded MIME essence, never arbitrary response parameters.
+        let mime = content_type
+            .and_then(|raw| raw.split(';').next())
+            .map(str::trim)
+            .filter(|s| {
+                s.len() <= 128
+                    && s.split_once('/').is_some_and(|(a, b)| {
+                        [a, b].iter().all(|part| {
+                            !part.is_empty()
+                                && part
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b".+-_".contains(&c))
+                        })
+                    })
+            })
+            .map(str::to_owned);
+        Self { refusal, mime }
+    }
 }
 
 pub fn is_retryable_network_error(err: &anyhow::Error) -> bool {
@@ -806,9 +829,10 @@ impl TransportClient {
             validate_web_bot_auth_headers(wba)?;
         }
         if opts.require_public_capture_headers && opts.web_bot_auth.is_some() {
-            return Err(anyhow::Error::new(PublicCaptureDisallowedError {
-                refusal: PublicCaptureRefusal::AuthenticatedRequest,
-            }));
+            return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
+                PublicCaptureRefusal::AuthenticatedRequest,
+                None,
+            )));
         }
 
         if opts.public_only {
@@ -845,9 +869,10 @@ impl TransportClient {
                 daemon_executable,
             } => {
                 if opts.require_public_capture_headers {
-                    return Err(anyhow::Error::new(PublicCaptureDisallowedError {
-                        refusal: PublicCaptureRefusal::IncompleteHeaders,
-                    }));
+                    return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
+                        PublicCaptureRefusal::IncompleteHeaders,
+                        None,
+                    )));
                 }
                 let mut effective_opts = opts.clone();
                 if has_conditional_validators {
@@ -944,14 +969,16 @@ impl TransportClient {
     ) -> Result<HttpResponse> {
         if opts.require_public_capture_headers {
             if auth_header.is_some() {
-                return Err(anyhow::Error::new(PublicCaptureDisallowedError {
-                    refusal: PublicCaptureRefusal::TransportUsedCookies,
-                }));
+                return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
+                    PublicCaptureRefusal::TransportUsedCookies,
+                    None,
+                )));
             }
             if opts.web_bot_auth.is_some() {
-                return Err(anyhow::Error::new(PublicCaptureDisallowedError {
-                    refusal: PublicCaptureRefusal::AuthenticatedRequest,
-                }));
+                return Err(anyhow::Error::new(PublicCaptureDisallowedError::new(
+                    PublicCaptureRefusal::AuthenticatedRequest,
+                    None,
+                )));
             }
         }
         match &self.backend {
@@ -1319,14 +1346,16 @@ async fn execute_reqwest_get(
         None
     };
     if let Some(refusal) = refusal.filter(|_| !matches!(status, 403 | 503)) {
-        return Err(PublicCaptureDisallowedError { refusal }.into());
+        return Err(PublicCaptureDisallowedError::new(refusal, content_type.as_deref()).into());
     }
     let effective_limit =
         effective_response_body_limit(limits, content_type.as_deref(), &final_url);
     let body = encoding::read_reqwest_body_bounded(&mut resp, effective_limit)
         .await
         .map_err(|error| match refusal {
-            Some(refusal) => PublicCaptureDisallowedError { refusal }.into(),
+            Some(refusal) => {
+                PublicCaptureDisallowedError::new(refusal, content_type.as_deref()).into()
+            }
             None => match error {
                 encoding::BodyReadError::Transport(err) => map_reqwest_send_error(err),
                 encoding::BodyReadError::TooLarge { limit_bytes } => {

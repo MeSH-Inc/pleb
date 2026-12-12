@@ -964,6 +964,7 @@ fn project_json(
         w.push_line(&format!("Root type: {}", json_value_type_name(&val)));
     }
 
+    let mut selection = super::AppliedSelection::None;
     match &val {
         Value::Object(map) => {
             if is_md {
@@ -983,6 +984,69 @@ fn project_json(
             } else {
                 (Vec::new(), false)
             };
+            let mut summary = String::new();
+            let mut focus = RowFocus::new(options);
+            let phrase = options
+                .focus
+                .as_deref()
+                .and_then(super::focus::priority_phrase);
+            let mut preferred = Vec::new();
+            let focused = arr.len() > MAX_DATA_TABLE_ROWS
+                && options.focus.is_some()
+                && arr.len() == obj_refs.len();
+            if !cols.is_empty() || focused {
+                let mut stats: Vec<ColumnStats> =
+                    cols.iter().map(|_| ColumnStats::default()).collect();
+                for (row, obj) in arr.iter().zip(&obj_refs) {
+                    if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
+                        if phrase.is_some()
+                            && json_hit(row, &|s| super::focus::phrase_span(s, phrase.as_deref()))
+                                .is_some()
+                        {
+                            preferred.push(row);
+                        } else if focus.scanning() && focus.matches_value(row) {
+                            focus.hits.push(row);
+                        }
+                    }
+                    if !wide {
+                        for (col, stat) in cols.iter().zip(&mut stats) {
+                            if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
+                                stat.observe(&scalar_summary(value));
+                            }
+                        }
+                    }
+                }
+                if !wide {
+                    for (col, stat) in cols.iter().zip(stats) {
+                        summary.push_str(&stat.summary(col, arr.len(), is_md));
+                        summary.push('\n');
+                    }
+                }
+            }
+            let budget = options
+                .max_bytes
+                .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+            let preferred_count = preferred.len();
+            preferred.extend(
+                focus
+                    .hits
+                    .iter()
+                    .copied()
+                    .take(MAX_DATA_TABLE_ROWS - preferred_count),
+            );
+            focus.hits = preferred;
+            if focused && focus.hits.is_empty() {
+                focus.hits = arr
+                    .iter()
+                    .filter(|row| focus.matches_key(row))
+                    .take(MAX_DATA_TABLE_ROWS)
+                    .collect();
+            }
+            let matched = focused && !focus.hits.is_empty();
+            if focused {
+                selection = super::AppliedSelection::Rows { matched };
+            }
+            let summary_at = w.len();
             if is_md {
                 w.push_line(&format!("- Items: {}", arr.len()));
                 if !cols.is_empty() {
@@ -1001,7 +1065,81 @@ fn project_json(
                 w.push_line(&format!("Items: {}", arr.len()));
                 w.push_line("");
             }
-            write_json_array(&mut w, arr, is_md, 3, 0);
+            if matched {
+                // Keep full small tables. Switch to matching path/value pairs when
+                // the table would summarize a nested hit or bury it beyond the cap.
+                let selected: Vec<_> = focus.hits.iter().map(|v| (*v).clone()).collect();
+                w.push_line(&format!(
+                    "Showing {} matching rows of {} total",
+                    selected.len(),
+                    arr.len()
+                ));
+                write_json_array(&mut w, &selected, is_md, 3, 0);
+                if wide
+                    || w.truncated
+                    || w.len() > budget
+                    || selected.iter().any(|row| {
+                        row.as_object().is_some_and(|m| {
+                            m.len() > MAX_DATA_TABLE_COLS
+                                || m.values().any(|v| {
+                                    !is_scalar(v)
+                                        || v.as_str().is_some_and(|s| s.len() > MAX_DATA_CELL_CHARS)
+                                })
+                        })
+                    })
+                {
+                    w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+                    summary.clear();
+                    for (i, row) in focus.hits.iter().enumerate() {
+                        let hit = json_hit(row, &|s| {
+                            if i < preferred_count {
+                                super::focus::phrase_span(s, phrase.as_deref())
+                            } else {
+                                focus.hit(s)
+                            }
+                        });
+                        if let Some((path, value, start, end)) = hit {
+                            let cell = focused_cell(&value, start, end);
+                            let cell = if is_md {
+                                w.escape_md_cell(&cell, MAX_DATA_CELL_CHARS)
+                            } else {
+                                w.escape_text_cell(&cell, MAX_DATA_CELL_CHARS)
+                            };
+                            let path = if is_md {
+                                w.escape_md_cell(&path, 128)
+                            } else {
+                                w.escape_text_cell(&path, 128)
+                            };
+                            if w.len() + path.len() + cell.len() + 2 <= budget {
+                                w.push_line(&format!("{path}: {cell}"));
+                            } else if w.buf.is_empty() {
+                                let hit = &value[start..end];
+                                if path.len() + 2 + hit.len() <= budget {
+                                    w.push_line(&format!("{path}: {hit}"));
+                                } else {
+                                    w.push_line(hit);
+                                }
+                            } else {
+                                break;
+                            }
+                        } else if let Some(key) = row
+                            .as_object()
+                            .and_then(|m| m.keys().find(|k| focus.hit(k).is_some()))
+                        {
+                            w.push_line(key);
+                        }
+                    }
+                }
+                w.mark_structural_truncation();
+            } else {
+                write_json_array(&mut w, arr, is_md, 3, 0);
+            }
+            if !summary.is_empty()
+                && (!matched || (budget >= 512 && w.len() + summary.len() <= budget))
+                && w.len() + summary.len() <= MAX_DATA_OUTPUT_BYTES
+            {
+                w.buf.insert_str(summary_at, &summary);
+            }
         }
         _ => {
             let s = scalar_summary(&val);
@@ -1021,14 +1159,46 @@ fn project_json(
     }
 
     let truncated = w.is_truncated() || input_too_large;
-    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
-        .with_warning(data_warning(
-            DataFormat::Json,
-            input_too_large,
-            false,
-            w.truncated,
-        ))
-        .into()
+    let document =
+        ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
+            data_warning(DataFormat::Json, input_too_large, false, w.truncated),
+        );
+    ExtractedDocumentDraft {
+        selection,
+        ..document.into()
+    }
+}
+
+// Search decoded leaves and reconstruct the winning path on the way out.
+fn json_hit(
+    value: &Value,
+    find: &impl Fn(&str) -> Option<(usize, usize)>,
+) -> Option<(String, String, usize, usize)> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, v)| {
+            let (path, cell, start, end) = json_hit(v, find)?;
+            let sep = if path.is_empty() || path.starts_with('[') {
+                ""
+            } else {
+                "."
+            };
+            Some((format!("{key}{sep}{path}"), cell, start, end))
+        }),
+        Value::Array(arr) => arr.iter().enumerate().find_map(|(i, v)| {
+            let (path, cell, start, end) = json_hit(v, find)?;
+            let sep = if path.is_empty() || path.starts_with('[') {
+                ""
+            } else {
+                "."
+            };
+            Some((format!("[{i}]{sep}{path}"), cell, start, end))
+        }),
+        _ => {
+            let cell = scalar_summary(value);
+            let (start, end) = find(&cell)?;
+            Some((String::new(), cell, start, end))
+        }
+    }
 }
 
 // Keep a bounded prefix for small tables and misses while scanning past it for hits.
@@ -2076,5 +2246,90 @@ fn tight_json_focus_preserves_hit_and_fences() {
                 doc.content
             );
         }
+    }
+}
+
+#[test]
+fn array_focus_precedes_cap_and_summary_counts_all_rows() {
+    let rows: Vec<_> = (0..344)
+        .map(|i| serde_json::json!({"species":if i<220{"Adelie"}else{"Gentoo"},"id":i}))
+        .collect();
+    let body = serde_json::to_string(&rows).unwrap();
+    for budget in [120, 16000] {
+        let doc = extract_structured_data(
+            &body,
+            DataFormat::Json,
+            &ExtractOptions {
+                focus: Some("Gentoo".into()),
+                max_bytes: Some(budget),
+                ..Default::default()
+            },
+        );
+        assert!(doc.content.contains("Gentoo") && doc.content.len() <= budget);
+        if budget == 16000 {
+            assert!(doc.content.contains("min 0, max 343"));
+            assert_eq!(
+                doc.content
+                    .lines()
+                    .filter(|s| s.starts_with('|') && s.contains("Gentoo"))
+                    .count(),
+                124
+            );
+        }
+    }
+}
+
+#[test]
+fn focused_array_preserves_decoded_winners_before_row_and_column_caps() {
+    let wide = |n| {
+        Value::Object(
+            (0..n)
+                .map(|i| {
+                    (
+                        format!("c{i:03}"),
+                        Value::from(if i + 1 == n { "needle" } else { "filler" }),
+                    )
+                })
+                .collect(),
+        )
+    };
+    for (last, q, expected, budget) in [
+        (
+            serde_json::json!({"x":format!("{} needle","a".repeat(600))}),
+            "needle",
+            "needle",
+            16000,
+        ),
+        (
+            serde_json::json!({"x":{"data":"needle"}}),
+            "needle",
+            "x.data: needle",
+            16000,
+        ),
+        (wide(129), "needle", "c128: needle", 16000),
+        (wide(33), "needle", "c032: needle", 512),
+        (
+            serde_json::json!({"x":"UV_PYTHON"}),
+            "UV_PYTHON",
+            "UV_PYTHON",
+            512,
+        ),
+    ] {
+        let mut rows = vec![serde_json::json!({"x":"python"}); 200];
+        rows.push(last);
+        let doc = extract_structured_data(
+            &serde_json::to_string(&rows).unwrap(),
+            DataFormat::Json,
+            &ExtractOptions {
+                focus: Some(q.into()),
+                max_bytes: Some(budget),
+                ..Default::default()
+            },
+        );
+        assert!(
+            doc.content.contains(expected) && doc.content.len() <= budget,
+            "{}",
+            doc.content
+        );
     }
 }

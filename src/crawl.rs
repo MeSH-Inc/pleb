@@ -215,6 +215,8 @@ pub struct CrawlFailure {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CrawlResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_filter_hint: Option<String>,
     pub pages: Vec<CrawlPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_final_origin: Option<String>,
@@ -416,6 +418,7 @@ fn empty_crawl_result(
     start: Instant,
 ) -> CrawlResult {
     CrawlResult {
+        path_filter_hint: None,
         pages: Vec::new(),
         seed_final_origin: None,
         scope,
@@ -743,6 +746,11 @@ pub async fn crawl(
     };
 
     Ok(CrawlResult {
+        path_filter_hint: options
+            .path_filter
+            .as_deref()
+            .filter(|_| options.max_depth > 0 && urls_discovered == 1 && leaves.leaves.is_empty())
+            .and_then(|filter| path_filter_hint(&seed_final_url, filter)),
         pages,
         seed_final_origin: Some(origin),
         scope: options.scope,
@@ -1052,6 +1060,10 @@ pub fn format_crawl_output(result: &CrawlResult, host: &str) -> String {
     }
     out.push('\n');
 
+    if let Some(hint) = &result.path_filter_hint {
+        out.push_str(hint);
+        out.push('\n');
+    }
     const REPORT_LIMIT: usize = 100_000;
     const OMISSION_RESERVE: usize = 256;
     out.truncate(extract::floor_char_boundary(
@@ -1514,8 +1526,13 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         .as_deref()
         .filter(|_| discovered.is_empty())
         .and_then(|filter| path_filter_hint(&seed_base_url, filter));
+    if from_sitemap == 0 && stop_reason != TraversalStopReason::FrontierExhausted {
+        for url in discovered.iter().filter_map(|u| Url::parse(u).ok()) {
+            record_prefix(&mut prefixes, &url);
+        }
+    }
     Ok(MapResult {
-        prefix_counts: if stop_reason == TraversalStopReason::ResultLimitReached {
+        prefix_counts: if stop_reason != TraversalStopReason::FrontierExhausted {
             top_prefixes(prefixes)
         } else {
             Vec::new()
@@ -1598,6 +1615,12 @@ fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
     }
     let suggestion = format!("{path}{}", filter.trim_start_matches('/'));
     Some(format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})"))
+}
+
+fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url) {
+    let path = url.path();
+    let prefix = path[1..].find('/').map_or("/", |end| &path[..end + 2]);
+    *prefixes.entry(prefix.to_owned()).or_default() += 1;
 }
 
 fn top_prefixes(prefixes: HashMap<String, usize>) -> Vec<PrefixCount> {
@@ -1714,9 +1737,7 @@ impl SitemapDiscovery {
     fn record_page(&mut self, url: Url, norm: String, limit: usize) {
         // Count through the current XML, even after filling the output.
         if self.matches.insert(norm) {
-            let path = url.path();
-            let prefix = path[1..].find('/').map_or("/", |end| &path[..end + 2]);
-            *self.prefixes.entry(prefix.to_owned()).or_default() += 1;
+            record_prefix(&mut self.prefixes, &url);
             if self.page_urls.len() < limit {
                 self.page_urls.push(url.into());
             }

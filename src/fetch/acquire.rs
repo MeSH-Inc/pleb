@@ -129,7 +129,10 @@ async fn execute_acquisition_get(
         if let Some(evidence) = previous.take() {
             combine_evidence(&mut response.cache_evidence, &evidence);
         }
-        if let Err(refusal) = require_public_capture_evidence(&response.cache_evidence) {
+        if let Err(refusal) = require_public_capture_evidence(
+            &response.cache_evidence,
+            response.content_type.as_deref(),
+        ) {
             // Preserve active challenge verdicts from origins that also disable caching.
             reject_probe_challenge(&response)?;
             return Err(refusal.into());
@@ -3268,8 +3271,8 @@ pub(super) fn map_transport_error(
             reason: challenge.reason.clone(),
         };
     }
-    if let Some(refusal) = err.downcast_ref::<PublicCaptureDisallowedError>() {
-        return FetchError::InvalidInput(refusal.to_string());
+    if err.is::<PublicCaptureDisallowedError>() {
+        return FetchError::Transport(err);
     }
     map_backend_error(url, err, max_response_bytes, FetchError::CefUnavailable)
 }

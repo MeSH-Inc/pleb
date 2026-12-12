@@ -38,7 +38,14 @@ fn assert_refusal(actual: String, expected: &str) {
         || expected.contains("(no_store)")
         || expected.contains("(unsupported_vary)")
     {
-        assert!(hint.contains("pleb fetch --raw <url> | pleb evidence import"));
+        if expected.contains("(set_cookie)") && !hint.contains("<url>") {
+            assert!(
+                hint.contains("pleb fetch --raw 'http")
+                    && hint.contains("' | pleb evidence import ")
+            );
+        } else {
+            assert!(hint.contains("pleb fetch --raw <url> | pleb evidence import"));
+        }
         assert!(hint.contains("only if safe for MCP readers"));
     } else {
         assert!(hint.is_empty());
@@ -1421,6 +1428,11 @@ async fn localhost_capture_never_retries_disallowed_headers_after_a_short_body()
         .await
         .unwrap_err();
         assert_eq!(error.kind(), "invalid_input", "{error}");
+        assert!(error.to_string().contains(&format!(
+            "pleb fetch --raw '{}' | pleb evidence import audit -",
+            origin.url(&path)
+        )));
+        assert!(error.to_string().contains("--content-type 'text/html'"));
         assert_refusal(
             error.to_string(),
             "public capture refused (set_cookie): response set a cookie",
@@ -2476,10 +2488,15 @@ async fn localhost_mcp_capture_rechecks_collection_authority_at_commit() {
 
     let result = &capture.await.unwrap()["result"];
     assert_eq!(result["isError"], true, "{result}");
-    let payload: Value =
-        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    let payload = &result["structuredContent"];
     assert_eq!(payload["kind"], "evidence_access_denied");
-    assert_eq!(payload["exit_code"], 1);
+    assert!(payload.get("exit_code").is_none());
+    let text = result["content"][0]["text"].as_str().unwrap();
+    for key in ["kind", "error", "hint"] {
+        let value = payload[key].as_str().unwrap();
+        assert!(!value.is_empty() && text.contains(value), "{key}");
+    }
+    assert!(!text.starts_with('{'));
     assert_eq!(files(&state.join("evidence")), before);
     server.await.unwrap().unwrap();
 }
@@ -2722,4 +2739,111 @@ async fn evidence_capture_runs_with_live_daemon_and_skips_cronet_data_dir() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn offline_outline_continues_plain_preview_and_aligns_versioned_roots() {
+    let state = TempStateDir::new();
+    let path = state.path();
+    let sections = (0..60)
+        .map(|i| format!("## Topic {i}\n\nBody {i}.\n\n"))
+        .collect::<String>();
+    let input = write_input(
+        path,
+        "manual.md",
+        format!("# Python 3.12\n\nNotes.\n\n{sections}").as_bytes(),
+    );
+    let output = plain_command(path)
+        .args(["evidence", "import", "audit"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let preview = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        preview
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count(),
+        50
+    );
+    assert!(preview.contains("11 more units (run pleb evidence outline audit/"));
+    let reference = preview
+        .split("pleb evidence outline ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let page = success(evidence(
+        path,
+        &["outline", reference, "--offset", "50", "--limit", "2"],
+    ));
+    assert_eq!(page["units"].as_array().unwrap().len(), 2);
+    assert_eq!(page["units"][0]["locator"], "sec:50");
+    let updated = write_input(
+        path,
+        "updated.md",
+        format!("# Python 3.13\n\nNotes.\n\n{sections}").as_bytes(),
+    );
+    let next = success(import_file(path, "audit", &updated, &[]));
+    let diff = success(evidence(
+        path,
+        &[
+            "diff",
+            reference,
+            &format!("audit/{}", string(&next, "snapshot_id")),
+        ],
+    ));
+    assert_eq!(diff["changed_units"][0]["left"]["locator"], "sec:0");
+    assert!(
+        string(&diff["changed_units"][0], "line_diff").contains("-# Python 3.12\n+# Python 3.13")
+    );
+}
+
+#[test]
+fn offline_diff_shares_hunks_and_preserves_uncomputed_units() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |number, word: &str| {
+        let body = (0..100)
+            .map(|i| {
+                format!(
+                    "## Unit {i}\n\n{}\n\n",
+                    word.repeat(if i == 0 { 1000 } else { 30 })
+                )
+            })
+            .collect::<String>();
+        let text = format!("# Issue {number}\n\n{word}\n\n{body}");
+        let path = write_input(state, &format!("{number}.md"), text.as_bytes());
+        let receipt = success(import_file(state, "audit", &path, &[]));
+        format!("audit/{}", string(&receipt, "snapshot_id"))
+    };
+    let left = save(123, "alpha");
+    let right = save(987, "beta");
+    let result = success(evidence(
+        state,
+        &["diff", &left, &right, "--max-bytes", "256"],
+    ));
+    let units = result["changed_units"].as_array().unwrap();
+    assert_eq!(units.len(), 100);
+    for unit in &units[..2] {
+        assert!(string(unit, "line_diff").starts_with("@@ "));
+    }
+    assert!(
+        units
+            .iter()
+            .map(|u| string(u, "line_diff").len())
+            .sum::<usize>()
+            <= 256
+    );
+    assert_eq!(units[99]["line_diff_skipped"], "output_bytes");
+    assert_eq!(units[99]["line_diff_truncated"], true);
+    assert!(units[99]["line_diff_total_bytes"].is_null());
+    assert_eq!(result["removed_units"][0]["heading"], "Issue 123");
+    assert_eq!(result["added_units"][0]["heading"], "Issue 987");
+
+    let bad = error(evidence(state, &["outline", "bad"]), 1, "invalid_input");
+    assert!(string(&bad, "error").contains("outline expects collection/snapshot_id"));
+    assert!(!string(&bad, "error").contains("diff operand"));
 }

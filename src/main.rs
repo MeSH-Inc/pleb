@@ -788,6 +788,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     stage,
                     output,
                     concurrency,
+                    max_entries,
                     jsonl,
                     storage:
                         StorageStateArguments {
@@ -807,6 +808,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } = arguments
                 .validate(&validation)
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+            opts.extract.max_entries = max_entries.map(|n| n.as_usize());
             opts.referer = referer;
             let respect_robots = opts.respect_robots;
             let render = opts.render;
@@ -1092,10 +1094,39 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
 
             let concurrency = concurrency.as_usize();
-            if !json && !jsonl && opts.extract.scope != pleb::extract::ExtractionScope::Full {
-                // Leave space for headers in a typical 40 KiB plain-text batch.
-                let share = (36 * 1024 / target_urls.len().max(1)).clamp(1, 16_000);
-                opts.extract.max_bytes.get_or_insert(share);
+            let default_budget = opts.extract.max_bytes.is_none()
+                && (jsonl || !json)
+                && opts.extract.scope != pleb::extract::ExtractionScope::Full;
+            let mut count = Some(target_urls.len());
+            let mut stdin_requests = None;
+            if stream_stdin {
+                let mut streaming = opts.clone();
+                if default_budget {
+                    streaming.extract.max_bytes = Some(BATCH_BYTES / 4 - 512);
+                }
+                let source = fetch::batch_stdin_requests(streaming, metadata_only)
+                    .map_err(|e| CliError::runtime("io_error", e))?;
+                let (source, size) = if default_budget {
+                    match source.preview_stdin().await {
+                        Ok(result) => result,
+                        Err(e) => return batch_jsonl_io_error(e),
+                    }
+                } else {
+                    (source, None)
+                };
+                stdin_requests = Some(source);
+                count = size;
+            }
+            let capped = default_budget && count.is_none_or(|n| n > 1);
+            let share = BATCH_BYTES / count.unwrap_or(4).max(1);
+            if capped {
+                opts.extract.max_bytes =
+                    Some(share.saturating_sub(if jsonl { 512 } else { 160 }).max(1));
+            }
+            if let Some(fetch::BatchRequestSource::List(items)) = &mut stdin_requests {
+                for item in items.as_mut_slice() {
+                    item.fetch.extract.max_bytes = opts.extract.max_bytes;
+                }
             }
             let (format, scope) = (opts.extract.format, opts.extract.scope);
             let batch_opts = BatchFetchOptions {
@@ -1110,14 +1141,50 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     Ok(stdout) => stdout,
                     Err(error) => return batch_jsonl_io_error(error),
                 };
-                let completed = |_, item: &BatchItemResult| write_batch_jsonl(&mut stdout, item);
-                let requests = if stream_stdin {
-                    fetch::batch_stdin_requests(batch_opts.fetch, metadata_only)
-                        .map_err(|error| CliError::runtime("io_error", error))?
-                } else {
-                    fetch::BatchRequestSource::from_requests(batch_opts.requests(target_urls))
+                let mut remaining = BATCH_BYTES;
+                let mut emitted = 0usize;
+                let mut exhausted = false;
+                let completed = |index, item: &BatchItemResult, outstanding: usize| {
+                    if !capped {
+                        return write_batch_jsonl(&mut stdout, item);
+                    }
+                    // Reserve a worst-case compact record for queued and in-flight
+                    // requests, and at least the first 128 arrivals on open pipes.
+                    const FRAME: usize = 64;
+                    if exhausted {
+                        return Ok(());
+                    }
+                    let limit = if count.is_none() {
+                        let reserve = outstanding
+                            .max(127usize.saturating_sub(emitted))
+                            .min(remaining.saturating_sub(FRAME) / FRAME);
+                        let spare = remaining.saturating_sub((reserve + 1) * FRAME);
+                        FRAME + spare / (outstanding + 1).max(4)
+                    } else {
+                        share.max(FRAME)
+                    };
+                    let record = bounded_jsonl(
+                        index,
+                        item,
+                        limit.min(remaining),
+                        format == OutputFormat::Markdown,
+                    )?;
+                    if record.is_empty() {
+                        exhausted = true;
+                        eprintln!("warning: 32 KiB JSONL budget exhausted after {emitted} records. Remaining results suppressed. Pass --max-bytes for per-URL limits.");
+                        return Ok(());
+                    }
+                    emitted += 1;
+                    remaining -= record.len();
+                    stdout.write_all(&record)?;
+                    stdout.flush()
                 };
-                let result = fetch::fetch_batch_stream(ctx, requests, concurrency, completed).await;
+                let requests = stdin_requests.unwrap_or_else(|| {
+                    fetch::BatchRequestSource::from_requests(batch_opts.requests(target_urls))
+                });
+                let result =
+                    fetch::fetch_batch_stream_with_pending(ctx, requests, concurrency, completed)
+                        .await;
                 return match result {
                     Ok(summary) if summary.total == 0 => {
                         Err(CliError::invalid_input("no URLs provided on stdin"))
@@ -1152,21 +1219,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     eprintln!("warning [{}]: {}", warn_url, warning);
                                 }
                             }
-                            if printed_any {
-                                println!();
-                            }
-                            let mut body = format!(
-                                "> Status: {} | Strategy: {} | Bytes: {} | Cached: {}",
-                                s.status_code, s.strategy, s.content_bytes, s.cached
-                            );
-                            if let Some(offset) = s.next_offset {
-                                use std::fmt::Write as _;
-                                write!(body, " | Next-Offset: {offset}").unwrap();
-                            }
-                            if s.truncated {
-                                body.push_str(" | Truncated: true");
-                            }
-                            if let Some(cue) = pleb::extract::format_ui_gates_cue_with_details(
+                            let cue = pleb::extract::format_ui_gates_cue_with_details(
                                 &s.ui_gates,
                                 InDomRescue::for_document(
                                     format,
@@ -1175,22 +1228,61 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 ),
                                 Surface::CliFetch,
                                 !batch_is_authenticated,
-                            ) {
-                                body.push_str(" | ");
-                                body.push_str(&cue);
-                            }
-                            body.push_str("\n\n");
-                            body.push_str(s.content.as_deref().unwrap_or(""));
-                            print!(
-                                "{}",
+                            );
+                            let render = |row: &fetch::BatchItemSuccess| {
+                                let mut body = format!(
+                                    "> Status: {} | Strategy: {} | Bytes: {} | Cached: {}",
+                                    row.status_code, row.strategy, row.content_bytes, row.cached
+                                );
+                                if let Some(offset) = row.next_offset {
+                                    use std::fmt::Write as _;
+                                    write!(body, " | Next-Offset: {offset}").unwrap();
+                                }
+                                if row.truncated {
+                                    body.push_str(" | Truncated: true");
+                                }
+                                if let Some(cue) = &cue {
+                                    body.push_str(" | ");
+                                    body.push_str(cue);
+                                }
+                                body.push_str("\n\n");
+                                body.push_str(row.content.as_deref().unwrap_or(""));
                                 format_page_section(
                                     i + 1,
                                     total,
-                                    s.title.as_deref(),
-                                    &s.final_url,
+                                    row.title.as_deref(),
+                                    &row.final_url,
                                     &body,
                                 )
-                            );
+                            };
+                            let mut page = render(s);
+                            let budget = share.saturating_sub(usize::from(printed_any));
+                            if capped && page.len() > budget {
+                                let mut short = s.clone();
+                                let framing = page.len().saturating_sub(s.content_bytes)
+                                    + " | Truncated: true".len();
+                                short.limit_content(
+                                    budget.saturating_sub(framing),
+                                    format == OutputFormat::Markdown,
+                                );
+                                page = render(&short);
+                                if page.len() > budget {
+                                    page = format!(
+                                        "[{}/{}] [... truncated; fetch this URL separately]\n",
+                                        i + 1,
+                                        total
+                                    );
+                                }
+                                if page.len() > budget {
+                                    return Err(CliError::invalid_input(
+                                        "32 KiB batch budget exhausted; pass --max-bytes per URL",
+                                    ));
+                                }
+                            }
+                            if printed_any {
+                                println!();
+                            }
+                            print!("{page}");
                             printed_any = true;
                         }
                         BatchItemResult::Failure(f) => {
@@ -1212,15 +1304,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     input,
                     output,
                     max_input_bytes,
+                    max_entries,
                 },
             arguments,
         } => {
-            let plan = arguments
+            let mut plan = arguments
                 .validate()
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
             if plan.metadata_only && !json {
                 return Err(CliError::invalid_input("--metadata-only requires --json"));
             }
+            plan.options.max_entries = max_entries.map(|n| n.as_usize());
             let max_input_bytes = max_input_bytes.as_usize();
             let parsed_url = plan.base_url();
             // One byte past the limit detects oversized input.
@@ -2659,6 +2753,70 @@ fn batch_jsonl_stdout() -> std::io::Result<impl Write> {
     Ok(std::io::stdout())
 }
 
+const BATCH_BYTES: usize = 32 * 1024;
+
+// Budget the encoded record, including escaping, optional metadata and LF.
+fn bounded_jsonl(
+    index: usize,
+    item: &BatchItemResult,
+    limit: usize,
+    markdown: bool,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(item)?;
+    if bytes.len() >= limit {
+        if let BatchItemResult::Success(original) = item {
+            let mut row = original.clone();
+            // Measure the real serialized size. Reproject from the original
+            // prefix so every probe has a balanced fence and accurate metadata.
+            let mut low = 0;
+            let mut high = row.content_bytes;
+            if original.content.is_some() {
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    row.content.clone_from(&original.content);
+                    row.sections.clone_from(&original.sections);
+                    row.limit_content(mid, markdown);
+                    let candidate = serde_json::to_vec(&row)?;
+                    if candidate.len() < limit {
+                        bytes = candidate;
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+            }
+        }
+        if bytes.len() >= limit {
+            let (url, kind) = match item {
+                BatchItemResult::Success(s) => (&s.url, None),
+                BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
+            };
+            let mut omission = serde_json::json!({"index":index,"omitted":true});
+            if let Some(kind) = kind {
+                omission["kind"] = serde_json::json!(kind);
+            }
+            bytes = serde_json::to_vec(&omission)?;
+            omission["ok"] = serde_json::json!(kind.is_none());
+            omission["truncated"] = serde_json::json!(true);
+            for include_url in [false, true] {
+                if include_url {
+                    omission["url"] = serde_json::json!(url);
+                }
+                let candidate = serde_json::to_vec(&omission)?;
+                if candidate.len() >= limit {
+                    break;
+                }
+                bytes = candidate;
+            }
+        }
+    }
+    bytes.push(b'\n');
+    if bytes.len() > limit {
+        bytes.clear();
+    }
+    Ok(bytes)
+}
+
 fn write_batch_jsonl(mut stdout: impl Write, item: &BatchItemResult) -> std::io::Result<()> {
     serde_json::to_writer(&mut stdout, item)?;
     stdout.write_all(b"\n")?;
@@ -2793,6 +2951,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_jsonl_charges_escaped_content_and_metadata() {
+        let content = "\\\"\n猫\0".repeat(3000);
+        let row = BatchItemResult::Success(Box::new(fetch::BatchItemSuccess {
+            url: "https://example.org/".into(),
+            final_url: "https://example.org/".into(),
+            representation_url: None,
+            ok: true,
+            status_code: 200,
+            content_type: None,
+            title: None,
+            author: None,
+            published_date: None,
+            strategy: "cronet".into(),
+            content_outcome: fetch::ContentOutcome::Complete,
+            acquired_sha256: "0".repeat(64),
+            escalated: false,
+            cached: true,
+            truncated: false,
+            next_offset: None,
+            feed_ends: None,
+            slice_origin: Default::default(),
+            timing_ms: 0,
+            content_bytes: content.len(),
+            warning: None,
+            content: Some(content),
+            resources: vec![],
+            sections: vec![],
+            tools: vec![],
+            ui_gates: vec![],
+        }));
+        let record = bounded_jsonl(0, &row, BATCH_BYTES / 4, true).unwrap();
+        assert!(4 * record.len() <= BATCH_BYTES);
+        let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(value["truncated"], true);
+        assert_eq!(
+            value["content_bytes"],
+            value["content"].as_str().unwrap().len()
+        );
+        let BatchItemResult::Success(mut feed) = row else {
+            unreachable!()
+        };
+        let first = "## First\n\ncomplete";
+        let content = format!("{first}\n\n## Second\n\n{}", "\"".repeat(600));
+        feed.content_bytes = content.len();
+        feed.feed_ends = Some(vec![first.len(), content.len()]);
+        feed.content = Some(content);
+        let bytes = bounded_jsonl(1, &BatchItemResult::Success(feed), 1024, true).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["content"], first);
+    }
+
+    #[test]
+    fn compact_error_preserves_index_and_kind() {
+        let row = BatchItemResult::Failure(fetch::BatchItemFailure {
+            url: "x".repeat(500),
+            ok: false,
+            error: "failed".into(),
+            kind: "unsupported_content_type".into(),
+            block_reason: None,
+            exit_code: 1,
+        });
+        let bytes = bounded_jsonl(511, &row, 64, true).unwrap();
+        assert!(bytes.len() <= 64);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"index":511,"omitted":true,"kind":"unsupported_content_type"})
+        );
+    }
+
+    #[test]
     fn batch_challenge_includes_retry_guidance() {
         let reason = Some(pleb::policy::BlockReason::BotChallenge);
         assert_eq!(
@@ -2844,6 +3073,7 @@ mod tests {
             truncated: false,
             next_offset: None,
             slice_origin: Default::default(),
+            feed_ends: None,
             pre_slice_sections: None,
             timing_ms: 0,
             warning: None,

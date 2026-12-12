@@ -1945,7 +1945,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
 }
 
 #[tokio::test]
-async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
+async fn mcp_structured_negotiation_is_session_scoped() {
     let state_dir = TempStateDir::new();
     let ctx = Arc::new(
         RuntimeContext::new(RuntimeConfig {
@@ -1998,11 +1998,14 @@ async fn mcp_structured_negotiation_is_session_scoped_and_success_only() {
             let result = &response["result"];
             assert_eq!(result["isError"], error, "{response}");
             let metadata = result.get("structuredContent");
-            assert_eq!(metadata.is_some(), expected == Some("2025-06-18") && !error);
+            assert_eq!(metadata.is_some(), expected == Some("2025-06-18"));
             if let Some(metadata) = metadata {
                 let text = result["content"][0]["text"].as_str().unwrap();
-                if name == "pleb_status" {
-                    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *metadata);
+                if error {
+                    assert!(metadata["hint"].is_string() && metadata.get("exit_code").is_none());
+                } else if name == "pleb_status" {
+                    assert_eq!(text.lines().count(), 1);
+                    assert!(metadata["cronet_enabled"].is_boolean());
                 } else {
                     let (_, body) = text.split_once("\n\n").unwrap();
                     assert_eq!(body, "# Manual");
@@ -2071,19 +2074,17 @@ impl EvidenceSession {
         result
     }
 
-    async fn error(&mut self, arguments: Value, kind: &str, exit_code: i32) -> Value {
+    async fn error(&mut self, arguments: Value, kind: &str, _exit_code: i32) -> Value {
         let result = self.call(arguments).await;
         assert_eq!(result["isError"], true, "{result}");
-        assert!(result.get("structuredContent").is_none());
-        let payload: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let payload = result["structuredContent"].clone();
         assert_eq!(payload["kind"], kind, "{payload}");
-        assert_eq!(payload["exit_code"], exit_code, "{payload}");
+        assert!(payload["hint"].is_string() && payload.get("exit_code").is_none());
         assert!(payload["error"].is_string());
         assert!(payload.as_object().unwrap().keys().all(|key| [
             "error",
             "kind",
-            "exit_code",
+            "hint",
             "block_reason"
         ]
         .contains(&key.as_str())));
@@ -2179,9 +2180,20 @@ async fn evidence_mcp_enforces_collection_access_and_passage_pagination_offline(
     );
     assert!(!result.to_string().contains("hidden"));
 
+    let page=session.output(json!({"action":"outline","collection":"reader","snapshot_id":reader.snapshot_id,"offset":2,"limit":2})).await;
+    assert_eq!(
+        page["structuredContent"]["units"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(page["structuredContent"]["units"][0]["locator"], "sec:2");
+    assert!(page["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("#sec:2"));
     let local_url = "http://127.0.0.1:1/public";
     for arguments in [
         json!({"action": "list", "collection": "hidden"}),
+        json!({"action":"outline","collection":"hidden","snapshot_id":hidden.snapshot_id}),
         json!({"action": "read", "citation": hidden.citation}),
         json!({"action": "search", "collection": "hidden", "query": "latency"}),
         json!({"action": "diff", "left": hidden.citation, "right": reader.citation}),

@@ -15,7 +15,34 @@ use crate::extract::floor_char_boundary;
 use crate::fetch::{self, ContentOutcome};
 
 const DEFAULT_DIFF_BYTES: usize = 16 * 1024;
-const MAX_DIFF_LINES: usize = 256;
+const MAX_DIFF_LINES: usize = 65_536;
+const MAX_DIFF_WORK: usize = 4_000_000;
+
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLimit {
+    Lines,
+    EditWork,
+    OutputBytes,
+}
+
+struct LineDiff {
+    text: String,
+    total: Option<usize>,
+    limit: Option<DiffLimit>,
+}
+impl LineDiff {
+    fn skipped(limit: DiffLimit) -> Self {
+        Self {
+            text: String::new(),
+            total: None,
+            limit: Some(limit),
+        }
+    }
+    fn truncated(&self) -> bool {
+        self.total != Some(self.text.len())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffReference {
@@ -143,7 +170,9 @@ pub enum DiffDetails {
         right_slice_sha256: String,
         line_diff: String,
         line_diff_truncated: bool,
-        /// Unknown when the comparison stopped at the line limit.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line_diff_skipped: Option<DiffLimit>,
+        /// Unknown when the comparison was skipped.
         line_diff_total_bytes: Option<usize>,
         line_diff_window_bytes: usize,
     },
@@ -163,7 +192,9 @@ pub struct ChangedUnit {
     pub right: PassageUnitSummary,
     pub line_diff: String,
     pub line_diff_truncated: bool,
-    /// Unknown when the comparison stopped at the line limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_diff_skipped: Option<DiffLimit>,
+    /// Unknown when the comparison was skipped.
     pub line_diff_total_bytes: Option<usize>,
     pub line_diff_window_bytes: usize,
 }
@@ -218,8 +249,7 @@ pub(crate) async fn diff_evidence_with_access(
         let (right_slice, right_citation) = resolve_slice(&right, &right_handle)?;
         let left_slice_sha256 = fetch::sha256_hex(left_slice.as_bytes());
         let right_slice_sha256 = fetch::sha256_hex(right_slice.as_bytes());
-        let (line_diff, line_diff_truncated, line_diff_window_bytes, line_diff_total_bytes) =
-            render_line_diff(left_slice, right_slice, &mut budget);
+        let rendered = render_line_diff(left_slice, right_slice, budget, &mut { MAX_DIFF_WORK });
         (
             left_citation,
             right_citation,
@@ -227,10 +257,11 @@ pub(crate) async fn diff_evidence_with_access(
             DiffDetails::Passage {
                 left_slice_sha256,
                 right_slice_sha256,
-                line_diff,
-                line_diff_truncated,
-                line_diff_window_bytes,
-                line_diff_total_bytes,
+                line_diff_truncated: rendered.truncated(),
+                line_diff_skipped: rendered.limit,
+                line_diff_total_bytes: rendered.total,
+                line_diff_window_bytes: rendered.total.unwrap_or_default(),
+                line_diff: rendered.text,
             },
         )
     } else {
@@ -690,9 +721,49 @@ fn secondary_path(unit: &PassageUnit, single_root: bool) -> Option<Vec<String>> 
                     label = rest.trim_start();
                 }
             }
+            if single_root && unit.locator == "sec:0" && unit.heading_path.len() == 1 {
+                // Only fold numeric components of a unique H1, never child headings.
+                let words = label
+                    .split(|c: char| !c.is_alphabetic())
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                if words.len() >= 4
+                    && !matches!(
+                        words.as_str(),
+                        "chapter" | "section" | "part" | "version" | "rfc"
+                    )
+                {
+                    return Some(words);
+                }
+            }
             (!label.is_empty()).then(|| label.to_lowercase())
         })
         .collect()
+}
+
+// Bare numbers can just as easily be issue IDs. Only trust explicit
+// version syntax or a nonempty common body for changed root titles.
+fn related_roots(a: &str, b: &str) -> bool {
+    fn split(s: &str) -> (&str, &str) {
+        s.split_once('\n').unwrap_or((s, ""))
+    }
+    let (ha, ba) = split(a);
+    let (hb, bb) = split(b);
+    let version = |heading: &str| {
+        heading.split_whitespace().any(|token| {
+            let token = token.trim_matches(['(', ')', ',']);
+            let value = token.strip_prefix(['v', 'V']).unwrap_or(token);
+            (value.len() != token.len() || value.contains('.'))
+                && value
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    ha.eq_ignore_ascii_case(hb)
+        || (version(ha) && version(hb))
+        || (!ba.trim().is_empty() && ba.trim() == bb.trim())
 }
 
 fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize) -> DiffDetails {
@@ -796,10 +867,20 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
             }
         }
     }
-    for ((_, path), (mut a, mut b)) in secondary {
+    for ((root, path), (mut a, mut b)) in secondary {
         a.sort_by_key(|unit| unit.byte_start);
         b.sort_by_key(|unit| unit.byte_start);
         match (a.as_slice(), b.as_slice()) {
+            ([l], [r])
+                if root
+                    && !related_roots(
+                        &left_projection[l.byte_start..l.byte_end],
+                        &right_projection[r.byte_start..r.byte_end],
+                    ) =>
+            {
+                removed_units.push(left_summary(l));
+                added_units.push(right_summary(r));
+            }
             ([left], [right]) => changes.push((*left, *right)),
             ([], _) => added_units.extend(b.into_iter().map(right_summary)),
             (_, []) => removed_units.extend(a.into_iter().map(left_summary)),
@@ -815,25 +896,34 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
     added_units.sort_by_key(|unit| unit.byte_start);
     removed_units.sort_by_key(|unit| unit.byte_start);
     ambiguous_units.sort_by_key(|group| (group.right[0].byte_start, group.left[0].byte_start));
+    changes.retain(|(a, b)| {
+        let same = a.unit_sha256 == b.unit_sha256;
+        unchanged_unit_count += usize::from(same);
+        !same
+    });
+    let mut work = MAX_DIFF_WORK;
+    let mut remaining = changes.len();
     for (a, b) in changes {
-        if a.unit_sha256 == b.unit_sha256 {
-            unchanged_unit_count += 1;
-            continue;
-        }
-        let (line_diff, line_diff_truncated, line_diff_window_bytes, line_diff_total_bytes) =
-            render_line_diff(
-                &left_projection[a.byte_start..a.byte_end],
-                &right_projection[b.byte_start..b.byte_end],
-                budget,
-            );
+        // Unused shares spill forward. Avoid dividing tiny budgets into
+        // fragments too short to contain even a hunk header.
+        let share = (*budget / remaining).max(64).min(*budget);
+        remaining -= 1;
+        let rendered = render_line_diff(
+            &left_projection[a.byte_start..a.byte_end],
+            &right_projection[b.byte_start..b.byte_end],
+            share,
+            &mut work,
+        );
+        *budget -= rendered.text.len();
         changed_units.push(ChangedUnit {
             alignment_key: b.alignment_key.clone(),
             left: left_summary(a),
             right: right_summary(b),
-            line_diff,
-            line_diff_truncated,
-            line_diff_window_bytes,
-            line_diff_total_bytes,
+            line_diff_truncated: rendered.truncated(),
+            line_diff_skipped: rendered.limit,
+            line_diff_total_bytes: rendered.total,
+            line_diff_window_bytes: rendered.total.unwrap_or_default(),
+            line_diff: rendered.text,
         });
     }
     DiffDetails::Snapshot {
@@ -845,87 +935,175 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
     }
 }
 
-// Limit the LCS matrix independently of the output budget. Skip identical leading
-// lines before taking the first differing window so late changes remain visible.
-fn render_line_diff(
-    left: &str,
-    right: &str,
-    budget: &mut usize,
-) -> (String, bool, usize, Option<usize>) {
-    if left == right {
-        return (String::new(), false, 0, Some(0));
+// Myers shortest edit path. Save only the reachable diagonals at each
+// distance. Bound adversarial inputs independently of the output byte limit.
+fn edits(a: &[usize], b: &[usize], work: &mut usize) -> Option<Vec<char>> {
+    if a.is_empty() || b.is_empty() || {
+        let ids: HashSet<_> = a.iter().collect();
+        b.iter().all(|id| !ids.contains(id))
+    } {
+        return Some(
+            std::iter::repeat_n('-', a.len())
+                .chain(std::iter::repeat_n('+', b.len()))
+                .collect(),
+        );
     }
-    let mut left_lines = left.split_inclusive('\n').peekable();
-    let mut right_lines = right.split_inclusive('\n').peekable();
-    while left_lines.peek().is_some() && left_lines.peek() == right_lines.peek() {
-        left_lines.next();
-        right_lines.next();
-    }
-    let left: Vec<_> = left_lines.by_ref().take(MAX_DIFF_LINES).collect();
-    let right: Vec<_> = right_lines.by_ref().take(MAX_DIFF_LINES).collect();
-    let incomplete = left_lines.next().is_some() || right_lines.next().is_some();
-    // Intern lines once so the bounded matrix also bounds the comparison work
-    // when inputs contain unusually long lines.
-    let mut identifiers = HashMap::new();
-    let mut identify = |line| {
-        let next = identifiers.len();
-        *identifiers.entry(line).or_insert(next)
-    };
-    let left_ids: Vec<_> = left.iter().copied().map(&mut identify).collect();
-    let right_ids: Vec<_> = right.iter().copied().map(identify).collect();
-    let width = right.len() + 1;
-    let mut lengths = vec![0u16; (left.len() + 1) * width];
-    for row in (0..left.len()).rev() {
-        for column in (0..right.len()).rev() {
-            let position = row * width + column;
-            lengths[position] = if left_ids[row] == right_ids[column] {
-                1 + lengths[position + width + 1]
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+    // j counts deletions. d-j counts insertions.
+    let insertion = |prev: &[usize], j: usize| j == 0 || (j < prev.len() && prev[j - 1] < prev[j]);
+    for d in 0..=(a.len() + b.len()).min(1536) {
+        let mut row = Vec::with_capacity(d + 1);
+        for j in 0..=d {
+            *work = work.checked_sub(1)?;
+            let mut x = if d == 0 {
+                0
             } else {
-                lengths[position + 1].max(lengths[position + width])
+                let prev = &trace[d - 1];
+                if insertion(prev, j) {
+                    prev[j]
+                } else {
+                    prev[j - 1] + 1
+                }
             };
+            let mut y = x + d - 2 * j;
+            while x < a.len() && y < b.len() {
+                *work = work.checked_sub(1)?;
+                if a[x] != b[y] {
+                    break;
+                }
+                x += 1;
+                y += 1;
+            }
+            row.push(x);
+            if x == a.len() && y == b.len() {
+                let mut path = Vec::new();
+                let mut k = j;
+                for prev in trace.iter().rev() {
+                    let insert = insertion(prev, k);
+                    k -= usize::from(!insert);
+                    let px = prev[k];
+                    path.extend(std::iter::repeat_n(' ', x - px - usize::from(!insert)));
+                    path.push(if insert { '+' } else { '-' });
+                    x = px;
+                }
+                path.extend(std::iter::repeat_n(' ', x));
+                path.reverse();
+                return Some(path);
+            }
         }
+        trace.push(row);
     }
+    None
+}
 
+fn render_line_diff(left: &str, right: &str, mut budget: usize, work: &mut usize) -> LineDiff {
+    if budget == 0 {
+        return LineDiff::skipped(DiffLimit::OutputBytes);
+    }
+    if *work == 0 {
+        return LineDiff::skipped(DiffLimit::EditWork);
+    }
+    if left == right {
+        return LineDiff {
+            text: String::new(),
+            total: Some(0),
+            limit: None,
+        };
+    }
+    let lines = |text: &str| text.split_inclusive('\n').take(MAX_DIFF_LINES + 1).count();
+    if lines(left) > MAX_DIFF_LINES || lines(right) > MAX_DIFF_LINES {
+        return LineDiff::skipped(DiffLimit::Lines);
+    }
+    let a: Vec<_> = left.split_inclusive('\n').collect();
+    let b: Vec<_> = right.split_inclusive('\n').collect();
+    // Charge for the linear scans as well as diagonals and snake advances.
+    *work = work.saturating_sub(a.len() + b.len());
+    if *work == 0 {
+        return LineDiff::skipped(DiffLimit::EditWork);
+    }
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mut ids = HashMap::new();
+    let mut identify = |line| {
+        let id = ids.len();
+        *ids.entry(line).or_insert(id)
+    };
+    let x: Vec<_> = a[prefix..a.len() - suffix]
+        .iter()
+        .copied()
+        .map(&mut identify)
+        .collect();
+    let y: Vec<_> = b[prefix..b.len() - suffix]
+        .iter()
+        .copied()
+        .map(identify)
+        .collect();
+    let Some(mut path) = edits(&x, &y, work) else {
+        return LineDiff::skipped(DiffLimit::EditWork);
+    };
+    let lead = prefix.min(3);
+    path.extend(std::iter::repeat_n(' ', suffix.min(3)));
     let mut diff = String::new();
     let mut total = 0;
-    let (mut row, mut column) = (0, 0);
-    while row < left.len() || column < right.len() {
-        let (prefix, line) = match (left.get(row), right.get(column)) {
-            (Some(a), Some(b)) if a == b => {
-                row += 1;
-                column += 1;
-                (' ', a)
-            }
-            (Some(a), _)
-                if column == right.len()
-                    || lengths[(row + 1) * width + column] >= lengths[row * width + column + 1] =>
-            {
-                row += 1;
-                ('-', a)
-            }
-            (_, Some(b)) => {
-                column += 1;
-                ('+', b)
-            }
-            _ => unreachable!("a line remains"),
-        };
-        total += 1 + line.len() + usize::from(!line.ends_with('\n'));
-        if *budget > 0 {
-            diff.push(prefix);
-            *budget -= 1;
-            let delivered = floor_char_boundary(line, *budget);
-            diff.push_str(&line[..delivered]);
-            *budget -= delivered;
-            if delivered < line.len() {
-                *budget = 0;
-            } else if !line.ends_with('\n') && *budget > 0 {
-                diff.push('\n');
-                *budget -= 1;
+    let mut emit = |text: &str| {
+        total += text.len();
+        let cut = floor_char_boundary(text, budget);
+        diff.push_str(&text[..cut]);
+        budget = if cut == text.len() { budget - cut } else { 0 };
+    };
+    let mut old = prefix - lead;
+    let mut new = old;
+    let mut hunks: Vec<std::ops::Range<usize>> = Vec::new();
+    let path: Vec<_> = std::iter::repeat_n(' ', lead).chain(path).collect();
+    for (i, &op) in path.iter().enumerate() {
+        if op == ' ' {
+            continue;
+        }
+        let range = i.saturating_sub(3)..(i + 4).min(path.len());
+        if let Some(last) = hunks.last_mut().filter(|last| last.end >= range.start) {
+            last.end = range.end;
+        } else {
+            hunks.push(range);
+        }
+    }
+    let mut through = 0;
+    for range in hunks {
+        old += range.start - through;
+        new += range.start - through;
+        through = range.end;
+        let ops = &path[range];
+        let removed = ops.iter().filter(|&&op| op != '+').count();
+        let added = ops.iter().filter(|&&op| op != '-').count();
+        emit(&format!(
+            "@@ -{},{removed} +{},{added} @@\n",
+            old + usize::from(removed > 0),
+            new + usize::from(added > 0)
+        ));
+        for &op in ops {
+            let line = if op == '+' { b[new] } else { a[old] };
+            old += usize::from(op != '+');
+            new += usize::from(op != '-');
+            emit(match op {
+                '+' => "+",
+                '-' => "-",
+                _ => " ",
+            });
+            emit(line);
+            if !line.ends_with('\n') {
+                emit("\n\\ No newline at end of file\n");
             }
         }
     }
-    let truncated = incomplete || diff.len() < total;
-    (diff, truncated, total, (!incomplete).then_some(total))
+    LineDiff {
+        text: diff,
+        total: Some(total),
+        limit: None,
+    }
 }
 
 #[test]
@@ -950,22 +1128,74 @@ fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
 
 #[test]
 fn diff_counts_normalized_bytes_even_when_budget_splits_unicode() {
-    let (text, truncated, window, total) = render_line_diff("a", "猫", &mut 5);
-    assert_eq!(text, "-a\n+");
-    assert!(truncated);
-    assert_eq!(window, "-a\n+猫\n".len());
-    assert_eq!(total, Some(window));
+    let header = "@@ -1,1 +1,1 @@\n";
+    let diff = render_line_diff("a\n", "猫\n", header.len() + 5, &mut { MAX_DIFF_WORK });
+    assert_eq!(diff.text, format!("{header}-a\n+"));
+    assert!(diff.truncated());
+    assert_eq!(diff.total, Some(header.len() + "-a\n+猫\n".len()));
 }
 
 #[test]
-fn comparison_limit_never_reports_window_as_total() {
-    for mut budget in [10, 10000] {
-        let limit = budget;
-        let (text, truncated, window, total) =
-            render_line_diff(&"a\n".repeat(300), &"b\n".repeat(300), &mut budget);
-        assert!(truncated);
-        assert_eq!(window, MAX_DIFF_LINES * 6);
-        assert_eq!(text.len(), limit.min(window));
-        assert_eq!(total, None);
+fn shared_diff_work_stops_even_with_many_small_units() {
+    let a = format!("{}middle\n{}", "a\n".repeat(400), "c\n".repeat(400));
+    let b = format!("{}middle\n{}", "b\n".repeat(400), "d\n".repeat(400));
+    let mut work = MAX_DIFF_WORK;
+    assert_eq!(
+        render_line_diff(&a, &b, 0, &mut work).limit,
+        Some(DiffLimit::OutputBytes)
+    );
+    assert_eq!(work, MAX_DIFF_WORK);
+    for _ in 0..4096 {
+        assert_eq!(
+            render_line_diff(&a, &b, 512, &mut work).limit,
+            Some(DiffLimit::EditWork)
+        );
     }
+    assert_eq!(work, 0);
+    assert_eq!(
+        render_line_diff("a", "a\n", 200, &mut { MAX_DIFF_WORK }).text,
+        "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a\n"
+    );
+    assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
+    assert!(related_roots(
+        "# PostgreSQL 15\nIntro",
+        "# PostgreSQL 17\nIntro"
+    ));
+}
+
+#[test]
+fn shifted_lines_do_not_create_deletions() {
+    let middle = (0..5000).map(|i| format!("{i}\n")).collect::<String>();
+    let diff = render_line_diff(&middle, &format!("insert\n{middle}tail\n"), 1024, &mut {
+        MAX_DIFF_WORK
+    });
+    assert!(!diff.truncated());
+    let diff = diff.text;
+    assert_eq!(
+        diff,
+        "@@ -1,3 +1,4 @@\n+insert\n 0\n 1\n 2\n@@ -4998,3 +4999,4 @@\n 4997\n 4998\n 4999\n+tail\n"
+    );
+    assert_eq!(
+        render_line_diff(&"\n".repeat(MAX_DIFF_LINES + 1), "", 100, &mut {
+            MAX_DIFF_WORK
+        })
+        .limit,
+        Some(DiffLimit::Lines)
+    );
+}
+
+#[test]
+fn versioned_root_keys_preserve_product_identity() {
+    let key = |title: &str| {
+        let units = index_projection(
+            &format!("# {title}\n\nIntro\n"),
+            &fetch::ProjectionUnitsHint::Markdown,
+        )
+        .unwrap();
+        secondary_path(&units[0], true).unwrap()
+    };
+    assert_eq!(key("Python 3.12"), key("Python 3.13"));
+    assert_eq!(key("PostgreSQL 15"), key("PostgreSQL 17"));
+    assert_ne!(key("RFC 7234"), key("RFC 9111"));
+    assert_ne!(key("Python 3.12"), key("PostgreSQL 15"));
 }

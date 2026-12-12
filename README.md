@@ -62,6 +62,10 @@ OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, r
 
 Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
 
+Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
+
+Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output.
+
 See [Command Reference](README-FULL.md#command-reference) for global flags, `pleb mcp`, `pleb hook claude-webfetch`, `pleb auth`, and batch formats.
 
 ## Local Evidence Snapshots and Citations
@@ -77,6 +81,7 @@ pleb evidence import audit './notes.md'
 pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob
 pleb evidence search audit 'example domain'
 pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
+pleb evidence outline audit/ev_0123456789abcdef --limit 10 --json
 pleb evidence list audit
 pleb evidence delete audit ev_0123456789abcdef
 ```
