@@ -89,6 +89,7 @@ pleb evidence search audit 'example domain'
 pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
 pleb evidence outline audit/ev_0123456789abcdef --limit 10 --json
 pleb evidence list audit
+pleb evidence verify audit
 pleb evidence delete audit ev_0123456789abcdef
 ```
 
@@ -98,11 +99,12 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Run `ple
 
 The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
 
-The full corpus evaluation covers `109` contracts (`102` on-disk fixtures and `7` inline scorecard cases). Sparse HTTP 200 cookie walls return `block_reason: "cookie_wall"` and exit code `2` without a browser retry. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+The full corpus evaluation covers `127` contracts (`120` on-disk fixtures and `7` inline scorecard cases). Sparse HTTP 200 cookie walls return `block_reason: "cookie_wall"` and exit code `2` without a browser retry. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 
 - **Agent reference**: [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (embedded in `pleb skill print`), [llms.txt](llms.txt), and [llms-full.txt](llms-full.txt)
+- **Stability, security, and upgrades**: [STABILITY.md](STABILITY.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [0.x to 1.0 Migration Guide](docs/32-migration-0x-to-1.0.md)
 - **Full human & integrator manual**: [README-FULL.md](README-FULL.md)
   - [Transport and Rendering](README-FULL.md#transport-and-rendering) — Cronet, CEF `v6-meta`, remote CDP/Kitesurf, Web Bot Auth, and `daemon.sock`
   - [Extraction and Source Negotiation](README-FULL.md#extraction-and-source-negotiation) — 5-stage cleanup, Markdown mirrors, RSS/Atom, transcripts, and YouTube

@@ -35,12 +35,9 @@ for archive in dist/pleb-v*.tar.gz; do
     cosign sign-blob --yes "$archive" --bundle "${archive}.bundle"
 done
 
-echo "--- :memo: Generating SPDX SBOM (when syft or cargo-cyclonedx is available)"
-if command -v syft >/dev/null 2>&1; then
-    syft "dir:${REPO_ROOT}" -o spdx-json=dist/pleb.sbom.json
-else
-    echo "Warning: syft not installed on release-publish queue; skipping SBOM generation until S16." >&2
-fi
+echo "--- :memo: Generating SPDX 2.3 SBOM"
+python3 scripts/generate-sbom.py --output dist/pleb.sbom.json
+cosign sign-blob --yes dist/pleb.sbom.json --bundle dist/pleb.sbom.json.bundle
 
 VERSION="$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml | head -n 1)"
 MAC_SHA="$(awk '{print $1}' "dist/pleb-v${VERSION}-aarch64-apple-darwin.tar.gz.sha256")"

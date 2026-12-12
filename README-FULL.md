@@ -95,7 +95,7 @@ Methodology notes:
 
 ### Prerequisites
 
-- Rust toolchain `1.89` or newer (`Cargo.toml` sets `rust-version = "1.89"`).
+- Rust toolchain `1.92` or newer (`Cargo.toml` sets `rust-version = "1.92"`).
 - C/Objective-C compiler (`clang` on macOS, `gcc` on Linux) when building with Cronet or the optional CEF renderer.
 
 ### Building and Installing `pleb`
@@ -106,7 +106,7 @@ Methodology notes:
   ```bash
   brew install MeSH-Inc/tap/pleb
   ```
-- **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` or `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz` (plus `.sha256`) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum, and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
+- **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` and Sigstore Cosign `.bundle`) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (and Cosign bundle), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
 From `crates.io` (pure-Rust `http1` with `rustls` TLS fallback):
 
@@ -198,8 +198,8 @@ Healthy local installations report `"version"`, `"cef_renderer": { "status": "re
 `Cargo.toml` sets pure-Rust `http1` (`rustls`) as the default feature set so `cargo install pleb` and offline package-manager sandboxes (such as Homebrew) build cleanly without external prebuilt binary downloads:
 
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
-- **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive on macOS with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` or on Linux with `bash scripts/package-release.sh --container --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on macOS or `bash scripts/test-release.sh --max-glibc 2.31 /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on Linux.
-- **Homebrew tap formula**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the verified prebuilt Chromium 154 Cronet archives directly on macOS `arm64` and Linux `x86_64` (keeping `libcronet.so` beside `pleb` in `libexec` on Linux) alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), and `THIRD_PARTY_NOTICES.md`, falling back to a pure-Rust source build only on platforms without a prebuilt archive or `--HEAD`.
+- **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive on macOS with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` or on Linux with `bash scripts/package-release.sh --container --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on macOS or `bash scripts/test-release.sh --max-glibc 2.34 /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on Linux (built in AlmaLinux 9, `glibc <= 2.34`).
+- **Homebrew tap formula**: [packaging/homebrew/pleb.rb](packaging/homebrew/pleb.rb) installs the verified prebuilt Chromium 154 Cronet archives directly on macOS `arm64`, Linux `x86_64`, and Linux `aarch64` (keeping `libcronet.so` beside `pleb` in `libexec` on Linux) alongside helper setup scripts (`pkgshare/scripts/`), CEF renderer sources (`pkgshare/cef/`), [skills/pleb/SKILL.md](skills/pleb/SKILL.md) (`pkgshare/skills/pleb`), and `THIRD_PARTY_NOTICES.md`, falling back to a pure-Rust source build only on platforms without a prebuilt archive or `--HEAD`.
 - **Verification**: Check crate packaging contents before publishing with `cargo package --list`.
 
 ---
@@ -306,7 +306,7 @@ Use `--render cef` to force local Chromium rendering, `--render cdp` to force re
 
 ### Pluggable CDP / Kitesurf Renderer (`--render cdp`, `--format axtree`)
 
-When `--cdp-url` (`PLEB_CDP_URL`) is configured (and `--proxy` is unset so WebSockets never bypass `--proxy`), `pleb` connects directly from the CLI process over `tokio-tungstenite` (`rustls` `ring` provider + native root CAs):
+When `--cdp-url` (`PLEB_CDP_URL`) is configured (and `--proxy` is unset so WebSockets never bypass `--proxy`), `pleb` connects directly from the CLI process over its owned RFC 6455 WebSocket client (`rustls` `ring` provider + native root CAs):
 
 - **Endpoint security**: Plaintext `ws://` is restricted to loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) and verified via post-TCP-connect `peer_addr().ip().is_loopback()` before WebSocket upgrade. Remote `wss://` endpoints reject local/private target URLs, sanitize non-`101` HTTP errors to status code only, redact query parameters (`?token=...`) in logs/`status`, and attach host-scoped `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers only when the `wss://` host matches `cdp-access-host`.
 - **Kitesurf fast mode & isolation**: Automatically appends `?layout=off` on `/devtools/browser` (or sends `Kitesurf.setLayoutMode({ mode: "off" })` on `/devtools/page/<id>`) unless `--format axtree` needs CSS visibility layout. Intercepts sub-navigations via `Fetch.enable` (`Fetch.requestPaused`) and navigation events against SSRF and CDP self-SSRF, captures `WebMCP.enable` imperative tools, polls `Kitesurf.getPageState` (`125ms` ticks, max `1s`, or `250ms` fallback), and closes owned targets cleanly (`Target.closeTarget`, `500ms` grace) without invoking `Browser.close`.
@@ -318,7 +318,7 @@ Run `pleb auth init-web-bot-auth --agent https://<your-domain>` to generate an E
 
 ### Unified Transport Daemon (`daemon.sock`)
 
-On Unix systems, `pleb` automatically starts a background transport daemon bound to `<state_dir>/daemon.sock` (protocol version `5`, locked via `daemon.lock`, logging to `daemon.log`). The daemon:
+On Unix systems, `pleb` automatically starts a background transport daemon bound to `<state_dir>/daemon.sock` (`0o600`, protocol version `6`, mutual `peer_cred` UID checks, `O_NOFOLLOW` symlink refusal on `daemon.lock` and `daemon.log`, 64-connection concurrency cap, and `4 MiB` log rotation). The daemon:
 
 - Reuses Cronet engines and warm CEF renderer processes across invocations.
 - Partitions persistent storage (`data/` and `cef-cache/`) by proxy configuration (`direct` or `proxy-<hash>`).

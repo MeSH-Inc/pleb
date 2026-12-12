@@ -374,4 +374,78 @@ fn binary_only_library_boundary_is_preserved() {
             "{doc} still contains stale reqwest reference"
         );
     }
+
+    // S16 standing doc-truth & supply-chain gates.
+    let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let msrv = cargo_toml
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("rust-version = \"")?;
+            rest.strip_suffix('"')
+        })
+        .expect("Cargo.toml must declare rust-version");
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let readme_full = std::fs::read_to_string(root.join("README-FULL.md")).unwrap();
+    assert!(
+        readme_full.contains(&format!("rust-version = \"{msrv}\"")),
+        "README-FULL.md must match Cargo.toml rust-version ({msrv})"
+    );
+    assert!(
+        !readme_full.contains("tokio-tungstenite")
+            && !readme_full.contains("rust-version = \"1.89\""),
+        "README-FULL.md must not retain stale tokio-tungstenite or MSRV 1.89 claims"
+    );
+    let corpus_files = std::fs::read_dir(root.join("tests/corpus"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && !e.file_name().to_string_lossy().starts_with('.')
+        })
+        .count();
+    assert!(
+        readme.contains(&format!("`{corpus_files}` on-disk fixtures")),
+        "README.md must match on-disk tests/corpus/ count ({corpus_files})"
+    );
+    for required in [
+        "STABILITY.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "THIRD_PARTY_NOTICES.md",
+        "deny.toml",
+        "data/native-deps.json",
+        "docs/32-migration-0x-to-1.0.md",
+    ] {
+        assert!(
+            root.join(required).is_file(),
+            "missing required 1.0 release governance file: {required}"
+        );
+    }
+    let notices = std::fs::read_to_string(root.join("THIRD_PARTY_NOTICES.md")).unwrap();
+    for direct_crate in [
+        "anyhow",
+        "base64",
+        "clap",
+        "flate2",
+        "hayro-cmap",
+        "hayro-syntax",
+        "html5ever",
+        "hypher",
+        "idna",
+        "ring",
+        "rustls",
+        "schemars",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "tokio",
+        "tokio-rustls",
+        "unicase",
+        "url",
+    ] {
+        assert!(
+            notices.contains(&format!("| `{direct_crate}` |")),
+            "THIRD_PARTY_NOTICES.md must list pinned Rust dependency `{direct_crate}`"
+        );
+    }
 }

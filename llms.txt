@@ -12,7 +12,7 @@ OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters
 
 Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
 
-Use `pleb evidence` to capture a fresh unsigned anonymous public URL or import a local file explicitly, then read exact quoted handles such as `'cite:audit/ev_0123456789abcdef#doc'`, search, or diff offline. Collections under `<state_dir>/evidence/` survive `pleb session clear`. Opt in to `pleb_evidence` access with `pleb evidence init audit --mcp-access read-only`. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture and delete require `read-write`. Use `pleb schema evidence` for the contracts. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
+Use `pleb evidence` to capture a fresh unsigned anonymous public URL or import a local file explicitly, then read exact quoted handles such as `'cite:audit/ev_0123456789abcdef#doc'`, search, diff, or audit integrity (`pleb evidence verify`) offline. Collections under `<state_dir>/evidence/` survive `pleb session clear`. Opt in to `pleb_evidence` access with `pleb evidence init audit --mcp-access read-only`. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture and delete require `read-write`. Use `pleb schema evidence` for the contracts. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
 
 ## Primary Docs
 
@@ -27,7 +27,10 @@ Use `pleb evidence` to capture a fresh unsigned anonymous public URL or import a
 - [AGENTS.md](AGENTS.md): Build rules, host binary sync, hermetic test isolation, and standing non-regression gates
 - [data/site-rules.json](data/site-rules.json): Bundled host rewrites and mandatory CEF overrides
 - [scripts/](scripts/): Cronet downloaders, CEF `v6-meta` installers, release packager/smoke harness, and skill install helper
-- [LICENSE](LICENSE): MIT license and `wickproject/wick` attribution (`THIRD_PARTY_NOTICES.md` covers bundled Cronet notices)
+- [STABILITY.md](STABILITY.md): Binary-first `1.0` SemVer stability contract, Tier-1 platform matrix, and deprecation policy
+- [SECURITY.md](SECURITY.md): Vulnerability reporting, zero-telemetry egress matrix, credential custody, and subprocess isolation
+- [CHANGELOG.md](CHANGELOG.md): Release history and `0.x` → `1.0` changes ([docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md))
+- [LICENSE](LICENSE): MIT license and `wickproject/wick` attribution ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) covers all pinned Rust crates, Chromium Cronet, Mozilla PSL, and PDF CMaps)
 
 ## Optional
 

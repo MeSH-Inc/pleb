@@ -96,12 +96,16 @@ case "$(uname -s)" in
     *)      echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
 esac
 
-echo "--- :broom: Formatting, rustdoc, and clippy gates"
+echo "--- :broom: Formatting, rustdoc, clippy, and supply-chain gates"
 cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features cronet --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --features cronet --locked -- -D warnings
+if command -v cargo-deny >/dev/null 2>&1; then
+    cargo deny check
+fi
+python3 scripts/generate-sbom.py --output "${WORK_TMP}/pleb.sbom.json"
 
 echo "--- :test_tube: Default pure-Rust HTTP/1.1 test suite"
 cargo test --locked
