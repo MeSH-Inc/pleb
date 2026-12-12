@@ -1564,7 +1564,9 @@ fn format_spans(
 ) -> (String, Option<String>) {
     let spans: Vec<Span> = spans
         .into_iter()
-        .filter(|s| !s.text.trim().is_empty() && s.y.is_finite() && s.x0.is_finite())
+        .filter(|s| {
+            !s.text.trim().is_empty() && s.y.is_finite() && s.x0.is_finite() && s.x1.is_finite()
+        })
         .collect();
     if spans.is_empty() {
         return (String::new(), None);
@@ -1641,10 +1643,47 @@ fn compute_median_font_size(spans: &[Span]) -> f32 {
     10.0
 }
 
-/// Recursive XY-cut layout segmentation:
-/// 1. Try a vertical column gutter split first if two+ columns overlap vertically across >= 3 lines.
-/// 2. Otherwise try a full-width horizontal split (e.g., title/header banner above 2-column body)
-///    so nested column regions below the banner are still detected.
+// Sweep the horizontal gaps between neighbours on each baseline. A heading
+// crossing the gutter casts no vote, so it cannot shift the prose columns.
+fn baseline_gutter(spans: &[Span], size: f32, width: f32) -> Option<f32> {
+    let mut events = Vec::new();
+    let mut remaining = spans;
+    while let Some(first) = remaining.first() {
+        let n = remaining.partition_point(|s| first.y - s.y <= size * 0.45);
+        let (line, rest) = remaining.split_at(n);
+        remaining = rest;
+        let mut line: Vec<_> = line.iter().collect();
+        line.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut end = line[0].x1;
+        for span in &line[1..] {
+            if span.x0 - end > (size * 1.15).max(10.)
+                && end >= width * 0.22
+                && span.x0 <= width * 0.78
+            {
+                events.push((end + size * 0.5, 1i32));
+                events.push((span.x0 - size * 0.5, -1));
+            }
+            end = end.max(span.x1);
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut votes = 0;
+    let mut best = (0, 0.);
+    let mut center = None;
+    for pair in events.windows(2) {
+        votes += pair[0].1;
+        let gap = pair[1].0 - pair[0].0;
+        if gap > 0. && (votes, gap) > best {
+            best = (votes, gap);
+            center = Some(pair[0].0 + gap * 0.5);
+        }
+    }
+    center
+}
+
+/// Separate spanning baselines before looking for a continuous gutter. Never
+/// use ordinary paragraph spacing as a band boundary: the other column may
+/// still be in the middle of a paragraph.
 fn xy_cut_partition(
     spans: Vec<Span>,
     body_size: f32,
@@ -1659,31 +1698,44 @@ fn xy_cut_partition(
         return;
     }
 
+    if depth == 0 {
+        let mut spans = spans;
+        spans.sort_by(|a, b| b.y.total_cmp(&a.y));
+        let Some(center) = baseline_gutter(&spans, body_size, page_width) else {
+            xy_cut_partition(spans, body_size, page_width, depth + 1, out);
+            return;
+        };
+        let radius = body_size * 0.5;
+        let mut band = Vec::new();
+        let mut spanning = false;
+        let mut rows = spans.into_iter().peekable();
+        while let Some(first) = rows.next() {
+            let y = first.y;
+            let start = band.len();
+            band.push(first);
+            while let Some(next) = rows.next_if(|s| y - s.y <= body_size * 0.45) {
+                band.push(next);
+            }
+            let crosses = band[start..]
+                .iter()
+                .any(|s| s.x0 < center + radius && s.x1 > center - radius);
+            if start > 0 && spanning != crosses {
+                let row = band.split_off(start);
+                xy_cut_partition(band, body_size, page_width, depth + 1, out);
+                band = row;
+            }
+            spanning = crosses;
+        }
+        xy_cut_partition(band, body_size, page_width, depth + 1, out);
+        return;
+    }
     if let Some(split_x) = find_vertical_column_gutter(&spans, body_size, page_width) {
-        let has_both = spans.iter().any(|s| (s.x0 + s.x1) * 0.5 < split_x)
-            && spans.iter().any(|s| (s.x0 + s.x1) * 0.5 >= split_x);
-        if has_both {
-            let (left, right): (Vec<Span>, Vec<Span>) = spans
-                .into_iter()
-                .partition(|sp| (sp.x0 + sp.x1) * 0.5 < split_x);
-            xy_cut_partition(left, body_size, page_width, depth + 1, out);
-            xy_cut_partition(right, body_size, page_width, depth + 1, out);
-            return;
-        }
+        let (left, right) = spans.into_iter().partition(|sp| sp.x1 <= split_x);
+        xy_cut_partition(left, body_size, page_width, depth + 1, out);
+        xy_cut_partition(right, body_size, page_width, depth + 1, out);
+    } else {
+        out.push(spans);
     }
-
-    if let Some(split_y) = find_horizontal_band_cut(&spans, body_size) {
-        let has_both = spans.iter().any(|s| s.y >= split_y) && spans.iter().any(|s| s.y < split_y);
-        if has_both {
-            let (top, bottom): (Vec<Span>, Vec<Span>) =
-                spans.into_iter().partition(|sp| sp.y >= split_y);
-            xy_cut_partition(top, body_size, page_width, depth + 1, out);
-            xy_cut_partition(bottom, body_size, page_width, depth + 1, out);
-            return;
-        }
-    }
-
-    out.push(spans);
 }
 
 fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
@@ -1702,84 +1754,77 @@ fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) 
         return None;
     }
 
-    // Merge overlapping X intervals to find true zero-crossing gutters.
-    let mut best_gutter: Option<(f32, f32)> = None; // (gap_width, mid_x)
-    let mut cur_max = intervals[0].1;
+    // Only evaluate the widest continuous gutter with room for two columns.
+    // The sweep and the final partition each visit every span once.
+    let mut best: Option<(f32, f32)> = None;
+    let mut end = intervals[0].1;
     for (lo, hi) in intervals.into_iter().skip(1) {
-        if lo > cur_max + min_gutter {
-            let gap = lo - cur_max;
-            let mid = (cur_max + lo) * 0.5;
-            let left_spans: Vec<&Span> = spans.iter().filter(|s| s.x1 <= mid).collect();
-            let right_spans: Vec<&Span> = spans.iter().filter(|s| s.x0 >= mid).collect();
-            let left_width = left_spans
-                .iter()
-                .map(|s| s.x1)
-                .fold(f32::NEG_INFINITY, f32::max)
-                - left_spans
-                    .iter()
-                    .map(|s| s.x0)
-                    .fold(f32::INFINITY, f32::min);
-            let right_width = right_spans
-                .iter()
-                .map(|s| s.x1)
-                .fold(f32::NEG_INFINITY, f32::max)
-                - right_spans
-                    .iter()
-                    .map(|s| s.x0)
-                    .fold(f32::INFINITY, f32::min);
-            // Require both sides to hold real prose-width columns (>= 22% of page width),
-            // keeping narrow key-value label columns (e.g., RFC metadata headers) paired.
-            if left_width >= page_width * 0.22 && right_width >= page_width * 0.22 {
-                let left_lines = distinct_line_count(left_spans.into_iter(), body_size);
-                let right_lines = distinct_line_count(right_spans.into_iter(), body_size);
-                if left_lines >= 3
-                    && right_lines >= 3
-                    && best_gutter.is_none_or(|(best_gap, _)| gap > best_gap)
-                {
-                    best_gutter = Some((gap, mid));
-                }
-            }
+        let gap = lo - end;
+        if gap > min_gutter
+            && end - region_min_x >= page_width * 0.22
+            && region_max_x - lo >= page_width * 0.22
+            && best.is_none_or(|(prev, _)| gap > prev)
+        {
+            best = Some((gap, end + gap * 0.5));
         }
-        cur_max = cur_max.max(hi);
+        end = end.max(hi);
     }
-    best_gutter.map(|(_, mid)| mid)
+    let (_, mid) = best?;
+    let (left, right): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s.x1 <= mid);
+    let extent = |side: &[&Span]| {
+        side.iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| {
+                (lo.min(s.y), hi.max(s.y))
+            })
+    };
+    let (l0, l1) = extent(&left);
+    let (r0, r1) = extent(&right);
+    // Baselines are already in descending order. Repeated pairs of long,
+    // uniformly aligned cells with matching right edges suggest a spec table.
+    let uniform_cells = |side: &[&Span]| {
+        side.iter().all(|s| {
+            (s.x0 - side[0].x0).abs() < body_size
+                && (s.x1 - side[0].x1).abs() < body_size
+                && s.text.split_whitespace().count() >= 4
+        })
+    };
+    let tabular = left.len() == right.len()
+        && uniform_cells(&left)
+        && uniform_cells(&right)
+        && left
+            .iter()
+            .zip(&right)
+            .all(|(a, b)| (a.y - b.y).abs() < body_size * 0.25);
+    (!tabular
+        && l1.min(r1) - l0.max(r0) >= 1.5 * body_size
+        && prose_column(left, body_size)
+        && prose_column(right, body_size))
+    .then_some(mid)
 }
 
-fn find_horizontal_band_cut(spans: &[Span], body_size: f32) -> Option<f32> {
-    // Only split horizontally when a clear vertical gap separates a top band from a
-    // lower band that itself contains a multi-column gutter (avoids fragmenting normal prose).
-    let mut ys: Vec<f32> = spans.iter().map(|s| s.y).collect();
-    ys.sort_by(|a, b| b.total_cmp(a));
-    let min_gap = (body_size * 1.8).max(16.0);
-    for pair in ys.windows(2) {
-        if pair[0] - pair[1] >= min_gap {
-            let mid_y = (pair[0] + pair[1]) * 0.5;
-            let top_count = spans.iter().filter(|s| s.y >= mid_y).count();
-            let bot_count = spans.len() - top_count;
-            if top_count >= 1 && bot_count >= 6 {
-                return Some(mid_y);
-            }
-        }
-    }
-    None
-}
-
-fn distinct_line_count<'a>(spans: impl Iterator<Item = &'a Span>, body_size: f32) -> usize {
-    let mut ys: Vec<f32> = spans.map(|s| s.y).collect();
-    if ys.is_empty() {
-        return 0;
-    }
-    ys.sort_by(|a, b| b.total_cmp(a));
-    let tol = (body_size * 0.45).max(2.0);
-    let mut count = 1usize;
-    let mut last_y = ys[0];
-    for y in ys.into_iter().skip(1) {
-        if (last_y - y).abs() > tol {
+// A run of aligned numbers, short labels or multiple spaced-out cells
+// is a table, even when its outer bounds are as wide as prose columns.
+fn prose_column(mut spans: Vec<&Span>, body_size: f32) -> bool {
+    let mut count = 0;
+    let mut remaining = spans.as_mut_slice();
+    while let Some(first) = remaining.first() {
+        let n = remaining.partition_point(|s| first.y - s.y <= body_size * 0.45);
+        let (line, rest) = remaining.split_at_mut(n);
+        line.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let letters = line
+            .iter()
+            .flat_map(|s| s.text.chars())
+            .filter(|c| c.is_alphabetic())
+            .count();
+        if letters >= 8 && line.windows(2).all(|w| w[1].x0 - w[0].x1 < body_size * 1.5) {
             count += 1;
-            last_y = y;
+            if count == 3 {
+                return true;
+            }
         }
+        remaining = rest;
     }
-    count
+    false
 }
 
 fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
@@ -1965,6 +2010,116 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn xy_cut_separates_spanning_rows_before_reading_each_column() {
+        let mut stream=String::from("BT /F1 18 Tf 180 740 Td (Understanding distributed systems) Tj ET\nBT /F1 10 Tf 260 722 Td (Author and coauthor) Tj ET\n");
+        for (band, top) in [("Upper", 710), ("Lower", 630)] {
+            for (side, x) in [("Left", 60), ("Right", 326)] {
+                stream += &format!("BT /F1 13 Tf {x} {top} Td ({band} {side} heading) Tj ET\n");
+                for i in 1..=4 {
+                    stream+=&format!("BT /F1 10 Tf {x} {} Td ({band} {side} {i} prose about replication and logs.) Tj ET\n",top-i*13);
+                }
+            }
+            if band == "Upper" {
+                stream+="BT /F1 10 Tf 170 645 Td (Figure spanning both columns of this scientific paper and its results) Tj ET\n";
+            }
+        }
+        stream += "BT /F1 10 Tf 302 560 Td (12) Tj ET\n";
+        let pdf = paper(&stream, None);
+        for markdown in [true, false] {
+            let (text, _) = pdf.extract_page(0, markdown).unwrap();
+            let mut rest = text.as_str();
+            for key in [
+                "Understanding",
+                "Author",
+                "Upper Left heading",
+                "Upper Left 4",
+                "Upper Right heading",
+                "Upper Right 4",
+                "Figure spanning",
+                "Lower Left heading",
+                "Lower Left 4",
+                "Lower Right heading",
+                "Lower Right 4",
+                "12",
+            ] {
+                rest = rest
+                    .split_once(key)
+                    .unwrap_or_else(|| panic!("missing or misordered {key}: {text}"))
+                    .1;
+            }
+        }
+    }
+
+    #[test]
+    fn xy_cut_reads_asymmetric_columns_and_keeps_spec_rows_paired() {
+        for table in [false, true] {
+            let mut stream = String::new();
+            for i in 0..6 {
+                let left = if table {
+                    "Product name and material description"
+                } else if i % 2 == 0 {
+                    "A much wider line of prose discussing the implementation of logs"
+                } else {
+                    "Short line about recovery"
+                };
+                let right = if table {
+                    "Specification for the standard model"
+                } else {
+                    "Narrower prose on consistency"
+                };
+                let x = if table { 320 } else { 420 };
+                stream += &format!("BT /F1 10 Tf 40 {} Td (L{i} {left}) Tj ET BT /F1 10 Tf {x} {} Td (R{i} {right}) Tj ET\n",700-i*14,700-i*14);
+            }
+            let (text, _) = paper(&stream, None).extract_page(0, false).unwrap();
+            let labels: Vec<_> = text
+                .split_whitespace()
+                .filter(|s| s.len() == 2 && s.starts_with(['L', 'R']))
+                .collect();
+            if table {
+                assert_eq!(
+                    labels,
+                    ["L0", "R0", "L1", "R1", "L2", "R2", "L3", "R3", "L4", "R4", "L5", "R5"],
+                    "{text}"
+                );
+            } else {
+                assert_eq!(
+                    labels,
+                    ["L0", "L1", "L2", "L3", "L4", "L5", "R0", "R1", "R2", "R3", "R4", "R5"],
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn xy_cut_keeps_aligned_data_and_indented_labels_in_row_order() {
+        for (left, right) in [
+            (
+                "Account identifier number and name",
+                "12345678901234567890123456789012345",
+            ),
+            ("Key", "A long explanation for the given key"),
+            ("  - item", "    let value = parse_input_buffer;"),
+        ] {
+            let mut stream = String::new();
+            for i in 0..5 {
+                stream += &format!(
+                    "BT /F1 10 Tf 60 {} Td (L{i} {left}) Tj 270 0 Td (R{i} {right}) Tj ET\n",
+                    700 - i * 14
+                );
+            }
+            let (text, _) = paper(&stream, None).extract_page(0, false).unwrap();
+            assert!(
+                text.find("R0").unwrap() < text.find("L1").unwrap(),
+                "{text}"
+            );
+            assert!(
+                text.find("R3").unwrap() < text.find("L4").unwrap(),
+                "{text}"
+            );
+        }
+    }
 
     fn assemble_pdf(objects: &[String], extra_trailer: Option<&str>) -> Vec<u8> {
         let mut out = Vec::new();

@@ -64,7 +64,7 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
 | Signal from `pleb fetch` | Next Step |
 | :--- | :--- |
 | `exit 2` with `block_reason` in `["cloudflare_challenge", "bot_challenge"]` | Stop retrying in `pleb` (zero evasion scripts). Hand off to a **human** in a visible browser pane. |
-| `exit 2` with `block_reason` in `["login_wall", "cookie_wall"]` | Stop retrying in `pleb`; escalate to an interactive browser session (Playwright / browser subagent). |
+| `exit 2` with `block_reason` in `["login_wall", "cookie_wall"]` | Sparse HTTP 200 cookie walls also return `cookie_wall`. Stop retrying in `pleb` and escalate to an interactive browser session (Playwright / browser subagent). |
 | `UI-Gated: ... in DOM (pass --render cronet --reveal tabs)` | Stay in `pleb`: re-run with the suggested `--reveal` value (`tabs`, `disclosures`, or `all`) combined with `--focus` or `--section`. |
 | `UI-Gated: ... unmounted` or `visual canvas` / `modal` | Re-run with `--reveal tabs\|disclosures\|all` / `--scroll <0..=20>` inside `pleb` for unmounted tabs/disclosures or lazy lists; use Playwright / interactive browser subagent for `visual canvas`, `modal`, or login flows. |
 | Returning from Playwright with dense post-interaction DOM | Pipe `page.content()` to `pleb extract --url <url> --reveal tabs --focus "<query>"`, or snapshot the open tab via `pleb fetch --render cdp --cdp-url ws://127.0.0.1:<port>/devtools/page/<id> --no-navigate --focus "<query>"`. |

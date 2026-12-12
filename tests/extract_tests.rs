@@ -6590,3 +6590,125 @@ fn invalid_grids_preserve_text_without_cell_exceptions() {
         "{text}"
     );
 }
+
+#[test]
+fn foreign_object_respects_inherited_font_visibility_and_deduplicates_labels() {
+    let url = Url::parse("https://example.org/map.svg").unwrap();
+    let svg = r#"<svg><title>Cluster</title><desc>Nodes</desc><foreignObject><div style="font-size:0">LEAK<div style="font-size:16px">Cluster</div><div style="display:none;font-size:16px">LEAK</div></div></foreignObject><foreignObject><div>Nodes</div></foreignObject><foreignObject><div>Control<br/>plane<noscript>LEAK</noscript><script>LEAK</script><style>LEAK</style></div></foreignObject><text>Control plane</text></svg>"#;
+    let doc =
+        extract_document(svg, &url, Some("image/svg+xml"), &ExtractOptions::default()).unwrap();
+    for label in ["Cluster", "Nodes", "Control plane"] {
+        assert_eq!(doc.content.matches(label).count(), 1, "{}", doc.content);
+    }
+    assert!(!doc.content.contains("LEAK"));
+}
+
+#[test]
+fn markdown_json_ld_examples_and_frontmatter_survive_cleanup() {
+    let url = Url::parse("https://example.org/guide").unwrap();
+    let body="---\ntitle: Reference\nauthor: Ada Example\ndate: 2026-08-09\n---\n\n~~~html\n<script type='application/ld+json'>sample</script>\n~~~\n\nAB\n<SCRIPT TYPE = \"application/ld+json\">private</SCRIPT>";
+    let doc = extract_document(
+        body,
+        &url,
+        Some("text/markdown"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(doc.author.as_deref(), Some("Ada Example"));
+    assert_eq!(doc.published_date.as_deref(), Some("2026-08-09"));
+    assert!(
+        doc.content
+            .contains("<script type='application/ld+json'>sample</script>")
+            && doc.content.contains("AB")
+            && !doc.content.contains("private"),
+        "{}",
+        doc.content
+    );
+}
+
+#[test]
+fn data_table_pipes_technical_replies_and_form_inputs_are_not_actions() {
+    let url = Url::parse("https://example.org/guide").unwrap();
+    let html = r#"<main><article><h1>Syntax</h1><p>Use [reply] in a template and keep the | operator.</p>
+    <table><tr><th>Expression</th><th>Meaning</th></tr><tr><td>A | B</td><td>Union</td></tr></table>
+    <form><input type="search"><button role="switch">Subscribe</button><input type="checkbox" id="login-toggle" aria-label="Remember login"></form>
+    <input type="checkbox" aria-label="Accept terms"><input type="checkbox" form="signup" id="email-toggle" aria-label="Email">
+    <aside class="related widget"><h2>Related reasoning</h2><p>Read the <a href="/syntax">syntax</a> and <a href="/proof">proof</a> for a complete explanation. The operator combines both expressions into a single result using the rules of the underlying language. Parenthesized expressions retain their ordinary precedence and can be used without introducing an extra temporary variable.</p></aside></article></main>"#;
+    let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(doc.ui_gates.is_empty());
+    assert!(
+        doc.content.contains(r"\[reply\]")
+            && doc.content.contains("A &#124; B")
+            && doc.content.contains("ordinary precedence"),
+        "{}",
+        doc.content
+    );
+}
+
+#[test]
+fn preserve_markdown_script_examples_and_unclosed_blocks() {
+    let url = Url::parse("https://example.org").unwrap();
+    let tag = r#"<script type="application/ld+json">"#;
+    for body in [
+        format!("Use `{tag}` to begin. Retain this sentence. Close with `</script>`."),
+        format!("> ~~~html\n> {tag}Example</script>\n> ~~~"),
+        format!("- ~~~html\n  {tag}Example</script>\n  ~~~"),
+        format!("    {tag}Example</script>"),
+        format!("- Example\n\n      {tag}Example</script>"),
+        format!("{tag}\nKeep this\n<script>unrelated()</script>"),
+    ] {
+        let doc = extract_document(
+            &body,
+            &url,
+            Some("text/markdown"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.content.trim(), body.trim());
+    }
+}
+
+#[test]
+fn preserve_grid_discounts_and_non_action_content_inside_landmarks() {
+    let url = Url::parse("https://example.org").unwrap();
+    let body = r#"<main><article><h1>Documentation</h1>
+    <div class="newsletter-article">Editorial lead</div>
+    <section class="related-work"><a href="/a">Reference one</a><a href="/b">Reference two</a></section>
+    <input type="checkbox" id="login-toggle-2" aria-label="Remember login">
+    <table><tr><td><span><a href="/a">A</a> | <a href="/b">B</a></span> <a href="/docs/reply?version=2">reply</a></td></tr></table>
+    <div role="grid"><div role="row"><div role="columnheader">Plan</div><div role="columnheader">Cost</div></div>
+    <div role="row"><div role="cell"><button role="combobox">Plan</button>Special discount</div></div>
+    <div role="row"><div role="cell">Free</div><div role="cell">Zero</div></div></div></article></main>"#;
+    let doc = extract_document(body, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(doc.ui_gates.is_empty());
+    for text in [
+        "Editorial lead",
+        "Reference one",
+        "Reference two",
+        ") | [B]",
+        "/docs/reply?version=2",
+        "Special discount",
+    ] {
+        assert!(doc.content.contains(text), "{text}: {}", doc.content);
+    }
+}
+
+#[test]
+fn svg_metadata_and_relative_sizes_obey_visibility() {
+    let url = Url::parse("https://example.org").unwrap();
+    let svg = r#"<svg><title aria-hidden="true">LEAK</title><desc style="display:none">LEAK</desc><desc style="visibility:hidden">LEAK</desc>
+    <foreignObject><div style="font-size:0"><span style="font-size:1em">LEAK</span><span style="font-size:100%">LEAK</span><span style="font-size:12px">Visible label</span></div></foreignObject>
+    <text>Diagram label</text><text>Another label</text></svg>"#;
+    for (body, mime) in [
+        (svg.to_owned(), "image/svg+xml"),
+        (format!("<main>{svg}</main>"), "text/html"),
+    ] {
+        let doc = extract_document(&body, &url, Some(mime), &ExtractOptions::default()).unwrap();
+        assert!(doc.title.is_none_or(|s| !s.contains("LEAK")));
+        assert!(
+            doc.content.contains("Visible label") && !doc.content.contains("LEAK"),
+            "{}",
+            doc.content
+        );
+    }
+}

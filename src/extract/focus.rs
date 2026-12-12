@@ -1372,6 +1372,10 @@ fn raw_html_continues(line: &str, close: &str) -> bool {
 }
 
 impl MarkdownBlocks {
+    pub(super) fn in_raw_html(&self) -> bool {
+        self.raw_html_end.is_some() || self.html
+    }
+
     pub(super) fn step<'a>(&mut self, line: &'a str) -> MarkdownLine<'a> {
         let block = block_line_start(line);
         if !self.comment {

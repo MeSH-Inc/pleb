@@ -232,12 +232,32 @@ fn classify_body(
             return ResponseClassification::Ok;
         }
 
-        // Gate HTTP-200 challenge/shell/soft-block detection on post-strip prose volume.
-        // Bodies under 600 raw bytes cannot reach 600 prose bytes, preserving lazy parsing.
+        let cookie_redirect = status == 200
+            && final_url
+                .and_then(|url| url::Url::parse(url).ok())
+                .is_some_and(|url| {
+                    url.path()
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case("/action/cookieAbsent")
+                });
+        // Skip the extra DOM walk when no wall vocabulary is possible.
+        // Only visible prose can confirm a wall, even on short SPA shells.
+        let cookie_wall = (cookie_redirect
+            || crate::contains_ascii_ci(body.as_bytes(), b"cookie")
+            || crate::contains_ascii_ci(body.as_bytes(), b"before")
+            || body.contains("&#"))
+            && {
+                let text = parsed
+                    .get_or_insert_with(|| dom::ParsedHtml::parse(body))
+                    .visible_wall_text();
+                text.len() < if status == 200 { 600 } else { 400 }
+                    && (cookie_redirect || is_cookie_wall_lower(&text.to_ascii_lowercase()))
+            };
         let metrics_if_large = if body.len() >= 600 {
-            let doc = parsed.get_or_insert_with(|| dom::ParsedHtml::parse(body));
-            let m = doc.text_metrics();
-            if m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
+            let m = parsed
+                .get_or_insert_with(|| dom::ParsedHtml::parse(body))
+                .text_metrics();
+            if !cookie_wall && m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
                 if m.prose_bytes < 2000
                     && m.has_password_input
                     && is_login_redirect(requested_url, final_url)
@@ -285,6 +305,12 @@ fn classify_body(
                 };
             }
         }
+        if cookie_wall {
+            return ResponseClassification::Blocked {
+                status,
+                reason: BlockReason::CookieWall,
+            };
+        }
         if let Some(reason) = detect_js_shell_with_parsed_lower(body, &lower, parsed, rendered) {
             return ResponseClassification::JavaScriptShell { reason };
         }
@@ -300,12 +326,6 @@ fn classify_body(
             return ResponseClassification::Blocked {
                 status,
                 reason: BlockReason::LoginWall,
-            };
-        }
-        if metrics.prose_bytes < 400 && is_cookie_wall_lower(&lower) {
-            return ResponseClassification::Blocked {
-                status,
-                reason: BlockReason::CookieWall,
             };
         }
         if metrics.prose_bytes < 300 {
@@ -344,6 +364,8 @@ fn is_cookie_wall_lower(lower: &str) -> bool {
         "before you continue to",
         "accept cookies to continue",
         "enable cookies to continue",
+        "cookies turned off",
+        "browser needs to accept cookies",
     ]
     .iter()
     .any(|sig| lower.contains(sig))

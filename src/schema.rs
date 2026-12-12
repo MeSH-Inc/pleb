@@ -781,7 +781,7 @@ fn output_definitions() -> Value {
         })),
         "UiGateDescriptor": object(json!({
             "identifier": string,
-            "kind": {"enum": ["tablist", "disclosure", "pagination", "modal_overlay", "visual_canvas"]},
+            "kind": {"enum": ["tablist", "disclosure", "pagination", "switch", "modal_overlay", "visual_canvas"]},
             "presence": {"enum": ["in_dom", "unmounted", "mixed", "opaque"]},
             "gated_count": count, "untrusted_content": boolean,
         }), json!({

@@ -88,7 +88,7 @@ const CODE_GUTTER_CLASSES: &[&str] = &[
     "rouge-table",
 ];
 
-static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("head title").unwrap());
 static META_CONTENT_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("meta[content]").unwrap());
 static SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("script").unwrap());
@@ -351,6 +351,10 @@ impl ParsedHtml {
     }
 
     pub fn markdown_alternate_url(&self, page_url: &Url) -> Option<Url> {
+        self.markdown_advertisement(page_url, false)
+    }
+
+    pub(crate) fn markdown_advertisement(&self, page_url: &Url, allow_self: bool) -> Option<Url> {
         let base = self.effective_base_url(page_url);
         for el in self.doc.select(&HEAD_LINK_SEL) {
             let Some(rel) = el.value().attr("rel") else {
@@ -371,10 +375,14 @@ impl ParsedHtml {
             else {
                 continue;
             };
-            let Ok(resolved) = base.join(href) else {
+            let Ok(mut resolved) = base.join(href) else {
                 continue;
             };
-            if resolved != *page_url && crate::policy::is_safe_alternate_url(page_url, &resolved) {
+            resolved.set_fragment(None);
+            if (allow_self
+                || resolved[..url::Position::AfterQuery] != page_url[..url::Position::AfterQuery])
+                && crate::policy::is_safe_alternate_url(page_url, &resolved)
+            {
                 return Some(resolved);
             }
         }
@@ -452,6 +460,22 @@ impl ParsedHtml {
         *self
             .text_metrics_cache
             .get_or_init(|| self.compute_text_metrics())
+    }
+
+    pub(crate) fn visible_wall_text(&self) -> String {
+        let mut text = String::new();
+        if let Some(body) = self.doc.tree.get(body_or_root_id(&self.doc)) {
+            walk_bounded_visible_text(body, 604, &mut text, |el| {
+                matches!(
+                    el.name(),
+                    "nav" | "footer" | "aside" | "dialog" | "header" | "form" | "button" | "svg"
+                ) || matches!(
+                    el.attr("role"),
+                    Some("navigation" | "search" | "banner" | "dialog")
+                )
+            });
+        }
+        text
     }
 
     pub(crate) fn visible_main_text(&self) -> Option<String> {
@@ -612,6 +636,55 @@ impl ParsedHtml {
         links
     }
 
+    pub(crate) fn satisfies_reveal(&self, options: &super::ExtractOptions) -> bool {
+        let mut doc = self.doc.clone();
+        let (plan, _, _, survivors) =
+            Self::prune_with_gates(&mut doc, options.scope, options.reveal, options.format);
+        plan.satisfies(options.reveal, &survivors)
+    }
+
+    fn prune_with_gates(
+        doc: &mut Html,
+        mode: ExtractionScope,
+        reveal: RevealPolicy,
+        format: OutputFormat,
+    ) -> (
+        super::ui_gates::DisclosurePlan,
+        NodeId,
+        RenderHints,
+        HashSet<NodeId>,
+    ) {
+        let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format);
+        let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
+        let mut hints = RenderHints::default();
+        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, plan.baseline_root_id);
+
+        let root_id = if let Some(baseline_root) = plan.baseline_root_id {
+            if doc.tree.get(baseline_root).is_some() {
+                baseline_root
+            } else {
+                select_root_id(doc, mode, &metrics)
+            }
+        } else {
+            select_root_id(doc, mode, &metrics)
+        };
+
+        let surviving_rescued: HashSet<NodeId> = plan
+            .rescued_panels
+            .keys()
+            .copied()
+            .filter(|id| {
+                doc.tree
+                    .get(*id)
+                    .is_some_and(|n| n.id() == root_id || n.ancestors().any(|a| a.id() == root_id))
+            })
+            .collect();
+        plan.rescued_panels
+            .retain(|id, _| surviving_rescued.contains(id));
+
+        (plan, root_id, hints, surviving_rescued)
+    }
+
     fn prune_and_render_with_gates(
         mut self,
         mode: ExtractionScope,
@@ -625,40 +698,8 @@ impl ParsedHtml {
             &mut String,
         ),
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
-        let mut plan = plan_disclosures_and_gates(&self.doc, mode, reveal, format);
-        let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
-        let mut hints = RenderHints::default();
-        let metrics = prune_dom(
-            &mut self.doc,
-            mode,
-            &rescued_ids,
-            &mut hints,
-            plan.baseline_root_id,
-        );
-
-        let root_id = if let Some(baseline_root) = plan.baseline_root_id {
-            if self.doc.tree.get(baseline_root).is_some() {
-                baseline_root
-            } else {
-                select_root_id(&self.doc, mode, &metrics)
-            }
-        } else {
-            select_root_id(&self.doc, mode, &metrics)
-        };
-
-        let surviving_rescued: HashSet<NodeId> =
-            plan.rescued_panels
-                .keys()
-                .copied()
-                .filter(|id| {
-                    self.doc.tree.get(*id).is_some_and(|n| {
-                        n.id() == root_id || n.ancestors().any(|a| a.id() == root_id)
-                    })
-                })
-                .collect();
-        plan.rescued_panels
-            .retain(|id, _| surviving_rescued.contains(id));
-
+        let (plan, root_id, hints, surviving_rescued) =
+            Self::prune_with_gates(&mut self.doc, mode, reveal, format);
         let ui_gates = finalize_ui_gates(&plan.pending_gates, &surviving_rescued);
 
         let mut out = String::new();
@@ -1270,6 +1311,8 @@ fn walk_node_metrics(
 #[derive(Clone, Copy, Default)]
 struct PruneAncestors {
     cell: Option<NodeId>,
+    in_layout: bool,
+    in_foreign_object: bool,
     in_pre: bool,
     in_heading: bool,
     in_landmark: bool,
@@ -1497,6 +1540,52 @@ fn orphan_navigation(node: NodeRef<'_, Node>) -> bool {
     true
 }
 
+fn in_action_bar(node: NodeRef<'_, Node>) -> bool {
+    node.ancestors()
+        .filter_map(|n| n.value().as_element())
+        .take_while(|el| el.name() != "table")
+        .any(|el| {
+            [
+                "actions",
+                "votelinks",
+                "subline",
+                "subtext",
+                "comhead",
+                "reply",
+                "comment-meta",
+            ]
+            .iter()
+            .any(|class| has_class_token(el, class))
+        })
+}
+
+fn is_layout_action(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+    let Some((path, _)) = el.attr("href").and_then(|h| h.split_once('?')) else {
+        return false;
+    };
+    if !in_action_bar(node) {
+        return false;
+    }
+    let action = path.trim_start_matches('/');
+    matches!(
+        action,
+        "fave" | "favorite" | "vote" | "upvote" | "downvote" | "reply" | "flag" | "hide" | "unvote"
+    ) && collapsed_node_text(node).is_none_or(|label| {
+        matches!(
+            label.trim_matches(['[', ']']).to_ascii_lowercase().as_str(),
+            "favorite"
+                | "unfavorite"
+                | "vote"
+                | "upvote"
+                | "downvote"
+                | "reply"
+                | "flag"
+                | "hide"
+                | "unvote"
+        )
+    })
+}
+
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
@@ -1518,6 +1607,21 @@ fn prune_dom(
 
         let mut stack = vec![(root, PruneAncestors::default())];
         while let Some((node, ctx)) = stack.pop() {
+            if ctx.in_layout
+                && matches!(node.value(), Node::Text(t) if t.trim()=="|")
+                && in_action_bar(node)
+                && node
+                    .parent()
+                    .and_then(|p| p.value().as_element())
+                    .is_some_and(|e| matches!(e.name(), "span" | "font" | "small" | "div"))
+                && [node.prev_sibling(), node.next_sibling()]
+                    .iter()
+                    .flatten()
+                    .any(|n| matches!(n.value(),Node::Element(e) if e.name()=="a"))
+            {
+                to_detach.push(node.id());
+                continue;
+            }
             let Node::Element(el) = node.value() else {
                 for child in node.children().rev() {
                     stack.push((child, ctx));
@@ -1556,7 +1660,7 @@ fn prune_dom(
                 let is_root_tag = matches!(tag, "html" | "body");
                 let mut detach_self = matches!(
                     tag,
-                    "nav" | "footer" | "aside" | "select" | "option" | "optgroup" | "datalist"
+                    "nav" | "footer" | "select" | "option" | "optgroup" | "datalist"
                 ) || (tag == "form"
                     && is_control_form(node, ctx.in_landmark))
                     || (tag == "form"
@@ -1628,7 +1732,7 @@ fn prune_dom(
 
                 if !detach_self && !is_root_tag && !is_rescued {
                     if let Some(style) = el.attr("style") {
-                        match classify_inline_style(style) {
+                        match style_visibility(style, ctx.in_foreign_object) {
                             ElementVisibility::Visible => {}
                             ElementVisibility::HardExcluded => {
                                 if is_math_container(el) && find_tex_annotation(node).is_some() {
@@ -1693,7 +1797,8 @@ fn prune_dom(
 
                 if tag == "a" && el.attr("href").is_some() {
                     if !detach_self
-                        && (is_heading_permalink_anchor(node)
+                        && ((ctx.in_layout && is_layout_action(node, el))
+                            || is_heading_permalink_anchor(node)
                             || matches!(extract_cf_email(el), Some(CfEmailDecoded::ShareQuery)))
                     {
                         detach_self = true;
@@ -1737,6 +1842,19 @@ fn prune_dom(
 
             let child_ctx = PruneAncestors {
                 cell,
+                in_foreign_object: ctx.in_foreign_object
+                    || tag.eq_ignore_ascii_case("foreignObject"),
+                in_layout: if clean_or_article && tag == "table" {
+                    is_nested_layout_table(node)
+                        || (ctx.in_layout
+                            && !node.descendants().any(|n| {
+                                n.value()
+                                    .as_element()
+                                    .is_some_and(|e| matches!(e.name(), "th" | "thead" | "caption"))
+                            }))
+                } else {
+                    ctx.in_layout
+                },
                 in_pre: ctx.in_pre || tag == "pre",
                 in_heading: ctx.in_heading || is_heading_tag(tag),
                 in_landmark: ctx.in_landmark || is_landmark_element(el),
@@ -1815,6 +1933,42 @@ fn collect_link_density_prune_ids(
         let content = in_content
             || is_landmark_element(el)
             || (tag == "table" && metrics.get(&node.id()).is_some_and(|m| m.has_table_header));
+        // A substantial explanatory aside is part of the article. Evaluate
+        // it after stripping forms and hidden chrome, with the other widgets.
+        if tag == "aside"
+            && metrics.get(&node.id()).is_none_or(|m| {
+                !m.has_landmark
+                    && !m.has_h1
+                    && !m.has_table_header
+                    && m.code_bytes == 0
+                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
+            })
+        {
+            out.push(node.id());
+            continue;
+        }
+        if matches!(tag, "div" | "section" | "ul")
+            && (!content || has_class_token(el, "widget") || has_class_token(el, "newsletter"))
+            && el.attr("class").is_some_and(|classes| {
+                classes.split_ascii_whitespace().any(|c| {
+                    c.split(['-', '_'])
+                        .any(|part| matches!(part, "widget" | "newsletter" | "related" | "sidebar"))
+                })
+            })
+            && metrics.get(&node.id()).is_some_and(|m| {
+                !m.has_landmark
+                    && !m.has_h1
+                    && m.code_bytes == 0
+                    && !m.has_table_header
+                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 240
+                    && ((m.link_count >= 2 && m.link_text_bytes * 100 >= m.prose_bytes * 40)
+                        || (el.attr("class").is_some_and(|c| c.contains("newsletter"))
+                            && (m.link_count > 0 || m.prose_bytes < 100)))
+            })
+        {
+            out.push(node.id());
+            continue;
+        }
         if !content
             && matches!(tag, "center" | "span")
             && metrics.get(&node.id()).is_some_and(|m| {
@@ -2054,11 +2208,15 @@ fn collect_article_recirculation_prune_ids(
 }
 
 pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> ElementVisibility {
+    element_visibility(el, false)
+}
+
+fn element_visibility(el: &scraper::node::Element, inherit_font: bool) -> ElementVisibility {
     if is_inert_tag(el.name()) || (el.name() == "dialog" && el.attr("open").is_none()) {
         return ElementVisibility::HardExcluded;
     }
 
-    let style_vis = el.attr("style").map(classify_inline_style);
+    let style_vis = el.attr("style").map(|s| style_visibility(s, inherit_font));
     if style_vis == Some(ElementVisibility::HardExcluded) {
         return ElementVisibility::HardExcluded;
     }
@@ -2120,7 +2278,7 @@ fn is_offscreen_px(val: &str) -> bool {
             .is_some_and(|n| n <= -1000.0)
 }
 
-pub(crate) fn classify_inline_style(style: &str) -> ElementVisibility {
+fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
     let (mut overflow_hidden, mut zero_box, mut positioned, mut offscreen) =
         (false, false, false, false);
     let mut saw_structural = false;
@@ -2151,7 +2309,9 @@ pub(crate) fn classify_inline_style(style: &str) -> ElementVisibility {
                         })
                         && n == 4
                 });
-        if (eq_any_ci(prop, &["opacity", "font-size"]) && parse_css_zero(val))
+        if ((prop.eq_ignore_ascii_case("opacity")
+            || (!inherit_font && prop.eq_ignore_ascii_case("font-size")))
+            && parse_css_zero(val))
             || (prop.eq_ignore_ascii_case("text-indent") && is_offscreen_px(val))
             || zero_clip
             || (prop.eq_ignore_ascii_case("clip-path")
@@ -3113,7 +3273,8 @@ pub(super) fn extract_svg_diagram_summary(
     }
 
     let svg_label = extract_svg_label(node, el);
-    let segments = collect_svg_text_segments(node, false);
+    let mut segments = collect_svg_text_segments(node, false);
+    segments.retain(|s| Some(s) != svg_label.as_ref());
 
     match svg_label {
         Some(label) if segments.is_empty() => Some(label),
@@ -3145,7 +3306,17 @@ pub(super) fn collect_svg_text_segments(
         if is_svg_non_content_tag(tag) || is_element_hidden_or_inert(el) {
             continue;
         }
-        if eq_any_ci(tag, &["text", "foreignobject"]) {
+        if !standalone
+            && eq_any_ci(tag, &["title", "desc"])
+            && (tag == "title"
+                || svg_node
+                    .value()
+                    .as_element()
+                    .is_some_and(|e| e.attr("aria-label").is_some()))
+        {
+            continue;
+        }
+        if eq_any_ci(tag, &["text", "foreignobject", "title", "desc"]) {
             let mut raw = String::new();
             collect_svg_visible_text(child, &mut raw);
             if let Some(seg) = collapse_non_empty(&raw) {
@@ -3164,29 +3335,52 @@ pub(super) fn collect_svg_text_segments(
 }
 
 fn is_svg_non_content_tag(tag: &str) -> bool {
-    eq_any_ci(tag, &["style", "script", "defs", "title", "desc"])
+    is_inert_tag(tag) || eq_any_ci(tag, &["defs", "symbol", "clipPath", "mask"])
 }
 
 fn collect_svg_visible_text(node: NodeRef<'_, Node>, out: &mut String) {
-    let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
+    // Draw.io uses a zero-font alignment box and resets the inherited size
+    // on a child. Other visibility exclusions still hide the entire subtree.
+    let mut stack = vec![(node, false)];
+    while let Some((node, mut zero_font)) = stack.pop() {
         match node.value() {
-            Node::Text(text) => out.push_str(text),
-            Node::Element(el)
-                if is_svg_non_content_tag(el.name()) || is_element_hidden_or_inert(el) =>
-            {
-                continue
-            }
-            Node::Element(el)
+            Node::Text(text) if !zero_font => out.push_str(text),
+            Node::Element(el) => {
+                if is_svg_non_content_tag(el.name())
+                    || element_visibility(el, true) != ElementVisibility::Visible
+                {
+                    continue;
+                }
+                for decl in el.attr("style").unwrap_or_default().split(';') {
+                    if let Some((key, value)) = decl.split_once(':') {
+                        if key.trim().eq_ignore_ascii_case("font-size") {
+                            let size = value.split('!').next().unwrap_or_default().trim();
+                            if parse_css_zero(size) {
+                                zero_font = true;
+                            } else {
+                                let number =
+                                    size.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                                if eq_any_ci(
+                                    &size[number.len()..],
+                                    &["", "px", "pt", "pc", "cm", "mm", "in", "q", "rem"],
+                                ) && number.parse::<f32>().is_ok_and(|n| n > 0.)
+                                {
+                                    zero_font = false;
+                                }
+                            }
+                        }
+                    }
+                }
                 if eq_any_ci(el.name(), &["tspan", "div", "p", "br", "li"])
                     && !out.is_empty()
-                    && !out.ends_with(char::is_whitespace) =>
-            {
-                out.push(' ');
+                    && !out.ends_with(char::is_whitespace)
+                {
+                    out.push(' ');
+                }
             }
             _ => {}
         }
-        stack.extend(node.children().rev());
+        stack.extend(node.children().rev().map(|child| (child, zero_font)));
     }
 }
 
@@ -3200,7 +3394,10 @@ fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Op
         .and_then(collapse_non_empty)
         .or_else(|| {
             node.children()
-                .filter(|child| matches!(child.value(), Node::Element(e) if e.name() == "title"))
+                .filter(|child| {
+                    matches!(child.value(), Node::Element(e) if e.name() == "title")
+                        && !is_hidden_or_inert(*child)
+                })
                 .find_map(collapsed_node_text)
         })
 }
@@ -3521,6 +3718,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
         return true;
     }
     let mut has_nested_table = false;
+    let mut has_actions = false;
     let mut cell_count = 0;
     for section in table.children() {
         let Some(tag) = section.value().as_element().map(|e| e.name()) else {
@@ -3542,6 +3740,9 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
                 let Some(ctag) = cell.value().as_element().map(|e| e.name()) else {
                     continue;
                 };
+                has_actions |= cell.value().as_element().is_some_and(|e| {
+                    has_class_token(e, "votelinks") || has_class_token(e, "actions")
+                });
                 cell_count += usize::from(ctag == "td");
                 if ctag == "th" {
                     return false;
@@ -3557,7 +3758,12 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
             }
         }
     }
-    has_nested_table || cell_count == 1
+    has_nested_table
+        || cell_count == 1
+        || (has_actions
+            && table
+                .ancestors()
+                .any(|a| matches!(a.value(),Node::Element(e) if e.name()=="table")))
 }
 
 pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
@@ -4293,7 +4499,7 @@ fn clamp_meta_string(raw: &str, max_chars: usize) -> Option<String> {
     }
 }
 
-fn normalize_meta_author(raw: &str) -> Option<String> {
+pub(super) fn normalize_meta_author(raw: &str) -> Option<String> {
     let collapsed = collapse_non_empty(raw)?;
     let stripped = strip_prefix_ci(&collapsed, "by ")
         .map(str::trim)
@@ -4321,7 +4527,7 @@ fn is_iso_ymd(s: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
-fn normalize_meta_date(raw: &str) -> Option<String> {
+pub(super) fn normalize_meta_date(raw: &str) -> Option<String> {
     let cleaned = collapse_non_empty(raw)?;
     if cleaned.chars().any(|c| c.is_control()) {
         return None;

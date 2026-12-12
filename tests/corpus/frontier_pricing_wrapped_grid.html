@@ -1,0 +1,6 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/article","status_code":200,"content_type":"text/html","expected_exit_code":0,"expected_response_classification":"ok","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["| Plan | Seats |","Core","| Basic | Unlimited |"],"forbidden_substrings":[],"expected_ui_gate_count":2,"expected_ui_gates":[{"kind":"switch","presence":"unmounted","unmounted_labels":["Annual billing"]},{"kind":"switch","presence":"unmounted","unmounted_labels":["Monthly billing"]}]}]} -->
+<main><h1>Plan comparison</h1><label for="basic-toggle">Annual billing</label><input type="checkbox" id="basic-toggle" readonly checked>
+<button role="switch" aria-checked="false">Monthly billing</button>
+<form><input type="checkbox" id="newsletter-toggle"><button role="switch">Newsletter</button></form>
+<div role="table"><div><div role="rowgroup"><div role="row"><div role="cell">Plan</div><div role="columnheader">Seats</div></div><div role="row"><div role="cell"><button role="combobox">Basic</button></div></div></div></div>
+<div role="rowgroup"><div><span>Core</span></div><div><div role="row"><div><div role="cell">Basic</div><div role="cell">Unlimited</div></div></div></div></div></div></main>

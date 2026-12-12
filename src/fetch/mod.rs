@@ -658,6 +658,7 @@ struct AcquiredPage {
     pub(super) imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
+    mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
     pub(super) navigational_links: NavigationLinks,
 }
 
@@ -680,7 +681,7 @@ impl AcquiredPage {
         expected_sha256: Option<&str>,
     ) -> Result<(AcquiredRepresentation, AcquiredPageDetails), FetchError> {
         let acquired_sha256 = match self.acquired_sha256 {
-            Some(digest) => digest,
+            Some(digest) => verify_acquired_digest(digest, expected_sha256)?,
             None => acquired_digest(&self.body, expected_sha256)?,
         };
         let final_url =
@@ -1208,6 +1209,16 @@ async fn fetch_attached_cdp(
     .map(|nav| nav.output)
 }
 
+fn static_reveal_can_escalate(error: &FetchError) -> bool {
+    matches!(
+        error,
+        FetchError::Blocked {
+            reason: BlockReason::EdgeWafBlock | BlockReason::OriginForbidden,
+            ..
+        }
+    )
+}
+
 async fn fetch_navigated_with_links(
     ctx: &RuntimeContext,
     url: &str,
@@ -1242,6 +1253,12 @@ async fn fetch_navigated_with_links(
         }
     }
 
+    let static_first = options.render == RenderMode::Auto
+        && has_browser_actions
+        && options.scroll_steps == 0
+        && options.wait_for_selector.is_none()
+        && !is_axtree
+        && !ctx.is_authenticated();
     let effective_render = if ctx.is_authenticated() {
         match options.render {
             RenderMode::Auto => RenderMode::Cronet,
@@ -1249,6 +1266,8 @@ async fn fetch_navigated_with_links(
         }
     } else if is_axtree && options.render == RenderMode::Auto {
         RenderMode::Cdp
+    } else if static_first {
+        RenderMode::Cronet
     } else if has_browser_actions {
         match options.render {
             RenderMode::Cronet => {
@@ -1291,7 +1310,8 @@ async fn fetch_navigated_with_links(
     } else {
         crate::extract::RevealPolicy::None
     };
-    let effective_source_mode = if options.source == SourceMode::Literal
+    let effective_source_mode = if static_first
+        || options.source == SourceMode::Literal
         || matches!(
             options.extract.format,
             OutputFormat::Html | OutputFormat::Axtree
@@ -1326,27 +1346,77 @@ async fn fetch_navigated_with_links(
         }
     }
 
-    let page = acquire_page(
-        ctx,
-        None,
-        &effective,
-        effective_render,
-        effective_source_mode,
-        options.wait_for_selector.as_deref(),
-        options.respect_robots,
-        is_axtree,
-        browser_reveal,
-        options.scroll_steps,
-        options.no_cache
-            || url::Url::parse(url).is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
-        options.public_only,
-        authorized_origin.as_ref(),
-        collect_links,
-        options.expected_sha256.as_deref(),
-        acquire::AcquisitionMode::Standard,
-    )
-    .await?;
+    let acquire = |render, reveal| {
+        acquire_page(
+            ctx,
+            None,
+            &effective,
+            render,
+            effective_source_mode,
+            options.wait_for_selector.as_deref(),
+            options.respect_robots,
+            is_axtree,
+            reveal,
+            options.scroll_steps,
+            options.no_cache
+                || url::Url::parse(url)
+                    .is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
+            options.public_only,
+            authorized_origin.as_ref(),
+            collect_links,
+            options.expected_sha256.as_deref(),
+            if static_first && render == RenderMode::Cronet {
+                acquire::AcquisitionMode::StaticReveal
+            } else {
+                acquire::AcquisitionMode::Standard
+            },
+        )
+    };
 
+    let result = acquire(effective_render, browser_reveal).await;
+    let page = if static_first {
+        let candidate = match result {
+            Ok(mut page) => {
+                let complete = page.status_code == 200
+                    && page.content_outcome == ContentOutcome::Complete
+                    && extract::is_html_content_type(page.content_type.as_deref())
+                    && page
+                        .parsed
+                        .get_or_insert_with(|| {
+                            ParsedHtml::parse(&extract::decode_text_bytes_cow(
+                                &page.body,
+                                page.content_type.as_deref(),
+                            ))
+                        })
+                        .satisfies_reveal(&options.extract);
+                complete.then_some(page)
+            }
+            Err(error)
+                if static_reveal_can_escalate(&error)
+                    && !options.public_only
+                    && (ctx.cef.is_available() || ctx.cdp_renderer().is_some()) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(page) = candidate {
+            page
+        } else {
+            let render = if (ctx.config.prefer_cdp || !ctx.cef.is_available())
+                && ctx.cdp_renderer().is_some()
+            {
+                RenderMode::Cdp
+            } else {
+                RenderMode::Cef
+            };
+            let mut page = acquire(render, options.extract.reveal).await?;
+            page.escalated = true;
+            page
+        }
+    } else {
+        result?
+    };
     extract_and_finalize_page_with_links(
         ctx,
         url,
@@ -1371,6 +1441,7 @@ async fn extract_and_finalize_page_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
+    let mirror_metadata = page.mirror_metadata.clone();
     let (mut representation, mut page) =
         page.into_handoff(url, options.expected_sha256.as_deref())?;
     let final_url_parsed = &page.final_url;
@@ -1423,6 +1494,7 @@ async fn extract_and_finalize_page_with_links(
                 &commit.evidence,
                 crate::policy::page_cache::now_unix_secs(),
                 &representation.acquired_sha256,
+                None,
             );
         }
         let had_page_warning = page.warning.is_some();
@@ -1476,7 +1548,20 @@ async fn extract_and_finalize_page_with_links(
                     representation.content_type.as_deref(),
                 )
             });
-            extract_markdown_links_with_titles(body_text, extract_url)
+            let mut links = extract_markdown_links_with_titles(body_text, extract_url);
+            if !representation.navigational_links.is_empty() {
+                let mut seen: std::collections::HashSet<_> = links
+                    .iter()
+                    .map(|(url, _, _)| extract::url::normalize_crawl_url(url))
+                    .collect();
+                links.extend(
+                    representation
+                        .navigational_links
+                        .drain(..)
+                        .filter(|(url, _, _)| seen.insert(extract::url::normalize_crawl_url(url))),
+                );
+            }
+            links
         } else {
             Vec::new()
         }
@@ -1497,7 +1582,21 @@ async fn extract_and_finalize_page_with_links(
         },
         ..options.extract.clone()
     };
-    let mut draft = if page.parsed.is_some() {
+    let mut draft = if matches!(
+        representation.strategy.as_str(),
+        "markdown_mirror" | "markdown_negotiated"
+    ) && !extract::has_positive_html_prefix(
+        &representation.raw_bytes,
+        representation.content_type.as_deref(),
+    ) {
+        representation::markdown_draft(
+            &representation.raw_bytes,
+            representation.content_type.as_deref(),
+            extract_url,
+            extract_url,
+            &initial_extract_opts,
+        )?
+    } else if page.parsed.is_some() {
         let body_text = decoded_body_cache.unwrap_or_else(|| {
             crate::extract::decode_text_bytes_cow(
                 &representation.raw_bytes,
@@ -1520,6 +1619,11 @@ async fn extract_and_finalize_page_with_links(
         )?
     };
     let extracted = &mut draft.document;
+    if let Some(meta) = mirror_metadata {
+        extracted.title = extracted.title.take().or(meta.title);
+        extracted.author = extracted.author.take().or(meta.author);
+        extracted.published_date = extracted.published_date.take().or(meta.published_date);
+    }
 
     if is_axtree {
         extracted.content = page.axtree_text.take().ok_or_else(|| {
@@ -1882,6 +1986,37 @@ mod tests {
     use crate::extract::{ResourceDescriptor, ResourceSalience};
     use crate::policy::{RawSourceCandidate, RawSourceKind};
     use crate::transport::TransportError;
+
+    #[test]
+    fn static_reveal_only_escalates_network_blocks() {
+        for (reason, eligible) in [
+            (BlockReason::EdgeWafBlock, true),
+            (BlockReason::OriginForbidden, true),
+            (BlockReason::CookieWall, false),
+            (BlockReason::LoginWall, false),
+            (BlockReason::RateLimited, false),
+            (BlockReason::BotChallenge, false),
+        ] {
+            assert_eq!(
+                static_reveal_can_escalate(&FetchError::Blocked {
+                    reason,
+                    status: 403,
+                    url: String::new(),
+                    detail: String::new()
+                }),
+                eligible
+            );
+        }
+        assert!(!static_reveal_can_escalate(&FetchError::Challenge {
+            status: 503,
+            url: String::new(),
+            reason: String::new()
+        }));
+        assert!(!static_reveal_can_escalate(&FetchError::RobotsDisallowed {
+            host: String::new(),
+            url: String::new()
+        }));
+    }
 
     #[test]
     fn definitive_challenge_transport_error_is_terminal() {

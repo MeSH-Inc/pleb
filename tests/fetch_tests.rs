@@ -1224,6 +1224,26 @@ for raw in sys.stdin:
             "{path}: expected FetchError::Challenge, got {:?}",
             result.map(|out| out.warning)
         );
+
+        // Static-first must reach the same renderer for ordinary blocks and
+        // incomplete HTML, without replacing an existing browser preference.
+        for route in [path, "/unmounted"] {
+            let url = format!("{origin}{route}");
+            let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+            ctx.site_cache.record(&key, "cef", 1);
+            let options = FetchOptions {
+                extract: ExtractOptions {
+                    reveal: pleb::extract::RevealPolicy::Tabs,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(matches!(
+                fetch_document(&ctx, &url, &options).await,
+                Err(FetchError::Challenge { .. })
+            ));
+            assert_eq!(ctx.site_cache.get(&key).unwrap().strategy, "cef");
+        }
     }
 }
 
@@ -1557,6 +1577,12 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
                 });
 
                 let resp: Vec<u8> = match path {
+                    "/pricing" if accepts_markdown => http_response("200 OK","text/markdown",b"Monthly plans and limits."),
+                    "/pricing" => http_response("200 OK","text/html",br#"<title>Pricing guide</title><meta name="author" content="Example Team"><meta property="article:published_time" content="2026-08-01"><link rel="alternate" type="text/markdown" href="/pricing#markdown"><main>Pricing details <a href="/html-only">Compare plans</a></main>"#),
+                    "/ignore" if accepts_markdown => http_response("200 OK","text/markdown",b"<!doctype html><html><body>Incorrect MIME</body></html>"),
+                    "/plain-alt" => http_response("200 OK","text/html",br#"<meta name=author content=Inherited><link rel="alternate" type="text/markdown" href="/plain"><main>Fallback</main>"#),
+                    "/plain" => http_response("200 OK","text/plain",b"---\nauthor: Explicit Author\n---\n\nPlans\n<script type='application/ld+json'>{\"name\":\"Hidden\"}</script>"),
+                    "/ignore" => http_response("200 OK","text/html",br#"<link rel="alternate" type="text/markdown" href="/ignore"><main>Ordinary pricing page</main>"#),
                     "/link-header" => {
                         let body = b"<html><head><title>HTML Chrome</title></head><body><main><p>Heavy HTML page.</p></main></body></html>";
                         let hdr = format!(
@@ -1575,7 +1601,7 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
                     "/html-alternate" => http_response(
                         "200 OK",
                         "text/html; charset=utf-8",
-                        b"<html><head><title>HTML Alternate Page</title><link rel=\"alternate\" type=\"text/markdown\" href=\"/mirrors/html-alt.md\"></head><body><main><p>HTML fallback body.</p></main></body></html>",
+                        b"<html><head><title>HTML Alternate Page</title><meta name=author content=Editor><link rel=\"alternate\" type=\"text/markdown\" href=\"/mirrors/html-alt.md\"></head><body><main><p>HTML fallback body.</p></main></body></html>",
                     ),
                     "/mirrors/html-alt.md" => http_response(
                         "200 OK",
@@ -1640,6 +1666,31 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         ..Default::default()
     };
 
+    let plain = fetch_document(&ctx, &format!("{base}/plain-alt"), &auto_opts)
+        .await
+        .unwrap();
+    assert_eq!(plain.author.as_deref(), Some("Explicit Author"));
+    assert!(plain.content.contains("Plans") && !plain.content.contains("Hidden"));
+    let fetched =
+        pleb::fetch::fetch_document_with_links(&ctx, &format!("{base}/pricing"), &auto_opts, true)
+            .await
+            .unwrap();
+    assert!(fetched
+        .discovered_links_with_titles
+        .iter()
+        .any(|(url, _, _)| url.path() == "/html-only"));
+    let pricing = fetched.output;
+    assert_eq!(pricing.strategy, "markdown_negotiated");
+    assert_eq!(pricing.title.as_deref(), Some("Pricing guide"));
+    assert_eq!(pricing.author.as_deref(), Some("Example Team"));
+    assert_eq!(pricing.published_date.as_deref(), Some("2026-08-01"));
+    assert!(pricing.content.contains("Monthly plans"));
+    let ignored = fetch_document(&ctx, &format!("{base}/ignore"), &auto_opts)
+        .await
+        .unwrap();
+    assert!(ignored.content.contains("Ordinary pricing page"));
+    assert_ne!(ignored.strategy, "markdown_negotiated");
+
     // 1. HTTP Link header Markdown mirror follow in SourceMode::Auto.
     let link_res = fetch_document(&ctx, &format!("{base}/link-header"), &auto_opts)
         .await
@@ -1662,6 +1713,7 @@ async fn source_negotiation_follows_http_link_html_alternate_and_accept_markdown
         .await
         .unwrap();
     assert_eq!(alt_res.strategy, "markdown_mirror");
+    assert_eq!(alt_res.author.as_deref(), Some("Editor"));
     assert!(alt_res.final_url.ends_with("/html-alternate"));
     assert_eq!(alt_res.title.as_deref(), Some("HTML Alt Mirror"));
     assert!(alt_res.content.contains("From HTML head link alternate."));
@@ -4704,9 +4756,14 @@ async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize
                     .lines()
                     .any(|line| line.to_ascii_lowercase().starts_with("if-none-match:"));
                 let response = match route.split('?').next().unwrap() {
-                    "/stale" if revalidate => {
+                    "/stale" | "/stale-controls" if revalidate => {
                         conditional.fetch_add(1, Ordering::SeqCst);
                         b"HTTP/1.1 304 Not Modified\r\nETag: \"digest-v1\"\r\nCache-Control: public, max-age=120\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    "/controls" | "/stale-controls" => {
+                        let body="<main><button aria-expanded=false aria-controls=details>Details</button><div id=details hidden>Hidden panel text</div></main>";
+                        let control=if route=="/controls" {"max-age=120"} else {"no-cache"};
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: {control}\r\nETag: \"digest-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
                     }
                     "/document" | "/stale" | "/with-mirror" => {
                         let extra = match route.split('?').next().unwrap() {
@@ -4944,6 +5001,47 @@ async fn wave14_authenticated_hit_then_miss_uses_only_fixed_advisory() {
     assert_eq!(mismatch.kind(), "digest_mismatch");
     assert!(!mismatch.to_string().contains("private=secret"));
     assert!(!mismatch.to_string().contains("PrivateHeading"));
+}
+
+#[tokio::test]
+async fn static_reveal_digest_mismatch_neither_admits_nor_renews() {
+    let (base, _, _, conditional) = spawn_projection_server().await;
+    let state = TempStateDir::new();
+    let ctx = projection_context(&state);
+    let mut options = FetchOptions {
+        respect_robots: false,
+        extract: ExtractOptions {
+            reveal: pleb::extract::RevealPolicy::Disclosures,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let wrong = Some("0".repeat(64).parse().unwrap());
+    options.expected_sha256 = wrong.clone();
+    assert!(matches!(
+        fetch_document(&ctx, &format!("{base}/controls"), &options).await,
+        Err(FetchError::DigestMismatch { .. })
+    ));
+    assert_eq!(
+        pleb::policy::page_cache::page_cache_stats(state.path()).entries,
+        0
+    );
+    let url = format!("{base}/stale-controls");
+    options.expected_sha256 = None;
+    assert!(fetch_document(&ctx, &url, &options)
+        .await
+        .unwrap()
+        .content
+        .contains("Hidden panel text"));
+    options.expected_sha256 = wrong;
+    assert!(matches!(
+        fetch_document(&ctx, &url, &options).await,
+        Err(FetchError::DigestMismatch { .. })
+    ));
+    let before = conditional.load(Ordering::SeqCst);
+    options.expected_sha256 = None;
+    fetch_document(&ctx, &url, &options).await.unwrap();
+    assert_eq!(conditional.load(Ordering::SeqCst), before + 1);
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@ pub enum UiGateKind {
     Tablist,
     Disclosure,
     Pagination,
+    Switch,
     ModalOverlay,
     VisualCanvas,
 }
@@ -37,6 +38,7 @@ impl UiGateKind {
         match self {
             Self::Tablist => "tablist",
             Self::Disclosure => "disclosure",
+            Self::Switch => "switch",
             Self::Pagination => "pagination",
             Self::ModalOverlay => "modal_overlay",
             Self::VisualCanvas => "visual_canvas",
@@ -162,7 +164,7 @@ pub(crate) fn sanitize_cue_label(raw: &str) -> Option<String> {
 fn collect_cue_labels(visible_labels: &mut Vec<String>, gate: &UiGateDescriptor) {
     let in_dom_labels = match gate.kind {
         UiGateKind::Tablist | UiGateKind::Disclosure => gate.in_dom_labels.as_slice(),
-        UiGateKind::Pagination => &[],
+        UiGateKind::Pagination | UiGateKind::Switch => &[],
         // Omit aria-label-only opaque widget names from the cue.
         UiGateKind::ModalOverlay | UiGateKind::VisualCanvas => return,
     };
@@ -243,6 +245,7 @@ pub fn format_ui_gates_cue_with_details(
     let mut in_dom_disclosures = 0usize;
     let mut unmounted_tabs = 0usize;
     let mut unmounted_disclosures = 0usize;
+    let mut switch_count = 0;
     let mut pagination_count = 0usize;
     let mut modal_count = 0usize;
     let mut canvas_count = 0usize;
@@ -282,6 +285,7 @@ pub fn format_ui_gates_cue_with_details(
                     }
                 }
             }
+            UiGateKind::Switch => switch_count += gate.gated_count,
             UiGateKind::Pagination => {
                 pagination_count += gate.gated_count;
             }
@@ -290,8 +294,13 @@ pub fn format_ui_gates_cue_with_details(
         }
     }
 
-    let has_non_in_dom =
-        unmounted_tabs + unmounted_disclosures + pagination_count + modal_count + canvas_count > 0;
+    let has_non_in_dom = unmounted_tabs
+        + unmounted_disclosures
+        + switch_count
+        + pagination_count
+        + modal_count
+        + canvas_count
+        > 0;
     let in_dom_total = in_dom_tabs + in_dom_disclosures;
 
     let mut summary_parts = Vec::new();
@@ -313,6 +322,9 @@ pub fn format_ui_gates_cue_with_details(
             "unmounted disclosure",
             "unmounted disclosures",
         ));
+    }
+    if switch_count > 0 {
+        summary_parts.push(plural(switch_count, "switch", "switches"));
     }
     if pagination_count > 0 {
         summary_parts.push(plural(
@@ -398,6 +410,7 @@ pub fn format_ui_gates_cue_with_details(
 // ── Single-pass O(N) disclosure & UI-gate analyzer ─────────────
 
 pub(crate) struct DisclosurePlan {
+    unresolved_trigger: bool,
     pub(crate) baseline_root_id: Option<NodeId>,
     pub(crate) rescued_panels: HashMap<NodeId, RescuedPanelMeta>,
     pub(crate) pending_gates: Vec<PendingUiGate>,
@@ -463,7 +476,7 @@ struct DisclosureCandidate {
     section_heading: Option<String>,
 }
 
-struct PaginationCandidate {
+struct ControlCandidate {
     node_id: NodeId,
     section_heading: Option<String>,
 }
@@ -488,7 +501,9 @@ struct AnalyzerState<'a> {
     tabs: Vec<TabCandidate>,
     tabpanels: HashSet<NodeId>,
     disclosure_buttons: Vec<DisclosureCandidate>,
-    pagination_buttons: Vec<PaginationCandidate>,
+    switches: Vec<ControlCandidate>,
+    labels: HashMap<&'a str, NodeId>,
+    pagination_buttons: Vec<ControlCandidate>,
     open_modals: Vec<ModalCandidate>,
     canvases: Vec<CanvasCandidate>,
     seq: u32,
@@ -520,6 +535,7 @@ pub(crate) fn plan_disclosures_and_gates(
 ) -> DisclosurePlan {
     if !matches!(mode, ExtractionScope::Clean | ExtractionScope::Article) {
         return DisclosurePlan {
+            unresolved_trigger: false,
             baseline_root_id: None,
             rescued_panels: HashMap::new(),
             pending_gates: Vec::new(),
@@ -540,6 +556,8 @@ pub(crate) fn plan_disclosures_and_gates(
         tabs: Vec::new(),
         tabpanels: HashSet::new(),
         disclosure_buttons: Vec::new(),
+        switches: Vec::new(),
+        labels: HashMap::new(),
         pagination_buttons: Vec::new(),
         open_modals: Vec::new(),
         canvases: Vec::new(),
@@ -594,6 +612,7 @@ pub(crate) fn plan_disclosures_and_gates(
     let mut rescued_hidden_count = 0usize;
     let mut pending_gates: Vec<PendingUiGate> = Vec::new();
 
+    let mut unresolved_trigger = false;
     // 1. Resolve tablists in document order.
     let mut tab_groups: Vec<TabGroupKey> = Vec::new();
     let mut grouped_tabs: HashMap<TabGroupKey, Vec<TabCandidate>> = HashMap::new();
@@ -632,8 +651,17 @@ pub(crate) fn plan_disclosures_and_gates(
             let Some(node) = doc.tree.get(tab.node_id) else {
                 continue;
             };
-            if let Some(label) = extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES) {
+            if let Some(label) = extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES)
+                .or_else(|| {
+                    node.value()
+                        .as_element()?
+                        .attr("aria-label")
+                        .and_then(sanitize_cue_label)
+                })
+            {
                 eligible_tabs.push((tab, label));
+            } else if tab.aria_selected != Some(true) {
+                unresolved_trigger |= effective_reveal.reveals_tabs();
             }
         }
         if eligible_tabs.is_empty() {
@@ -691,6 +719,9 @@ pub(crate) fn plan_disclosures_and_gates(
                         }
                     }
                 } else if tab.aria_selected != Some(false) {
+                    // Keep ambiguous controls out of public gate counts while
+                    // allowing a browser to inspect a dynamically mounted group.
+                    unresolved_trigger |= effective_reveal.reveals_tabs();
                     continue;
                 }
             }
@@ -824,6 +855,7 @@ pub(crate) fn plan_disclosures_and_gates(
             continue;
         };
         let Some(label) = extract_bounded_visible_text(c_node, MAX_UI_GATE_LABEL_BYTES) else {
+            unresolved_trigger |= effective_reveal.reveals_disclosures();
             continue;
         };
         let targets = resolve_disclosure_targets(
@@ -914,11 +946,15 @@ pub(crate) fn plan_disclosures_and_gates(
                     }
                 } else if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
                     group.items.push(PendingGateItem::Unmounted { label });
+                } else {
+                    unresolved_trigger |= effective_reveal.reveals_disclosures();
                 }
             }
             _ => {
                 if label.chars().filter(|c| c.is_alphabetic()).count() >= 3 {
                     group.items.push(PendingGateItem::Unmounted { label });
+                } else {
+                    unresolved_trigger |= effective_reveal.reveals_disclosures();
                 }
             }
         }
@@ -926,6 +962,59 @@ pub(crate) fn plan_disclosures_and_gates(
     if let Some(g) = pending_disclosures.take() {
         if !g.items.is_empty() {
             pending_gates.push(g);
+        }
+    }
+
+    // Switches are descriptive only. Never treat them as clickable disclosures.
+    for switch in &state.switches {
+        let Some(meta) = state.nodes.get(&switch.node_id) else {
+            continue;
+        };
+        if !is_visible_in_landmark_control(meta, baseline_root_id, true, &state.nodes) {
+            continue;
+        }
+        let Some(node) = doc.tree.get(switch.node_id) else {
+            continue;
+        };
+        let Some(el) = node.value().as_element() else {
+            continue;
+        };
+        let label = el
+            .attr("aria-label")
+            .and_then(sanitize_cue_label)
+            .or_else(|| extract_bounded_visible_text(node, MAX_UI_GATE_LABEL_BYTES))
+            .or_else(|| {
+                let id = el.attr("id")?;
+                if state.unique_id_to_node.get(id) != Some(&node.id()) {
+                    return None;
+                }
+                let label_id = *state.labels.get(id)?;
+                if state.nodes.get(&label_id)?.enclosing_landmark != meta.enclosing_landmark {
+                    return None;
+                }
+                extract_bounded_visible_text(doc.tree.get(label_id)?, MAX_UI_GATE_LABEL_BYTES)
+            });
+        if let Some(label) = label {
+            if el.attr("role") != Some("switch")
+                && ![el.attr("id").unwrap_or_default(), &label].iter().any(|s| {
+                    s.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                        matches!(
+                            word.to_ascii_lowercase().as_str(),
+                            "billing" | "pricing" | "monthly" | "annual" | "yearly"
+                        )
+                    })
+                })
+            {
+                continue;
+            }
+            pending_gates.push(PendingUiGate {
+                kind: UiGateKind::Switch,
+                section_heading: switch.section_heading.clone(),
+                active_label: None,
+                capped: false,
+                opaque_only: false,
+                items: vec![PendingGateItem::Unmounted { label }],
+            });
         }
     }
 
@@ -1048,9 +1137,35 @@ pub(crate) fn plan_disclosures_and_gates(
     }
 
     DisclosurePlan {
+        unresolved_trigger,
         baseline_root_id: Some(baseline_root_id),
         rescued_panels,
         pending_gates,
+    }
+}
+
+impl DisclosurePlan {
+    // Inspect the uncapped plan, including controls beyond the public descriptor limit.
+    pub(super) fn satisfies(&self, reveal: RevealPolicy, survivors: &HashSet<NodeId>) -> bool {
+        let mut expanded = false;
+        if self.unresolved_trigger {
+            return false;
+        }
+        for gate in &self.pending_gates {
+            if !((gate.kind == UiGateKind::Tablist && reveal.reveals_tabs())
+                || (gate.kind == UiGateKind::Disclosure && reveal.reveals_disclosures()))
+            {
+                continue;
+            }
+            for item in &gate.items {
+                if !matches!(item, PendingGateItem::Expanded { panel_ids, .. } if panel_ids.iter().all(|id| survivors.contains(id)))
+                {
+                    return false;
+                }
+                expanded = true;
+            }
+        }
+        expanded
     }
 }
 
@@ -1539,6 +1654,32 @@ fn analyze_tree<'a>(
                         });
                     }
 
+                    if !ctx.in_form && enclosing_landmark.is_some() && el.attr("form").is_none() {
+                        if tag == "label" {
+                            if let Some(id) = el.attr("for") {
+                                if !ctx.in_boilerplate
+                                    && !ancestor_hard_excluded
+                                    && nearest_hidden_ancestor.is_none()
+                                    && visibility == ElementVisibility::Visible
+                                {
+                                    state.labels.insert(id, node.id());
+                                }
+                            }
+                        }
+                        let toggle = tag == "input"
+                            && el.attr("type") == Some("checkbox")
+                            && el.attr("id").is_some_and(|id| {
+                                id.split(['-', '_']).any(|t| {
+                                    matches!(t, "billing" | "pricing" | "toggle" | "switch")
+                                })
+                            });
+                        if !is_disabled && (role == Some("switch") || toggle) {
+                            state.switches.push(ControlCandidate {
+                                node_id: node.id(),
+                                section_heading: state.current_section_heading.clone(),
+                            });
+                        }
+                    }
                     let is_button_ctrl =
                         tag == "button" || role.is_some_and(|r| r.eq_ignore_ascii_case("button"));
                     if is_button_ctrl && !is_disabled {
@@ -1574,7 +1715,7 @@ fn analyze_tree<'a>(
                                 .attr("type")
                                 .is_none_or(|t| t.trim().eq_ignore_ascii_case("submit"));
                         if !is_submit {
-                            state.pagination_buttons.push(PaginationCandidate {
+                            state.pagination_buttons.push(ControlCandidate {
                                 node_id: node.id(),
                                 section_heading: state.current_section_heading.clone(),
                             });

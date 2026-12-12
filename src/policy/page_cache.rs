@@ -137,6 +137,13 @@ pub struct CachedLink(
 pub type CachedNavigationLinks = Vec<CachedLink>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MirrorMetadata {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PageCacheRecordHeader {
     #[serde(default)]
     verified_public_egress: bool,
@@ -153,6 +160,8 @@ struct PageCacheRecordHeader {
     final_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extract_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mirror_metadata: Option<MirrorMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     navigational_links: Option<CachedNavigationLinks>,
     status_code: u16,
@@ -189,6 +198,7 @@ pub struct CachedPageEntry {
     pub request_url: String,
     pub final_url: String,
     pub extract_base_url: Option<String>,
+    pub(crate) mirror_metadata: Option<MirrorMetadata>,
     pub navigational_links: Option<CachedNavigationLinks>,
     pub status_code: u16,
     pub content_type: Option<String>,
@@ -768,6 +778,7 @@ impl PageCache {
             evidence,
             now_unix,
             None,
+            None,
         )
     }
 
@@ -783,6 +794,7 @@ impl PageCache {
         evidence: &HttpCacheEvidence,
         now: u64,
         digest: &str,
+        mirror_metadata: Option<MirrorMetadata>,
     ) {
         let expected_revision = stale
             .filter(|(stale_key, _)| *stale_key == key)
@@ -796,6 +808,7 @@ impl PageCache {
                 evidence,
                 now,
                 Some(digest),
+                mirror_metadata,
             )
             .unwrap_or(false);
         if !stored {
@@ -815,6 +828,7 @@ impl PageCache {
         evidence: &HttpCacheEvidence,
         now_unix: u64,
         body_sha256: Option<&str>,
+        mirror_metadata: Option<MirrorMetadata>,
     ) -> Result<bool> {
         if !is_valid_key_hex(key_hex)
             || input.status_code != 200
@@ -851,6 +865,7 @@ impl PageCache {
             request_url: input.request_url.clone(),
             final_url: input.final_url.clone(),
             extract_base_url: input.extract_base_url.clone(),
+            mirror_metadata,
             navigational_links: input.navigational_links.clone(),
             status_code: input.status_code,
             content_type: input.content_type.clone(),
@@ -1000,7 +1015,9 @@ impl PageCache {
             request_url: stale.request_url.clone(),
             final_url: stale.final_url.clone(),
             extract_base_url: stale.extract_base_url.clone(),
-            navigational_links: stale.navigational_links.clone(),
+            // A Markdown-only 304 does not validate the HTML discovery response.
+            mirror_metadata: None,
+            navigational_links: None,
             status_code: 200,
             content_type: stale.content_type.clone(),
             strategy: stale.strategy.clone(),
@@ -1027,6 +1044,7 @@ impl PageCache {
             request_url: refreshed.request_url.clone(),
             final_url: refreshed.final_url.clone(),
             extract_base_url: refreshed.extract_base_url.clone(),
+            mirror_metadata: refreshed.mirror_metadata.clone(),
             navigational_links: refreshed.navigational_links.clone(),
             status_code: 200,
             content_type: refreshed.content_type.clone(),
@@ -1352,6 +1370,7 @@ fn read_verified_record_anchored(
             request_url: header.request_url,
             final_url: header.final_url,
             extract_base_url: header.extract_base_url,
+            mirror_metadata: header.mirror_metadata.clone(),
             navigational_links: header.navigational_links,
             status_code: header.status_code,
             content_type: header.content_type,
@@ -2041,6 +2060,11 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
             ev,
             100,
             &sha256_hex(input().body),
+            Some(MirrorMetadata {
+                title: Some("HTML title".into()),
+                author: None,
+                published_date: None,
+            }),
         )
     };
     commit(miss, &evidence);
@@ -2063,6 +2087,8 @@ fn mirror_cas_and_public_provenance_survive_revalidation() {
         )
         .unwrap()
         .unwrap();
+    assert!(old.mirror_metadata.is_some());
+    assert!(newer.mirror_metadata.is_none());
     assert!(!newer.replay_allowed(true, false));
     assert_eq!(newer.redirect_urls, old.redirect_urls);
     old.redirect_urls.clear();

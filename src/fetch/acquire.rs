@@ -32,6 +32,7 @@ use crate::transport::{
 #[derive(Clone, Copy)]
 pub(super) enum AcquisitionMode<'a> {
     Standard,
+    StaticReveal,
     PublicEvidenceCapture { robots_client: &'a TransportClient },
 }
 
@@ -214,12 +215,12 @@ pub(super) fn reject_probe_challenge(
 
 fn probe_is_binary_or_html(
     response: &crate::transport::HttpResponse,
-    evidence_capture: bool,
+    reject_html: bool,
 ) -> Result<bool, FetchError> {
     let content_type = response.content_type.as_deref();
     let body = &response.body;
     reject_probe_challenge(response)?;
-    if evidence_capture && extract::has_positive_html_prefix(body, content_type) {
+    if reject_html && extract::has_positive_html_prefix(body, content_type) {
         return Ok(true);
     }
     Ok(extract::detect_binary_content_full(content_type, body).is_some())
@@ -406,6 +407,7 @@ fn cached_entry_to_acquired_page(
         imperative_tools: Vec::new(),
         capture_meta: Default::default(),
         pending_pdf_cache: None,
+        mirror_metadata: entry.mirror_metadata,
         navigational_links: entry
             .navigational_links
             .unwrap_or_default()
@@ -413,6 +415,35 @@ fn cached_entry_to_acquired_page(
             .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
             .collect(),
     }
+}
+
+fn cache_navigation(
+    navigational_links: &super::NavigationLinks,
+) -> crate::policy::page_cache::CachedNavigationLinks {
+    navigational_links
+        .iter()
+        .filter(|(url, _, _)| !crate::policy::page_cache::credential_query(url))
+        .map(|(url, title, priority)| {
+            crate::policy::page_cache::CachedLink(url.to_string(), title.clone(), *priority)
+        })
+        .collect()
+}
+
+// HTML contributes metadata and navigation only until its own freshness ends.
+// A Markdown validator cannot extend the lifetime of either.
+fn html_covers_markdown(html: &HttpCacheEvidence, markdown: &HttpCacheEvidence, now: u64) -> bool {
+    let expiry = |ev: &HttpCacheEvidence| {
+        crate::policy::page_cache::evaluate_admission_expiry(
+            ev,
+            200,
+            ContentOutcome::Complete,
+            0,
+            ev.etag.as_deref(),
+            ev.last_modified.as_deref(),
+            now,
+        )
+    };
+    matches!((expiry(html), expiry(markdown)), (Some(h), Some(m)) if h > now && h >= m)
 }
 
 fn can_admit_final_urls(
@@ -828,6 +859,7 @@ pub(super) async fn acquire_raw_source(
                 &resp.cache_evidence,
                 now,
                 &digest,
+                None,
             );
         }
     }
@@ -982,6 +1014,7 @@ async fn raw_source_output(
 }
 
 struct MarkdownMirror {
+    self_request: bool,
     lookup: Option<(String, u64, Option<u64>)>,
     cached: bool,
     body: Vec<u8>,
@@ -1000,6 +1033,7 @@ async fn fetch_validated_mirror(
     respect_robots: bool,
     max_bytes: usize,
     allow_plain_text: bool,
+    self_request: bool,
     stateless_anonymous: bool,
     public_only: bool,
     mode: AcquisitionMode<'_>,
@@ -1048,6 +1082,7 @@ async fn fetch_validated_mirror(
                 )
                 .await?;
                 return Ok(Some(MarkdownMirror {
+                    self_request,
                     lookup: None,
                     cached: true,
                     url: mirror_url,
@@ -1129,7 +1164,7 @@ async fn fetch_validated_mirror(
             let Some(loc) = hop_resp.location_header.as_deref() else {
                 return Ok(None);
             };
-            if hop >= 10 {
+            if self_request || hop >= 10 {
                 return Ok(None);
             }
             let Some(next_url) = current_mirror
@@ -1184,8 +1219,7 @@ async fn fetch_validated_mirror(
         }
     };
     let fresh_digest = evidence_capture.then(|| sha256_hex(&resp.body));
-    let binary_or_html =
-        probe_is_binary_or_html(&resp, evidence_capture).inspect_err(|_| evict_mirror())?;
+    let binary_or_html = probe_is_binary_or_html(&resp, true).inspect_err(|_| evict_mirror())?;
     let mime_ok = if allow_plain_text {
         !resp.is_html() && is_mirror_acceptable_content_type(resp.content_type.as_deref())
     } else {
@@ -1202,6 +1236,7 @@ async fn fetch_validated_mirror(
         return Ok(None);
     }
     Ok(Some(MarkdownMirror {
+        self_request,
         lookup: mirror_lookup,
         cached: false,
         url: url::Url::parse(&resp.final_url).unwrap_or(current_mirror),
@@ -1221,6 +1256,7 @@ async fn try_fetch_markdown_mirror(
     link_header: Option<&str>,
     html_body: &str,
     parsed_html: &mut Option<ParsedHtml>,
+    already_negotiated: bool,
     source_mode: SourceMode,
     respect_robots: bool,
     max_bytes: usize,
@@ -1229,17 +1265,23 @@ async fn try_fetch_markdown_mirror(
     public_only: bool,
     mode: AcquisitionMode<'_>,
 ) -> Result<Option<MarkdownMirror>, FetchError> {
-    let final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
+    let mut final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
+    final_url_parsed.set_fragment(None);
 
     let advertised = link_header
         .and_then(|h| parse_markdown_link_header(h, &final_url_parsed))
         .or_else(|| {
             let doc = parsed_html.get_or_insert_with(|| ParsedHtml::parse(html_body));
-            doc.markdown_alternate_url(&final_url_parsed)
+            doc.markdown_advertisement(
+                &final_url_parsed,
+                !already_negotiated && source_mode == SourceMode::Auto,
+            )
         });
 
-    if let Some(mirror_url) = advertised {
-        if mirror_url == final_url_parsed {
+    if let Some(mut mirror_url) = advertised {
+        mirror_url.set_fragment(None);
+        let self_request = mirror_url == final_url_parsed;
+        if self_request && (already_negotiated || source_mode != SourceMode::Auto) {
             return Ok(None);
         }
         return fetch_validated_mirror(
@@ -1249,7 +1291,8 @@ async fn try_fetch_markdown_mirror(
             authorized_origin,
             respect_robots,
             max_bytes,
-            true,
+            !self_request,
+            self_request,
             stateless_anonymous,
             public_only,
             mode,
@@ -1276,6 +1319,7 @@ async fn try_fetch_markdown_mirror(
                 authorized_origin,
                 respect_robots,
                 max_bytes,
+                false,
                 false,
                 stateless_anonymous,
                 public_only,
@@ -1308,6 +1352,11 @@ pub(super) async fn acquire_page(
     mode: AcquisitionMode<'_>,
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let evidence_capture = mode.is_public_capture();
+    let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
+    // Only the selected representation must match. An incomplete static page
+    // may still need browser rendering, but must never seed or renew the cache.
+    let probe_pin = expected_sha256.filter(|_| static_probe);
+    let expected_sha256 = expected_sha256.filter(|_| !static_probe);
     let start = Instant::now();
     if public_only {
         ensure_public_only_url(parsed)?;
@@ -1522,7 +1571,9 @@ pub(super) async fn acquire_page(
             }
             crate::policy::PageCacheLookup::Stale(entry) if compatible(&entry) => {
                 check_cached_robots(ctx, &entry, host, respect_robots, public_only).await?;
-                stale_entry = Some(entry);
+                if probe_pin.is_none_or(|pin| sha256_hex(&entry.body).eq_ignore_ascii_case(pin)) {
+                    stale_entry = Some(entry);
+                }
             }
             _ => {}
         }
@@ -1834,7 +1885,7 @@ pub(super) async fn acquire_page(
                             key_hex,
                             stale,
                             &cache_evidence,
-                            expected_sha256,
+                            expected_sha256.or(probe_pin),
                         )? {
                             let entry_limit = crate::transport::effective_response_body_limit(
                                 crate::transport::BodySizeLimits {
@@ -1962,7 +2013,7 @@ pub(super) async fn acquire_page(
                         }
                         _ => None,
                     };
-                    if !evidence_capture {
+                    if !evidence_capture && !static_probe {
                         ctx.site_cache.record(
                             &site_key,
                             network_strategy,
@@ -1987,6 +2038,7 @@ pub(super) async fn acquire_page(
                         imperative_tools: Vec::new(),
                         capture_meta: Default::default(),
                         pending_pdf_cache,
+                        mirror_metadata: None,
                         navigational_links: Vec::new(),
                     });
                 }
@@ -2140,11 +2192,16 @@ pub(super) async fn acquire_page(
                                content_type: Option<String>,
                                strategy: &str,
                                parsed,
+                               mirror_metadata: Option<
+        crate::policy::page_cache::MirrorMetadata,
+    >,
                                navigational_links: super::NavigationLinks,
                                admit_evidence: &crate::transport::HttpCacheEvidence|
      -> Result<AcquiredPage, FetchError> {
         let now = now_unix_secs();
         let can_store = !evidence_capture
+            && (strategy != "markdown_mirror"
+                || html_covers_markdown(&cache_evidence, admit_evidence, now))
             && !retried_406
             && can_admit_final_urls(ctx, &final_url, extract_base_url.as_ref())
             && ctx.page_cache.can_admit_store(
@@ -2161,7 +2218,14 @@ pub(super) async fn acquire_page(
             fresh_digest.unwrap_or_else(|| sha256_hex(&body)),
             expected_sha256,
         )?;
-        if can_store && !skip_cache_admit {
+        // Self-negotiation uses only the independent Markdown key below.
+        // Never alias that response to the initial HTML Accept class.
+        let negotiated_after_html = strategy == "markdown_negotiated" && mirror_metadata.is_some();
+        if can_store
+            && !skip_cache_admit
+            && !negotiated_after_html
+            && probe_pin.is_none_or(|pin| acquired_sha256.eq_ignore_ascii_case(pin))
+        {
             if let (Some(key_hex), Some(gen)) = (cache_key.as_ref(), cache_gen) {
                 let stale = cache_key.as_deref().zip(observed_revision);
                 ctx.page_cache.commit_or_evict(
@@ -2172,21 +2236,8 @@ pub(super) async fn acquire_page(
                         request_url: url_str.to_string(),
                         final_url: final_url.clone(),
                         extract_base_url: extract_base_url.as_ref().map(|u| u.to_string()),
-                        navigational_links: (strategy == "markdown_mirror").then(|| {
-                            navigational_links
-                                .iter()
-                                .filter(|(url, _, _)| {
-                                    !crate::policy::page_cache::credential_query(url)
-                                })
-                                .map(|(url, title, priority)| {
-                                    crate::policy::page_cache::CachedLink(
-                                        url.to_string(),
-                                        title.clone(),
-                                        *priority,
-                                    )
-                                })
-                                .collect()
-                        }),
+                        navigational_links: (strategy == "markdown_mirror")
+                            .then(|| cache_navigation(&navigational_links)),
                         status_code: status,
                         content_type: content_type.clone(),
                         strategy: strategy.to_string(),
@@ -2196,10 +2247,11 @@ pub(super) async fn acquire_page(
                     admit_evidence,
                     now,
                     &acquired_sha256,
+                    mirror_metadata.clone(),
                 );
             }
         }
-        if !evidence_capture {
+        if !evidence_capture && !static_probe {
             ctx.site_cache.record(
                 &site_key,
                 network_strategy,
@@ -2224,6 +2276,7 @@ pub(super) async fn acquire_page(
             imperative_tools: Vec::new(),
             capture_meta: Default::default(),
             pending_pdf_cache: None,
+            mirror_metadata,
             navigational_links,
         })
     };
@@ -2243,6 +2296,7 @@ pub(super) async fn acquire_page(
                     content_type,
                     "markdown_negotiated",
                     None,
+                    None,
                     Vec::new(),
                     &cache_evidence,
                 );
@@ -2257,6 +2311,9 @@ pub(super) async fn acquire_page(
                     link_header.as_deref(),
                     &body,
                     &mut parsed_html,
+                    effective_accept_markdown
+                        || retried_406
+                        || is_markdown_content_type(content_type.as_deref()),
                     source_mode,
                     respect_robots,
                     max_bytes,
@@ -2269,8 +2326,15 @@ pub(super) async fn acquire_page(
                 {
                     let nav_base = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
                     let mut nav_bytes = 0;
-                    let nav_links = parsed_html
-                        .get_or_insert_with(|| ParsedHtml::parse(&body))
+                    let html = parsed_html.get_or_insert_with(|| ParsedHtml::parse(&body));
+                    let meta = html.document_metadata();
+                    let metadata = crate::policy::page_cache::MirrorMetadata {
+                        title: html.title().filter(|t| t.len() <= 4096),
+                        author: meta.author,
+                        published_date: meta.published_date,
+                    };
+                    let self_request = mirror.self_request;
+                    let nav_links = html
                         .navigation_links(&nav_base)
                         .into_iter()
                         .take(256)
@@ -2285,6 +2349,8 @@ pub(super) async fn acquire_page(
                     let mut combined = mirror.cache_evidence.clone();
                     combined.markdown_discovery_checked = true;
                     combine_evidence(&mut combined, &cache_evidence);
+                    let cache_html =
+                        html_covers_markdown(&cache_evidence, &combined, now_unix_secs());
                     let mut page = record_network_page(
                         mirror.body,
                         mirror.fresh_digest,
@@ -2294,8 +2360,13 @@ pub(super) async fn acquire_page(
                             .content_type
                             .clone()
                             .or_else(|| Some("text/markdown".to_string())),
-                        "markdown_mirror",
+                        if self_request {
+                            "markdown_negotiated"
+                        } else {
+                            "markdown_mirror"
+                        },
                         None,
+                        Some(metadata),
                         nav_links,
                         &combined,
                     )?;
@@ -2303,7 +2374,7 @@ pub(super) async fn acquire_page(
                     if let (Some((key, gen, revision)), Some(digest)) =
                         (mirror.lookup, page.acquired_sha256.as_deref())
                     {
-                        if !skip_cache_admit && mirror.url != *parsed {
+                        if !skip_cache_admit && (self_request || mirror.url != *parsed) {
                             if PageCacheKey::build(&mirror.url, AcceptClass::MarkdownNegotiate)
                                 .key_hex()
                                 != key
@@ -2322,16 +2393,26 @@ pub(super) async fn acquire_page(
                                     request_url: mirror.url.to_string(),
                                     final_url: mirror.url.to_string(),
                                     extract_base_url: None,
-                                    navigational_links: None,
+                                    navigational_links: (self_request && cache_html)
+                                        .then(|| cache_navigation(&page.navigational_links)),
                                     status_code: 200,
                                     content_type: mirror.content_type,
                                     strategy: "markdown_negotiated".into(),
                                     content_outcome: ContentOutcome::Complete,
                                     body: &page.body,
                                 },
-                                &mirror.cache_evidence,
+                                if self_request {
+                                    &combined
+                                } else {
+                                    &mirror.cache_evidence
+                                },
                                 now_unix_secs(),
                                 digest,
+                                if self_request && cache_html {
+                                    page.mirror_metadata.clone()
+                                } else {
+                                    None
+                                },
                             );
                         }
                     }
@@ -2347,6 +2428,7 @@ pub(super) async fn acquire_page(
                 content_type,
                 network_strategy,
                 parsed_html,
+                None,
                 Vec::new(),
                 &cache_evidence,
             )
@@ -2441,12 +2523,20 @@ pub(super) async fn acquire_page(
                 imperative_tools: Vec::new(),
                 capture_meta: Default::default(),
                 pending_pdf_cache: None,
+                mirror_metadata: None,
                 navigational_links: Vec::new(),
             })
         }
         ResponseClassification::Blocked { status, reason } => {
-            // A challenge or HTTP error the renderer observed at the target is the verdict;
-            // any other render failure keeps the original network block.
+            if reason == BlockReason::CookieWall {
+                return Err(FetchError::Blocked {
+                    url: final_url,
+                    status,
+                    reason,
+                    detail: format_block_detail("cookies required", &diagnostics),
+                });
+            }
+            // Preserve a challenge or HTTP error observed by the renderer.
             let render_failure = |backend: &str, err: FetchError| match err {
                 FetchError::Challenge { .. } | FetchError::HttpError { .. } => err,
                 _ => FetchError::Blocked {
@@ -2787,7 +2877,8 @@ fn classify_rendered_result(
                 imperative_tools,
                 capture_meta,
                 pending_pdf_cache: None,
-                navigational_links: Vec::new(),
+                mirror_metadata: None,
+        navigational_links: Vec::new(),
             })
         }
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
@@ -2811,7 +2902,8 @@ fn classify_rendered_result(
             imperative_tools,
             capture_meta,
             pending_pdf_cache: None,
-            navigational_links: Vec::new(),
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
             url: final_url,
@@ -2910,7 +3002,8 @@ pub(super) fn classify_cdp_attach_result(
             imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
-            navigational_links: Vec::new(),
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
         }),
         ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
             cache_evidence: None,
@@ -2932,7 +3025,8 @@ pub(super) fn classify_cdp_attach_result(
             imperative_tools: res.imperative_tools,
             capture_meta: Default::default(),
             pending_pdf_cache: None,
-            navigational_links: Vec::new(),
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
         }),
         ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
             url: res.final_url,
@@ -3296,6 +3390,202 @@ mod evidence_tests {
         }
     }
 
+    #[tokio::test]
+    async fn auto_reveal_uses_static_html_and_checks_only_requested_gates() {
+        use crate::extract::{ExtractOptions, RevealPolicy};
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = url::Url::parse("https://example.org/controls").unwrap();
+        let body = r#"<main><h1>Quickstart</h1><div role="tablist"><button role="tab" aria-selected="true" aria-controls="one">First</button><button role="tab" aria-selected="false" aria-controls="two">Second</button></div><div role="tabpanel" id="one">Visible instructions</div><div role="tabpanel" hidden id="two">Hidden instructions</div><button aria-expanded="false" aria-controls="remote">Other details</button></main>"#;
+        let parsed = ParsedHtml::parse(body);
+        let mut extract = ExtractOptions {
+            reveal: RevealPolicy::Tabs,
+            ..Default::default()
+        };
+        assert!(parsed.satisfies_reveal(&extract));
+        extract.reveal = RevealPolicy::All;
+        assert!(!parsed.satisfies_reveal(&extract));
+        let mounted = body.replace(
+            "</main>",
+            "<div id=remote hidden>Detailed instructions</div></main>",
+        );
+        assert!(ParsedHtml::parse(&mounted).satisfies_reveal(&extract));
+        for incomplete in [
+            mounted.replace("</div><div role=\"tabpanel\" id=\"one\">", "<button role=tab aria-label=Third aria-selected=false aria-controls=missing></button></div><div role=\"tabpanel\" id=\"one\">"),
+            body.replace("Other details", "EU"),
+            mounted.replace("id=remote hidden", "id=remote hidden class=newsletter"),
+        ] {
+            assert!(!ParsedHtml::parse(&incomplete).satisfies_reveal(&extract), "{incomplete}");
+        }
+        extract.reveal = RevealPolicy::Disclosures;
+        assert!(ParsedHtml::parse(&mounted).satisfies_reveal(&extract));
+        assert!(!parsed.satisfies_reveal(&extract));
+        extract.reveal = RevealPolicy::Tabs;
+        assert!(
+            !ParsedHtml::parse("<main><button role=tab>Load dynamically</button></main>")
+                .satisfies_reveal(&extract)
+        );
+        let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            anonymous_cache_request: true,
+            cache_control: vec!["public, max-age=300".into()],
+            ..Default::default()
+        };
+        assert!(ctx
+            .page_cache
+            .store(
+                ctx.page_cache.current_generation(),
+                None,
+                &key,
+                &crate::policy::PageCacheStoreInput {
+                    request_url: url.to_string(),
+                    final_url: url.to_string(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "cronet".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: body.as_bytes()
+                },
+                &ev,
+                now_unix_secs()
+            )
+            .unwrap());
+        let output = crate::fetch::fetch_document(
+            &ctx,
+            url.as_str(),
+            &FetchOptions {
+                extract,
+                respect_robots: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.cached && !output.escalated && output.content.contains("Hidden instructions"),
+            "{}",
+            output.content
+        );
+        assert_eq!(output.strategy, "cronet");
+    }
+
+    #[tokio::test]
+    async fn cached_markdown_inherits_only_missing_html_metadata() {
+        for mime in ["text/markdown", "text/plain"] {
+            check_cached_markdown(mime).await;
+        }
+    }
+
+    async fn check_cached_markdown(mime: &str) {
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let url = url::Url::parse("https://example.org/pricing").unwrap();
+        let key = PageCacheKey::build(&url, AcceptClass::MarkdownNegotiate).key_hex();
+        let body = b"---\nauthor: Markdown Editor\n---\n\nPlan comparison.\n<script type='application/ld+json'>{\"name\":\"Hidden\"}</script>";
+        let evidence = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            anonymous_cache_request: true,
+            cache_control: vec!["public, max-age=300".into()],
+            vary: vec!["Accept".into()],
+            ..Default::default()
+        };
+        ctx.page_cache.commit_or_evict(
+            ctx.page_cache.current_generation(),
+            &key,
+            None,
+            crate::policy::PageCacheStoreInput {
+                request_url: url.to_string(),
+                final_url: url.to_string(),
+                extract_base_url: None,
+                navigational_links: Some(vec![crate::policy::page_cache::CachedLink(
+                    "https://example.org/html-only".into(),
+                    None,
+                    extract::dom::LinkPriority::Normal,
+                )]),
+                status_code: 200,
+                content_type: Some(mime.into()),
+                strategy: "markdown_negotiated".into(),
+                content_outcome: ContentOutcome::Complete,
+                body,
+            },
+            &evidence,
+            now_unix_secs(),
+            &sha256_hex(body),
+            Some(crate::policy::page_cache::MirrorMetadata {
+                title: Some("HTML plans".into()),
+                author: Some("HTML Editor".into()),
+                published_date: Some("2026-08-01".into()),
+            }),
+        );
+        let fetched = crate::fetch::fetch_document_with_links(
+            &ctx,
+            url.as_str(),
+            &FetchOptions {
+                source: SourceMode::Negotiate,
+                render: RenderMode::Cronet,
+                respect_robots: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetched.discovered_links_with_titles[0].0.path(),
+            "/html-only"
+        );
+        let output = fetched.output;
+        assert!(!output.content.contains("Hidden"));
+        assert!(output.cached);
+        assert_eq!(output.title.as_deref(), Some("HTML plans"));
+        assert_eq!(output.author.as_deref(), Some("Markdown Editor"));
+        assert_eq!(output.published_date.as_deref(), Some("2026-08-01"));
+    }
+
+    #[test]
+    fn markdown_cache_requires_fresh_discovery_metadata() {
+        let md = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            anonymous_cache_request: true,
+            cache_control: vec!["max-age=300".into()],
+            ..Default::default()
+        };
+        assert!(html_covers_markdown(&md, &md, 123));
+        for control in ["no-cache", "max-age=0", "max-age=10"] {
+            let html = HttpCacheEvidence {
+                cache_control: vec![control.into()],
+                etag: Some("html".into()),
+                ..md.clone()
+            };
+            assert!(!html_covers_markdown(&html, &md, 123));
+        }
+    }
+
+    #[test]
+    fn self_advertisement_requires_an_explicit_negotiation_probe() {
+        let url = url::Url::parse("https://example.org/pricing").unwrap();
+        let doc = ParsedHtml::parse(
+            r#"<link rel="alternate" type="text/markdown" href="/pricing#markdown">"#,
+        );
+        assert_eq!(doc.markdown_advertisement(&url, true), Some(url.clone()));
+        assert!(doc.markdown_advertisement(&url, false).is_none());
+    }
+
     #[test]
     fn cdp_learns_only_from_organic_escalation() {
         let state = crate::evidence::tests::StateDirectory::new();
@@ -3534,6 +3824,8 @@ mod evidence_tests {
                 assert!(!probe_is_binary_or_html(&response, evidence_capture).unwrap());
             }
             response.content_type = Some("text/markdown".into());
+            assert!(probe_is_binary_or_html(&response, true).unwrap());
+            response.body = b"<!DOCTYPE html><html><body>Pricing</body></html>".to_vec();
             assert!(probe_is_binary_or_html(&response, true).unwrap());
         }
     }

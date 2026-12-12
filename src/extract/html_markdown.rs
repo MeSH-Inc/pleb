@@ -1208,6 +1208,56 @@ fn direct_text(node: NodeRef<'_, Node>) -> bool {
         .any(|n| matches!(n.value(),Node::Text(t) if !t.trim().is_empty()))
 }
 
+// Flatten only structural wrappers. Unexpected text, nested grids, and
+// non-cell controls must fall back to ordinary rendering without data loss.
+fn table_children(
+    parent: NodeRef<'_, Node>,
+    aria: bool,
+    cells: bool,
+) -> Option<Vec<NodeRef<'_, Node>>> {
+    if !aria {
+        return Some(parent.children().collect());
+    }
+    let mut result = Vec::new();
+    let mut stack: Vec<_> = parent.children().rev().collect();
+    while let Some(child) = stack.pop() {
+        let Some(el) = child.value().as_element() else {
+            continue;
+        };
+        if el.attr("aria-hidden") == Some("true") {
+            continue;
+        }
+        // A short section label between comparison rows spans the grid.
+        let section = !cells
+            && el.name() == "div"
+            && el.attr("role").is_none()
+            && child
+                .children()
+                .any(|n| matches!(n.value(),Node::Element(e) if e.name()=="span"))
+            && child
+                .children()
+                .filter_map(|n| n.value().as_element())
+                .all(|e| matches!(e.name(), "span" | "a"))
+            && is_short_grid_cell(child);
+        if section
+            || (cells && super::dom::is_table_cell(el))
+            || (!cells && el.attr("role") == Some("row"))
+        {
+            result.push(child);
+        } else if ((!cells && el.attr("role") == Some("rowgroup"))
+            || (el.name() == "div"
+                && matches!(el.attr("role"), None | Some("none" | "presentation"))))
+            && !direct_text(child)
+            && !super::dom::is_element_hidden_or_inert(el)
+        {
+            stack.extend(child.children().rev());
+        } else {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
     let mut caption_node: Option<NodeRef<'a, Node>> = None;
     let mut rows: Vec<RawRow<'a>> = Vec::new();
@@ -1221,6 +1271,24 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
     }
     let mut invalid_row = false;
     let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
+        if aria
+            && tr
+                .value()
+                .as_element()
+                .is_some_and(|e| e.attr("role").is_none())
+        {
+            rows.push(RawRow {
+                from_thead: false,
+                cells: vec![RawCell {
+                    node: tr,
+                    is_th: false,
+                    is_scope_row: false,
+                    colspan: 1,
+                    rowspan: 1,
+                }],
+            });
+            return;
+        }
         let mut cells = Vec::new();
         if aria
             && (direct_text(tr)
@@ -1231,7 +1299,11 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
         {
             invalid_row = true;
         }
-        for cell in tr.children() {
+        let Some(children) = table_children(tr, aria, true) else {
+            invalid_row = true;
+            return;
+        };
+        for cell in children {
             if let Node::Element(cel) = cell.value() {
                 if matches!(cel.name(), "th" | "td") || (aria && super::dom::is_table_cell(cel)) {
                     if aria
@@ -1271,26 +1343,12 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
         }
     };
 
-    for child in table.children() {
+    for child in table_children(table, aria, false)? {
         let Node::Element(el) = child.value() else {
             continue;
         };
         if aria {
-            match el.attr("role") {
-                Some("row") => push_tr(child, false),
-                Some("rowgroup") => {
-                    if direct_text(child) {
-                        return None;
-                    }
-                    for tr in child.children().filter(|n| n.value().is_element()) {
-                        if tr.value().as_element()?.attr("role") != Some("row") {
-                            return None;
-                        }
-                        push_tr(tr, false);
-                    }
-                }
-                _ => return None,
-            }
+            push_tr(child, false);
             continue;
         }
         match el.name() {
@@ -1320,13 +1378,53 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
     }
 
     if aria {
+        // Responsive comparison tables duplicate the header as a plan picker.
+        if rows[0].cells.len() > 1
+            && rows[0].cells.iter().any(|c| c.is_th)
+            && rows.get(1).is_some_and(|row| {
+                row.cells.len() == 1
+                    && collapsed_node_text(row.cells[0].node).is_some_and(|label| {
+                        rows[0]
+                            .cells
+                            .iter()
+                            .any(|header| collapsed_node_text(header.node).as_ref() == Some(&label))
+                    })
+                    && row.cells[0].node.descendants().any(|n| {
+                        n.value()
+                            .as_element()
+                            .is_some_and(|el| el.attr("role") == Some("combobox"))
+                    })
+            })
+        {
+            rows.remove(1);
+        }
         let cols = rows[0].cells.len();
+        if rows[0].cells.iter().skip(1).all(|c| c.is_th) {
+            rows[0].from_thead = true;
+        }
+        for row in &mut rows {
+            if row.cells.len() == 1
+                && (row.cells[0]
+                    .node
+                    .value()
+                    .as_element()?
+                    .attr("role")
+                    .is_none()
+                    || row.cells[0].node.descendants().any(|n| {
+                        n.value()
+                            .as_element()
+                            .is_some_and(|e| e.attr("role") == Some("combobox"))
+                    }))
+            {
+                row.cells[0].colspan = cols;
+            }
+        }
         if invalid_row
             || rows.len() < 2
             || !(2..=12).contains(&cols)
             || has_spans
             || rows.iter().any(|row| {
-                row.cells.len() != cols
+                row.cells.iter().map(|c| c.colspan).sum::<usize>() != cols
                     || row.cells.iter().any(|cell| !is_short_grid_cell(cell.node))
             })
         {

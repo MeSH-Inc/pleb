@@ -773,15 +773,17 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
                     .value()
                     .as_element()
                     .is_some_and(|el| el.name() == tag)
+                    && !dom::is_hidden_or_inert(*child)
             })
             .find_map(dom::collapsed_node_text)
     };
     let title =
         child_text("title").or_else(|| el.attr("aria-label").and_then(dom::collapse_non_empty));
-    let description = child_text("desc");
+    let description = child_text("desc").filter(|d| Some(d) != title.as_ref());
     // Standalone diagrams can have just one label. Only inline SVGs need
     // the icon and minimum-label heuristics.
-    let labels = dom::collect_svg_text_segments(svg, true);
+    let mut labels = dom::collect_svg_text_segments(svg, true);
+    labels.retain(|s| Some(s) != title.as_ref() && Some(s) != description.as_ref());
     let content = if title.is_none() && description.is_none() && labels.is_empty() {
         "[SVG graphic: no embedded text labels; pass --scope full for XML]".to_owned()
     } else {

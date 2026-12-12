@@ -1152,3 +1152,67 @@ fn learned_strategy_is_local_to_origin_and_first_path_segment() {
         assert!(cache.get(&key(other)).is_none(), "{other}");
     }
 }
+
+#[test]
+fn cookie_requirements_are_terminal_only_on_sparse_pages() {
+    for message in [
+        "Cookies Turned Off",
+        "Your browser needs to accept cookies",
+        "Enable cookies to continue",
+    ] {
+        let wall = format!("<main><h1>{message}</h1><p>{}</p></main>", "x".repeat(455));
+        assert!(matches!(
+            classify_response(200, true, &wall),
+            ResponseClassification::Blocked {
+                status: 200,
+                reason: BlockReason::CookieWall
+            }
+        ));
+        let article = format!(
+            "<title>{message}</title><article><p>{}</p></article>",
+            "A detailed explanation of browser cookie settings. ".repeat(20)
+        );
+        assert!(matches!(
+            classify_response(200, true, &article),
+            ResponseClassification::Ok
+        ));
+    }
+    assert!(matches!(
+        classify_response_with_context(
+            200,
+            true,
+            None,
+            Some("https://example.org/action/cookieAbsent?lang=en"),
+            "<main>Preferences required</main>",
+            &mut None
+        ),
+        ResponseClassification::Blocked {
+            status: 200,
+            reason: BlockReason::CookieWall
+        }
+    ));
+    assert_eq!(
+        serde_json::to_string(&BlockReason::CookieWall).unwrap(),
+        "\"cookie_wall\""
+    );
+}
+
+#[test]
+fn cookie_signals_require_visible_sparse_document_prose() {
+    for body in [
+        "<main>Version 2 is available.</main><nav>Accept cookies to continue</nav>".to_owned(),
+        "<main>Release notes</main><template>Cookies turned off</template>".into(),
+        "<main>Release notes</main><!-- Cookies turned off --><p hidden>Accept cookies to continue</p>".into(),
+        format!("<title>Cookies turned off</title><article>Cookies turned off</article><article>{}</article><article>{}</article>", "Release features ".repeat(21), "More improvements ".repeat(21)),
+    ] {
+        assert!(matches!(classify_response(200,true,&body),ResponseClassification::Ok),"{body}");
+    }
+    assert!(matches!(
+        classify_response(
+            200,
+            true,
+            r#"<div id="root"></div><script>const message = "Cookies turned off";</script>"#
+        ),
+        ResponseClassification::JavaScriptShell { .. }
+    ));
+}

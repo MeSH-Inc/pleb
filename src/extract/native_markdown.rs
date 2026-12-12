@@ -37,6 +37,12 @@ pub(crate) fn extract_native_markdown_with_bases(
         None => ("", body),
     };
 
+    let cleaned = if options.scope == ExtractionScope::Full {
+        Cow::Borrowed(markdown_body)
+    } else {
+        strip_json_ld(markdown_body)
+    };
+    let markdown_body = cleaned.as_ref();
     let frontmatter_title = frontmatter.as_ref().and_then(|fm| fm.title.clone());
     let first_h1 = first_markdown_h1(markdown_body);
     let title = frontmatter_title.clone().or_else(|| first_h1.clone());
@@ -50,10 +56,10 @@ pub(crate) fn extract_native_markdown_with_bases(
         options.scope != ExtractionScope::Full,
     );
 
-    match options.format {
+    let content = match options.format {
         OutputFormat::Markdown => {
             let compacted_body = compact_markdown(&rewritten_body);
-            let combined = if preserve_frontmatter {
+            if preserve_frontmatter {
                 if compacted_body.is_empty() {
                     frontmatter_prefix.trim_end().to_string()
                 } else {
@@ -81,13 +87,11 @@ pub(crate) fn extract_native_markdown_with_bases(
                     }
                     _ => trimmed.to_string(),
                 }
-            };
-
-            Ok(ExtractedDocument::plain(title, combined, false))
+            }
         }
         OutputFormat::Text => {
             let plain_body = markdown_to_plain_text(&rewritten_body);
-            let combined = if preserve_frontmatter {
+            if preserve_frontmatter {
                 let fm = frontmatter_prefix.trim_end_matches(['\r', '\n']);
                 if plain_body.is_empty() {
                     fm.to_string()
@@ -96,11 +100,102 @@ pub(crate) fn extract_native_markdown_with_bases(
                 }
             } else {
                 plain_body
-            };
-            Ok(ExtractedDocument::plain(title, combined, false))
+            }
         }
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
+    };
+    let mut doc = ExtractedDocument::plain(title, content, false);
+    if let Some(fm) = frontmatter {
+        let yaml = &body[..fm.end_offset];
+        doc.author =
+            yaml_scalar(yaml, &["author"]).and_then(|s| super::dom::normalize_meta_author(&s));
+        doc.published_date = yaml_scalar(
+            yaml,
+            &["published_date", "date", "published", "datePublished"],
+        )
+        .and_then(|s| super::dom::normalize_meta_date(&s));
     }
+    Ok(doc)
+}
+
+// Remove only complete top-level raw HTML blocks. Keep the original bytes
+// until the closing tag has been checked, including any ambiguous examples.
+fn strip_json_ld(md: &str) -> Cow<'_, str> {
+    if find_ascii_ci(md.as_bytes(), b"<script").is_none() {
+        return Cow::Borrowed(md);
+    }
+    let mut blocks = MarkdownBlocks::default();
+    let mut out = String::new();
+    let mut offset = 0;
+    let mut copied = 0;
+    let mut candidate = None;
+    for line in md.split_inclusive('\n') {
+        let inside = blocks.in_raw_html();
+        let block = line.trim_end_matches(['\r', '\n']);
+        // A fence may start on the list marker line, with the example
+        // continued under it at less than four spaces of indentation.
+        let block = block
+            .trim_start()
+            .split_once([' ', '\t'])
+            .filter(|(marker, body)| {
+                let ordered = marker
+                    .strip_suffix(['.', ')'])
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                !inside
+                    && (matches!(*marker, "-" | "*" | "+") || ordered)
+                    && (body.trim_start().starts_with("~~~")
+                        || body.trim_start().starts_with("```"))
+            })
+            .map_or(block, |(_, body)| body.trim_start());
+        let raw = matches!(blocks.step(block), MarkdownLine::RawHtml);
+        let start = offset;
+        offset += line.len();
+        if !raw {
+            continue;
+        }
+        let mut rest = line;
+        if !inside {
+            let tag = line.trim_start_matches(' ');
+            if line.len() - tag.len() > 3
+                || !tag
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("<script"))
+                || !tag.as_bytes().get(7).is_some_and(u8::is_ascii_whitespace)
+            {
+                continue;
+            }
+            let Some(end) = tag.bytes().take(2048).position(|b| b == b'>') else {
+                continue;
+            };
+            let fragment = scraper::Html::parse_fragment(&tag[..=end]);
+            if !fragment.root_element().child_elements().any(|e| {
+                e.value().name() == "script"
+                    && e.value()
+                        .attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
+            }) {
+                continue;
+            }
+            candidate = Some(start);
+            rest = &tag[end + 1..];
+        }
+        if let Some(begin) = candidate {
+            if find_ascii_ci(rest.as_bytes(), b"<script").is_some() {
+                candidate = None;
+            } else if let Some(close) = find_ascii_ci(rest.as_bytes(), b"</script>") {
+                if rest[close + 9..].trim().is_empty() {
+                    out.push_str(&md[copied..begin]);
+                    copied = offset;
+                }
+                candidate = None;
+            }
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(md);
+    }
+    out.push_str(&md[copied..]);
+    Cow::Owned(out)
 }
 
 pub(super) struct Frontmatter {
@@ -156,21 +251,21 @@ pub(super) fn parse_leading_frontmatter(body: &str) -> Option<Frontmatter> {
     {
         return None;
     }
-    let title = extract_yaml_title(yaml_block);
+    let title = yaml_scalar(yaml_block, &["title"]);
 
     Some(Frontmatter { title, end_offset })
 }
 
-fn extract_yaml_title(yaml: &str) -> Option<String> {
+fn yaml_scalar(yaml: &str, keys: &[&str]) -> Option<String> {
     for raw_line in yaml.lines() {
-        // Only match top-level `title:` keys (column 0).
+        // Only match top-level keys (column 0).
         if raw_line.starts_with([' ', '\t']) {
             continue;
         }
         let Some((key, rest)) = raw_line.split_once(':') else {
             continue;
         };
-        if !key.trim().eq_ignore_ascii_case("title") {
+        if !keys.iter().any(|k| key.trim().eq_ignore_ascii_case(k)) {
             continue;
         }
         let val = rest.trim();

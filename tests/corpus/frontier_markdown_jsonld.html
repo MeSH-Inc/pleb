@@ -1,0 +1,13 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/article","status_code":200,"content_type":"text/markdown","expected_exit_code":0,"expected_response_classification":"ok","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Before","After","Example only"],"forbidden_substrings":["METADATA_ONLY","TRAILING_ONLY"]}]} -->
+# Model updates
+
+Before
+<script type="application/ld+json">
+{"@type":"BlogPosting","name":"METADATA_ONLY"}
+</script>
+After
+
+```html
+<script type="application/ld+json">{"name":"Example only"}</script>
+```
+<script type='application/ld+json'>TRAILING_ONLY</script>
