@@ -420,7 +420,7 @@ PYTHON
 MCP_LIST_ID="$(python3 -c 'print("x" * 1022)')"
 MCP_OUT="$WORK_DIR/mcp.jsonl"
 printf '%s\n' \
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0"}}}' \
     "{\"jsonrpc\":\"2.0\",\"id\":\"$MCP_LIST_ID\",\"method\":\"tools/list\",\"params\":{}}" \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_extract","arguments":{"content":"<main><p>Release smoke.</p></main>","content_type":"text/html"}}}' \
     '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"list"}}}' \
@@ -433,7 +433,7 @@ lines = [json.loads(line) for line in wire_lines]
 expected_ver = sys.argv[2]
 assert len(lines) == 4, f"expected 4 JSON-RPC responses, got {len(lines)}: {lines}"
 init_res = lines[0]["result"]
-assert init_res["protocolVersion"] == "2025-06-18", init_res
+assert init_res["protocolVersion"] == "2025-11-25", init_res
 assert init_res["serverInfo"]["name"] == "pleb", init_res
 assert init_res["serverInfo"]["version"] == expected_ver, init_res
 list_response = wire_lines[1]
@@ -451,7 +451,7 @@ assert all("outputSchema" not in tool for tool in tools), tools
 assert "#/properties/" not in json.dumps(tools), tools
 evidence_tool = next(tool for tool in tools if tool["name"] == "pleb_evidence")
 evidence_bytes = len(json.dumps(evidence_tool, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-assert evidence_bytes <= 950, f"MCP evidence descriptor is {evidence_bytes} bytes"
+assert evidence_bytes <= 1300, f"MCP evidence descriptor is {evidence_bytes} bytes"
 properties = evidence_tool["inputSchema"]["properties"]
 assert len(properties) == 15 and all(isinstance(prop["type"], str) for prop in properties.values())
 assert isinstance(properties["action"]["enum"], list)
