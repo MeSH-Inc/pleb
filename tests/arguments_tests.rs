@@ -20,10 +20,10 @@ fn context() -> ValidationContext {
 }
 
 /// Arguments built from `fields`, omitting the absent ones.
-fn arguments(fields: &[(&str, Option<Value>)]) -> Map<String, Value> {
+fn arguments(fields: Vec<(&str, Option<Value>)>) -> Map<String, Value> {
     fields
-        .iter()
-        .filter_map(|(name, value)| Some(((*name).to_owned(), value.clone()?)))
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
         .collect()
 }
 
@@ -38,42 +38,37 @@ fn has_absent_value(value: &Value) -> bool {
     }
 }
 
-/// Cases on which the canonical schema of `operation` and the MCP parser of `tool` disagree:
-/// over canonical input they accept the same cases, and with absent-valued parameters the
-/// schema accepts nothing the parser rejects.
-fn disagreements(
+/// Canonical inputs must agree. For absent-valued parameters the schema may be stricter.
+/// Return the parser verdict so the matrix can count successes without parsing twice.
+fn check_case(
     tool: &str,
-    operation: SchemaOperation,
-    cases: &[Map<String, Value>],
-) -> Vec<String> {
-    let catalog = contract_catalog(operation);
-    let schema = &catalog["mcp_input"];
-    cases
-        .iter()
-        .filter_map(|case| {
-            let instance = Value::Object(case.clone());
-            let schema_accepted = schema_accepts(schema, schema, &instance);
-            let parsed = plan_tool_call(tool, case, &context());
-            let agrees = if has_absent_value(&instance) {
-                !schema_accepted || parsed.is_ok()
+    schema: &Value,
+    case: Map<String, Value>,
+    problems: &mut Vec<String>,
+) -> bool {
+    let parsed = plan_tool_call(tool, &case, &context());
+    let instance = Value::Object(case);
+    let schema_accepted = schema_accepts(schema, schema, &instance);
+    let agrees = if has_absent_value(&instance) {
+        !schema_accepted || parsed.is_ok()
+    } else {
+        schema_accepted == parsed.is_ok()
+    };
+    if !agrees {
+        problems.push(format!(
+            "{instance}: schema {}, parser {}",
+            if schema_accepted {
+                "accepts"
             } else {
-                schema_accepted == parsed.is_ok()
-            };
-            (!agrees).then(|| {
-                format!(
-                    "{instance}: schema {}, parser {}",
-                    if schema_accepted {
-                        "accepts"
-                    } else {
-                        "rejects"
-                    },
-                    parsed
-                        .err()
-                        .map_or("accepts".to_owned(), |error| error.to_string())
-                )
-            })
-        })
-        .collect()
+                "rejects"
+            },
+            parsed
+                .as_ref()
+                .err()
+                .map_or("accepts".to_owned(), |error| error.to_string())
+        ));
+    }
+    parsed.is_ok()
 }
 
 fn assert_agreement(family: &str, problems: Vec<String>) {
@@ -132,7 +127,7 @@ fn projection_schema_agrees_with_validation() {
         .into_iter()
         .map(|mut fields| {
             fields.push(("url", Some(json!(URL))));
-            arguments(&fields)
+            arguments(fields)
         })
         .collect();
     let inputs = [
@@ -149,7 +144,7 @@ fn projection_schema_agrees_with_validation() {
             inputs.iter().map(move |input| {
                 let mut fields = fields.clone();
                 fields.extend(input.iter().cloned());
-                arguments(&fields)
+                arguments(fields)
             })
         })
         .collect();
@@ -166,9 +161,9 @@ fn projection_schema_agrees_with_validation() {
         .map(|fields| {
             let (format, item): (Vec<_>, Vec<_>) =
                 fields.into_iter().partition(|(name, _)| *name == "format");
-            let mut item = arguments(&item);
+            let mut item = arguments(item);
             item.insert("url".into(), json!(URL));
-            let mut case = arguments(&format);
+            let mut case = arguments(format);
             case.insert("requests".into(), json!([item]));
             case
         })
@@ -177,17 +172,15 @@ fn projection_schema_agrees_with_validation() {
         fetch.len() + extract.len() + requests.len(),
         6 * 240 + 3 * 5 * 240 + 4 * 60
     );
-    let mut problems = disagreements("pleb_fetch", SchemaOperation::Fetch, &fetch);
-    problems.extend(disagreements(
-        "pleb_extract",
-        SchemaOperation::Extract,
-        &extract,
-    ));
-    problems.extend(disagreements(
-        "pleb_fetch",
-        SchemaOperation::Fetch,
-        &requests,
-    ));
+    let mut problems = Vec::new();
+    let fetch_schema = &contract_catalog(SchemaOperation::Fetch)["mcp_input"];
+    for case in fetch.into_iter().chain(requests) {
+        check_case("pleb_fetch", fetch_schema, case, &mut problems);
+    }
+    let extract_schema = &contract_catalog(SchemaOperation::Extract)["mcp_input"];
+    for case in extract {
+        check_case("pleb_extract", extract_schema, case, &mut problems);
+    }
     assert_agreement("projection", problems);
 }
 
@@ -195,29 +188,12 @@ fn projection_schema_agrees_with_validation() {
 /// `resources` × `stage_resources` × `source` × `robots`. `reveal` takes part in no rule, and
 /// `transcripts` and `diagrams` follow every rule `all` follows, so each has two
 /// representatives; `null` and `[]` stand for absent values.
-#[test]
-fn acquisition_schema_agrees_with_validation() {
-    let targets = [
-        vec![("url", json!(URL))],
-        vec![
-            ("url", json!(URL)),
-            ("urls", Value::Null),
-            ("requests", json!([])),
-        ],
-        vec![("no_navigate", json!(true))],
-        vec![("no_navigate", json!(true)), ("url", json!(URL))],
-        vec![("no_navigate", json!(true)), ("url", Value::Null)],
-        vec![("url", Value::Null)],
-        vec![("urls", json!([URL]))],
-        vec![
-            ("urls", json!([URL])),
-            ("url", Value::Null),
-            ("expected_sha256", Value::Null),
-        ],
-        vec![("requests", json!([{"url": URL, "sections": null}]))],
-    ];
-    let mut cases = Vec::new();
-    for target in &targets {
+fn check_acquisition(targets: [Vec<(&str, Value)>; 3]) {
+    let schema = &contract_catalog(SchemaOperation::Fetch)["mcp_input"];
+    let mut problems = Vec::new();
+    let mut checked = 0;
+    let mut accepted = 0;
+    for target in targets {
         for format in ["markdown", "html", "text", "axtree"] {
             for render in [
                 json!("auto"),
@@ -251,7 +227,15 @@ fn acquisition_schema_agrees_with_validation() {
                                             ("source", Some(json!(source))),
                                             ("robots", Some(json!(robots))),
                                         ]);
-                                        cases.push(arguments(&fields));
+                                        checked += 1;
+                                        if check_case(
+                                            "pleb_fetch",
+                                            schema,
+                                            arguments(fields),
+                                            &mut problems,
+                                        ) {
+                                            accepted += 1;
+                                        }
                                     }
                                 }
                             }
@@ -261,19 +245,45 @@ fn acquisition_schema_agrees_with_validation() {
             }
         }
     }
-    assert_eq!(cases.len(), 9 * 4 * 5 * 2 * 4 * 3 * 4 * 3 * 2);
-    let accepted = cases
-        .iter()
-        .filter(|case| plan_tool_call("pleb_fetch", case, &context()).is_ok())
-        .count();
-    assert!(
-        accepted > 0 && accepted < cases.len(),
-        "{accepted} accepted"
-    );
-    assert_agreement(
-        "acquisition",
-        disagreements("pleb_fetch", SchemaOperation::Fetch, &cases),
-    );
+    assert_eq!(checked, 3 * 4 * 5 * 2 * 4 * 3 * 4 * 3 * 2);
+    assert!(accepted > 0 && accepted < checked, "{accepted} accepted");
+    assert_agreement("acquisition", problems);
+}
+
+// Let the test runner schedule independent target modes within its thread budget.
+#[test]
+fn acquisition_schema_agrees_with_validation_single() {
+    check_acquisition([
+        vec![("url", json!(URL))],
+        vec![
+            ("url", json!(URL)),
+            ("urls", Value::Null),
+            ("requests", json!([])),
+        ],
+        vec![("url", Value::Null)],
+    ]);
+}
+
+#[test]
+fn acquisition_schema_agrees_with_validation_no_navigate() {
+    check_acquisition([
+        vec![("no_navigate", json!(true))],
+        vec![("no_navigate", json!(true)), ("url", json!(URL))],
+        vec![("no_navigate", json!(true)), ("url", Value::Null)],
+    ]);
+}
+
+#[test]
+fn acquisition_schema_agrees_with_validation_batch() {
+    check_acquisition([
+        vec![("urls", json!([URL]))],
+        vec![
+            ("urls", json!([URL])),
+            ("url", Value::Null),
+            ("expected_sha256", Value::Null),
+        ],
+        vec![("requests", json!([{"url": URL, "sections": null}]))],
+    ]);
 }
 
 /// MCP spelling of `message` translated to command-line spelling for `surface`:

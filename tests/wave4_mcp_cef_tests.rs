@@ -1490,7 +1490,11 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                     out
                 };
                 let resp = if path == "/robots.txt" {
-                    ok("text/plain", b"User-agent: *\nDisallow: /blocked")
+                    // Exercise the full crawl without spacing out loopback requests.
+                    ok(
+                        "text/plain",
+                        b"User-agent: *\nDisallow: /blocked\nCrawl-delay: 0",
+                    )
                 } else if path == "/unclosed" {
                     ok(
                         "text/markdown",
@@ -1608,7 +1612,7 @@ async fn wave4_mcp_crawl_map_256kib_wire_cap_and_search_parity() {
                     "depth": 1,
                     "max_pages": 38,
                     "scope": "full",
-                    "robots": "ignore"
+                    "robots": "respect"
                 }
             }
         }),

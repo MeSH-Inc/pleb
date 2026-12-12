@@ -53,6 +53,9 @@ url = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.dev]
 # Omit DWARF debuginfo in dev and test profiles (test inherits dev) so macOS
 # does not retain unpacked `.o` files in `target/debug/deps/` across builds.

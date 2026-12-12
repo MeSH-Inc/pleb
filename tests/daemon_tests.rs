@@ -28,21 +28,24 @@ async fn wait_for_ping(dir: &Path) -> pleb::daemon::DaemonStatus {
     panic!("timed out waiting for daemon ping at {}", dir.display());
 }
 
-async fn spawn_daemon_test_server() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
+#[derive(Default)]
+struct SlowRequest {
+    started: Notify,
+    release: Notify,
+}
+
+async fn spawn_daemon_test_server() -> (String, Arc<SlowRequest>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let active_slow = Arc::new(AtomicUsize::new(0));
-    let slow_started = Arc::new(Notify::new());
-    let active_slow_c = Arc::clone(&active_slow);
-    let slow_started_c = Arc::clone(&slow_started);
+    let slow = Arc::new(SlowRequest::default());
+    let server_slow = Arc::clone(&slow);
 
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            let active_slow = Arc::clone(&active_slow_c);
-            let slow_started = Arc::clone(&slow_started_c);
+            let slow = Arc::clone(&server_slow);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -76,13 +79,11 @@ async fn spawn_daemon_test_server() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
                         let _ = socket.write_all(body).await;
                     }
                     "/slow" => {
-                        active_slow.fetch_add(1, Ordering::AcqRel);
-                        slow_started.notify_one();
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        slow.started.notify_one();
+                        slow.release.notified().await;
                         let _ = socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone")
                             .await;
-                        active_slow.fetch_sub(1, Ordering::AcqRel);
                     }
                     _ => {
                         let _ = socket
@@ -94,12 +95,12 @@ async fn spawn_daemon_test_server() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
         }
     });
 
-    (format!("http://{}", addr), active_slow, slow_started)
+    (format!("http://{}", addr), slow)
 }
 
 #[tokio::test]
 async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
-    let (base, _active_slow, slow_started) = spawn_daemon_test_server().await;
+    let (base, slow) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
     let dir_clone = dir.path().to_path_buf();
     let handle =
@@ -126,7 +127,7 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+    tokio::time::timeout(Duration::from_secs(2), slow.started.notified())
         .await
         .expect("slow request should reach mock server");
 
@@ -181,6 +182,7 @@ async fn daemon_concurrent_http_ping_during_slow_and_disconnect_cancel() {
         settled,
         "active_requests should drop to 0 after client disconnect"
     );
+    slow.release.notify_one();
 
     // --no-daemon refuses to run against a state_dir owned by a live daemon.
     let no_daemon_err = RuntimeContext::new(RuntimeConfig {
@@ -221,13 +223,21 @@ async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
             .await
             .unwrap();
         assert!(!request.is_empty());
+        // Let the reactor deliver EOF before advancing the lock-release deadline.
+        tokio::task::yield_now().await;
+        tokio::time::pause();
     };
     let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(daemon_stop(state.path()), disconnect)
     })
     .await
     .expect("daemon stop should send shutdown and handle the disconnect");
-    assert!(stopped.is_err());
+    tokio::time::resume();
+    let error = stopped.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
     assert!(socket.exists());
 
     // The abandoned socket must also be left for a server that holds the lock.
@@ -239,7 +249,7 @@ async fn daemon_stop_leaves_socket_cleanup_to_the_server() {
 
 #[tokio::test]
 async fn daemon_stop_drains_active_request_and_reaps_detached_child() {
-    let (base, _, slow_started) = spawn_daemon_test_server().await;
+    let (base, slow) = spawn_daemon_test_server().await;
     let state = TempStateDir::new();
     let url = format!("{base}/slow");
     let request = daemon_http_get_with_executable(
@@ -253,12 +263,26 @@ async fn daemon_stop_drains_active_request_and_reaps_detached_child() {
         Some(Path::new(env!("CARGO_BIN_EXE_pleb"))),
     );
     let shutdown = async {
-        tokio::time::timeout(Duration::from_secs(8), slow_started.notified())
+        tokio::time::timeout(Duration::from_secs(8), slow.started.notified())
             .await
             .expect("the detached daemon should start the upstream request");
         let status = daemon_ping(state.path()).await.unwrap();
         assert!(status.active_requests > 0);
-        assert!(daemon_stop(state.path()).await.unwrap());
+        // The daemon unlinks its socket before draining outstanding requests.
+        let release = async {
+            let socket = socket_path(state.path());
+            while socket.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(pleb::daemon::is_daemon_running(state.path()));
+            slow.release.notify_one();
+        };
+        let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(daemon_stop(state.path()), release)
+        })
+        .await
+        .expect("shutdown should drain the request");
+        assert!(stopped.unwrap());
         status.pid
     };
     let (response, pid) = tokio::join!(request, shutdown);
@@ -286,7 +310,7 @@ async fn daemon_stop_drains_active_request_and_reaps_detached_child() {
 
 #[tokio::test]
 async fn daemon_proxy_partitioning_stop_restart_idle_and_legacy_cleanup() {
-    let (base, _, _) = spawn_daemon_test_server().await;
+    let (base, _) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
 
     // Seed legacy cef.sock and cef.lock to verify run_daemon cleans them up.
@@ -355,7 +379,7 @@ async fn daemon_proxy_partitioning_stop_restart_idle_and_legacy_cleanup() {
 
 #[tokio::test]
 async fn daemon_restarts_automatically_on_build_id_mismatch() {
-    let (base, _, _) = spawn_daemon_test_server().await;
+    let (base, _) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
     let sock = socket_path(dir.path());
 
@@ -818,7 +842,7 @@ async fn transport_captures_multiple_link_headers_and_accept_markdown_direct_and
 #[tokio::test]
 async fn daemon_restarts_automatically_on_protocol_version_mismatch() {
     assert_eq!(PROTOCOL_VERSION, 6);
-    let (base, _, _) = spawn_daemon_test_server().await;
+    let (base, _) = spawn_daemon_test_server().await;
     let dir = TempStateDir::new();
     let sock = socket_path(dir.path());
 
