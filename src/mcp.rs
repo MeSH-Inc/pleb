@@ -2462,7 +2462,7 @@ fn format_structured_map(
     let total = result.urls.len();
     let total_leaves = result.document_leaves.len();
     let total_failures = result.failed_pages.len();
-    let assemble = |urls, leaves, failures| {
+    let render = |urls, leaves, failures, prefixes: bool| {
         let mut text = format!(
             "# Site Map: {seed}\nURLs: {total} | From-Sitemap: {} | Attempted: {} | Sitemaps-Fetched: {} | Stop-Reason: {} | Document-Leaves: {total_leaves} | Failed: {total_failures}",
             result.from_sitemap, result.pages_attempted, result.sitemaps_fetched, result.stop_reason.as_str(),
@@ -2478,9 +2478,24 @@ fn format_structured_map(
         if result.sitemap_incomplete {
             metadata["sitemap_incomplete"] = json!(true);
         }
-        if let Some(cue) = result.sitemap_cue() {
+        if let Some(cue) = result.sitemap_cue_with_prefixes(prefixes) {
             text.push_str(&format!("\n{cue}"));
-            metadata["sitemap_total_matching"] = json!(result.sitemap_total_matching);
+            set_optional(
+                &mut metadata,
+                "sitemap_total_matching",
+                result.sitemap_total_matching,
+            );
+            set_optional(
+                &mut metadata,
+                "path_filter_hint",
+                result.path_filter_hint.as_ref(),
+            );
+            if !prefixes {
+                metadata["truncated"] = json!(true);
+            }
+            if prefixes && !result.prefix_counts.is_empty() {
+                metadata["prefix_counts"] = json!(result.prefix_counts);
+            }
         }
         set_optional(
             &mut metadata,
@@ -2519,6 +2534,10 @@ fn format_structured_map(
         }
         tool_success(text, Some(metadata))
     };
+    // Omit the optional preview from both surfaces if even the empty list
+    // cannot accommodate it.
+    let prefixes = result.prefix_counts.is_empty() || budget.fits(&render(0, 0, 0, true));
+    let assemble = |urls, leaves, failures| render(urls, leaves, failures, prefixes);
     if let Some(full) = budget.fitting(assemble(total, total_leaves, total_failures)) {
         return Ok(full);
     }
@@ -2874,9 +2893,15 @@ fn evidence_summary(budget: WireBudget<'_>, metadata: &Value, original: &[(&str,
                 let citation = hit["snippet_citation"]
                     .as_str()
                     .unwrap_or_else(|| field(hit, "citation"));
+                let parent = field(hit, "citation");
+                let parent = if !parent.is_empty() && parent != citation {
+                    format!(" (parent {parent})")
+                } else {
+                    String::new()
+                };
                 writeln!(
                     text,
-                    "[{}] {citation} ({:.160}) — {:.512}",
+                    "[{}] {citation}{parent} ({:.160}) — {:.512}",
                     i + 1,
                     field(hit, "heading"),
                     field(hit, "snippet")
@@ -3587,6 +3612,11 @@ mod wire_tests {
         }
 
         let map = crawl::MapResult {
+            prefix_counts: vec![crawl::PrefixCount {
+                prefix: "/docs/".into(),
+                count: 5200,
+            }],
+            path_filter_hint: None,
             urls,
             timing_ms: 1,
             from_sitemap: 5000,
@@ -3605,9 +3635,20 @@ mod wire_tests {
         let machine = &response["structuredContent"];
         assert!(text.contains("5000 of at least 5200 matching sitemap URLs"));
         assert_eq!(machine["sitemap_incomplete"], true);
+        assert_eq!(machine["prefix_counts"][0]["count"], 5200);
         let urls = machine["urls"].as_array().unwrap();
         assert!(!urls.is_empty() && urls.len() < 5000);
         assert_eq!(machine["wire_omitted_urls"], 5000 - urls.len());
+        let mut huge = map.clone();
+        huge.urls.truncate(1);
+        huge.prefix_counts[0].prefix = "界".repeat(100_000);
+        let fitted = emitted_result(&id, format_structured_map(budget, &huge, seed)).await;
+        assert!(fitted["structuredContent"].get("prefix_counts").is_none());
+        assert_eq!(fitted["structuredContent"]["urls"][0], huge.urls[0]);
+        assert!(!fitted["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Top prefixes"));
         for (retained, url) in urls.iter().zip(&map.urls) {
             assert_eq!(retained, url);
             assert!(!text.contains(url));
@@ -3838,6 +3879,10 @@ mod wire_tests {
             (
                 json!({"action":"diff","changed_units":[{"right":{"citation":"cite:c/id#doc","heading":"Updated"}}]}),
                 "cite:c/id#doc Updated",
+            ),
+            (
+                json!({"action":"search","matches":[{"citation":"cite:c/id#sec:1","snippet_citation":"cite:c/id#sec:1@2..4"}]}),
+                "cite:c/id#sec:1@2..4 (parent cite:c/id#sec:1)",
             ),
             (json!({"action":"diff","line_diff":"+ added"}), "+ added"),
             (

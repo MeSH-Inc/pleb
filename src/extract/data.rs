@@ -1031,12 +1031,87 @@ fn project_json(
         .into()
 }
 
+// Keep a bounded prefix for small tables and misses while scanning past it for hits.
+struct RowFocus<T> {
+    terms: std::collections::HashSet<String>,
+    hits: Vec<T>,
+}
+
+impl<T> RowFocus<T> {
+    fn new(options: &ExtractOptions) -> Self {
+        Self {
+            terms: options
+                .focus
+                .as_deref()
+                .map(super::focus::tokenize_query_terms)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            hits: Vec::new(),
+        }
+    }
+
+    fn scanning(&self) -> bool {
+        !self.terms.is_empty() && self.hits.len() < MAX_DATA_TABLE_ROWS
+    }
+
+    fn hit(&self, text: &str) -> Option<(usize, usize)> {
+        let mut hit = None;
+        super::focus::for_each_term_span(text, |start, end, term| {
+            if hit.is_none() && self.terms.contains(term) {
+                hit = Some((start, end));
+            }
+        });
+        hit
+    }
+
+    fn matches_value(&self, value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.values().any(|v| self.matches_value(v)),
+            Value::Array(items) => items.iter().any(|v| self.matches_value(v)),
+            Value::String(text) => self.hit(text).is_some(),
+            primitive => self.hit(&primitive.to_string()).is_some(),
+        }
+    }
+
+    fn matches_key(&self, value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.hit(k).is_some() || self.matches_key(v)),
+            Value::Array(items) => items.iter().any(|v| self.matches_key(v)),
+            _ => false,
+        }
+    }
+
+    fn select(
+        self,
+        rows: &mut Vec<T>,
+        total: usize,
+        options: &ExtractOptions,
+        preview_lossy: bool,
+    ) -> super::AppliedSelection {
+        if options.focus.is_none()
+            || (total <= MAX_DATA_TABLE_ROWS && (!preview_lossy || self.hits.is_empty()))
+        {
+            return super::AppliedSelection::None;
+        }
+        let matched = !self.hits.is_empty();
+        if matched {
+            *rows = self.hits;
+        }
+        super::AppliedSelection::Rows { matched }
+    }
+}
+
 fn project_ndjson(
     body: &str,
     options: &ExtractOptions,
     input_too_large: bool,
-) -> ExtractedDocument {
+) -> ExtractedDocumentDraft {
+    let mut focus = RowFocus::new(options);
     let mut parsed: Vec<Value> = Vec::new();
+    let mut key_hits = Vec::new();
     let mut total_lines = 0usize;
     let mut bad_lines = 0usize;
 
@@ -1046,9 +1121,24 @@ fn project_ndjson(
             continue;
         }
         total_lines += 1;
-        if parsed.len() < MAX_DATA_TABLE_ROWS {
+        if parsed.len() < MAX_DATA_TABLE_ROWS || focus.scanning() {
             match serde_json::from_str::<Value>(trimmed) {
-                Ok(v) => parsed.push(v),
+                Ok(v) => {
+                    if focus.scanning() {
+                        if focus.matches_value(&v) {
+                            key_hits.clear();
+                            focus.hits.push(v.clone());
+                        } else if focus.hits.is_empty()
+                            && key_hits.len() < MAX_DATA_TABLE_ROWS
+                            && focus.matches_key(&v)
+                        {
+                            key_hits.push(v.clone());
+                        }
+                    }
+                    if parsed.len() < MAX_DATA_TABLE_ROWS {
+                        parsed.push(v);
+                    }
+                }
                 Err(_) => bad_lines += 1,
             }
         }
@@ -1060,7 +1150,8 @@ fn project_ndjson(
             DataFormat::Ndjson,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
-        );
+        )
+        .into();
     }
 
     let is_md = options.format == OutputFormat::Markdown;
@@ -1086,8 +1177,28 @@ fn project_ndjson(
         w.push_line("");
     }
 
+    // Keys are useful only if no decoded value matched anywhere.
+    if focus.hits.is_empty() {
+        focus.hits = key_hits;
+    }
+    let selection = focus.select(
+        &mut parsed,
+        total_lines,
+        options,
+        options.scope == ExtractionScope::Full,
+    );
+    if matches!(selection, super::AppliedSelection::Rows { matched: true }) {
+        w.push_line(&format!(
+            "Showing {} matching rows of {total_lines} total",
+            parsed.len()
+        ));
+        w.push_line("");
+    }
     write_json_array(&mut w, &parsed, is_md, 3, 0);
-    if total_lines > MAX_DATA_TABLE_ROWS && !w.is_full() {
+    if !matches!(selection, super::AppliedSelection::Rows { matched: true })
+        && total_lines > MAX_DATA_TABLE_ROWS
+        && !w.is_full()
+    {
         w.push_line("");
         let note = if is_md {
             format!("_Showing {} of {} lines._", parsed.len(), total_lines)
@@ -1098,14 +1209,17 @@ fn project_ndjson(
     }
 
     let truncated = w.is_truncated() || input_too_large || total_lines > MAX_DATA_TABLE_ROWS;
-    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
-        data_warning(
+    let document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+        .with_warning(data_warning(
             DataFormat::Ndjson,
             input_too_large,
             bad_lines > 0,
             w.truncated,
-        ),
-    )
+        ));
+    ExtractedDocumentDraft {
+        selection,
+        ..document.into()
+    }
 }
 
 /// Streaming RFC 4180 delimited scanner (`csv`/`tsv`) supporting quoted fields,
@@ -1325,12 +1439,29 @@ impl ColumnStats {
     }
 }
 
+fn focused_cell(cell: &str, start: usize, end: usize) -> String {
+    let spare = MAX_DATA_CELL_CHARS.saturating_sub(cell[start..end].chars().count() + 1);
+    let left = cell[..start]
+        .char_indices()
+        .rev()
+        .nth(spare / 2)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    if left == 0 {
+        return truncate_chars(cell, MAX_DATA_CELL_CHARS).0;
+    }
+    format!(
+        "…{}",
+        truncate_chars(&cell[left..], MAX_DATA_CELL_CHARS - 1).0
+    )
+}
+
 fn project_delimited(
     body: &str,
     format: DataFormat,
     options: &ExtractOptions,
     input_too_large: bool,
-) -> ExtractedDocument {
+) -> ExtractedDocumentDraft {
+    let mut focus = RowFocus::new(options);
     let delim = if format == DataFormat::Tsv {
         b'\t'
     } else {
@@ -1372,21 +1503,26 @@ fn project_delimited(
             format,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
-        );
+        )
+        .into();
     };
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut total_rows = 0usize;
     let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
     let mut current_row: Vec<String> = Vec::new();
+    let mut matching_columns = Vec::new();
     let mut stats = Vec::<ColumnStats>::new();
     if total_cols <= MAX_DATA_TABLE_COLS {
         stats.resize_with(MAX_DATA_TABLE_COLS, ColumnStats::default);
     }
 
     loop {
-        let keep_row = rows.len() < MAX_DATA_TABLE_ROWS;
-        let materialize_cols = if keep_row {
+        let keep_row = rows.len() < MAX_DATA_TABLE_ROWS || focus.scanning();
+        let mut hit = None;
+        let materialize_cols = if focus.scanning() {
+            usize::MAX
+        } else if keep_row {
             MAX_DATA_TOP_KEYS
         } else {
             stats.len()
@@ -1398,6 +1534,14 @@ fn project_delimited(
                     column.observe(cell);
                 }
                 if !keep_row {
+                    return;
+                }
+                if focus.scanning() && hit.is_none() {
+                    if let Some((start, end)) = focus.hit(cell) {
+                        hit = Some((idx, focused_cell(cell, start, end)));
+                    }
+                }
+                if idx >= MAX_DATA_TOP_KEYS {
                     return;
                 }
                 let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
@@ -1424,7 +1568,17 @@ fn project_delimited(
                 let next_idx = headers.len() + 1;
                 headers.push(format!("col_{next_idx}"));
             }
-            rows.push(std::mem::take(&mut current_row));
+            if let Some((idx, preview)) = hit {
+                let mut row = current_row.clone();
+                if idx < row.len() {
+                    row[idx] = preview.clone();
+                }
+                matching_columns.push((idx, preview));
+                focus.hits.push(row);
+            }
+            if rows.len() < MAX_DATA_TABLE_ROWS {
+                rows.push(std::mem::take(&mut current_row));
+            }
         }
     }
 
@@ -1434,7 +1588,8 @@ fn project_delimited(
             format,
             options,
             input_too_large.then_some(DataWarningKind::InputTooLarge),
-        );
+        )
+        .into();
     }
 
     let is_md = options.format == OutputFormat::Markdown;
@@ -1456,7 +1611,17 @@ fn project_delimited(
         w.push_line("");
     }
 
-    if !wide {
+    let budget = options
+        .max_bytes
+        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+    let selection = focus.select(
+        &mut rows,
+        total_rows,
+        options,
+        wide || cell_truncated || body.len() > budget,
+    );
+    let matched = matches!(selection, super::AppliedSelection::Rows { matched: true });
+    if !wide && !matched {
         for (idx, column) in stats.iter().take(total_cols).enumerate() {
             let name = headers
                 .get(idx)
@@ -1467,8 +1632,26 @@ fn project_delimited(
         w.push_line("");
     }
 
-    if wide {
-        if is_md {
+    let displayed_total = if matched {
+        w.push_line(&format!(
+            "Showing {} matching rows of {total_rows} total",
+            rows.len()
+        ));
+        w.push_line("");
+        rows.len()
+    } else {
+        total_rows
+    };
+
+    // A wide schema or a single large row can consume the entire focus budget.
+    // Allow for Markdown escapes doubling the byte count and for table syntax.
+    let row_budget = budget.saturating_sub(1024) / 2;
+    let large_row = matched
+        && rows.first().is_some_and(|row| {
+            row.iter().chain(&headers).map(String::len).sum::<usize>() > row_budget
+        });
+    if wide || large_row {
+        if is_md && !matched {
             w.push_line("## Schema");
             w.push_line("");
             for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
@@ -1479,31 +1662,47 @@ fn project_delimited(
                 w.push_line(&format!("- col_{}: {cell}", idx + 1));
             }
             w.push_line("");
+        }
+        if is_md {
             w.push_line("## Records");
             w.push_line("");
         }
         let records: Vec<Vec<(String, String)>> = rows
             .iter()
-            .map(|r| {
-                headers
-                    .iter()
-                    .enumerate()
+            .enumerate()
+            .map(|(number, r)| {
+                let first = matched.then(|| &matching_columns[number]);
+                let leading = first.map(|(idx, value)| {
+                    let name = headers
+                        .get(*idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("col_{}", idx + 1));
+                    (name, value.clone())
+                });
+                leading
+                    .into_iter()
+                    .chain(
+                        headers
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| first.is_none_or(|(col, _)| idx != col))
+                            .map(|(idx, h)| (h.clone(), r.get(idx).cloned().unwrap_or_default())),
+                    )
                     .take(MAX_DATA_TOP_KEYS)
-                    .map(|(idx, h)| (h.clone(), r.get(idx).cloned().unwrap_or_default()))
                     .collect()
             })
             .collect();
         if is_md {
-            write_vertical_records_md(&mut w, &records, total_rows, 3);
+            write_vertical_records_md(&mut w, &records, displayed_total, 3);
         } else {
-            write_vertical_records_text(&mut w, &records, total_rows);
+            write_vertical_records_text(&mut w, &records, displayed_total);
         }
     } else if is_md {
         w.push_line("## Table");
         w.push_line("");
-        write_md_table(&mut w, &headers, &rows, total_rows);
+        write_md_table(&mut w, &headers, &rows, displayed_total);
     } else {
-        write_text_table(&mut w, &headers, &rows, total_rows);
+        write_text_table(&mut w, &headers, &rows, displayed_total);
     }
 
     let truncated = w.is_truncated()
@@ -1511,8 +1710,12 @@ fn project_delimited(
         || total_rows > MAX_DATA_TABLE_ROWS
         || dropped_extra_cols
         || cell_truncated;
-    ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
-        .with_warning(data_warning(format, input_too_large, false, w.truncated))
+    let document = ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated)
+        .with_warning(data_warning(format, input_too_large, false, w.truncated));
+    ExtractedDocumentDraft {
+        selection,
+        ..document.into()
+    }
 }
 
 /// Extract and finalize a structured document independently of the HTML extraction pipeline.
@@ -1539,19 +1742,27 @@ pub(super) fn extract_structured_data_draft(
     let selected_json = format == DataFormat::Json
         && options.format == OutputFormat::Markdown
         && !options.sections.is_empty();
+    let focused_table = options.focus.is_some() && format != DataFormat::Json;
     if options.format == OutputFormat::Html
-        || (options.scope == ExtractionScope::Full && !selected_json)
+        || (options.scope == ExtractionScope::Full && !selected_json && !focused_table)
     {
         return render_full_mode(slice, format, options, input_too_large).into();
     }
 
-    match format {
+    let draft = match format {
         DataFormat::Json => project_json(slice, options, input_too_large),
-        DataFormat::Ndjson => project_ndjson(slice, options, input_too_large).into(),
+        DataFormat::Ndjson => project_ndjson(slice, options, input_too_large),
         DataFormat::Csv | DataFormat::Tsv => {
-            project_delimited(slice, format, options, input_too_large).into()
+            project_delimited(slice, format, options, input_too_large)
         }
+    };
+    if focused_table
+        && options.scope == ExtractionScope::Full
+        && matches!(draft.selection, super::AppliedSelection::None)
+    {
+        return render_full_mode(slice, format, options, input_too_large).into();
     }
+    draft
 }
 
 #[cfg(test)]
@@ -1707,7 +1918,7 @@ mod tests {
 #[test]
 fn csv_exact_extrema_complete_records_and_bounded_scratch() {
     let csv = "id,label\n9007199254740992,a\n9007199254740993,b\n12";
-    let doc = project_delimited(csv, DataFormat::Csv, &ExtractOptions::default(), true);
+    let doc = project_delimited(csv, DataFormat::Csv, &ExtractOptions::default(), true).document;
     assert!(doc
         .content
         .contains("min 9007199254740992, max 9007199254740993"));
@@ -1716,4 +1927,154 @@ fn csv_exact_extrema_complete_records_and_bounded_scratch() {
     let mut scratch = String::new();
     DelimitedScanner::new(&large, b',').next_record(1, true, &mut scratch, |_, _| {});
     assert_eq!(scratch.capacity(), 0);
+}
+
+#[test]
+fn focus_scans_all_rows_and_warns_on_miss() {
+    for (format, header, row, hit) in [
+        (DataFormat::Csv, "name,id\n", "other,1\n", "Nvidia,2\n"),
+        (DataFormat::Tsv, "name\tid\n", "other\t1\n", "Nvidia\t2\n"),
+        (
+            DataFormat::Ndjson,
+            "",
+            "{\"name\":\"other\"}\n",
+            "{\"name\":\"Nvidia\"}\n",
+        ),
+    ] {
+        let body = format!("{header}{}{hit}", row.repeat(502));
+        let mut options = ExtractOptions {
+            focus: Some("nvidia".into()),
+            ..Default::default()
+        };
+        let doc = extract_structured_data(&body, format, &options);
+        for required in [
+            "## Summary",
+            "name",
+            "Nvidia",
+            "Showing 1 matching rows of 503 total",
+        ] {
+            assert!(doc.content.contains(required), "{}", doc.content);
+        }
+        assert!(!doc.content.contains("| other"));
+        options.focus = Some("absent".into());
+        let miss = extract_structured_data(&body, format, &options);
+        assert!(miss.warning.unwrap().contains("matched no rows"));
+        assert!(miss.content.contains("other"));
+    }
+}
+
+#[test]
+fn full_json_focus_closes_fence_around_late_hit() {
+    let body = format!(
+        r#"{{"first":"{}", "needle":123, "tail":"{}"}}"#,
+        "a".repeat(2000),
+        "z".repeat(2000)
+    );
+    let doc = extract_structured_data(
+        &body,
+        DataFormat::Json,
+        &ExtractOptions {
+            scope: ExtractionScope::Full,
+            focus: Some("needle".into()),
+            max_bytes: Some(160),
+            ..Default::default()
+        },
+    );
+    assert!(
+        doc.content.contains("needle") && doc.content.ends_with("```"),
+        "{}",
+        doc.content
+    );
+}
+
+#[test]
+fn focused_rows_keep_late_values_and_wide_columns() {
+    let options = ExtractOptions {
+        focus: Some("needle".into()),
+        scope: ExtractionScope::Full,
+        ..Default::default()
+    };
+    for cols in [1, 32, 150] {
+        let header = vec!["界".repeat(128); cols].join(",");
+        // Eight frequent long values per column make the unbounded summary
+        // alone exceed the default focus budget in the 32-column case.
+        let rows = (0..201)
+            .map(|i| {
+                vec![format!("{}{}", i % 8, "a".repeat(if cols > 32 { 2 } else { 110 })); cols]
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!(
+            "{header}\n{rows}\n{}{} needle tail\n",
+            ",".repeat(cols - 1),
+            "猫".repeat(900)
+        );
+        if cols == 32 {
+            let plain = extract_structured_data(&body, DataFormat::Csv, &ExtractOptions::default());
+            assert!(plain.content.find("## Table").unwrap() > 16000);
+        }
+        let doc = extract_structured_data(&body, DataFormat::Csv, &options);
+        assert!(
+            doc.content.contains("needle tail") && doc.content.len() <= 16000,
+            "{cols}"
+        );
+        if cols == 150 {
+            assert!(doc.content.contains("col_150"));
+        }
+    }
+}
+
+#[test]
+fn focused_ndjson_prefers_decoded_values_over_common_keys() {
+    let body = format!(
+        "{}{}\n",
+        "{\"needle\":\"unrelated\"}\n".repeat(250),
+        r#"{"needle":"\u006eeedle","id":"late"}"#
+    );
+    let doc = extract_structured_data(
+        &body,
+        DataFormat::Ndjson,
+        &ExtractOptions {
+            focus: Some("needle".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        doc.content.contains("late") && !doc.content.contains("unrelated"),
+        "{}",
+        doc.content
+    );
+}
+
+#[test]
+fn tight_json_focus_preserves_hit_and_fences() {
+    let body = format!(
+        r#"{{"a":"{} needle {}"}}"#,
+        "猫".repeat(500),
+        "x".repeat(400)
+    );
+    // Include the 20, 32, 40 and 60 byte regressions and every adjacent cut.
+    for budget in 1..=64 {
+        let doc = extract_structured_data(
+            &body,
+            DataFormat::Json,
+            &ExtractOptions {
+                scope: ExtractionScope::Full,
+                focus: Some("needle".into()),
+                max_bytes: Some(budget),
+                ..Default::default()
+            },
+        );
+        assert!(doc.content.len() <= budget);
+        if budget >= 14 {
+            assert!(
+                doc.content.starts_with("```")
+                    && doc.content.contains("needle")
+                    && doc.content.ends_with("```"),
+                "{budget}: {}",
+                doc.content
+            );
+        }
+    }
 }

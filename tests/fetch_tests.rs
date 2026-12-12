@@ -4362,6 +4362,9 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     let seed_port = seed_listener.local_addr().unwrap().port();
     let seed_base = format!("http://localhost:{seed_port}");
     let redirect_target = format!("{foreign_base}/landing");
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let denied = Arc::new(AtomicUsize::new(0));
+    let denied_hits = denied.clone();
     let sitemap_redirect = format!(
         "http://localhost:{}/sitemap.xml",
         foreign_base.rsplit(':').next().unwrap()
@@ -4373,18 +4376,35 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
             };
             let loc = redirect_target.clone();
             let sitemap_redirect = sitemap_redirect.clone();
+            let denied = denied_hits.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let read = socket.read(&mut buf).await.unwrap();
                 let request = String::from_utf8_lossy(&buf[..read]);
                 let path = request.split_whitespace().nth(1).unwrap_or("");
                 let response = match path {
-                    "/sitemap-seed" => http_response(
+                    "/uv/sitemap.xml" => {
+                        let index = format!(
+                            "<sitemapindex>\
+                             <sitemap><loc>{sitemap_redirect}</loc></sitemap>\
+                             <sitemap><loc>http://localhost:{seed_port}/private/child.xml</loc></sitemap>\
+                             <sitemap><loc>http://localhost:{seed_port}/uv/redir.xml</loc></sitemap>\
+                             <sitemap><loc>http://localhost:{seed_port}/sitemap-redirect</loc></sitemap>\
+                             </sitemapindex>"
+                        );
+                        http_response("200 OK", "application/xml", index.as_bytes())
+                    }
+                    "/uv/redir.xml" => b"HTTP/1.1 302 Found\r\nLocation: /private/index.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    "/private/child.xml" | "/private/index.xml" => {
+                        denied.fetch_add(1, Ordering::SeqCst);
+                        http_response("200 OK", "application/xml", b"<urlset/>")
+                    }
+                    "/sitemap-seed" | "/uv/seed" => http_response(
                         "200 OK",
                         "text/html",
                         b"<main>Authenticated sitemap seed</main>",
                     ),
-                    "/robots.txt" => http_response("404 Not Found", "text/plain", b"missing"),
+                    "/robots.txt" => http_response("200 OK", "text/plain", b"User-agent: *\nDisallow: /private/\n"),
                     _ => {
                         let target = match path {
                             "/sitemap.xml" => "/sitemap-redirect",
@@ -4452,6 +4472,27 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     .unwrap();
     assert_eq!(sitemap.urls, [format!("{seed_base}/sitemap-seed")]);
     assert_eq!(sitemap.sitemaps_fetched, 0);
+    let subpath = map(&ctx, &format!("{seed_base}/uv/seed"), MapOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(subpath.sitemaps_fetched, 1);
+    let anonymous_state = TempStateDir::new();
+    let anonymous = RuntimeContext::new(RuntimeConfig {
+        state_dir: anonymous_state.path().to_owned(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let subpath = map(
+        &anonymous,
+        &format!("{seed_base}/uv/seed"),
+        MapOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(subpath.sitemaps_fetched, 1);
+    assert_eq!(denied.load(Ordering::SeqCst), 0);
     assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -4764,6 +4805,59 @@ async fn wave14_filtered_resources_precede_manifest_cues_and_explicit_staging() 
         let warning = staged.warning.unwrap();
         assert!(warning.contains(&discarded.identifier) && warning.contains(&discarded.url));
         assert_eq!(assets.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn authenticated_focus_miss_keeps_query_out_of_stderr_and_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _, _, _) = spawn_projection_server().await;
+    let state = TempStateDir::new();
+    let storage = state.path().join("storage.json");
+    std::fs::write(&storage, br#"{"cookies":[{"name":"sid","value":"fixture","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#).unwrap();
+    std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let query = "confidentialidentifier";
+    for json in [false, true] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PLEB_PROXY")
+            .env_remove("PLEB_CDP_URL")
+            .args([
+                "fetch",
+                "--no-daemon",
+                "--render",
+                "cronet",
+                "--source",
+                "literal",
+                "--focus",
+                query,
+                "--cookie-domain",
+                "localhost",
+                "--storage-state",
+            ])
+            .arg(&storage)
+            .arg(format!("{base}/document"));
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains(query));
+        let warning = if json {
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            result["warning"].as_str().unwrap().to_owned()
+        } else {
+            stderr
+        };
+        assert!(
+            warning.contains("matched no sections") && !warning.contains(query),
+            "{warning}"
+        );
     }
 }
 

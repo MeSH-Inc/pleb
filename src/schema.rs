@@ -611,6 +611,12 @@ fn output_definitions() -> Value {
     crawl_optional["seed_final_origin"] = string.clone();
     crawl_optional["remaining_frontier"] = positive_count.clone();
     let mut map_optional = traversal_optional;
+    let prefix_counts = array(object(
+        json!({"prefix":string,"count":positive_count}),
+        json!({}),
+    ));
+    map_optional["prefix_counts"] = prefix_counts.clone();
+    map_optional["path_filter_hint"] = string.clone();
     map_optional["sitemap_total_matching"] = positive_count.clone();
     map_optional["sitemap_incomplete"] = boolean.clone();
     map_optional["seed_final_origin"] = string.clone();
@@ -704,6 +710,8 @@ fn output_definitions() -> Value {
     mcp_map_required["sitemaps_fetched"] = count.clone();
     mcp_map_required["urls"] = strings.clone();
     let mut mcp_map_optional = mcp_traversal_optional;
+    mcp_map_optional["prefix_counts"] = prefix_counts;
+    mcp_map_optional["path_filter_hint"] = string.clone();
     mcp_map_optional["sitemap_total_matching"] = positive_count.clone();
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();

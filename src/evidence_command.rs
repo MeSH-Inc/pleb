@@ -62,6 +62,12 @@ pub fn try_run_sync(
                 args.verify_blob,
             )?;
             emit(json, &result, |result| {
+                if result.integrity.blob_verified == Some(true) {
+                    eprintln!(
+                        "Integrity: verified (blob sha256={:.12}..., unit_verified={})",
+                        result.provenance.acquired_sha256, result.integrity.unit_verified
+                    );
+                }
                 println!("`{}`\n", result.citation);
                 if result.truncated {
                     if let Some(offset) = result.next_offset {
@@ -69,12 +75,6 @@ pub fn try_run_sync(
                     } else {
                         println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
                     }
-                }
-                if result.integrity.blob_verified == Some(true) {
-                    eprintln!(
-                        "Integrity: verified (blob sha256={:.12}..., unit_verified={})",
-                        result.provenance.acquired_sha256, result.integrity.unit_verified
-                    );
                 }
                 print!("{}", result.content);
                 if !result.content.ends_with('\n') {
@@ -100,9 +100,13 @@ pub fn try_run_sync(
                         .snippet_citation
                         .as_ref()
                         .map_or_else(|| hit.citation.clone(), ToString::to_string);
+                    let parent = if citation != hit.citation {
+                        format!(" (parent `{}`)", hit.citation)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "- `{}` ({:.6}) [{} | {}]\n\n  {}\n",
-                        citation,
+                        "- `{citation}`{parent} ({:.6}) [{} | {}]\n\n  {}\n",
                         hit.score,
                         hit.url.as_deref().unwrap_or("local import"),
                         if hit.heading.is_empty() {
@@ -278,9 +282,17 @@ fn print_diff(result: &DiffOutput) {
         DiffDetails::Passage {
             line_diff,
             line_diff_truncated,
+            line_diff_total_bytes,
+            line_diff_window_bytes,
             ..
         } => {
-            print_line_diff(line_diff, *line_diff_truncated);
+            print_line_diff(
+                line_diff,
+                *line_diff_truncated,
+                *line_diff_total_bytes,
+                *line_diff_window_bytes,
+                0,
+            );
         }
         DiffDetails::Snapshot {
             changed_units,
@@ -290,12 +302,20 @@ fn print_diff(result: &DiffOutput) {
             unchanged_unit_count,
         } => {
             println!("- Unchanged passages: {unchanged_unit_count}");
+            let mut prior_bytes = 0;
             for unit in changed_units {
                 println!(
                     "\nChanged `{}` ({}) → `{}` ({})",
                     unit.left.citation, unit.left.heading, unit.right.citation, unit.right.heading
                 );
-                print_line_diff(&unit.line_diff, unit.line_diff_truncated);
+                print_line_diff(
+                    &unit.line_diff,
+                    unit.line_diff_truncated,
+                    unit.line_diff_total_bytes,
+                    unit.line_diff_window_bytes,
+                    prior_bytes,
+                );
+                prior_bytes += unit.line_diff_window_bytes;
             }
             for unit in added_units {
                 println!("- Added `{}` ({})", unit.citation, unit.heading);
@@ -316,7 +336,13 @@ fn print_diff(result: &DiffOutput) {
     }
 }
 
-fn print_line_diff(diff: &str, truncated: bool) {
+fn print_line_diff(
+    diff: &str,
+    truncated: bool,
+    total: Option<usize>,
+    window: usize,
+    prior_bytes: usize,
+) {
     if !diff.is_empty() {
         println!();
         for line in diff.lines() {
@@ -324,6 +350,17 @@ fn print_line_diff(diff: &str, truncated: bool) {
         }
     }
     if truncated {
-        println!("\n> Line diff truncated.");
+        let shown = diff.len();
+        if let Some(total) = total {
+            let recommended = prior_bytes + total;
+            println!("\n> Line diff truncated at {shown} of {total} bytes — pass --max-bytes {recommended} for more.");
+        } else {
+            let reason = if shown < window {
+                "byte and comparison line limits"
+            } else {
+                "comparison line limit"
+            };
+            println!("\n> Line diff truncated at the {reason} ({shown} of {window} bytes in the comparison window). The tail was not compared.");
+        }
     }
 }

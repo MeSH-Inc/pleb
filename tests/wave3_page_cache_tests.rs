@@ -430,6 +430,10 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
                         format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", md.len(), md)
                     }
                     "/vary-auth" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Authorization, Accept-Encoding\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
+                    "/vary-accept" if req.to_ascii_lowercase().contains("accept: text/markdown") => {
+                        let md = "# Negotiated variant";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nVary: accept\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", md.len(), md)
+                    }
                     "/vary-accept" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Accept, Accept-Encoding\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                 };
@@ -481,6 +485,43 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
             .unwrap();
         assert!(v2.cached);
         assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+    }
+    let negotiated = FetchOptions {
+        source: pleb::policy::SourceMode::Negotiate,
+        ..opts.clone()
+    };
+    let url = format!("{base}/vary-accept");
+    let site = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+    ctx.site_cache.record(&site, "cdp", 10);
+    let browser = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let browser_addr = browser.local_addr().unwrap();
+    let browser_ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: dir.path().to_owned(),
+        use_daemon: false,
+        allow_local_page_cache_for_tests: true,
+        cdp_url: Some(format!("ws://{browser_addr}/devtools/browser/unexpected")),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(browser_ctx.site_cache.get(&site).unwrap().strategy, "cdp");
+    let before = hits.load(Ordering::SeqCst);
+    // Fail on the first connection, even if CDP could fall back to the cache.
+    let auto = FetchOptions::default();
+    let replay = tokio::select! {
+        biased;
+        _=browser.accept()=>panic!("fresh cache hit contacted the learned browser"),
+        result=fetch_document(&browser_ctx,&url,&auto)=>result.unwrap(),
+    };
+    assert!(replay.cached && replay.content.contains("Policy Page"));
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    for (options, cached, expected) in [
+        (&negotiated, false, "Negotiated variant"),
+        (&negotiated, true, "Negotiated variant"),
+        (&opts, true, "Policy Page"),
+    ] {
+        let page = fetch_document(&ctx, &url, options).await.unwrap();
+        assert_eq!(page.cached, cached);
+        assert!(page.content.contains(expected), "{}", page.content);
     }
     let key = pleb::policy::page_cache::PageCacheKey::build(
         &url::Url::parse(&format!("{base}/vary-auth")).unwrap(),

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use schemars::JsonSchema;
 
 use crate::arguments::evidence::{
@@ -25,7 +25,7 @@ use crate::context::RuntimeConfig;
 use crate::schema::SchemaOperation;
 use crate::setup;
 
-#[derive(Parser)]
+#[derive(Args)]
 #[command(
     name = "pleb",
     version,
@@ -37,6 +37,129 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl CommandFactory for Cli {
+    fn command() -> clap::Command {
+        Self::augment_args(clap::Command::new("pleb"))
+    }
+    fn command_for_update() -> clap::Command {
+        Self::augment_args_for_update(clap::Command::new("pleb"))
+    }
+}
+
+impl Parser for Cli {
+    fn try_parse() -> Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+    fn parse() -> Self {
+        Self::try_parse().unwrap_or_else(|e| e.exit())
+    }
+    fn parse_from<I, T>(args: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Self::try_parse_from(args).unwrap_or_else(|e| e.exit())
+    }
+    fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut cmd = Self::command();
+        let mut input = args.into_iter().map(Into::into).peekable();
+        let mut args = Vec::new();
+        args.extend(input.next());
+        let mut subcommand = None;
+        while let Some(mut arg) = input.next() {
+            if arg == "--" {
+                args.push(arg);
+                args.extend(input);
+                break;
+            }
+            if arg == "--state-dir" {
+                args.push(arg);
+                args.extend(input.next());
+                continue;
+            }
+            if subcommand.is_none() {
+                subcommand = arg.to_str().and_then(|name| cmd.find_subcommand(name));
+            }
+            if let (Some(sub), Some(value)) = (subcommand, input.peek()) {
+                if (arg == "--focus" || arg == "--section")
+                    && value
+                        .to_str()
+                        .is_some_and(|s| literal_selector(&cmd, sub, s))
+                {
+                    arg.push("=");
+                    arg.push(input.next().unwrap());
+                }
+            }
+            args.push(arg);
+        }
+        let mut matches = cmd.try_get_matches_from_mut(args)?;
+        Self::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut cmd))
+    }
+}
+
+// clap's allow_hyphen_values consumes even known options. Attach only
+// literal selectors with '=' and leave missing-value diagnostics to clap.
+fn literal_selector(root: &clap::Command, sub: &clap::Command, value: &str) -> bool {
+    if !value.starts_with('-') || matches!(value, "--" | "--help" | "-h") {
+        return false;
+    }
+    // Keep the documented -v selector even though -v elsewhere means verbose.
+    if value == "-v" {
+        return true;
+    }
+    let name = value.split('=').next().unwrap_or_default();
+    !sub.get_arguments()
+        .chain(root.get_arguments().filter(|a| a.is_global_set()))
+        .any(|arg| {
+            if let Some(long) = name.strip_prefix("--") {
+                arg.get_long() == Some(long)
+                    || arg.get_all_aliases().is_some_and(|a| a.contains(&long))
+            } else {
+                name.len() == 2 && arg.get_short() == name.chars().nth(1)
+            }
+        })
+}
+
+#[test]
+fn query_switch_collisions() {
+    for flag in ["--focus", "--section"] {
+        for value in ["-shm", "-v", "--max-connections"] {
+            let parsed = Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).unwrap();
+            assert!(!parsed.global.verbose);
+            let Command::Extract { arguments, .. } = parsed.command else {
+                panic!()
+            };
+            let selector = arguments
+                .selection
+                .focus
+                .as_ref()
+                .or_else(|| arguments.selection.sections.first())
+                .unwrap();
+            assert_eq!(selector.as_str(), value);
+        }
+        for value in ["--json", "--format", "--quiet", "--max-bytes=42"] {
+            assert!(Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).is_err());
+        }
+        assert!(Cli::try_parse_from(["pleb", "extract", flag]).is_err());
+        assert!(
+            !Cli::try_parse_from(["pleb", "extract", &format!("{flag}=--json"), "-"])
+                .unwrap()
+                .global
+                .json
+        );
+    }
+    for cmd in ["fetch", "crawl"] {
+        assert!(
+            Cli::try_parse_from(["pleb", cmd, "--focus", "--json", "https://example.org"]).is_err()
+        );
+        Cli::try_parse_from(["pleb", cmd, "--focus", "-v", "https://example.org"]).unwrap();
+    }
 }
 
 /// Options every subcommand accepts, before or after its name.
@@ -477,6 +600,9 @@ pub enum SessionAction {
 
 #[test]
 fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
+    for (flag, value) in [("--focus", "-shm"), ("--section", "-v")] {
+        Cli::try_parse_from(["pleb", "fetch", flag, value, "https://example.org"]).unwrap();
+    }
     let digest = "a".repeat(64);
     for mut args in [
         vec!["pleb", "fetch"],

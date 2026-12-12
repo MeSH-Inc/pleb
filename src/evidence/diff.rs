@@ -143,6 +143,9 @@ pub enum DiffDetails {
         right_slice_sha256: String,
         line_diff: String,
         line_diff_truncated: bool,
+        /// Unknown when the comparison stopped at the line limit.
+        line_diff_total_bytes: Option<usize>,
+        line_diff_window_bytes: usize,
     },
     Snapshot {
         changed_units: Vec<ChangedUnit>,
@@ -160,6 +163,9 @@ pub struct ChangedUnit {
     pub right: PassageUnitSummary,
     pub line_diff: String,
     pub line_diff_truncated: bool,
+    /// Unknown when the comparison stopped at the line limit.
+    pub line_diff_total_bytes: Option<usize>,
+    pub line_diff_window_bytes: usize,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -212,7 +218,7 @@ pub(crate) async fn diff_evidence_with_access(
         let (right_slice, right_citation) = resolve_slice(&right, &right_handle)?;
         let left_slice_sha256 = fetch::sha256_hex(left_slice.as_bytes());
         let right_slice_sha256 = fetch::sha256_hex(right_slice.as_bytes());
-        let (line_diff, line_diff_truncated) =
+        let (line_diff, line_diff_truncated, line_diff_window_bytes, line_diff_total_bytes) =
             render_line_diff(left_slice, right_slice, &mut budget);
         (
             left_citation,
@@ -223,6 +229,8 @@ pub(crate) async fn diff_evidence_with_access(
                 right_slice_sha256,
                 line_diff,
                 line_diff_truncated,
+                line_diff_window_bytes,
+                line_diff_total_bytes,
             },
         )
     } else {
@@ -812,17 +820,20 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
             unchanged_unit_count += 1;
             continue;
         }
-        let (line_diff, line_diff_truncated) = render_line_diff(
-            &left_projection[a.byte_start..a.byte_end],
-            &right_projection[b.byte_start..b.byte_end],
-            budget,
-        );
+        let (line_diff, line_diff_truncated, line_diff_window_bytes, line_diff_total_bytes) =
+            render_line_diff(
+                &left_projection[a.byte_start..a.byte_end],
+                &right_projection[b.byte_start..b.byte_end],
+                budget,
+            );
         changed_units.push(ChangedUnit {
             alignment_key: b.alignment_key.clone(),
             left: left_summary(a),
             right: right_summary(b),
             line_diff,
             line_diff_truncated,
+            line_diff_window_bytes,
+            line_diff_total_bytes,
         });
     }
     DiffDetails::Snapshot {
@@ -836,12 +847,13 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
 
 // Limit the LCS matrix independently of the output budget. Skip identical leading
 // lines before taking the first differing window so late changes remain visible.
-fn render_line_diff(left: &str, right: &str, budget: &mut usize) -> (String, bool) {
+fn render_line_diff(
+    left: &str,
+    right: &str,
+    budget: &mut usize,
+) -> (String, bool, usize, Option<usize>) {
     if left == right {
-        return (String::new(), false);
-    }
-    if *budget == 0 {
-        return (String::new(), true);
+        return (String::new(), false, 0, Some(0));
     }
     let mut left_lines = left.split_inclusive('\n').peekable();
     let mut right_lines = right.split_inclusive('\n').peekable();
@@ -875,6 +887,7 @@ fn render_line_diff(left: &str, right: &str, budget: &mut usize) -> (String, boo
     }
 
     let mut diff = String::new();
+    let mut total = 0;
     let (mut row, mut column) = (0, 0);
     while row < left.len() || column < right.len() {
         let (prefix, line) = match (left.get(row), right.get(column)) {
@@ -896,26 +909,23 @@ fn render_line_diff(left: &str, right: &str, budget: &mut usize) -> (String, boo
             }
             _ => unreachable!("a line remains"),
         };
-        if *budget == 0 {
-            return (diff, true);
-        }
-        diff.push(prefix);
-        *budget -= 1;
-        let delivered = floor_char_boundary(line, *budget);
-        diff.push_str(&line[..delivered]);
-        *budget -= delivered;
-        if delivered != line.len() {
-            return (diff, true);
-        }
-        if !line.ends_with('\n') {
-            if *budget == 0 {
-                return (diff, true);
-            }
-            diff.push('\n');
+        total += 1 + line.len() + usize::from(!line.ends_with('\n'));
+        if *budget > 0 {
+            diff.push(prefix);
             *budget -= 1;
+            let delivered = floor_char_boundary(line, *budget);
+            diff.push_str(&line[..delivered]);
+            *budget -= delivered;
+            if delivered < line.len() {
+                *budget = 0;
+            } else if !line.ends_with('\n') && *budget > 0 {
+                diff.push('\n');
+                *budget -= 1;
+            }
         }
     }
-    (diff, incomplete)
+    let truncated = incomplete || diff.len() < total;
+    (diff, truncated, total, (!incomplete).then_some(total))
 }
 
 #[test]
@@ -936,4 +946,26 @@ fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
         ["rfc 7234", "cache_control"]
     );
     assert_eq!(*unit, archived);
+}
+
+#[test]
+fn diff_counts_normalized_bytes_even_when_budget_splits_unicode() {
+    let (text, truncated, window, total) = render_line_diff("a", "猫", &mut 5);
+    assert_eq!(text, "-a\n+");
+    assert!(truncated);
+    assert_eq!(window, "-a\n+猫\n".len());
+    assert_eq!(total, Some(window));
+}
+
+#[test]
+fn comparison_limit_never_reports_window_as_total() {
+    for mut budget in [10, 10000] {
+        let limit = budget;
+        let (text, truncated, window, total) =
+            render_line_diff(&"a\n".repeat(300), &"b\n".repeat(300), &mut budget);
+        assert!(truncated);
+        assert_eq!(window, MAX_DIFF_LINES * 6);
+        assert_eq!(text.len(), limit.min(window));
+        assert_eq!(total, None);
+    }
 }

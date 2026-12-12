@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import select
+import pty
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -51,6 +53,16 @@ if argv == ["fetch", "long"]:
         sys.stderr.flush()
     sys.stderr.write("Status: 200 | Cached: true | Time: 1ms\\n")
     sys.exit(0)
+if argv == ["fetch", "overflow"]:
+    sys.stderr.write("x" * (5 * 1024 * 1024))
+    sys.stdout.write("done\\n")
+    sys.exit(0)
+if argv == ["auth", "prompt"]:
+    print("Enter code:", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip() == "answer":
+        print("authenticated")
+        sys.exit(0)
+    sys.exit(2)
 if argv == ["auth", "status"]:
     sys.stderr.write("SUPER_SECRET_NEVER_CAPTURE\\n")
     sys.stdout.write("ok\\n")
@@ -116,12 +128,70 @@ class TestErgonomicsHarness(unittest.TestCase):
         self.assertEqual(len(record["stderr_head"]), 600)
         self.assertNotIn("Cached:", record["stderr_head"])
 
+    def test_deferred_limit_and_spool_failure(self) -> None:
+        result = self.run_shim(["fetch", "overflow"], merged=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "done\n" + "x" * pleb_trace.MAX_DEFERRED_BYTES +
+                         "\npleb_trace: deferred stderr truncated\n")
+
+        class BrokenSpool:
+            def write(self, chunk):
+                raise OSError("disk full")
+
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b"z" * 30000)
+            stream.seek(0)
+            state = {"pending": BrokenSpool()}
+            pleb_trace.pump_stream(os.dup(stream.fileno()), None, 16, state)
+            self.assertTrue(state["deferred_truncated"])
+            self.assertEqual(state["bytes"], 30000)
+
+    def relay_pty(self, *args: str) -> bytes:
+        master, slave = pty.openpty()
+        env = dict(os.environ, PLEB_REAL=self.fake_pleb, PLEB_HOME=self.state_dir,
+                   PLEB_TRACE_DIR=self.trace_dir, PLEB_NO_HOME_CEF="1")
+        try:
+            with subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "pleb_trace.py"), *args],
+                stdin=subprocess.PIPE, stdout=slave, stderr=slave, env=env,
+            ) as proc:
+                os.close(slave)
+                slave = None
+                output = bytearray()
+                answered = False
+                try:
+                    while True:
+                        self.assertTrue(select.select([master], [], [], 10)[0], "PTY stalled")
+                        try:
+                            chunk = os.read(master, 8192)
+                        except OSError as error:
+                            if error.errno == errno.EIO:
+                                break
+                            raise
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if args[0] == "auth" and not answered and b"Enter code:" in output:
+                            self.assertIsNone(proc.poll())
+                            proc.stdin.write(b"answer\n")
+                            proc.stdin.flush()
+                            answered = True
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                return bytes(output).replace(b"\r\n", b"\n")
+        finally:
+            if slave is not None:
+                os.close(slave)
+            os.close(master)
+
     def test_live_prompts_and_merged_separator(self) -> None:
-        with mock.patch("os.path.sameopenfile", return_value=True):
-            for tty in (1, 2, None):
-                with mock.patch("os.isatty", side_effect=lambda fd: fd == tty):
-                    self.assertFalse(pleb_trace.defer_stderr("auth"))
-                    self.assertEqual(pleb_trace.defer_stderr("fetch"), tty is None)
+        self.assertEqual(self.relay_pty("fetch", "long").splitlines(),
+                         [b"a" * 20000] * 16 + [b"b" * 12000] * 16 +
+                         [b"Status: 200 | Cached: true | Time: 1ms"])
+        self.assertEqual(self.relay_pty("auth", "prompt"), b"Enter code:\nauthenticated\n")
+
         result = self.run_shim(["fetch", "title"], merged=True)
         self.assertEqual(result.stdout, "Last sentence.\nTitle: A | Cached: true\n")
         with open(os.path.join(self.trace_dir, "res-docs.jsonl")) as stream:

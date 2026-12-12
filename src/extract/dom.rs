@@ -150,6 +150,38 @@ pub struct ParsedHtml {
     text_metrics_cache: OnceLock<DomTextMetrics>,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum LinkPriority {
+    Content,
+    #[default]
+    Normal,
+    Chrome,
+}
+
+fn link_priority(element: scraper::ElementRef<'_>) -> LinkPriority {
+    for ancestor in element.ancestors().filter_map(scraper::ElementRef::wrap) {
+        let tag = ancestor.value();
+        if matches!(tag.name(), "nav" | "header" | "footer") {
+            return LinkPriority::Chrome;
+        }
+        if matches!(tag.name(), "main" | "article") || tag.attr("role") == Some("main") {
+            return LinkPriority::Content;
+        }
+    }
+    LinkPriority::Normal
+}
+
 impl ParsedHtml {
     pub fn parse(html: &str) -> Self {
         let mut doc = Html::parse_document(html);
@@ -523,9 +555,19 @@ impl ParsedHtml {
     }
 
     pub fn links_with_titles(&self, page_url: &Url) -> Vec<(Url, Option<String>)> {
+        self.navigation_links(page_url)
+            .into_iter()
+            .map(|(url, title, _)| (url, title))
+            .collect()
+    }
+
+    pub(crate) fn navigation_links(
+        &self,
+        page_url: &Url,
+    ) -> Vec<(Url, Option<String>, LinkPriority)> {
         let base = self.effective_base_url(page_url);
-        let mut links = Vec::new();
-        let mut seen = HashSet::new();
+        let mut links: Vec<(Url, Option<String>, LinkPriority)> = Vec::new();
+        let mut seen = HashMap::<String, usize>::new();
 
         for element in self.doc.select(&A_HREF_SEL) {
             let Some(href) = element.value().attr("href") else {
@@ -541,7 +583,11 @@ impl ParsedHtml {
                         continue;
                     }
                     let norm = normalize_crawl_url(&resolved);
-                    if seen.insert(norm) {
+                    let priority = link_priority(element);
+                    if let Some(&index) = seen.get(&norm) {
+                        links[index].2 = links[index].2.min(priority);
+                    } else {
+                        seen.insert(norm, links.len());
                         let raw_label = element.text().collect::<String>();
                         let label = super::normalize_navigation_title(&raw_label)
                             .or_else(|| {
@@ -556,12 +602,13 @@ impl ParsedHtml {
                                     .attr("aria-label")
                                     .and_then(super::normalize_navigation_title)
                             });
-                        links.push((resolved, label));
+                        links.push((resolved, label, priority));
                     }
                 }
             }
         }
 
+        links.sort_by_key(|link| link.2);
         links
     }
 

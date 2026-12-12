@@ -177,6 +177,8 @@ pub struct ExtractOptions {
     pub include_links: bool,
     pub max_bytes: Option<usize>,
     pub focus: Option<String>,
+    /// Crawls keep page metadata but omit unrelated body text.
+    pub condense_focus_misses: bool,
     pub sections: Vec<String>,
     pub resource_kinds: Vec<ResourceKind>,
     pub outline: bool,
@@ -193,6 +195,7 @@ impl Default for ExtractOptions {
             include_links: true,
             max_bytes: None,
             focus: None,
+            condense_focus_misses: false,
             sections: Vec::new(),
             resource_kinds: Vec::new(),
             outline: false,
@@ -547,6 +550,9 @@ pub(crate) fn extract_document_parsed_draft(
 }
 
 enum AppliedSelection {
+    Rows {
+        matched: bool,
+    },
     None,
     Outline,
     SingleSection {
@@ -1034,7 +1040,25 @@ fn finalize_document(
         (selection, _) => (selection, false),
     };
     let is_outline = matches!(selection, AppliedSelection::Outline);
+    let project = |content: &str| project_document(content, options, redact_authenticated_misses);
     let projection = match selection {
+        AppliedSelection::Rows { matched: false } if options.condense_focus_misses => Some(
+            focus_stub(options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES)),
+        ),
+        AppliedSelection::Rows { matched } => {
+            let mut slice = options.clone();
+            slice.focus = None;
+            slice
+                .max_bytes
+                .get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
+            let mut result = apply_projection_or_slice(&doc.content, &slice);
+            result.next_offset = None;
+            if !matched {
+                result.warning =
+                    Some("focus query matched no rows; showing document prefix".into());
+            }
+            Some(result)
+        }
         AppliedSelection::MultiSection(mut matches) => {
             if redact_authenticated_misses {
                 for section in matches.iter_mut().filter(|section| !section.matched) {
@@ -1091,15 +1115,13 @@ fn finalize_document(
                 warning,
             ))
         }
-        AppliedSelection::SingleSection { matched: true, .. } => {
-            Some(apply_projection_or_slice(&doc.content, options))
-        }
+        AppliedSelection::SingleSection { matched: true, .. } => Some(project(&doc.content)),
         AppliedSelection::Outline => options
             .max_bytes
             .map(|max| bounded_markdown_projection(&doc.content, Some(max), None)),
         AppliedSelection::None => options
             .has_projection_or_slice()
-            .then(|| apply_projection_or_slice(&doc.content, options)),
+            .then(|| project(&doc.content)),
     };
     if let Some(projection) = projection {
         apply_document_projection(doc, projection);
@@ -1310,11 +1332,26 @@ fn bounded_markdown_projection(
     }
 }
 
+fn focus_stub(budget: usize) -> ProjectionResult {
+    let mut stub = bounded_markdown_projection("[No focus matches]", Some(budget), None);
+    stub.truncated = true;
+    stub
+}
+
 pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
 ) -> ProjectionResult {
+    project_document(content, options, false)
+}
+
+fn project_document(
+    content: &str,
+    options: &ExtractOptions,
+    authenticated: bool,
+) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
+    let mut warning = None;
     if let Some(query) = options.focus.as_deref() {
         if matches!(options.format, OutputFormat::Markdown | OutputFormat::Text) {
             let budget = *max_bytes.get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
@@ -1332,6 +1369,15 @@ pub(crate) fn apply_projection_or_slice(
                     warning: None,
                 };
             }
+            if options.condense_focus_misses {
+                return focus_stub(budget);
+            }
+            let label = if authenticated {
+                String::new()
+            } else {
+                format!(" {query:?}")
+            };
+            warning = Some(format!("focus query{label} matched no sections; showing document prefix — pass --outline to inspect headings"));
         }
     }
 
@@ -1343,11 +1389,13 @@ pub(crate) fn apply_projection_or_slice(
     let working_str = content;
     let mut start = options.offset;
     if start >= working_str.len() {
-        let warning = (start > 0 && !working_str.is_empty()).then(|| {
-            format!(
-                "offset {start} exceeds extracted content length ({} bytes)",
-                working_str.len()
-            )
+        let warning = warning.or_else(|| {
+            (start > 0 && !working_str.is_empty()).then(|| {
+                format!(
+                    "offset {start} exceeds extracted content length ({} bytes)",
+                    working_str.len()
+                )
+            })
         });
         return ProjectionResult {
             content: String::new(),
@@ -1410,7 +1458,7 @@ pub(crate) fn apply_projection_or_slice(
                     prefix_bytes,
                     source_bytes: rem.len(),
                 },
-                warning: None,
+                warning,
             }
         }
         Some(max) if options.format == OutputFormat::Markdown => {
@@ -1426,8 +1474,11 @@ pub(crate) fn apply_projection_or_slice(
                     delivered.min(fp.len()),
                 )
             } else {
-                let (out, trunc, resume, delivered) =
-                    markdown::truncate_markdown_with_source(rem, max);
+                let (out, trunc, resume, delivered) = if options.focus.is_some() {
+                    markdown::truncate_focused_markdown(rem, max)
+                } else {
+                    markdown::truncate_markdown_with_source(rem, max)
+                };
                 (out, trunc, resume, delivered, 0)
             };
             let next_offset =
@@ -1442,7 +1493,7 @@ pub(crate) fn apply_projection_or_slice(
                     prefix_bytes,
                     source_bytes: delivered,
                 },
-                warning: None,
+                warning,
             }
         }
         Some(max) => {
@@ -1459,7 +1510,7 @@ pub(crate) fn apply_projection_or_slice(
                     prefix_bytes: 0,
                     source_bytes: delivered,
                 },
-                warning: None,
+                warning,
             }
         }
     }
@@ -1944,4 +1995,22 @@ mod document_tests {
             None
         );
     }
+}
+
+#[test]
+fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
+    let draft: ExtractedDocumentDraft =
+        ExtractedDocument::plain(None, "~~~json\n{}".into(), false).into();
+    let options = ExtractOptions {
+        focus: Some("secretIdentifier".into()),
+        ..Default::default()
+    };
+    let doc = draft.finish(&options, false, false, true);
+    assert!(doc.content.ends_with("\n~~~"));
+    let warning = doc.warning.unwrap();
+    assert!(warning.contains("matched no sections"));
+    assert!(!format!("warning: {warning}").contains("secretIdentifier"));
+    assert!(!serde_json::json!({"warning":warning})
+        .to_string()
+        .contains("secretIdentifier"));
 }

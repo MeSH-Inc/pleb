@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use super::markdown::{
-    is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading, truncate_markdown,
+    is_empty_atx_heading, is_thematic_break, open_fence_at, split_atx_heading,
     truncate_markdown_with_source, FenceLine, FenceTracker,
 };
 use super::{
@@ -438,48 +438,43 @@ pub(super) fn focused_projection(
     max_bytes: usize,
     is_markdown: bool,
 ) -> Option<(String, bool)> {
-    if content.len() <= max_bytes {
-        return Some((content.to_string(), false));
-    }
     let query_terms = tokenize_query_terms(query);
-    if query_terms.is_empty() || max_bytes < 64 {
+    if query_terms.is_empty() {
         return None;
     }
 
     let (preamble, sections) = split_sections(content);
+    if content.len() <= max_bytes {
+        let index = QueryTermIndex::new(&query_terms);
+        let matched = first_hit(&preamble, &index).is_some()
+            || sections.iter().any(|section| {
+                first_hit(&strip_inline_markdown_links(&section.heading), &index).is_some()
+                    || first_hit(&section.body, &index).is_some()
+            });
+        return matched.then(|| truncate_for_mode(content, max_bytes, is_markdown));
+    }
     if is_markdown && preamble.is_empty() && sections.len() == 1 {
         let heading = &sections[0].heading;
         let budget = max_bytes.saturating_sub(heading.len() + PART_SEPARATOR.len());
         if let Some(code) = focus_code(&sections[0].body, query, &query_terms, budget) {
             return Some((format!("{heading}{PART_SEPARATOR}{code}"), true));
         }
-        let body = &sections[0].body;
-        if body
-            .lines()
-            .next()
-            .is_some_and(|line| FenceTracker::default().step(line) == FenceLine::Opening)
-            && split_subblocks(body).len() == 1
-        {
-            return None;
-        }
     }
-    let compress = |body: &str, budget, lead_boost| {
-        compress_blocks(
-            body,
-            &query_terms,
-            is_markdown.then_some(query),
-            budget,
-            lead_boost,
-        )
+    let compress = |body: &str, budget| {
+        compress_blocks(body, &query_terms, is_markdown.then_some(query), budget)
     };
     if sections.is_empty() {
-        let candidate = compress(content, max_bytes, false)?;
-        return fits_safely(&candidate, max_bytes, is_markdown).then_some((candidate, true));
+        let candidate = compress(content, max_bytes)?;
+        return Some((
+            truncate_for_mode(&candidate, max_bytes, is_markdown).0,
+            true,
+        ));
     }
 
-    let scores = bm25_section_scores(&sections, &query_terms, 0.0);
+    let scores = bm25_section_scores(&sections, &query_terms);
     if !scores.iter().any(|&score| score > 0.0) {
-        return None;
+        return compress(&preamble, max_bytes)
+            .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
     }
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
@@ -539,41 +534,52 @@ pub(super) fn focused_projection(
         let rem = max_bytes
             .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + cost + 48);
         if rem >= 64 {
-            if let Some(compressed) = compress(&sections[idx].body, rem, true) {
-                if selection.try_add(
-                    &added[..1 + usize::from(context.is_some())],
-                    Some(compressed.len()),
-                    max_bytes,
-                ) {
+            if let Some(compressed) = compress(&sections[idx].body, rem) {
+                if compressed.len() < sections[idx].body.len()
+                    && selection.try_add(
+                        &added[..1 + usize::from(context.is_some())],
+                        Some(compressed.len()),
+                        max_bytes,
+                    )
+                {
                     overrides.insert(idx, compressed);
                 }
             }
         }
     }
 
-    if selection.selected_count == 0 {
-        let top = ranked[0];
-        let parent = selection.metadata[top].parent.filter(|&p| {
-            empty_parent(p)
-                && sections[p].heading.len()
-                    + sections[top].heading.len()
-                    + 2 * PART_SEPARATOR.len()
-                    < max_bytes
-        });
-        let cost = parent.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
-        let body_budget =
-            max_bytes.saturating_sub(sections[top].heading.len() + cost + toc_budget + 48);
-        if body_budget >= 200 {
-            if let Some(compressed) = compress(&sections[top].body, body_budget, true) {
-                overrides.insert(top, compressed);
-            }
+    // Never spend the last bytes on context or the collapsed-sections cue
+    // at the expense of the best match.
+    let top = ranked[0];
+    if !selection.selected[top] {
+        let section = &sections[top];
+        let mut prefix = String::new();
+        if let Some(parent) = selection.metadata[top].parent.filter(|&p| empty_parent(p)) {
+            prefix.push_str(&sections[parent].heading);
+            prefix.push_str(PART_SEPARATOR);
         }
-        let added = [top, parent.unwrap_or(top)];
-        selection.try_add(
-            &added[..1 + usize::from(parent.is_some())],
-            overrides.get(&top).map(String::len),
-            usize::MAX,
-        );
+        prefix.push_str(&section.heading);
+        prefix.push_str(PART_SEPARATOR);
+        if prefix.len().saturating_add(64) > max_bytes {
+            prefix.clear();
+        }
+        let budget = max_bytes - prefix.len();
+        if prefix.is_empty()
+            && first_hit(&section.heading, &QueryTermIndex::new(&query_terms)).is_some()
+        {
+            return Some((
+                matching_excerpt(&section.heading, &query_terms, budget, is_markdown),
+                true,
+            ));
+        }
+        if let Some(body) = compress(&section.body, budget) {
+            prefix.push_str(&body);
+        } else if prefix.is_empty() {
+            prefix.push_str(&section.heading);
+        } else {
+            prefix.push_str(&section.body);
+        }
+        return Some((truncate_for_mode(&prefix, max_bytes, is_markdown).0, true));
     }
 
     let (rendered, repaired) = selection.render(preamble, &sections, &overrides, is_markdown);
@@ -591,7 +597,8 @@ pub(super) fn focused_projection(
 
 fn truncate_for_mode(content: &str, max_bytes: usize, is_markdown: bool) -> (String, bool) {
     if is_markdown {
-        truncate_markdown(content, max_bytes)
+        let (out, truncated, _, _) = super::markdown::truncate_focused_markdown(content, max_bytes);
+        (out, truncated)
     } else {
         super::truncate_utf8(content, max_bytes)
     }
@@ -621,7 +628,6 @@ struct FocusSection {
 struct FocusSelection {
     metadata: Vec<FocusSection>,
     selected: Vec<bool>,
-    selected_count: usize,
     omitted: BTreeSet<usize>,
     // Include the separator after each part, then subtract the trailing separator once.
     part_bytes: usize,
@@ -662,7 +668,6 @@ impl FocusSelection {
         Self {
             metadata,
             selected: vec![false; sections.len()],
-            selected_count: 0,
             omitted,
             part_bytes: if preamble.is_empty() {
                 0
@@ -692,10 +697,7 @@ impl FocusSelection {
         if self.len_with_parts(self.part_bytes + added_bytes) <= limit {
             self.part_bytes += added_bytes;
             for &index in indices {
-                if !self.selected[index] {
-                    self.selected_count += 1;
-                    self.selected[index] = true;
-                }
+                self.selected[index] = true;
             }
             true
         } else {
@@ -973,9 +975,38 @@ fn format_label_list<'a>(
     summary
 }
 
+fn declaration_context(line: &str, previous: &std::collections::VecDeque<&str>) -> usize {
+    let declaration = line
+        .trim_start()
+        .strip_prefix("pub ")
+        .unwrap_or(line.trim_start());
+    if !matches!(
+        declaration.split_whitespace().next(),
+        Some("fn" | "struct" | "enum" | "trait" | "def" | "class" | "function" | "const" | "type")
+    ) {
+        return 15;
+    }
+    let mut in_block = false;
+    let mut count = 0;
+    for text in previous.iter().rev() {
+        let text = text.trim();
+        in_block |= text.ends_with("*/");
+        if !in_block
+            && !["///", "//!", "/*", "#", "@"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+        {
+            break;
+        }
+        in_block &= !text.starts_with("/*");
+        count += 1;
+    }
+    count.max(15)
+}
+
 /// Select whole source lines from a single fenced file. Prefer the full
 /// identifier when available so common parts like "poison" cannot exhaust
-/// the budget before "clear_poison". Keep only the last 15 lines in memory.
+/// the budget before "clear_poison". Keep only the last 25 lines in memory.
 fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Option<String> {
     use std::collections::VecDeque;
     use std::fmt::Write;
@@ -1004,7 +1035,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
 
     let index = QueryTermIndex::new(terms);
     let mut out = format!("{opening}\n");
-    let mut previous: VecDeque<&str> = VecDeque::with_capacity(15);
+    let mut previous: VecDeque<&str> = VecDeque::with_capacity(25);
     let mut through = 0;
     let mut delivered = 0;
     'windows: for (i, line) in lines.enumerate() {
@@ -1018,6 +1049,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             };
         });
         if hit {
+            let context = declaration_context(line, &previous);
+            previous.drain(..previous.len().saturating_sub(context));
             through = number + 15;
             // Shrink preceding context first on tight budgets.
             loop {
@@ -1054,7 +1087,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             writeln!(out, "{line}").unwrap();
             delivered = number;
         } else {
-            if previous.len() == 15 {
+            if previous.len() == 25 {
                 previous.pop_front();
             }
             previous.push_back(line);
@@ -1067,18 +1100,74 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     Some(out)
 }
 
+fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)> {
+    let mut hit = None;
+    for_each_term_span(content, |start, end, term| {
+        if hit.is_none() && index.map.contains_key(term) {
+            hit = Some((start, end));
+        }
+    });
+    hit
+}
+
+fn matching_excerpt(block: &str, terms: &[String], budget: usize, markdown: bool) -> String {
+    let index = QueryTermIndex::new(terms);
+    let Some((hit, hit_end)) = first_hit(block, &index) else {
+        return truncate_for_mode(block, budget, markdown).0;
+    };
+    if hit < budget {
+        let prefix = truncate_for_mode(block, budget, markdown).0;
+        if first_hit(&prefix, &index).is_some() {
+            return prefix;
+        }
+    }
+    if let Some((marker, width, open, end)) = markdown.then(|| open_fence_at(block, hit)).flatten()
+    {
+        if hit >= end {
+            let delimiter = marker.to_string().repeat(width);
+            let mut opening = &block[open..end];
+            let bare = format!("{delimiter}\n");
+            let required = hit_end - hit + 1 + width;
+            if opening.len() + required > budget {
+                opening = &bare;
+            }
+            if let Some(extra) = budget.checked_sub(opening.len() + required) {
+                // Stay on the matching line so context cannot introduce another fence.
+                let line_start = block[..hit].rfind('\n').map_or(end, |i| i + 1);
+                let tail = block[hit_end..].split('\n').next().unwrap_or_default();
+                let before = (extra / 2).max(extra.saturating_sub(tail.len()));
+                let left = block.ceil_char_boundary(hit.saturating_sub(before).max(line_start));
+                let right = hit_end + floor_char_boundary(tail, extra - (hit - left));
+                let excerpt = format!("{opening}{}\n{delimiter}", &block[left..right]);
+                if first_hit(&excerpt[opening.len()..], &index).is_some()
+                    && open_fence_at(&excerpt, excerpt.len()).is_none()
+                {
+                    return excerpt;
+                }
+                return format!("{opening}{}\n{delimiter}", &block[hit..hit_end]);
+            }
+            return block[hit..hit + floor_char_boundary(&block[hit..hit_end], budget)].to_owned();
+        }
+    }
+    let start = floor_char_boundary(block, hit.saturating_sub(budget / 4));
+    let excerpt = truncate_for_mode(&block[start..], budget, markdown).0;
+    if first_hit(&excerpt, &index).is_some() {
+        return excerpt;
+    }
+    // A truncation marker can consume most of a tiny budget.
+    let tail = &block[hit..];
+    let cut = floor_char_boundary(tail, budget);
+    truncate_for_mode(&tail[..cut], budget, markdown).0
+}
+
 fn compress_blocks(
     body: &str,
     query_terms: &[String],
     code_query: Option<&str>,
     max_bytes: usize,
-    lead_boost: bool,
 ) -> Option<String> {
     let mut blocks = split_subblocks(body);
-    if blocks.len() <= 1 {
-        return focus_code(body, code_query?, query_terms, max_bytes);
-    }
-    let scores = bm25_block_scores(&blocks, query_terms, if lead_boost { 0.25 } else { 0.0 });
+    let scores = bm25_block_scores(&blocks, query_terms);
 
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
@@ -1106,6 +1195,14 @@ fn compress_blocks(
                     max_bytes.saturating_sub(overhead),
                 )
             }) else {
+                if chosen.is_empty() {
+                    return Some(matching_excerpt(
+                        &blocks[index],
+                        query_terms,
+                        max_bytes,
+                        code_query.is_some(),
+                    ));
+                }
                 continue;
             };
             blocks[index] = code;
@@ -1838,127 +1935,106 @@ impl<'a> QueryTermIndex<'a> {
             } else {
                 let idx = weights.len();
                 map.insert(term.as_str(), idx);
-                weights.push(1);
+                // The tokenizer also emits the parts. Prefer the literal header or flag.
+                weights.push(if term.contains('-') { 3 } else { 1 });
             }
         }
         Self { map, weights }
     }
 }
 
-fn bm25_section_scores(
-    sections: &[SectionBlock<'_>],
-    query_terms: &[String],
-    lead_boost: f64,
-) -> Vec<f64> {
-    let n_docs = sections.len();
-    if n_docs == 0 {
-        return Vec::new();
-    }
-    let qidx = QueryTermIndex::new(query_terms);
-    let q_count = qidx.weights.len();
-    let mut doc_lens = vec![0usize; n_docs];
-    let mut tf = vec![0usize; n_docs * q_count];
-    let mut in_heading = vec![false; n_docs * q_count];
-    let mut df = vec![0usize; q_count];
-
-    for (doc_idx, section) in sections.iter().enumerate() {
-        let base = doc_idx * q_count;
-        let mut doc_len = 0usize;
-        let heading = strip_inline_markdown_links(&section.heading);
-        for_each_term_span(&heading, |_, _, term| {
-            doc_len += 1;
-            if let Some(&t_idx) = qidx.map.get(term) {
-                tf[base + t_idx] += 1;
-                in_heading[base + t_idx] = true;
-            }
-        });
-        for_each_term_span(&section.body, |_, _, term| {
-            doc_len += 1;
-            if let Some(&t_idx) = qidx.map.get(term) {
-                tf[base + t_idx] += 1;
-            }
-        });
-        doc_lens[doc_idx] = doc_len;
-        for t_idx in 0..q_count {
-            if tf[base + t_idx] > 0 {
-                df[t_idx] += 1;
-            }
-        }
-    }
-
-    finalize_bm25_scores(
-        n_docs,
-        &qidx.weights,
-        &doc_lens,
-        &tf,
-        Some(&in_heading),
-        &df,
-        lead_boost,
+fn bm25_section_scores(sections: &[SectionBlock<'_>], query_terms: &[String]) -> Vec<f64> {
+    bm25_scores(
+        sections
+            .iter()
+            .map(|s| (strip_inline_markdown_links(&s.heading), s.body.as_ref())),
+        query_terms,
     )
 }
 
-fn bm25_block_scores(blocks: &[String], query_terms: &[String], lead_boost: f64) -> Vec<f64> {
-    let n_docs = blocks.len();
-    if n_docs == 0 {
-        return Vec::new();
-    }
-    let qidx = QueryTermIndex::new(query_terms);
-    let q_count = qidx.weights.len();
-    let mut doc_lens = vec![0usize; n_docs];
-    let mut tf = vec![0usize; n_docs * q_count];
-    let mut df = vec![0usize; q_count];
-
-    for (doc_idx, block) in blocks.iter().enumerate() {
-        let base = doc_idx * q_count;
-        let mut doc_len = 0usize;
-        for_each_term_span(block, |_, _, term| {
-            doc_len += 1;
-            if let Some(&t_idx) = qidx.map.get(term) {
-                tf[base + t_idx] += 1;
-            }
-        });
-        doc_lens[doc_idx] = doc_len;
-        for t_idx in 0..q_count {
-            if tf[base + t_idx] > 0 {
-                df[t_idx] += 1;
-            }
-        }
-    }
-
-    finalize_bm25_scores(n_docs, &qidx.weights, &doc_lens, &tf, None, &df, lead_boost)
+fn bm25_block_scores(blocks: &[String], query_terms: &[String]) -> Vec<f64> {
+    bm25_scores(
+        blocks.iter().map(|s| (String::new(), s.as_str())),
+        query_terms,
+    )
 }
 
-fn finalize_bm25_scores(
-    n_docs: usize,
-    weights: &[usize],
-    doc_lens: &[usize],
-    tf: &[usize],
-    in_heading: Option<&[bool]>,
-    df: &[usize],
-    lead_boost: f64,
+// Store only observed (document, query term) pairs. Sorting each sparse row
+// keeps floating point accumulation in the original query order.
+fn bm25_scores<'a>(
+    documents: impl Iterator<Item = (String, &'a str)>,
+    query_terms: &[String],
 ) -> Vec<f64> {
-    let q_count = weights.len();
-    let avgdl = (doc_lens.iter().sum::<usize>() as f64 / n_docs as f64).max(1.0);
-    let idfs: Vec<f64> = df.iter().map(|&d| bm25_idf(n_docs, d)).collect();
-
-    (0..n_docs)
-        .map(|doc_idx| {
-            let base = doc_idx * q_count;
-            let mut score = if doc_idx == 0 { lead_boost } else { 0.0 };
-            for t_idx in 0..q_count {
-                let freq = tf[base + t_idx];
-                if freq == 0 {
-                    continue;
+    let index = QueryTermIndex::new(query_terms);
+    let mut df = vec![0; index.weights.len()];
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for (heading, body) in documents {
+        let mut len = 0;
+        let mut counts = std::collections::BTreeMap::new();
+        for (text, in_heading) in [(heading.as_str(), true), (body, false)] {
+            for_each_term_span(text, |_, _, term| {
+                len += 1;
+                if let Some(&id) = index.map.get(term) {
+                    let (freq, boost) = counts.entry(id).or_insert_with(|| {
+                        df[id] += 1;
+                        (0, false)
+                    });
+                    *freq += 1;
+                    *boost |= in_heading;
                 }
-                let mut term_score = bm25_term_score(idfs[t_idx], freq, doc_lens[doc_idx], avgdl);
-                if in_heading.is_some_and(|flags| flags[base + t_idx]) {
-                    term_score *= 1.6;
-                }
-                score += term_score * weights[t_idx] as f64;
-            }
-            score
+            });
+        }
+        total += len;
+        rows.push((len, counts));
+    }
+    let n = rows.len();
+    let average = (total as f64 / n.max(1) as f64).max(1.0);
+    let idfs: Vec<_> = df.into_iter().map(|d| bm25_idf(n, d)).collect();
+    rows.into_iter()
+        .map(|(len, counts)| {
+            counts
+                .into_iter()
+                .map(|(id, (freq, heading))| {
+                    let score = bm25_term_score(idfs[id], freq, len, average);
+                    score * if heading { 1.6 } else { 1.0 } * index.weights[id] as f64
+                })
+                .sum()
         })
         .collect()
+}
+
+#[test]
+fn sparse_scores_scale_with_actual_matches() {
+    let terms: Vec<_> = (0..5000).map(|i| format!("term{i}")).collect();
+    let mut blocks = vec![String::from("other"); 50000];
+    blocks[49999] = terms[4999].clone();
+    let scores = bm25_block_scores(&blocks, &terms);
+    assert_eq!(scores.iter().filter(|&&v| v > 0.).count(), 1);
+    assert!(scores[49999] > 0.);
+    let sections: Vec<_> = blocks
+        .iter()
+        .map(|heading| SectionBlock {
+            heading: Cow::Borrowed(heading),
+            level: 1,
+            body: Cow::Borrowed(""),
+        })
+        .collect();
+    let boosted = bm25_section_scores(&sections, &terms);
+    assert_eq!(boosted[49999], scores[49999] * 1.6);
+}
+
+#[test]
+fn heading_destinations_are_not_focus_hits() {
+    for budget in [32, 500] {
+        assert!(focused_projection(
+            "# [Title](https://example.org/needle)\n\nordinary words",
+            "needle",
+            budget,
+            true
+        )
+        .is_none());
+    }
 }
 
 #[test]
@@ -2045,6 +2121,16 @@ fn focus_projection_distinguishes_omissions_from_resumable_prefixes() {
             },
         );
         assert!(miss.truncated && miss.next_offset.is_some());
+        assert!(miss.warning.unwrap().contains("matched no sections"));
+        let stub = apply_projection_or_slice(
+            &input,
+            &ExtractOptions {
+                condense_focus_misses: true,
+                ..options.clone()
+            },
+        );
+        assert_eq!(stub.content, "[No focus matches]");
+        assert!(stub.next_offset.is_none() && stub.warning.is_none());
         assert_eq!(miss.content, prefix.content);
         assert_eq!(miss.next_offset, prefix.next_offset);
     }
@@ -2114,7 +2200,9 @@ fn focus_skips_long_hits_and_tracks_relevant_omissions() {
         150,
         true
     )
-    .is_none());
+    .unwrap()
+    .0
+    .contains("needle"));
     let preamble = format!("needle {}\n\n## Section\n\nneedle", "x ".repeat(200));
     assert!(
         focused_projection(&preamble, "needle", 150, true)
@@ -2131,4 +2219,35 @@ fn focus_skips_long_hits_and_tracks_relevant_omissions() {
         .starts_with("## Needle"));
     let brackets = "[".repeat(100000);
     assert_eq!(strip_inline_markdown_links(&brackets), brackets);
+}
+
+#[test]
+fn oversized_matches_keep_late_unicode_and_compound_terms() {
+    let md = format!(
+        "# Overview\n\n![logo](logo)\n\n## Details\n\n{}雪山{}\n\n- spare",
+        "説明".repeat(600),
+        "本文".repeat(600)
+    );
+    for budget in [20, 80, 800] {
+        let (text, _) = focus_document(&md, "雪山", budget, true);
+        assert!(text.len() <= budget && text.contains("雪山"), "{text}");
+    }
+    let blocks = vec!["markdown tokens ".repeat(8), "X-Markdown-Tokens: 20".into()];
+    let scores = bm25_block_scores(&blocks, &tokenize_query_terms("x-markdown-tokens"));
+    assert!(scores[1] > scores[0]);
+}
+
+#[test]
+fn declarations_keep_contiguous_docs_and_attributes_up_to_25_lines() {
+    let md = format!(
+        "```rust\n{}/// earliest\n{}#[inline]\npub fn repair() {{}}\n```",
+        "let x = 0;\n".repeat(150),
+        "/// example\n".repeat(23)
+    );
+    let (text, _) = focus_document(&md, "repair", 600, true);
+    assert!(
+        text.contains("/// earliest") && text.contains("#[inline]"),
+        "{text}"
+    );
+    assert!(fits_safely(&text, 600, true));
 }

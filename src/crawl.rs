@@ -13,7 +13,8 @@ use crate::arguments::{CrawlDepth, CrawlPageCount, MapAttempts, MapUrlCount};
 use crate::auth::storage_state::CanonicalOrigin;
 use crate::context::RuntimeContext;
 use crate::extract::{
-    self, url::normalize_crawl_url, ExtractOptions, ExtractionScope, OutputFormat,
+    self, dom::LinkPriority, url::normalize_crawl_url, ExtractOptions, ExtractionScope,
+    OutputFormat,
 };
 use crate::fetch::{
     self, public_egress, sanitize_diagnostic_origin, validate_public_format,
@@ -245,7 +246,7 @@ struct FetchedCrawlPage {
     discovery_sequence: usize,
     requested_url: String,
     page: CrawlPage,
-    links: Vec<(Url, Option<String>)>,
+    links: fetch::NavigationLinks,
     redirected_leaf: Option<(Url, String, DocumentLeafKind)>,
 }
 
@@ -540,7 +541,7 @@ pub async fn crawl(
         .max_output_bytes
         .is_some_and(|budget| output_bytes >= budget);
 
-    let mut current_wave: VecDeque<(String, usize)> = VecDeque::new();
+    let mut current_wave = PendingWave::default();
     enqueue_discovered_links(
         seed_fetched.links,
         &collected[0].2.url,
@@ -549,11 +550,10 @@ pub async fn crawl(
         options.include_document_leaves,
         &policy,
         max_discovered_urls,
-        &mut visited,
+        &visited,
         &mut leaves,
         &mut current_wave,
         &mut urls_discovered,
-        &mut next_discovery_seq,
         &mut hit_discovery_limit,
     );
 
@@ -570,8 +570,10 @@ pub async fn crawl(
         && collected.len() < max_pages
         && !output_budget_reached
         && attempts_used < max_attempts
-        && !current_wave.is_empty()
+        && !current_wave.ordered.is_empty()
     {
+        // Stable across parents, preserving discovery order within each landmark class.
+        visited.extend(current_wave.positions.drain().map(|(norm, _)| norm));
         let enqueue_next_depth = depth < options.max_depth;
         let mut reserved_slots = collected.len();
         let mut wave_final_urls: HashSet<String> = collected_by_final.keys().cloned().collect();
@@ -579,14 +581,16 @@ pub async fn crawl(
         let mut in_flight: Vec<Pin<Box<dyn Future<Output = CrawlAttempt> + Send + '_>>> =
             Vec::new();
 
-        while !current_wave.is_empty() || !in_flight.is_empty() {
+        while !current_wave.ordered.is_empty() || !in_flight.is_empty() {
             while in_flight.len() < max_concurrency
                 && reserved_slots < max_pages
                 && attempts_used < max_attempts
             {
-                let Some((url, seq)) = current_wave.pop_front() else {
+                let Some((_, (url, _))) = current_wave.ordered.pop_first() else {
                     break;
                 };
+                let seq = next_discovery_seq;
+                next_discovery_seq += 1;
                 reserved_slots += 1;
                 attempts_used += 1;
 
@@ -649,7 +653,7 @@ pub async fn crawl(
 
         wave_results.sort_by_key(|item| item.discovery_sequence);
 
-        let mut next_wave: VecDeque<(String, usize)> = VecDeque::new();
+        let mut next_wave = PendingWave::default();
         let mut unreturned = HashSet::new();
         for mut item in wave_results {
             if let Some((url, norm, kind)) = item.redirected_leaf {
@@ -696,11 +700,10 @@ pub async fn crawl(
                 options.include_document_leaves,
                 &policy,
                 max_discovered_urls,
-                &mut visited,
+                &visited,
                 &mut leaves,
                 &mut next_wave,
                 &mut urls_discovered,
-                &mut next_discovery_seq,
                 &mut hit_discovery_limit,
             );
             output_bytes = output_bytes.saturating_add(item.page.content_bytes);
@@ -713,16 +716,16 @@ pub async fn crawl(
                 .is_some_and(|budget| output_bytes >= budget);
         }
 
-        next_wave_remaining = current_wave.len() + unreturned.len();
+        next_wave_remaining = current_wave.ordered.len() + unreturned.len();
         if collected.len() >= max_pages || output_budget_reached || attempts_used >= max_attempts {
-            next_wave_remaining = next_wave_remaining.saturating_add(next_wave.len());
+            next_wave_remaining = next_wave_remaining.saturating_add(next_wave.ordered.len());
             break;
         }
         current_wave = next_wave;
         depth += 1;
     }
 
-    let remaining_frontier = current_wave.len().max(next_wave_remaining);
+    let remaining_frontier = current_wave.ordered.len().max(next_wave_remaining);
     collected.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     failed.sort_by_key(|(page_depth, seq, _)| (*page_depth, *seq));
     let pages: Vec<CrawlPage> = collected.into_iter().map(|(_, _, page)| page).collect();
@@ -806,6 +809,7 @@ async fn fetch_and_extract_page(
             scope: options.scope,
             max_bytes: Some(per_page_max_bytes),
             focus: options.focus.clone(),
+            condense_focus_misses: true,
             ..Default::default()
         },
         ..Default::default()
@@ -867,24 +871,59 @@ async fn fetch_and_extract_page(
     }))
 }
 
+// Only the next depth is mutable. Keep the original sequence on promotion.
+#[derive(Default)]
+struct PendingWave {
+    positions: HashMap<String, (LinkPriority, usize)>,
+    ordered: std::collections::BTreeMap<(LinkPriority, usize), (String, String)>,
+    sequence: usize,
+}
+impl PendingWave {
+    fn offer(&mut self, norm: String, url: String, priority: LinkPriority, full: bool) -> bool {
+        if let Some(key) = self.positions.get_mut(&norm) {
+            if priority < key.0 {
+                let entry = self.ordered.remove(key).unwrap();
+                key.0 = priority;
+                self.ordered.insert(*key, entry);
+            }
+            return false;
+        }
+        if full {
+            if self
+                .ordered
+                .last_key_value()
+                .is_none_or(|(key, _)| key.0 <= priority)
+            {
+                return false;
+            }
+            let (_, (_, evicted)) = self.ordered.pop_last().unwrap();
+            self.positions.remove(&evicted);
+        }
+        let key = (priority, self.sequence);
+        self.sequence += 1;
+        self.positions.insert(norm.clone(), key);
+        self.ordered.insert(key, (url, norm));
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_discovered_links(
-    links: Vec<(Url, Option<String>)>,
+    links: fetch::NavigationLinks,
     parent_url: &str,
     parent_depth: u32,
     enqueue_pages: bool,
     include_document_leaves: bool,
     policy: &DiscoveryPolicy<'_>,
     max_discovered_urls: usize,
-    visited: &mut HashSet<String>,
+    visited: &HashSet<String>,
     leaves: &mut LeafInventory,
-    queue: &mut VecDeque<(String, usize)>,
+    queue: &mut PendingWave,
     urls_discovered: &mut usize,
-    next_discovery_seq: &mut usize,
     hit_discovery_limit: &mut bool,
 ) {
     let child_depth = parent_depth.saturating_add(1);
-    for (mut link, title) in links {
+    for (mut link, title, priority) in links {
         link.set_fragment(None);
         let norm = match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
@@ -909,15 +948,13 @@ fn enqueue_discovered_links(
         if !enqueue_pages || visited.contains(&norm) {
             continue;
         }
-        if *urls_discovered >= max_discovered_urls {
+        let full = *urls_discovered >= max_discovered_urls;
+        if full && !queue.positions.contains_key(&norm) {
             *hit_discovery_limit = true;
-            continue;
         }
-        visited.insert(norm);
-        *urls_discovered += 1;
-        let seq = *next_discovery_seq;
-        *next_discovery_seq += 1;
-        queue.push_back((link.to_string(), seq));
+        if queue.offer(norm, link.into(), priority, full) && !full {
+            *urls_discovered += 1;
+        }
     }
 }
 
@@ -1139,7 +1176,17 @@ pub async fn map_public(ctx: &RuntimeContext, request: PublicMapRequest) -> Resu
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PrefixCount {
+    pub prefix: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MapResult {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefix_counts: Vec<PrefixCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_filter_hint: Option<String>,
     pub urls: Vec<String>,
     pub timing_ms: u64,
     pub from_sitemap: usize,
@@ -1172,6 +1219,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
 
     if limit == 0 {
         return Ok(MapResult {
+            prefix_counts: Vec::new(),
+            path_filter_hint: None,
             urls: Vec::new(),
             timing_ms: start.elapsed().as_millis() as u64,
             from_sitemap: 0,
@@ -1198,7 +1247,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
 
     let mut origin = get_origin(&parsed);
     let mut seed_base_url = parsed.clone();
-    let mut seed_links: Vec<(Url, Option<String>)> = Vec::new();
+    let mut seed_links: fetch::NavigationLinks = Vec::new();
     let mut seed_parent_url = start_url.to_string();
 
     let map_fetch_opts = FetchOptions {
@@ -1303,6 +1352,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         discovered.push(seed_base_url.to_string());
     }
     let mut sitemap_total_matching = None;
+    let mut prefixes = HashMap::new();
     let mut sitemap_incomplete = false;
     let mut use_html = true;
     if options.use_sitemap && discovered.len() < limit {
@@ -1322,6 +1372,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         if sitemap_result.page_urls.len() + discovered.len() >= limit {
             sitemap_total_matching = Some(sitemap_result.matches.len());
         }
+        prefixes = sitemap_result.prefixes;
         for url in sitemap_result.page_urls {
             let norm = normalize_url(&url);
             if listed_urls.insert(norm) {
@@ -1458,7 +1509,18 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     } else {
         TraversalStopReason::FrontierExhausted
     };
+    let path_filter_hint = options
+        .path_filter
+        .as_deref()
+        .filter(|_| discovered.is_empty())
+        .and_then(|filter| path_filter_hint(&seed_base_url, filter));
     Ok(MapResult {
+        prefix_counts: if stop_reason == TraversalStopReason::ResultLimitReached {
+            top_prefixes(prefixes)
+        } else {
+            Vec::new()
+        },
+        path_filter_hint,
         urls: discovered,
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap,
@@ -1476,7 +1538,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn admit_map_links(
-    links: Vec<(Url, Option<String>)>,
+    links: fetch::NavigationLinks,
     parent_url: &str,
     parent_depth: u32,
     limit: usize,
@@ -1488,7 +1550,7 @@ fn admit_map_links(
     queue: &mut VecDeque<(String, u32)>,
 ) {
     let child_depth = parent_depth.saturating_add(1);
-    for (mut link, title) in links {
+    for (mut link, title, _) in links {
         link.set_fragment(None);
         match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
@@ -1528,15 +1590,62 @@ fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: 
     }
 }
 
+fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
+    let dir = seed.join(".").ok()?;
+    let path = dir.path();
+    if path == "/" || path.starts_with(filter) || filter.starts_with(path) {
+        return None;
+    }
+    let suggestion = format!("{path}{}", filter.trim_start_matches('/'));
+    Some(format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})"))
+}
+
+fn top_prefixes(prefixes: HashMap<String, usize>) -> Vec<PrefixCount> {
+    let mut counts: Vec<_> = prefixes
+        .into_iter()
+        .map(|(prefix, count)| PrefixCount { prefix, count })
+        .collect();
+    counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.prefix.cmp(&b.prefix)));
+    counts.truncate(8);
+    for item in &mut counts {
+        if item.prefix.len() > 128 {
+            item.prefix.truncate(item.prefix.floor_char_boundary(125));
+            item.prefix.push('…');
+        }
+    }
+    counts
+}
+
 impl MapResult {
     pub(crate) fn sitemap_cue(&self) -> Option<String> {
-        let total = self.sitemap_total_matching?;
+        self.sitemap_cue_with_prefixes(true)
+    }
+    pub(crate) fn sitemap_cue_with_prefixes(&self, include: bool) -> Option<String> {
+        if let Some(hint) = &self.path_filter_hint {
+            return Some(hint.clone());
+        }
+        let mut cue = String::new();
         let qualifier = if self.sitemap_incomplete {
             "at least "
         } else {
             ""
         };
-        Some(format!("Showing first {} of {qualifier}{total} matching sitemap URLs. Narrow with --path-filter or raise --limit.", self.from_sitemap))
+        if let Some(total) = self.sitemap_total_matching {
+            cue = format!("Showing first {} of {qualifier}{total} matching sitemap URLs. Narrow with --path-filter or raise --limit.", self.from_sitemap);
+        }
+        if include && !self.prefix_counts.is_empty() {
+            let counts = self
+                .prefix_counts
+                .iter()
+                .map(|p| format!("{} ({})", p.prefix, p.count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !cue.is_empty() {
+                cue.push(' ');
+            }
+            cue.push_str(&format!("Top prefixes: {counts}"));
+        }
+        (!cue.is_empty()).then_some(cue)
     }
 }
 
@@ -1590,6 +1699,7 @@ enum ParsedSitemap {
 
 #[derive(Default)]
 struct SitemapDiscovery {
+    prefixes: HashMap<String, usize>,
     incomplete: bool,
     matches: HashSet<String>,
     page_urls: Vec<String>,
@@ -1603,17 +1713,27 @@ impl SitemapDiscovery {
 
     fn record_page(&mut self, url: Url, norm: String, limit: usize) {
         // Count through the current XML, even after filling the output.
-        if self.matches.insert(norm) && self.page_urls.len() < limit {
-            self.page_urls.push(url.into());
+        if self.matches.insert(norm) {
+            let path = url.path();
+            let prefix = path[1..].find('/').map_or("/", |end| &path[..end + 2]);
+            *self.prefixes.entry(prefix.to_owned()).or_default() += 1;
+            if self.page_urls.len() < limit {
+                self.page_urls.push(url.into());
+            }
         }
     }
 }
 
-fn is_safe_sitemap_url(base_url: &Url, target: &Url, policy: &DiscoveryPolicy<'_>) -> bool {
+fn is_safe_sitemap_url(
+    base_url: &Url,
+    target: &Url,
+    policy: &DiscoveryPolicy<'_>,
+    same_origin: bool,
+) -> bool {
     if !crate::policy::is_safe_subresource_url(base_url, target) {
         return false;
     }
-    if policy.authorized_seed_origin.is_some() {
+    if same_origin || policy.authorized_seed_origin.is_some() {
         return policy.allows_origin(target);
     }
     policy.allows_origin(target) || crate::policy::is_safe_alternate_url(base_url, target)
@@ -1632,7 +1752,7 @@ async fn fetch_sitemap(
         return SitemapDiscovery::default();
     }
 
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut queue = VecDeque::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
     let mut result = SitemapDiscovery::default();
 
@@ -1645,16 +1765,25 @@ async fn fetch_sitemap(
         .sitemap_rules(&robots_client, base_url.as_str(), options.public_only)
         .await;
     if let Some(rules) = &rules {
-        queue.extend(rules.sitemaps.iter().cloned().map(|url| (url, 0)));
+        queue.extend(rules.sitemaps.iter().cloned().map(|url| (url, 0, false)));
     }
-    queue.push_back((format!("{}/sitemap.xml", policy.origin), 0));
+    queue.push_back((format!("{}/sitemap.xml", policy.origin), 0, false));
 
-    while let Some((sitemap_url, depth)) = queue.pop_front() {
+    let mut fallback = base_url
+        .join("sitemap.xml")
+        .ok()
+        .filter(|url| url.path() != "/sitemap.xml");
+    while let Some((sitemap_url, depth, same_origin)) = queue.pop_front().or_else(|| {
+        fallback
+            .take()
+            .filter(|_| result.matches.is_empty())
+            .map(|url| (url.into(), 0, true))
+    }) {
         let Ok(parsed_sm) = Url::parse(&sitemap_url) else {
             result.incomplete |= depth > 0;
             continue;
         };
-        if !is_safe_sitemap_url(base_url, &parsed_sm, policy) {
+        if !is_safe_sitemap_url(base_url, &parsed_sm, policy, same_origin) {
             result.incomplete |= depth > 0;
             continue;
         }
@@ -1668,7 +1797,7 @@ async fn fetch_sitemap(
         }
         visited_sitemaps.insert(sitemap_norm);
 
-        let Some(resp) = get_sitemap(ctx, base_url, parsed_sm, policy, options.public_only).await
+        let Some(resp) = get_sitemap(ctx, base_url, parsed_sm, policy, options, same_origin).await
         else {
             result.incomplete |= depth > 0;
             continue;
@@ -1685,7 +1814,7 @@ async fn fetch_sitemap(
             ParsedSitemap::Index(children) => {
                 if depth < MAX_SITEMAP_DEPTH {
                     for child in children {
-                        queue.push_back((child, depth + 1));
+                        queue.push_back((child, depth + 1, same_origin));
                     }
                 } else if !children.is_empty() {
                     result.incomplete = true;
@@ -1737,8 +1866,10 @@ async fn get_sitemap(
     base_url: &Url,
     mut url: Url,
     policy: &DiscoveryPolicy<'_>,
-    public_only: bool,
+    map_options: &MapOptions,
+    same_origin: bool,
 ) -> Option<crate::transport::HttpResponse> {
+    let public_only = map_options.public_only;
     let options = crate::transport::RequestHeaderOptions {
         public_only,
         disable_redirects: true,
@@ -1747,7 +1878,13 @@ async fn get_sitemap(
     let client = ctx.robots_client().ok()?;
     let deadline = tokio::time::Instant::now() + client.default_timeout();
     for _ in 0..=10 {
-        if !is_safe_sitemap_url(base_url, &url, policy) {
+        if !is_safe_sitemap_url(base_url, &url, policy, same_origin)
+            || (map_options.respect_robots
+                && !ctx
+                    .robots
+                    .is_allowed_with_policy(&client, url.as_str(), public_only)
+                    .await)
+        {
             return None;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1767,9 +1904,7 @@ async fn get_sitemap(
             return Some(response);
         }
         let next = url.join(response.location_header.as_deref()?).ok()?;
-        if !crate::policy::is_safe_redirect_url(&url, &next)
-            || !is_safe_sitemap_url(base_url, &next, policy)
-        {
+        if !crate::policy::is_safe_redirect_url(&url, &next) {
             return None;
         }
         url = next;
@@ -1944,6 +2079,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn navigation_prioritizes_content_and_map_hints_use_the_seed_directory() {
+        let url = Url::parse("https://example.org/uv/").unwrap();
+        let html = extract::ParsedHtml::parse(
+            r#"<header><a href="/nav">Nav</a></header>
+            <a href="/normal">Other</a><main><a href="/guide">Guide</a></main>
+            <article><a href="/doc">Doc</a></article><div role="main"><a href="/api">API</a></div>"#,
+        );
+        let links = html.links(&url);
+        assert_eq!(
+            links.iter().map(Url::path).collect::<Vec<_>>(),
+            ["/guide", "/doc", "/api", "/normal", "/nav"]
+        );
+        assert!(path_filter_hint(&url, "/concepts/")
+            .unwrap()
+            .contains("/uv/concepts/"));
+        assert!(path_filter_hint(&url, "/uv/concepts/").is_none());
+        assert!(path_filter_hint(&url, "/uv/").is_none());
+    }
+
+    #[test]
+    fn cross_parent_promotion_and_eviction_at_capacity() {
+        use LinkPriority::*;
+        let mut wave = PendingWave::default();
+        let base = Url::parse("https://example.org/").unwrap();
+        let policy = DiscoveryPolicy {
+            origin: get_origin(&base),
+            authorized_seed_origin: None,
+            path_filter: None,
+        };
+        let visited = HashSet::new();
+        let mut leaves = LeafInventory::new(2);
+        let mut discovered = 0;
+        let mut capped = false;
+        for (parent, links) in [
+            ("a", [("/guide", Chrome), ("/nav", Chrome)]),
+            ("b", [("/guide#intro", Content), ("/article", Content)]),
+        ] {
+            let links = links
+                .map(|(path, priority)| (base.join(path).unwrap(), None, priority))
+                .to_vec();
+            enqueue_discovered_links(
+                links,
+                base.join(parent).unwrap().as_str(),
+                1,
+                true,
+                false,
+                &policy,
+                2,
+                &visited,
+                &mut leaves,
+                &mut wave,
+                &mut discovered,
+                &mut capped,
+            );
+        }
+        assert!(capped);
+        assert_eq!(discovered, 2);
+        assert_eq!(
+            wave.ordered
+                .into_iter()
+                .map(|((priority, _), (url, _))| (priority, url))
+                .collect::<Vec<_>>(),
+            [
+                (Content, base.join("/guide").unwrap().to_string()),
+                (Content, base.join("/article").unwrap().to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn subpath_sitemaps_reject_related_hosts_even_without_auth() {
+        let base = Url::parse("https://docs.example.org/uv/").unwrap();
+        let auth = CanonicalOrigin::from_url(&base).unwrap();
+        for pin in [None, Some(&auth)] {
+            let policy = DiscoveryPolicy {
+                origin: get_origin(&base),
+                authorized_seed_origin: pin,
+                path_filter: None,
+            };
+            assert!(is_safe_sitemap_url(
+                &base,
+                &base.join("index.xml").unwrap(),
+                &policy,
+                true
+            ));
+            for host in ["example.org", "cdn.example.org"] {
+                let target = Url::parse(&format!("https://{host}/child.xml")).unwrap();
+                assert!(!is_safe_sitemap_url(&base, &target, &policy, true));
+                assert_eq!(
+                    is_safe_sitemap_url(&base, &target, &policy, false),
+                    pin.is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_length_is_bounded_at_unicode_boundary() {
+        let counts = top_prefixes(HashMap::from([(format!("/{}/", "界".repeat(100)), 1)]));
+        assert!(counts[0].prefix.len() <= 128 && counts[0].prefix.ends_with('…'));
+    }
+
+    #[test]
     fn sitemap_counts_distinct_matches_past_limit() {
         let mut discovery = SitemapDiscovery::default();
         for n in (0..250).chain(0..5) {
@@ -1953,6 +2191,14 @@ mod tests {
         }
         assert_eq!(discovery.page_urls.len(), 100);
         assert_eq!(discovery.matches.len(), 250);
+        assert_eq!(discovery.prefixes["/docs/"], 250);
+        for n in 0..10 {
+            discovery.prefixes.insert(format!("/topic{n}/"), n + 1);
+        }
+        let counts = top_prefixes(discovery.prefixes.clone());
+        assert_eq!(counts.len(), 8);
+        assert_eq!(counts[0].prefix, "/docs/");
+        assert_eq!(counts[7].count, 4);
         assert!(!discovery.needs_html(200));
         discovery.incomplete = true;
         assert!(discovery.needs_html(200));
@@ -1971,7 +2217,7 @@ mod tests {
         let mut discovered = Vec::new();
         let mut queue = VecDeque::new();
         let links = ["/docs/a#one", "/docs/a#two", "/index#x"]
-            .map(|s| (seed.join(s).unwrap(), None))
+            .map(|s| (seed.join(s).unwrap(), None, Default::default()))
             .to_vec();
         admit_map_links(
             links,

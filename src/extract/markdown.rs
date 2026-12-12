@@ -178,6 +178,23 @@ pub(crate) fn truncate_markdown_with_offset(md: &str, max_bytes: usize) -> (Stri
     (content, truncated, next_offset)
 }
 
+/// Focus can receive unfinished source Markdown. Repair it before slicing
+/// so the synthetic closer never contributes to source or resume offsets.
+pub(super) fn truncate_focused_markdown(
+    md: &str,
+    max_bytes: usize,
+) -> (String, bool, usize, usize) {
+    if md.len() <= max_bytes {
+        let closure = fence_closure(md);
+        if !closure.is_empty() {
+            let (out, truncated, resume, copied) =
+                truncate_markdown_with_source(&format!("{md}{closure}"), max_bytes);
+            return (out, truncated, resume.min(md.len()), copied.min(md.len()));
+        }
+    }
+    truncate_markdown_with_source(md, max_bytes)
+}
+
 /// Returns content, truncation, the next source position, and source bytes copied into the output.
 /// The next position can skip a newline or rewind to a fence, and the output can add a fence or suffix.
 pub(super) fn truncate_markdown_with_source(

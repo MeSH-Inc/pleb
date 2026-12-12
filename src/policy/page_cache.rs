@@ -128,7 +128,13 @@ fn cache_urls_safe(
 }
 
 /// HTML navigation captured before substituting a Markdown mirror.
-pub type CachedNavigationLinks = Vec<(String, Option<String>)>;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedLink(
+    pub String,
+    pub Option<String>,
+    #[serde(default)] pub crate::extract::dom::LinkPriority,
+);
+pub type CachedNavigationLinks = Vec<CachedLink>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PageCacheRecordHeader {
@@ -1843,7 +1849,14 @@ mod tests {
             1000
         )
         .is_some());
-        for bad_vary in ["*", "Cookie", "Accept, Authorization", "User-Agent"] {
+        for bad_vary in [
+            "*",
+            "Cookie",
+            "accept, cookie",
+            "accept, *",
+            "Accept, Authorization",
+            "User-Agent",
+        ] {
             let mut bad = base_ev.clone();
             bad.vary = vec![bad_vary.to_string()];
             assert_eq!(

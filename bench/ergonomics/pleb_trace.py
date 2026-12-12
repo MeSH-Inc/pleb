@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 MAX_STDERR_CAPTURE_BYTES = 4096
+MAX_DEFERRED_BYTES = 4 * 1024 * 1024
 MAX_STDOUT_JSON_CAPTURE_BYTES = 524_288
 
 GLOBAL_VALUE_FLAGS = {"--state-dir"}
@@ -253,8 +254,7 @@ CACHE_HEADER = re.compile(rb"^(?:Status:\s*\d+\s*\|\s*(?:Strategy:[^|]*\|\s*)?)?
 
 
 def defer_stderr(subcommand: str) -> bool:
-    return (subcommand != "auth" and not os.isatty(1) and not os.isatty(2)
-            and os.path.sameopenfile(1, 2))
+    return subcommand not in ("auth", "mcp") and os.path.sameopenfile(1, 2)
 
 
 def pump_stream(
@@ -280,7 +280,14 @@ def pump_stream(
                 take = min(len(chunk), capture_limit - len(captured))
                 captured.extend(chunk[:take])
             if dst_fd is None:
-                state["pending"].write(chunk)
+                # Continue draining the pipe even if the spool fills or disk I/O fails.
+                if not state.get("deferred_truncated"):
+                    available = MAX_DEFERRED_BYTES - (total - len(chunk))
+                    try:
+                        written = state["pending"].write(chunk[:available]) if available else 0
+                        state["deferred_truncated"] = written != len(chunk)
+                    except OSError:
+                        state["deferred_truncated"] = True
             elif not broken_pipe:
                 broken_pipe = not write_all(dst_fd, chunk)
             if capture_limit and "cached_header" in state:
@@ -384,13 +391,18 @@ def main() -> int:
     t_out.join()
     t_err.join()
     if merged:
-        with err_state["pending"] as pending:
-            if pending.tell() and not out_state["ends_line"]:
-                write_all(2, b"\n")
-            pending.seek(0)
-            while chunk := pending.read(8192):
-                if not write_all(2, chunk):
-                    break
+        try:
+            with err_state["pending"] as pending:
+                if pending.tell() and not out_state["ends_line"]:
+                    write_all(2, b"\n")
+                pending.seek(0)
+                while chunk := pending.read(8192):
+                    if not write_all(2, chunk):
+                        break
+        except OSError:
+            err_state["deferred_truncated"] = True
+        if err_state.get("deferred_truncated"):
+            write_all(2, b"\npleb_trace: deferred stderr truncated\n")
     wall_ms = int(round((time.monotonic() - t0) * 1000))
 
     exit_code = rc if rc >= 0 else 128 + abs(rc)

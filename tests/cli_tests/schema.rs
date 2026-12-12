@@ -907,6 +907,11 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     );
 
     let map = serialized(MapResult {
+        prefix_counts: vec![pleb::crawl::PrefixCount {
+            prefix: "/docs/".into(),
+            count: 3,
+        }],
+        path_filter_hint: None,
         urls: vec![FINAL_URL.into()],
         timing_ms: 3,
         from_sitemap: 1,

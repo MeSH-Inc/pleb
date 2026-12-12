@@ -114,6 +114,7 @@ impl SelectionArguments {
             include_images: !text.no_images,
             include_links: !text.no_links,
             max_bytes: self.max_bytes.map(ByteCount::as_usize),
+            condense_focus_misses: false,
             focus: self.focus.map(NonblankString::into_string),
             sections: self
                 .sections

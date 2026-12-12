@@ -580,7 +580,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
 #[derive(Debug, Clone)]
 pub struct FetchedNavigationDocument {
     pub output: FetchOutput,
-    pub discovered_links_with_titles: Vec<(url::Url, Option<String>)>,
+    pub discovered_links_with_titles: NavigationLinks,
 }
 
 /// Shared acquisition entry point for multi-page exploration (`crawl`/`map`).
@@ -658,7 +658,7 @@ struct AcquiredPage {
     pub(super) imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
     pub(super) capture_meta: crate::transport::BrowserCaptureMetadata,
     pub(super) pending_pdf_cache: Option<PendingPdfCacheCommit>,
-    pub(super) navigational_links: Vec<(url::Url, Option<String>)>,
+    pub(super) navigational_links: NavigationLinks,
 }
 
 struct AcquiredPageDetails {
@@ -1463,7 +1463,7 @@ async fn extract_and_finalize_page_with_links(
             let parsed = page
                 .parsed
                 .get_or_insert_with(|| ParsedHtml::parse(body_text));
-            parsed.links_with_titles(final_url_parsed)
+            parsed.navigation_links(final_url_parsed)
         } else if crate::policy::is_markdown_content_type(representation.content_type.as_deref())
             || matches!(
                 representation.strategy.as_str(),
@@ -1612,7 +1612,7 @@ async fn extract_and_finalize_page_with_links(
     })
 }
 
-type NavigationLinks = Vec<(url::Url, Option<String>)>;
+pub type NavigationLinks = Vec<(url::Url, Option<String>, extract::dom::LinkPriority)>;
 
 /// Extract fence-aware navigation links from a Markdown representation.
 fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> NavigationLinks {
@@ -1631,7 +1631,11 @@ fn extract_markdown_links_with_titles(markdown: &str, base: &url::Url) -> Naviga
             return;
         };
         if matches!(url.scheme(), "http" | "https") && seen.insert(normalize_crawl_url(&url)) {
-            links.push((url, crate::extract::normalize_navigation_title(label)));
+            links.push((
+                url,
+                crate::extract::normalize_navigation_title(label),
+                extract::dom::LinkPriority::Normal,
+            ));
         }
     });
     links
@@ -2282,11 +2286,11 @@ mod tests {
         assert!(!projected.content.contains("Balanced Guide"));
         assert!(navigation
             .iter()
-            .any(|(url, label)| url.path() == "/docs/f(x)"
+            .any(|(url, label, _)| url.path() == "/docs/f(x)"
                 && label.as_deref() == Some("Balanced Guide")));
         assert!(!navigation
             .iter()
-            .any(|(url, _)| url.path() == "/not-a-link"));
+            .any(|(url, _, _)| url.path() == "/not-a-link"));
 
         // 2. Code raw source succeeds with strategy == "raw_source".
         let rs_cand = RawSourceCandidate {

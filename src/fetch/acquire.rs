@@ -410,7 +410,7 @@ fn cached_entry_to_acquired_page(
             .navigational_links
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(url, title)| Some((url::Url::parse(&url).ok()?, title)))
+            .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
             .collect(),
     }
 }
@@ -1337,12 +1337,27 @@ pub(super) async fn acquire_page(
     let lookup = cache_key
         .as_ref()
         .map(|key| ctx.page_cache.lookup_for_acquisition(key, now_unix_secs()));
+    let compatible = |entry: &CachedPageEntry| {
+        entry.replay_allowed(public_only, respect_robots)
+            && (source_mode == SourceMode::Literal
+                || entry.markdown_discovery_checked
+                || entry.strategy == "markdown_mirror"
+                || entry.strategy == "markdown_negotiated"
+                || entry.strategy == "pdf")
+            && (entry.strategy != "markdown_mirror"
+                || (source_mode != SourceMode::Literal
+                    && (!collect_links || entry.navigational_links.is_some())))
+    };
+    // A learned browser preference must not preempt a fresh representation
+    // for the effective Accept class. Explicit render rules still take priority.
+    let fresh = matches!(&lookup, Some((crate::policy::PageCacheLookup::Fresh(entry), _, _)) if compatible(entry));
     let cached = ctx.site_cache.get(&site_key).filter(|hint| {
-        hint.applies_to_source(
-            source_mode,
-            effective_accept_markdown,
-            lookup.as_ref().map(|(entry, _, _)| entry),
-        )
+        !fresh
+            && hint.applies_to_source(
+                source_mode,
+                effective_accept_markdown,
+                lookup.as_ref().map(|(entry, _, _)| entry),
+            )
     });
     let cef_available = !evidence_capture && !public_only && ctx.cef.is_available();
     let cdp_renderer = if evidence_capture || public_only {
@@ -1483,17 +1498,6 @@ pub(super) async fn acquire_page(
     let mut cache_gen = None;
     let mut observed_revision = None;
     let mut stale_entry = None;
-    let compatible = |entry: &CachedPageEntry| {
-        entry.replay_allowed(public_only, respect_robots)
-            && (source_mode == SourceMode::Literal
-                || entry.markdown_discovery_checked
-                || entry.strategy == "markdown_mirror"
-                || entry.strategy == "markdown_negotiated"
-                || entry.strategy == "pdf")
-            && (entry.strategy != "markdown_mirror"
-                || (source_mode != SourceMode::Literal
-                    && (!collect_links || entry.navigational_links.is_some())))
-    };
     if let Some((lookup, gen, revision)) = lookup {
         observed_revision = revision;
         cache_gen = Some(gen);
@@ -2136,7 +2140,7 @@ pub(super) async fn acquire_page(
                                content_type: Option<String>,
                                strategy: &str,
                                parsed,
-                               navigational_links: Vec<(url::Url, Option<String>)>,
+                               navigational_links: super::NavigationLinks,
                                admit_evidence: &crate::transport::HttpCacheEvidence|
      -> Result<AcquiredPage, FetchError> {
         let now = now_unix_secs();
@@ -2171,10 +2175,16 @@ pub(super) async fn acquire_page(
                         navigational_links: (strategy == "markdown_mirror").then(|| {
                             navigational_links
                                 .iter()
-                                .filter(|(url, _)| {
+                                .filter(|(url, _, _)| {
                                     !crate::policy::page_cache::credential_query(url)
                                 })
-                                .map(|(url, title)| (url.to_string(), title.clone()))
+                                .map(|(url, title, priority)| {
+                                    crate::policy::page_cache::CachedLink(
+                                        url.to_string(),
+                                        title.clone(),
+                                        *priority,
+                                    )
+                                })
                                 .collect()
                         }),
                         status_code: status,
@@ -2261,11 +2271,11 @@ pub(super) async fn acquire_page(
                     let mut nav_bytes = 0;
                     let nav_links = parsed_html
                         .get_or_insert_with(|| ParsedHtml::parse(&body))
-                        .links_with_titles(&nav_base)
+                        .navigation_links(&nav_base)
                         .into_iter()
                         .take(256)
-                        .take_while(|(url, title)| {
-                            nav_bytes += serde_json::to_vec(&(url.as_str(), title))
+                        .take_while(|(url, title, priority)| {
+                            nav_bytes += serde_json::to_vec(&(url.as_str(), title, priority))
                                 .map_or(32 * 1024, |link| link.len() + 1);
                             nav_bytes <= 32 * 1024
                         })
@@ -3192,6 +3202,99 @@ fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn vary_accept_replays_only_the_requested_anonymous_variant() {
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            use_daemon: false,
+            cdp_url: Some("ws://127.0.0.1:1/devtools/browser/unreachable".into()),
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for (n, vary) in ["accept", "accept, accept-encoding"].iter().enumerate() {
+            let url = url::Url::parse(&format!("https://example.org/docs/{n}")).unwrap();
+            for (accept, mime, strategy, body) in [
+                (
+                    AcceptClass::Html,
+                    "text/html",
+                    "cronet",
+                    "<main><p>HTML variant</p></main>",
+                ),
+                (
+                    AcceptClass::MarkdownNegotiate,
+                    "text/markdown",
+                    "markdown_negotiated",
+                    "# Markdown variant",
+                ),
+            ] {
+                let key = PageCacheKey::build(&url, accept).key_hex();
+                let evidence = HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    anonymous_cache_request: true,
+                    markdown_discovery_checked: true,
+                    vary: vec![vary.to_string()],
+                    cache_control: vec!["public, max-age=300".into()],
+                    ..Default::default()
+                };
+                assert!(ctx
+                    .page_cache
+                    .store(
+                        ctx.page_cache.current_generation(),
+                        None,
+                        &key,
+                        &crate::policy::PageCacheStoreInput {
+                            request_url: url.to_string(),
+                            final_url: url.to_string(),
+                            extract_base_url: None,
+                            navigational_links: None,
+                            status_code: 200,
+                            content_type: Some(mime.into()),
+                            strategy: strategy.into(),
+                            content_outcome: ContentOutcome::Complete,
+                            body: body.as_bytes(),
+                        },
+                        &evidence,
+                        now_unix_secs()
+                    )
+                    .unwrap());
+                let crate::policy::PageCacheLookup::Fresh(entry) =
+                    ctx.page_cache.lookup(&key, now_unix_secs())
+                else {
+                    panic!()
+                };
+                assert!(!entry.replay_allowed(true, false));
+            }
+            let site = SiteCache::key(&url);
+            ctx.site_cache.record(&site, "cdp", 10);
+            assert_eq!(ctx.site_cache.get(&site).unwrap().strategy, "cdp");
+            assert!(ctx.cdp_renderer().is_some());
+            for (source, expected) in [
+                (SourceMode::Negotiate, "Markdown variant"),
+                (SourceMode::Auto, "HTML variant"),
+            ] {
+                let output = crate::fetch::fetch_document(
+                    &ctx,
+                    url.as_str(),
+                    &FetchOptions {
+                        source,
+                        respect_robots: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(
+                    output.cached && output.content.contains(expected),
+                    "{}",
+                    output.content
+                );
+            }
+        }
+    }
 
     #[test]
     fn cdp_learns_only_from_organic_escalation() {

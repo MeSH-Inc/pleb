@@ -754,9 +754,51 @@ pub async fn search_with_endpoints(
     let (deduped, collapsed) =
         deduplicate_search_results(response.results, count, options.extra_snippets);
     response.results = deduped;
+    for result in &mut response.results {
+        result.snippet = bounded_snippet(&result.snippet);
+    }
     response.collapsed_duplicates = collapsed;
     response.timing_ms = start.elapsed().as_millis() as u64;
     Ok(response)
+}
+
+fn bounded_snippet(text: &str) -> String {
+    const LIMIT: usize = 500;
+    let mut snippet = String::new();
+    let mut space = false;
+    let mut count = 0;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = !snippet.is_empty();
+            continue;
+        }
+        if count + usize::from(space) >= LIMIT {
+            if count == LIMIT {
+                snippet.pop();
+            }
+            snippet.truncate(snippet.trim_end().len());
+            snippet.push('…');
+            break;
+        }
+        if space {
+            snippet.push(' ');
+            count += 1;
+            space = false;
+        }
+        snippet.push(ch);
+        count += 1;
+    }
+    snippet
+}
+
+#[test]
+fn snippets_normalize_whitespace_and_bound_unicode() {
+    assert_eq!(bounded_snippet(" a   b\n c "), "a b c");
+    assert_eq!(bounded_snippet(&"猫".repeat(500)), "猫".repeat(500));
+    assert_eq!(
+        bounded_snippet(&"猫".repeat(9000)),
+        format!("{}…", "猫".repeat(499))
+    );
 }
 
 async fn search_explicit(
