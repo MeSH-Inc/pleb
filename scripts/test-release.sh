@@ -280,8 +280,15 @@ if [[ ! -f "${SKILL_OUT}/SKILL.md" || ! -f "${SKILL_OUT}/.pleb-skill.sha256" ]];
     echo "Error: pleb skill install did not write SKILL.md and .pleb-skill.sha256" >&2
     exit 1
 fi
+files_equal() {
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2"
+    else
+        python3 -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() == pathlib.Path(sys.argv[2]).read_bytes() else 1)' "$1" "$2"
+    fi
+}
 for skill in "${PREFIX}/share/pleb/skills/pleb/SKILL.md" "${SKILL_OUT}/SKILL.md"; do
-    if ! cmp -s "$SKILL_PRINT" "$skill"; then
+    if ! files_equal "$SKILL_PRINT" "$skill"; then
         echo "Error: $skill differs from pleb skill print." >&2
         exit 1
     fi

@@ -15,6 +15,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         gcc \
         gcc-c++ \
         binutils \
+        diffutils \
         make \
         perl \
         pkgconf-pkg-config \
