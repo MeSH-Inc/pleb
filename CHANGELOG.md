@@ -4,9 +4,9 @@ All notable changes to `pleb` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as specified in [STABILITY.md](STABILITY.md).
 
-## [Unreleased] — `1.0.0` Release Preparation
+## [1.0.0-rc.1] — 2026-12-12
 
-See [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md) for a complete upgrade walkthrough from `0.x`.
+First `1.0.0` release candidate. See [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md) for a complete upgrade walkthrough from `0.x` and [docs/33-v1-qualification-report.md](docs/33-v1-qualification-report.md) for qualification evidence.
 
 ### Breaking Changes
 
