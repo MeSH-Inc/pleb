@@ -74,7 +74,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
     port = httpd.server_address[1]
     with open(sys.argv[1], "w") as f:
         f.write(str(port))
@@ -106,10 +106,14 @@ MCP_CALLS=0
 
 while [[ "$(date +%s)" -lt "$DEADLINE" ]]; do
     # 1. Parallel CLI fetch batch over daemon.sock
+    FETCH_PIDS=()
     for idx in 1 2 3 4; do
         "$PLEB_BIN" --state-dir "$SOAK_DIR" --json fetch "${BASE_URL}/cli-${CLI_CALLS}-${idx}" >/dev/null &
+        FETCH_PIDS+=("$!")
     done
-    wait
+    for pid in "${FETCH_PIDS[@]}"; do
+        wait "$pid"
+    done
     CLI_CALLS=$((CLI_CALLS + 4))
 
     # 2. Multi-request stdio MCP session over the same daemon
@@ -125,7 +129,7 @@ proc = subprocess.Popen(
     text=True,
 )
 reqs = [
-    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "pleb-soak", "version": "1.0"}}},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pleb_fetch", "arguments": {"url": f"{base_url}/mcp-{seq}"}}},
     {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "pleb_status", "arguments": {}}},
