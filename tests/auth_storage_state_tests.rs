@@ -908,3 +908,159 @@ async fn authenticated_stage_referer_enforces_samesite_and_coexists_with_daemon(
         );
     }
 }
+
+#[tokio::test]
+async fn differential_rfc6265bis_cookie_fidelity_and_zero_state_bleed_on_interrupted_run() {
+    use pleb::auth::storage_state::{CanonicalOrigin, CookieRequestContext};
+
+    // 1. Differential RFC 6265bis cookie matching: host-only vs domain, case-insensitive host,
+    //    path-prefix segment boundaries (/app vs /application), HTTPS downgrade refusal,
+    //    SameSite=Strict vs Lax across top-level vs subresource cross-site hops, and Set-Cookie Max-Age=0 deletion.
+    let payload = serde_json::json!({
+        "cookies": [
+            {
+                "name": "host_only",
+                "value": "v1",
+                "domain": "app.example.com",
+                "path": "/app",
+                "secure": false,
+                "httpOnly": true,
+                "sameSite": "Lax"
+            },
+            {
+                "name": "sub_domain",
+                "value": "v2",
+                "domain": ".example.com",
+                "path": "/",
+                "secure": true,
+                "httpOnly": false,
+                "sameSite": "Strict"
+            }
+        ]
+    });
+    let pin = CookieDomainPin::parse("example.com").unwrap();
+    let mut jar =
+        PinnedCookieJar::from_json_bytes(&serde_json::to_vec(&payload).unwrap(), pin).unwrap();
+    let now = 1_700_000_000.0;
+
+    let app_https =
+        CanonicalOrigin::from_url(&url::Url::parse("https://APP.EXAMPLE.COM/app/v1").unwrap())
+            .unwrap();
+    let same_site = CookieRequestContext::top_level(None, false);
+    let cross_top = CookieRequestContext::top_level(None, true);
+    let cross_sub = CookieRequestContext::subresource(None, true);
+
+    // Path prefix /app matches /app and /app/v1, NOT /application.
+    let app_hdr = jar
+        .cookie_header_for(&app_https, "/app/v1", same_site, now)
+        .unwrap()
+        .unwrap();
+    assert!(app_hdr.as_str().contains("host_only=v1"), "{:?}", app_hdr);
+    assert!(app_hdr.as_str().contains("sub_domain=v2"), "{:?}", app_hdr);
+
+    // Sibling path /application must NOT receive path=/app cookie.
+    let sib_hdr = jar
+        .cookie_header_for(&app_https, "/application", same_site, now)
+        .unwrap()
+        .unwrap();
+    assert!(!sib_hdr.as_str().contains("host_only=v1"));
+    assert!(sib_hdr.as_str().contains("sub_domain=v2"));
+
+    // Plaintext http:// to a non-localhost pin refuses ALL cookies (HTTPS downgrade guard).
+    let app_http =
+        CanonicalOrigin::from_url(&url::Url::parse("http://app.example.com/app").unwrap()).unwrap();
+    assert!(jar
+        .cookie_header_for(&app_http, "/app", same_site, now)
+        .unwrap()
+        .is_none());
+
+    // Different subdomain gets .example.com cookie but NOT host-only app.example.com cookie.
+    let other_sub =
+        CanonicalOrigin::from_url(&url::Url::parse("https://api.example.com/app").unwrap())
+            .unwrap();
+    let other_hdr = jar
+        .cookie_header_for(&other_sub, "/app", same_site, now)
+        .unwrap()
+        .unwrap();
+    assert!(!other_hdr.as_str().contains("host_only=v1"));
+    assert!(other_hdr.as_str().contains("sub_domain=v2"));
+
+    // Cross-site top-level navigation strips SameSite=Strict while retaining SameSite=Lax.
+    let cross_top_hdr = jar
+        .cookie_header_for(&app_https, "/app", cross_top, now)
+        .unwrap()
+        .unwrap();
+    assert!(cross_top_hdr.as_str().contains("host_only=v1"));
+    assert!(!cross_top_hdr.as_str().contains("sub_domain=v2"));
+
+    // Cross-site subresource request strips BOTH SameSite=Strict and SameSite=Lax.
+    assert!(jar
+        .cookie_header_for(&app_https, "/app", cross_sub, now)
+        .unwrap()
+        .is_none());
+
+    // Set-Cookie Max-Age=0 deletes host_only cleanly.
+    jar.apply_set_cookie_headers(
+        &app_https,
+        "/app/v1",
+        &["host_only=; Path=/app; Max-Age=0"],
+        now,
+    );
+    let after_del = jar
+        .cookie_header_for(&app_https, "/app/v1", same_site, now)
+        .unwrap()
+        .unwrap();
+    assert!(!after_del.as_str().contains("host_only="));
+    assert!(after_del.as_str().contains("sub_domain=v2"));
+
+    // 2. Interrupted/errored authenticated fetch leaves ZERO state artifacts in state_dir.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let abort_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Drop socket abruptly mid-response to simulate interrupted session.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial")
+                .await;
+        }
+    });
+
+    let dir = TempStateDir::new();
+    let state_dir = dir.path().join("untouched-state");
+    let jar = localhost_jar(serde_json::json!([{
+        "name": "sid",
+        "value": "ephemeral-secret",
+        "domain": "localhost",
+        "path": "/",
+        "secure": false,
+        "httpOnly": true,
+        "sameSite": "Lax"
+    }]));
+    let ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state_dir.clone(),
+            use_daemon: false,
+            timeout: Duration::from_secs(5),
+            ..RuntimeConfig::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+    let err = fetch_document(
+        &ctx,
+        &format!("http://localhost:{port}/aborted"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    let _ = err;
+    abort_srv.abort();
+
+    assert!(
+        !state_dir.exists(),
+        "interrupted authenticated fetch must leave zero state_dir files or directories"
+    );
+}

@@ -889,3 +889,53 @@ fn credential_bundle_sits_between_individual_env_and_stored_credentials() {
     assert!(malformed.to_string().contains("pleb-credentials-v1:"));
     assert!(!malformed.to_string().contains("brave-bundled-secret"));
 }
+
+#[test]
+fn v0_10_0_credentials_json_upgrades_cleanly_and_undecryptable_vault_is_never_clobbered() {
+    use pleb::auth::bundle::{CredentialGroup, BUNDLE_ENV};
+    use pleb::auth::export_credential_bundle;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env = EnvGuard::new(&[
+        ("PLEB_NO_KEYCHAIN", Some("1")),
+        ("BRAVE_API_KEY", None),
+        ("TAVILY_API_KEY", None),
+        (BUNDLE_ENV, None),
+    ]);
+    let dir = TempStateDir::new();
+
+    // 1. Legacy v0.10.0 pretty-printed credentials.json resolves and exports cleanly.
+    let creds_path = dir.path().join("credentials.json");
+    let legacy_creds =
+        "{\n  \"brave\": \"legacy-brave-v010-key\",\n  \"tavily\": \"legacy-tavily-v010-key\"\n}\n";
+    std::fs::write(&creds_path, legacy_creds).unwrap();
+    std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let resolved = resolve_credential(dir.path(), CredentialProvider::Brave)
+        .unwrap()
+        .expect("legacy brave key must resolve");
+    assert_eq!(resolved.source, CredentialSource::File);
+    assert_eq!(resolved.value.as_str(), "legacy-brave-v010-key");
+
+    let bundle = export_credential_bundle(dir.path(), &[CredentialGroup::Search]).unwrap();
+    assert!(bundle.value.as_str().starts_with("pleb-credentials-v1:"));
+
+    // 2. An existing PLEBVLT1 vault file with tampered/unreadable ciphertext is NEVER
+    //    silently deleted or overwritten by file-mode reads.
+    let vault_path = dir.path().join("credentials.enc");
+    let mut fake_vault = b"PLEBVLT1".to_vec();
+    fake_vault.extend_from_slice(&[0x55u8; 48]);
+    std::fs::write(&vault_path, &fake_vault).unwrap();
+    std::fs::set_permissions(&vault_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // With PLEB_NO_KEYCHAIN=1, file credentials still resolve while credentials.enc stays intact.
+    let resolved_again = resolve_credential(dir.path(), CredentialProvider::Tavily)
+        .unwrap()
+        .expect("file credential resolves when keychain disabled");
+    assert_eq!(resolved_again.value.as_str(), "legacy-tavily-v010-key");
+    assert_eq!(
+        std::fs::read(&vault_path).unwrap(),
+        fake_vault,
+        "credentials.enc must remain untouched when unreadable or bypassed"
+    );
+}

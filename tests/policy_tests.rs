@@ -1227,3 +1227,82 @@ fn cookie_signals_require_visible_sparse_document_prose() {
         ResponseClassification::JavaScriptShell { .. }
     ));
 }
+
+#[test]
+fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_corruption() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempStateDir::new();
+    let cache_path = dir.path().join("site-cache.json");
+
+    // 1. Legacy v0.10.0 unversioned site-cache.json loads seamlessly and upgrades to schema_version 1 on write.
+    let legacy_json = r#"{
+        "https://legacy.example/abc": {
+            "strategy": "reqwest",
+            "avg_time_ms": 42,
+            "successes": 3,
+            "updated_at_epoch_secs": 1000000
+        }
+    }"#;
+    std::fs::write(&cache_path, legacy_json).unwrap();
+    let cache = SiteCache::load(cache_path.clone());
+    assert_eq!(
+        cache
+            .get_at("https://legacy.example/abc", 1_000_060)
+            .map(|e| e.strategy),
+        Some("reqwest".to_string())
+    );
+    cache.record_at("https://fresh.example/def", "cronet", 25, 1_000_100);
+    let upgraded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(upgraded["schema_version"], 1);
+    assert_eq!(
+        upgraded["entries"]["https://legacy.example/abc"]["strategy"],
+        "reqwest"
+    );
+    assert_eq!(
+        upgraded["entries"]["https://fresh.example/def"]["strategy"],
+        "cronet"
+    );
+
+    // 2. Unknown future schema_version fails safely to cache miss and is NOT clobbered on write.
+    let future_payload = r#"{"schema_version":99,"entries":{"future":{}}}"#;
+    std::fs::write(&cache_path, future_payload).unwrap();
+    let future_cache = SiteCache::load(cache_path.clone());
+    assert!(future_cache
+        .get_at("https://legacy.example/abc", 1_000_200)
+        .is_none());
+    future_cache.record_at("https://new.example/x", "cronet", 10, 1_000_200);
+    assert_eq!(
+        std::fs::read_to_string(&cache_path).unwrap(),
+        future_payload,
+        "future schema_version site-cache must not be overwritten by older reader"
+    );
+
+    // 3. Corrupted JSON fails safely to miss and rebuilds cleanly on write.
+    std::fs::write(&cache_path, b"{not-valid-json").unwrap();
+    let corrupt_cache = SiteCache::load(cache_path.clone());
+    assert!(corrupt_cache
+        .get_at("https://legacy.example/abc", 1_000_300)
+        .is_none());
+    corrupt_cache.record_at("https://rebuilt.example/y", "cef", 100, 1_000_300);
+    let rebuilt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+    assert_eq!(rebuilt["schema_version"], 1);
+    assert_eq!(
+        rebuilt["entries"]["https://rebuilt.example/y"]["strategy"],
+        "cef"
+    );
+
+    // 4. Symlinked site-cache.json fails safely to miss and never overwrites the target.
+    std::fs::remove_file(&cache_path).unwrap();
+    let target = dir.path().join("outside-target.txt");
+    std::fs::write(&target, b"untouched").unwrap();
+    symlink(&target, &cache_path).unwrap();
+    let sym_cache = SiteCache::load(cache_path.clone());
+    assert!(sym_cache
+        .get_at("https://rebuilt.example/y", 1_000_400)
+        .is_none());
+    sym_cache.record_at("https://sym.example/z", "cronet", 10, 1_000_400);
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}

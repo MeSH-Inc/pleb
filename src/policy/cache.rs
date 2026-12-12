@@ -7,9 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::context::{acquire_private_lock, write_private_file_atomic};
 
 const MAX_SITE_CACHE_HOSTS: usize = 512;
+const SITE_CACHE_SCHEMA_VERSION: u32 = 1;
 const STRATEGY_TTL_SECS: u64 = 7 * 24 * 3600;
 const TIMEOUT_TTL_SECS: u64 = 24 * 3600;
 const DISK_REFRESH_INTERVAL_SECS: u64 = 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VersionedSiteCache {
+    schema_version: u32,
+    entries: HashMap<String, SiteCacheEntry>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteCacheEntry {
@@ -54,6 +61,15 @@ impl SiteCache {
         slot.get_or_insert_with(|| {
             let mut entries = match read_cache_map(path) {
                 Ok(map) => map,
+                Err(CacheReadError::UnsupportedVersion(found)) => {
+                    crate::log::warn!(
+                        "site cache {} uses unsupported schema_version {} (supported: {}), ignoring cached hints",
+                        path.display(),
+                        found,
+                        SITE_CACHE_SCHEMA_VERSION
+                    );
+                    HashMap::new()
+                }
                 Err(CacheReadError::Corrupt(err)) => {
                     crate::log::warn!(
                         "site cache {} contains corrupted JSON, starting empty: {}",
@@ -152,6 +168,15 @@ impl SiteCache {
 
         let mut merged = match read_cache_map(path) {
             Ok(map) => map,
+            Err(CacheReadError::UnsupportedVersion(found)) => {
+                crate::log::warn!(
+                    "site cache {} uses unsupported schema_version {}, refusing to overwrite",
+                    path.display(),
+                    found
+                );
+                drop(lock_file);
+                return;
+            }
             Err(CacheReadError::Corrupt(err)) => {
                 crate::log::warn!(
                     "site cache {} contains corrupted JSON, rebuilding: {}",
@@ -237,14 +262,51 @@ fn bound_hosts(entries: &mut HashMap<String, SiteCacheEntry>) {
 enum CacheReadError {
     Io(std::io::Error),
     Corrupt(serde_json::Error),
+    UnsupportedVersion(u64),
 }
 
 fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheReadError> {
-    match std::fs::read_to_string(path) {
-        Ok(data) => serde_json::from_str(&data).map_err(CacheReadError::Corrupt),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(err) => Err(CacheReadError::Io(err)),
+    let data = {
+        #[cfg(unix)]
+        {
+            match crate::anchored_file::open_path_without_symlinks(path) {
+                Ok(mut file) => {
+                    let mut buf = String::new();
+                    use std::io::Read as _;
+                    file.read_to_string(&mut buf).map_err(CacheReadError::Io)?;
+                    buf
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(HashMap::new());
+                }
+                Err(err) => return Err(CacheReadError::Io(err)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::read_to_string(path) {
+                Ok(data) => data,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(HashMap::new());
+                }
+                Err(err) => return Err(CacheReadError::Io(err)),
+            }
+        }
+    };
+    let value: serde_json::Value = serde_json::from_str(&data).map_err(CacheReadError::Corrupt)?;
+    if let Some(version) = value.get("schema_version") {
+        let Some(num) = version.as_u64() else {
+            return Err(CacheReadError::UnsupportedVersion(0));
+        };
+        if num != u64::from(SITE_CACHE_SCHEMA_VERSION) {
+            return Err(CacheReadError::UnsupportedVersion(num));
+        }
+        let parsed: VersionedSiteCache =
+            serde_json::from_value(value).map_err(CacheReadError::Corrupt)?;
+        return Ok(parsed.entries);
     }
+    // Legacy v0.10.0 unversioned host-strategy map.
+    serde_json::from_value(value).map_err(CacheReadError::Corrupt)
 }
 
 fn acquire_cache_lock(cache_path: &Path) -> std::io::Result<std::fs::File> {
@@ -266,7 +328,11 @@ fn save_atomic(path: &Path, entries: &HashMap<String, SiteCacheEntry>) -> std::i
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let data = serde_json::to_vec_pretty(entries)
+    let payload = VersionedSiteCache {
+        schema_version: SITE_CACHE_SCHEMA_VERSION,
+        entries: entries.clone(),
+    };
+    let data = serde_json::to_vec_pretty(&payload)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_private_file_atomic(path, &data)
 }

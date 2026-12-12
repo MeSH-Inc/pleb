@@ -1971,3 +1971,75 @@ async fn cross_policy_replay(verified: bool) {
     drop(input);
     server.await.unwrap().unwrap();
 }
+
+#[test]
+fn page_cache_rejects_v2_future_v99_and_corrupted_records_to_safe_miss() {
+    use pleb::fetch::sha256_hex;
+    use pleb::policy::page_cache::AcceptClass;
+    use pleb::policy::{PageCache, PageCacheKey, PageCacheLookup};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::TempStateDir::new();
+    let cache_dir = dir.path().join("page-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let url = url::Url::parse("https://upgrade.example.com/guide").unwrap();
+    let key_hex = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+    let entry_path = cache_dir.join(format!("{key_hex}.plebcache"));
+    let cache = PageCache::new(dir.path().to_path_buf());
+
+    let write_framed = |header_json: &[u8], body: &[u8]| {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"PLEBPGC1");
+        payload.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+        payload.extend_from_slice(header_json);
+        payload.extend_from_slice(body);
+        let digest = sha256_hex(&payload);
+        let trailer = (0..32)
+            .map(|i| u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap())
+            .collect::<Vec<u8>>();
+        payload.extend_from_slice(&trailer);
+        std::fs::write(&entry_path, &payload).unwrap();
+        std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    // 1. Legacy schema_version 2 record fails safely to Miss.
+    let body = b"<html><body>old v2</body></html>";
+    let v2_hdr = serde_json::json!({
+        "schema_version": 2,
+        "revision": 1,
+        "key_hex": key_hex,
+        "request_url": url.as_str(),
+        "final_url": url.as_str(),
+        "status_code": 200,
+        "strategy": "reqwest",
+        "content_outcome": "complete",
+        "body_len": body.len(),
+        "body_sha256": sha256_hex(body),
+        "stored_at_unix": 1000,
+        "expires_at_unix": 9999999999u64
+    });
+    write_framed(&serde_json::to_vec(&v2_hdr).unwrap(), body);
+    assert!(matches!(
+        cache.lookup(&key_hex, 1005),
+        PageCacheLookup::Miss
+    ));
+
+    // 2. Future schema_version 99 record fails safely to Miss.
+    let mut v99_hdr = v2_hdr.clone();
+    v99_hdr["schema_version"] = serde_json::json!(99);
+    write_framed(&serde_json::to_vec(&v99_hdr).unwrap(), body);
+    assert!(matches!(
+        cache.lookup(&key_hex, 1005),
+        PageCacheLookup::Miss
+    ));
+
+    // 3. Truncated / corrupted record fails safely to Miss.
+    std::fs::write(&entry_path, b"PLEBPGC1\x00\x00\x00\x99corrupt").unwrap();
+    std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        cache.lookup(&key_hex, 1005),
+        PageCacheLookup::Miss
+    ));
+}
