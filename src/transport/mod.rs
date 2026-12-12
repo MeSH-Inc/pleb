@@ -81,6 +81,13 @@ fn sanitize_bounded_cache_header(raw: &str, max_bytes: usize) -> Option<String> 
 /// persisting any cookie values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HttpCacheEvidence {
+    // Only the in-process DNS-pinned transport can attest to public egress.
+    #[serde(skip)]
+    pub verified_public_egress: bool,
+    #[serde(skip)]
+    pub markdown_discovery_checked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +110,10 @@ pub struct HttpCacheEvidence {
     pub first_refusal: Option<PublicCaptureRefusal>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transport_used_cookies: bool,
+    /// An ordinary request with verified absent credentials. Evidence captures
+    /// retain their stricter Vary policy even for anonymous requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anonymous_cache_request: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_evidence_complete: bool,
 }
@@ -1272,6 +1283,9 @@ async fn execute_reqwest_get(
         .collect();
     let mut diagnostics = DiagnosticHeaders::default();
     let mut cache_evidence = HttpCacheEvidence {
+        anonymous_cache_request: !authenticated_request
+            && !policy.transport_used_cookies
+            && !policy.require_public_capture_headers,
         transport_used_cookies: policy.transport_used_cookies,
         cache_evidence_complete: policy.single_hop || final_url == url,
         ..Default::default()
@@ -1623,6 +1637,7 @@ async fn execute_reqwest_hops(
     let origin_url = url::Url::parse(url).ok();
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
+    let mut redirect_urls = Vec::new();
     let mut first_refusal = None;
 
     for hop in 0..=10 {
@@ -1683,6 +1698,7 @@ async fn execute_reqwest_hops(
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
         resp.cache_evidence.first_refusal = first_refusal;
         resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
+        resp.cache_evidence.redirect_urls.clone_from(&redirect_urls);
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
@@ -1726,6 +1742,7 @@ async fn execute_reqwest_hops(
         {
             headers.remove(reqwest::header::AUTHORIZATION);
         }
+        redirect_urls.push(target.to_string());
         current_url = target.into();
     }
     unreachable!("redirect loop exits within 10 hops")
@@ -1746,6 +1763,7 @@ async fn execute_public_only_get(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current_url = url.to_string();
     let mut had_set_cookie_any_hop = false;
+    let mut redirect_urls = Vec::new();
     let mut first_refusal = None;
 
     for hop in 0..=10 {
@@ -1853,12 +1871,14 @@ async fn execute_public_only_get(
             },
         )
         .await?;
+        resp.cache_evidence.verified_public_egress = true;
         had_set_cookie_any_hop |= resp.cache_evidence.had_set_cookie_any_hop;
         first_refusal =
             first_refusal.or_else(|| classify_hop_evidence_refusal(&resp.cache_evidence));
         resp.cache_evidence.had_set_cookie_any_hop = had_set_cookie_any_hop;
         resp.cache_evidence.first_refusal = first_refusal;
         resp.cache_evidence.disqualified_any_hop = first_refusal.is_some();
+        resp.cache_evidence.redirect_urls.clone_from(&redirect_urls);
 
         let is_redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
         if disable_redirects || !is_redirect {
@@ -1887,6 +1907,7 @@ async fn execute_public_only_get(
         }
         headers.remove(reqwest::header::IF_NONE_MATCH);
         headers.remove(reqwest::header::IF_MODIFIED_SINCE);
+        redirect_urls.push(target.to_string());
         current_url = target.into();
     }
     unreachable!("public-only redirect loop exits within 10 hops")

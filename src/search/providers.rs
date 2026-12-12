@@ -624,25 +624,107 @@ struct BraveWebBlock {
     results: Vec<BraveWebResult>,
 }
 
+pub(super) fn calendar_date(year: i64, month: u32, day: u32) -> bool {
+    (1..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && super::civil_from_days(super::days_from_civil(year, month, day)) == (year, month, day)
+}
+
+fn valid_rfc_time(time: &str, zone: &str) -> bool {
+    let pair = |s: &str, limit: u8| {
+        s.len() == 2
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u8>().is_ok_and(|n| n < limit)
+    };
+    let mut parts = time.split(':');
+    if !parts.next().is_some_and(|h| pair(h, 24))
+        || !parts.next().is_some_and(|m| pair(m, 60))
+        || parts.next().is_some_and(|s| !pair(s, 60))
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    matches!(
+        zone.to_ascii_uppercase().as_str(),
+        "GMT" | "UTC" | "UT" | "EST" | "EDT" | "CST" | "CDT" | "MST" | "MDT" | "PST" | "PDT"
+    ) || (zone.len() == 5
+        && zone.is_ascii()
+        && zone.starts_with(['+', '-'])
+        && pair(&zone[1..3], 24)
+        && pair(&zone[3..], 60))
+}
+
+fn english_date(text: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let mut parts = text.split_ascii_whitespace();
+    let mut first = parts.next()?;
+    if first.ends_with(',')
+        && ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            .iter()
+            .any(|day| first[..first.len() - 1].eq_ignore_ascii_case(day))
+    {
+        first = parts.next()?;
+    }
+    let second = parts.next()?;
+    let year = parts.next()?;
+    let (month, day) = if first.as_bytes()[0].is_ascii_digit() {
+        (second, first)
+    } else {
+        (first, second.strip_suffix(',').unwrap_or(second))
+    };
+    if year.len() != 4
+        || day.len() > 2
+        || !year.bytes().chain(day.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(time) = parts.next() {
+        // Only accept a trailing time and zone, as in an RFC 2822 date.
+        if !valid_rfc_time(time, parts.next()?) || parts.next().is_some() {
+            return None;
+        }
+    }
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(month) || m[..3].eq_ignore_ascii_case(month))?
+        as u32
+        + 1;
+    let year = year.parse::<i64>().ok()?;
+    let day = day.parse::<u32>().ok()?;
+    if !calendar_date(year, month, day) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
 fn normalize_published_date(raw: Option<&str>) -> Option<String> {
     let cleaned = clean_html_text(raw?);
     if cleaned.is_empty() {
         return None;
     }
-    let bytes = cleaned.as_bytes();
-    if bytes.len() >= 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[0..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
-        && (bytes.len() == 10 || matches!(bytes[10], b'T' | b't' | b' '))
-    {
-        let month: u8 = cleaned[5..7].parse().ok()?;
-        let day: u8 = cleaned[8..10].parse().ok()?;
-        if (1..=12).contains(&month) && (1..=31).contains(&day) {
-            return Some(cleaned[..10].to_string());
+    if let Some(day) = cleaned.get(..10) {
+        if super::is_iso_date(day)
+            && matches!(cleaned.as_bytes().get(10), None | Some(b'T' | b't' | b' '))
+        {
+            return Some(day.to_owned());
         }
+    }
+    if let Some(date) = english_date(&cleaned) {
+        return Some(date);
     }
     if cleaned.len() <= 40 && !cleaned.bytes().any(|b| b < 0x20 || b == 0x7f) {
         Some(cleaned)
@@ -1045,4 +1127,34 @@ fn is_internal_ddg_url(url: &str) -> bool {
         return true;
     };
     host.eq_ignore_ascii_case("duckduckgo.com") || host.ends_with(".duckduckgo.com")
+}
+
+#[test]
+fn published_dates_preserve_calendar_day_and_unrecognized_labels() {
+    for raw in [
+        "Nov 12, 2026",
+        "12 Nov 2026",
+        "November 12, 2026",
+        "Thu, 12 Nov 2026 23:45:00 -0700",
+        "2026-11-12T15:00:00Z",
+    ] {
+        assert_eq!(
+            normalize_published_date(Some(raw)).as_deref(),
+            Some("2026-11-12")
+        );
+    }
+    for raw in [
+        "2025-02-31T15:00:00Z",
+        "0000-01-01T00:00:00Z",
+        "12 Nov 0000",
+        "12 Nov 2026 nonsense:time bogus",
+        "12 Nov 2026 24:00 UTC",
+        "12 Nov 2026 12:03 +2460",
+        "12 Nov 2026 12:03 bogus",
+        "3 days ago",
+        "Feb 29, 2025",
+        "Nov 12, 2026 update",
+    ] {
+        assert_eq!(normalize_published_date(Some(raw)).as_deref(), Some(raw));
+    }
 }

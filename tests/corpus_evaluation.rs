@@ -74,6 +74,8 @@ struct VariantSpec {
     #[serde(default)]
     forbidden_all_outputs_substrings: Vec<String>,
     #[serde(default)]
+    expected_resource_ids: Vec<String>,
+    #[serde(default)]
     expected_resource_urls: Vec<String>,
     #[serde(default)]
     expected_resource_kinds: Vec<String>,
@@ -715,6 +717,12 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             .iter()
             .map(|r| resource_kind_name(r.kind))
             .collect();
+        for id in &v.expected_resource_ids {
+            if !doc.resources.iter().any(|r| &r.identifier == id) {
+                out.failures
+                    .push(format!("{}: missing resource ID {id}", v.name));
+            }
+        }
         for url in &v.expected_resource_urls {
             out.expected_total += 1;
             if res_urls.iter().any(|&u| u == url) {

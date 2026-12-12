@@ -151,14 +151,17 @@ fn site_cache_atomic_save_and_ttl_expiry() {
     cache.record_at("slow.example.org", "cef_timeout", 60_000, 1_000_000);
 
     let reloaded = SiteCache::load(cache_path.clone());
+    assert!(reloaded
+        .get_at("www.example.com", 1_000_000 + 3600)
+        .is_none());
     assert_eq!(
         reloaded
-            .get_at("www.example.com", 1_000_000 + 3600)
+            .get_at("example.com", 1_000_000 + 3600)
             .map(|e| e.strategy),
         Some("cef".to_string())
     );
     assert!(reloaded
-        .get_at("www.example.com", 1_000_000 + 7 * 24 * 3600 + 1)
+        .get_at("example.com", 1_000_000 + 7 * 24 * 3600 + 1)
         .is_none());
 
     assert!(reloaded
@@ -1125,4 +1128,27 @@ fn page_cache_honors_expires_zero_and_past_date_without_date_header() {
     )
     .expect("future Expires without Date must still compute bounded TTL");
     assert!(future_exp > now);
+}
+
+#[test]
+fn learned_strategy_is_local_to_origin_and_first_path_segment() {
+    let dir = TempStateDir::new();
+    let cache = SiteCache::load(dir.path().join("site-cache.json"));
+    let key = |raw: &str| SiteCache::key(&url::Url::parse(raw).unwrap());
+    cache.record(&key("https://example.com/app/view?q=1"), "cef", 10);
+    assert_eq!(
+        cache
+            .get(&key("https://example.com/app/edit"))
+            .unwrap()
+            .strategy,
+        "cef"
+    );
+    for other in [
+        "https://example.com/docs",
+        "https://www.example.com/app",
+        "http://example.com/app",
+        "https://example.com:9443/app",
+    ] {
+        assert!(cache.get(&key(other)).is_none(), "{other}");
+    }
 }

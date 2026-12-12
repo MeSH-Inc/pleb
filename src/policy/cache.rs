@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::rules::parent_domain;
 use crate::context::{acquire_private_lock, write_private_file_atomic};
 
 const MAX_SITE_CACHE_HOSTS: usize = 512;
@@ -69,6 +68,19 @@ impl SiteCache {
         })
     }
 
+    /// Keep path hints local to an origin without persisting possible path secrets.
+    pub fn key(url: &url::Url) -> String {
+        let segment = url
+            .path_segments()
+            .and_then(|mut parts| parts.next())
+            .unwrap_or("");
+        format!(
+            "{}/{}",
+            url.origin().ascii_serialization(),
+            crate::fetch::sha256_hex(segment.as_bytes())
+        )
+    }
+
     pub fn get(&self, host: &str) -> Option<SiteCacheEntry> {
         self.get_at(host, now_epoch_secs())
     }
@@ -77,9 +89,7 @@ impl SiteCache {
         let path = self.path.as_ref()?;
         let mut guard = self.entries.lock().ok()?;
         let entries = Self::ensure_loaded(path, &mut guard);
-        let entry = entries
-            .get(host)
-            .or_else(|| parent_domain(host).and_then(|p| entries.get(p)))?;
+        let entry = entries.get(host)?;
         if is_expired(entry, now_secs) {
             None
         } else {

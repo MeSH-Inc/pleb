@@ -1337,8 +1337,8 @@ async fn fetch_navigated_with_links(
         is_axtree,
         browser_reveal,
         options.scroll_steps,
-        options.no_cache,
-        options.applies_rewrites() && !ctx.is_authenticated(),
+        options.no_cache
+            || url::Url::parse(url).is_ok_and(|u| crate::policy::page_cache::credential_query(&u)),
         options.public_only,
         authorized_origin.as_ref(),
         collect_links,
@@ -1724,8 +1724,11 @@ pub async fn fetch_raw(
             });
         }
 
-        ctx.site_cache
-            .record(&host, client.transport_name(), timing_ms);
+        ctx.site_cache.record(
+            &crate::policy::SiteCache::key(&parsed),
+            client.transport_name(),
+            timing_ms,
+        );
 
         Ok(FetchRawResult {
             bytes: resp.body,
@@ -1814,7 +1817,7 @@ pub async fn fetch_staged_asset(
             });
         }
 
-        let final_url_parsed = url::Url::parse(&resp.final_url).unwrap_or(parsed);
+        let final_url_parsed = url::Url::parse(&resp.final_url).unwrap_or_else(|_| parsed.clone());
         let staged = stage_for_ctx(
             ctx,
             &final_url_parsed,
@@ -1824,8 +1827,11 @@ pub async fn fetch_staged_asset(
         )
         .map_err(FetchError::Transport)?;
 
-        ctx.site_cache
-            .record(&host, client.transport_name(), timing_ms);
+        ctx.site_cache.record(
+            &crate::policy::SiteCache::key(&parsed),
+            client.transport_name(),
+            timing_ms,
+        );
 
         Ok(StagedAssetOutput {
             url: url.to_string(),

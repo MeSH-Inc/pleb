@@ -99,6 +99,10 @@ pub(super) fn combine_evidence(current: &mut HttpCacheEvidence, previous: &HttpC
     current.first_refusal =
         classify_hop_evidence_refusal(previous).or_else(|| classify_hop_evidence_refusal(current));
     current.disqualified_any_hop = current.first_refusal.is_some();
+    current.verified_public_egress &= previous.verified_public_egress;
+    current
+        .redirect_urls
+        .splice(..0, previous.redirect_urls.iter().cloned());
     current.cache_evidence_complete &= previous.cache_evidence_complete;
     current.had_set_cookie_any_hop |= previous.had_set_cookie_any_hop;
     current.transport_used_cookies |= previous.transport_used_cookies;
@@ -180,7 +184,6 @@ async fn acquire_public_representation_for_evidence_inner(
                 RevealPolicy::None,
                 0,
                 true,
-                options.applies_rewrites(),
                 options.public_only,
                 None,
                 false,

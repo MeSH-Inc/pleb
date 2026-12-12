@@ -424,28 +424,73 @@ pub fn focus_document(
     max_bytes: usize,
     is_markdown: bool,
 ) -> (String, bool) {
+    match focused_projection(content, query, max_bytes, is_markdown) {
+        Some((projected, _)) => (projected, content.len() > max_bytes),
+        None => truncate_for_mode(content, max_bytes, is_markdown),
+    }
+}
+
+/// None requests an ordinary prefix slice with resumable source offsets. Unlike
+/// the public helper's collapse flag, this flag reports loss of relevant content.
+pub(super) fn focused_projection(
+    content: &str,
+    query: &str,
+    max_bytes: usize,
+    is_markdown: bool,
+) -> Option<(String, bool)> {
     if content.len() <= max_bytes {
-        return (content.to_string(), false);
+        return Some((content.to_string(), false));
     }
     let query_terms = tokenize_query_terms(query);
     if query_terms.is_empty() || max_bytes < 64 {
-        return truncate_for_mode(content, max_bytes, is_markdown);
+        return None;
     }
 
     let (preamble, sections) = split_sections(content);
-    if sections.is_empty() {
-        let candidate = compress_blocks(content, &query_terms, max_bytes, false)
-            .unwrap_or_else(|| content.to_string());
-        if fits_safely(&candidate, max_bytes, is_markdown) {
-            return (candidate, true);
+    if is_markdown && preamble.is_empty() && sections.len() == 1 {
+        let heading = &sections[0].heading;
+        let budget = max_bytes.saturating_sub(heading.len() + PART_SEPARATOR.len());
+        if let Some(code) = focus_code(&sections[0].body, query, &query_terms, budget) {
+            return Some((format!("{heading}{PART_SEPARATOR}{code}"), true));
         }
-        return truncate_for_mode(&candidate, max_bytes, is_markdown);
+        let body = &sections[0].body;
+        if body
+            .lines()
+            .next()
+            .is_some_and(|line| FenceTracker::default().step(line) == FenceLine::Opening)
+            && split_subblocks(body).len() == 1
+        {
+            return None;
+        }
+    }
+    let compress = |body: &str, budget, lead_boost| {
+        compress_blocks(
+            body,
+            &query_terms,
+            is_markdown.then_some(query),
+            budget,
+            lead_boost,
+        )
+    };
+    if sections.is_empty() {
+        let candidate = compress(content, max_bytes, false)?;
+        return fits_safely(&candidate, max_bytes, is_markdown).then_some((candidate, true));
     }
 
-    let scores = bm25_section_scores(&sections, &query_terms, 0.35);
+    let scores = bm25_section_scores(&sections, &query_terms, 0.0);
+    if !scores.iter().any(|&score| score > 0.0) {
+        return None;
+    }
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
     let omitted_preamble = preamble.len() > max_bytes / 5;
+    let mut lost_preamble = false;
+    if omitted_preamble {
+        let terms = QueryTermIndex::new(&query_terms);
+        for_each_term_span(&preamble, |_, _, term| {
+            lost_preamble |= terms.map.contains_key(term)
+        });
+    }
     let preamble = if omitted_preamble {
         ""
     } else {
@@ -455,14 +500,14 @@ pub fn focus_document(
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
 
-    // An empty parent is context only. Add it together with a selected
-    // child, never as a standalone ranked section.
+    // Empty parents provide context and may also match the query directly.
     let empty_parent = |idx: usize| {
         sections[idx].body.is_empty()
             && sections
                 .get(idx + 1)
                 .is_some_and(|next| next.level > sections[idx].level)
     };
+    // Preserve the document title and short parent context for selected hits.
     if sections[0].level == 1 && !empty_parent(0) {
         let is_toc_intro = sections[0].body.len() > 512
             && is_link_heavy_markdown(&sections[0].body)
@@ -476,7 +521,10 @@ pub fn focus_document(
         }
     }
     for &idx in &ranked {
-        if selection.selected[idx] || empty_parent(idx) {
+        if scores[idx] == 0.0 {
+            break;
+        }
+        if selection.selected[idx] {
             continue;
         }
         let parent = selection.metadata[idx].parent;
@@ -485,32 +533,26 @@ pub fn focus_document(
         if selection.try_add(added, None, max_bytes) {
             continue;
         }
-        if scores[idx] > 0.0 {
-            let context = parent.filter(|&p| empty_parent(p) && !selection.selected[p]);
-            let cost = context.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
-            let rem = max_bytes
-                .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + cost + 48);
-            if rem >= 400 {
-                if let Some(compressed) =
-                    compress_blocks(&sections[idx].body, &query_terms, rem, true)
-                {
-                    if selection.try_add(
-                        &added[..1 + usize::from(context.is_some())],
-                        Some(compressed.len()),
-                        max_bytes,
-                    ) {
-                        overrides.insert(idx, compressed);
-                    }
+
+        let context = parent.filter(|&p| empty_parent(p) && !selection.selected[p]);
+        let cost = context.map_or(0, |p| sections[p].heading.len() + PART_SEPARATOR.len());
+        let rem = max_bytes
+            .saturating_sub(selection.rendered_len() + sections[idx].heading.len() + cost + 48);
+        if rem >= 64 {
+            if let Some(compressed) = compress(&sections[idx].body, rem, true) {
+                if selection.try_add(
+                    &added[..1 + usize::from(context.is_some())],
+                    Some(compressed.len()),
+                    max_bytes,
+                ) {
+                    overrides.insert(idx, compressed);
                 }
             }
         }
     }
 
     if selection.selected_count == 0 {
-        let top = ranked
-            .into_iter()
-            .find(|&idx| !empty_parent(idx))
-            .unwrap_or(0);
+        let top = ranked[0];
         let parent = selection.metadata[top].parent.filter(|&p| {
             empty_parent(p)
                 && sections[p].heading.len()
@@ -522,9 +564,7 @@ pub fn focus_document(
         let body_budget =
             max_bytes.saturating_sub(sections[top].heading.len() + cost + toc_budget + 48);
         if body_budget >= 200 {
-            if let Some(compressed) =
-                compress_blocks(&sections[top].body, &query_terms, body_budget, true)
-            {
+            if let Some(compressed) = compress(&sections[top].body, body_budget, true) {
                 overrides.insert(top, compressed);
             }
         }
@@ -536,14 +576,17 @@ pub fn focus_document(
         );
     }
 
-    let rendered = selection.render(preamble, &sections, &overrides);
-    let was_collapsed =
-        omitted_preamble || selection.selected_count < sections.len() || !overrides.is_empty();
+    let (rendered, repaired) = selection.render(preamble, &sections, &overrides, is_markdown);
     if fits_safely(&rendered, max_bytes, is_markdown) {
-        return (rendered, was_collapsed);
+        let truncated = repaired
+            || lost_preamble
+            || scores.iter().enumerate().any(|(idx, &score)| {
+                score > 0.0 && (!selection.selected[idx] || overrides.contains_key(&idx))
+            });
+        return Some((rendered, truncated));
     }
     let (capped, _) = truncate_for_mode(&rendered, max_bytes, is_markdown);
-    (capped, true)
+    Some((capped, true))
 }
 
 fn truncate_for_mode(content: &str, max_bytes: usize, is_markdown: bool) -> (String, bool) {
@@ -696,7 +739,8 @@ impl FocusSelection {
         preamble: &str,
         sections: &[SectionBlock<'_>],
         overrides: &HashMap<usize, String>,
-    ) -> String {
+        is_markdown: bool,
+    ) -> (String, bool) {
         let mut content = String::with_capacity(self.rendered_len());
         content.push_str(preamble);
         for (index, section) in sections
@@ -717,6 +761,12 @@ impl FocusSelection {
                 content.push_str(body);
             }
         }
+        let closure = if is_markdown {
+            super::markdown::fence_closure(&content)
+        } else {
+            String::new()
+        };
+        content.push_str(&closure);
         if !self.omitted.is_empty() {
             if !content.is_empty() {
                 content.push_str(PART_SEPARATOR);
@@ -730,8 +780,8 @@ impl FocusSelection {
             ));
             content.push_str(COLLAPSED_SUFFIX);
         }
-        debug_assert_eq!(content.len(), self.rendered_len());
-        content
+        debug_assert_eq!(content.len(), self.rendered_len() + closure.len());
+        (content, !closure.is_empty())
     }
 }
 
@@ -786,7 +836,7 @@ fn is_link_heavy_markdown(body: &str) -> bool {
     non_empty_lines >= 6 && link_or_media_lines * 100 >= non_empty_lines * 50
 }
 
-fn normalize_heading_label(raw_heading: &str) -> String {
+pub(crate) fn normalize_heading_label(raw_heading: &str) -> String {
     heading_label(&strip_inline_markdown_links(raw_heading), true)
 }
 
@@ -923,15 +973,110 @@ fn format_label_list<'a>(
     summary
 }
 
+/// Select whole source lines from a single fenced file. Prefer the full
+/// identifier when available so common parts like "poison" cannot exhaust
+/// the budget before "clear_poison". Keep only the last 15 lines in memory.
+fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Option<String> {
+    use std::collections::VecDeque;
+    use std::fmt::Write;
+
+    let mut lines = body.trim_end().lines();
+    let opening = lines.next()?;
+    let mut fence = FenceTracker::default();
+    if fence.step(opening) != FenceLine::Opening {
+        return None;
+    }
+    let closing = lines.next_back()?;
+    let capacity = budget.checked_sub(closing.len())?;
+    let exact = query.trim().to_lowercase();
+    let mut prefer_exact = false;
+    for line in lines.clone() {
+        if fence.step(line) != FenceLine::Inside {
+            return None;
+        }
+        if !prefer_exact {
+            for_each_term_span(line, |_, _, term| prefer_exact |= term == exact);
+        }
+    }
+    if fence.step(closing) != FenceLine::Closing {
+        return None;
+    }
+
+    let index = QueryTermIndex::new(terms);
+    let mut out = format!("{opening}\n");
+    let mut previous: VecDeque<&str> = VecDeque::with_capacity(15);
+    let mut through = 0;
+    let mut delivered = 0;
+    'windows: for (i, line) in lines.enumerate() {
+        let number = i + 1;
+        let mut hit = false;
+        for_each_term_span(line, |_, _, term| {
+            hit |= if prefer_exact {
+                term == exact
+            } else {
+                index.map.contains_key(term)
+            };
+        });
+        if hit {
+            through = number + 15;
+            // Shrink preceding context first on tight budgets.
+            loop {
+                let start = number - previous.len();
+                let context: usize = previous.iter().map(|text| text.len() + 1).sum();
+                let gap = if start > delivered + 1 {
+                    format!("// ... lines {}..{} ...\n", delivered + 1, start - 1)
+                } else {
+                    String::new()
+                };
+                if out.len() + gap.len() + context + line.len() < capacity {
+                    out.push_str(&gap);
+                    for text in previous.drain(..) {
+                        writeln!(out, "{text}").unwrap();
+                    }
+                    break;
+                }
+                if previous.pop_front().is_none() {
+                    // Never imply continuity across omitted lines.
+                    if !gap.is_empty() && out.len() + "// ...\n".len() + line.len() < capacity {
+                        out.push_str("// ...\n");
+                        break;
+                    }
+                    through = 0;
+                    continue 'windows;
+                }
+            }
+        }
+        if number <= through {
+            if out.len() + line.len() >= capacity {
+                through = 0;
+                continue;
+            }
+            writeln!(out, "{line}").unwrap();
+            delivered = number;
+        } else {
+            if previous.len() == 15 {
+                previous.pop_front();
+            }
+            previous.push_back(line);
+        }
+    }
+    if delivered == 0 {
+        return None;
+    }
+    out.push_str(closing);
+    Some(out)
+}
+
 fn compress_blocks(
     body: &str,
     query_terms: &[String],
+    code_query: Option<&str>,
     max_bytes: usize,
     lead_boost: bool,
 ) -> Option<String> {
-    let blocks = split_subblocks(body);
+    let mut blocks = split_subblocks(body);
     if blocks.len() <= 1 {
-        return None;
+        return focus_code(body, code_query?, query_terms, max_bytes);
     }
     let scores = bm25_block_scores(&blocks, query_terms, if lead_boost { 0.25 } else { 0.0 });
 
@@ -939,6 +1084,9 @@ fn compress_blocks(
     let mut bytes = 0;
     let gap_bytes = "[...]\n\n".len();
     for index in rank_indices(&scores) {
+        if scores[index] == 0.0 {
+            break;
+        }
         let previous = chosen.range(..index).next_back().copied();
         let next = chosen.range(index..).next().copied();
         let old_gap = previous
@@ -946,15 +1094,24 @@ fn compress_blocks(
             .is_some_and(|(left, right)| right > left + 1);
         let new_gaps = usize::from(previous.is_some_and(|left| index > left + 1))
             + usize::from(next.is_some_and(|right| right > index + 1));
-        let trial_bytes = bytes
-            + blocks[index].len()
-            + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len()
-            + new_gaps * gap_bytes
-            - usize::from(old_gap) * gap_bytes;
-        if trial_bytes <= max_bytes {
-            bytes = trial_bytes;
-            chosen.insert(index);
+        let overhead =
+            bytes + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len() + new_gaps * gap_bytes
+                - usize::from(old_gap) * gap_bytes;
+        if overhead + blocks[index].len() > max_bytes {
+            let Some(code) = code_query.and_then(|query| {
+                focus_code(
+                    &blocks[index],
+                    query,
+                    query_terms,
+                    max_bytes.saturating_sub(overhead),
+                )
+            }) else {
+                continue;
+            };
+            blocks[index] = code;
         }
+        bytes = overhead + blocks[index].len();
+        chosen.insert(index);
     }
     (!chosen.is_empty()).then(|| join_subblocks(&blocks, &chosen))
 }
@@ -1387,10 +1544,17 @@ fn split_subblocks(body: &str) -> Vec<String> {
     };
 
     for line in body.lines() {
-        if fence.step(line) == FenceLine::Outside && line.trim().is_empty() {
-            flush(&mut cur, &mut blocks);
-        } else {
-            cur.push(line);
+        match fence.step(line) {
+            FenceLine::Outside if line.trim().is_empty() => flush(&mut cur, &mut blocks),
+            FenceLine::Opening => {
+                flush(&mut cur, &mut blocks);
+                cur.push(line);
+            }
+            FenceLine::Closing => {
+                cur.push(line);
+                flush(&mut cur, &mut blocks);
+            }
+            _ => cur.push(line),
         }
     }
     flush(&mut cur, &mut blocks);
@@ -1398,6 +1562,7 @@ fn split_subblocks(body: &str) -> Vec<String> {
 }
 
 fn strip_inline_markdown_links(text: &str) -> String {
+    let mut next_close = 0;
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -1411,14 +1576,19 @@ fn strip_inline_markdown_links(text: &str) -> String {
             continue;
         }
         if bytes[i] == b'[' {
-            if let Some(rel_close) = text[i + 1..].find(']') {
-                let close_bracket = i + 1 + rel_close;
+            if next_close <= i {
+                next_close = text[i + 1..].find(']').map_or(bytes.len(), |n| i + 1 + n);
+            }
+            if next_close < bytes.len() {
+                let close_bracket = next_close;
                 if bytes.get(close_bracket + 1) == Some(&b'(') {
-                    if let Some(rel_paren) = text[close_bracket + 2..].find(')') {
-                        out.push_str(&text[i + 1..close_bracket]);
-                        i = close_bracket + 2 + rel_paren + 1;
-                        continue;
-                    }
+                    let Some(rel_paren) = text[close_bracket + 2..].find(')') else {
+                        out.push_str(&text[i..]);
+                        break;
+                    };
+                    out.push_str(&text[i + 1..close_bracket]);
+                    i = close_bracket + 2 + rel_paren + 1;
+                    continue;
                 }
             }
         }
@@ -1818,4 +1988,147 @@ fn compressed_and_fallback_focus_keep_page_attribution() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn focus_code_finds_late_identifiers_and_merges_overlapping_windows() {
+    let mut md = String::from("# mutex.rs\n\n````rust\n");
+    for n in 1..=900 {
+        if matches!(n, 700 | 710 | 800) {
+            md.push_str("pub fn clear_poison() {}\n");
+        } else {
+            md.push_str(&format!("// poison λ {n}\n"));
+        }
+    }
+    md.push_str("````");
+    let (text, truncated) = focus_document(&md, "clear_poison", 1600, true);
+    assert!(truncated && text.len() <= 1600);
+    assert!(text.starts_with("# mutex.rs\n\n````rust\n// ... lines 1..684 ...\n"));
+    assert_eq!(text.matches("pub fn clear_poison").count(), 3);
+    assert_eq!(text.matches("// poison λ 705\n").count(), 1);
+    assert!(text.contains("// poison λ 725\n// ... lines 726..784 ...\n// poison λ 785"));
+    assert!(text.ends_with("// poison λ 815\n````"));
+    for budget in [80, 125, 500] {
+        let (text, _) = focus_document(&md, "clear_poison", budget, true);
+        assert!(text.len() <= budget && text.contains("pub fn clear_poison"));
+        assert!(open_fence_at(&text, text.len()).is_none());
+    }
+}
+
+#[test]
+fn focus_projection_distinguishes_omissions_from_resumable_prefixes() {
+    use super::{apply_projection_or_slice, ExtractOptions};
+    let md = format!(
+        "## Background\n\n{}\n\n## Repair\n\nRestore state.\n\n## Appendix\n\nUnrelated paragraph.",
+        "filler ".repeat(100)
+    );
+    let mut options = ExtractOptions {
+        focus: Some("restore".into()),
+        max_bytes: Some(300),
+        ..Default::default()
+    };
+    let hit = apply_projection_or_slice(&md, &options);
+    assert!(!hit.truncated && hit.next_offset.is_none());
+    assert!(hit.content.contains("Restore state."));
+    assert!(hit
+        .content
+        .contains("Collapsed sections: Background | Appendix"));
+    assert!(!hit.content.contains("Unrelated paragraph."));
+    options.focus = Some("absent".into());
+    for input in [md, format!("```rust\n{}```", "let n = 42;\n".repeat(100))] {
+        let miss = apply_projection_or_slice(&input, &options);
+        let prefix = apply_projection_or_slice(
+            &input,
+            &ExtractOptions {
+                focus: None,
+                ..options.clone()
+            },
+        );
+        assert!(miss.truncated && miss.next_offset.is_some());
+        assert_eq!(miss.content, prefix.content);
+        assert_eq!(miss.next_offset, prefix.next_offset);
+    }
+}
+
+#[test]
+fn focus_windows_oversized_code_between_prose_and_headings() {
+    let body = format!(
+        "First paragraph.\n~~~rust\n{}pub fn clear_poison() {{}}\n{}~~~\nLast paragraph.",
+        "let x = 0;\n".repeat(700),
+        "let y = 1;\n".repeat(200)
+    );
+    for input in [
+        body.clone(),
+        format!("# Guide\n\n## Source\n\n{body}\n\n## More\n\nAppendix."),
+    ] {
+        let (text, _) = focus_document(&input, "clear_poison", 650, true);
+        assert!(
+            text.len() <= 650 && text.contains("pub fn clear_poison"),
+            "{text}"
+        );
+        assert!(text.contains("~~~rust\n// ... lines"));
+        assert!(open_fence_at(&text, text.len()).is_none());
+    }
+    let code = "~~~\nvery long previous line\nneedle\n~~~";
+    let terms = tokenize_query_terms("needle");
+    assert_eq!(
+        focus_code(code, "needle", &terms, 21).as_deref(),
+        Some("~~~\n// ...\nneedle\n~~~")
+    );
+    assert!(focus_code(code, "needle", &terms, 20).is_none());
+}
+
+#[test]
+fn focus_repairs_unclosed_fences_before_collapsed_sections() {
+    for fence in ["```", "~~~"] {
+        let md = format!(
+            "## Background\n\n{}\n\n## Target\n\n{fence}rust\nneedle",
+            "x ".repeat(200)
+        );
+        let (text, _) = focused_projection(&md, "needle", 200, true).unwrap();
+        assert!(
+            text.contains(&format!("needle\n{fence}\n\n<!-- Collapsed sections:")),
+            "{text}"
+        );
+        assert!(fits_safely(&text, 200, true));
+    }
+}
+#[test]
+fn focus_skips_long_hits_and_tracks_relevant_omissions() {
+    let code = format!(
+        "# main.rs\n\n```rust\n{}needle {}\nneedle short\n{}\nneedle last\n```",
+        "x\n".repeat(150),
+        "a".repeat(400),
+        "b".repeat(500)
+    );
+    let (text, _) = focused_projection(&code, "needle", 150, true).unwrap();
+    assert!(
+        text.contains("needle short") && text.contains("needle last"),
+        "{text}"
+    );
+    assert!(focused_projection(
+        &code
+            .replace("needle short", "short")
+            .replace("needle last", "last"),
+        "needle",
+        150,
+        true
+    )
+    .is_none());
+    let preamble = format!("needle {}\n\n## Section\n\nneedle", "x ".repeat(200));
+    assert!(
+        focused_projection(&preamble, "needle", 150, true)
+            .unwrap()
+            .1
+    );
+    let parent = format!(
+        "## Unrelated\n\n{}\n\n## Needle\n\n### Child\n\nOther",
+        "x ".repeat(200)
+    );
+    assert!(focused_projection(&parent, "needle", 150, true)
+        .unwrap()
+        .0
+        .starts_with("## Needle"));
+    let brackets = "[".repeat(100000);
+    assert_eq!(strip_inline_markdown_links(&brackets), brackets);
 }

@@ -306,53 +306,43 @@ fn empty_track_is_diagnosed() {
     assert!(transcript_warning(404, b"").is_none());
 }
 
-pub(super) async fn enrich_document_resources(
-    ctx: &RuntimeContext,
+fn select_resources(
+    resources: &[ResourceDescriptor],
     final_url: &url::Url,
     authorized_origin: Option<&CanonicalOrigin>,
-    content: &mut String,
-    resources: &mut [ResourceDescriptor],
-    warning: &mut Option<String>,
     options: &FetchOptions,
-) -> std::result::Result<Vec<String>, FetchError> {
-    if options.resources == ResourcePolicy::Manifest && !resources.is_empty() {
-        let manifest = extract::format_resource_manifest_markdown(resources);
-        if !manifest.trim().is_empty() {
-            content.push_str("\n\n");
-            content.push_str(manifest.trim());
-        }
-    }
-
-    let explicit_tokens: Vec<&str> = options
+) -> (Vec<SelectedSubresource>, Vec<String>) {
+    let explicit_tokens: Vec<_> = options
         .stage_resources
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let explicit_ids: HashSet<&str> = explicit_tokens.iter().copied().collect();
-
+    let explicit_ids: HashSet<_> = explicit_tokens.iter().copied().collect();
     if matches!(
         options.resources,
         ResourcePolicy::None | ResourcePolicy::Manifest
     ) && explicit_ids.is_empty()
     {
-        return Ok(Vec::new());
+        return (Vec::new(), Vec::new());
     }
-
     let mut matched_explicit: HashSet<&str> = HashSet::new();
     let mut selected = Vec::new();
     let mut transcript_count = 0usize;
     let mut staged_count = 0usize;
 
-    for (index, res) in resources.iter().enumerate() {
+    // Spend acquisition slots on explicit selections before automatic matches.
+    let candidates = resources.iter().enumerate();
+    let requested = |(_, res): &(usize, &ResourceDescriptor)| {
+        explicit_ids.contains(res.identifier.as_str()) || explicit_ids.contains(res.url.as_str())
+    };
+    for (index, res) in candidates
+        .clone()
+        .filter(requested)
+        .chain(candidates.filter(|item| !requested(item)))
+    {
         let matched_by_id = explicit_ids.contains(res.identifier.as_str());
         let matched_by_url = explicit_ids.contains(res.url.as_str());
-        if matched_by_id {
-            matched_explicit.insert(res.identifier.as_str());
-        }
-        if matched_by_url {
-            matched_explicit.insert(res.url.as_str());
-        }
         let explicit = matched_by_id || matched_by_url;
         let policy_match = match options.resources {
             ResourcePolicy::Transcripts => res.kind == ResourceKind::Transcript,
@@ -411,6 +401,12 @@ pub(super) async fn enrich_document_resources(
             staged_count += 1;
         }
 
+        if matched_by_id {
+            matched_explicit.insert(res.identifier.as_str());
+        }
+        if matched_by_url {
+            matched_explicit.insert(res.url.as_str());
+        }
         selected.push(SelectedSubresource {
             index,
             url: res_url,
@@ -426,6 +422,28 @@ pub(super) async fn enrich_document_resources(
         }
     }
 
+    (selected, missing_explicit)
+}
+
+pub(super) async fn enrich_document_resources(
+    ctx: &RuntimeContext,
+    final_url: &url::Url,
+    authorized_origin: Option<&CanonicalOrigin>,
+    content: &mut String,
+    resources: &mut [ResourceDescriptor],
+    warning: &mut Option<String>,
+    options: &FetchOptions,
+) -> std::result::Result<Vec<String>, FetchError> {
+    if options.resources == ResourcePolicy::Manifest && !resources.is_empty() {
+        let manifest = extract::format_resource_manifest_markdown(resources);
+        if !manifest.trim().is_empty() {
+            content.push_str("\n\n");
+            content.push_str(manifest.trim());
+        }
+    }
+
+    let (selected, missing_explicit) =
+        select_resources(resources, final_url, authorized_origin, options);
     if selected.is_empty() {
         return Ok(missing_explicit);
     }
@@ -600,4 +618,36 @@ pub(super) async fn enrich_document_resources(
         content.push_str(&staged_lines.join("\n"));
     }
     Ok(missing_explicit)
+}
+
+#[test]
+fn explicit_fifth_caption_precedes_automatic_tracks() {
+    let url = url::Url::parse("https://example.org/video").unwrap();
+    let tracks: Vec<_> = (0..5)
+        .map(|n| ResourceDescriptor {
+            identifier: format!("r{n}"),
+            kind: ResourceKind::Transcript,
+            url: format!("https://example.org/{n}.vtt"),
+            salience: ResourceSalience::High,
+            mime_hint: None,
+            section_heading: None,
+            label: None,
+            dimensions: None,
+            staged_path: None,
+            byte_count: None,
+            content_type: None,
+        })
+        .collect();
+    let options = FetchOptions {
+        resources: ResourcePolicy::Transcripts,
+        stage_resources: vec!["r4".into()],
+        ..Default::default()
+    };
+    let (selected, missing) = select_resources(&tracks, &url, None, &options);
+    assert!(missing.is_empty());
+    assert_eq!(
+        selected.iter().map(|s| s.index).collect::<Vec<_>>(),
+        [4, 0, 1, 2]
+    );
+    assert!(selected[0].explicit);
 }

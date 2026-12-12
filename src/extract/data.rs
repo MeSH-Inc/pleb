@@ -1110,12 +1110,13 @@ fn project_ndjson(
 
 /// Streaming RFC 4180 delimited scanner (`csv`/`tsv`) supporting quoted fields,
 /// doubled-quote escapes (`""`), embedded newlines, flexible row widths, and
-/// zero-allocation counting past `MAX_DATA_TABLE_ROWS` / `MAX_DATA_TOP_KEYS`.
+/// borrowed fields for summaries past the table row cap.
 struct DelimitedScanner<'a> {
     body: &'a str,
     bytes: &'a [u8],
     pos: usize,
     delim: u8,
+    terminated: bool,
 }
 
 impl<'a> DelimitedScanner<'a> {
@@ -1125,12 +1126,14 @@ impl<'a> DelimitedScanner<'a> {
             bytes: body.as_bytes(),
             pos: 0,
             delim,
+            terminated: false,
         }
     }
 
     fn next_record(
         &mut self,
         materialize_cols: usize,
+        summary_only: bool,
         scratch: &mut String,
         mut on_field: impl FnMut(usize, &str),
     ) -> Option<usize> {
@@ -1142,6 +1145,7 @@ impl<'a> DelimitedScanner<'a> {
             return None;
         }
 
+        self.terminated = false;
         let mut col = 0usize;
         loop {
             let emit_field = col < materialize_cols;
@@ -1173,8 +1177,20 @@ impl<'a> DelimitedScanner<'a> {
                 }
                 let tail_end = self.pos;
                 if emit_field {
+                    let segment = &self.body[start..end];
                     if !has_escaped_quote && tail_start == tail_end {
-                        on_field(col, &self.body[start..end]);
+                        on_field(col, segment);
+                    } else if summary_only
+                        && (segment.len() + tail_end - tail_start > MAX_DATA_CELL_CHARS * 4
+                            || segment
+                                .chars()
+                                .chain(self.body[tail_start..tail_end].chars())
+                                .nth(MAX_DATA_CELL_CHARS)
+                                .is_some())
+                    {
+                        // The encoded segment includes a literal quote. It is text,
+                        // and too large for the frequency map even after unescaping.
+                        on_field(col, &self.body[start..tail_end]);
                     } else {
                         scratch.clear();
                         unescape_quoted_segment(&self.body[start..end], scratch);
@@ -1203,6 +1219,7 @@ impl<'a> DelimitedScanner<'a> {
                     self.pos += 1;
                 }
                 Some(b'\r') => {
+                    self.terminated = true;
                     self.pos += 1;
                     if self.bytes.get(self.pos) == Some(&b'\n') {
                         self.pos += 1;
@@ -1210,6 +1227,7 @@ impl<'a> DelimitedScanner<'a> {
                     break;
                 }
                 Some(b'\n') => {
+                    self.terminated = true;
                     self.pos += 1;
                     break;
                 }
@@ -1230,6 +1248,83 @@ fn unescape_quoted_segment(segment: &str, out: &mut String) {
     out.push_str(rest);
 }
 
+#[derive(Default)]
+struct ColumnStats {
+    present: usize,
+    numeric: usize,
+    integers: Option<(i64, i64)>,
+    range: Option<(f64, f64)>,
+    counts: std::collections::BTreeMap<String, usize>,
+    overflow: bool,
+}
+
+impl ColumnStats {
+    fn observe(&mut self, cell: &str) {
+        let value = cell.trim();
+        if value.is_empty() {
+            return;
+        }
+        self.present += 1;
+        if let (None, Ok(n)) = (self.range, value.parse::<i64>()) {
+            let (lo, hi) = self.integers.unwrap_or((n, n));
+            self.integers = Some((lo.min(n), hi.max(n)));
+            self.numeric += 1;
+        } else if let Some(n) = value.parse::<f64>().ok().filter(|n| n.is_finite()) {
+            self.numeric += 1;
+            let (low, high) = self
+                .range
+                .or_else(|| self.integers.take().map(|(lo, hi)| (lo as f64, hi as f64)))
+                .unwrap_or((n, n));
+            self.range = Some((low.min(n), high.max(n)));
+        }
+        // Never report partial frequencies as exact counts for high-cardinality columns.
+        if !self.overflow {
+            if let Some(count) = self.counts.get_mut(value) {
+                *count += 1;
+            } else if self.counts.len() >= 16 || value.len() > 128 {
+                self.overflow = true;
+            } else {
+                self.counts.insert(value.to_owned(), 1);
+            }
+        }
+    }
+
+    fn summary(&self, name: &str, rows: usize, markdown: bool) -> String {
+        let escape = if markdown {
+            escape_md_cell
+        } else {
+            escape_text_cell
+        };
+        let kind = match (self.numeric, self.present) {
+            (_, 0) => "empty",
+            (0, _) => "text",
+            (n, total) if n == total => "numeric",
+            _ => "mixed",
+        };
+        let mut line = format!(
+            "{}{}: {kind}, non-empty {}, missing {}",
+            if markdown { "- " } else { "" },
+            escape(name, 128).0,
+            self.present,
+            rows - self.present
+        );
+        if let Some((min, max)) = self.integers {
+            line.push_str(&format!(", min {min}, max {max}"));
+        } else if let Some((min, max)) = self.range {
+            line.push_str(&format!(", min {min}, max {max}"));
+        }
+        if !self.overflow && !self.counts.is_empty() {
+            let mut counts: Vec<_> = self.counts.iter().collect();
+            counts.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+            line.push_str(&format!(", {} distinct", counts.len()));
+            for (value, count) in counts.into_iter().take(8) {
+                line.push_str(&format!(", {} ({count})", escape(value, 128).0));
+            }
+        }
+        line
+    }
+}
+
 fn project_delimited(
     body: &str,
     format: DataFormat,
@@ -1242,13 +1337,26 @@ fn project_delimited(
         b','
     };
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
-    let mut scanner = DelimitedScanner::new(body, delim);
     let mut scratch = String::new();
+    // Locate the last complete CSV boundary without decoding any fields.
+    let body = if input_too_large {
+        let mut scan = DelimitedScanner::new(body, delim);
+        let mut end = 0;
+        while scan.next_record(0, true, &mut scratch, |_, _| {}).is_some() {
+            if scan.terminated {
+                end = scan.pos;
+            }
+        }
+        &body[..end]
+    } else {
+        body
+    };
+    let mut scanner = DelimitedScanner::new(body, delim);
     let mut cell_truncated = false;
     let mut headers: Vec<String> = Vec::new();
 
     let Some(mut total_cols) =
-        scanner.next_record(MAX_DATA_TOP_KEYS, &mut scratch, |col_idx, raw| {
+        scanner.next_record(MAX_DATA_TOP_KEYS, false, &mut scratch, |col_idx, raw| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 headers.push(format!("col_{}", col_idx + 1));
@@ -1271,22 +1379,41 @@ fn project_delimited(
     let mut total_rows = 0usize;
     let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
     let mut current_row: Vec<String> = Vec::new();
+    let mut stats = Vec::<ColumnStats>::new();
+    if total_cols <= MAX_DATA_TABLE_COLS {
+        stats.resize_with(MAX_DATA_TABLE_COLS, ColumnStats::default);
+    }
 
     loop {
         let keep_row = rows.len() < MAX_DATA_TABLE_ROWS;
-        let materialize_cols = if keep_row { MAX_DATA_TOP_KEYS } else { 0 };
+        let materialize_cols = if keep_row {
+            MAX_DATA_TOP_KEYS
+        } else {
+            stats.len()
+        };
         current_row.clear();
-        let Some(col_count) = scanner.next_record(materialize_cols, &mut scratch, |_, cell| {
-            let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
-            cell_truncated |= did_trunc;
-            current_row.push(tr);
-        }) else {
+        let Some(col_count) =
+            scanner.next_record(materialize_cols, !keep_row, &mut scratch, |idx, cell| {
+                if let Some(column) = stats.get_mut(idx) {
+                    column.observe(cell);
+                }
+                if !keep_row {
+                    return;
+                }
+                let (tr, did_trunc) = truncate_chars(cell, MAX_DATA_CELL_CHARS);
+                cell_truncated |= did_trunc;
+                current_row.push(tr);
+            })
+        else {
             break;
         };
 
         total_rows += 1;
         if col_count > total_cols {
             total_cols = col_count;
+            if total_cols > MAX_DATA_TABLE_COLS {
+                stats.clear();
+            }
         }
         if col_count > MAX_DATA_TOP_KEYS {
             dropped_extra_cols = true;
@@ -1326,6 +1453,17 @@ fn project_delimited(
         w.push_line(&format!("Format: {}", format.label()));
         w.push_line(&format!("Columns: {total_cols}"));
         w.push_line(&format!("Rows: {total_rows}"));
+        w.push_line("");
+    }
+
+    if !wide {
+        for (idx, column) in stats.iter().take(total_cols).enumerate() {
+            let name = headers
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("col_{}", idx + 1));
+            w.push_line(&column.summary(&name, total_rows, is_md));
+        }
         w.push_line("");
     }
 
@@ -1484,6 +1622,28 @@ mod tests {
     }
 
     #[test]
+    fn column_summary_includes_rows_beyond_table_and_ragged_missing_cells() {
+        let body = format!(
+            "species,mass,id\n{}Gentoo,99,21\nAdelie\n",
+            (0..200)
+                .map(|i| format!("Adelie,2,{i}\n"))
+                .collect::<String>()
+        );
+        let doc = extract_structured_data(&body, DataFormat::Csv, &ExtractOptions::default());
+        let (summary, table) = doc.content.split_once("## Table").unwrap();
+        assert!(summary.contains(
+            "species: text, non-empty 202, missing 0, 2 distinct, Adelie (201), Gentoo (1)"
+        ));
+        assert!(summary.contains("mass: numeric, non-empty 201, missing 1, min 2, max 99"));
+        assert!(!summary
+            .lines()
+            .find(|l| l.contains("id:"))
+            .unwrap()
+            .contains("distinct"));
+        assert!(!table.contains("Gentoo"));
+    }
+
+    #[test]
     fn delimited_scanner_handles_quotes_crlf_ragged_tsv_and_row_cap() {
         let crlf_csv = "a,b,\r\n\"x\"\"y\",\"line1\r\nline2\",\r\n1,2,3,4\r\n\r\n";
         let doc = extract_structured_data(crlf_csv, DataFormat::Csv, &ExtractOptions::default());
@@ -1542,4 +1702,18 @@ mod tests {
             .contains("malformed JSON"));
         assert!(fb.content.contains("````json\n"));
     }
+}
+
+#[test]
+fn csv_exact_extrema_complete_records_and_bounded_scratch() {
+    let csv = "id,label\n9007199254740992,a\n9007199254740993,b\n12";
+    let doc = project_delimited(csv, DataFormat::Csv, &ExtractOptions::default(), true);
+    assert!(doc
+        .content
+        .contains("min 9007199254740992, max 9007199254740993"));
+    assert!(doc.content.contains("Rows: 2"));
+    let large = format!("\"{}\"\n", "\"\"".repeat(100000));
+    let mut scratch = String::new();
+    DelimitedScanner::new(&large, b',').next_record(1, true, &mut scratch, |_, _| {});
+    assert_eq!(scratch.capacity(), 0);
 }

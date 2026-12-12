@@ -1131,8 +1131,9 @@ for raw in sys.stdin:
     })
     .unwrap();
 
-    ctx.site_cache.record("127.0.0.1", "cef", 1);
-    let cached = ctx.site_cache.get("127.0.0.1").unwrap();
+    let key = pleb::policy::SiteCache::key(&url::Url::parse(&url).unwrap());
+    ctx.site_cache.record(&key, "cef", 1);
+    let cached = ctx.site_cache.get(&key).unwrap();
     let plan = pleb::policy::plan_strategy(
         render,
         ctx.rules.get("127.0.0.1"),
@@ -2265,7 +2266,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         .unwrap(),
     );
 
-    // 1. Direct RenderMode::Cdp returns CDP strategy, populated imperative tools, and records "cdp".
+    // 1. Direct RenderMode::Cdp returns CDP strategy, populated imperative tools, without training Auto routing.
     let direct = fetch_document(
         &ctx,
         &format!("{origin}/plain"),
@@ -2287,10 +2288,28 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         assert!(direct.content.contains("query_catalog"));
     }
 
-    // Cached "cdp" in ctx routes Auto directly to PrimaryTransport::Cdp without escalation.
-    let cached_hit = fetch_document(
+    let key = |path: &str| {
+        pleb::policy::SiteCache::key(&url::Url::parse(&format!("{origin}/{path}")).unwrap())
+    };
+    assert!(ctx.site_cache.get(&key("plain")).is_none());
+    let organic = fetch_document(
         &ctx,
         &format!("{origin}/blocked-page"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(organic.strategy, "cdp");
+    assert!(organic.escalated);
+    assert_eq!(
+        ctx.site_cache.get(&key("blocked-page")).unwrap().strategy,
+        "cdp"
+    );
+    assert!(ctx.site_cache.get(&key("plain")).is_none());
+    // A sibling on the same segment now goes directly to CDP.
+    let cached_hit = fetch_document(
+        &ctx,
+        &format!("{origin}/blocked-page/sibling"),
         &FetchOptions::default(),
     )
     .await
@@ -2959,7 +2978,9 @@ async fn adversarial_fetch_cdp_webmcp_merge_axtree_manifest_timeout_cache_and_un
     assert!(matches!(esc_err, FetchError::Blocked { .. }));
     let cached = timeout_ctx
         .site_cache
-        .get("127.0.0.1")
+        .get(&pleb::policy::SiteCache::key(
+            &url::Url::parse(&format!("{origin}/blocked")).unwrap(),
+        ))
         .expect("cdp_timeout should be recorded in site_cache");
     assert_eq!(cached.strategy, "cdp_timeout");
 }
@@ -3186,8 +3207,10 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
         .warning
         .as_deref()
         .is_some_and(|w| w.contains("remained unhydrated after CDP render")));
+    let shell_key =
+        pleb::policy::SiteCache::key(&url::Url::parse(&format!("{base}/shell")).unwrap());
     assert!(
-        cdp_ctx.site_cache.get("127.0.0.1").is_none(),
+        cdp_ctx.site_cache.get(&shell_key).is_none(),
         "post-render unhydrated shell must not poison site_cache"
     );
 
@@ -3213,7 +3236,7 @@ async fn typed_outcomes_representation_identity_crawl_fidelity_and_rendered_shel
     assert_eq!(net_shell.content_outcome, ContentOutcome::IncompleteShell);
     assert!(net_shell.warning.is_some());
     assert!(
-        net_ctx.site_cache.get("127.0.0.1").is_none(),
+        net_ctx.site_cache.get(&shell_key).is_none(),
         "network unrendered shell must not poison site_cache"
     );
 

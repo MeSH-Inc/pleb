@@ -3,11 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{CitationLocator, EvidenceError};
-use crate::extract::{floor_char_boundary, focus::heading_boundaries};
+use crate::extract::{
+    floor_char_boundary,
+    focus::{heading_boundaries, normalize_heading_label},
+};
 use crate::fetch::{sha256_hex, ProjectionUnitsHint};
 
 pub const MAX_UNITS_PER_SNAPSHOT: usize = 4_096;
-const MAX_HEADING_METADATA_BYTES: usize = 256;
+pub(super) const MAX_HEADING_METADATA_BYTES: usize = 256;
+const MAX_INLINE_HEADING_BYTES: usize = 8 * 1024;
 const MAX_HEADING_PATH_DEPTH: usize = 16;
 const MAX_UNIT_METADATA_BYTES: usize = 2_048;
 
@@ -150,21 +154,22 @@ fn markdown_units(markdown: &str) -> Vec<PassageUnit> {
     for boundary in heading_boundaries(markdown) {
         let line_start = boundary.start;
         let level = boundary.level;
-        let heading = heading_label(&boundary.label);
-        let normalized = heading
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let escaped = normalized
+        // Bound inline Markdown parsing independently from the stored label.
+        let raw = &boundary.label;
+        let clean =
+            normalize_heading_label(&raw[..floor_char_boundary(raw, MAX_INLINE_HEADING_BYTES)]);
+        let heading = heading_label(&clean);
+        let escaped = heading
+            .to_lowercase()
             .replace('%', "%25")
             .replace('/', "%2f")
             .replace('#', "%23");
-        let identity = if boundary.label.len() > MAX_HEADING_METADATA_BYTES {
-            format!("{escaped}%{}", sha256_hex(boundary.label.as_bytes()))
-        } else {
-            escaped
-        };
+        let identity =
+            if raw.len() > MAX_INLINE_HEADING_BYTES || clean.len() > MAX_HEADING_METADATA_BYTES {
+                format!("{escaped}%{}", sha256_hex(raw.as_bytes()))
+            } else {
+                escaped
+            };
         if units.is_empty() && line_start != 0 {
             units.push(PassageUnit::start(
                 CitationLocator::Section(0),

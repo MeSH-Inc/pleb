@@ -15,7 +15,7 @@ use pleb::context::{clear_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl::{crawl, map, CrawlOptions, DocumentLeafKind, MapOptions};
 use pleb::extract::ExtractOptions;
 use pleb::fetch::{fetch_document, ContentOutcome, FetchError, FetchOptions};
-use pleb::policy::page_cache::page_cache_stats;
+use pleb::policy::page_cache::{page_cache_stats, AcceptClass};
 use pleb::policy::RenderMode;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -414,12 +414,22 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
                 hits.fetch_add(1, Ordering::SeqCst);
                 let body = "<html><body><main><h1>Policy Page</h1><p>Substantive body text.</p></main></body></html>";
                 let resp = match path {
+                    "/redir-signed" => "HTTP/1.1 302 Found\r\nLocation: /via?token=secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/via?token=secret" => "HTTP/1.1 302 Found\r\nLocation: /clean-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/signed-mirror" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nLink: </clean.md?sig=x&se=y>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body),
                     "/redir-cookie" => "HTTP/1.1 302 Found\r\nLocation: /clean-target\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
-                    "/clean-target" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
+                    "/clean-target" | "/clean-target?api_key=x" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     "/no-store" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     "/private" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: private, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     "/vary-cookie" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Cookie\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     "/vary-star" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: *\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
+                    "/cookie-html" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=abc\r\nLink: </clean.md>; rel=\"alternate\"; type=\"text/markdown\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
+                    "/clean.md" | "/clean.md?sig=x&se=y" => {
+                        assert!(!req.to_ascii_lowercase().contains("\r\ncookie:"));
+                        let md = "# Public mirror\n\nIndependent of the cookie-setting HTML page.";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", md.len(), md)
+                    }
+                    "/vary-auth" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Authorization, Accept-Encoding\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     "/vary-accept" => format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Accept, Accept-Encoding\r\nCache-Control: max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body),
                     _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                 };
@@ -438,6 +448,9 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
 
     for uncacheable in [
         "/redir-cookie",
+        "/redir-signed",
+        "/clean-target?api_key=x",
+        "/signed-mirror",
         "/no-store",
         "/private",
         "/vary-cookie",
@@ -456,17 +469,75 @@ async fn non_cacheable_policies_and_redirect_set_cookie_are_never_cached() {
         );
     }
 
-    // Vary: Accept, Accept-Encoding IS cacheable.
-    let v1 = fetch_document(&ctx, &format!("{base}/vary-accept"), &opts)
+    for path in ["vary-accept", "vary-auth"] {
+        // Vary: Accept, Accept-Encoding IS cacheable.
+        let v1 = fetch_document(&ctx, &format!("{base}/{path}"), &opts)
+            .await
+            .unwrap();
+        assert!(!v1.cached);
+        let hits_before = hits.load(Ordering::SeqCst);
+        let v2 = fetch_document(&ctx, &format!("{base}/{path}"), &opts)
+            .await
+            .unwrap();
+        assert!(v2.cached);
+        assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+    }
+    let key = pleb::policy::page_cache::PageCacheKey::build(
+        &url::Url::parse(&format!("{base}/vary-auth")).unwrap(),
+        AcceptClass::Html,
+    )
+    .key_hex();
+    assert!(
+        matches!(ctx.page_cache.lookup(&key,pleb::policy::page_cache::now_unix_secs()),pleb::policy::PageCacheLookup::Fresh(entry) if !entry.verified_public_egress)
+    );
+    let strict = pleb::transport::RequestHeaderOptions {
+        require_public_capture_headers: true,
+        stateless_anonymous: true,
+        ..Default::default()
+    };
+    let err = ctx
+        .client()
+        .unwrap()
+        .get_ephemeral_hop(
+            &format!("{base}/vary-auth"),
+            std::time::Duration::from_secs(5),
+            4096,
+            &strict,
+            None,
+        )
         .await
-        .unwrap();
-    assert!(!v1.cached);
-    let hits_before = hits.load(Ordering::SeqCst);
-    let v2 = fetch_document(&ctx, &format!("{base}/vary-accept"), &opts)
-        .await
-        .unwrap();
-    assert!(v2.cached);
-    assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+        .unwrap_err();
+    assert_eq!(
+        pleb::transport::transport_error_kind(&err),
+        Some(pleb::transport::TransportErrorKind::PublicCaptureDisallowed)
+    );
+
+    let cookie_url = format!("{base}/cookie-html");
+    let md_url = format!("{base}/clean.md");
+    let first = fetch_document(&ctx, &cookie_url, &opts).await.unwrap();
+    assert_eq!(first.strategy, "markdown_mirror");
+    assert!(!first.cached);
+    let after = hits.load(Ordering::SeqCst);
+    let direct = fetch_document(
+        &ctx,
+        &md_url,
+        &FetchOptions {
+            source: pleb::policy::SourceMode::Negotiate,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(direct.cached);
+    assert_eq!(hits.load(Ordering::SeqCst), after);
+    let follow = fetch_document(&ctx, &cookie_url, &opts).await.unwrap();
+    assert!(follow.cached);
+    assert_eq!(follow.strategy, "markdown_mirror");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        after + 1,
+        "HTML must refetch, mirror must not"
+    );
 
     server.abort();
 }
@@ -761,12 +832,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     let cache = pleb::policy::PageCache::new(dir.path().to_path_buf());
     let key = pleb::policy::PageCacheKey::build(
         &url::Url::parse("https://cas.example.com/doc").unwrap(),
-        pleb::policy::SourceMode::Auto,
-        true,
-        "text/html",
-        "gzip",
-        "ua",
-        false,
+        AcceptClass::Html,
     )
     .key_hex();
     let ev_old = pleb::transport::HttpCacheEvidence {
@@ -884,28 +950,9 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     // 6. Header-light 304 (no Cache-Control/Date/Age/Expires) preserves elapsed age instead of extending freshness.
     let key_hl = pleb::policy::PageCacheKey::build(
         &url::Url::parse("https://cas.example.com/header-light").unwrap(),
-        pleb::policy::SourceMode::Auto,
-        true,
-        "text/html",
-        "gzip",
-        "ua",
-        false,
+        AcceptClass::Html,
     )
     .key_hex();
-    let key_pub = pleb::policy::PageCacheKey::build(
-        &url::Url::parse("https://cas.example.com/header-light").unwrap(),
-        pleb::policy::SourceMode::Auto,
-        true,
-        "text/html",
-        "gzip",
-        "ua",
-        true,
-    )
-    .key_hex();
-    assert_ne!(
-        key_hl, key_pub,
-        "public_only cache provenance must partition cache keys"
-    );
     let ev_60 = pleb::transport::HttpCacheEvidence {
         etag: Some("\"hl1\"".to_string()),
         cache_control: vec!["max-age=60".to_string()],
@@ -953,12 +1000,7 @@ async fn hardening_cache_304_no_cache_preservation_revision_cas_and_hop_privacy(
     // Also verify max-age=7200 (capped at 3600) cannot renew another 3600s on a bare 304.
     let key_cap = pleb::policy::PageCacheKey::build(
         &url::Url::parse("https://cas.example.com/max-ttl-cap").unwrap(),
-        pleb::policy::SourceMode::Auto,
-        true,
-        "text/html",
-        "gzip",
-        "ua",
-        false,
+        AcceptClass::Html,
     )
     .key_hex();
     let ev_7200 = pleb::transport::HttpCacheEvidence {
@@ -1345,6 +1387,24 @@ async fn wave3_crawl_map_fetch_page_cache_reuse_markdown_mirror_and_leaves() {
     let warm = warm_crawl(&fetch_first).await.unwrap();
     assert!(warm.pages[0].cached);
     assert_eq!(warm.pages[1].url, format!("{base}/nav-only-child"));
+    let literal = FetchOptions {
+        source: pleb::policy::SourceMode::Literal,
+        ..Default::default()
+    };
+    let html = fetch_document(&fetch_first, &mirror_url, &literal)
+        .await
+        .unwrap();
+    assert_ne!(html.strategy, "markdown_mirror");
+    let literal_dir = HermeticStateDir::new();
+    let literal_first = cache_ctx(&literal_dir);
+    let html = fetch_document(&literal_first, &mirror_url, &literal)
+        .await
+        .unwrap();
+    assert_ne!(html.strategy, "markdown_mirror");
+    let auto = fetch_document(&literal_first, &mirror_url, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(auto.strategy, "markdown_mirror");
 
     server.abort();
 }
@@ -1428,6 +1488,8 @@ async fn wave3_crawl_cache_inverse_security_guards() {
                             body.len()
                         )
                     }
+                    "/alias" => "HTTP/1.1 302 Found\r\nLocation: /robots-guarded-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    "/robots-guarded-hop" => "HTTP/1.1 302 Found\r\nLocation: /cookie-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                     "/robots-guarded" => {
                         rt_h.fetch_add(1, Ordering::SeqCst);
                         let body = "<html><body><main><p>Robots-checked cached body.</p></main></body></html>";
@@ -1508,6 +1570,16 @@ async fn wave3_crawl_cache_inverse_security_guards() {
     assert!(!sc_fetch.cached);
     assert_eq!(set_cookie_redir_hits.load(Ordering::SeqCst), 2);
 
+    let alias = format!("{base}/alias");
+    fetch_document(&ctx, &alias, &FetchOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        fetch_document(&ctx, &alias, &FetchOptions::default())
+            .await
+            .unwrap()
+            .cached
+    );
     // 3. Post-crawl robots.txt disallow blocks follow-up fetch even when cached.
     let rg_crawl = crawl(
         &ctx,
@@ -1525,6 +1597,20 @@ async fn wave3_crawl_cache_inverse_security_guards() {
     assert_eq!(robots_target_hits.load(Ordering::SeqCst), 1);
 
     disallow_robots.store(true, Ordering::SeqCst);
+    let err = fetch_document(
+        &ctx,
+        &alias,
+        &FetchOptions {
+            respect_robots: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, FetchError::RobotsDisallowed { url, .. } if url.ends_with("/robots-guarded-hop")),
+        "expected RobotsDisallowed on /robots-guarded-hop, got {err:?}"
+    );
     let blocked = fetch_document(
         &ctx,
         &format!("{base}/robots-guarded"),
@@ -1675,4 +1761,159 @@ fn refresh_304_declines_only_for_a_live_cacheable_revision() {
             .unwrap(),
         Refresh304Outcome::Unusable
     ));
+}
+
+#[tokio::test]
+async fn verified_public_entry_replays_in_cli_and_both_mcp_shapes() {
+    cross_policy_replay(true).await;
+}
+#[tokio::test]
+async fn unverified_cli_entry_replays_only_in_ordinary_mcp_single() {
+    cross_policy_replay(false).await;
+}
+async fn cross_policy_replay(verified: bool) {
+    use common::{initialize_request, send_rpc, TempStateDir};
+    use pleb::policy::page_cache::{now_unix_secs, PageCacheKey, PageCacheStoreInput};
+    use serde_json::json;
+    use tokio::io::BufReader;
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let dir = TempStateDir::new();
+    let context = || {
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: dir.path().to_owned(),
+            use_daemon: false,
+            no_web_bot_auth: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let url = "https://cache-replay.invalid/page";
+    let key = PageCacheKey::build(&url::Url::parse(url).unwrap(), AcceptClass::Html).key_hex();
+    let cli = context();
+    let body = format!(
+        "<html><body><main><h1>Offline replay</h1>{}<p>Last paragraph.</p></main></body></html>",
+        "<p>Public cache entry for testing shared decoded bytes.</p>".repeat(450)
+    );
+    assert!(cli
+        .page_cache
+        .store(
+            cli.page_cache.current_generation(),
+            None,
+            &key,
+            &PageCacheStoreInput {
+                request_url: url.into(),
+                final_url: url.into(),
+                extract_base_url: None,
+                navigational_links: None,
+                status_code: 200,
+                content_type: Some("text/html".into()),
+                strategy: "cronet".into(),
+                content_outcome: ContentOutcome::Complete,
+                body: body.as_bytes(),
+            },
+            &pleb::transport::HttpCacheEvidence {
+                cache_evidence_complete: true,
+                anonymous_cache_request: true,
+                verified_public_egress: verified,
+                markdown_discovery_checked: true,
+                vary: vec!["Authorization, Accept-Encoding".into()],
+                ..Default::default()
+            },
+            now_unix_secs()
+        )
+        .unwrap());
+    drop(cli);
+
+    // Replay through the actual CLI, then through both MCP request shapes.
+    let batch = |flags: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_HOME_CEF", "1")
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["fetch", "--no-daemon"])
+            .args(flags)
+            .args([url, &format!("{url}#again")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plain = batch(&[]);
+    assert_eq!(
+        plain
+            .matches("> Status: 200 | Strategy: cronet | Bytes: ")
+            .count(),
+        2
+    );
+    assert_eq!(plain.matches(" | Cached: true | Next-Offset: ").count(), 2);
+    assert_eq!(plain.matches(" | Truncated: true").count(), 2);
+    let triple = batch(&[&format!("{url}#third")]);
+    assert_eq!(triple.matches(" | Truncated: true").count(), 3);
+    assert!(triple.len() < 40 * 1024);
+    assert!((31_000..33_000).contains(&plain.len()));
+    assert!(!plain.contains("Last paragraph."));
+    assert!(batch(&["--max-bytes", "512"]).len() < 1600);
+    for flags in [&["--scope", "full"][..], &["--json"], &["--jsonl"]] {
+        let full = batch(flags);
+        assert_eq!(full.matches("Last paragraph.").count(), 2, "{flags:?}");
+    }
+
+    let (mut input, server_in) = tokio::io::duplex(8192);
+    let (server_out, output) = tokio::io::duplex(8192);
+    let mut output = BufReader::new(output);
+    let server = tokio::spawn(pleb::mcp::serve_io(
+        Arc::new(context()),
+        BufReader::new(server_in),
+        server_out,
+    ));
+    send_rpc(
+        &mut input,
+        &mut output,
+        &initialize_request(1, "2025-06-18"),
+    )
+    .await;
+    for args in [json!({"url":url}), json!({"urls":[url]})] {
+        let reply = send_rpc(&mut input, &mut output, &json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"pleb_fetch","arguments":args}
+        })).await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        if !verified && args.get("urls").is_some() {
+            assert!(
+                !text.contains("Cached: true")
+                    && !text.contains("Offline replay")
+                    && text.contains("Error:"),
+                "{reply}"
+            );
+            continue;
+        }
+        assert!(
+            text.contains("Cached: true") && text.contains("Offline replay"),
+            "{reply}"
+        );
+    }
+    if verified {
+        for projection in [
+            json!({"focus":"absent"}),
+            json!({"outline":true}),
+            json!({"sections":["missing"]}),
+        ] {
+            let mut args = json!({"urls":[url],"max_bytes":8});
+            args.as_object_mut()
+                .unwrap()
+                .extend(projection.as_object().unwrap().clone());
+            let reply=send_rpc(&mut input,&mut output,&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pleb_fetch","arguments":args}})).await;
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("Truncated: true") && !text.contains("Next-Offset:"),
+                "{reply}"
+            );
+            assert!(!reply.to_string().contains("next_offset"));
+        }
+    }
+    drop(input);
+    server.await.unwrap().unwrap();
 }

@@ -152,9 +152,54 @@ pub struct CaptureOutput {
     pub projected_bytes: u64,
     pub unit_count: usize,
     pub units: Vec<PassageUnitSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units_omitted: Option<usize>,
 }
 
 impl CaptureOutput {
+    /// Bound only the CLI JSON preview. Plain output and the archived index stay complete.
+    pub fn into_preview(mut self) -> Self {
+        const BUDGET: usize = 40 * 1024 - 2; // Reserve the CLI newline and stay strictly below 40 KiB.
+        let units = std::mem::take(&mut self.units);
+        self.units_omitted = Some(self.unit_count);
+        let encoded_len = |receipt: &Self| serde_json::to_vec(receipt).unwrap().len();
+        if encoded_len(&self) > BUDGET {
+            let p = &mut self.provenance;
+            // Bound each display field even at JSON's worst-case sixfold escaping.
+            for field in [
+                &mut p.requested_url,
+                &mut p.final_url,
+                &mut p.representation_url,
+                &mut p.content_type,
+                &mut p.title,
+                &mut p.warning,
+            ]
+            .into_iter()
+            .filter_map(Option::as_mut)
+            .chain([&mut p.strategy, &mut p.extractor_version])
+            {
+                if field.len() > 640 {
+                    field.truncate(crate::extract::floor_char_boundary(field, 640));
+                    field.push_str("… [omitted]");
+                }
+            }
+        }
+        let mut remaining = BUDGET - encoded_len(&self);
+        for unit in units.into_iter().take(50) {
+            let bytes = serde_json::to_vec(&unit).unwrap().len() + 1;
+            if bytes > remaining {
+                break;
+            }
+            remaining -= bytes;
+            self.units.push(unit);
+        }
+        self.units_omitted = self
+            .unit_count
+            .checked_sub(self.units.len())
+            .filter(|&n| n > 0);
+        self
+    }
+
     pub(crate) fn receipt(record: &SnapshotRecord) -> Self {
         Self {
             citation: document_citation(&record.collection, record.snapshot_id.as_str()),
@@ -166,6 +211,7 @@ impl CaptureOutput {
             provenance: record.into(),
             unit_count: record.units.len(),
             units: Vec::new(),
+            units_omitted: None,
         }
     }
 }

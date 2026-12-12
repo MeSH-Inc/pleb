@@ -991,13 +991,31 @@ async fn call_fetch(
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             preflight_mcp_batch(budget, requests.iter().map(PublicFetchRequest::url))?;
 
-            let ceilings: Vec<_> = requests.iter().map(PublicFetchRequest::max_bytes).collect();
+            let ceilings: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    let extract = &request.options().extract;
+                    (
+                        request.max_bytes(),
+                        extract.focus.is_some() || extract.outline || !extract.sections.is_empty(),
+                    )
+                })
+                .collect();
             let mut results =
                 fetch::fetch_public_batch(Arc::clone(ctx), requests, 4, |_, _| {}).await;
             results.sort_by_key(|(idx, _)| *idx);
             let ordered = results
                 .into_iter()
-                .map(|(index, item)| (item, ceilings[index]))
+                .map(|(index, mut item)| {
+                    let (ceiling, projected) = ceilings[index];
+                    if projected {
+                        if let BatchItemResult::Success(success) = &mut item {
+                            success.next_offset = None;
+                            success.slice_origin = Default::default();
+                        }
+                    }
+                    (item, ceiling)
+                })
                 .collect();
             return format_mcp_batch_output(budget, ordered, format == OutputFormat::Markdown);
         }

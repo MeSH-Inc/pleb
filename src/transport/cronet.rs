@@ -413,6 +413,7 @@ impl Engine {
             intercepted_redirect: Mutex::new(None),
             initial_url: url::Url::parse(url).ok(),
             status_code: AtomicI32::new(0),
+            redirect_urls: Mutex::new(Vec::new()),
             final_url: Mutex::new(url.to_string()),
             headers: Mutex::new(ParsedCronetHeaders::default()),
             sender: Mutex::new(Some(tx)),
@@ -622,6 +623,7 @@ struct RequestState {
     intercepted_redirect: Mutex<Option<InterceptedRedirect>>,
     initial_url: Option<url::Url>,
     status_code: AtomicI32,
+    redirect_urls: Mutex<Vec<String>>,
     final_url: Mutex<String>,
     headers: Mutex<ParsedCronetHeaders>,
     sender: Mutex<Option<oneshot::Sender<Result<CronetResponse>>>>,
@@ -759,9 +761,11 @@ unsafe extern "C" fn executor_execute(
     ffi::Cronet_Runnable_Destroy(command);
 }
 
-fn record_hop_refusal(state: &RequestState, evidence: &super::HttpCacheEvidence) -> bool {
+fn record_hop_refusal(state: &RequestState, evidence: &mut super::HttpCacheEvidence) -> bool {
     let mut first_refusal = lock_unpoisoned(&state.first_refusal);
     if first_refusal.is_none() {
+        // The request header and URL checks seed first_refusal before dispatch.
+        evidence.anonymous_cache_request = !state.require_public_capture_headers;
         *first_refusal = classify_hop_evidence_refusal(evidence);
     }
     state.require_public_capture_headers && first_refusal.is_some()
@@ -774,8 +778,8 @@ unsafe extern "C" fn on_redirect_received(
     new_location: ffi::Cronet_String,
 ) {
     with_state(callback, |state| {
-        let hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
-        if record_hop_refusal(state, &hop_headers.cache_evidence) {
+        let mut hop_headers = parse_cronet_response_headers(info, state.disable_redirects);
+        if record_hop_refusal(state, &mut hop_headers.cache_evidence) {
             cancel_state_request(state);
             return;
         }
@@ -830,6 +834,7 @@ unsafe extern "C" fn on_redirect_received(
             return;
         }
         if let Some(target) = resolved {
+            lock_unpoisoned(&state.redirect_urls).push(target.to_string());
             *lock_unpoisoned(&state.final_url) = target.into();
         }
         let follow_res = ffi::Cronet_UrlRequest_FollowRedirect(request);
@@ -858,7 +863,7 @@ unsafe extern "C" fn on_response_started(
             *lock_unpoisoned(&state.final_url) = final_url;
         }
         let final_url_now = lock_unpoisoned(&state.final_url).clone();
-        let parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
+        let mut parsed_headers = parse_cronet_response_headers(info, (300..400).contains(&code));
         let status = code as u16;
         if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
             status,
@@ -876,7 +881,9 @@ unsafe extern "C" fn on_response_started(
             cancel_state_request(state);
             return;
         }
-        if record_hop_refusal(state, &parsed_headers.cache_evidence) && !matches!(code, 403 | 503) {
+        if record_hop_refusal(state, &mut parsed_headers.cache_evidence)
+            && !matches!(code, 403 | 503)
+        {
             cancel_state_request(state);
             return;
         }
@@ -1005,6 +1012,8 @@ unsafe extern "C" fn on_succeeded(
     let body = std::mem::take(&mut *lock_unpoisoned(&boxed.body));
     let final_url = std::mem::take(&mut *lock_unpoisoned(&boxed.final_url));
     let mut headers = std::mem::take(&mut *lock_unpoisoned(&boxed.headers));
+    headers.cache_evidence.redirect_urls =
+        std::mem::take(&mut *lock_unpoisoned(&boxed.redirect_urls));
     if boxed.had_set_cookie_any_hop.load(Ordering::SeqCst) {
         headers.cache_evidence.had_set_cookie_any_hop = true;
     }

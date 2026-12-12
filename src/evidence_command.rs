@@ -101,9 +101,15 @@ pub fn try_run_sync(
                         .as_ref()
                         .map_or_else(|| hit.citation.clone(), ToString::to_string);
                     println!(
-                        "- `{}` ({:.6})\n\n  {}\n",
+                        "- `{}` ({:.6}) [{} | {}]\n\n  {}\n",
                         citation,
                         hit.score,
+                        hit.url.as_deref().unwrap_or("local import"),
+                        if hit.heading.is_empty() {
+                            &hit.locator
+                        } else {
+                            &hit.heading
+                        },
                         hit.snippet.replace('\n', "\n  ")
                     );
                 }
@@ -190,12 +196,12 @@ pub async fn run(
                 McpAccess::None,
             )
             .await?;
-            emit(json, &result, print_capture)?;
+            print_capture(json, result)?;
         }
         EvidenceAction::Import(args) => {
             let (collection, options) = args.into_import();
             let result = import_local_snapshot(state_dir, pdf_worker, &collection, options).await?;
-            emit(json, &result, print_capture)?;
+            print_capture(json, result)?;
         }
         EvidenceAction::Diff(args) => {
             let (reextract, max_bytes) = (args.reextract, args.max_bytes.map(Bounded::as_usize));
@@ -241,11 +247,15 @@ fn print_collection(summary: &CollectionSummary) {
     );
 }
 
-fn print_capture(result: &CaptureOutput) {
+fn print_capture(json: bool, result: CaptureOutput) -> Result<(), CliError> {
+    if json {
+        return print_json(&result.into_preview());
+    }
     println!("`{}`\n", result.citation);
     for unit in &result.units {
         println!("- `{}` {}", unit.citation, unit.heading);
     }
+    Ok(())
 }
 
 fn print_diff(result: &DiffOutput) {
@@ -282,16 +292,16 @@ fn print_diff(result: &DiffOutput) {
             println!("- Unchanged passages: {unchanged_unit_count}");
             for unit in changed_units {
                 println!(
-                    "\nChanged `{}` → `{}`",
-                    unit.left.citation, unit.right.citation
+                    "\nChanged `{}` ({}) → `{}` ({})",
+                    unit.left.citation, unit.left.heading, unit.right.citation, unit.right.heading
                 );
                 print_line_diff(&unit.line_diff, unit.line_diff_truncated);
             }
             for unit in added_units {
-                println!("- Added `{}`", unit.citation);
+                println!("- Added `{}` ({})", unit.citation, unit.heading);
             }
             for unit in removed_units {
-                println!("- Removed `{}`", unit.citation);
+                println!("- Removed `{}` ({})", unit.citation, unit.heading);
             }
             for group in ambiguous_units {
                 println!("- Ambiguous alignment `{}`", group.alignment_key);

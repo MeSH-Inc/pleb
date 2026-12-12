@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::ops::{existing_store, PassageUnitSummary};
 use super::{
     index_projection, ByteSlice, CitationHandle, CitationLocator, CollectionName, EvidenceError,
-    LockedCollection, PassageUnit, SnapshotId, SnapshotRecord,
+    LockedCollection, PassageUnit, SnapshotId, SnapshotRecord, UnitKind,
 };
 use crate::extract::floor_char_boundary;
 use crate::fetch::{self, ContentOutcome};
@@ -591,6 +591,33 @@ fn map_stored_unit_to_reextracted<'a>(
     }
 
     let stored_text = &stored_projection[stored.byte_start..stored.byte_end];
+    // Heading normalization can change every key in a subtree across epochs.
+    // Identical projections establish position even for repeated passages.
+    if group.starts_with("h:") {
+        if stored_projection == partition.projection {
+            if let Some(unit) = unique_match(
+                partition
+                    .units
+                    .iter()
+                    .filter(|u| u.byte_start == stored.byte_start && u.byte_end == stored.byte_end),
+            ) {
+                return Some(unit);
+            }
+        }
+        if candidates.clone().next().is_none() {
+            unique_match(
+                stored_units
+                    .iter()
+                    .filter(|u| &stored_projection[u.byte_start..u.byte_end] == stored_text),
+            )?;
+            return unique_match(
+                partition
+                    .units
+                    .iter()
+                    .filter(|u| &partition.projection[u.byte_start..u.byte_end] == stored_text),
+            );
+        }
+    }
     let normalized_matches = |unit: &&PassageUnit| {
         partition.projection[unit.byte_start..unit.byte_end]
             .split_whitespace()
@@ -629,6 +656,37 @@ fn alignment_group(unit: &PassageUnit) -> &str {
 
 type UnitPair<'a> = (Vec<&'a PassageUnit>, Vec<&'a PassageUnit>);
 
+// Preserve the hierarchy below a single document title. Older snapshots
+// include raw Markdown links and escapes in the title and section numbers.
+fn secondary_path(unit: &PassageUnit, single_root: bool) -> Option<Vec<String>> {
+    if unit.kind != UnitKind::MarkdownSection || unit.heading_path.is_empty() {
+        return None;
+    }
+    let skip = usize::from(single_root && unit.heading_path.len() > 1);
+    unit.heading_path[skip..]
+        .iter()
+        .map(|part| {
+            // Never infer identity from a potentially truncated prefix.
+            if part.len() > super::index::MAX_HEADING_METADATA_BYTES - char::MAX.len_utf8() {
+                return None;
+            }
+            let title = crate::extract::focus::normalize_heading_label(part);
+            let mut label = title.as_str();
+            if let Some((prefix, rest)) = label.split_once(' ') {
+                let number = prefix.strip_suffix('.').unwrap_or(prefix);
+                if prefix.contains('.')
+                    && number
+                        .split('.')
+                        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    label = rest.trim_start();
+                }
+            }
+            (!label.is_empty()).then(|| label.to_lowercase())
+        })
+        .collect()
+}
+
 fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize) -> DiffDetails {
     let mut groups = BTreeMap::<&str, UnitPair<'_>>::new();
     let (left_projection, left_units) = left.comparison();
@@ -655,10 +713,46 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
     let mut ambiguous_units = Vec::new();
     let mut unchanged_unit_count = 0;
 
+    let single_root = |projection: &str, units: &[PassageUnit]| {
+        let Some(root) = unique_match(
+            units
+                .iter()
+                .filter(|u| u.kind == UnitKind::MarkdownSection && u.heading_path.len() == 1),
+        ) else {
+            return false;
+        };
+        crate::extract::focus::heading_boundaries(projection)
+            .next()
+            .is_some_and(|h| h.level == 1 && h.start >= root.byte_start && h.start < root.byte_end)
+    };
+    let left_root = single_root(left_projection, left_units);
+    let right_root = single_root(right_projection, right_units);
+    let mut secondary = BTreeMap::<(bool, Vec<String>), UnitPair<'_>>::new();
+    let mut changes = Vec::new();
     for (group, (left_units, right_units)) in groups {
         if left_units.is_empty() || right_units.is_empty() {
-            added_units.extend(right_units.into_iter().map(right_summary));
-            removed_units.extend(left_units.into_iter().map(left_summary));
+            for unit in left_units {
+                if let Some(path) = secondary_path(unit, left_root) {
+                    secondary
+                        .entry((left_root && unit.heading_path.len() == 1, path))
+                        .or_default()
+                        .0
+                        .push(unit);
+                } else {
+                    removed_units.push(left_summary(unit));
+                }
+            }
+            for unit in right_units {
+                if let Some(path) = secondary_path(unit, right_root) {
+                    secondary
+                        .entry((right_root && unit.heading_path.len() == 1, path))
+                        .or_default()
+                        .1
+                        .push(unit);
+                } else {
+                    added_units.push(right_summary(unit));
+                }
+            }
             continue;
         }
         let max_count = left_units.len().max(right_units.len());
@@ -685,28 +779,51 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
         for unit in right_units {
             pairs.entry(&unit.alignment_key).or_default().1 = Some(unit);
         }
-        for (key, pair) in pairs {
+        for pair in pairs.into_values() {
             match pair {
-                (Some(a), Some(b)) if a.unit_sha256 == b.unit_sha256 => unchanged_unit_count += 1,
-                (Some(a), Some(b)) => {
-                    let (line_diff, line_diff_truncated) = render_line_diff(
-                        &left_projection[a.byte_start..a.byte_end],
-                        &right_projection[b.byte_start..b.byte_end],
-                        budget,
-                    );
-                    changed_units.push(ChangedUnit {
-                        alignment_key: key.to_owned(),
-                        left: left_summary(a),
-                        right: right_summary(b),
-                        line_diff,
-                        line_diff_truncated,
-                    });
-                }
+                (Some(a), Some(b)) => changes.push((a, b)),
                 (Some(a), None) => removed_units.push(left_summary(a)),
                 (None, Some(b)) => added_units.push(right_summary(b)),
                 (None, None) => unreachable!("each key came from a unit"),
             }
         }
+    }
+    for ((_, path), (mut a, mut b)) in secondary {
+        a.sort_by_key(|unit| unit.byte_start);
+        b.sort_by_key(|unit| unit.byte_start);
+        match (a.as_slice(), b.as_slice()) {
+            ([left], [right]) => changes.push((*left, *right)),
+            ([], _) => added_units.extend(b.into_iter().map(right_summary)),
+            (_, []) => removed_units.extend(a.into_iter().map(left_summary)),
+            _ => ambiguous_units.push(AmbiguousUnits {
+                alignment_key: path.join("/"),
+                left: a.into_iter().map(left_summary).collect(),
+                right: b.into_iter().map(right_summary).collect(),
+            }),
+        }
+    }
+    // Spend the shared line budget in document order, even across passes.
+    changes.sort_by_key(|(a, b)| (b.byte_start, a.byte_start));
+    added_units.sort_by_key(|unit| unit.byte_start);
+    removed_units.sort_by_key(|unit| unit.byte_start);
+    ambiguous_units.sort_by_key(|group| (group.right[0].byte_start, group.left[0].byte_start));
+    for (a, b) in changes {
+        if a.unit_sha256 == b.unit_sha256 {
+            unchanged_unit_count += 1;
+            continue;
+        }
+        let (line_diff, line_diff_truncated) = render_line_diff(
+            &left_projection[a.byte_start..a.byte_end],
+            &right_projection[b.byte_start..b.byte_end],
+            budget,
+        );
+        changed_units.push(ChangedUnit {
+            alignment_key: b.alignment_key.clone(),
+            left: left_summary(a),
+            right: right_summary(b),
+            line_diff,
+            line_diff_truncated,
+        });
     }
     DiffDetails::Snapshot {
         changed_units,
@@ -799,4 +916,24 @@ fn render_line_diff(left: &str, right: &str, budget: &mut usize) -> (String, boo
         }
     }
     (diff, incomplete)
+}
+
+#[test]
+fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
+    let mut units = index_projection(
+        "# RFC 7234\n\n## Rules\n",
+        &fetch::ProjectionUnitsHint::Markdown,
+    )
+    .unwrap();
+    let unit = &mut units[1];
+    unit.heading_path[1] = r"[2.1.](https://old.example/#s) Cache\_Control".into();
+    unit.alignment_key =
+        "h:rfc 7234/[2.1.](https:%2f%2fold.example%2f%23s) cache\\_control#0".into();
+    let archived = unit.clone();
+    assert_eq!(secondary_path(unit, true).unwrap(), ["cache_control"]);
+    assert_eq!(
+        secondary_path(unit, false).unwrap(),
+        ["rfc 7234", "cache_control"]
+    );
+    assert_eq!(*unit, archived);
 }

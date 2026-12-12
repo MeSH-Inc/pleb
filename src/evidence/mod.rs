@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::extract::{DocumentFormat, ExtractOptions, ExtractionScope, RevealPolicy};
 use crate::fetch::FetchError;
 
-pub const EXTRACTOR_EPOCH: u32 = 1;
+pub const EXTRACTOR_EPOCH: u32 = 2;
 
 pub fn current_extractor_version() -> String {
     format!("{}+e{EXTRACTOR_EPOCH}", env!("CARGO_PKG_VERSION"))

@@ -1314,21 +1314,24 @@ pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
 ) -> ProjectionResult {
+    let mut max_bytes = options.max_bytes;
     if let Some(query) = options.focus.as_deref() {
         if matches!(options.format, OutputFormat::Markdown | OutputFormat::Text) {
-            let (projected, truncated) = focus::focus_document(
+            let budget = *max_bytes.get_or_insert(focus::DEFAULT_FOCUS_MAX_BYTES);
+            if let Some((content, truncated)) = focus::focused_projection(
                 content,
                 query,
-                options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES),
+                budget,
                 options.format == OutputFormat::Markdown,
-            );
-            return ProjectionResult {
-                content: projected,
-                truncated,
-                next_offset: None,
-                slice_origin: SliceOrigin::default(),
-                warning: None,
-            };
+            ) {
+                return ProjectionResult {
+                    content,
+                    truncated,
+                    next_offset: None,
+                    slice_origin: SliceOrigin::default(),
+                    warning: None,
+                };
+            }
         }
     }
 
@@ -1392,7 +1395,7 @@ pub(crate) fn apply_projection_or_slice(
     }
 
     let rem = &working_str[start..];
-    match options.max_bytes {
+    match max_bytes {
         None => {
             let (out, prefix_bytes) = match fence_prefix {
                 Some(fp) => (format!("{fp}{rem}"), fp.len()),

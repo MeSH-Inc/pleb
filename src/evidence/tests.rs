@@ -1305,6 +1305,27 @@ fn snippet_windows_match_the_exhaustive_interval_oracle() {
             .rev()
             .find(|&index| passage.is_char_boundary(index))
             .unwrap();
+        // The optimal interval stays intact. Trim partial context words
+        // independently on either side within the 16-byte snap radius.
+        let mut start = start;
+        let mut end = end;
+        if let Some((_, length, first)) = best {
+            let word = |c: char| !c.is_whitespace() && !c.is_ascii_punctuation();
+            let mid_word = |i| passage[..i].ends_with(word) && passage[i..].starts_with(word);
+            let original = start..end;
+            while start < first && mid_word(start) {
+                start += passage[start..].chars().next().unwrap().len_utf8();
+            }
+            while end > first + length && mid_word(end) {
+                end -= passage[..end].chars().next_back().unwrap().len_utf8();
+            }
+            if start - original.start > 16 || mid_word(start) {
+                start = original.start;
+            }
+            if original.end - end > 16 || mid_word(end) {
+                end = original.end;
+            }
+        }
         let trimmed = passage[start..end].trim();
         if trimmed.is_empty() {
             (String::new(), None)
@@ -1680,4 +1701,237 @@ fn corrupted_evidence_collection_remains_deletable() {
     store.delete_collection(&name).unwrap();
     assert!(!state.path().join("evidence/broken").exists());
     assert!(store.list_collections().unwrap().is_empty());
+}
+
+#[test]
+fn rustdoc_json_preview_leaves_all_207_units_replayable() {
+    use std::fmt::Write;
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 1);
+    let mut markdown = String::from("# [Mutex](https://example.com/Mutex)\\<T\\>\n");
+    for index in 1..207 {
+        writeln!(
+            markdown,
+            "## [clear\\_poison{index}](https://example.com/{})\n\nText.\n",
+            "x".repeat(300)
+        )
+        .unwrap();
+    }
+    let record = store
+        .commit_snapshot(
+            &name,
+            local_snapshot(markdown.as_bytes(), &document(&markdown)),
+        )
+        .unwrap();
+    let receipt = ops::CaptureOutput::from(record).into_preview();
+    assert_eq!(receipt.unit_count, 207);
+    assert_eq!(receipt.units[1].heading_path, ["Mutex<T>", "clear_poison1"]);
+    assert_eq!(receipt.units[1].alignment_key, "h:mutex<t>/clear_poison1#0");
+    assert!(receipt.units.len() <= 50);
+    assert_eq!(receipt.units_omitted, Some(207 - receipt.units.len()));
+    assert!(serde_json::to_vec(&receipt).unwrap().len() < 25 * 1024);
+    let last = CitationHandle {
+        collection: name,
+        snapshot_id: receipt.snapshot_id,
+        locator: CitationLocator::Section(206),
+        slice: None,
+    };
+    let read = ops::read_evidence_citation(state.path(), &last, 0, None, true).unwrap();
+    assert_eq!(read.content, &markdown[markdown.rfind("## ").unwrap()..]);
+}
+
+#[tokio::test]
+async fn renamed_document_titles_and_renumbered_sections_align_in_document_order() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+    use std::fmt::Write;
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 2);
+    let save = |rfc, offset| {
+        let mut markdown = format!("# RFC {rfc}\n\n");
+        for index in (1..=12).rev() {
+            writeln!(
+                markdown,
+                "## [{}.](/section) Caching {index}\n\nVersion {rfc}.\n",
+                index + offset
+            )
+            .unwrap();
+        }
+        writeln!(markdown, "## Scope {rfc}\n\n### Details\n\nBody.").unwrap();
+        let record = store
+            .commit_snapshot(
+                &name,
+                local_snapshot(markdown.as_bytes(), &document(&markdown)),
+            )
+            .unwrap();
+        format!("{name}/{}", record.snapshot_id).parse().unwrap()
+    };
+    let target = DiffTarget::Pair {
+        left: save(7234, 0),
+        right: save(9111, 2),
+    };
+    let output = diff_evidence(state.path(), None, target, false, Some(64))
+        .await
+        .unwrap();
+    let DiffDetails::Snapshot {
+        changed_units,
+        added_units,
+        removed_units,
+        ..
+    } = output.details
+    else {
+        panic!("expected snapshot diff")
+    };
+    assert_eq!(changed_units.len(), 12);
+    for (index, unit) in changed_units.iter().enumerate() {
+        assert_eq!(unit.right.locator, format!("sec:{}", index + 1));
+    }
+    assert!(!changed_units[0].line_diff.is_empty());
+    for units in [added_units, removed_units] {
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].locator, "sec:0");
+        assert_eq!(units[2].heading, "Details");
+    }
+}
+
+#[test]
+fn snippet_snaps_partial_context_words_and_replays_exact_bytes() {
+    let passage = "préambule, green needle silver afternoon winds";
+    let first = passage.find("needle").unwrap();
+    let (snippet, range) = search::select_snippet_window(passage, &[(first, first + 6, 0)], 27);
+    assert_eq!(snippet, "needle silver");
+    let (start, end) = range.unwrap();
+    assert_eq!(&passage[start..end], snippet);
+}
+
+#[tokio::test]
+async fn archived_link_heading_citations_survive_reextraction() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+    use crate::fetch::ProjectionUnitStart;
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 1);
+    let md = "# Guide\n\n## [Rules](https://example.com)\n\nStable text.";
+    let mut archived = document(md);
+    archived.units_hint = ProjectionUnitsHint::OpenApi {
+        spans: vec![
+            ProjectionUnitStart {
+                byte_start: 0,
+                heading: "Guide".into(),
+                alignment_key: "h:guide#0".into(),
+            },
+            ProjectionUnitStart {
+                byte_start: md.find("##").unwrap(),
+                heading: "[Rules](https://example.com)".into(),
+                alignment_key: "h:guide/[rules](https:%2f%2fexample.com)#0".into(),
+            },
+        ],
+    };
+    let record = store
+        .commit_snapshot(&name, local_snapshot(md.as_bytes(), &archived))
+        .unwrap();
+    for suffix in ["", "@4..9"] {
+        let cite = format!("cite:{name}/{}#sec:1{suffix}", record.snapshot_id);
+        let result = diff_evidence(
+            state.path(),
+            None,
+            DiffTarget::Pair {
+                left: cite.parse().unwrap(),
+                right: cite.parse().unwrap(),
+            },
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let DiffDetails::Passage {
+            left_slice_sha256, ..
+        } = result.details
+        else {
+            panic!()
+        };
+        let text = if suffix.is_empty() {
+            &md[md.find("##").unwrap()..]
+        } else {
+            "Rules"
+        };
+        assert_eq!(left_slice_sha256, crate::fetch::sha256_hex(text.as_bytes()));
+    }
+}
+
+#[tokio::test]
+async fn secondary_alignment_respects_titles_hierarchy_and_duplicate_order() {
+    use super::diff::{diff_evidence, DiffDetails, DiffTarget};
+    for (a, b, ambiguous) in [
+        ("# Alpha\n\n## Beta", "# Beta\n\n## Alpha", false),
+        (
+            "## Installation\n\n### Details",
+            "## Security\n\n### Details",
+            false,
+        ),
+        (
+            "# Alpha\n\n## 2. Rules\n\n## 10. Rules",
+            "# Beta\n\n## 3. Rules\n\n## 11. Rules",
+            true,
+        ),
+    ] {
+        let state = StateDirectory::new();
+        let (store, name, _) = initialize(&state, 2);
+        let save = |md: &str| {
+            let record = store
+                .commit_snapshot(&name, local_snapshot(md.as_bytes(), &document(md)))
+                .unwrap();
+            format!("{name}/{}", record.snapshot_id).parse().unwrap()
+        };
+        let out = diff_evidence(
+            state.path(),
+            None,
+            DiffTarget::Pair {
+                left: save(a),
+                right: save(b),
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let DiffDetails::Snapshot {
+            changed_units,
+            unchanged_unit_count,
+            added_units,
+            removed_units,
+            ambiguous_units,
+        } = out.details
+        else {
+            panic!()
+        };
+        assert!(changed_units.is_empty() && unchanged_unit_count == 0);
+        assert_eq!(ambiguous_units.len(), usize::from(ambiguous));
+        if ambiguous {
+            for side in [&ambiguous_units[0].left, &ambiguous_units[0].right] {
+                assert_eq!(side[0].locator, "sec:1");
+                assert_eq!(side[1].locator, "sec:2");
+            }
+        } else {
+            assert_eq!((added_units.len(), removed_units.len()), (2, 2));
+        }
+    }
+}
+
+#[test]
+fn receipt_budget_includes_escaped_metadata() {
+    let state = StateDirectory::new();
+    let (store, name, _) = initialize(&state, 1);
+    let md = format!("# {}", "α".repeat(24000));
+    let record = store
+        .commit_snapshot(&name, local_snapshot(md.as_bytes(), &document(&md)))
+        .unwrap();
+    let mut output = ops::CaptureOutput::from(record);
+    output.provenance.title = Some(md.clone());
+    output.provenance.warning = Some("\0".repeat(45000));
+    let receipt = output.into_preview();
+    assert!(serde_json::to_vec(&receipt).unwrap().len() + 1 < 40960);
+    assert!(receipt.provenance.title.unwrap().ends_with("[omitted]"));
+    assert_eq!(
+        receipt.provenance.acquired_sha256,
+        crate::fetch::sha256_hex(md.as_bytes())
+    );
 }

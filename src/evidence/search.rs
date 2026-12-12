@@ -563,13 +563,33 @@ impl SnippetWindowSelector {
             }
         };
 
-        let raw = &passage[raw_start..raw_end];
+        // Snap inward only: never exceed the byte budget or cut a winning term.
+        let (_, length, first) = self.best;
+        let boundary = |index: usize| {
+            let separator = |c: char| c.is_whitespace() || c.is_ascii_punctuation();
+            passage.is_char_boundary(index)
+                && (passage[..index].chars().next_back().is_none_or(separator)
+                    || passage[index..].chars().next().is_none_or(separator))
+        };
+        let (start, end) = if length == usize::MAX {
+            (raw_start, raw_end)
+        } else {
+            let start = (raw_start..=first.min(raw_start + 16))
+                .find(|&i| boundary(i))
+                .unwrap_or(raw_start);
+            let end = ((first + length).max(raw_end.saturating_sub(16))..=raw_end)
+                .rev()
+                .find(|&i| boundary(i))
+                .unwrap_or(raw_end);
+            (start, end)
+        };
+        let raw = &passage[start..end];
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return (String::new(), None);
         }
         let leading_ws = raw.len() - raw.trim_start().len();
-        let slice_start = raw_start + leading_ws;
+        let slice_start = start + leading_ws;
         let slice_end = slice_start + trimmed.len();
         (trimmed.to_owned(), Some((slice_start, slice_end)))
     }

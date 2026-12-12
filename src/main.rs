@@ -1092,6 +1092,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
 
             let concurrency = concurrency.as_usize();
+            if !json && !jsonl && opts.extract.scope != pleb::extract::ExtractionScope::Full {
+                // Leave space for headers in a typical 40 KiB plain-text batch.
+                let share = (36 * 1024 / target_urls.len().max(1)).clamp(1, 16_000);
+                opts.extract.max_bytes.get_or_insert(share);
+            }
+            let (format, scope) = (opts.extract.format, opts.extract.scope);
             let batch_opts = BatchFetchOptions {
                 fetch: opts,
                 concurrency,
@@ -1149,6 +1155,32 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             if printed_any {
                                 println!();
                             }
+                            let mut body = format!(
+                                "> Status: {} | Strategy: {} | Bytes: {} | Cached: {}",
+                                s.status_code, s.strategy, s.content_bytes, s.cached
+                            );
+                            if let Some(offset) = s.next_offset {
+                                use std::fmt::Write as _;
+                                write!(body, " | Next-Offset: {offset}").unwrap();
+                            }
+                            if s.truncated {
+                                body.push_str(" | Truncated: true");
+                            }
+                            if let Some(cue) = pleb::extract::format_ui_gates_cue_with_details(
+                                &s.ui_gates,
+                                InDomRescue::for_document(
+                                    format,
+                                    scope,
+                                    !matches!(s.strategy.as_str(), "cef" | "cdp" | "cdp_attach"),
+                                ),
+                                Surface::CliFetch,
+                                !batch_is_authenticated,
+                            ) {
+                                body.push_str(" | ");
+                                body.push_str(&cue);
+                            }
+                            body.push_str("\n\n");
+                            body.push_str(s.content.as_deref().unwrap_or(""));
                             print!(
                                 "{}",
                                 format_page_section(
@@ -1156,7 +1188,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     total,
                                     s.title.as_deref(),
                                     &s.final_url,
-                                    s.content.as_deref().unwrap_or(""),
+                                    &body,
                                 )
                             );
                             printed_any = true;

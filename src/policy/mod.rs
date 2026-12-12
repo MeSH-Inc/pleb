@@ -175,6 +175,23 @@ pub struct StrategyPlan {
     pub allow_cronet_fallback: bool,
 }
 
+impl SiteCacheEntry {
+    /// Learned CEF hints yield to Markdown discovery. Explicit render policy
+    /// and site rules retain precedence in plan_strategy.
+    pub(crate) fn applies_to_source(
+        &self,
+        source: SourceMode,
+        accept_markdown: bool,
+        lookup: Option<&PageCacheLookup>,
+    ) -> bool {
+        let known_mirror = matches!(lookup,
+            Some(PageCacheLookup::Fresh(entry) | PageCacheLookup::Stale(entry))
+                if entry.strategy == "markdown_mirror"
+        );
+        self.strategy != "cef" || !(accept_markdown || (source == SourceMode::Auto && known_mirror))
+    }
+}
+
 pub fn plan_strategy(
     render_mode: RenderMode,
     rule: Option<&SiteRule>,

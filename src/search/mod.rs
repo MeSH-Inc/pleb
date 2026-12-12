@@ -611,8 +611,8 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
         (SearchMode::Auto, false, false) => [
             ConcreteProvider::Searxng,
             ConcreteProvider::Brave,
-            ConcreteProvider::Tavily,
             ConcreteProvider::Serper,
+            ConcreteProvider::Tavily,
             ConcreteProvider::Exa,
             ConcreteProvider::DuckDuckGo,
         ],
@@ -1151,6 +1151,11 @@ fn is_iso_date(s: &str) -> bool {
         && b[0..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[8..10].iter().all(u8::is_ascii_digit)
+        && providers::calendar_date(
+            s[..4].parse().unwrap(),
+            s[5..7].parse().unwrap(),
+            s[8..].parse().unwrap(),
+        )
 }
 
 fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
@@ -1612,4 +1617,27 @@ pub fn format_results(response: &SearchResponse) -> String {
         out.push('\n');
     }
     out.trim_end().to_string()
+}
+
+#[test]
+fn factual_auto_prefers_serper_but_semantic_and_extra_snippets_prefer_tavily() {
+    for (mode, extra_snippets, serper_first) in [
+        (SearchMode::Auto, false, true),
+        (SearchMode::Semantic, false, false),
+        (SearchMode::Auto, true, false),
+    ] {
+        let order = auto_candidate_order(
+            "Rust 1.94 release notes",
+            &SearchOptions {
+                mode,
+                extra_snippets,
+                ..Default::default()
+            },
+        );
+        let rank = |provider| order.iter().position(|p| *p == provider).unwrap();
+        assert_eq!(
+            rank(ConcreteProvider::Serper) < rank(ConcreteProvider::Tavily),
+            serper_first
+        );
+    }
 }

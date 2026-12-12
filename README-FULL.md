@@ -300,7 +300,7 @@ In `--render auto` mode (default):
    - `200` HTML with low prose volume redirected to an authentication path or containing a password form -> `Blocked` (`block_reason: "login_wall"`, exit code `2`); cookie consent gates classify as `Blocked` (`block_reason: "cookie_wall"`, exit code `2`).
    - `200` HTML with `< 300` prose bytes and a soft-404 title -> `HttpError` (`404`, exit code `3`).
    - Other `4xx`/`5xx` statuses -> `HttpError` (exit code `3`).
-3. Successful escalations are recorded in `site-cache.json` so subsequent requests to the same host avoid repeating failed probes.
+3. Automatic CEF escalations teach `site-cache.json` a hint for the same origin and first path segment. Explicit rendering, scrolling, selector waits, and reveal requests do not teach CEF hints. Markdown negotiation takes precedence over learned CEF hints.
 
 Use `--render cef` to force local Chromium rendering, `--render cdp` to force remote/local WebSocket CDP rendering, or `--render cronet` to force network-only transport. Pass `--prefer-cdp` (`PLEB_PREFER_CDP`) to escalate to CDP ahead of local CEF in `--render auto`.
 
@@ -441,7 +441,7 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 - **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--raw`.
 - **OpenAPI 3.x and Swagger 2.0 JSON** project into a compact operation index, individual method and path sections, and schema summaries in Markdown and text. Use `--focus` to find operations by name or `--section "GET /pets"` to read one operation.
 - **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Show the first 50 entries with up to 360 bytes per body in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
-- **YouTube watch pages**: Extracts title, channel, duration, description, and prioritized caption tracks directly from `ytInitialPlayerResponse` over Cronet without launching CEF.
+- YouTube watch pages provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. pleb warns when that happens.
 - **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Keeps compact [mm:ss] anchors at speaker changes and roughly once a minute. Removes metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
 - **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/encrypted PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
 
@@ -493,7 +493,7 @@ Staged files are written atomically to `<state_dir>/artifacts/<hash>-<name>.<ext
   - `--mode semantic`: `exa -> tavily -> brave -> serper -> searxng -> duckduckgo`
   - `--mode exact` (or lexical needle detected in `--mode auto`: quoted phrases, `::` scope operators, `E0382`-style error codes, `ERR_*`, `0x*` hex tokens, or path/namespace tokens): `searxng -> serper -> brave -> tavily -> exa -> duckduckgo`
   - `--mode auto` with `--extra-snippets`: `brave -> tavily -> exa -> serper -> searxng -> duckduckgo`
-  - `--mode auto` general query: `searxng -> brave -> tavily -> serper -> exa -> duckduckgo`
+  - `--mode auto` general query: `searxng -> brave -> serper -> tavily -> exa -> duckduckgo`
 - **`--provider federated`**: Queries configured healthy providers concurrently and merges rankings using deterministic Reciprocal Rank Fusion (`RRF`, `k = 60`).
 
 Provider health, monthly UTC request counts, error cooldowns, and Brave burst pacing (`1100ms` window, spilling to the next healthy provider in `auto` mode) are tracked in `<state_dir>/search-state.json` under an exclusive `search-state.lock`.
@@ -604,6 +604,8 @@ pleb evidence delete audit ev_0123456789abcdef
 - Reads, searches, diffs, lists, and deletes operate on local state. Explicit CLI capture or import can create a private collection. MCP capture requires an existing collection with a write grant.
 
 ### Citation Replay, Search, and Diff
+
+The CLI previews up to 50 passage units in capture and import JSON. Receipts stay below 40 KiB and mark shortened display metadata with `[omitted]`. `unit_count` includes every archived unit. When the preview is shortened, `units_omitted` gives the remaining count. The stored snapshot and citations remain complete.
 
 A handle has the form `'cite:<collection>/<snapshot_id>#<locator>[@start..end]'`. Single-quote handles in shell commands. Locators address the final UTF-8 Markdown bytes. Use `#doc` for the whole document, `#toc` for a PDF contents prefix, `#tail` for a separately indexed tail, `#sec:<n>` for a zero-based section, or `#page:<n>` for a one-based PDF page. A bare handle also addresses the whole document. Optional `@start..end` is a half-open byte range relative to the located passage. Both ends must fall on UTF-8 character boundaries. Read pagination via `--offset` and `--max-bytes` stays within that slice and reports `next_offset` when more text is available.
 
@@ -726,7 +728,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 - `--reveal` reveals hidden in-landmark panels: `tabs` (`[role="tabpanel"]`), `disclosures` (`[aria-expanded="false"]`), or `all`, up to 32 panels. Disclosures use `aria-controls` when present. Without it, a button can reveal one adjacent hidden or inert panel with at least 32 bytes of text in the same wrapper. Browser renders (`--render auto`, `cef`, `cdp`) click controls inside `<main>`/`[role="main"]` before capture, skip navigation, form, authentication and destructive labels, and stop cleanly on navigation. `--render cronet`, `--no-navigate` and `pleb extract` rescue only panels already in the DOM.
 - `--scroll` runs progressive downward viewport scrolls over CEF `v6-meta` or navigated CDP, with quiet-window waits and an early exit when the page stops growing.
 - `--no-navigate` takes a passive snapshot of an already-loaded loopback `ws://127.0.0.1|localhost|[::1]/.../devtools/page/<id>` tab. An optional positional URL asserts the expected origin. The result has `strategy: "cdp_attach"` and `status_code: 0`; the tab is never navigated or mutated, and `Fetch.enable`, `Page.navigate` and `site-cache.json` writes never happen.
-- `--no-cache` bypasses `<state_dir>/page-cache/`, the strictly anonymous RFC 9111 HTTP cache (`64 MiB` LRU with conditional `304` revalidation). The cache is never used for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, or `private`/`no-store` responses.
+- `--no-cache` bypasses `<state_dir>/page-cache/`, the strictly anonymous RFC 9111 HTTP cache (`64 MiB` LRU with conditional `304` revalidation). CLI and public MCP requests share decompressed public responses by URL and Accept class. A response with `Vary: Authorization` is eligible only for verified anonymous requests with no Authorization header. The cache is never used for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, or `private`/`no-store` responses.
+- Plain batch output includes status, strategy, byte count, cache status, truncation, UI gates, and any continuation offset. Clean and article batches default to 16,000 bytes per URL within a shared 36 KiB body budget. Use `--max-bytes` to override the budget. Full scope and JSON or JSONL output retain their own defaults.
+- For long fenced source files, `--focus` selects matching lines with up to 15 lines of context on each side. A query with no matches falls back to a prefix. Continue with `--offset` and omit `--focus`.
 - `--focus` uses `--max-bytes` or a `16,000`-byte budget. Multiple `--section` selectors return a deduplicated union in document order.
 - `--storage-state` runs in an isolated `AuthenticatedRuntime` with no access to `~/.pleb`, the daemon, CEF, `site-cache.json` or Web Bot Auth, and supports ephemeral HTTP or a disposable `--render cdp` browser context on `/devtools/browser` endpoints. `--cookie-domain` must not be a public suffix (offline Mozilla PSL; exact `localhost` with an explicit port is allowed for local tests). Authenticated `--stage`, `--stage-resources` and `--resources diagrams|all` write into `--output-dir`, never into `~/.pleb/artifacts/`.
 - `--concurrency` is further capped at `2` concurrent fetches per host. `--metadata-only` requires `--json` or `--jsonl`; `-o` writes only after success, atomically at `0o600` when `--storage-state` is active.
@@ -933,7 +937,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `page-cache/`, `page-cache.lock`, `page-cache.gen` | `0o700` / `0o600` | Yes | Strictly anonymous RFC 9111 HTTP pagination cache (`64 MiB` LRU cap, single-record `.plebcache` with SHA-256 integrity) |
 | `evidence/` | `0o700` / `0o600` | **Preserved** | Local evidence collections, source blobs, and citation projections |
 | `daemon.sock`, `daemon.lock`, `daemon.log` | private | Daemon stopped | Unified Unix-socket transport daemon IPC, lock, and logs |
-| `site-cache.json` | `0o600` | Yes | Learned per-host transport strategy cache |
+| `site-cache.json` | `0o600` | Yes | Learned transport strategies by origin and first path segment |
 | `search-state.json` | `0o600` | Yes | Search provider cooldowns, burst timestamps, and monthly request counts |
 | `credentials.enc`, `credentials.json` | `0o600` | **Preserved** | Encrypted Keychain-backed vault (`credentials.enc`) and file-backed credentials (`credentials.json`); `vault-key` Keychain item is also preserved |
 | `site-rules.json` | user-managed | **Preserved** | Optional local host-routing overlay merged over bundled `data/site-rules.json` |

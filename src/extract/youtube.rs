@@ -1,5 +1,6 @@
 use serde::Deserialize;
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 use super::resources::{ResourceDescriptor, ResourceKind, ResourceSalience};
@@ -21,6 +22,8 @@ struct PlayerResponse {
 
 #[derive(Debug, Deserialize)]
 struct VideoDetails {
+    #[serde(rename = "videoId")]
+    video_id: Option<String>,
     title: Option<String>,
     author: Option<String>,
     #[serde(rename = "lengthSeconds")]
@@ -47,6 +50,8 @@ struct CaptionTrack {
     base_url: Option<String>,
     #[serde(rename = "languageCode")]
     language_code: Option<String>,
+    #[serde(rename = "vssId")]
+    vss_id: Option<String>,
     kind: Option<String>,
     name: Option<CaptionName>,
 }
@@ -126,7 +131,27 @@ pub fn extract_youtube_watch(
         }
     }
 
-    let resources = extract_caption_resources(parsed.captions, page_url);
+    let chapters = watch_chapters(body, description.unwrap_or_default());
+    if !chapters.is_empty() {
+        let markdown = options.format == OutputFormat::Markdown;
+        out.push_str(if markdown {
+            "\n\n## Chapters\n\n| Time | Chapter |\n| --- | --- |"
+        } else {
+            "\n\nChapters"
+        });
+        for (seconds, label) in chapters {
+            let time = format_duration(seconds);
+            if markdown {
+                let (label, _) = super::data::escape_md_cell(&label, 512);
+                out.push_str(&format!("\n| {time} | {label} |"));
+            } else {
+                out.push_str(&format!("\n{time} {label}"));
+            }
+        }
+    }
+
+    let resources =
+        extract_caption_resources(parsed.captions, page_url, details.video_id.as_deref());
     Some(ExtractedDocument {
         title: Some(title),
         content: out.trim().to_string(),
@@ -135,9 +160,98 @@ pub fn extract_youtube_watch(
     })
 }
 
+fn timestamp(text: &str) -> Option<u64> {
+    let mut parts = text.split(':');
+    let first = parts.next()?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut seconds = first.parse::<u64>().ok()?;
+    let mut count = 1;
+    for part in parts {
+        count += 1;
+        let n = part.parse::<u64>().ok()?;
+        if count > 3 || part.len() != 2 || n >= 60 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        seconds = seconds.checked_mul(60)?.checked_add(n)?;
+    }
+    (count >= 2).then_some(seconds)
+}
+
+fn watch_chapters(body: &str, description: &str) -> BTreeMap<u64, String> {
+    let mut chapters = BTreeMap::new();
+    let mut markers = BTreeMap::new();
+    let data = assignment::<Value>(
+        body,
+        &[
+            "var ytInitialData =",
+            "var ytInitialData=",
+            "window[\"ytInitialData\"] =",
+            "window[\"ytInitialData\"]=",
+        ],
+    );
+    let mut stack: Vec<_> = data.iter().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(fields) => {
+                stack.extend(fields.values());
+                for (key, dest) in [
+                    ("chapterRenderer", &mut chapters),
+                    ("macroMarkersListItemRenderer", &mut markers),
+                ] {
+                    let Some(renderer) = fields.get(key) else {
+                        continue;
+                    };
+                    let Some(label) = renderer
+                        .pointer("/title/simpleText")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let time = if key == "chapterRenderer" {
+                        renderer
+                            .get("timeRangeStartMillis")
+                            .and_then(|ms| ms.as_u64().or_else(|| ms.as_str()?.parse().ok()))
+                            .map(|ms| ms / 1000)
+                    } else {
+                        renderer
+                            .pointer("/timeDescription/simpleText")
+                            .and_then(Value::as_str)
+                            .and_then(timestamp)
+                    };
+                    if let Some(seconds) = time {
+                        dest.entry(seconds).or_insert_with(|| label.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !chapters.is_empty() {
+        return chapters;
+    }
+    if !markers.is_empty() {
+        return markers;
+    }
+    for line in description.lines() {
+        if let Some((time, title)) = line.trim().split_once(char::is_whitespace) {
+            let title = title.trim_start_matches([' ', '-', '–', '—', '\t']);
+            if let Some(seconds) = timestamp(time).filter(|_| !title.is_empty()) {
+                chapters.entry(seconds).or_insert_with(|| title.to_owned());
+            }
+        }
+    }
+    chapters
+}
+
 fn extract_caption_resources(
     captions: Option<CaptionsWrapper>,
     page_url: &Url,
+    video_id: Option<&str>,
 ) -> Vec<ResourceDescriptor> {
     let mut tracks = captions
         .and_then(|c| c.tracklist)
@@ -156,7 +270,7 @@ fn extract_caption_resources(
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for track in tracks {
+    for (index, track) in tracks.into_iter().enumerate() {
         if out.len() >= 5 {
             break;
         }
@@ -178,10 +292,41 @@ fn extract_caption_resources(
             url.query_pairs_mut().append_pair("fmt", "vtt");
         }
         let url_str = url.to_string();
-        if !seen.insert(url_str.clone()) {
+        let lang = track.language_code.as_deref().unwrap_or("unknown");
+        let query_id = || {
+            [page_url, &url].into_iter().find_map(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "v")
+                    .map(|(_, value)| value)
+            })
+        };
+        let video_id = video_id
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(query_id)
+            .unwrap_or_else(|| page_url.path().into());
+        let kind = track.kind.as_deref().unwrap_or("manual");
+        let discriminator = track
+            .vss_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                track
+                    .name
+                    .as_ref()
+                    .and_then(|n| n.simple_text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| format!("index:{index}"), |name| format!("name:{name}"))
+            });
+        let mut identity = format!("youtube:{video_id}:caption:{lang}:{kind}:{discriminator}");
+        if seen.contains(&identity) && track.vss_id.as_deref().is_none_or(str::is_empty) {
+            identity.push_str(&format!(":index:{index}"));
+        }
+        let identifier = super::resources::resource_identifier(&identity);
+        if !seen.insert(identity) {
             continue;
         }
-        let lang = track.language_code.as_deref().unwrap_or("unknown");
         let label = match track
             .name
             .as_ref()
@@ -193,7 +338,7 @@ fn extract_caption_resources(
             None => format!("Captions ({lang})"),
         };
         out.push(ResourceDescriptor {
-            identifier: super::resources::resource_identifier(&url_str),
+            identifier,
             url: url_str,
             kind: ResourceKind::Transcript,
             salience: ResourceSalience::High,
@@ -213,45 +358,54 @@ fn parse_player_response(body: &str) -> Option<PlayerResponse> {
     if !body.contains("ytInitialPlayerResponse") {
         return None;
     }
-    let json_slice = MARKERS
-        .iter()
-        .find_map(|marker| extract_balanced_json_after(body, marker))?;
-    serde_json::from_str(json_slice).ok()
+    assignment(body, MARKERS)
 }
 
-fn extract_balanced_json_after<'a>(body: &'a str, marker: &str) -> Option<&'a str> {
-    let idx = body.find(marker)?;
-    let rest = &body[idx + marker.len()..];
-    let brace_offset = rest.find('{')?;
-    let slice = &rest[brace_offset..];
-
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, b) in slice.bytes().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
+// Split at unquoted assignment markers before decoding. Even malformed JSON
+// can consume at most the bytes up to the next candidate.
+fn assignment<T: serde::de::DeserializeOwned>(body: &str, markers: &[&str]) -> Option<T> {
+    let parse = |s: &str| {
+        let s = s.trim_start();
+        if !s.starts_with('{') {
+            return None;
         }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&slice[..=i]);
+        serde_json::Deserializer::from_str(s)
+            .into_iter::<T>()
+            .next()?
+            .ok()
+    };
+    let bytes = body.as_bytes();
+    let mut start = None;
+    let mut quote = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q || (q != b'`' && matches!(b, b'\r' | b'\n')) {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'' | b'`') {
+            quote = Some(b);
+        } else if matches!(b, b'v' | b'w') {
+            if let Some(marker) = markers
+                .iter()
+                .find(|m| bytes[i..].starts_with(m.as_bytes()))
+            {
+                if let Some(value) = start.and_then(|pos| parse(&body[pos..i])) {
+                    return Some(value);
                 }
+                i += marker.len();
+                start = Some(i);
+                continue;
             }
-            _ => {}
         }
+        i += 1;
     }
-    None
+    parse(&body[start?..])
 }
 
 fn format_duration(secs: u64) -> String {
@@ -289,9 +443,69 @@ mod tests {
     }
 
     #[test]
+    fn chapters_prefer_renderer_then_macro_then_description() {
+        let macro_data = r#"var ytInitialData = {"items":[{"macroMarkersListItemRenderer":{"title":{"simpleText":"Macro"},"timeDescription":{"simpleText":"1:02:03"}}}]}"#;
+        let desc = "00:00 Intro\n1:42 - End\n1:75 Invalid";
+        assert_eq!(
+            watch_chapters(macro_data, desc),
+            BTreeMap::from([(3723, "Macro".into())])
+        );
+        assert_eq!(
+            watch_chapters("", desc),
+            BTreeMap::from([(0, "Intro".into()), (102, "End".into())])
+        );
+        let html = r#"var ytInitialPlayerResponse = {"videoDetails":{"title":"Demo","shortDescription":"0:00 Fallback"}};
+        var ytInitialData = {"items":[{"chapterRenderer":{"title":{"simpleText":"Intro and Background"},"timeRangeStartMillis":0}},{"chapterRenderer":{"title":{"simpleText":"SQL | Sync"},"timeRangeStartMillis":63000}}]}"#;
+        let url = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
+        let doc = extract_youtube_watch(html, &url, &ExtractOptions::default()).unwrap();
+        assert!(doc.content.contains("## Chapters\n\n| Time | Chapter |"));
+        assert!(doc.content.contains("| 0:00 | Intro and Background |"));
+        assert!(doc.content.contains(r"| 1:03 | SQL \| Sync |"));
+        assert!(!doc.content.contains("| Fallback |"));
+    }
+
+    #[test]
+    fn caption_identity_survives_signature_rotation_and_distinguishes_tracks() {
+        let html = r#"var ytInitialPlayerResponse={"videoDetails":{"title":"Demo","videoId":"abc"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"/api/timedtext?ei=old&expire=1&signature=old","languageCode":"en","vssId":".en"}]}}}"#;
+        let url = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
+        let track = |input: &str| {
+            extract_youtube_watch(input, &url, &ExtractOptions::default())
+                .unwrap()
+                .resources
+                .remove(0)
+        };
+        let old = track(html);
+        let new = track(&html.replace("old", "new").replace("expire=1", "expire=2"));
+        assert_ne!(old.url, new.url);
+        assert_eq!(old.identifier, new.identifier);
+        assert_ne!(
+            old.identifier,
+            track(&html.replace(".en", ".en2")).identifier
+        );
+    }
+
+    #[test]
     fn ignores_non_youtube_pages() {
         assert!(!has_embedded_youtube_metadata(
             "<html><body><p>Hello world</p></body></html>"
         ));
     }
+}
+
+#[test]
+fn malformed_and_embedded_markers_and_named_tracks() {
+    let html = r#"var ytInitialPlayerResponse={"videoDetails":{"title":"Demo","videoId":"abc","shortDescription":"var ytInitialData = {}"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"baseUrl":"/a?sig=old","languageCode":"en","name":{"simpleText":"A"}},{"baseUrl":"/b?sig=old","languageCode":"en","name":{"simpleText":"B"}}]}}};
+ var ytInitialData = {bad}; var ytInitialData = {"chapterRenderer":{"title":{"simpleText":"First"},"timeRangeStartMillis":0}}"#;
+    let url = Url::parse("https://www.youtube.com/watch?v=abc").unwrap();
+    let doc = extract_youtube_watch(html, &url, &ExtractOptions::default()).unwrap();
+    assert!(doc.content.contains("| 0:00 | First |"));
+    assert_eq!(doc.resources.len(), 2);
+    assert_ne!(doc.resources[0].identifier, doc.resources[1].identifier);
+    let rotated = extract_youtube_watch(
+        &html.replace("old", "new"),
+        &url,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(doc.resources[1].identifier, rotated.resources[1].identifier);
 }

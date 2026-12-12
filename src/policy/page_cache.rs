@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
 use crate::fetch::{sha256_hex, ContentOutcome};
-use crate::policy::SourceMode;
 use crate::transport::HttpCacheEvidence;
 
 pub const PAGE_CACHE_DEFAULT_TTL_SECS: u64 = 300;
@@ -17,7 +16,7 @@ pub const PAGE_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const PAGE_CACHE_MAX_ENTRIES: usize = 256;
 
 const RECORD_MAGIC: &[u8; 8] = b"PLEBPGC1";
-const RECORD_SCHEMA_VERSION: u32 = 2;
+const RECORD_SCHEMA_VERSION: u32 = 3;
 const MAX_RECORD_HEADER_BYTES: usize = 64 * 1024;
 const TRAILER_SHA256_BYTES: usize = 32;
 const PAGE_CACHE_DIR_NAME: &str = "page-cache";
@@ -49,45 +48,30 @@ pub struct PageCacheStats {
     pub bytes: u64,
 }
 
+/// All cacheable requests are anonymous, and bodies are stored decoded.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptClass {
+    Html,
+    MarkdownNegotiate,
+    Raw,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PageCacheKey {
-    pub schema_version: u32,
-    pub request_url: String,
-    pub source_mode: &'static str,
-    pub apply_rewrites: bool,
-    pub accept_header: String,
-    pub accept_encoding: String,
-    pub user_agent: String,
-    pub public_only: bool,
+    schema_version: u32,
+    request_url: String,
+    accept: AcceptClass,
 }
 
 impl PageCacheKey {
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        request_url: &url::Url,
-        source_mode: SourceMode,
-        apply_rewrites: bool,
-        accept_header: impl Into<String>,
-        accept_encoding: impl Into<String>,
-        user_agent: impl Into<String>,
-        public_only: bool,
-    ) -> Self {
+    pub fn build(request_url: &url::Url, accept: AcceptClass) -> Self {
         let mut normalized = request_url.clone();
         normalized.set_fragment(None);
-        let source_str = match source_mode {
-            SourceMode::Auto => "auto",
-            SourceMode::Negotiate => "negotiate",
-            SourceMode::Literal => "none",
-        };
         Self {
             schema_version: RECORD_SCHEMA_VERSION,
             request_url: normalized.into(),
-            source_mode: source_str,
-            apply_rewrites,
-            accept_header: accept_header.into(),
-            accept_encoding: accept_encoding.into(),
-            user_agent: user_agent.into(),
-            public_only,
+            accept,
         }
     }
 
@@ -97,11 +81,65 @@ impl PageCacheKey {
     }
 }
 
+pub(crate) fn credential_query(url: &url::Url) -> bool {
+    let (mut sig, mut sas, mut signature, mut expires) = (false, false, false, false);
+    for (key, _) in url.query_pairs() {
+        match key.to_ascii_lowercase().as_str() {
+            "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "access_token"
+            | "auth_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "token" => return true,
+            "sig" => sig = true,
+            "se" | "sp" | "sv" => sas = true,
+            "signature" => signature = true,
+            "expires" | "expire" => expires = true,
+            _ => {}
+        }
+    }
+    sig && sas || signature && expires
+}
+
+fn cache_urls_safe(
+    request: &str,
+    final_url: &str,
+    base: Option<&str>,
+    redirects: &[String],
+) -> bool {
+    redirects.len() <= 64
+        && [request, final_url]
+            .into_iter()
+            .chain(base)
+            .chain(redirects.iter().map(String::as_str))
+            .all(|raw| {
+                url::Url::parse(raw).is_ok_and(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && !credential_query(&u)
+                })
+            })
+}
+
 /// HTML navigation captured before substituting a Markdown mirror.
 pub type CachedNavigationLinks = Vec<(String, Option<String>)>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PageCacheRecordHeader {
+    #[serde(default)]
+    verified_public_egress: bool,
+    #[serde(default)]
+    markdown_discovery_checked: bool,
+    #[serde(default)]
+    redirect_urls: Vec<String>,
+    #[serde(default)]
+    had_redirects: bool,
     schema_version: u32,
     revision: u64,
     key_hex: String,
@@ -137,6 +175,10 @@ struct PageCacheRecordHeader {
 
 #[derive(Debug, Clone)]
 pub struct CachedPageEntry {
+    pub verified_public_egress: bool,
+    pub markdown_discovery_checked: bool,
+    pub redirect_urls: Vec<String>,
+    pub had_redirects: bool,
     pub revision: u64,
     pub request_url: String,
     pub final_url: String,
@@ -158,6 +200,12 @@ pub struct CachedPageEntry {
 }
 
 impl CachedPageEntry {
+    pub(crate) fn replay_allowed(&self, public_only: bool, robots: bool) -> bool {
+        (!public_only || self.verified_public_egress)
+            && (!robots
+                || !(self.had_redirects || self.request_url != self.final_url)
+                || !self.redirect_urls.is_empty())
+    }
     pub fn representation_url(&self) -> &str {
         self.extract_base_url
             .as_deref()
@@ -403,10 +451,9 @@ fn is_tchar(b: u8) -> bool {
         )
 }
 
-/// Only `Accept` and `Accept-Encoding` are keyed in `PageCacheKey`.
-/// Any other `Vary` field (including `*`, `Cookie`, `Authorization`, `User-Agent`, `Origin`)
-/// skips caching cleanly.
-fn is_vary_supported(vary_headers: &[String]) -> bool {
+/// Anonymous requests share an absent Authorization value. Missing transport
+/// evidence (including older daemon replies) must never count as proof.
+fn is_vary_supported(vary_headers: &[String], anonymous: bool) -> bool {
     for raw in vary_headers {
         for token in raw.split(',') {
             let trimmed = token.trim();
@@ -415,6 +462,7 @@ fn is_vary_supported(vary_headers: &[String]) -> bool {
             }
             if !trimmed.eq_ignore_ascii_case("accept")
                 && !trimmed.eq_ignore_ascii_case("accept-encoding")
+                && !(anonymous && trimmed.eq_ignore_ascii_case("authorization"))
             {
                 return false;
             }
@@ -478,7 +526,7 @@ pub fn classify_single_hop_refusal(evidence: &HttpCacheEvidence) -> Option<Publi
         Some(PublicCaptureRefusal::IncompleteHeaders)
     } else if evidence.had_set_cookie_any_hop {
         Some(PublicCaptureRefusal::SetCookie)
-    } else if !is_vary_supported(&evidence.vary) {
+    } else if !is_vary_supported(&evidence.vary, evidence.anonymous_cache_request) {
         Some(PublicCaptureRefusal::UnsupportedVary)
     } else {
         evaluate_cache_control(&evidence.cache_control).refusal
@@ -620,38 +668,49 @@ impl PageCache {
     /// Look up a cached entry by `key_hex` alongside its atomic generation snapshot.
     /// Performs zero writes when neither `page-cache/` nor `page-cache.gen` exists.
     pub fn lookup_with_generation(&self, key_hex: &str, now_unix: u64) -> (PageCacheLookup, u64) {
+        let (lookup, generation, _) = self.lookup_for_acquisition(key_hex, now_unix);
+        (lookup, generation)
+    }
+
+    // Even an expired record without validators has a revision for conditional replacement.
+    pub(crate) fn lookup_for_acquisition(
+        &self,
+        key_hex: &str,
+        now_unix: u64,
+    ) -> (PageCacheLookup, u64, Option<u64>) {
         if !is_valid_key_hex(key_hex) {
-            return (PageCacheLookup::Miss, self.current_generation());
+            return (PageCacheLookup::Miss, self.current_generation(), None);
         }
         let cache_dir = self.cache_dir();
         let gen_path = self.gen_path();
         if !cache_dir.exists() && !gen_path.exists() {
-            return (PageCacheLookup::Miss, 0);
+            return (PageCacheLookup::Miss, 0, None);
         }
 
         let _lock = match acquire_private_lock(&self.lock_path()) {
             Ok(guard) => guard,
-            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path)),
+            Err(_) => return (PageCacheLookup::Miss, read_generation_file(&gen_path), None),
         };
         let gen = read_generation_file(&gen_path);
         let filename = Self::entry_filename(key_hex);
         let (entry, verified_file) =
             match read_verified_record_anchored(&cache_dir, &filename, key_hex, true) {
                 Ok(Some((entry, file))) => (entry, file),
-                Ok(None) => return (PageCacheLookup::Miss, gen),
+                Ok(None) => return (PageCacheLookup::Miss, gen, None),
                 Err(_) => {
                     let _ = unlink_entry_anchored(&cache_dir, &filename);
-                    return (PageCacheLookup::Miss, gen);
+                    return (PageCacheLookup::Miss, gen, None);
                 }
             };
 
+        let revision = Some(entry.revision);
         if now_unix < entry.expires_at_unix {
             touch_verified_file_mtime(&verified_file);
-            (PageCacheLookup::Fresh(entry), gen)
+            (PageCacheLookup::Fresh(entry), gen, revision)
         } else if entry.etag.is_some() || entry.last_modified.is_some() {
-            (PageCacheLookup::Stale(entry), gen)
+            (PageCacheLookup::Stale(entry), gen, revision)
         } else {
-            (PageCacheLookup::Miss, gen)
+            (PageCacheLookup::Miss, gen, revision)
         }
     }
 
@@ -751,7 +810,15 @@ impl PageCache {
         now_unix: u64,
         body_sha256: Option<&str>,
     ) -> Result<bool> {
-        if !is_valid_key_hex(key_hex) || input.status_code != 200 {
+        if !is_valid_key_hex(key_hex)
+            || input.status_code != 200
+            || !cache_urls_safe(
+                &input.request_url,
+                &input.final_url,
+                input.extract_base_url.as_deref(),
+                &evidence.redirect_urls,
+            )
+        {
             return Ok(false);
         }
         let Some(expires_at_unix) = evaluate_admission_expiry(
@@ -769,6 +836,11 @@ impl PageCache {
         let header = PageCacheRecordHeader {
             schema_version: RECORD_SCHEMA_VERSION,
             revision: next_record_revision(),
+            verified_public_egress: evidence.verified_public_egress,
+            markdown_discovery_checked: evidence.markdown_discovery_checked,
+            redirect_urls: evidence.redirect_urls.clone(),
+            had_redirects: !evidence.redirect_urls.is_empty()
+                || input.request_url != input.final_url,
             key_hex: key_hex.to_string(),
             request_url: input.request_url.clone(),
             final_url: input.final_url.clone(),
@@ -811,6 +883,11 @@ impl PageCache {
             if current.revision != expected_rev {
                 return Ok(false);
             }
+        } else if body_sha256.is_some()
+            && read_verified_record_anchored(&dir, &filename, key_hex, false)?.is_some()
+        {
+            // Acquisition observed a miss. A concurrent insert wins.
+            return Ok(false);
         }
         reserve_lru_budget_anchored(
             &dir,
@@ -909,6 +986,11 @@ impl PageCache {
         let new_revision = next_record_revision();
         let refreshed = CachedPageEntry {
             revision: new_revision,
+            verified_public_egress: stale.verified_public_egress
+                && evidence_304.verified_public_egress,
+            markdown_discovery_checked: stale.markdown_discovery_checked,
+            redirect_urls: stale.redirect_urls.clone(),
+            had_redirects: stale.had_redirects,
             request_url: stale.request_url.clone(),
             final_url: stale.final_url.clone(),
             extract_base_url: stale.extract_base_url.clone(),
@@ -931,6 +1013,10 @@ impl PageCache {
         let header = PageCacheRecordHeader {
             schema_version: RECORD_SCHEMA_VERSION,
             revision: new_revision,
+            verified_public_egress: refreshed.verified_public_egress,
+            markdown_discovery_checked: refreshed.markdown_discovery_checked,
+            redirect_urls: refreshed.redirect_urls.clone(),
+            had_redirects: refreshed.had_redirects,
             key_hex: key_hex.to_string(),
             request_url: refreshed.request_url.clone(),
             final_url: refreshed.final_url.clone(),
@@ -1045,8 +1131,10 @@ fn merge_304_evidence(
         had_set_cookie_any_hop: false,
         disqualified_any_hop: false,
         first_refusal: None,
+        anonymous_cache_request: evidence_304.anonymous_cache_request,
         transport_used_cookies: false,
         cache_evidence_complete: true,
+        ..Default::default()
     }
 }
 
@@ -1229,6 +1317,14 @@ fn read_verified_record_anchored(
     }
 
     let header: PageCacheRecordHeader = serde_json::from_slice(&payload[header_start..body_start])?;
+    if !cache_urls_safe(
+        &header.request_url,
+        &header.final_url,
+        header.extract_base_url.as_deref(),
+        &header.redirect_urls,
+    ) {
+        return Ok(None);
+    }
     if header.schema_version != RECORD_SCHEMA_VERSION || header.key_hex != expected_key_hex {
         anyhow::bail!("page cache record schema or key mismatch");
     }
@@ -1243,6 +1339,10 @@ fn read_verified_record_anchored(
     Ok(Some((
         CachedPageEntry {
             revision: header.revision,
+            verified_public_egress: header.verified_public_egress,
+            markdown_discovery_checked: header.markdown_discovery_checked,
+            redirect_urls: header.redirect_urls,
+            had_redirects: header.had_redirects,
             request_url: header.request_url,
             final_url: header.final_url,
             extract_base_url: header.extract_base_url,
@@ -1576,6 +1676,45 @@ mod tests {
     }
 
     #[test]
+    fn vary_authorization_requires_proven_anonymous_cache_request() {
+        let mut ev = HttpCacheEvidence {
+            cache_evidence_complete: true,
+            vary: vec!["Authorization, Accept-Encoding".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_hop_evidence_refusal(&ev),
+            Some(PublicCaptureRefusal::UnsupportedVary)
+        );
+        ev.anonymous_cache_request = true;
+        assert_eq!(classify_hop_evidence_refusal(&ev), None);
+        ev.record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
+        assert_eq!(
+            classify_hop_evidence_refusal(&ev),
+            Some(PublicCaptureRefusal::AuthenticatedRequest)
+        );
+    }
+
+    #[test]
+    fn page_key_is_fragment_independent_and_representation_specific() {
+        let key = |path: &str, class| {
+            PageCacheKey::build(&url::Url::parse(path).unwrap(), class).key_hex()
+        };
+        let url = "https://example.com/doc";
+        let html = key(url, AcceptClass::Html);
+        assert_eq!(
+            html,
+            key("https://example.com/doc#heading", AcceptClass::Html)
+        );
+        assert_ne!(html, key(url, AcceptClass::MarkdownNegotiate));
+        assert_ne!(html, key(url, AcceptClass::Raw));
+        assert_ne!(
+            key(url, AcceptClass::MarkdownNegotiate),
+            key(url, AcceptClass::Raw)
+        );
+    }
+
+    #[test]
     fn refusal_order_and_daemon_v6_compatibility() {
         use PublicCaptureRefusal::{
             AuthenticatedRequest, IncompleteHeaders, NoStore, SetCookie, TransportUsedCookies,
@@ -1813,4 +1952,118 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn signed_urls_are_excluded_in_every_cache_position() {
+    let plain = "https://example.org/a";
+    for query in [
+        "X-Amz-Signature=x",
+        "x-amz-credential=x",
+        "x-amz-security-token=x",
+        "X-Goog-Signature=x",
+        "x-goog-credential=x",
+        "sig=x&se=y",
+        "sp=y&sig=x",
+        "sig=x&sv=y",
+        "access_token=x",
+        "auth_token=x",
+        "id_token=x",
+        "api_key=x",
+        "apikey=x",
+        "%74oken=x",
+        "signature=x&expires=y",
+        "expire=y&signature=x",
+    ] {
+        let signed = format!("{plain}?{query}");
+        assert!(!cache_urls_safe(&signed, plain, None, &[]));
+        assert!(!cache_urls_safe(plain, &signed, None, &[]));
+        assert!(!cache_urls_safe(plain, plain, Some(&signed), &[]));
+        assert!(!cache_urls_safe(plain, plain, None, &[signed]));
+    }
+    assert!(cache_urls_safe(
+        plain,
+        "https://example.org/?expires=y&sig=x",
+        None,
+        &[]
+    ));
+}
+
+#[test]
+fn mirror_cas_and_public_provenance_survive_revalidation() {
+    let state = crate::evidence::tests::StateDirectory::new();
+    let cache = PageCache::new(state.path().to_owned());
+    let url = "https://example.org/page.md";
+    let key = PageCacheKey::build(
+        &url::Url::parse(url).unwrap(),
+        AcceptClass::MarkdownNegotiate,
+    )
+    .key_hex();
+    let input = || PageCacheStoreInput {
+        request_url: url.into(),
+        final_url: url.into(),
+        extract_base_url: None,
+        navigational_links: None,
+        status_code: 200,
+        content_type: Some("text/markdown".into()),
+        strategy: "markdown_negotiated".into(),
+        content_outcome: ContentOutcome::Complete,
+        body: b"# Cached",
+    };
+    let evidence = HttpCacheEvidence {
+        cache_evidence_complete: true,
+        verified_public_egress: true,
+        etag: Some("v1".into()),
+        cache_control: vec!["max-age=1".into()],
+        redirect_urls: vec!["https://example.org/via".into(), url.into()],
+        ..Default::default()
+    };
+    let (_, generation, miss) = cache.lookup_for_acquisition(&key, 100);
+    let commit = |rev: Option<u64>, ev: &HttpCacheEvidence| {
+        cache.commit_or_evict(
+            generation,
+            &key,
+            rev.map(|r| (key.as_str(), r)),
+            input(),
+            ev,
+            100,
+            &sha256_hex(input().body),
+        )
+    };
+    commit(miss, &evidence);
+    let (PageCacheLookup::Stale(mut old), _, stale) = cache.lookup_for_acquisition(&key, 102)
+    else {
+        panic!()
+    };
+    assert!(old.replay_allowed(true, true));
+    commit(miss, &evidence);
+    let newer = cache
+        .refresh_on_304(
+            generation,
+            &key,
+            &old,
+            &HttpCacheEvidence {
+                verified_public_egress: false,
+                ..evidence.clone()
+            },
+            102,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!newer.replay_allowed(true, false));
+    assert_eq!(newer.redirect_urls, old.redirect_urls);
+    old.redirect_urls.clear();
+    assert!(!old.replay_allowed(false, true));
+    commit(stale, &evidence);
+    let disallowed = HttpCacheEvidence {
+        had_set_cookie_any_hop: true,
+        ..evidence
+    };
+    commit(stale, &disallowed);
+    assert_eq!(
+        cache.lookup_for_acquisition(&key, 102).2,
+        Some(newer.revision)
+    );
+    commit(Some(newer.revision), &disallowed);
+    assert!(matches!(cache.lookup(&key, 102), PageCacheLookup::Miss));
 }

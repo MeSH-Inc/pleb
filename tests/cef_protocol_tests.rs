@@ -196,16 +196,74 @@ for raw in sys.stdin:
         .unwrap_err();
     assert!(matches!(err_404, FetchError::HttpError { status: 404, .. }));
     assert_eq!(err_404.exit_code(), 3);
-    // 404 error must not overwrite "cef" with "cef_timeout", nor record a fresh host.
-    assert_eq!(
-        ctx.site_cache.get("mock.example").map(|e| e.strategy),
-        Some("cef".to_string())
-    );
+    // Explicit renders, even successful ones, must not train auto routing.
+    let key = pleb::policy::SiteCache::key(&url::Url::parse("https://mock.example/short").unwrap());
+    assert!(ctx.site_cache.get(&key).is_none());
     let err_404_fresh = fetch_document(&ctx, "https://missing-only.example/missing", &cef_opts)
         .await
         .unwrap_err();
     assert_eq!(err_404_fresh.exit_code(), 3);
-    assert!(ctx.site_cache.get("missing-only.example").is_none());
+    let missing = url::Url::parse("https://missing-only.example/missing").unwrap();
+    assert!(ctx
+        .site_cache
+        .get(&pleb::policy::SiteCache::key(&missing))
+        .is_none());
+
+    // Even a pre-existing browser hint must yield to explicit negotiation
+    // and to a previously learned clean Markdown mirror.
+    use pleb::policy::page_cache::{now_unix_secs, AcceptClass, PageCacheKey, PageCacheStoreInput};
+    for (source, class, strategy) in [
+        (
+            pleb::policy::SourceMode::Negotiate,
+            AcceptClass::MarkdownNegotiate,
+            "markdown_negotiated",
+        ),
+        (
+            pleb::policy::SourceMode::Auto,
+            AcceptClass::Html,
+            "markdown_mirror",
+        ),
+    ] {
+        let docs = url::Url::parse("https://mock.example/docs/reference").unwrap();
+        ctx.site_cache
+            .record(&pleb::policy::SiteCache::key(&docs), "cef", 10);
+        assert!(ctx
+            .page_cache
+            .store(
+                ctx.page_cache.current_generation(),
+                None,
+                &PageCacheKey::build(&docs, class).key_hex(),
+                &PageCacheStoreInput {
+                    request_url: docs.to_string(),
+                    final_url: docs.to_string(),
+                    extract_base_url: (strategy == "markdown_mirror").then(|| format!("{docs}.md")),
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/markdown".into()),
+                    strategy: strategy.into(),
+                    content_outcome: pleb::fetch::ContentOutcome::Complete,
+                    body: b"# Reference\n\nPublic Markdown documentation.",
+                },
+                &pleb::transport::HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    ..Default::default()
+                },
+                now_unix_secs()
+            )
+            .unwrap());
+        let response = fetch_document(
+            &ctx,
+            docs.as_str(),
+            &FetchOptions {
+                source,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(response.cached);
+        assert_eq!(response.strategy, strategy);
+    }
 
     let logged = fs::read_to_string(&log_file).unwrap();
     assert!(logged.contains(&format!("--cache-dir={}", custom_cache.display())));
