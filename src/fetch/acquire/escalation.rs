@@ -1,0 +1,712 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::context::RuntimeContext;
+use crate::extract;
+use crate::fetch::{AcquiredPage, ContentOutcome, FetchError};
+use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_typed};
+use crate::policy::{BlockReason, EscalationBackend, ResponseClassification};
+use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
+use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
+use crate::transport::{
+    transport_error_kind, DiagnosticHeaders, PublicCaptureDisallowedError, ResponseTooLargeError,
+    TransportErrorKind, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES,
+};
+
+pub(super) enum RendererEscalation {
+    Completed(Box<std::result::Result<AcquiredPage, FetchError>>),
+    Unavailable(FetchError),
+    RenderFailed(FetchError),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_network_error_browser_escalation(
+    ctx: &RuntimeContext,
+    escalation: EscalationBackend,
+    cdp_renderer: Option<&CdpRenderer>,
+    site_key: &str,
+    start: Instant,
+    url: &str,
+    wait_for_selector: Option<&str>,
+    capture_axtree: bool,
+) -> Option<std::result::Result<AcquiredPage, FetchError>> {
+    let (backend, outcome) = match escalation {
+        EscalationBackend::Cef => (
+            "CEF",
+            try_cef_escalation(ctx, site_key, start, url, wait_for_selector, None).await,
+        ),
+        EscalationBackend::Cdp => {
+            let cdp = cdp_renderer?;
+            (
+                "CDP",
+                try_cdp_escalation(
+                    ctx,
+                    cdp,
+                    site_key,
+                    start,
+                    url,
+                    wait_for_selector,
+                    capture_axtree,
+                )
+                .await,
+            )
+        }
+        EscalationBackend::None => return None,
+    };
+    match outcome {
+        RendererEscalation::Completed(res) => Some(*res),
+        RendererEscalation::RenderFailed(err)
+            if matches!(
+                err,
+                FetchError::Challenge { .. } | FetchError::HttpError { .. }
+            ) =>
+        {
+            Some(Err(err))
+        }
+        RendererEscalation::Unavailable(err) | RendererEscalation::RenderFailed(err) => {
+            crate::log::warn!("network error and {} escalation failed: {}", backend, err);
+            None
+        }
+    }
+}
+
+pub(super) async fn try_cef_escalation(
+    ctx: &RuntimeContext,
+    site_key: &str,
+    start: Instant,
+    url: &str,
+    wait_for_selector: Option<&str>,
+    required_for: Option<&str>,
+) -> RendererEscalation {
+    match render_cef_checked(
+        &ctx.cef,
+        url,
+        wait_for_selector,
+        crate::extract::RevealPolicy::None,
+        0,
+        ctx.config.cef_timeout,
+    )
+    .await
+    {
+        Ok(cef_res) => {
+            let result = classify_cef_result(ctx, url, start, cef_res, true);
+            if wait_for_selector.is_none()
+                && result
+                    .as_ref()
+                    .is_ok_and(|page| page.content_outcome == ContentOutcome::Complete)
+            {
+                ctx.site_cache.record_cef(
+                    site_key,
+                    start.elapsed().as_millis() as u64,
+                    required_for,
+                );
+            }
+            RendererEscalation::Completed(Box::new(result))
+        }
+        Err(err @ FetchError::CefUnavailable(_)) => RendererEscalation::Unavailable(err),
+        Err(err) => RendererEscalation::RenderFailed(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_cdp_escalation(
+    ctx: &RuntimeContext,
+    cdp: &CdpRenderer,
+    site_key: &str,
+    start: Instant,
+    url: &str,
+    wait_for_selector: Option<&str>,
+    capture_axtree: bool,
+) -> RendererEscalation {
+    match acquire_via_cdp(
+        ctx,
+        cdp,
+        site_key,
+        url,
+        wait_for_selector,
+        capture_axtree,
+        crate::extract::RevealPolicy::None,
+        0,
+        start,
+        true,
+    )
+    .await
+    {
+        Ok(page) => RendererEscalation::Completed(Box::new(Ok(page))),
+        Err(err @ FetchError::CdpUnavailable(_)) => RendererEscalation::Unavailable(err),
+        Err(err) => {
+            if matches!(err, FetchError::Timeout { .. }) {
+                ctx.site_cache
+                    .record(site_key, "cdp_timeout", start.elapsed().as_millis() as u64);
+            }
+            RendererEscalation::RenderFailed(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn acquire_via_cdp(
+    ctx: &RuntimeContext,
+    cdp: &CdpRenderer,
+    site_key: &str,
+    url: &str,
+    wait_for_selector: Option<&str>,
+    capture_axtree: bool,
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    start: Instant,
+    escalated: bool,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    let max_bytes = ctx
+        .config
+        .max_response_bytes
+        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+    let auth_seed = if let Some(session) = ctx.auth_session() {
+        let parsed = url::Url::parse(url).map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let jar = session
+            .jar
+            .lock()
+            .map_err(|_| FetchError::Transport(anyhow::anyhow!("cookie jar lock poisoned")))?;
+        let authorized_origin = jar
+            .pin()
+            .validate_target_url(&parsed)
+            .map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let now = crate::auth::storage_state::now_unix_secs();
+        jar.ensure_usable_for_cdp(&authorized_origin, now)
+            .map_err(|e| FetchError::InvalidUrl(e.to_string()))?;
+        let local_storage = jar
+            .local_storage_for(&authorized_origin)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.name.clone(),
+                            crate::auth::SecretString::new(e.value.as_str()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Arc::new(crate::transport::cdp::CdpAuthSeed {
+            pin: jar.pin().clone(),
+            cookies: jar.cdp_cookies_for_origin(&authorized_origin, now),
+            authorized_origin,
+            local_storage,
+        }))
+    } else {
+        None
+    };
+    let allow_local_targets = auth_seed
+        .as_deref()
+        .is_some_and(|seed| seed.pin.is_localhost());
+    let opts = CdpRenderOptions {
+        wait_for_selector: wait_for_selector.map(|s| s.to_string()),
+        capture_axtree,
+        max_response_bytes: max_bytes,
+        allow_local_targets,
+        reveal,
+        scroll_steps,
+        auth_seed,
+    };
+    let res = cdp
+        .render(url, &opts, ctx.config.cdp_timeout)
+        .await
+        .map_err(|err| map_cdp_error(url, err, max_bytes))?;
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
+        return Err(challenge_error_from_cdp(res, block_reason, reason));
+    }
+    classify_cdp_result(ctx, site_key, url, start, res, escalated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_rendered_result(
+    ctx: &RuntimeContext,
+    site_key: Option<&str>,
+    requested_url: &str,
+    start: Instant,
+    strategy: &'static str,
+    final_url: String,
+    status_code: u16,
+    html: String,
+    content_type: Option<String>,
+    axtree_text: Option<String>,
+    imperative_tools: Vec<crate::extract::WebMcpToolDescriptor>,
+    capture_meta: crate::transport::BrowserCaptureMetadata,
+    escalated: bool,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    if status_code == 0 {
+        return Err(FetchError::Transport(anyhow::anyhow!(
+            "{} render did not capture an HTTP status code for {final_url}",
+            strategy.to_ascii_uppercase()
+        )));
+    }
+
+    let mut parsed_html = None;
+    let empty_headers = DiagnosticHeaders::default();
+    match classify_rendered_html(
+        status_code,
+        Some(requested_url),
+        &final_url,
+        &html,
+        &mut parsed_html,
+    ) {
+        ResponseClassification::Ok => {
+            let timing_ms = start.elapsed().as_millis() as u64;
+            if let Some(key) = site_key.filter(|_| escalated) {
+                ctx.site_cache.record(key, strategy, timing_ms);
+            }
+            Ok(AcquiredPage {
+                cache_evidence: None,
+                body: html.into_bytes(),
+                acquired_sha256: None,
+                final_url,
+                extract_base_url: None,
+                status_code,
+                content_type,
+                strategy: strategy.to_string(),
+                content_outcome: ContentOutcome::Complete,
+                escalated,
+                cached: false,
+                warning: None,
+                parsed: parsed_html,
+                axtree_text,
+                imperative_tools,
+                capture_meta,
+                pending_pdf_cache: None,
+                mirror_metadata: None,
+        navigational_links: Vec::new(),
+            })
+        }
+        ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
+            cache_evidence: None,
+            body: html.into_bytes(),
+            acquired_sha256: None,
+            final_url,
+            extract_base_url: None,
+            status_code,
+            content_type,
+            strategy: strategy.to_string(),
+            content_outcome: ContentOutcome::IncompleteShell,
+            escalated,
+            cached: false,
+            warning: Some(format!(
+                "JavaScript shell remained unhydrated after {} render ({reason}); returning partial rendered HTML",
+                strategy.to_ascii_uppercase()
+            )),
+            parsed: parsed_html,
+            axtree_text,
+            imperative_tools,
+            capture_meta,
+            pending_pdf_cache: None,
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
+        }),
+        ResponseClassification::Blocked { status, reason } => Err(FetchError::Blocked {
+            url: final_url,
+            status,
+            reason,
+            detail: format_block_detail(
+                &format!(
+                    "site blocked the request after {} render",
+                    strategy.to_ascii_uppercase()
+                ),
+                &empty_headers,
+            ),
+        }),
+        ResponseClassification::RateLimited {
+            status,
+            retry_after_secs,
+        } => Err(FetchError::Blocked {
+            url: final_url,
+            status,
+            reason: BlockReason::RateLimited,
+            detail: format_block_detail(
+                &match retry_after_secs {
+                    Some(secs) => format!(
+                        "rate limited after {} render (Retry-After: {secs}s)",
+                        strategy.to_ascii_uppercase()
+                    ),
+                    None => format!("rate limited after {} render", strategy.to_ascii_uppercase()),
+                },
+                &empty_headers,
+            ),
+        }),
+        ResponseClassification::Challenge {
+            status,
+            block_reason,
+            reason,
+        } => Err(FetchError::Challenge {
+            url: final_url,
+            status,
+            block_reason,
+            reason,
+        }),
+        ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
+            url: final_url,
+            status,
+        }),
+    }
+}
+
+pub(super) fn format_block_detail(base: &str, diagnostics: &DiagnosticHeaders) -> String {
+    let mut detail = base.to_string();
+    if let Some(summary) = diagnostics.summary() {
+        detail.push_str(&format!(" [{summary}]"));
+    }
+    if !cfg!(feature = "cronet") {
+        detail.push_str(
+            "; built without Cronet Chrome TLS (rebuild with --features cronet for Chrome TLS/HTTP2/QUIC)",
+        );
+    }
+    detail
+}
+
+pub(in crate::fetch) fn classify_cdp_attach_result(
+    expected_origin: Option<&str>,
+    res: CdpRenderResult,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
+        return Err(FetchError::Challenge {
+            url: res.final_url,
+            status: 0,
+            block_reason,
+            reason,
+        });
+    }
+    let content_type = res
+        .content_type
+        .filter(|c| extract::is_html_content_type(Some(c)))
+        .or_else(|| Some("text/html".to_string()));
+    let mut parsed_html = None;
+    let empty_headers = DiagnosticHeaders::default();
+    match classify_rendered_html(
+        200,
+        expected_origin,
+        &res.final_url,
+        &res.html,
+        &mut parsed_html,
+    ) {
+        ResponseClassification::Ok => Ok(AcquiredPage {
+            cache_evidence: None,
+            body: res.html.into_bytes(),
+            acquired_sha256: None,
+            final_url: res.final_url,
+            extract_base_url: None,
+            status_code: 0,
+            content_type,
+            strategy: "cdp_attach".to_string(),
+            content_outcome: ContentOutcome::Complete,
+            escalated: false,
+            cached: false,
+            warning: None,
+            parsed: parsed_html,
+            axtree_text: res.axtree_text,
+            imperative_tools: res.imperative_tools,
+            capture_meta: Default::default(),
+            pending_pdf_cache: None,
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
+        }),
+        ResponseClassification::JavaScriptShell { reason } => Ok(AcquiredPage {
+            cache_evidence: None,
+            body: res.html.into_bytes(),
+            acquired_sha256: None,
+            final_url: res.final_url,
+            extract_base_url: None,
+            status_code: 0,
+            content_type,
+            strategy: "cdp_attach".to_string(),
+            content_outcome: ContentOutcome::IncompleteShell,
+            escalated: false,
+            cached: false,
+            warning: Some(format!(
+                "JavaScript shell remained unhydrated in attached CDP page ({reason}); returning partial HTML"
+            )),
+            parsed: parsed_html,
+            axtree_text: res.axtree_text,
+            imperative_tools: res.imperative_tools,
+            capture_meta: Default::default(),
+            pending_pdf_cache: None,
+            mirror_metadata: None,
+        navigational_links: Vec::new(),
+        }),
+        ResponseClassification::Blocked { reason, .. } => Err(FetchError::Blocked {
+            url: res.final_url,
+            status: 0,
+            reason,
+            detail: format_block_detail("attached CDP page blocked", &empty_headers),
+        }),
+        ResponseClassification::RateLimited {
+            retry_after_secs, ..
+        } => Err(FetchError::Blocked {
+            url: res.final_url,
+            status: 0,
+            reason: BlockReason::RateLimited,
+            detail: format_block_detail(
+                &match retry_after_secs {
+                    Some(secs) => format!("rate limited in attached CDP page (Retry-After: {secs}s)"),
+                    None => "rate limited in attached CDP page".to_string(),
+                },
+                &empty_headers,
+            ),
+        }),
+        ResponseClassification::Challenge {
+            block_reason,
+            reason,
+            ..
+        } => Err(FetchError::Challenge {
+            url: res.final_url,
+            status: 0,
+            block_reason,
+            reason,
+        }),
+        ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
+            url: res.final_url,
+            status,
+        }),
+    }
+}
+
+pub(super) fn classify_cdp_result(
+    ctx: &RuntimeContext,
+    site_key: &str,
+    requested_url: &str,
+    start: Instant,
+    res: CdpRenderResult,
+    escalated: bool,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    let content_type = res
+        .content_type
+        .filter(|c| extract::is_html_content_type(Some(c)))
+        .or_else(|| Some("text/html".to_string()));
+    classify_rendered_result(
+        ctx,
+        Some(site_key),
+        requested_url,
+        start,
+        "cdp",
+        res.final_url,
+        res.status_code,
+        res.html,
+        content_type,
+        res.axtree_text,
+        res.imperative_tools,
+        res.capture_meta,
+        escalated,
+    )
+}
+
+fn challenge_error_from_cdp(
+    result: CdpRenderResult,
+    block_reason: BlockReason,
+    reason: String,
+) -> FetchError {
+    let status = if result.status_code != 0 {
+        result.status_code
+    } else {
+        403
+    };
+    FetchError::Challenge {
+        url: result.final_url,
+        status,
+        block_reason,
+        reason,
+    }
+}
+
+/// Reports whether a browser render error is a verdict about the target (or an unusable
+/// request) that must surface as-is instead of falling back to unrendered network content.
+pub(super) fn is_non_fallback_render_error(err: &FetchError) -> bool {
+    match err {
+        FetchError::CdpUnavailable(_)
+        | FetchError::Challenge { .. }
+        | FetchError::Blocked { .. }
+        | FetchError::HttpError { .. }
+        | FetchError::ResponseTooLarge { .. } => true,
+        FetchError::Transport(inner) => matches!(
+            transport_error_kind(inner),
+            Some(TransportErrorKind::InvalidSelector | TransportErrorKind::RedirectBlocked)
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn classify_cef_result(
+    ctx: &RuntimeContext,
+    requested_url: &str,
+    start: Instant,
+    res: CefRenderResult,
+    escalated: bool,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    classify_rendered_result(
+        ctx,
+        None,
+        requested_url,
+        start,
+        "cef",
+        res.final_url,
+        res.status_code,
+        res.html,
+        Some("text/html".to_string()),
+        None,
+        Vec::new(),
+        res.capture_meta,
+        escalated,
+    )
+}
+
+pub(super) async fn render_cef_checked(
+    cef: &CefRenderer,
+    url: &str,
+    wait_for_selector: Option<&str>,
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    timeout: Duration,
+) -> std::result::Result<CefRenderResult, FetchError> {
+    let deadline = Instant::now() + timeout;
+    let opts = CefRenderOptions {
+        wait_for_selector: wait_for_selector.map(|s| s.to_string()),
+        reveal,
+        scroll_steps,
+    };
+
+    let first_attempt = cef.render(url, &opts, timeout).await;
+    let result = match first_attempt {
+        Ok(first) => {
+            if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&first.html) {
+                return Err(challenge_error_from_cef(first, block_reason, reason));
+            }
+            if is_acceptable_cef_render(&first) {
+                first
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining > Duration::from_secs(2) {
+                    cef.render(url, &opts, remaining)
+                        .await
+                        .map_err(|err| map_cef_error(url, err))?
+                } else {
+                    first
+                }
+            }
+        }
+        Err(err) => {
+            if is_non_retryable_cef_error(&err) {
+                return Err(map_cef_error(url, err));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining > Duration::from_secs(2) {
+                cef.render(url, &opts, remaining)
+                    .await
+                    .map_err(|retry_err| map_cef_error(url, retry_err))?
+            } else {
+                return Err(map_cef_error(url, err));
+            }
+        }
+    };
+
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&result.html) {
+        return Err(challenge_error_from_cef(result, block_reason, reason));
+    }
+
+    Ok(result)
+}
+
+fn challenge_error_from_cef(
+    result: CefRenderResult,
+    block_reason: BlockReason,
+    reason: String,
+) -> FetchError {
+    let status = if result.status_code != 0 {
+        result.status_code
+    } else {
+        403
+    };
+    FetchError::Challenge {
+        url: result.final_url,
+        status,
+        block_reason,
+        reason,
+    }
+}
+
+pub(in crate::fetch) fn is_non_retryable_cef_error(err: &anyhow::Error) -> bool {
+    if crate::transport::cef::cef_startup_failure_kind(err).is_some() {
+        return true;
+    }
+    matches!(
+        transport_error_kind(err),
+        Some(
+            TransportErrorKind::Timeout
+                | TransportErrorKind::ProtocolMismatch
+                | TransportErrorKind::InvalidSelector
+                | TransportErrorKind::Canceled
+                | TransportErrorKind::ResponseTooLarge
+                | TransportErrorKind::RedirectBlocked
+        )
+    )
+}
+
+fn map_backend_error(
+    url: &str,
+    err: anyhow::Error,
+    max_response_bytes: usize,
+    on_protocol_mismatch: fn(String) -> FetchError,
+) -> FetchError {
+    if let Some(too_large) = err.downcast_ref::<ResponseTooLargeError>() {
+        return FetchError::ResponseTooLarge {
+            url: url.to_string(),
+            limit_bytes: too_large.limit_bytes,
+        };
+    }
+    match transport_error_kind(&err) {
+        Some(TransportErrorKind::Timeout) => FetchError::Timeout {
+            url: url.to_string(),
+            detail: err.to_string(),
+        },
+        Some(TransportErrorKind::ResponseTooLarge) => FetchError::ResponseTooLarge {
+            url: url.to_string(),
+            limit_bytes: max_response_bytes,
+        },
+        Some(TransportErrorKind::ProtocolMismatch) => on_protocol_mismatch(err.to_string()),
+        _ => FetchError::Transport(err),
+    }
+}
+
+pub(in crate::fetch) fn map_transport_error(
+    url: &str,
+    err: anyhow::Error,
+    max_response_bytes: usize,
+) -> FetchError {
+    if let Some(challenge) = err.downcast_ref::<crate::transport::ChallengeTransportError>() {
+        return FetchError::Challenge {
+            url: challenge.url.clone(),
+            status: challenge.status,
+            block_reason: challenge.block_reason,
+            reason: challenge.reason.clone(),
+        };
+    }
+    if err.is::<PublicCaptureDisallowedError>() {
+        return FetchError::Transport(err);
+    }
+    map_backend_error(url, err, max_response_bytes, FetchError::CefUnavailable)
+}
+
+pub(super) fn map_cef_error(url: &str, err: anyhow::Error) -> FetchError {
+    if err.is::<crate::transport::cef::CefSandboxError>() {
+        return FetchError::CefUnavailable(err.to_string());
+    }
+    map_transport_error(url, err, DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
+}
+
+pub(in crate::fetch) fn map_cdp_error(
+    url: &str,
+    err: anyhow::Error,
+    max_response_bytes: usize,
+) -> FetchError {
+    map_backend_error(url, err, max_response_bytes, FetchError::CdpUnavailable)
+}
+
+pub(super) fn is_acceptable_cef_render(res: &CefRenderResult) -> bool {
+    !res.html.trim().is_empty() && res.status_code != 0
+}

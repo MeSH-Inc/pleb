@@ -878,9 +878,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     assert_eq!(
         lines,
         vec![
-            "claude:mcp remove -s user pleb",
             "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp",
-            "codex:mcp remove pleb",
             "codex:mcp add pleb -- /fake/bin/pleb mcp",
         ]
     );
@@ -913,10 +911,98 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     let claude_log = std::fs::read_to_string(&log_file).unwrap();
     assert_eq!(
         claude_log.lines().collect::<Vec<_>>(),
+        vec!["claude:mcp add -s local -t stdio pleb -- /fake/bin/pleb mcp"]
+    );
+
+    // 3b. Rollback-safe replacement: existing conflict runs add -> remove -> add;
+    // unrelated add failure leaves existing registration untouched (zero remove calls).
+    let conflict_log = work.path().join("conflict.log");
+    let conflict_marker = work.path().join("already-registered.flag");
+    std::fs::write(&conflict_marker, "1").unwrap();
+    let conflict_claude = work.path().join("mock-claude-conflict.sh");
+    std::fs::write(
+        &conflict_claude,
+        format!(
+            "#!/bin/sh\necho \"claude:$*\" >> \"{}\"\nif [ \"$2\" = \"add\" ] && [ -f \"{}\" ]; then\n  echo \"MCP server pleb already exists in user config\" >&2\n  exit 1\nfi\nif [ \"$2\" = \"remove\" ]; then\n  rm -f \"{}\"\nfi\nexit 0\n",
+            conflict_log.display(),
+            conflict_marker.display(),
+            conflict_marker.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&conflict_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let replace_out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_BIN", &conflict_claude)
+        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "claude",
+            "--skip-skill",
+            "--hooks",
+            "none",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(replace_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&conflict_log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
         vec![
-            "claude:mcp remove -s local pleb",
-            "claude:mcp add -s local -t stdio pleb -- /fake/bin/pleb mcp",
+            "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp",
+            "claude:mcp remove -s user pleb",
+            "claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp",
         ]
+    );
+
+    let fail_log = work.path().join("fail.log");
+    let failing_claude = work.path().join("mock-claude-fail.sh");
+    std::fs::write(
+        &failing_claude,
+        format!(
+            "#!/bin/sh\necho \"claude:$*\" >> \"{}\"\necho \"permission denied\" >&2\nexit 1\n",
+            fail_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_out = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_BIN", &failing_claude)
+        .env("PLEB_SETUP_BINARY", fake_pleb_bin)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--json",
+            "setup",
+            "--target",
+            "claude",
+            "--skip-skill",
+            "--hooks",
+            "none",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&fail_log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["claude:mcp add -s user -t stdio pleb -- /fake/bin/pleb mcp"],
+        "unrelated add failure must NOT run destructive mcp remove"
     );
 
     // 4. `--remove` runs remove commands only.
@@ -1094,6 +1180,37 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert_eq!(
         pre_entries[1]["hooks"][0]["command"],
         "/fake/bin/pleb hook claude-webfetch --mode redirect"
+    );
+
+    // 1b. Human-readable setup output explains --hooks redirect effect and exact undo commands.
+    let plain_plan = Command::new(pleb_bin)
+        .env("HOME", &fake_home)
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_CLAUDE_BIN", &mock_claude)
+        .env("PLEB_CLAUDE_SETTINGS", &settings_path)
+        .env("PLEB_SETUP_BINARY", "/fake/bin/pleb")
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "setup",
+            "--target",
+            "claude",
+            "--hooks",
+            "redirect",
+            "--dry-run",
+            "--skip-skill",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(plain_plan.status.success());
+    let plain_stdout = String::from_utf8_lossy(&plain_plan.stdout);
+    assert!(
+        plain_stdout.contains("PreToolUse redirects Claude Code WebFetch")
+            && plain_stdout.contains("--hooks fallback")
+            && plain_stdout.contains("--hooks redirect --remove"),
+        "expected plain-English redirect summary and undo commands, got:\n{plain_stdout}"
     );
 
     // 2. Repeating the same hook install is idempotent (`up_to_date`).

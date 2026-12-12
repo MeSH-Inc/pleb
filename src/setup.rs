@@ -601,17 +601,49 @@ fn setup_harness(
         });
     }
 
-    let _ = run_harness_cmd(&cli_bin, spec.remove_args);
-    let add_out = run_harness_cmd(&cli_bin, spec.add_args)?;
-    if !add_out.success {
+    // Rollback-safe registration: try `add` first so we never destroy a working entry
+    // when `add` would fail for an unrelated reason (permissions, broken CLI, bad scope).
+    // Only remove-and-readd when the harness reports an existing registration conflict.
+    let first_add = run_harness_cmd(&cli_bin, spec.add_args)?;
+    if first_add.success {
+        return Ok(HarnessSetupResult {
+            target: spec.target,
+            status: "configured",
+            binary: Some(cli_bin.display().to_string()),
+            command: manual_cmd,
+            detail: spec.detail,
+        });
+    }
+
+    let lower_err = first_add.combined_output.to_ascii_lowercase();
+    let is_existing_conflict = lower_err.contains("already exists")
+        || lower_err.contains("already registered")
+        || lower_err.contains("duplicate");
+    if !is_existing_conflict {
         bail!(
-            "failed to register pleb MCP server with {} ({}): {}",
+            "failed to register pleb MCP server with {} ({}) (any existing registration was left untouched): {}",
             spec.display_name,
             cli_bin.display(),
-            if add_out.combined_output.is_empty() {
+            if first_add.combined_output.is_empty() {
                 "non-zero exit".to_string()
             } else {
-                add_out.combined_output
+                first_add.combined_output
+            }
+        );
+    }
+
+    let _ = run_harness_cmd(&cli_bin, spec.remove_args);
+    let retry_add = run_harness_cmd(&cli_bin, spec.add_args)?;
+    if !retry_add.success {
+        bail!(
+            "failed to replace existing pleb MCP registration with {} ({}) — re-add manually with `{}`: {}",
+            spec.display_name,
+            cli_bin.display(),
+            manual_cmd,
+            if retry_add.combined_output.is_empty() {
+                "non-zero exit".to_string()
+            } else {
+                retry_add.combined_output
             }
         );
     }
