@@ -38,9 +38,10 @@ pub fn format_resource_cue_with_details(
 
     let mut parts = Vec::new();
     for (kind, singular, plural) in kind_order {
-        let matching = resources
-            .iter()
-            .filter(|r| r.salience == ResourceSalience::High && r.kind == kind);
+        let matching = resources.iter().filter(|r| {
+            (r.salience == ResourceSalience::High || kind == ResourceKind::Transcript)
+                && r.kind == kind
+        });
         let count = matching.clone().count();
         if count > 0 {
             let word = if count == 1 { singular } else { plural };
@@ -57,18 +58,23 @@ pub fn format_resource_cue_with_details(
         return None;
     }
     let manifest = surface.setting("resources", "manifest");
+    let transcripts = resources.iter().any(|r| r.kind == ResourceKind::Transcript);
     let hint = match surface {
+        Surface::CliExtract | Surface::McpExtract if transcripts => format!(
+            "pass {manifest} or {}",
+            surface.fetch_action("resources", "transcripts")
+        ),
         Surface::CliExtract | Surface::McpExtract => format!("pass {manifest}"),
-        Surface::CliFetch
-        | Surface::McpFetch
-        | Surface::McpSearch
-        | Surface::McpCrawl
-        | Surface::McpMap
-        | Surface::McpStatus => {
-            format!(
-                "pass {manifest} or {}",
-                surface.setting("stage_resources", "<ids>")
-            )
+        _ => {
+            let stage = surface.setting("stage_resources", "<ids>");
+            if transcripts {
+                format!(
+                    "{}, {manifest}, or {stage}",
+                    surface.fetch_action("resources", "transcripts")
+                )
+            } else {
+                format!("pass {manifest} or {stage}")
+            }
         }
     };
     Some(format!("Resources: {} — {hint}", parts.join(", ")))
@@ -283,12 +289,30 @@ async fn fetch_single_subresource(
     }
 }
 
+fn transcript_warning(status: u16, body: &[u8]) -> Option<String> {
+    if status != 200 || !std::str::from_utf8(body).ok()?.trim().is_empty() {
+        return None;
+    }
+    Some(format!("transcript track returned empty body (HTTP 200, {} bytes). The upstream service may require an interactive browser session.", body.len()))
+}
+
+#[test]
+fn empty_track_is_diagnosed() {
+    assert!(transcript_warning(200, b"")
+        .unwrap()
+        .contains("HTTP 200, 0 bytes"));
+    assert!(transcript_warning(200, b" \n").is_some());
+    assert!(transcript_warning(200, b"WEBVTT").is_none());
+    assert!(transcript_warning(404, b"").is_none());
+}
+
 pub(super) async fn enrich_document_resources(
     ctx: &RuntimeContext,
     final_url: &url::Url,
     authorized_origin: Option<&CanonicalOrigin>,
     content: &mut String,
     resources: &mut [ResourceDescriptor],
+    warning: &mut Option<String>,
     options: &FetchOptions,
 ) -> std::result::Result<Vec<String>, FetchError> {
     if options.resources == ResourcePolicy::Manifest && !resources.is_empty() {
@@ -493,6 +517,7 @@ pub(super) async fn enrich_document_resources(
         let res_final_url = url::Url::parse(&resp.final_url).unwrap_or_else(|_| item.url.clone());
 
         if item.kind == ResourceKind::Transcript {
+            super::merge_warning(warning, transcript_warning(resp.status, &resp.body));
             let ct = match resp.content_type.as_deref() {
                 Some(raw)
                     if crate::contains_ascii_ci(raw.as_bytes(), b"vtt")

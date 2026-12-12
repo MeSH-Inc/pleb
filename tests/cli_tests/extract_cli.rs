@@ -313,6 +313,35 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
 }
 
 #[test]
+fn octet_stream_requires_a_transcript_path_and_cues() {
+    let dir = TempStateDir::new();
+    let vtt = "WEBVTT\n\n00:00.000 --> 00:01.000\nHello";
+    let late_nul = format!("<html><body>{}\0</body></html>", "x".repeat(9000));
+    for (path, body, exit) in [
+        ("track.VTT", vtt, 0),
+        ("track.bin?name=track.vtt", vtt, 5),
+        ("track.vtt", "WEBVTT comment", 5),
+        ("track.srt", "1\n00:00:00,000 --> 00:00:01,000\nHello", 0),
+        ("track.bin", &late_nul, 5),
+    ] {
+        let url = format!("https://example.org/{path}");
+        let output = run_with_stdin(
+            &[
+                "extract",
+                "-",
+                "--url",
+                &url,
+                "--content-type",
+                "application/octet-stream",
+            ],
+            body.as_bytes(),
+            dir.path().to_str().unwrap(),
+        );
+        assert_eq!(output.status.code(), Some(exit), "{path}");
+    }
+}
+
+#[test]
 fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
     let unwritable_home = "/dev/null/pleb-extract-nope";
     let dir = TempStateDir::new();
@@ -579,6 +608,23 @@ fn extract_repeatable_section_and_resource_kind_flags() {
     assert!(value["content_bytes"].as_u64().unwrap() > 0);
     assert_eq!(value["sections"][0]["matched"], true);
     assert_eq!(value["sections"][1]["matched"], false);
+    assert!(value["warning"].as_str().unwrap().contains("\"Missing\""));
+    let plain = run_with_stdin(
+        &[
+            "extract",
+            "--section",
+            "Missing",
+            "--section",
+            "Absent",
+            "-",
+        ],
+        TABBED_HTML.as_bytes(),
+        home,
+    );
+    assert!(plain.status.success());
+    let header = String::from_utf8(plain.stderr).unwrap();
+    assert!(header.contains("Warning: section(s) not matched: \"Missing\", \"Absent\""));
+    assert!(header.contains("--outline") && header.ends_with("ms\n\n"));
 
     for arguments in [
         vec!["--section", " "],

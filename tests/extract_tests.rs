@@ -1494,7 +1494,7 @@ intro-1\n\
     let md = extract_document(vtt, &url, None, &ExtractOptions::default()).unwrap();
     assert_eq!(
         md.content,
-        "**[Alice]:** Welcome & hello everyone!\nIt's \"great\" to be here.\n**[Bob]:** Thanks <Alice>!"
+        "[00:01] **[Alice]:** Welcome & hello everyone!\nIt's \"great\" to be here.\n[00:08] **[Bob]:** Thanks <Alice>!"
     );
 
     // Text Clean mode
@@ -1510,7 +1510,7 @@ intro-1\n\
     .unwrap();
     assert_eq!(
         txt.content,
-        "[Alice]: Welcome & hello everyone!\nIt's \"great\" to be here.\n[Bob]: Thanks <Alice>!"
+        "[00:01] [Alice]: Welcome & hello everyone!\nIt's \"great\" to be here.\n[00:08] [Bob]: Thanks <Alice>!"
     );
 
     // Full mode and Html format preserve verbatim passthrough
@@ -1549,7 +1549,7 @@ intro-1\n\
         &ExtractOptions::default(),
     )
     .unwrap();
-    assert_eq!(srt_doc.content, "First line\nSecond & final line");
+    assert_eq!(srt_doc.content, "[00:01] First line\nSecond & final line");
 }
 
 #[test]
@@ -1609,7 +1609,7 @@ fn adversarial_m4_svg_cap_non_http_resources_and_vtt_angle_brackets() {
     let vtt_math = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nCheck x < y and y > z carefully.\n";
     let vtt_doc =
         extract_document(vtt_math, &url, Some("text/vtt"), &ExtractOptions::default()).unwrap();
-    assert_eq!(vtt_doc.content, "Check x < y and y > z carefully.");
+    assert_eq!(vtt_doc.content, "[00:01] Check x < y and y > z carefully.");
 
     let not_vtt = "WEBVTTX header\n00:00:01.000 --> 00:00:02.000\nKeep raw text.";
     let plain_doc = extract_document(
@@ -4177,7 +4177,7 @@ fn openapi_detection_requires_a_matching_version_and_object_paths() {
 }
 
 #[test]
-fn single_content_only_feed_entry_preserves_the_full_body() {
+fn single_content_only_feed_entry_is_bounded() {
     let long = format!("{}Tail of single entry.", "Detailed prose. ".repeat(50));
     let body = format!("<feed><title>Digest</title><entry><title>Article</title><content type=\"text\">{long}</content></entry></feed>");
     let url = Url::parse("https://example.org/feed.xml").unwrap();
@@ -4188,11 +4188,12 @@ fn single_content_only_feed_entry_preserves_the_full_body() {
         &ExtractOptions::default(),
     )
     .unwrap();
-    assert!(doc.content.contains(&long));
+    assert!(!doc.content.contains(&long));
+    assert!(doc.content.contains("Detailed prose.") && doc.content.ends_with('…'));
 }
 
 #[test]
-fn long_publisher_summary_survives_in_a_digest() {
+fn long_publisher_summary_is_bounded_in_a_digest() {
     let long = format!(
         "{}Tail of publisher summary.",
         "Detailed prose. ".repeat(50)
@@ -4206,7 +4207,8 @@ fn long_publisher_summary_survives_in_a_digest() {
         &ExtractOptions::default(),
     )
     .unwrap();
-    assert!(doc.content.contains(&long));
+    assert!(!doc.content.contains(&long));
+    assert!(doc.content.contains("Detailed prose.") && doc.content.contains('…'));
     assert!(doc.content.contains("Short article."));
 }
 
@@ -4233,8 +4235,8 @@ fn multi_entry_feed_excerpts_respect_the_utf8_byte_ceiling() {
             .find(|line| line.starts_with('猫'))
             .unwrap();
         let text = excerpt.strip_suffix('…').expect("excerpt marker");
-        assert!(excerpt.len() <= 500);
-        assert_eq!(text, "猫".repeat(165));
+        assert!(excerpt.len() <= 360);
+        assert_eq!(text, "猫".repeat(119));
         assert!(doc.content.contains("Short article."));
     }
 }
@@ -4403,7 +4405,7 @@ fn multi_entry_feed_excerpt_handles_leading_code_fence_and_trailing_heading() {
     let (_, excerpt) = doc.content[..second_heading]
         .split_once("## Code Post\n\n")
         .unwrap();
-    assert!(excerpt.trim().len() <= 500);
+    assert!(excerpt.trim().len() <= 360);
     assert!(!doc.content.contains("## Context…"));
     assert!(doc.content.contains("Opening release note sentence."));
 }

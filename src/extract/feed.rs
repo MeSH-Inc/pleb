@@ -7,7 +7,7 @@ use super::url::{resolve_and_clean_url, ResolvedUrl};
 use super::{ExtractOptions, ExtractedDocument, ExtractionScope, OutputFormat};
 
 const MAX_FEED_ITEMS: usize = 50;
-const MAX_CONTENT_ONLY_ITEM_BYTES: usize = 500;
+const MAX_FEED_EXCERPT_BYTES: usize = 360;
 const MAX_XML_DEPTH: usize = 64;
 
 pub fn is_feed_document(mime: Option<&str>, body: &str) -> bool {
@@ -58,28 +58,29 @@ pub fn extract_feed(
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
     };
 
-    let title = feed.title.clone();
-    match options.format {
-        OutputFormat::Markdown => {
-            let rendered = render_feed_markdown(&feed, page_url, options)?;
-            Ok(ExtractedDocument::plain(
-                title,
-                compact_markdown(&rendered),
-                false,
-            ))
-        }
-        OutputFormat::Text => {
-            let rendered = render_feed_text(&feed, page_url, options);
-            Ok(ExtractedDocument::plain(title, rendered, false))
-        }
+    let shown = feed.items.len();
+    let total = feed.total_entries;
+    let truncated = total > MAX_FEED_ITEMS;
+    let mut rendered = match options.format {
+        // Fragments are compacted separately so adjacent equal entry titles survive.
+        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, options)?,
+        OutputFormat::Text => render_feed_text(&feed, page_url, options),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
-    }
+    };
+    let warning = truncated.then(|| {
+        if options.format == OutputFormat::Markdown {
+            rendered.push_str(&format!("\n\n_Showing {shown} of {total} entries._"));
+        }
+        format!("feed contains {total} entries; showing first {shown}")
+    });
+    Ok(ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning))
 }
 
 struct ParsedFeed {
     title: Option<String>,
     description: Option<String>,
     items: Vec<FeedItem>,
+    total_entries: usize,
 }
 
 struct FeedItem {
@@ -87,7 +88,6 @@ struct FeedItem {
     link: Option<String>,
     published: Option<String>,
     body: Option<FeedBody>,
-    from_summary: bool,
 }
 
 enum FeedBody {
@@ -95,11 +95,11 @@ enum FeedBody {
     Plain(String),
 }
 
-fn excerpt(mut body: String, feed: &ParsedFeed, item: &FeedItem, markdown: bool) -> String {
-    if feed.items.len() < 2 || item.from_summary || body.len() <= MAX_CONTENT_ONLY_ITEM_BYTES {
+fn excerpt(mut body: String, markdown: bool) -> String {
+    if body.len() <= MAX_FEED_EXCERPT_BYTES {
         return body;
     }
-    let limit = MAX_CONTENT_ONLY_ITEM_BYTES - '…'.len_utf8();
+    let limit = MAX_FEED_EXCERPT_BYTES - '…'.len_utf8();
     let prefix = &body[..super::floor_char_boundary(&body, limit)];
     let mut cut = prefix
         .rfind("\n\n")
@@ -174,7 +174,7 @@ fn render_feed_markdown(
         }
     }
 
-    for item in feed.items.iter().take(MAX_FEED_ITEMS) {
+    for item in &feed.items {
         let mut section = String::new();
         let resolved_link =
             item.link
@@ -209,7 +209,7 @@ fn render_feed_markdown(
             };
             if !rendered_body.is_empty() {
                 section.push_str("\n\n");
-                section.push_str(&excerpt(rendered_body, feed, item, true));
+                section.push_str(&excerpt(rendered_body, true));
             }
         }
         parts.push(section);
@@ -230,7 +230,7 @@ fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions)
         }
     }
 
-    for item in feed.items.iter().take(MAX_FEED_ITEMS) {
+    for item in &feed.items {
         let mut lines: Vec<String> = Vec::new();
         lines.push(item.title.clone());
         if options.include_links {
@@ -249,7 +249,7 @@ fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions)
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
             };
             if !text.is_empty() {
-                lines.push(excerpt(text, feed, item, false));
+                lines.push(excerpt(text, false));
             }
         }
         parts.push(lines.join("\n"));
@@ -268,7 +268,7 @@ fn clean_fragment_markdown(
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if may_be_html && looks_like_html_fragment(trimmed) {
+    let body = if may_be_html && looks_like_html_fragment(trimmed) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
         let (md, _, _) = ParsedHtml::parse(&wrapped).into_markdown_with_gates(
             ExtractionScope::Clean,
@@ -277,10 +277,11 @@ fn clean_fragment_markdown(
             options.include_images,
             options.include_links,
         );
-        Ok(md.trim().to_string())
+        md
     } else {
-        Ok(compact_markdown(trimmed))
-    }
+        compact_markdown(trimmed)
+    };
+    Ok(super::markdown::demote_nested_headings(body.trim()))
 }
 
 fn clean_fragment_text(fragment: &str, may_be_html: bool) -> String {
@@ -327,35 +328,32 @@ fn parse_json_feed(body: &str) -> Option<ParsedFeed> {
     let description = json_trimmed_str(obj, "description");
 
     let mut items = Vec::new();
-    if let Some(arr) = obj.get("items").and_then(serde_json::Value::as_array) {
-        for entry in arr.iter().take(MAX_FEED_ITEMS) {
-            let Some(item_obj) = entry.as_object() else {
-                continue;
-            };
-            let item_title = json_trimmed_str(item_obj, "title")
-                .map(|s| collapse_inline(&s))
-                .unwrap_or_else(|| "Untitled".to_string());
-            let link = json_trimmed_str(item_obj, "url")
-                .or_else(|| json_trimmed_str(item_obj, "external_url"));
-            let published = json_trimmed_str(item_obj, "date_published")
-                .or_else(|| json_trimmed_str(item_obj, "date_modified"));
-            let summary = json_trimmed_str(item_obj, "summary").map(FeedBody::Plain);
-            let from_summary = summary.is_some();
-            let body = summary
-                .or_else(|| json_trimmed_str(item_obj, "content_html").map(FeedBody::Html))
-                .or_else(|| json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain));
+    let arr = obj.get("items")?.as_array()?;
+    let entries = arr.iter().filter_map(serde_json::Value::as_object);
+    let total_entries = entries.clone().count();
+    for item_obj in entries.take(MAX_FEED_ITEMS) {
+        let item_title = json_trimmed_str(item_obj, "title")
+            .map(|s| collapse_inline(&s))
+            .unwrap_or_else(|| "Untitled".to_string());
+        let link = json_trimmed_str(item_obj, "url")
+            .or_else(|| json_trimmed_str(item_obj, "external_url"));
+        let published = json_trimmed_str(item_obj, "date_published")
+            .or_else(|| json_trimmed_str(item_obj, "date_modified"));
+        let summary = json_trimmed_str(item_obj, "summary").map(FeedBody::Plain);
+        let body = summary
+            .or_else(|| json_trimmed_str(item_obj, "content_html").map(FeedBody::Html))
+            .or_else(|| json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain));
 
-            items.push(FeedItem {
-                title: item_title,
-                link,
-                published,
-                body,
-                from_summary,
-            });
-        }
+        items.push(FeedItem {
+            title: item_title,
+            link,
+            published,
+            body,
+        });
     }
 
     Some(ParsedFeed {
+        total_entries,
         title,
         description,
         items,
@@ -437,7 +435,6 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let summary = entry.child("summary").and_then(extract_atom_body);
-            let from_summary = summary.is_some();
             let body = summary.or_else(|| entry.child("content").and_then(extract_atom_body));
 
             items.push(FeedItem {
@@ -445,11 +442,11 @@ fn parse_xml_feed(body: &str) -> Option<ParsedFeed> {
                 link,
                 published,
                 body,
-                from_summary,
             });
         }
 
         return Some(ParsedFeed {
+            total_entries: root.children_named("entry").count(),
             title,
             description,
             items,
@@ -515,11 +512,11 @@ fn parse_rss_channel(channel: &XmlElement, item_container: &XmlElement) -> Parse
             link,
             published,
             body,
-            from_summary: content.is_none(),
         });
     }
 
     ParsedFeed {
+        total_entries: item_container.children_named("item").count(),
         title,
         description,
         items,
@@ -714,7 +711,7 @@ fn parse_xml_root(input: &str) -> Option<XmlElement> {
     root
 }
 
-fn find_tag_end(rest: &str) -> Option<usize> {
+pub(crate) fn find_tag_end(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
     let mut quote: Option<u8> = None;
     for (idx, &b) in bytes.iter().enumerate().skip(1) {
@@ -787,7 +784,10 @@ pub(crate) fn decode_xml_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
+        if let Some(semi) = after_amp
+            .find([';', '&'])
+            .filter(|&i| after_amp.as_bytes()[i] == b';')
+        {
             let entity = &after_amp[..semi];
             if let Some(decoded) = decode_single_entity(entity) {
                 out.push_str(&decoded);
@@ -834,6 +834,54 @@ fn collapse_inline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_limits_entries_and_summary_bytes_in_all_feed_formats() {
+        let url = Url::parse("https://example.org/rss").unwrap();
+        let long = "猫".repeat(300);
+        let rss_item = format!(
+            "<item><title>Story</title><description><![CDATA[<h1>Inner</h1><p>猫猫</p><p>{long}</p>]]></description></item>"
+        );
+        let atom_entry = format!(
+            r#"<entry><title>Story</title><content type="text">## Extra
+
+猫猫
+
+{long}</content></entry>"#
+        );
+        let json_item = serde_json::json!({"title":"Story","summary":long});
+        let rss = format!("<rss><channel>{}</channel></rss>", rss_item.repeat(51));
+        let atom = format!("<feed>{}</feed>", atom_entry.repeat(51));
+        let json = serde_json::json!({"items":vec![json_item;51]}).to_string();
+        for (mime, body, nested) in [
+            ("application/rss+xml", rss, Some("### Inner")),
+            ("application/atom+xml", atom, Some("#### Extra")),
+            ("application/feed+json", json, None),
+        ] {
+            let doc = extract_feed(&body, &url, Some(mime), &ExtractOptions::default()).unwrap();
+            assert!(doc.truncated && doc.warning.unwrap().contains("51"));
+            assert!(doc.content.contains("_Showing 50 of 51 entries._"));
+            assert_eq!(doc.content.matches("## Story").count(), 50);
+            assert!(doc.content.contains("猫猫") && !doc.content.contains(&long));
+            if let Some(heading) = nested {
+                assert_eq!(
+                    doc.content.lines().filter(|&line| line == heading).count(),
+                    50
+                );
+                assert!(doc
+                    .content
+                    .lines()
+                    .filter(|line| line.starts_with("## "))
+                    .all(|line| line == "## Story"));
+            }
+            let options = ExtractOptions {
+                scope: ExtractionScope::Full,
+                ..Default::default()
+            };
+            let full = extract_feed(&body, &url, Some(mime), &options).unwrap();
+            assert_eq!(full.content, body);
+        }
+    }
 
     #[test]
     fn detect_xml_feed_root_handles_multibyte_utf8_at_doctype_boundary() {

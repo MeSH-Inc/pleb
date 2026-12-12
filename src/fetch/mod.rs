@@ -352,7 +352,7 @@ pub async fn extract_offline_bytes(
         (pdf_res.document, pdf_res.content_outcome)
     } else {
         if let Some(detected_mime) =
-            extract::detect_binary_content_with_magic_sniff(Some(&content_type), raw_bytes, true)
+            extract::detect_binary_for_path(Some(&content_type), raw_bytes, parsed_url.path(), true)
         {
             return Err(OfflineExtractError::UnsupportedContent(format!(
                 "unsupported binary content ({}) in offline extract ({} bytes)",
@@ -1583,6 +1583,7 @@ async fn extract_and_finalize_page_with_links(
             authorized_origin,
             &mut extracted.content,
             &mut extracted.resources,
+            &mut warning,
             options,
         )
         .await?;
@@ -2416,15 +2417,15 @@ mod tests {
         let cue = format_resource_cue(&resources, Surface::CliFetch).unwrap();
         assert_eq!(
             cue,
-            "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources manifest or --stage-resources <ids>"
+            "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources transcripts, --resources manifest, or --stage-resources <ids>"
         );
         assert_eq!(
             format_resource_cue(&resources, Surface::McpFetch).unwrap(),
-            "Resources: 1 diagram (r1), 1 transcript (r3) — pass resources=\"manifest\" or stage_resources=\"<ids>\""
+            "Resources: 1 diagram (r1), 1 transcript (r3) — pass resources=\"transcripts\", resources=\"manifest\", or stage_resources=\"<ids>\""
         );
         assert_eq!(
             format_resource_cue(&resources, Surface::CliExtract).unwrap(),
-            "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources manifest"
+            "Resources: 1 diagram (r1), 1 transcript (r3) — pass --resources manifest or re-fetch with pleb fetch --resources transcripts"
         );
         assert!(format_resource_cue(&resources[1..2], Surface::CliFetch).is_none());
     }
@@ -2548,9 +2549,17 @@ mod tests {
             ..Default::default()
         };
 
-        enrich_document_resources(&ctx, &page_url, None, &mut content, &mut resources, &opts)
-            .await
-            .unwrap();
+        enrich_document_resources(
+            &ctx,
+            &page_url,
+            None,
+            &mut content,
+            &mut resources,
+            &mut None,
+            &opts,
+        )
+        .await
+        .unwrap();
 
         let staged_png = resources[0].staged_path.as_deref().unwrap();
         assert!(std::path::Path::new(staged_png).exists());

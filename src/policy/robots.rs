@@ -16,9 +16,9 @@ struct RobotsRule {
 }
 
 #[derive(Debug, Default, Clone)]
-struct RobotsRules {
+pub(crate) struct RobotsRules {
     rules: Vec<RobotsRule>,
-    sitemaps: Vec<String>,
+    pub(crate) sitemaps: Vec<String>,
     crawl_delay: Option<Duration>,
 }
 
@@ -125,7 +125,7 @@ impl RobotsRules {
         }
     }
 
-    fn is_url_allowed(&self, url: &str) -> bool {
+    pub(crate) fn is_url_allowed(&self, url: &str) -> bool {
         if self.rules.is_empty() {
             return true;
         }
@@ -209,22 +209,21 @@ impl RobotsCache {
 
     /// Extract `Sitemap:` directive URLs (case-insensitive) from the origin's cached `robots.txt`.
     pub async fn sitemap_urls(&self, client: &TransportClient, url: &str) -> Vec<String> {
-        self.sitemap_urls_with_policy(client, url, false).await
+        self.sitemap_rules(client, url, false)
+            .await
+            .map(|rules| rules.sitemaps.clone())
+            .unwrap_or_default()
     }
 
-    pub(crate) async fn sitemap_urls_with_policy(
+    /// Use one origin policy for both sitemap discovery and all of its entries.
+    pub(crate) async fn sitemap_rules(
         &self,
         client: &TransportClient,
         url: &str,
         public_only: bool,
-    ) -> Vec<String> {
-        let Some(origin) = origin_for_url(url) else {
-            return Vec::new();
-        };
-        let Some(rules) = self.get_robots(client, &origin, public_only, None).await else {
-            return Vec::new();
-        };
-        rules.sitemaps.clone()
+    ) -> Option<Arc<RobotsRules>> {
+        let origin = origin_for_url(url)?;
+        self.get_robots(client, &origin, public_only, None).await
     }
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.

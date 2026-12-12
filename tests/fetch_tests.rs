@@ -4007,8 +4007,7 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
         Some("Latency CSV")
     );
 
-    // Map adopts canonical seed origin, tracks sitemaps separately, deduplicates aliases, excludes
-    // failed/robots/cross-origin pages from `urls`, and inventories PDF/CSV leaves.
+    // Map adopts canonical seed origin, tracks sitemaps separately, and inventories PDF/CSV leaves without an HTML fallback.
     assert_eq!(map_a.seed_final_origin.as_deref(), Some(canon.as_str()));
     assert_eq!(map_a.from_sitemap, 1);
     assert_eq!(map_a.sitemaps_fetched, 1);
@@ -4016,14 +4015,12 @@ async fn wave1_multipage_docs_fixture_and_wave2_unification_determinism() {
     assert_eq!(
         map_a.urls,
         vec![
-            format!("{canon}/docs/dataset?view=prod"),
-            format!("{canon}/docs/dataset?view=staging"),
             format!("{canon}/docs/index"),
-            format!("{canon}/docs/rate-limits"),
             format!("{canon}/docs/sitemap-only"),
         ]
     );
-    assert_eq!(map_a.failed_pages.len(), 3);
+    assert!(map_a.failed_pages.is_empty());
+    assert_eq!(map_a.pages_attempted, 1);
     assert_eq!(map_a.document_leaves.len(), 2);
     assert_eq!(map_a.document_leaves[0].kind, DocumentLeafKind::Pdf);
     assert_eq!(map_a.document_leaves[1].kind, DocumentLeafKind::Csv);
@@ -4265,7 +4262,7 @@ async fn wave2_attempt_discovery_output_and_result_budgets() {
     .await
     .unwrap();
     assert_eq!(crawl_disc_cap.urls_discovered, 2);
-    assert_eq!(crawl_disc_cap.pages.len(), 3);
+    assert_eq!(crawl_disc_cap.pages.len(), 2);
     assert_eq!(
         crawl_disc_cap.stop_reason,
         TraversalStopReason::DiscoveryLimitReached
@@ -4426,7 +4423,7 @@ async fn wave2_authenticated_map_pins_initial_origin_and_sanitizes_failures() {
     .await
     .unwrap();
     assert_eq!(sitemap.urls, [format!("{seed_base}/sitemap-seed")]);
-    assert_eq!(sitemap.sitemaps_fetched, 1);
+    assert_eq!(sitemap.sitemaps_fetched, 0);
     assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -4477,7 +4474,7 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
                     "/guide" => html("<main><a href='/api'>API</a></main>"),
                     "/api" => html("<main>Endpoint evidence</main>"),
                     "/sitemap.xml" => http_response("200 OK", "application/xml",
-                        format!("<urlset><url><loc>{base}/linkless</loc></url><url><loc>{base}/guide</loc></url></urlset>").as_bytes()),
+                        format!("<urlset><url><loc>{base}/linkless</loc></url><url><loc>{base}/guide#top</loc></url>{}</urlset>", (0..250).map(|i| format!("<url><loc>{base}/docs/{i}#section</loc></url>")).collect::<String>()).as_bytes()),
                     _ => http_response("404 Not Found", "text/plain", b"missing"),
                 };
                 socket.write_all(&response).await.unwrap();
@@ -4533,10 +4530,48 @@ async fn traversal_checks_final_child_urls_and_bounds_leaf_inventory() {
     assert!(report.len() <= 100_000);
     assert!(report.contains("30 document leaves omitted at discovery"));
 
-    let mapped = map(&ctx, &format!("{base}/seed"), MapOptions::default())
-        .await
-        .unwrap();
-    assert!(mapped.urls.contains(&format!("{base}/api")));
+    let filtered = map(
+        &ctx,
+        &format!("{base}/seed#start"),
+        MapOptions {
+            limit: 100,
+            path_filter: Some("/docs/".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered.pages_attempted, 1);
+    assert_eq!(filtered.urls.len(), 100);
+    assert!(filtered
+        .urls
+        .iter()
+        .all(|url| url.starts_with(&format!("{base}/docs/")) && !url.contains('#')));
+    assert_eq!(filtered.sitemap_total_matching, Some(250));
+    assert!(pleb::crawl::format_map_output(&filtered, "localhost").contains("100 of 250"));
+    let html_only = map(
+        &ctx,
+        &format!("{base}/seed"),
+        MapOptions {
+            use_sitemap: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(html_only.urls.contains(&format!("{base}/api")));
+    let mapped = map(
+        &ctx,
+        &format!("{base}/seed"),
+        MapOptions {
+            limit: 500,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mapped.pages_attempted, 1);
+    assert!(mapped.urls.contains(&format!("{base}/guide")));
     let limited = map(
         &ctx,
         &format!("{base}/linkless"),

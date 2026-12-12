@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-use crate::extract::markdown::{split_atx_heading, FenceLine, FenceTracker};
+use crate::extract::markdown::demote_nested_headings;
 use crate::extract::{floor_char_boundary, ExtractOptions, ExtractedDocument, OutputFormat};
 use crate::fetch::{ContentOutcome, UnsupportedContentReason};
 use crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES;
@@ -537,34 +537,6 @@ fn render_outline_items(
     }
 }
 
-/// Demote Markdown ATX headings inside a PDF page so `## Page <n>` remains the
-/// unambiguous top-level section boundary (`#` -> `###`, `##` -> `####`, clamped to `######`).
-pub(crate) fn demote_pdf_page_headings(md: &str) -> String {
-    let mut out = String::with_capacity(md.len() + 32);
-    let mut fence = FenceTracker::default();
-    let mut first = true;
-    for line in md.lines() {
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        let is_outside = matches!(fence.step(line), FenceLine::Outside);
-        if is_outside {
-            let trimmed_start = line.trim_start();
-            if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
-                let demoted = usize::from((level + 2).min(6));
-                let hashes = "#".repeat(demoted);
-                out.push_str(&hashes);
-                out.push(' ');
-                out.push_str(title);
-                continue;
-            }
-        }
-        out.push_str(line);
-    }
-    out
-}
-
 fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> PdfWorkerResponse {
     let doc = match super::pdf_engine::ReadOnlyPdf::from_bytes(pdf_bytes) {
         Ok(d) => d,
@@ -635,7 +607,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         extracted_text_chars = extracted_text_chars.saturating_add(non_ws);
 
         let formatted_body = if is_md {
-            demote_pdf_page_headings(trimmed)
+            demote_nested_headings(trimmed)
         } else {
             trimmed.to_string()
         };
@@ -718,7 +690,7 @@ mod tests {
     #[test]
     fn demote_pdf_page_headings_shifts_headings_under_page_h2_and_skips_fences() {
         let input = "# Title\n\n## Intro\n\n```md\n# Inside fence\n```\n\n##### Deep\n";
-        let out = demote_pdf_page_headings(input);
+        let out = demote_nested_headings(input);
         assert!(out.contains("### Title"));
         assert!(out.contains("#### Intro"));
         assert!(out.contains("# Inside fence"));

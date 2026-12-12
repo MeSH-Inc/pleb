@@ -912,6 +912,8 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         from_sitemap: 1,
         pages_attempted: 2,
         sitemaps_fetched: 1,
+        sitemap_total_matching: None,
+        sitemap_incomplete: false,
         failed_pages: vec![failed_page],
         document_leaves: vec![leaf],
         omitted_document_leaves: 1,
@@ -1099,6 +1101,17 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
     let state = TempStateDir::new();
     let maximum_id = json!("x".repeat(1022));
     assert_eq!(maximum_id.to_string().len(), 1024);
+    let init = mcp_wire(
+        state.path(),
+        [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize_params("2025-06-18")}),
+        ],
+    );
+    let init: Value = serde_json::from_str(&init).unwrap();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for hint in ["--mcp-access", "cite:", "requests[]", "pleb_evidence"] {
+        assert!(instructions.contains(hint));
+    }
     let stdout = mcp_wire(
         state.path(),
         [json!(1), maximum_id.clone()]
@@ -1114,7 +1127,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert!(bytes <= 8734, "tools/list response grew to {bytes} bytes");
+                assert!(bytes < 9050, "tools/list response grew to {bytes} bytes");
             }
             eprintln!(
                 "tools/list response with {}-byte ID: {bytes} bytes",
@@ -1144,8 +1157,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         assert_eq!(tool.as_object().unwrap().len(), 3, "{name}");
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
-            assert!(bytes <= 950, "evidence descriptor is {bytes} bytes");
-            assert!(bytes <= 940, "evidence descriptor grew to {bytes} bytes");
+            assert!(bytes <= 1170, "evidence descriptor grew to {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             assert_eq!(properties.len(), 15);
             assert!(properties["action"]["enum"].is_array());
@@ -1165,6 +1177,15 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 "Inline text, at most 1.5 MiB."
             );
         }
+        let hints: &[&str] = match name {
+            "evidence" => &["action", "collection", "citation", "query", "left", "right"],
+            "search" => &["site", "mode"],
+            "map" | "crawl" => &["path_filter"],
+            _ => &[],
+        };
+        for &key in hints {
+            assert!(properties[key]["description"].is_string());
+        }
         let canonical_properties = &input["properties"];
         assert!(
             properties
@@ -1181,7 +1202,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             );
             let canonical =
                 if name == "evidence" && matches!(key.as_str(), "citation" | "left" | "right") {
-                    json!({"type": "string"})
+                    json!({"type": "string","description":canonical_properties[key]["description"]})
                 } else {
                     canonical_properties[key].clone()
                 };

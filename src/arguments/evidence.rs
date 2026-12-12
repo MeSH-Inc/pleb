@@ -41,7 +41,7 @@ pub struct EvidenceCaptureArguments {
     /// Public HTTP(S) URL to capture.
     pub url: HttpUrl,
     /// Require this SHA-256 digest of the acquired source bytes.
-    #[arg(long = "expect-sha256")]
+    #[arg(long = "expect-sha256", alias = "expected-sha256")]
     pub expected_sha256: Option<Sha256Digest>,
     /// Byte budget for a new collection, or expected budget for an existing one.
     #[arg(long)]
@@ -91,6 +91,7 @@ impl EvidenceImportArguments {
 
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EvidenceReadArguments {
+    /// cite:<collection>/<id>#<locator>[@start..end]
     #[schemars(with = "CitationHandle")]
     pub citation: String,
     /// Maximum bytes returned from the cited passage.

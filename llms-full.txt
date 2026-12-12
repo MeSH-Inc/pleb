@@ -278,6 +278,8 @@ These apply to every subcommand, before or after its name.
 
 ## Local Evidence Snapshots and Citations
 
+Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
+
 `pleb evidence` stores immutable source bytes, clean Markdown, and provenance in explicit local collections under `<state_dir>/evidence/`. Directories use `0o700` and files use `0o600`. Collections survive `pleb session clear`. Fetch, extract, crawl, and map do not pin evidence automatically. Collection limits reject new writes when full, preserving existing citations.
 
 ### Evidence CLI

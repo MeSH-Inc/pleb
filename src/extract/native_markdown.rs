@@ -750,11 +750,15 @@ fn rewrite_inline_segment_slice(
     }
 }
 
-fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
+pub(super) fn count_byte_run(bytes: &[u8], start: usize, target: u8) -> usize {
     bytes[start..].iter().take_while(|&&b| b == target).count()
 }
 
-fn find_closing_backticks(bytes: &[u8], mut i: usize, expected_run: usize) -> Option<usize> {
+pub(super) fn find_closing_backticks(
+    bytes: &[u8],
+    mut i: usize,
+    expected_run: usize,
+) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == b'`' {
             let run = count_byte_run(bytes, i, b'`');

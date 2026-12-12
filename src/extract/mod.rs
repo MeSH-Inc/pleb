@@ -414,12 +414,23 @@ pub(crate) fn longest_backtick_run(s: &str) -> usize {
 pub(crate) fn effective_data_format(
     mime: Option<&str>,
     page_url: &::url::Url,
+    body: &[u8],
 ) -> Option<data::DataFormat> {
     if let Some(fmt) = data::detect_data_format(mime) {
         return Some(fmt);
     }
     if mime == Some("text/plain") {
         let path = page_url.path().trim_end_matches('/').as_bytes();
+        if matches!(body.trim_ascii_start().first(), Some(b'{' | b'[')) {
+            if ends_with_ascii_ignore_case(path, b".json") {
+                return Some(data::DataFormat::Json);
+            }
+            if ends_with_ascii_ignore_case(path, b".ndjson")
+                || ends_with_ascii_ignore_case(path, b".jsonl")
+            {
+                return Some(data::DataFormat::Ndjson);
+            }
+        }
         if ends_with_ascii_ignore_case(path, b".csv") {
             return Some(data::DataFormat::Csv);
         }
@@ -457,7 +468,7 @@ pub(crate) fn extract_document_bytes_draft(
             .windows(b"jsonfeed.org/version/1".len())
             .any(|w| w == b"jsonfeed.org/version/1");
     if !is_json_feed_candidate {
-        if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
+        if let Some(data_format) = effective_data_format(mime.as_deref(), page_url, body) {
             let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
             let bounded = if byte_truncated {
                 &body[..data::MAX_DATA_EXTRACT_BYTES]
@@ -619,7 +630,9 @@ pub(crate) fn extract_document_core(
             .into()
     } else if feed::is_feed_document(mime.as_deref(), body) {
         feed::extract_feed(body, page_url, mime.as_deref(), &inner)?.into()
-    } else if let Some(data_format) = effective_data_format(mime.as_deref(), page_url) {
+    } else if let Some(data_format) =
+        effective_data_format(mime.as_deref(), page_url, body.as_bytes())
+    {
         data::extract_structured_data_draft(body, data_format, options)
     } else {
         extract_document_parsed_inner(
@@ -644,7 +657,12 @@ fn extract_document_parsed_inner(
     mime: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<ExtractedDocument> {
-    if transcript::is_transcript_document(mime, body) {
+    let is_transcript = if mime == Some("application/octet-stream") {
+        transcript::octet_transcript(page_url.path(), body.as_bytes())
+    } else {
+        transcript::is_transcript_document(mime, body)
+    };
+    if is_transcript {
         return transcript::extract_transcript(body, options);
     }
 
@@ -966,9 +984,28 @@ fn finalize_document(
                     section.warning = Some(focus::AUTHENTICATED_SECTION_MISS.to_owned());
                 }
             }
-            if matches.iter().all(|section| !section.matched) {
+            let misses: Vec<_> = matches
+                .iter()
+                .filter(|s| !s.matched)
+                .map(|s| format!("{:?}", s.selector))
+                .collect();
+            if !misses.is_empty() {
+                let warning = if redact_authenticated_misses {
+                    focus::AUTHENTICATED_SECTION_MISS.to_owned()
+                } else {
+                    format!(
+                        "section(s) not matched: {} — use --outline to inspect headings",
+                        misses.join(", ")
+                    )
+                };
+                doc.warning = Some(match doc.warning.take() {
+                    Some(previous) => format!("{previous}; {warning}"),
+                    None => warning,
+                });
+            }
+            if misses.len() == matches.len() {
                 let comment =
-                    focus::section_miss_comment(matches[0].warning.as_deref().unwrap_or_default());
+                    focus::section_miss_comment(doc.warning.as_deref().unwrap_or_default());
                 apply_document_projection(
                     doc,
                     bounded_markdown_projection(&comment, options.max_bytes, None),
@@ -1071,6 +1108,20 @@ pub(crate) fn detect_binary_content_full(
     body: &[u8],
 ) -> Option<Option<String>> {
     detect_binary_content_bounded(content_type, body, true, body.len())
+}
+
+pub(crate) fn detect_binary_for_path(
+    content_type: Option<&str>,
+    body: &[u8],
+    path: &str,
+    sniff_magic: bool,
+) -> Option<Option<String>> {
+    if extract_mime(content_type).as_deref() == Some("application/octet-stream")
+        && transcript::octet_transcript(path, body)
+    {
+        return None;
+    }
+    detect_binary_content_bounded(content_type, body, sniff_magic, body.len())
 }
 
 fn detect_binary_content_bounded(
@@ -1567,8 +1618,126 @@ fn is_passthrough_non_html(content_type: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
-mod utf8_suffix_tests {
+mod document_tests {
     use super::*;
+
+    #[test]
+    fn headings_and_all_unmatched_selectors_survive_projection() {
+        let url = ::url::Url::parse("https://example.org").unwrap();
+        for first in ["2. http message components", "Allocator API", "Missing"] {
+            let options = ExtractOptions {
+                sections: vec![first.into(), "Lost".into(), "Absent".into()],
+                ..Default::default()
+            };
+            let doc = extract_document("<main><h2><a href='#two'>2.</a> HTTP Message Components</h2><p>Example</p><h3><code>Allocator</code> <strong>API</strong></h3><p>Details</p></main>", &url,Some("text/html"),&options).unwrap();
+            let warning = doc.warning.unwrap();
+            assert!(
+                warning.contains("Lost")
+                    && warning.contains("Absent")
+                    && warning.contains("--outline")
+            );
+            assert_eq!(warning.contains("Missing"), first == "Missing");
+            assert_eq!(
+                doc.content.contains("Details"),
+                first != "Missing",
+                "{}",
+                doc.content
+            );
+            assert!(!doc.content.contains(r"2\."));
+        }
+        let section = focus::extract_section_with_redaction(
+            r"## 5\. \[Read\-Only\] **Files** __API__ \#1",
+            "5. [Read-Only] Files API #1",
+            false,
+        );
+        assert!(section.matched);
+    }
+
+    #[test]
+    fn section_selectors_keep_literal_identifier_punctuation() {
+        let url = ::url::Url::parse("https://example.org").unwrap();
+        for (mime, body, selector) in [
+            (
+                "text/html",
+                "<main><h2>char*</h2><p>wanted</p><h2>char</h2><p>other</p></main>",
+                "char*",
+            ),
+            (
+                "text/html",
+                "<main><h2><code>char*</code></h2><p>wanted</p><h2>char</h2><p>other</p></main>",
+                "char*",
+            ),
+            (
+                "text/markdown",
+                "## `__init__`\n\nwanted\n\n## init\n\nother",
+                "__init__",
+            ),
+        ] {
+            let opts = ExtractOptions {
+                sections: vec![selector.into()],
+                ..Default::default()
+            };
+            let doc = extract_document(body, &url, Some(mime), &opts).unwrap();
+            assert!(
+                doc.content.contains("wanted") && !doc.content.contains("other"),
+                "{}",
+                doc.content
+            );
+        }
+    }
+
+    #[test]
+    fn octet_stream_requires_text_and_transcript_signature() {
+        let ct = Some("application/octet-stream");
+        let url = ::url::Url::parse("https://example.org/talk.srt").unwrap();
+        for body in [
+            "1\n00:00:01,000 --> 00:00:03,000\nHello",
+            "WEBVTT\n\n00:01.000 --> 00:03.000\nHello",
+        ] {
+            assert!(detect_binary_for_path(ct, body.as_bytes(), url.path(), true).is_none());
+            assert!(detect_binary_for_path(ct, body.as_bytes(), "/x.bin", true).is_some());
+            assert!(detect_binary_content(ct, body.as_bytes()).is_some());
+            let doc = extract_document_bytes(body.as_bytes(), &url, ct, &ExtractOptions::default())
+                .unwrap();
+            assert_eq!(doc.content, "[00:01] Hello");
+        }
+        for body in [
+            b"WEBVTT\n\xff".as_slice(),
+            b"WEBVTT\n\0",
+            b"WEBVTTx",
+            b"WEBVTT comment",
+            b"WEBVTT\n\n00:01.000 --> 00:03.000\n",
+            b"WEBVTT\n\nNOTE\n00:01.000 --> 00:03.000\nignored",
+            b"1\n00:00:00,000 --> nope\nHello",
+            b"ordinary text",
+        ] {
+            assert!(detect_binary_for_path(ct, body, "/x.vtt", true).is_some());
+        }
+        let body="WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n\n00:10.000 --> 00:11.000\nThere\n\n01:00.000 --> 01:01.000\nAgain\n\n01:02.000 --> 01:04.000\n<v Bob>Bye";
+        let doc = extract_document(body, &url, ct, &ExtractOptions::default()).unwrap();
+        assert_eq!(
+            doc.content,
+            "[00:00] Hi\nThere\n[01:00] Again\n[01:02] **[Bob]:** Bye"
+        );
+    }
+
+    #[test]
+    fn json_extensions_need_a_structured_prefix() {
+        for ext in ["JSON", "ndjson", "jsonl"] {
+            let url = ::url::Url::parse(&format!("https://example.org/data.{ext}")).unwrap();
+            let mime = Some("text/plain");
+            assert!(effective_data_format(mime, &url, b"<html>").is_none());
+            let fmt = effective_data_format(mime, &url, b" \n {").unwrap();
+            assert_eq!(
+                fmt,
+                if ext == "JSON" {
+                    data::DataFormat::Json
+                } else {
+                    data::DataFormat::Ndjson
+                }
+            );
+        }
+    }
 
     #[test]
     fn ascii_suffix_checks_handle_multibyte_utf8_paths() {
@@ -1578,12 +1747,12 @@ mod utf8_suffix_tests {
 
         let csv_url = ::url::Url::parse("https://example.com/data/table.CSV").unwrap();
         assert_eq!(
-            effective_data_format(Some("text/plain"), &csv_url),
+            effective_data_format(Some("text/plain"), &csv_url, b""),
             Some(data::DataFormat::Csv)
         );
         let non_ascii_url = ::url::Url::parse("https://example.com/%E6%97%A5").unwrap();
         assert_eq!(
-            effective_data_format(Some("text/plain"), &non_ascii_url),
+            effective_data_format(Some("text/plain"), &non_ascii_url, b""),
             None
         );
     }

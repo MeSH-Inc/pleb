@@ -1050,26 +1050,33 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     }
                 } else {
                     if !quiet {
+                        use std::fmt::Write as _;
+                        let mut block = String::new();
                         for cue in fetch_stderr_cues(&res, &opts, ctx.is_authenticated()) {
-                            eprintln!("{cue}");
+                            writeln!(block, "{cue}").unwrap();
                         }
                         if let Some(warning) = &res.warning {
-                            eprintln!("Warning: {}", warning);
+                            writeln!(block, "Warning: {}", warning).unwrap();
                         }
                         if let Some(next_offset) = res.next_offset {
-                            eprintln!("Next-Offset: {}", next_offset);
+                            writeln!(block, "Next-Offset: {}", next_offset).unwrap();
                         }
                         if res.cached {
-                            eprintln!(
+                            writeln!(
+                                block,
                                 "Status: {} | Strategy: {} | Cached: true | Time: {}ms\n",
                                 res.status_code, res.strategy, res.timing_ms
-                            );
+                            )
+                            .unwrap();
                         } else {
-                            eprintln!(
+                            writeln!(
+                                block,
                                 "Status: {} | Strategy: {} | Time: {}ms\n",
                                 res.status_code, res.strategy, res.timing_ms
-                            );
+                            )
+                            .unwrap();
                         }
+                        eprint!("{block}");
                     }
                     if let Some(ref path) = output {
                         write_cli_output_file(
@@ -1155,7 +1162,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             printed_any = true;
                         }
                         BatchItemResult::Failure(f) => {
-                            eprintln!("error [{}]: {}", f.url, f.error);
+                            eprintln!(
+                                "error [{}]: {}",
+                                f.url,
+                                plain_error_message(&f.error, f.exit_code, f.block_reason)
+                            );
                         }
                     }
                 }
@@ -1274,34 +1285,36 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             } else {
                 if !quiet {
+                    use std::fmt::Write as _;
+                    let mut block = String::new();
                     if let Some(ref title) = doc.title {
-                        eprintln!("Title: {title}");
+                        writeln!(block, "Title: {title}").unwrap();
                     }
                     if let Some(provenance) = pleb::extract::format_provenance_line(
                         doc.published_date.as_deref(),
                         doc.author.as_deref(),
                     ) {
-                        eprintln!("{provenance}");
+                        writeln!(block, "{provenance}").unwrap();
                     }
                     if let Some(cue) = extract_opts.sections_cue(
                         doc.pre_slice_sections.as_ref(),
                         &doc.content,
                         Surface::CliExtract,
                     ) {
-                        eprintln!("{cue}");
+                        writeln!(block, "{cue}").unwrap();
                     }
                     if !plan.resource_manifest {
                         if let Some(cue) =
                             fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
                         {
-                            eprintln!("{cue}");
+                            writeln!(block, "{cue}").unwrap();
                         }
                     }
                     if !plan.tool_manifest {
                         if let Some(cue) =
                             pleb::extract::format_webmcp_cue(&doc.tools, Surface::CliExtract)
                         {
-                            eprintln!("{cue}");
+                            writeln!(block, "{cue}").unwrap();
                         }
                     }
                     if let Some(cue) = pleb::extract::format_ui_gates_cue(
@@ -1309,15 +1322,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
                         Surface::CliExtract,
                     ) {
-                        eprintln!("{cue}");
+                        writeln!(block, "{cue}").unwrap();
                     }
                     if let Some(ref warning) = doc.warning {
-                        eprintln!("Warning: {warning}");
+                        writeln!(block, "Warning: {warning}").unwrap();
                     }
                     if let Some(next_offset) = doc.next_offset {
-                        eprintln!("Next-Offset: {next_offset}");
+                        writeln!(block, "Next-Offset: {next_offset}").unwrap();
                     }
-                    eprintln!("Bytes: {content_bytes} | Time: {timing_ms}ms\n");
+                    writeln!(block, "Bytes: {content_bytes} | Time: {timing_ms}ms\n").unwrap();
+                    eprint!("{block}");
                 }
                 if let Some(ref path) = output {
                     write_file_atomic(path, doc.content.as_bytes())
@@ -2656,7 +2670,27 @@ fn emit_cli_error(err: &CliError, json: bool) {
         }
         eprintln!("{}", payload);
     } else {
-        eprintln!("error: {}", err.message);
+        eprintln!("{}", plain_cli_error(err));
+    }
+}
+
+fn plain_cli_error(err: &CliError) -> String {
+    format!(
+        "error: {}",
+        plain_error_message(&err.message, err.exit_code, err.block_reason)
+    )
+}
+
+fn plain_error_message(
+    message: &str,
+    code: u8,
+    reason: Option<pleb::policy::BlockReason>,
+) -> String {
+    match reason {
+        Some(reason) if code == 2 => {
+            format!("{message} [block_reason: {reason}; do not retry via pleb]")
+        }
+        _ => message.to_owned(),
     }
 }
 
@@ -2725,6 +2759,27 @@ fn fetch_stderr_cues(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_challenge_includes_retry_guidance() {
+        let reason = Some(pleb::policy::BlockReason::BotChallenge);
+        assert_eq!(
+            plain_error_message("blocked", 2, reason),
+            "blocked [block_reason: bot_challenge; do not retry via pleb]"
+        );
+        assert_eq!(plain_error_message("other", 1, reason), "other");
+    }
+
+    #[test]
+    fn challenge_error_includes_reason_and_retry_guidance() {
+        let mut error = CliError::invalid_input("blocked");
+        error.exit_code = 2;
+        error.block_reason = Some(pleb::policy::BlockReason::BotChallenge);
+        assert_eq!(
+            plain_cli_error(&error),
+            "error: blocked [block_reason: bot_challenge; do not retry via pleb]"
+        );
+    }
 
     #[test]
     fn authenticated_fetch_stderr_cues_contain_only_counts_and_actions() {

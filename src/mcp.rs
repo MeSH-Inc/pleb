@@ -382,7 +382,7 @@ async fn dispatch_method(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell."
+                "instructions": "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end]."
             }))
         }
         "ping" => Ok(json!({})),
@@ -548,7 +548,7 @@ pub fn plan_tool_call(
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
 }
 
-/// Fetch URLs (single local/public, batch public).
+/// Fetch URL or public batch.
 ///
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]
@@ -559,7 +559,7 @@ pub struct FetchToolArguments {
     pub fetch: FetchArguments,
 }
 
-/// Extract inline text or staged PDFs offline.
+/// Extract text or PDFs offline.
 ///
 /// Pass exactly one of `content` or `artifact_path`.
 #[derive(JsonSchema)]
@@ -570,7 +570,7 @@ pub struct ExtractToolArguments {
     pub extract: ExtractArguments,
 }
 
-/// Search with DuckDuckGo fallback.
+/// Search the web.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
     #[schemars(flatten)]
@@ -584,7 +584,7 @@ pub struct CrawlToolArguments {
     pub crawl: CrawlArguments,
 }
 
-/// Discover sitemap and page URLs.
+/// Map site URLs.
 #[derive(JsonSchema)]
 pub struct MapToolArguments {
     #[schemars(flatten)]
@@ -610,9 +610,9 @@ pub enum EvidenceActionKind {
 /// representation, while all other actions operate on local snapshots.
 #[derive(Deserialize, JsonSchema)]
 pub struct EvidenceToolArguments {
-    /// Action.
+    /// One operation.
     action: EvidenceActionKind,
-    /// Collection.
+    /// Requires CLI --mcp-access.
     collection: Option<CollectionName>,
     /// URL.
     url: Option<HttpUrl>,
@@ -624,20 +624,20 @@ pub struct EvidenceToolArguments {
     ///
     /// Verify the existing collection byte limit.
     max_collection_bytes: Option<CollectionByteLimit>,
-    /// Citation.
+    /// cite:col/id#locator[@start..end]
     citation: Option<CitationHandle>,
-    /// Query.
+    /// Local passages.
     query: Option<NonblankString>,
     /// Limit.
     ///
     /// Maximum number of matching passages; the default is eight passages.
     #[serde(default)]
     limit: EvidenceSearchLimit,
-    /// Left.
+    /// cite: or col/id.
     ///
     /// Left diff operand; both operands must be citations or both must be collection/snapshot IDs.
     left: Option<DiffReference>,
-    /// Right.
+    /// Same form as left.
     ///
     /// Right diff operand; both operands must be citations or both must be collection/snapshot IDs.
     right: Option<DiffReference>,
@@ -2457,6 +2457,13 @@ fn format_structured_map(
             "truncated": result.stop_reason != crawl::TraversalStopReason::FrontierExhausted
                 || urls < total || leaves < total_leaves || failures < total_failures || result.omitted_document_leaves > 0,
         });
+        if result.sitemap_incomplete {
+            metadata["sitemap_incomplete"] = json!(true);
+        }
+        if let Some(cue) = result.sitemap_cue() {
+            text.push_str(&format!("\n{cue}"));
+            metadata["sitemap_total_matching"] = json!(result.sitemap_total_matching);
+        }
         set_optional(
             &mut metadata,
             "seed_final_origin",
@@ -2513,6 +2520,9 @@ fn format_mcp_map_output(req_id: &Value, result: &crawl::MapResult, host: &str) 
         result.stop_reason.as_str(),
         result.timing_ms
     );
+    if let Some(cue) = result.sitemap_cue() {
+        summary.push_str(&format!("\n{cue}"));
+    }
     if let Some(ref origin) = result.seed_final_origin {
         summary.push_str(&format!(
             "\nSeed-Final-Origin: {}",
@@ -2806,14 +2816,183 @@ fn evidence_metadata(action: EvidenceActionKind, output: &impl Serialize) -> Val
 }
 
 fn evidence_success(budget: WireBudget<'_>, metadata: &Value) -> Value {
+    evidence_summary(budget, metadata, &[])
+}
+
+fn evidence_summary(budget: WireBudget<'_>, metadata: &Value, original: &[(&str, usize)]) -> Value {
+    const LIMIT: usize = 8192;
+    const NOTICE: usize = 96;
     if !budget.structured {
         return tool_ok(metadata.to_string());
     }
-    let action = metadata["action"].as_str().expect("evidence action name");
-    let text = metadata["citation"].as_str().map_or_else(
-        || format!("Evidence {action} complete."),
-        |citation| format!("Citation: {citation}"),
-    );
+    use std::fmt::Write as _;
+    let rows = |key: &str| {
+        metadata[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+        row[key].as_str().unwrap_or_default()
+    }
+    let count = |key: &str| {
+        original
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map_or_else(|| rows(key).len(), |(_, n)| *n)
+    };
+    let mut text = String::new();
+    let mut row_ends = Vec::new();
+    let mut total = 0;
+    let mut kind = "units";
+    let mut truncated = false;
+    match field(metadata, "action") {
+        "search" => {
+            kind = "matches";
+            total = count("matches")
+                .max(metadata["total_matches"].as_u64().unwrap_or_default() as usize);
+            writeln!(text, "{total} matches").unwrap();
+            for (i, hit) in rows("matches").iter().take(20).enumerate() {
+                let citation = hit["snippet_citation"]
+                    .as_str()
+                    .unwrap_or_else(|| field(hit, "citation"));
+                writeln!(
+                    text,
+                    "[{}] {citation} ({:.160}) — {:.512}",
+                    i + 1,
+                    field(hit, "heading"),
+                    field(hit, "snippet")
+                )
+                .unwrap();
+                row_ends.push(text.len());
+            }
+        }
+        "capture" => {
+            writeln!(
+                text,
+                "Citation: {} ({} units, sha256={:.12}...)",
+                field(metadata, "citation"),
+                metadata["unit_count"],
+                field(metadata, "acquired_sha256")
+            )
+            .unwrap();
+            total =
+                count("units").max(metadata["unit_count"].as_u64().unwrap_or_default() as usize);
+            if rows("units").iter().any(|u| u["locator"] == "doc") {
+                row_ends.push(text.len());
+            }
+            for unit in rows("units")
+                .iter()
+                .filter(|u| u["locator"] != "doc")
+                .take(12)
+            {
+                writeln!(
+                    text,
+                    "#{} {:.200}",
+                    field(unit, "locator"),
+                    field(unit, "heading")
+                )
+                .unwrap();
+                row_ends.push(text.len());
+            }
+        }
+        "list" => {
+            let snapshots = metadata.get("snapshots").is_some();
+            let key = if snapshots {
+                "snapshots"
+            } else {
+                "collections"
+            };
+            kind = key;
+            total = count(key);
+            writeln!(text, "{total} {key}").unwrap();
+            for item in rows(key).iter().take(40) {
+                if snapshots {
+                    writeln!(
+                        text,
+                        "{} | {} bytes",
+                        field(item, "citation"),
+                        item["bytes_on_disk"]
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        text,
+                        "{} | {} snapshots | {} bytes",
+                        field(item, "collection"),
+                        item["snapshot_count"],
+                        item["total_bytes"]
+                    )
+                    .unwrap();
+                }
+                row_ends.push(text.len());
+            }
+        }
+        "diff" => {
+            writeln!(
+                text,
+                "{} → {}",
+                field(metadata, "left_citation"),
+                field(metadata, "right_citation")
+            )
+            .unwrap();
+            if let Some(diff) = metadata["line_diff"].as_str() {
+                truncated = metadata["line_diff_truncated"] == true || diff.len() > LIMIT;
+                writeln!(
+                    text,
+                    "Passage changed: {}\n{diff:.8192}",
+                    metadata["passage_changed"]
+                )
+                .unwrap();
+            } else {
+                for (label, key) in [
+                    ("Changed", "changed_units"),
+                    ("Added", "added_units"),
+                    ("Removed", "removed_units"),
+                    ("Ambiguous", "ambiguous_units"),
+                ] {
+                    total += count(key);
+                    writeln!(text, "{label}: {}", count(key)).unwrap();
+                }
+                for unit in rows("changed_units").iter().take(12).map(|u| &u["right"]) {
+                    writeln!(
+                        text,
+                        "{} {:.200}",
+                        field(unit, "citation"),
+                        field(unit, "heading")
+                    )
+                    .unwrap();
+                    row_ends.push(text.len());
+                }
+            }
+        }
+        "delete" => write!(
+            text,
+            "Deleted {}/{} ({} snapshots remaining, {} bytes)",
+            field(metadata, "collection"),
+            field(metadata, "deleted_snapshot_id"),
+            metadata["remaining_snapshots"],
+            metadata["total_bytes"]
+        )
+        .unwrap(),
+        _ => unreachable!("reads use a separate renderer"),
+    }
+    if text.len() > LIMIT || row_ends.len() < total || truncated {
+        let cap = LIMIT - NOTICE;
+        let shown = row_ends.partition_point(|&end| end <= cap);
+        if shown < total {
+            let end = if shown > 0 {
+                row_ends[shown - 1]
+            } else {
+                text.len().min(cap)
+            };
+            text.truncate(text.floor_char_boundary(end));
+            writeln!(text, "... (showing {shown} of {total} {kind})").unwrap();
+        } else {
+            text.truncate(text.floor_char_boundary(cap));
+            text.push_str("\n... (truncated)\n");
+        }
+    }
     tool_success(text, Some(metadata.clone()))
 }
 
@@ -2851,6 +3030,12 @@ fn fit_evidence_prefix(
             _ => unreachable!("evidence collection field contains an array"),
         })
         .collect();
+    let original: Vec<_> = fields
+        .iter()
+        .copied()
+        .zip(lists.iter().map(Vec::len))
+        .collect();
+    let render = |value: &Value| evidence_summary(budget, value, &original);
     let total = lists.iter().map(Vec::len).sum::<usize>();
     if metadata["action"] == "search" && metadata["match_outcome"] == "matched" {
         let Some(first) = lists[0].first_mut() else {
@@ -2859,13 +3044,13 @@ fn fit_evidence_prefix(
         let mut candidate = metadata.clone();
         set_omission(&mut candidate, omitted, total - 1);
         candidate["matches"] = json!([first]);
-        if !fits_evidence(budget, &evidence_success(budget, &candidate)) {
+        if !fits_evidence(budget, &render(&candidate)) {
             first["snippet"] = json!("");
             first["snippet_citation"] = Value::Null;
             first["heading"] = json!("");
             first["heading_path"] = json!([]);
             candidate["matches"] = json!([first]);
-            if !fits_evidence(budget, &evidence_success(budget, &candidate)) {
+            if !fits_evidence(budget, &render(&candidate)) {
                 return Err(evidence_wire_error());
             }
         }
@@ -2897,7 +3082,7 @@ fn fit_evidence_prefix(
             remaining -= retained;
         }
         set_omission(&mut metadata, omitted, total - count);
-        evidence_success(budget, &metadata)
+        render(&metadata)
     };
     fit_evidence(budget, maximum.saturating_sub(minimum), &mut candidate)
 }
@@ -3389,6 +3574,8 @@ mod wire_tests {
             from_sitemap: 5000,
             pages_attempted: 1,
             sitemaps_fetched: 1,
+            sitemap_total_matching: Some(5200),
+            sitemap_incomplete: true,
             failed_pages: Vec::new(),
             document_leaves: Vec::new(),
             omitted_document_leaves: 0,
@@ -3398,6 +3585,8 @@ mod wire_tests {
         let response = emitted_result(&id, format_structured_map(budget, &map, seed)).await;
         let text = response["content"][0]["text"].as_str().unwrap();
         let machine = &response["structuredContent"];
+        assert!(text.contains("5000 of at least 5200 matching sitemap URLs"));
+        assert_eq!(machine["sitemap_incomplete"], true);
         let urls = machine["urls"].as_array().unwrap();
         assert!(!urls.is_empty() && urls.len() < 5000);
         assert_eq!(machine["wire_omitted_urls"], 5000 - urls.len());
@@ -3524,6 +3713,10 @@ mod wire_tests {
                 let result = emitted_result(&id, Ok(result)).await;
                 let metadata: Value = if structured {
                     let metadata = result["structuredContent"].clone();
+                    if action == "diff" {
+                        let text = result["content"][0]["text"].as_str().unwrap();
+                        assert!(text.contains("Added: 18") && text.contains("of 72 units"));
+                    }
                     if action == "capture" {
                         assert!(serde_json::to_vec(&metadata).unwrap().len() <= 65_536);
                     }
@@ -3565,6 +3758,80 @@ mod wire_tests {
             metadata["omitted_line_diff_bytes"],
             full_diff.len() - diff.len()
         );
+    }
+
+    #[test]
+    fn evidence_text_reports_capped_and_byte_limited_rows() {
+        let budget = WireBudget {
+            id: &json!(1),
+            structured: true,
+        };
+        for (meta, notice) in [
+            (
+                json!({"action":"search","matches":vec![json!({});21]}),
+                "showing 20 of 21 matches",
+            ),
+            (
+                json!({"action":"list","collections":vec![json!({});41]}),
+                "showing 40 of 41 collections",
+            ),
+            (
+                json!({"action":"capture","units":vec![json!({});13]}),
+                "showing 12 of 13 units",
+            ),
+            (
+                json!({"action":"search","matches":vec![json!({"snippet":"猫".repeat(512)});20]}),
+                "showing 5 of 20 matches",
+            ),
+            (
+                json!({"action":"diff","line_diff":"猫".repeat(4000)}),
+                "(truncated)",
+            ),
+        ] {
+            let result = evidence_success(budget, &meta);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= 8192 && text.contains(notice), "{notice}");
+        }
+    }
+
+    #[test]
+    fn structured_evidence_has_bounded_readable_text() {
+        let budget = WireBudget {
+            id: &json!(1),
+            structured: true,
+        };
+        for (meta, expected) in [
+            (
+                json!({"action":"capture","citation":"cite:c/id#doc","unit_count":2,"acquired_sha256":"0123456789abcdef","units":[{"locator":"sec:0","heading":"Intro"}]}),
+                "#sec:0 Intro",
+            ),
+            (
+                json!({"action":"search","total_matches":20,"matches":vec![json!({"snippet_citation":"cite:c/id#doc@0..3","heading":"Intro","snippet":"猫".repeat(800)});20]}),
+                "cite:c/id#doc@0..3 (Intro) — 猫",
+            ),
+            (
+                json!({"action":"list","collections":[{"collection":"papers","snapshot_count":3,"total_bytes":25}]}),
+                "papers | 3 snapshots | 25 bytes",
+            ),
+            (
+                json!({"action":"list","snapshots":[{"citation":"cite:c/id#doc","bytes_on_disk":42}]}),
+                "cite:c/id#doc | 42 bytes",
+            ),
+            (
+                json!({"action":"diff","changed_units":[{"right":{"citation":"cite:c/id#doc","heading":"Updated"}}]}),
+                "cite:c/id#doc Updated",
+            ),
+            (json!({"action":"diff","line_diff":"+ added"}), "+ added"),
+            (
+                json!({"action":"delete","collection":"c","deleted_snapshot_id":"id","remaining_snapshots":1,"total_bytes":4}),
+                "Deleted c/id",
+            ),
+        ] {
+            let result = evidence_success(budget, &meta);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() <= 8192 && text.contains(expected), "{text}");
+            assert_eq!(result["structuredContent"], meta);
+        }
     }
 
     #[test]

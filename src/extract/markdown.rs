@@ -325,6 +325,33 @@ struct CompactTableRow {
     all_empty: bool,
 }
 
+/// Keep inner ATX headings below a level-two feed entry or PDF page.
+pub(crate) fn demote_nested_headings(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut fence = FenceTracker::default();
+    let mut first = true;
+    for line in md.lines() {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let is_outside = matches!(fence.step(line), FenceLine::Outside);
+        if is_outside {
+            let trimmed_start = line.trim_start();
+            if let Some((level, _, title)) = split_atx_heading(trimmed_start) {
+                let demoted = usize::from((level + 2).min(6));
+                let hashes = "#".repeat(demoted);
+                out.push_str(&hashes);
+                out.push(' ');
+                out.push_str(title);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 pub fn compact_markdown(md: &str) -> String {
     let mut out_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut pending_table: Vec<CompactTableRow> = Vec::new();

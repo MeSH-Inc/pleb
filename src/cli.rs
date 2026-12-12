@@ -250,7 +250,7 @@ pub enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, and pleb_status
+    /// Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
     Mcp {
         #[command(flatten)]
         network: NetworkArguments,
@@ -473,4 +473,26 @@ pub enum DaemonAction {
 pub enum SessionAction {
     /// Stop daemon and clear caches, artifacts, and site/search state (preserves credentials and site-rules.json)
     Clear,
+}
+
+#[test]
+fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
+    let digest = "a".repeat(64);
+    for mut args in [
+        vec!["pleb", "fetch"],
+        vec!["pleb", "evidence", "capture", "audit"],
+    ] {
+        args.extend(["https://example.org", "--expected-sha256", &digest]);
+        Cli::try_parse_from(args).unwrap();
+    }
+    let help = |args: &[&str]| Cli::try_parse_from(args).err().unwrap().to_string();
+    let fetch = help(&["pleb", "fetch", "--help"]);
+    assert!(
+        fetch.contains("Repeat --section")
+            && !fetch.contains("max_bytes")
+            && !fetch.contains("262144")
+    );
+    assert!(help(&["pleb", "mcp", "--help"]).contains("pleb_evidence"));
+    assert!(help(&["pleb", "evidence", "read", "--help"])
+        .contains("cite:<collection>/<id>#<locator>[@start..end]"));
 }

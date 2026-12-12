@@ -437,7 +437,9 @@ pub async fn crawl(
     options: CrawlOptions,
 ) -> Result<CrawlResult> {
     let start = Instant::now();
-    let parsed = Url::parse(start_url)?;
+    let mut parsed = Url::parse(start_url)?;
+    parsed.set_fragment(None);
+    let start_url = parsed.as_str();
     let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
     let max_pages = options.max_pages as usize;
     let max_attempts = options
@@ -531,7 +533,7 @@ pub async fn crawl(
     collected_by_final.insert(seed_final_norm, 0);
     let mut failed: Vec<(u32, usize, CrawlFailure)> = Vec::new();
     let mut leaves = LeafInventory::new(max_discovered_urls);
-    let mut urls_discovered: usize = 0;
+    let mut urls_discovered: usize = 1;
     let mut next_discovery_seq: usize = 1;
     let mut hit_discovery_limit = false;
     let mut output_budget_reached = options
@@ -810,7 +812,10 @@ async fn fetch_and_extract_page(
     };
 
     let nav = fetch::fetch_document_with_links(ctx, &url, &fetch_opts, collect_links).await?;
-    let out = nav.output;
+    let mut out = nav.output;
+    if let Some(index) = out.final_url.find('#') {
+        out.final_url.truncate(index);
+    }
     let redirected_leaf = if let Some(policy) = policy {
         let Ok(page_url) = Url::parse(&out.final_url) else {
             return Ok(None);
@@ -879,7 +884,8 @@ fn enqueue_discovered_links(
     hit_discovery_limit: &mut bool,
 ) {
     let child_depth = parent_depth.saturating_add(1);
-    for (link, title) in links {
+    for (mut link, title) in links {
+        link.set_fragment(None);
         let norm = match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
             CandidateKind::DocumentLeaf(norm, kind) => {
@@ -1137,6 +1143,10 @@ pub struct MapResult {
     pub urls: Vec<String>,
     pub timing_ms: u64,
     pub from_sitemap: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sitemap_total_matching: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sitemap_incomplete: bool,
     pub pages_attempted: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub sitemaps_fetched: usize,
@@ -1153,7 +1163,9 @@ pub struct MapResult {
 
 pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> Result<MapResult> {
     let start = Instant::now();
-    let parsed = Url::parse(start_url)?;
+    let mut parsed = Url::parse(start_url)?;
+    parsed.set_fragment(None);
+    let start_url = parsed.as_str();
     let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
     let limit = options.limit as usize;
     let max_attempts = options.max_attempts as usize;
@@ -1163,6 +1175,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             urls: Vec::new(),
             timing_ms: start.elapsed().as_millis() as u64,
             from_sitemap: 0,
+            sitemap_total_matching: None,
+            sitemap_incomplete: false,
             pages_attempted: 0,
             sitemaps_fetched: 0,
             failed_pages: Vec::new(),
@@ -1218,8 +1232,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     && (!nav.output.content.is_empty()
                         || nav.output.content_outcome != ContentOutcome::Complete) =>
             {
-                let final_url =
+                let mut final_url =
                     Url::parse(&nav.output.final_url).unwrap_or_else(|_| parsed.clone());
+                final_url.set_fragment(None);
                 let seed_origin_ok = if let Some(ref auth_origin) = authorized_seed_origin {
                     CanonicalOrigin::from_url(&final_url).ok().as_ref() == Some(auth_origin)
                 } else {
@@ -1247,7 +1262,6 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
                     listed_urls.insert(normalize_url(start_url));
                     listed_urls.insert(normalize_crawl_url(&final_url));
                     queued_or_expanded.clone_from(&listed_urls);
-                    discovered.push(final_url.to_string());
                     seed_links = nav.discovered_links_with_titles;
                 }
             }
@@ -1285,6 +1299,12 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     )
     .await;
 
+    if !listed_urls.is_empty() && policy.allows_path(&seed_base_url) {
+        discovered.push(seed_base_url.to_string());
+    }
+    let mut sitemap_total_matching = None;
+    let mut sitemap_incomplete = false;
+    let mut use_html = true;
     if options.use_sitemap && discovered.len() < limit {
         let sitemap_result = fetch_sitemap(
             ctx,
@@ -1297,6 +1317,11 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         )
         .await;
         sitemaps_fetched = sitemap_result.sitemaps_fetched;
+        sitemap_incomplete = sitemap_result.incomplete;
+        use_html = sitemap_result.needs_html(limit.saturating_sub(discovered.len()));
+        if sitemap_result.page_urls.len() + discovered.len() >= limit {
+            sitemap_total_matching = Some(sitemap_result.matches.len());
+        }
         for url in sitemap_result.page_urls {
             let norm = normalize_url(&url);
             if listed_urls.insert(norm) {
@@ -1310,18 +1335,20 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     }
 
     let mut queue: VecDeque<(String, u32)> = VecDeque::new();
-    admit_map_links(
-        seed_links,
-        &seed_parent_url,
-        0,
-        limit,
-        &policy,
-        &mut listed_urls,
-        &mut queued_or_expanded,
-        &mut leaves,
-        &mut discovered,
-        &mut queue,
-    );
+    if use_html {
+        admit_map_links(
+            seed_links,
+            &seed_parent_url,
+            0,
+            limit,
+            &policy,
+            &mut listed_urls,
+            &mut queued_or_expanded,
+            &mut leaves,
+            &mut discovered,
+            &mut queue,
+        );
+    }
 
     while discovered.len() < limit && pages_attempted < max_attempts {
         let Some((url, depth)) = queue.pop_front() else {
@@ -1364,7 +1391,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             }
         };
 
-        let page_url = Url::parse(&nav.output.final_url).unwrap_or_else(|_| seed_base_url.clone());
+        let mut page_url =
+            Url::parse(&nav.output.final_url).unwrap_or_else(|_| seed_base_url.clone());
+        page_url.set_fragment(None);
         if !policy.allows_origin(&page_url) {
             remove_discovered_url(&mut discovered, &url);
             continue;
@@ -1433,6 +1462,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         urls: discovered,
         timing_ms: start.elapsed().as_millis() as u64,
         from_sitemap,
+        sitemap_total_matching,
+        sitemap_incomplete,
         pages_attempted,
         sitemaps_fetched,
         failed_pages,
@@ -1457,7 +1488,8 @@ fn admit_map_links(
     queue: &mut VecDeque<(String, u32)>,
 ) {
     let child_depth = parent_depth.saturating_add(1);
-    for (link, title) in links {
+    for (mut link, title) in links {
+        link.set_fragment(None);
         match policy.classify_candidate(&link) {
             CandidateKind::Skip => continue,
             CandidateKind::DocumentLeaf(norm, kind) => {
@@ -1496,6 +1528,18 @@ fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: 
     }
 }
 
+impl MapResult {
+    pub(crate) fn sitemap_cue(&self) -> Option<String> {
+        let total = self.sitemap_total_matching?;
+        let qualifier = if self.sitemap_incomplete {
+            "at least "
+        } else {
+            ""
+        };
+        Some(format!("Showing first {} of {qualifier}{total} matching sitemap URLs. Narrow with --path-filter or raise --limit.", self.from_sitemap))
+    }
+}
+
 pub fn format_map_output(result: &MapResult, host: &str) -> String {
     let mut out = format!(
         "# Site Map: {}\nFound {} URLs (attempted: {}, stop_reason: {})",
@@ -1512,6 +1556,10 @@ pub fn format_map_output(result: &MapResult, host: &str) -> String {
     }
     if !result.failed_pages.is_empty() {
         out.push_str(&format!(" ({} failed)", result.failed_pages.len()));
+    }
+    if let Some(cue) = result.sitemap_cue() {
+        out.push('\n');
+        out.push_str(&cue);
     }
     out.push_str("\n\n");
 
@@ -1540,9 +1588,25 @@ enum ParsedSitemap {
     UrlSet(Vec<String>),
 }
 
+#[derive(Default)]
 struct SitemapDiscovery {
+    incomplete: bool,
+    matches: HashSet<String>,
     page_urls: Vec<String>,
     sitemaps_fetched: usize,
+}
+
+impl SitemapDiscovery {
+    fn needs_html(&self, limit: usize) -> bool {
+        self.page_urls.len() < limit && (self.page_urls.is_empty() || self.incomplete)
+    }
+
+    fn record_page(&mut self, url: Url, norm: String, limit: usize) {
+        // Count through the current XML, even after filling the output.
+        if self.matches.insert(norm) && self.page_urls.len() < limit {
+            self.page_urls.push(url.into());
+        }
+    }
 }
 
 fn is_safe_sitemap_url(base_url: &Url, target: &Url, policy: &DiscoveryPolicy<'_>) -> bool {
@@ -1565,87 +1629,84 @@ async fn fetch_sitemap(
     leaves: &mut LeafInventory,
 ) -> SitemapDiscovery {
     if policy.origin == "null" || limit == 0 {
-        return SitemapDiscovery {
-            page_urls: Vec::new(),
-            sitemaps_fetched: 0,
-        };
+        return SitemapDiscovery::default();
     }
 
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut visited_sitemaps: HashSet<String> = HashSet::new();
-    let mut seen_pages: HashSet<String> = HashSet::new();
-    let mut page_urls: Vec<String> = Vec::new();
-    let mut sitemaps_fetched: usize = 0;
+    let mut result = SitemapDiscovery::default();
 
     let Ok(robots_client) = ctx.robots_client() else {
-        return SitemapDiscovery {
-            page_urls,
-            sitemaps_fetched,
-        };
+        return SitemapDiscovery::default();
     };
 
-    for robots_sitemap in ctx
+    let rules = ctx
         .robots
-        .sitemap_urls_with_policy(&robots_client, base_url.as_str(), options.public_only)
-        .await
-    {
-        queue.push_back((robots_sitemap, 0));
+        .sitemap_rules(&robots_client, base_url.as_str(), options.public_only)
+        .await;
+    if let Some(rules) = &rules {
+        queue.extend(rules.sitemaps.iter().cloned().map(|url| (url, 0)));
     }
     queue.push_back((format!("{}/sitemap.xml", policy.origin), 0));
 
     while let Some((sitemap_url, depth)) = queue.pop_front() {
-        if sitemaps_fetched >= MAX_SITEMAPS || page_urls.len() >= limit {
-            break;
-        }
         let Ok(parsed_sm) = Url::parse(&sitemap_url) else {
+            result.incomplete |= depth > 0;
             continue;
         };
         if !is_safe_sitemap_url(base_url, &parsed_sm, policy) {
+            result.incomplete |= depth > 0;
             continue;
         }
         let sitemap_norm = normalize_crawl_url(&parsed_sm);
-        if !visited_sitemaps.insert(sitemap_norm) {
+        if visited_sitemaps.contains(&sitemap_norm) {
             continue;
         }
-        sitemaps_fetched += 1;
+        if visited_sitemaps.len() >= MAX_SITEMAPS || result.page_urls.len() >= limit {
+            result.incomplete = true;
+            break;
+        }
+        visited_sitemaps.insert(sitemap_norm);
 
-        let resp = match get_sitemap(ctx, base_url, parsed_sm, policy, options.public_only).await {
-            Some(r) if r.status < 400 => r,
-            _ => continue,
-        };
-
-        let Some(xml) = decode_sitemap_body(&resp.body, resp.content_type.as_deref()) else {
+        let Some(resp) = get_sitemap(ctx, base_url, parsed_sm, policy, options.public_only).await
+        else {
+            result.incomplete |= depth > 0;
             continue;
         };
 
-        match parse_sitemap_xml(&xml) {
+        let Some(parsed) =
+            parse_sitemap_response(resp.status, &resp.body, resp.content_type.as_deref())
+        else {
+            result.incomplete |= depth > 0;
+            continue;
+        };
+        result.sitemaps_fetched += 1;
+        match parsed {
             ParsedSitemap::Index(children) => {
                 if depth < MAX_SITEMAP_DEPTH {
                     for child in children {
                         queue.push_back((child, depth + 1));
                     }
+                } else if !children.is_empty() {
+                    result.incomplete = true;
                 }
             }
             ParsedSitemap::UrlSet(urls) => {
                 for url in urls {
-                    let Ok(parsed_url) = Url::parse(&url) else {
+                    let Ok(mut parsed_url) = Url::parse(&url) else {
                         continue;
                     };
+                    parsed_url.set_fragment(None);
+                    if options.respect_robots
+                        && rules
+                            .as_ref()
+                            .is_some_and(|rules| !rules.is_url_allowed(parsed_url.as_str()))
+                    {
+                        continue;
+                    }
                     match policy.classify_candidate(&parsed_url) {
                         CandidateKind::Skip => continue,
                         CandidateKind::DocumentLeaf(norm, kind) => {
-                            if options.respect_robots
-                                && !ctx
-                                    .robots
-                                    .is_allowed_with_policy(
-                                        &robots_client,
-                                        &url,
-                                        options.public_only,
-                                    )
-                                    .await
-                            {
-                                continue;
-                            }
                             leaves.record(
                                 norm,
                                 DiscoveredDocumentLeaf {
@@ -1658,26 +1719,9 @@ async fn fetch_sitemap(
                             );
                         }
                         CandidateKind::Page(norm) => {
-                            if page_urls.len() >= limit
-                                || listed_urls.contains(&norm)
-                                || seen_pages.contains(&norm)
-                            {
-                                continue;
+                            if !listed_urls.contains(&norm) {
+                                result.record_page(parsed_url, norm, limit);
                             }
-                            if options.respect_robots
-                                && !ctx
-                                    .robots
-                                    .is_allowed_with_policy(
-                                        &robots_client,
-                                        &url,
-                                        options.public_only,
-                                    )
-                                    .await
-                            {
-                                continue;
-                            }
-                            seen_pages.insert(norm);
-                            page_urls.push(url);
                         }
                     }
                 }
@@ -1685,10 +1729,7 @@ async fn fetch_sitemap(
         }
     }
 
-    SitemapDiscovery {
-        page_urls,
-        sitemaps_fetched,
-    }
+    result
 }
 
 async fn get_sitemap(
@@ -1736,6 +1777,17 @@ async fn get_sitemap(
     None
 }
 
+fn parse_sitemap_response(
+    status: u16,
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> Option<ParsedSitemap> {
+    if status >= 400 {
+        return None;
+    }
+    parse_sitemap_xml(&decode_sitemap_body(bytes, content_type)?)
+}
+
 fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String> {
     if body.starts_with(&[0x1f, 0x8b]) {
         let decoder = GzDecoder::new(body);
@@ -1751,116 +1803,86 @@ fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String
     }
 }
 
-fn parse_sitemap_xml(xml: &str) -> ParsedSitemap {
-    let bytes = xml.as_bytes();
-    let mut is_index = false;
+// Validate the sitemap envelope and nesting without building a second XML tree.
+fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
+    let mut rest = xml.trim_start_matches('\u{feff}').trim_end();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut index = None;
     let mut urls = Vec::new();
-    let mut idx = 0;
-
-    while idx < bytes.len() {
-        let Some(rel_lt) = xml[idx..].find('<') else {
-            break;
-        };
-        let tag_start = idx + rel_lt + 1;
-        if tag_start >= bytes.len() {
-            break;
+    let mut location: Option<String> = None;
+    while !rest.is_empty() {
+        let (text, tag) = rest.split_once('<')?;
+        if stack.is_empty() && !text.trim().is_empty() {
+            return None;
         }
-        let first = bytes[tag_start];
-        if first == b'?' || first == b'!' || first == b'/' {
-            idx = tag_start + 1;
+        if let Some(value) = &mut location {
+            value.push_str(&extract::feed::decode_xml_entities(text));
+        }
+        if let Some(data) = tag.strip_prefix("![CDATA[") {
+            stack.last()?;
+            let (literal, tail) = data.split_once("]]>")?;
+            if let Some(value) = &mut location {
+                value.push_str(literal);
+            }
+            rest = tail;
             continue;
         }
-
-        let mut name_end = tag_start;
-        while name_end < bytes.len() && is_xml_name_char(bytes[name_end]) {
-            name_end += 1;
-        }
-        let raw_name = &xml[tag_start..name_end];
-        let local_name = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
-
-        let next_step = tag_start + xml[tag_start..].chars().next().map_or(1, char::len_utf8);
-
-        if local_name.eq_ignore_ascii_case("sitemapindex") {
-            is_index = true;
-            idx = name_end.max(next_step);
+        if tag.starts_with("!--") {
+            rest = tag.split_once("-->")?.1;
             continue;
         }
-        if !local_name.eq_ignore_ascii_case("loc") {
-            idx = name_end.max(next_step);
+        if tag.starts_with('?') {
+            rest = tag.split_once("?>")?.1;
             continue;
         }
-
-        let Some(rel_gt) = xml[name_end..].find('>') else {
-            break;
-        };
-        let open_end = name_end + rel_gt;
-        if open_end > name_end && bytes[open_end - 1] == b'/' {
-            idx = open_end + 1;
+        let end = extract::feed::find_tag_end(&rest[text.len()..])?;
+        rest = &tag[end..];
+        let tag = tag[..end - 1].trim_end();
+        if let Some(close) = tag.strip_prefix('/') {
+            if stack.pop()? != close.trim() {
+                return None;
+            }
+            if let Some(value) = location.take() {
+                urls.push(value.trim().to_owned());
+            }
             continue;
         }
-        let content_start = open_end + 1;
-
-        let Some((content_end, next_idx)) = find_closing_loc(xml, content_start) else {
-            break;
-        };
-
-        let raw_value = xml[content_start..content_end].trim();
-        let unescaped = decode_xml_text(raw_value);
-        let trimmed = unescaped.trim();
-        if let Ok(parsed) = Url::parse(trimmed) {
-            if matches!(parsed.scheme(), "http" | "https") {
-                urls.push(trimmed.to_string());
+        if location.is_some() || stack.len() >= 64 {
+            return None;
+        }
+        let name = tag.trim_end_matches('/').split_whitespace().next()?;
+        if stack.is_empty() {
+            if index.is_some() {
+                return None;
+            }
+            index = Some(match name.rsplit(':').next()? {
+                "sitemapindex" => true,
+                "urlset" => false,
+                _ => return None,
+            });
+        }
+        if tag.ends_with('/') {
+            continue;
+        }
+        if let [root, parent] = stack.as_slice() {
+            let prefix = root.rfind(':').map_or("", |i| &root[..=i]);
+            let entry = if index? { "sitemap" } else { "url" };
+            if parent.strip_prefix(prefix) == Some(entry)
+                && name.strip_prefix(prefix) == Some("loc")
+            {
+                location = Some(String::new());
             }
         }
-
-        idx = next_idx;
+        stack.push(name);
     }
-
-    if is_index {
+    if !stack.is_empty() {
+        return None;
+    }
+    Some(if index? {
         ParsedSitemap::Index(urls)
     } else {
         ParsedSitemap::UrlSet(urls)
-    }
-}
-
-fn find_closing_loc(xml: &str, mut search_from: usize) -> Option<(usize, usize)> {
-    let bytes = xml.as_bytes();
-    while search_from < bytes.len() {
-        let rel = xml[search_from..].find("</")?;
-        let close_start = search_from + rel;
-        let name_start = close_start + 2;
-        let mut name_end = name_start;
-        while name_end < bytes.len() && is_xml_name_char(bytes[name_end]) {
-            name_end += 1;
-        }
-        let raw_name = &xml[name_start..name_end];
-        let local_name = raw_name.rsplit_once(':').map_or(raw_name, |(_, l)| l);
-        if local_name.eq_ignore_ascii_case("loc") {
-            let rel_gt = xml[name_end..].find('>')?;
-            return Some((close_start, name_end + rel_gt + 1));
-        }
-        search_from = name_end.max(name_start);
-    }
-    None
-}
-
-fn decode_xml_text(raw: &str) -> String {
-    if let Some(inner) = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-    {
-        return inner.to_string();
-    }
-
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-}
-
-fn is_xml_name_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':')
+    })
 }
 
 fn normalize_url(url: &str) -> String {
@@ -1922,13 +1944,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sitemap_counts_distinct_matches_past_limit() {
+        let mut discovery = SitemapDiscovery::default();
+        for n in (0..250).chain(0..5) {
+            let url = Url::parse(&format!("https://example.org/docs/{n}")).unwrap();
+            let norm = normalize_crawl_url(&url);
+            discovery.record_page(url, norm, 100);
+        }
+        assert_eq!(discovery.page_urls.len(), 100);
+        assert_eq!(discovery.matches.len(), 250);
+        assert!(!discovery.needs_html(200));
+        discovery.incomplete = true;
+        assert!(discovery.needs_html(200));
+        assert!(!discovery.needs_html(100));
+    }
+
+    #[test]
+    fn filtered_map_uses_fragment_free_links_and_rejects_failed_sitemaps() {
+        let policy = DiscoveryPolicy {
+            origin: "https://example.org".into(),
+            authorized_seed_origin: None,
+            path_filter: Some("/docs/"),
+        };
+        let seed = Url::parse("https://example.org/index").unwrap();
+        assert!(!policy.allows_path(&seed));
+        let mut discovered = Vec::new();
+        let mut queue = VecDeque::new();
+        let links = ["/docs/a#one", "/docs/a#two", "/index#x"]
+            .map(|s| (seed.join(s).unwrap(), None))
+            .to_vec();
+        admit_map_links(
+            links,
+            seed.as_str(),
+            0,
+            100,
+            &policy,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            &mut LeafInventory::new(100),
+            &mut discovered,
+            &mut queue,
+        );
+        assert_eq!(discovered, ["https://example.org/docs/a"]);
+        assert_eq!(queue.pop_front(), Some((discovered[0].clone(), 1)));
+        assert!(queue.is_empty());
+        assert!(parse_sitemap_response(404, b"<urlset/>", None).is_none());
+        assert!(parse_sitemap_response(200, b"<html/>", None).is_none());
+        let xml = "<sm:urlset><sm:url><sm:loc><![CDATA[https://example.org/docs/a?x=1&y=2]]></sm:loc></sm:url></sm:urlset>";
+        let Some(ParsedSitemap::UrlSet(urls)) = parse_sitemap_response(200, xml.as_bytes(), None)
+        else {
+            panic!()
+        };
+        assert_eq!(urls, ["https://example.org/docs/a?x=1&y=2"]);
+    }
+
+    #[test]
+    fn sitemap_extended_xml_and_large_trailing_padding() {
+        let entry = r#"<url title="x > y"><news:title><![CDATA[<x>]]></news:title>
+            <image:loc>bad</image:loc><image:image><loc>bad</loc></image:image>
+            <loc>https://example.org/&#97;<!-- comment --><?pi ok?>&#x62;?x=&amp;lt;<![CDATA[&amp;]]></loc></url>"#;
+        let xml = format!(
+            "<urlset><loc>bad</loc>{}</urlset>{}",
+            entry.repeat(2048),
+            " ".repeat(1_000_000)
+        );
+        let Some(ParsedSitemap::UrlSet(urls)) = parse_sitemap_xml(&xml) else {
+            panic!()
+        };
+        assert_eq!(urls, vec!["https://example.org/ab?x=&lt;&amp;"; 2048]);
+    }
+
+    #[test]
     fn parse_sitemap_xml_handles_non_ascii_tag_start_without_panicking() {
         let xml = "<é><loc>https://example.com/a</loc><\u{FFFD}><loc>https://example.com/b</loc>";
-        match parse_sitemap_xml(xml) {
-            ParsedSitemap::UrlSet(urls) => {
-                assert_eq!(urls, vec!["https://example.com/a", "https://example.com/b"]);
-            }
-            ParsedSitemap::Index(_) => panic!("expected urlset"),
-        }
+        assert!(parse_sitemap_xml(xml).is_none());
+        assert!(parse_sitemap_xml("<urlset><url></urlset>").is_none());
+        assert!(parse_sitemap_xml("<html></html>").is_none());
     }
 }

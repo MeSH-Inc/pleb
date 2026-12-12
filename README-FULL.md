@@ -440,9 +440,9 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 - **Native PDF (`application/pdf` or `%PDF-` magic)**: Parsed in an isolated, env-scrubbed supervised child worker (`Semaphore(2)`, `SIGKILL` + reap on timeout) with a `20 MiB` online PDF cap. Emits `## Page <n>` sections (compatible with `--section`, `--focus`, and `--offset`) with inner headings demoted beneath each page heading; scanned/image-only PDFs classify honestly as `content_outcome: "image_only_document"` with an advisory warning, while encrypted or corrupt PDFs fail fast with exit code `5` (`unsupported_content_type`).
 - **Structured data (`application/json`, `application/x-ndjson`, `text/csv`, `text/tab-separated-values`)**: Projects JSON, NDJSON, CSV, and TSV payloads into bounded Markdown summaries/tables (escaping pipes and rendering wide schemas vertically) in `clean`/`article` modes, indented fenced blocks in `full` mode, and verbatim raw bytes via `--raw`.
 - **OpenAPI 3.x and Swagger 2.0 JSON** project into a compact operation index, individual method and path sections, and schema summaries in Markdown and text. Use `--focus` to find operations by name or `--section "GET /pets"` to read one operation.
-- **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Automatically converted into compact Markdown digests in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
+- **Syndication feeds (RSS 2.0, Atom 1.0, JSON Feed 1.1)**: Show the first 50 entries with up to 360 bytes per body in `clean`/`article` modes (pass `--scope full` or `--raw` for verbatim XML/JSON).
 - **YouTube watch pages**: Extracts title, channel, duration, description, and prioritized caption tracks directly from `ytInitialPlayerResponse` over Cronet without launching CEF.
-- **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Strips timing cues, metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
+- **Transcripts (WebVTT `.vtt` and SubRip `.srt`)**: Keeps compact [mm:ss] anchors at speaker changes and roughly once a minute. Removes metadata blocks, inline cue tags, and rolling-caption duplicates while preserving `**[Speaker]:**` turns.
 - **Binary payloads**: In non-raw document modes (`markdown`, `text`, `html`), unsupported binary content types (including non-PDF archives/images/executables and corrupt/encrypted PDFs) fail fast with exit code `5` rather than dumping binary bytes to `stdout`.
 
 ### Extraction Modes and Context Controls
@@ -552,7 +552,7 @@ pleb auth export | gh secret set PLEB_CREDENTIALS  # pipe straight into a secret
 Both `pleb crawl` and `pleb map` respect `robots.txt` by default (pass `--robots ignore` to override) and share unified origin/path/leaf discovery, canonical alias deduplication, anonymous `<state_dir>/page-cache/` reuse, explicit pre-dispatch attempt budgets, and deterministic `stop_reason` reporting:
 
 - **`pleb crawl`**: Performs breadth-first crawling over same-origin links using bounded concurrency (`4` workers anonymous, serial when authenticated), polite per-origin spacing (`100ms` default, or `robots.txt` `Crawl-delay` when present), post-redirect origin tracking, canonical alias deduplication (`alias_urls`), and deterministic output ordering. Caps `--depth` at `5` (default `2`), `--max-pages` at `50` (default `10`), `--max-attempts` at `200`, per-page extracted content at `10,000` bytes, and plain output at `100,000` bytes. Supports `--focus <QUERY>` (per-page BM25 section projection), `--max-output-bytes <BYTES>` (aggregate output cap), `--no-cache`, and `--include-leaves` (opt-in fetching of discovered PDF/JSON/NDJSON/CSV/TSV/feed leaves; default records them in `document_leaves` without downloading). Seed URL errors propagate loudly (non-zero exit), while broken child links are recorded in `failed_pages`.
-- **`pleb map`**: Adopts the seed's canonical post-redirect origin when anonymous (or stays strictly pinned when authenticated), discovers site URLs and document leaves from `robots.txt` `Sitemap:` directives, recursive `<sitemapindex>` trees (up to depth `3`, `64` sitemaps, `32 MiB` decompressed `.xml.gz` cap; counted separately in `sitemaps_fetched`), and bounded HTML page attempts (`--max-attempts`, default `20`, max `200`) unless `--no-sitemap` is set. Supports `--no-cache` and caps `--limit` at `5000` (default `100`).
+- **`pleb map`**: Adopts the seed's canonical post-redirect origin when anonymous (or stays strictly pinned when authenticated), discovers site URLs and document leaves from `robots.txt` `Sitemap:` directives, recursive `<sitemapindex>` trees (up to depth `3`, `64` sitemaps, `32 MiB` decompressed `.xml.gz` cap; counted separately in `sitemaps_fetched`), and, when no new sitemap pages match or `--no-sitemap` is set, bounded HTML page attempts (`--max-attempts`, default `20`, max `200`). Supports `--no-cache` and caps `--limit` at `5000` (default `100`).
 
 ```bash
 pleb crawl https://docs.example.com --depth 2 --max-pages 10 --path-filter /guide --focus "rate limit" --max-attempts 20 --max-output-bytes 16000
@@ -562,6 +562,8 @@ pleb map https://example.com --limit 100 --max-attempts 20
 ---
 
 ## Local Evidence Snapshots and Citations
+
+Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
 
 `pleb evidence` stores immutable source bytes, clean Markdown, and provenance in explicit local collections under `<state_dir>/evidence/`. Directories use `0o700` and files use `0o600`. Collections survive `pleb session clear`. Fetch, extract, crawl, and map do not pin evidence automatically. Collection limits reject new writes when full, preserving existing citations.
 

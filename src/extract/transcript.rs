@@ -21,6 +21,68 @@ pub fn is_transcript_document(mime: Option<&str>, body: &str) -> bool {
     false
 }
 
+pub(super) fn octet_transcript(path: &str, body: &[u8]) -> bool {
+    if !path
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("vtt") || ext.eq_ignore_ascii_case("srt"))
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    if text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return false;
+    }
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let vtt = is_transcript_document(None, first);
+    if !vtt && first.trim().parse::<u32>().is_err() {
+        return false;
+    }
+    let mut skip = false;
+    let mut timed = false;
+    for line in lines.map(str::trim) {
+        if line.is_empty() {
+            skip = false;
+            timed = false;
+        } else if skip || is_vtt_block_header(line) {
+            skip = true;
+        } else if let Some((start, end)) = line.split_once("-->") {
+            let valid = |s: &str| {
+                timestamp_seconds(s).is_some()
+                    && (vtt || (s.len() == 12 && s.as_bytes()[8] == b','))
+            };
+            timed = valid(start.trim()) && end.split_whitespace().next().is_some_and(valid);
+        } else if timed && !strip_inline_cue_tags(line).trim().is_empty() {
+            return true;
+        } else if !vtt {
+            return false;
+        }
+    }
+    false
+}
+
+fn timestamp_seconds(token: &str) -> Option<u64> {
+    let (clock, millis) = token.split_once(['.', ','])?;
+    if millis.len() != 3 || !millis.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut fields = clock.rsplit(':');
+    let pair = |field: &str| {
+        if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse::<u64>().ok()
+    };
+    let sec = pair(fields.next()?)?;
+    let min = pair(fields.next()?)?;
+    let hours = pair(fields.next().unwrap_or("00"))?;
+    (fields.next().is_none() && min < 60 && sec < 60).then_some(hours * 3600 + min * 60 + sec)
+}
+
 pub fn extract_transcript(body: &str, options: &ExtractOptions) -> Result<ExtractedDocument> {
     if options.scope == ExtractionScope::Full || options.format == OutputFormat::Html {
         return Ok(ExtractedDocument::plain(None, body.to_string(), false));
@@ -34,6 +96,8 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
     let lines: Vec<&str> = stripped.lines().collect();
 
     let mut out_lines: Vec<String> = Vec::new();
+    let mut cue = None;
+    let mut last_anchor = None;
     let mut active_speaker: Option<String> = None;
     let mut last_emitted: Option<(Option<String>, String)> = None;
 
@@ -89,6 +153,9 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
         }
 
         if is_timing_line(trimmed) {
+            cue = trimmed
+                .split_once("-->")
+                .and_then(|(start, _)| timestamp_seconds(start.trim()));
             i += 1;
             continue;
         }
@@ -142,6 +209,15 @@ fn clean_transcript_text(body: &str, is_markdown: bool) -> String {
             out_lines.push(text.to_string());
         }
 
+        if let Some(time) = cue {
+            if speaker_changed || last_anchor.is_none_or(|prev| time.saturating_sub(prev) >= 60) {
+                last_anchor = Some(time);
+                out_lines
+                    .last_mut()
+                    .unwrap()
+                    .insert_str(0, &format!("[{:02}:{:02}] ", time / 60, time % 60));
+            }
+        }
         i += 1;
     }
 

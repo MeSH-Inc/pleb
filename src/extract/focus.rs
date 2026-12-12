@@ -276,7 +276,13 @@ pub(super) fn select_sections(
         .enumerate()
         .map(|(index, selector)| {
             let selector = selector.as_ref();
-            let query = normalize_heading_label(selector).to_ascii_lowercase();
+            // Prefer a literal code identifier over a possible emphasis interpretation.
+            let literal = heading_label(selector, false).to_ascii_lowercase();
+            let query = if lowercase.contains(&literal) {
+                literal
+            } else {
+                normalize_heading_label(selector).to_ascii_lowercase()
+            };
             let rank = |label: &String| {
                 if query.is_empty() {
                     0
@@ -746,12 +752,81 @@ fn is_link_heavy_markdown(body: &str) -> bool {
 }
 
 fn normalize_heading_label(raw_heading: &str) -> String {
-    let label = strip_inline_markdown_links(raw_heading)
-        .trim_start_matches('#')
-        .trim()
-        .replace("\\_", "_")
-        .replace("\\*", "*");
+    heading_label(&strip_inline_markdown_links(raw_heading), true)
+}
+
+fn heading_label(raw: &str, formatting: bool) -> String {
+    use super::native_markdown::{count_byte_run, find_closing_backticks};
+    let text = raw.trim_start_matches('#').trim();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '\\' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation) {
+            parts.push(&rest[1..2]);
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            let run = count_byte_run(text.as_bytes(), i, b'`');
+            if let Some(end) = find_closing_backticks(text.as_bytes(), i + run, run) {
+                parts.push(&text[i + run..end - run]);
+                i = end;
+            } else {
+                parts.push(&rest[..run]);
+                i += run;
+            }
+            continue;
+        }
+        if formatting && matches!(ch, '*' | '_') {
+            let run = count_byte_run(text.as_bytes(), i, ch as u8);
+            let marker = &rest[..run];
+            let before = text[..i].chars().next_back();
+            let after = rest[run..].chars().next();
+            let boundary = |c: char| c.is_whitespace() || c.is_ascii_punctuation();
+            if matches!(marker, "*" | "**" | "__") {
+                if before.is_some_and(|c| !c.is_whitespace())
+                    && after.is_none_or(boundary)
+                    && open.last().is_some_and(|&pos| parts[pos] == marker)
+                {
+                    parts[open.pop().unwrap()] = "";
+                    i += run;
+                    continue;
+                }
+                if before.is_none_or(boundary) && after.is_some_and(|c| !c.is_whitespace()) {
+                    open.push(parts.len());
+                }
+            }
+            parts.push(marker);
+            i += run;
+            continue;
+        }
+        let end = rest[ch.len_utf8()..]
+            .find(['\\', '`', '*', '_'])
+            .map_or(rest.len(), |n| ch.len_utf8() + n);
+        parts.push(&rest[..end]);
+        i += end;
+    }
+    let label = parts.concat();
     label.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn heading_label_only_removes_paired_formatting() {
+    assert_eq!(
+        normalize_heading_label(r"**A** *B* __C__ a__b__c char\*"),
+        "A B C a__b__c char*"
+    );
+    assert_eq!(
+        normalize_heading_label(r"``a`b\* __init__ [c](d)``"),
+        r"a`b\* __init__ [c](d)"
+    );
+    assert_eq!(
+        normalize_heading_label(r"a*b *open `literal"),
+        "a*b *open `literal"
+    );
 }
 
 fn format_bounded_label_list(labels: &[String], budget: usize, fallback_noun: &str) -> String {
@@ -1292,6 +1367,14 @@ fn strip_inline_markdown_links(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = super::native_markdown::count_byte_run(bytes, i, b'`');
+            let end = super::native_markdown::find_closing_backticks(bytes, i + run, run)
+                .unwrap_or(i + run);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
         if bytes[i] == b'[' {
             if let Some(rel_close) = text[i + 1..].find(']') {
                 let close_bracket = i + 1 + rel_close;

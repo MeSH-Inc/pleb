@@ -10,6 +10,8 @@ OpenAPI 3.x and Swagger 2.0 JSON project into operation sections with parameters
 
 ## Local Evidence Snapshots and Citations
 
+Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
+
 Use `pleb evidence` to capture a fresh unsigned anonymous public URL or import a local file explicitly, then read exact quoted handles such as `'cite:audit/ev_0123456789abcdef#doc'`, search, or diff offline. Collections under `<state_dir>/evidence/` survive `pleb session clear`. Opt in to `pleb_evidence` access with `pleb evidence init audit --mcp-access read-only`. `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. MCP capture and delete require `read-write`. Use `pleb schema evidence` for the contracts. [Local Evidence Snapshots and Citations](README-FULL.md#local-evidence-snapshots-and-citations)
 
 ## Primary Docs

@@ -945,6 +945,7 @@ async fn raw_source_output(
         authorized_origin,
         &mut document.content,
         &mut document.resources,
+        &mut document.warning,
         options,
     )
     .await?;
@@ -1899,9 +1900,14 @@ pub(super) async fn acquire_page(
                 let binary = if evidence_capture {
                     extract::detect_evidence_binary_content(content_type.as_deref(), &resp.body)
                 } else if !sniffed_html || declared_html {
-                    extract::detect_binary_content(content_type.as_deref(), &resp.body)
+                    extract::detect_binary_for_path(
+                        content_type.as_deref(),
+                        &resp.body,
+                        &final_path,
+                        false,
+                    )
                 } else {
-                    None
+                    extract::detect_binary_content_full(content_type.as_deref(), &resp.body)
                 };
                 if let Some(detected_mime) = binary {
                     return Err(FetchError::UnsupportedContentType {

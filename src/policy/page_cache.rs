@@ -234,7 +234,14 @@ impl std::fmt::Display for PublicCaptureRefusal {
                 "response had malformed or conflicting Cache-Control directives"
             }
         };
-        write!(f, "public capture refused ({}): {detail}", self.as_str())
+        write!(f, "public capture refused ({}): {detail}", self.as_str())?;
+        if matches!(
+            self,
+            Self::SetCookie | Self::UnsupportedVary | Self::NoStore
+        ) {
+            f.write_str("; hint: if permitted, pin bytes offline with 'pleb fetch --raw <url> | pleb evidence import <collection> - --url <url> --content-type <mime>' (add --allow-mcp-exposure only if safe for MCP readers)")?;
+        }
+        Ok(())
     }
 }
 
@@ -1575,6 +1582,12 @@ mod tests {
             UnsupportedVary,
         };
 
+        for refusal in [SetCookie, UnsupportedVary, NoStore] {
+            let text = refusal.to_string();
+            assert!(text.contains("pleb fetch --raw <url> | pleb evidence import"));
+            assert!(text.contains("only if safe"));
+        }
+        assert!(!AuthenticatedRequest.to_string().contains("hint:"));
         let wire = r#"{"cache_evidence_complete":true,"disqualified_any_hop":true}"#;
         let mut evidence: HttpCacheEvidence = serde_json::from_str(wire).unwrap();
         assert_eq!(evidence.first_refusal, None);

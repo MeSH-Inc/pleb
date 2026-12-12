@@ -31,6 +31,20 @@ const SHELL: &[u8] = include_bytes!("corpus/ratchet_js_shell.html");
 const HTML: &str = "<!doctype html><html><head><title>System Guide</title></head><body><main><h1>System Guide</h1><h2>Architecture</h2><p>The durable projection records café latency and verification details.</p><h2>Operations</h2><p>The runbook explains safe restarts and rollback for the service.</p></main></body></html>";
 const OPEN_API: &[u8] = br#"{"openapi":"3.0.3","info":{"title":"Pets","version":"1"},"paths":{"/pets":{"get":{"summary":"List pets","responses":{}}}}}"#;
 
+fn assert_refusal(actual: String, expected: &str) {
+    let (reason, hint) = actual.split_once("; hint: ").unwrap_or((&actual, ""));
+    assert_eq!(reason, expected);
+    if expected.contains("(set_cookie)")
+        || expected.contains("(no_store)")
+        || expected.contains("(unsupported_vary)")
+    {
+        assert!(hint.contains("pleb fetch --raw <url> | pleb evidence import"));
+        assert!(hint.contains("only if safe for MCP readers"));
+    } else {
+        assert!(hint.is_empty());
+    }
+}
+
 fn configure_environment() {
     static SET: Once = Once::new();
     SET.call_once(|| {
@@ -411,6 +425,22 @@ fn offline_search_read_budgets_and_blob_lifetime() {
             "--verify-blob",
         ],
     ));
+    let plain = plain_command(state)
+        .args([
+            "evidence",
+            "read",
+            &handle,
+            "--offset",
+            "1",
+            "--max-bytes",
+            "3",
+            "--verify-blob",
+        ])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(plain.stdout.ends_with(b"af\n"));
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("Integrity: verified (blob sha256="));
     assert_eq!(read["content"], "af");
     assert_eq!(read["cited_bytes"], cited.len());
     assert_eq!(read["slice_sha256"], sha256_hex(cited.as_bytes()));
@@ -611,6 +641,13 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             assert_eq!(metadata["total_matches"], 1);
             assert_eq!(&metadata["matches"][0], expected);
             let hit = &metadata["matches"][0];
+            if protocol == "2025-06-18" {
+                let text = string(&result["content"][0], "text");
+                assert!(
+                    text.contains(string(hit, "snippet_citation"))
+                        && text.contains(string(hit, "snippet"))
+                );
+            }
             let read = send_rpc(
                 &mut writer,
                 &mut reader,
@@ -1384,7 +1421,7 @@ async fn localhost_capture_never_retries_disallowed_headers_after_a_short_body()
         .await
         .unwrap_err();
         assert_eq!(error.kind(), "invalid_input", "{error}");
-        assert_eq!(
+        assert_refusal(
             error.to_string(),
             "public capture refused (set_cookie): response set a cookie",
         );
@@ -1590,9 +1627,9 @@ async fn localhost_capture_refuses_the_first_redirect_hop_without_following_it()
     .await
     .unwrap_err();
     assert_eq!(error.kind(), "invalid_input");
-    assert_eq!(
+    assert_refusal(
         error.to_string(),
-        "public capture refused (no_store): response forbids storage (no-store)"
+        "public capture refused (no_store): response forbids storage (no-store)",
     );
     {
         let requests = origin.requests.lock().unwrap();
@@ -1731,7 +1768,7 @@ async fn localhost_transport_refuses_credentials_and_cookie_transport() {
             transport_error_kind(&error),
             Some(TransportErrorKind::PublicCaptureDisallowed)
         );
-        assert_eq!(error.to_string(), message);
+        assert_refusal(error.to_string(), message);
     }
 }
 
@@ -1861,7 +1898,7 @@ async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
             transport_error_kind(&error),
             Some(TransportErrorKind::PublicCaptureDisallowed)
         );
-        assert_eq!(error.to_string(), message);
+        assert_refusal(error.to_string(), message);
     }
     let requests = origin.requests.lock().unwrap();
     let paths: Vec<_> = requests.iter().map(|(path, _)| path.as_str()).collect();
@@ -2044,7 +2081,7 @@ async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
                 .unwrap_err();
         assert_eq!(result.kind(), "invalid_input", "{result}");
         assert_eq!(result.exit_code(), 1);
-        assert_eq!(result.to_string(), message);
+        assert_refusal(result.to_string(), message);
         assert!(!state.join("evidence").exists());
         let requests = origin.requests.lock().unwrap();
         assert!(requests[count..].iter().any(|(path, _)| path == "/guide"));

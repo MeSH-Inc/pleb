@@ -66,6 +66,8 @@ See [Command Reference](README-FULL.md#command-reference) for global flags, `ple
 
 ## Local Evidence Snapshots and Citations
 
+Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
+
 `pleb evidence` stores explicitly captured or imported snapshots in local collections under `<state_dir>/evidence/` (`0o700` directories, `0o600` files). Ordinary fetch, extract, crawl, and map calls leave evidence untouched. Collections survive `pleb session clear`.
 
 ```bash

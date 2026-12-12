@@ -42,13 +42,20 @@ pub struct SelectionArguments {
     ///
     /// Projects long Markdown or text onto the sections relevant to the query, within
     /// `max_bytes` or a 16,000-byte budget.
-    #[arg(long)]
+    #[arg(
+        long,
+        long_help = "Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes)."
+    )]
     pub focus: Option<NonblankString>,
     /// Sections by heading.
     ///
     /// Each selector includes its subsections; several selectors return their union and
     /// exclude `offset`.
-    #[arg(long = "section", value_name = "SELECTOR")]
+    #[arg(
+        long = "section",
+        value_name = "SELECTOR",
+        long_help = "Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset."
+    )]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,
     /// Heading outline only.
@@ -60,7 +67,7 @@ pub struct SelectionArguments {
     ///
     /// MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP
     /// batch items default to 12000 bytes and share at most 120000 bytes.
-    #[arg(long)]
+    #[arg(long, long_help = "Limit output bytes.")]
     pub max_bytes: Option<ByteCount>,
     /// Resource kinds to keep.
     #[arg(long = "resource-kind", value_name = "KIND", value_enum)]

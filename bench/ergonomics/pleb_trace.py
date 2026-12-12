@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -84,7 +85,11 @@ def sanitize_url(raw: str) -> str:
 
 def extract_urls(argv: list[str]) -> list[str]:
     urls: list[str] = []
-    for tok in argv:
+    tokens = iter(argv)
+    for tok in tokens:
+        if tok in {"--origin", "--referer", "--url"}:
+            next(tokens, None)
+            continue
         if tok.startswith("http://") or tok.startswith("https://"):
             urls.append(sanitize_url(tok))
     return urls
@@ -97,7 +102,8 @@ def detect_cues(stderr_text: str) -> list[str]:
 def parse_stderr_diagnostics(stderr_text: str, exit_code: int) -> tuple[bool, str | None, str | None]:
     """Return (clap_or_arg_error, error_kind, block_reason)."""
     error_kind: str | None = None
-    block_reason: str | None = None
+    reason = re.search(r"\[block_reason: ([a-z_]+);", stderr_text)
+    block_reason = reason.group(1) if reason else None
 
     for line in stderr_text.splitlines():
         stripped = line.strip()
@@ -230,9 +236,30 @@ def extract_json_meta(subcommand: str, argv: list[str], stdout_buf: bytes) -> di
     return meta
 
 
+def write_all(fd: int, data: bytes | bytearray) -> bool:
+    view = memoryview(data)
+    while view:
+        try:
+            size = os.write(fd, view)
+        except BrokenPipeError:
+            return False
+        if size <= 0:
+            return False
+        view = view[size:]
+    return True
+
+
+CACHE_HEADER = re.compile(rb"^(?:Status:\s*\d+\s*\|\s*(?:Strategy:[^|]*\|\s*)?)?Cached:\s*true\b")
+
+
+def defer_stderr(subcommand: str) -> bool:
+    return (subcommand != "auth" and not os.isatty(1) and not os.isatty(2)
+            and os.path.sameopenfile(1, 2))
+
+
 def pump_stream(
     src_fd: int,
-    dst_fd: int,
+    dst_fd: int | None,
     capture_limit: int,
     state: dict[str, Any],
 ) -> None:
@@ -240,28 +267,31 @@ def pump_stream(
     total = 0
     captured = bytearray()
     broken_pipe = False
+    cache_tail = b""
+    state["ends_line"] = True
     try:
         while True:
             chunk = os.read(src_fd, 8192)
             if not chunk:
                 break
             total += len(chunk)
+            state["ends_line"] = chunk.endswith(b"\n")
             if len(captured) < capture_limit:
                 take = min(len(chunk), capture_limit - len(captured))
                 captured.extend(chunk[:take])
-            if not broken_pipe:
-                view = memoryview(chunk)
-                written = 0
-                while written < len(chunk):
-                    try:
-                        n = os.write(dst_fd, view[written:])
-                        if n <= 0:
-                            broken_pipe = True
-                            break
-                        written += n
-                    except BrokenPipeError:
-                        broken_pipe = True
-                        break
+            if dst_fd is None:
+                state["pending"].write(chunk)
+            elif not broken_pipe:
+                broken_pipe = not write_all(dst_fd, chunk)
+            if capture_limit and "cached_header" in state:
+                # Keep only the prefix of an unfinished line, even for huge titles.
+                lines = chunk.split(b"\n")
+                lines[0] = cache_tail + lines[0]
+                cache_tail = lines.pop()[:512]
+                if any(CACHE_HEADER.match(line) for line in lines):
+                    state["cached_header"] = True
+        if CACHE_HEADER.match(cache_tail):
+            state["cached_header"] = True
     finally:
         try:
             os.close(src_fd)
@@ -324,7 +354,12 @@ def main() -> int:
     assert proc.stdout is not None and proc.stderr is not None
 
     out_state: dict[str, Any] = {}
-    err_state: dict[str, Any] = {}
+    err_state: dict[str, Any] = {"cached_header": False}
+    # Drain both pipes concurrently. On a shared destination, defer diagnostics
+    # until stdout is complete, even when a single line spans many reads.
+    merged = defer_stderr(subcommand)
+    if merged:
+        err_state["pending"] = tempfile.SpooledTemporaryFile(max_size=64 * 1024)
 
     # Detach raw FDs so pump_stream owns closing cleanly.
     out_fd = os.dup(proc.stdout.fileno())
@@ -339,7 +374,7 @@ def main() -> int:
     )
     t_err = threading.Thread(
         target=pump_stream,
-        args=(err_fd, sys.stderr.fileno(), capture_stderr_limit, err_state),
+        args=(err_fd, None if merged else sys.stderr.fileno(), capture_stderr_limit, err_state),
         daemon=True,
     )
     t_out.start()
@@ -348,6 +383,14 @@ def main() -> int:
     rc = proc.wait()
     t_out.join()
     t_err.join()
+    if merged:
+        with err_state["pending"] as pending:
+            if pending.tell() and not out_state["ends_line"]:
+                write_all(2, b"\n")
+            pending.seek(0)
+            while chunk := pending.read(8192):
+                if not write_all(2, chunk):
+                    break
     wall_ms = int(round((time.monotonic() - t0) * 1000))
 
     exit_code = rc if rc >= 0 else 128 + abs(rc)
@@ -377,6 +420,7 @@ def main() -> int:
             "error_kind": error_kind,
             "block_reason": block_reason,
             "meta": meta,
+            "cached_header": err_state["cached_header"],
             "stderr_head": "" if subcommand == "auth" else stderr_text[:600],
         }
         try:

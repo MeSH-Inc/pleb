@@ -239,7 +239,9 @@ impl JsonSchema for CitationHandle {
 
 impl CitationHandle {
     pub fn parse(raw: &str) -> Result<Self, EvidenceError> {
-        let invalid = || EvidenceError::InvalidCitation(format!("invalid handle {raw:?}"));
+        let invalid = || {
+            EvidenceError::InvalidCitation(format!("invalid handle {raw:?} (expected 'cite:<collection>/<snapshot_id>#<locator>[@start..end]', e.g. 'cite:audit/ev_0123456789abcdef#doc')"))
+        };
         let qualified = raw.strip_prefix("cite:").ok_or_else(invalid)?;
         let (snapshot, fragment) = qualified.split_once('#').unwrap_or((qualified, "doc"));
         let (collection, snapshot_id) = snapshot.split_once('/').ok_or_else(invalid)?;
@@ -405,4 +407,12 @@ impl JsonSchema for SnippetCitation {
             "$comment": "Runtime validates numeric range order, bounds, and UTF-8 boundaries."
         })
     }
+}
+
+#[test]
+fn invalid_handle_explains_citation_grammar() {
+    assert!(CitationHandle::parse("bad")
+        .unwrap_err()
+        .to_string()
+        .contains("cite:<collection>/<snapshot_id>#<locator>[@start..end]"));
 }

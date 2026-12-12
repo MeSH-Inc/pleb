@@ -135,6 +135,19 @@ def load_traces(run_dir: str) -> dict[str, list[dict[str, Any]]]:
     return by_worker
 
 
+def cache_observation(rec: dict[str, Any]) -> bool | None:
+    meta = rec.get("meta") or {}
+    if "cached" in meta:
+        return meta["cached"]
+    if "cached_hits" in meta or any(flag in (rec.get("argv") or []) for flag in ("--json", "--jsonl")):
+        return None
+    if rec.get("cached_header") is True:
+        return True
+    if rec.get("cached_header") is False and rec.get("subcommand") == "fetch" and rec.get("exit_code") == 0:
+        return False
+    return None
+
+
 def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     total_calls = len(rows)
     help_calls = 0
@@ -193,9 +206,10 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
             block_reasons[str(rec["block_reason"])] += 1
 
         meta = rec.get("meta") or {}
-        if isinstance(meta.get("cached"), bool):
+        cached = cache_observation(rec)
+        if isinstance(cached, bool):
             json_cache_obs += 1
-            if meta["cached"]:
+            if cached:
                 json_cache_hits += 1
         if isinstance(meta.get("cached_hits"), int):
             json_cache_hits += meta["cached_hits"]
@@ -356,14 +370,13 @@ def compute_overlap_urls(by_worker: dict[str, list[dict[str, Any]]]) -> list[dic
     for worker, rows in by_worker.items():
         for rec in rows:
             for u in rec.get("urls") or []:
-                meta = rec.get("meta") or {}
                 url_hits[u].append(
                     {
                         "worker": worker,
                         "subcommand": rec.get("subcommand"),
                         "exit_code": rec.get("exit_code"),
                         "wall_ms": rec.get("wall_ms"),
-                        "cached": meta.get("cached"),
+                        "cached": cache_observation(rec),
                     }
                 )
     overlaps = []

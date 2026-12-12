@@ -229,6 +229,18 @@ pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
                 }
                 _ => {}
             }
+            let hints: &[&str] = match operation {
+                SchemaOperation::Evidence => {
+                    &["action", "collection", "citation", "query", "left", "right"]
+                }
+                SchemaOperation::Search => &["mode", "site"],
+                SchemaOperation::Map | SchemaOperation::Crawl => &["path_filter"],
+                _ => &[],
+            };
+            for &key in hints {
+                input["properties"][key]["description"] =
+                    json!(description_summary(&schema["properties"][key]));
+            }
             json!({
                 "name": format!("pleb_{}", operation.name()),
                 "description": description_summary(schema),
@@ -599,6 +611,8 @@ fn output_definitions() -> Value {
     crawl_optional["seed_final_origin"] = string.clone();
     crawl_optional["remaining_frontier"] = positive_count.clone();
     let mut map_optional = traversal_optional;
+    map_optional["sitemap_total_matching"] = positive_count.clone();
+    map_optional["sitemap_incomplete"] = boolean.clone();
     map_optional["seed_final_origin"] = string.clone();
 
     let mut status_required = json!({
@@ -690,6 +704,8 @@ fn output_definitions() -> Value {
     mcp_map_required["sitemaps_fetched"] = count.clone();
     mcp_map_required["urls"] = strings.clone();
     let mut mcp_map_optional = mcp_traversal_optional;
+    mcp_map_optional["sitemap_total_matching"] = positive_count.clone();
+    mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
     let structured = json!({

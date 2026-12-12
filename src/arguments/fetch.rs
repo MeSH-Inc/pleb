@@ -60,7 +60,11 @@ pub struct AcquisitionArguments {
     /// Expected SHA-256.
     ///
     /// A different digest of the acquired representation fails with `digest_mismatch`.
-    #[arg(long = "expect-sha256", value_name = "SHA256")]
+    #[arg(
+        long = "expect-sha256",
+        alias = "expected-sha256",
+        value_name = "SHA256"
+    )]
     pub expected_sha256: Option<Sha256Digest>,
     /// Resources to stage.
     ///

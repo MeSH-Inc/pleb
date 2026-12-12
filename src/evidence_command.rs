@@ -70,7 +70,16 @@ pub fn try_run_sync(
                         println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
                     }
                 }
+                if result.integrity.blob_verified == Some(true) {
+                    eprintln!(
+                        "Integrity: verified (blob sha256={:.12}..., unit_verified={})",
+                        result.provenance.acquired_sha256, result.integrity.unit_verified
+                    );
+                }
                 print!("{}", result.content);
+                if !result.content.ends_with('\n') {
+                    println!();
+                }
             })?;
             Ok(ExitCode::SUCCESS)
         })(),

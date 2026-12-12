@@ -422,8 +422,12 @@ pub(crate) fn document_recipe(
     } else if crate::policy::is_markdown_content_type(content_type) {
         ProjectionRecipe::NegotiatedMarkdown { base_url }
     } else {
-        let data = extract::effective_data_format(mime.as_deref(), format_url);
+        let data = extract::effective_data_format(mime.as_deref(), format_url, body);
         let inferred_mime = match (mime.as_deref(), data) {
+            (Some("text/plain"), Some(extract::data::DataFormat::Json)) => Some("application/json"),
+            (Some("text/plain"), Some(extract::data::DataFormat::Ndjson)) => {
+                Some("application/x-ndjson")
+            }
             (Some("text/plain"), Some(extract::data::DataFormat::Csv)) => Some("text/csv"),
             (Some("text/plain"), Some(extract::data::DataFormat::Tsv)) => {
                 Some("text/tab-separated-values")

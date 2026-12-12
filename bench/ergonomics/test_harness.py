@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -37,6 +38,18 @@ if argv == ["fetch", "-", "--jsonl"]:
     for u in data:
         sys.stdout.write(json.dumps({"url": u, "ok": True, "cached": False, "strategy": "cronet"}) + "\\n")
         sys.stdout.flush()
+    sys.exit(0)
+if argv == ["fetch", "title"]:
+    sys.stdout.write("Last sentence.")
+    sys.stderr.write("Title: A | Cached: true\\n")
+    sys.exit(0)
+if argv == ["fetch", "long"]:
+    for i in range(16):
+        sys.stdout.write("a" * 20000 + "\\n")
+        sys.stdout.flush()
+        sys.stderr.write("b" * 12000 + "\\n")
+        sys.stderr.flush()
+    sys.stderr.write("Status: 200 | Cached: true | Time: 1ms\\n")
     sys.exit(0)
 if argv == ["auth", "status"]:
     sys.stderr.write("SUPER_SECRET_NEVER_CAPTURE\\n")
@@ -69,6 +82,7 @@ class TestErgonomicsHarness(unittest.TestCase):
         worker: str = "res-docs",
         task: str = "A1",
         stdin_text: str | None = None,
+        merged: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("PLEB_HOME", None)
@@ -85,10 +99,55 @@ class TestErgonomicsHarness(unittest.TestCase):
             [sys.executable, os.path.join(HERE, "pleb_trace.py"), *args],
             input=stdin_text,
             text=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merged else subprocess.PIPE,
             env=env,
             check=False,
         )
+
+    def test_merged_lines_and_late_cache_header(self) -> None:
+        result = self.run_shim(["fetch", "long"], merged=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines(), ["a" * 20000] * 16 +
+                         ["b" * 12000] * 16 + ["Status: 200 | Cached: true | Time: 1ms"])
+        with open(os.path.join(self.trace_dir, "res-docs.jsonl")) as stream:
+            record = json.load(stream)
+        self.assertTrue(record["cached_header"])
+        self.assertEqual(len(record["stderr_head"]), 600)
+        self.assertNotIn("Cached:", record["stderr_head"])
+
+    def test_live_prompts_and_merged_separator(self) -> None:
+        with mock.patch("os.path.sameopenfile", return_value=True):
+            for tty in (1, 2, None):
+                with mock.patch("os.isatty", side_effect=lambda fd: fd == tty):
+                    self.assertFalse(pleb_trace.defer_stderr("auth"))
+                    self.assertEqual(pleb_trace.defer_stderr("fetch"), tty is None)
+        result = self.run_shim(["fetch", "title"], merged=True)
+        self.assertEqual(result.stdout, "Last sentence.\nTitle: A | Cached: true\n")
+        with open(os.path.join(self.trace_dir, "res-docs.jsonl")) as stream:
+            self.assertFalse(json.load(stream)["cached_header"])
+
+    def test_cache_headers_and_scoring(self) -> None:
+        for line in (b"Cached: true", b"Status: 200 | Strategy: cronet | Cached: true | Time: 1ms"):
+            self.assertRegex(line, pleb_trace.CACHE_HEADER)
+        for line in (b"Title: Cached: true", b"Cached: trueish"):
+            self.assertNotRegex(line, pleb_trace.CACHE_HEADER)
+        plain = {"urls": ["https://example.com"], "cached_header": True}
+        explicit = {**plain, "meta": {"cached": False}}
+        miss = {"subcommand": "fetch", "exit_code": 0, "cached_header": False}
+        scores = score_traces.analyze_cli_worker("a", [plain, explicit, miss])
+        self.assertEqual((scores["json_cache_hits"], scores["json_cache_obs"]), (1, 3))
+        overlap = score_traces.compute_overlap_urls({"a": [plain], "b": [explicit]})
+        self.assertEqual([h["cached"] for h in overlap[0]["hits"]], [True, False])
+
+    def test_target_urls_and_plain_block_reason(self) -> None:
+        self.assertEqual(pleb_trace.extract_urls([
+            "fetch", "--referer", "https://ref.test", "--url", "https://source.test",
+            "--origin", "https://origin.test", "https://target.test/a",
+        ]), ["https://target.test/a"])
+        self.assertEqual(pleb_trace.parse_stderr_diagnostics(
+            "error: blocked [block_reason: bot_challenge; do not retry via pleb]", 2
+        )[2], "bot_challenge")
 
     def test_streaming_cues_json_and_auth_redaction(self) -> None:
         r1 = self.run_shim(["fetch", "https://example.com/ok"])

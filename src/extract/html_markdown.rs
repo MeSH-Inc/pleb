@@ -236,8 +236,7 @@ fn render_steps<'a>(
 
                 match node.value() {
                     Node::Text(text) => {
-                        let top = frames.last_mut().expect("active frame");
-                        emit_text_node(text, top);
+                        emit_text_node(text, &mut frames);
                     }
                     Node::Element(el) => {
                         handle_element(
@@ -355,8 +354,7 @@ fn handle_element<'a>(
                     push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
                 }
             } else if let Some(cell_label) = extract_cell_svg_label(node, el) {
-                let top = frames.last_mut().expect("active frame");
-                emit_text_node(&cell_label, top);
+                emit_text_node(&cell_label, frames);
             }
         }
         return;
@@ -368,8 +366,7 @@ fn handle_element<'a>(
             CfEmailDecoded::ShareQuery => return,
             CfEmailDecoded::InlineAddress(addr) => {
                 if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                    let top = frames.last_mut().expect("active frame");
-                    emit_text_node(&addr, top);
+                    emit_text_node(&addr, frames);
                     return;
                 }
                 if tag == "a" {
@@ -547,7 +544,7 @@ fn handle_element<'a>(
                 RescuedPanelKind::Disclosure => "Disclosure",
             };
             let hashes = "#".repeat(lvl);
-            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()));
+            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()), false);
             prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
         }
     }
@@ -1287,7 +1284,13 @@ fn push_block_output(frames: &mut [Frame], s: &str) {
     top.trim_leading_spaces = !top.is_pre;
 }
 
-fn emit_text_node(text: &str, frame: &mut Frame) {
+fn emit_text_node(text: &str, frames: &mut [Frame]) {
+    let heading = text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && frames
+            .iter()
+            .rev()
+            .any(|f| matches!(f.kind, FrameKind::Heading(_)));
+    let frame = frames.last_mut().expect("active frame");
     if text.is_empty() {
         return;
     }
@@ -1298,7 +1301,7 @@ fn emit_text_node(text: &str, frame: &mut Frame) {
         return;
     }
     let last_ends_with_space = !frame.pending_block_break && frame.buf.ends_with(' ');
-    let escaped = escape_markdown_text(Cow::Borrowed(text));
+    let escaped = escape_markdown_text(Cow::Borrowed(text), heading);
     let compressed = compress_ascii_whitespace(&escaped);
     let to_add =
         if frame.trim_leading_spaces || (compressed.starts_with(' ') && last_ends_with_space) {
@@ -1348,7 +1351,7 @@ fn append_normalized(output: &mut String, content: &str, is_pre: bool) {
     output.push_str(slice);
 }
 
-fn escape_markdown_text(text: Cow<'_, str>) -> Cow<'_, str> {
+fn escape_markdown_text(text: Cow<'_, str>, heading: bool) -> Cow<'_, str> {
     let src = text.as_ref();
     let Some(first) = src.chars().next() else {
         return text;
@@ -1378,7 +1381,7 @@ fn escape_markdown_text(text: Cow<'_, str>) -> Cow<'_, str> {
             '=' | '~' | '>' => out.insert(0, '\\'),
             '-' | '+' if out.as_bytes().get(1) == Some(&b' ') => out.insert(0, '\\'),
             '#' if is_markdown_atx_prefix(&out) => out.insert(0, '\\'),
-            '0'..='9' => {
+            '0'..='9' if !heading => {
                 if let Some(dot_idx) = ordered_item_dot_index(&out) {
                     out.replace_range(dot_idx..=dot_idx, "\\.");
                 }
