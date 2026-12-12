@@ -1,8 +1,8 @@
 # `pleb 1.0.0-rc.1` Pre-Release Qualification Report
 
 **Date:** 2026-12-12  
-**Qualified Commit Baseline:** `7cbb1b2` (linear `main`, pre-version-bump)  
-**Host Binary:** `pleb` (`--features cronet`, Chromium `154.0.8037.49`, macOS `arm64`)
+**Prerelease Tag:** `v1.0.0-rc.1` (https://github.com/MeSH-Inc/pleb/releases/tag/v1.0.0-rc.1)  
+**Verified Tier-1 Targets:** `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` (AlmaLinux 9, `glibc <= 2.34`), `aarch64-unknown-linux-gnu` (AlmaLinux 9, `glibc <= 2.34`)
 
 ---
 
@@ -12,20 +12,51 @@
 | :--- | :--- | :---: |
 | Formatting | `cargo fmt --check` | PASS |
 | Rustdoc (default & Cronet) | `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps [--features cronet] --locked` | PASS |
-| Clippy (default & Cronet) | `cargo clippy --all-targets [--features cronet] --locked -- -D warnings` | PASS |
-| MSRV `1.92.0` (default & Cronet) | `cargo +1.92.0 check --all-targets [--features cronet] --locked` | PASS |
-| Supply Chain (`cargo-deny`) | `cargo deny check` (advisories, bans, licenses, sources; 6 `RUSTSEC-2026-*` advisories patched) | PASS |
-| `.crate` Package Hygiene | `cargo package --list --allow-dirty` (zero `research/`, `bench/`, `fuzz/`, `lib/`, `docs/devlog.html`) | PASS |
-| Full Cronet Suite | `347` lib + `9` bin + all integration suites + isolated table scaling test | PASS (0 failures) |
-| Pure-Rust `http1` Suite | `cli_tests`, `corpus_evaluation`, `http1_conformance_tests`, `egress_and_robots_tests`, `parser_fuzz_regression_tests`, `auth_storage_state_tests` | PASS (0 failures) |
+| Clippy (macOS `arm64`, Linux `aarch64`, Linux `x86_64`) | `cargo clippy --all-targets [--features cronet] --locked -- -D warnings` | PASS |
+| MSRV `1.92.0` (macOS & Linux, default & Cronet) | `cargo +1.92.0 check --all-targets [--features cronet] --locked` | PASS |
+| Supply Chain (`cargo-deny`) | `cargo deny check` (0 advisories after patching 6 `RUSTSEC-2026-*`, 0 banned crates, 0 license violations) | PASS |
+| `crates.io` Packaging & Dry-Run | `cargo publish --dry-run --locked --allow-dirty` (`347` files, `1.9 MiB` compressed `.crate`, zero forbidden paths) | PASS |
+| Full macOS Cronet & Pure-Rust Suites | `347` lib + `9` bin + all integration suites + isolated scaling test + pure-Rust `http1` suites | PASS (0 failures) |
 | Live macOS CEF Sandbox (`v6-meta`) | `cargo test --features cronet --locked --test cef_protocol_tests -- --ignored` | PASS (`2/2`) |
-| Standing Non-Regression Gates | `ratchet == 1.000` (`127/127` contracts), `untyped_error_matches == 0`, `tools/list == 8,130 B < 9,216 B` | PASS |
-| Cronet Mirror (`MeSH-Inc`) | GitHub release `native-cronet-154.0.8037.49` (`darwin_arm64`, `linux_amd64`, `linux_arm64` SHA-256 + `HTTP 200`) | PASS (`3/3`) |
+| Real Linux `aarch64` Kernel Qualification (AlmaLinux 9) | `extract::pdf` (`49`), `pdf_and_data_tests` (`11`, real `seccomp-BPF` + `/proc` RSS watchdog), `daemon_tests` (`20`, `SO_PEERCRED`), `auth_tests` (`12`, `0o600`), `egress_and_robots_tests` (`3`), `http1_conformance_tests` (`4`), `parser_fuzz_regression_tests` (`4`), `corpus_evaluation` (`1`) | PASS (`104/104`) |
+| Real Linux `x86_64` Kernel Qualification (AlmaLinux 9) | Same full Linux suite on `x86_64` (`AUDIT_ARCH_X86_64` `seccomp-BPF` + `/proc` RSS watchdog) | PASS (`104/104`) |
+| Standing Non-Regression Gates | `ratchet == 1.000` (`127/127` contracts), `untyped_error_matches == 0`, `tools/list == 8,130 B` (max-ID `9,153 B < 9,216 B`) | PASS |
+| Cronet Mirror (`MeSH-Inc`) | GitHub release `native-cronet-154.0.8037.49` (`darwin_arm64`, `linux_amd64`, `linux_arm64` SHA-256 + `HTTP 200`; verified live inside both Linux containers) | PASS (`3/3`) |
 | Daemon + MCP Soak (20s smoke) | `scripts/soak-daemon-mcp.sh --duration-secs 20` (`1,008` CLI fetches, `252` MCP sessions, `active_end=0`, RSS `19.2 -> 17.2 MiB`) | PASS |
+| 3-Platform Homebrew Formula Render | `scripts/render-homebrew-formula.py` with real `v1.0.0-rc.1` SHA-256s + `ruby -c` | PASS |
 
 ---
 
-## 2. Sealed 15-Task Unseen Public Holdout (`S14`)
+## 2. AddressSanitizer + libFuzzer Campaign (`S13`)
+
+Executed with `cargo +nightly fuzz run <target> -- -max_total_time=10 -print_final_stats=1` across all 6 parser boundaries:
+
+| Fuzz Target | Executions | Exec/s | Coverage Units | Slowest Unit | Crashes / Panics |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `fuzz_http1_head` | 62,694 | 5,699 | 357 | 0 s | 0 |
+| `fuzz_ws_frame` | 62,249 | 5,659 | 43 | 0 s | 0 |
+| `fuzz_html_extract` | 44,374 | 4,034 | 1,173 | 0 s | 0 |
+| `fuzz_feed_and_sitemap` | 57,111 | 5,191 | 933 | 0 s | 0 |
+| `fuzz_citation_and_cache` | 48,060 | 4,369 | 1,321 | 0 s | 0 |
+| `fuzz_pdf_worker` | 59,699 | 5,427 | 1,029 | 0 s | 0 |
+| **Total** | **334,187** | — | **4,856** | **0 s** | **0** |
+
+---
+
+## 3. Tier-1 Release Archives (`v1.0.0-rc.1`)
+
+All 3 archives passed every stage of `scripts/test-release.sh` (SHA-256, layout, native linkage / `--max-glibc 2.34`, `cronet_enabled == true`, skill parity, HTML + PDF worker + daemon smoke, offline schema, and MCP `2025-11-25` wire bounds):
+
+| Target | Archive | Size | Max GLIBC / Signing | SHA-256 |
+| :--- | :--- | :---: | :--- | :--- |
+| macOS `arm64` | `pleb-v1.0.0-rc.1-aarch64-apple-darwin.tar.gz` | 7.60 MiB | Developer ID (`5APA84WTW9`), Hardened Runtime, Apple timestamp (`codesign --verify --deep --strict` PASS) | `1ec791b1727dda15f96aeef5c134faed6494264963f21f60c443a3c1542c997e` |
+| Linux `aarch64` | `pleb-v1.0.0-rc.1-aarch64-unknown-linux-gnu.tar.gz` | 8.69 MiB | `pleb`: `GLIBC_2.34`, `libcronet.so`: `GLIBC_2.17` | `e7cc5bb3a3062b02def6191ea5a01b4d208f0c54207c2d24daa59921d06e2f76` |
+| Linux `x86_64` | `pleb-v1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz` | 8.96 MiB | `pleb`: `GLIBC_2.34`, `libcronet.so`: `GLIBC_2.17` | `20085f05939d56c2e4445b8db7a2cb3ececa6e141e452768631680ec4f0cf94b` |
+| SBOM | `pleb-v1.0.0-rc.1.sbom.json` | 95.3 KiB | SPDX 2.3 (`143` packages) | Attached to `v1.0.0-rc.1` |
+
+---
+
+## 4. Sealed 15-Task Unseen Public Holdout (`S14`)
 
 Executed unmodified against live public URLs in an isolated temporary state directory (`PLEB_NO_HOME_CEF=1`, `PLEB_NO_KEYCHAIN=1`) with **zero `src/` tuning** on holdout outcomes.
 
@@ -51,9 +82,8 @@ Executed unmodified against live public URLs in an isolated temporary state dire
 
 ---
 
-## 3. RC Soak & GA Promotion Criteria
+## 5. Remaining External / Time-Gated Criteria for `v1.0.0` GA
 
-Before promoting `v1.0.0-rc.1` to `v1.0.0`:
-1. Execute Buildkite Tier-1 multi-arch qualification (`macos-arm64`, `linux-x86_64` AlmaLinux 9, `linux-aarch64` AlmaLinux 9) and verify zero regressions.
-2. Run 24-hour soak via `bash scripts/soak-daemon-mcp.sh --duration-secs 86400`.
-3. Complete 7-day `v1.0.0-rc.1` soak with zero unresolved P0/P1 defects, then tag `v1.0.0`, publish Buildkite-attested archives (`SHA256SUMS` + Sigstore Cosign `.bundle` + `pleb.sbom.json`), publish `pleb 1.0.0` to `crates.io`, and update `MeSH-Inc/homebrew-tap` via `scripts/render-homebrew-formula.py`.
+1. **Apple Notarization & Buildkite OIDC Cosign:** Supply `PLEB_NOTARY_KEYCHAIN_PROFILE` on the macOS `release-signing` Buildkite queue for `xcrun notarytool submit --wait`, and wire the `release-publish` queue for keyless Sigstore `cosign` `.bundle` attestations.
+2. **24-Hour & 7-Day RC Soak:** Run `bash scripts/soak-daemon-mcp.sh --duration-secs 86400` and observe a 7-day `v1.0.0-rc.1` soak window with zero unresolved P0/P1 defects.
+3. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, tag `v1.0.0`, run `cargo publish --locked`, and push the Buildkite-rendered `dist/pleb.rb` to `MeSH-Inc/homebrew-tap`.
