@@ -1844,7 +1844,7 @@ fn projected_grid_rows(
     wide: NodeRef<'_>,
     narrow: NodeRef<'_>,
     rescued: &HashSet<NodeId>,
-    selected_plans: &mut HashMap<NodeId, String>,
+    preserved: &mut HashSet<NodeId>,
 ) -> Vec<NodeId> {
     let section = |n: NodeRef<'_>| {
         let first = n.child_elements().next()?;
@@ -1855,11 +1855,15 @@ fn projected_grid_rows(
     };
     // A single-select defaults to its first option. Never infer the plan
     // from values, which may be identical for several tiers.
-    let mut selectors = narrow.elements().filter(|(_, e)| e.name() == "select");
-    let Some((select, el)) = selectors.next() else {
+    let selectors: Vec<_> = narrow
+        .elements()
+        .filter(|(_, e)| e.name() == "select")
+        .collect();
+    preserved.extend(selectors.iter().map(|(n, _)| n.id()));
+    let &[(select, el)] = selectors.as_slice() else {
         return Vec::new();
     };
-    if selectors.next().is_some() || el.attr("multiple").is_some() {
+    if el.attr("multiple").is_some() {
         return Vec::new();
     }
     let options: Vec<_> = select
@@ -1884,14 +1888,6 @@ fn projected_grid_rows(
     else {
         return Vec::new();
     };
-    // Clean extraction removes the picker. Preserve its selected label when
-    // the mobile section and its limits have to remain in the document.
-    if wide
-        .child_elements()
-        .any(|n| section(n).is_some() && n.child_elements().count() >= 3)
-    {
-        selected_plans.insert(select.id(), plan.clone());
-    }
     let span = |n: NodeRef<'_>| {
         n.value()
             .as_element()?
@@ -1913,9 +1909,9 @@ fn projected_grid_rows(
             let total_span = cells
                 .iter()
                 .try_fold(0usize, |sum, cell| sum.checked_add(span(*cell)?));
-            Some((index, cells.len(), indices.next().is_some(), total_span))
+            Some((index, cells.len(), indices.next().is_some(), total_span, n))
         });
-    let Some((index, count, false, total_span)) = headings.next() else {
+    let Some((index, count, false, total_span, header_row)) = headings.next() else {
         return Vec::new();
     };
     if headings.next().is_some() || count < 2 {
@@ -2000,12 +1996,57 @@ fn projected_grid_rows(
             clones.push(block.id())
         }
     }
+    // Only the picker and its associated label are redundant. Adjacent
+    // calls to action, links and unrelated controls remain independent.
+    let header_names: Vec<_> = header_row
+        .child_elements()
+        .filter_map(collapsed_node_text)
+        .collect();
+    let cloned: HashSet<_> = clones.iter().copied().collect();
+    let labels: Vec<_> = narrow
+        .elements()
+        .filter(|(_, e)| {
+            e.name() == "label" && e.attr("for").is_some() && e.attr("for") == el.attr("id")
+        })
+        .collect();
+    if let [(label, _)] = labels.as_slice() {
+        if !cloned.is_empty()
+            && cloned.len() == sections.len()
+            && header_names.len() == options.len()
+            && header_names.len() >= 2
+            && header_names.iter().collect::<HashSet<_>>().len() == options.len()
+            && options
+                .iter()
+                .zip(header_names)
+                .all(|((opt, _), name)| collapsed_node_text(*opt) == Some(name))
+            && label.child_elements().next().is_none()
+            && !rescued.contains(&label.id())
+            && collapsed_node_text(*label).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "select plan" | "choose plan" | "select a plan" | "choose a plan"
+                )
+            })
+            && narrow
+                .child_elements()
+                .flat_map(|n| std::iter::once(n).chain(n.child_elements()))
+                .filter(|n| section(*n).is_some() && n.child_elements().count() >= 2)
+                .all(|n| cloned.contains(&n.id()))
+        {
+            preserved.remove(&select.id());
+            clones.push(label.id());
+        }
+    }
     clones
 }
 
-pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued: &HashSet<NodeId>) {
+pub(super) fn dedup_responsive_tables(
+    doc: &mut super::html_tree::Html,
+    rescued: &HashSet<NodeId>,
+    selectors: &mut Vec<NodeId>,
+) {
     let mut clones = Vec::new();
-    let mut selected_plans = HashMap::new();
+    let mut preserved = HashSet::new();
     for (mobile, el) in doc.elements() {
         if !el.classes().any(|c| c.ends_with(":hidden"))
             || rescued.contains(&mobile.id())
@@ -2040,7 +2081,7 @@ pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued:
                     break;
                 }
                 clones.extend(
-                    projected_grid_rows(desktop, mobile, rescued, &mut selected_plans)
+                    projected_grid_rows(desktop, mobile, rescued, &mut preserved)
                         .into_iter()
                         .map(|id| (id, Vec::new())),
                 );
@@ -2086,14 +2127,7 @@ pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued:
             }
         }
     }
-    for (id, plan) in selected_plans {
-        doc.tree
-            .get_mut(id)
-            .unwrap()
-            .insert_before(Node::Text(super::html_tree::Text {
-                text: format!(" {plan} "),
-            }));
-    }
+    selectors.retain(|id| !preserved.contains(id));
     for (id, moves) in clones {
         for edit in moves {
             match edit {
@@ -2371,6 +2405,89 @@ fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
         has_any_thead,
         has_spans,
     })
+}
+
+// A responsive desktop matrix must have a header matching a plan picker.
+// Inspect only direct rows and shallow header labels, even for nested grids.
+pub(super) fn comparison_cells(doc: &super::html_tree::Html) -> HashSet<NodeId> {
+    let plan_ids: HashSet<_> = doc
+        .elements()
+        .filter(|(label, e)| {
+            e.name() == "label"
+                && label.child_elements().next().is_none()
+                && collapsed_node_text(*label).is_some_and(|s| {
+                    s.split(|c: char| !c.is_alphabetic())
+                        .any(|w| w.eq_ignore_ascii_case("plan"))
+                })
+        })
+        .filter_map(|(_, e)| e.attr("for"))
+        .collect();
+    let pickers: HashSet<Vec<String>> = doc
+        .elements()
+        .filter(|(_, e)| {
+            e.name() == "select" && e.attr("id").is_some_and(|id| plan_ids.contains(id))
+        })
+        .map(|(n, _)| {
+            n.child_elements()
+                .filter(|c| {
+                    c.value().as_element().unwrap().name() == "option"
+                        && c.child_elements().next().is_none()
+                })
+                .filter_map(collapsed_node_text)
+                .collect::<Vec<_>>()
+        })
+        .filter(|names| names.len() >= 2)
+        .collect();
+    let mut cells = HashSet::new();
+    if pickers.is_empty() {
+        return cells;
+    }
+    for (wide, _) in doc
+        .elements()
+        .filter(|(_, e)| has_class_token(e, "hidden") && e.classes().any(|c| c.ends_with(":grid")))
+    {
+        let mut width = None;
+        for block in wide.child_elements() {
+            if !has_class_token(block.value().as_element().unwrap(), "grid") {
+                continue;
+            }
+            let Some(first) = block.child_elements().next() else {
+                continue;
+            };
+            if !std::iter::once(first)
+                .chain(first.child_elements())
+                .any(|h| super::dom::is_heading_tag(h.value().as_element().unwrap().name()))
+            {
+                let names = block
+                    .child_elements()
+                    .map(|c| {
+                        if c.child_elements()
+                            .any(|n| n.child_elements().next().is_some())
+                        {
+                            return None;
+                        }
+                        collapsed_node_text(c)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(names) = names.filter(|v| pickers.contains(v)) {
+                    width = Some(names.len() + 1);
+                }
+                continue;
+            }
+            let Some(width) = width else { continue };
+            let rows = block.child_elements().skip(1).filter(|row| {
+                let e = row.value().as_element().unwrap();
+                has_class_token(e, "grid")
+                    && e.classes().any(|c| c.starts_with("grid-cols-"))
+                    && row.child_elements().count() == width
+            });
+            cells.extend(
+                rows.flat_map(|row| row.child_elements().skip(1))
+                    .map(|n| n.id()),
+            );
+        }
+    }
+    cells
 }
 
 pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSet<NodeId>) {

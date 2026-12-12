@@ -1,0 +1,17 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/docs","content_type":"text/html","variants":[{"name":"none","reveal":"none","expected_ui_gate_count":1,"expected_substrings":["Visible introduction","## Start for free","Monthly quota","[icon]","Mobile guide"],"forbidden_substrings":["Select Plan","Unclaimed stream","Invoices arrive"]},{"name":"disclosures","reveal":"disclosures","expected_ui_gate_count":0,"expected_substrings":["Visible introduction","## Start for free","Monthly quota","[icon]","Mobile guide","Invoices arrive"],"forbidden_substrings":["Select Plan","Unclaimed stream"]},{"name":"all","reveal":"all","expected_ui_gate_count":0,"expected_substrings":["Visible introduction","## Start for free","Monthly quota","[icon]","Mobile guide","Invoices arrive"],"forbidden_substrings":["Select Plan","Unclaimed stream"]}]} -->
+<main><h1>Plans</h1><p>Visible introduction</p>
+<!--$?--><template id="B:1"></template><!--/$-->
+<div><div class="overflow-hidden" style="height:0px"><table><tr><td>Monthly quota</td><td>250</td></tr></table></div>
+<div><button aria-expanded="false">Expand rates</button></div></div>
+<div class="hidden lg:grid"><div class="grid"><div class="col-span-1">Hobby</div><div class="col-span-1">Pro</div></div>
+<div class="grid"><div><h3>Storage</h3></div>
+<div class="grid grid-cols-3"><div>Compute</div><div class="col-span-2">Shared resources</div></div>
+<div class="grid grid-cols-3"><div>Backups</div><div><svg><rect width="8" height="8"/></svg></div><div>Included</div></div>
+<div class="grid grid-cols-3"><div>Capacity</div><div>25</div><div>100</div></div></div></div>
+<div class="lg:hidden"><div><div><label for="plan">Select Plan</label><select id="plan"><option>Hobby</option><option>Pro</option></select></div><a href="/guide">Mobile guide</a>
+<div><div><h3>Storage</h3></div><div><div>Compute</div><div>Shared resources</div></div>
+<div><div>Backups</div><div><svg><rect width="8" height="8"/></svg></div></div>
+<div><div>Capacity</div><div>25</div></div></div></div></div><button aria-expanded="false" aria-controls="billing">Billing details</button>
+<div hidden id="billing">Invoices arrive every Friday.</div></main>
+<div hidden id="S:1"><h2>Start for free</h2></div><script>$RC("B:1","S:1")</script>
+<div hidden id="S:2">Unclaimed stream</div>

@@ -446,6 +446,7 @@ enum PendingGateItem {
 struct NodeAnalysis {
     panel_style: PanelStyle,
     heading_or_landmark: bool,
+    has_table: bool,
     enter: u32,
     exit: u32,
     visibility: ElementVisibility,
@@ -869,6 +870,7 @@ pub(crate) fn plan_disclosures_and_gates(
             .into_iter()
             .filter_map(|(id, count)| (count > 1).then_some(id)),
     );
+    let mut complete_previews = None;
     let mut pending_disclosures: Option<PendingUiGate> = None;
     for disc in &state.disclosure_buttons {
         let Some(c_meta) = state.nodes.get(&disc.node_id) else {
@@ -919,6 +921,22 @@ pub(crate) fn plan_disclosures_and_gates(
 
         match targets {
             Some(panel_ids) if !panel_ids.is_empty() => {
+                // Height-only table previews already render all rows. Keep
+                // real hidden panels (including hidden rows) eligible.
+                if panel_ids.iter().all(|pid| {
+                    let pm = &state.nodes[pid];
+                    pm.panel_style == PanelStyle::Collapsed
+                        && pm.has_table
+                        && pm.visibility == ElementVisibility::Visible
+                        && pm.nearest_hidden_ancestor.is_none()
+                        && complete_previews
+                            .get_or_insert_with(|| {
+                                super::dom::surviving_preview_nodes(doc, mode, baseline_root_id)
+                            })
+                            .contains(pid)
+                }) {
+                    continue;
+                }
                 let all_eligible = panel_ids.iter().all(|pid| {
                     let Some(pm) = state.nodes.get(pid) else {
                         return false;
@@ -1413,6 +1431,7 @@ fn analyze_tree<'a>(
 ) -> (NodeMetrics, usize, usize) {
     struct AccFrame {
         heading_or_landmark: bool,
+        has_table: bool,
         metrics: NodeMetrics,
         vis_bytes: usize,
         struct_bytes: usize,
@@ -1447,6 +1466,7 @@ fn analyze_tree<'a>(
 
     let mut accs = vec![AccFrame {
         heading_or_landmark: false,
+        has_table: false,
         metrics: NodeMetrics::default(),
         vis_bytes: 0,
         struct_bytes: 0,
@@ -1482,6 +1502,7 @@ fn analyze_tree<'a>(
                         enter: frame.enter,
                         panel_style: frame.panel_style,
                         heading_or_landmark: acc.heading_or_landmark,
+                        has_table: acc.has_table,
                         exit,
                         visibility: frame.visibility,
                         has_boilerplate_attr: frame.has_bp_attr,
@@ -1500,6 +1521,7 @@ fn analyze_tree<'a>(
                     parent.metrics.accumulate(acc.metrics);
                 }
                 parent.heading_or_landmark |= acc.heading_or_landmark;
+                parent.has_table |= acc.has_table;
                 parent.vis_bytes += acc.vis_bytes;
                 parent.struct_bytes += acc.struct_bytes;
             }
@@ -1825,6 +1847,7 @@ fn analyze_tree<'a>(
                     let acc_idx = accs.len();
                     accs.push(AccFrame {
                         heading_or_landmark: is_heading_tag(tag) || is_landmark_element(el),
+                        has_table: tag == "table",
                         metrics: init_metrics,
                         vis_bytes: 0,
                         struct_bytes: 0,
@@ -2037,6 +2060,13 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
                 let Some(meta) = state.nodes.get(&s.id()) else {
                     return false;
                 };
+                if el.attr("id").is_some_and(|id| id.starts_with("S:"))
+                    || el
+                        .attr("role")
+                        .is_some_and(|r| r.eq_ignore_ascii_case("tabpanel"))
+                {
+                    return false;
+                }
                 if el.attr("hidden").is_some() || el.attr("inert").is_some() {
                     !content_root && meta.structural_text_bytes >= 32
                 } else {

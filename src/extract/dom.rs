@@ -992,6 +992,36 @@ fn extract_react_stream_ops(script: &str, out: &mut Vec<ReactStreamOp>) {
     let bytes = script.as_bytes();
     let mut i = 0;
     while i + 4 < bytes.len() && out.len() < MAX_REACT_STREAM_OPS {
+        // Skip comments and quoted data before recognizing literal calls.
+        if bytes[i..].starts_with(b"//") {
+            i += bytes[i..]
+                .iter()
+                .position(|b| matches!(b, b'\r' | b'\n'))
+                .unwrap_or(bytes.len() - i);
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            let Some(end) = script[i + 2..].find("*/") else {
+                break;
+            };
+            i += end + 4;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'\x60') {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == quote {
+                    break;
+                }
+                if b == b'\\' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         if bytes[i] == b'$' && bytes[i + 1] == b'R' && bytes[i + 3] == b'(' {
             let kind = bytes[i + 2];
             let boundary_before = i == 0
@@ -1052,7 +1082,21 @@ fn is_ancestor_or_eq(doc: &Html, maybe_ancestor: NodeId, node_id: NodeId) -> boo
 fn resolve_react_streaming_ssr(doc: &mut Html) {
     let mut ops = Vec::new();
     for (script, el) in doc.elements() {
-        if el.name() != "script" {
+        if el.name() != "script"
+            || el.attr("src").is_some()
+            || !matches!(
+                el.attr("type")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "" | "module"
+                    | "text/javascript"
+                    | "application/javascript"
+                    | "application/ecmascript"
+                    | "text/ecmascript"
+            )
+        {
             continue;
         }
         if ops.len() >= MAX_REACT_STREAM_OPS {
@@ -1615,6 +1659,7 @@ pub(super) struct RenderHints {
     pub(super) math_only_nodes: HashSet<NodeId>,
     cells: HashSet<NodeId>,
     empty_cells: HashSet<NodeId>,
+    comparison_cells: HashSet<NodeId>,
 }
 
 fn orphan_navigation(node: NodeRef<'_>) -> bool {
@@ -2094,6 +2139,223 @@ fn wiki_categories(node: NodeRef<'_>, el: &Element) -> bool {
             .any(|(_, e)| matches!(e.name(), "table" | "article" | "main" | "p"))
 }
 
+#[derive(Default)]
+struct UtilitySummary {
+    heading: bool,
+    cells: usize,
+    links: usize,
+    other_link: bool,
+    outside_text: bool,
+    rich: bool,
+}
+
+// Fold child summaries in postorder. Nested wrappers never rescan their text.
+fn utility_nodes(root: NodeRef<'_>) -> HashSet<NodeId> {
+    let mut removed = HashSet::new();
+    let mut summaries = HashMap::<NodeId, UtilitySummary>::new();
+    let base = Url::parse("https://example.invalid/wiki/").unwrap();
+    for (node, el) in root.elements().collect::<Vec<_>>().into_iter().rev() {
+        let mut info = UtilitySummary::default();
+        for child in node.children() {
+            match child.value() {
+                Node::Text(t) => info.outside_text |= t.chars().any(char::is_alphanumeric),
+                Node::Element(_) => {
+                    let c = summaries.remove(&child.id()).unwrap();
+                    info.heading |= c.heading;
+                    info.cells += c.cells;
+                    info.links += c.links;
+                    info.other_link |= c.other_link;
+                    info.outside_text |= c.outside_text;
+                    info.rich |= c.rich;
+                }
+                _ => (),
+            }
+        }
+        let tag = el.name();
+        info.heading |= is_heading_tag(tag);
+        info.cells += usize::from(matches!(tag, "td" | "th"));
+        info.rich |= matches!(
+            tag,
+            "img" | "input" | "button" | "select" | "video" | "audio" | "p" | "article" | "section"
+        );
+        if tag == "a" {
+            info.links += 1;
+            info.outside_text = false;
+            info.other_link |= !el
+                .attr("href")
+                .and_then(|h| base.join(h).ok())
+                .is_some_and(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        && (u.path().starts_with("/wiki/Help:")
+                            || u.path().starts_with("/wiki/Template:"))
+                });
+        }
+        if !info.heading
+            && !info.rich
+            && !info.outside_text
+            && info.cells <= 1
+            && info.links > 0
+            && !info.other_link
+            && matches!(tag, "div" | "span" | "aside" | "ul" | "tr")
+            && has_class_token(el, "noprint")
+        {
+            removed.insert(node.id());
+        }
+        if !info.heading
+            && matches!(tag, "div" | "span" | "aside" | "section")
+            && hidden_warning(el)
+        {
+            removed.insert(node.id());
+        }
+        // Only direct keycaps, never arbitrary nested search results.
+        if matches!(tag, "div" | "span" | "label" | "button")
+            && el
+                .classes()
+                .any(|c| matches!(c, "search" | "search-shortcut" | "searchShortcut"))
+            && node.child_elements().next().is_some()
+            && node.child_elements().all(|c| {
+                c.value().as_element().unwrap().name() == "kbd"
+                    && c.child_elements().next().is_none()
+            })
+            && collapsed_node_text(node).is_some_and(|t| {
+                let t = t.to_ascii_lowercase();
+                t.len() < 96
+                    && t.starts_with("search shortcut")
+                    && (t.contains("cmd") || t.contains("ctrl") || t.contains('⌘'))
+            })
+        {
+            removed.insert(node.id());
+        }
+        if matches!(tag, "ul" | "div" | "aside")
+            && !info.outside_text
+            && !info.rich
+            && !info.heading
+            && (2..=3).contains(&info.links)
+            && repo_actions(node, &base)
+        {
+            removed.insert(node.id());
+        }
+        summaries.insert(node.id(), info);
+    }
+    removed
+}
+
+fn warning_class(el: &Element) -> bool {
+    el.classes().any(|c| {
+        c.split(['-', '_'])
+            .any(|w| matches!(w, "version" | "warning"))
+    })
+}
+
+fn hidden_warning(el: &Element) -> bool {
+    warning_class(el)
+        && (el.classes().any(|c| matches!(c, "go-Hidden" | "u-hidden"))
+            || el.attr("class").is_some_and(has_disclosure_hidden_class))
+        && el.attr("role") != Some("alert")
+        && el.attr("aria-hidden") != Some("false")
+        && !el.attr("style").is_some_and(|style| {
+            style
+                .split(';')
+                .filter_map(|s| s.split_once(':'))
+                .any(|(k, v)| {
+                    let value = v.to_ascii_lowercase();
+                    let v = value.trim().trim_end_matches("!important").trim();
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "display" => matches!(
+                            v,
+                            "block" | "inline" | "inline-block" | "flex" | "grid" | "contents"
+                        ),
+                        "visibility" => v.eq_ignore_ascii_case("visible"),
+                        _ => false,
+                    }
+                })
+        })
+}
+
+fn repo_actions(node: NodeRef<'_>, base: &Url) -> bool {
+    let (mut edit, mut issue) = (false, false);
+    for item in node.child_elements() {
+        let link = if item.value().as_element().unwrap().name() == "li" {
+            let mut children = item.child_elements();
+            let Some(first) = children.next() else {
+                return false;
+            };
+            if children.next().is_some() {
+                return false;
+            }
+            first
+        } else {
+            item
+        };
+        let e = link.value().as_element().unwrap();
+        if e.name() != "a" {
+            return false;
+        }
+        let Some(url) = e.attr("href").and_then(|h| base.join(h).ok()) else {
+            return false;
+        };
+        let path = url.path();
+        if path.ends_with("/issues/new") {
+            issue = true
+        } else if path.ends_with(".md") || path.ends_with(".mdx") {
+            edit |= path.contains("/edit/")
+        } else {
+            return false;
+        }
+    }
+    edit && issue
+}
+
+// Run ordinary pruning once. Propagate missing rows and accessible values
+// to every enclosing panel, including nested previews.
+pub(super) fn surviving_preview_nodes(
+    doc: &Html,
+    mode: ExtractionScope,
+    root: NodeId,
+) -> HashSet<NodeId> {
+    let mut clean = doc.clone();
+    prune_dom(
+        &mut clean,
+        mode,
+        &HashSet::new(),
+        &mut RenderHints::default(),
+        Some(root),
+    );
+    let Some(root) = clean.root_element().descendants().find(|n| n.id() == root) else {
+        return HashSet::new();
+    };
+    let mut attached: HashSet<_> = root.descendants().map(|n| n.id()).collect();
+    let mut missing = HashSet::new();
+    for n in doc
+        .root_element()
+        .descendants()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let id = n.id();
+        if !attached.contains(&id)
+            && match n.value() {
+                Node::Text(t) => !t.trim().is_empty(),
+                Node::Element(e) => {
+                    matches!(e.name(), "table" | "tr" | "td" | "th" | "img" | "svg")
+                        || e.attr("aria-label").is_some()
+                }
+                _ => false,
+            }
+        {
+            missing.insert(id);
+        }
+        if missing.contains(&id) {
+            if let Some(parent) = n.parent() {
+                missing.insert(parent.id());
+            }
+        }
+    }
+    attached.retain(|id| !missing.contains(id));
+    attached
+}
+
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
@@ -2105,6 +2367,8 @@ fn prune_dom(
     let mut to_detach: Vec<NodeId> = Vec::new();
     let mut orphan_candidates = HashSet::new();
     let mut selectors = Vec::new();
+    hints.comparison_cells = super::html_markdown::comparison_cells(doc);
+    hints.cells.extend(&hints.comparison_cells);
     let mut landmarks = HashMap::new();
     let mut tabs = Vec::new();
 
@@ -2115,6 +2379,11 @@ fn prune_dom(
             HashSet::new()
         };
 
+        let utilities = if clean_or_article {
+            utility_nodes(root)
+        } else {
+            HashSet::new()
+        };
         let mut stack = vec![(root, PruneAncestors::default())];
         while let Some((node, ctx)) = stack.pop() {
             if ctx.in_layout
@@ -2157,6 +2426,7 @@ fn prune_dom(
                     && ((tag == "table" && navigation_table(node, false))
                         || editorial_widget(node, el)
                         || wiki_categories(node, el)
+                        || (!rescued_ids.contains(&id) && utilities.contains(&id))
                         || has_class_token(el, "mw-editsection")
                         || (tag == "a" && wiki_edit_link(node, el))))
             {
@@ -2249,7 +2519,8 @@ fn prune_dom(
                         let has_bp_pattern =
                             has_boilerplate_pattern_attr(el.attr("id"), el.attr("class"));
                         let has_disc_hidden =
-                            el.attr("class").is_some_and(has_disclosure_hidden_class);
+                            el.attr("class").is_some_and(has_disclosure_hidden_class)
+                                && (!warning_class(el) || hidden_warning(el));
                         let is_collapsed_panel = !collapsed_ids.is_empty()
                             && !ctx.in_landmark
                             && el
@@ -2424,7 +2695,7 @@ fn prune_dom(
         return HashMap::new();
     }
 
-    super::html_markdown::dedup_responsive_tables(doc, rescued_ids);
+    super::html_markdown::dedup_responsive_tables(doc, rescued_ids, &mut selectors);
     detach_nodes(doc, selectors);
 
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
@@ -2874,7 +3145,8 @@ fn element_visibility(el: &Element, inherit_font: bool) -> ElementVisibility {
             .attr("aria-hidden")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
         || style_vis == Some(ElementVisibility::StructuralDisclosureHidden)
-        || class_attr.is_some_and(has_disclosure_hidden_class)
+        || (class_attr.is_some_and(has_disclosure_hidden_class) && !warning_class(el))
+        || hidden_warning(el)
     {
         return ElementVisibility::StructuralDisclosureHidden;
     }
@@ -4122,7 +4394,7 @@ pub(super) fn extract_cell_svg_label(
             continue;
         };
         match anc_el.name() {
-            _ if is_table_cell(anc_el) => {
+            _ if is_table_cell(anc_el) || hints.cells.contains(&anc.id()) => {
                 cell_node = Some(anc);
                 break;
             }
@@ -4146,6 +4418,9 @@ pub(super) fn extract_cell_svg_label(
         return None;
     }
 
+    if hints.comparison_cells.contains(&cell.id()) {
+        return Some(extract_svg_label(node, el).unwrap_or_else(|| "[icon]".into()));
+    }
     let label = extract_svg_label(node, el)
         .or_else(|| el.attr("title").and_then(collapse_non_empty))
         .or_else(|| {
@@ -5219,7 +5494,8 @@ pub(super) fn normalize_meta_author(raw: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or(&collapsed);
     let lower = stripped.to_ascii_lowercase();
-    if lower.starts_with("http://")
+    if lower == "github user"
+        || lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
         || lower.starts_with("www.")

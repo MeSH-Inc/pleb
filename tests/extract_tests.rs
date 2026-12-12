@@ -7426,3 +7426,275 @@ fn hidden_only_drawer_never_emits_an_empty_disclosure() {
     let md=render_reveal("<main><div><button aria-expanded=false>Details</button><div style='height:0'><span hidden>later</span></div></div></main>",ExtractionScope::Clean,pleb::extract::RevealPolicy::All);
     assert!(!md.contains("Disclosure:") && !md.contains("later"), "{md}");
 }
+
+#[test]
+fn docs_utilities_keep_visible_warnings_authors_and_substantive_links() {
+    let url = Url::parse("https://example.org/guide").unwrap();
+    let html = r#"<meta name="author" content="A. Writer">
+        <script type="application/ld+json">{"@type":"Article","author":{"@type":"Person","name":"GitHub User"}}</script>
+        <main><article><h1>Guide</h1><p class="byline">By A. Writer</p>
+        <div class="version-warning" role="alert">This version is deprecated.</div>
+        <div class="version-warning inactive" style="display:block">Visible warning</div>
+        <div class="noprint">See <a href="/wiki/Help:Notes">substantive help</a> for more information.</div>
+        <ul><li>Read <a href="/edit/main/guide">the revision</a></li><li><a href="/issues/new">Issue form</a></li></ul>
+        <p>Search Shortcut cmd + k opens the search menu.</p></article></main>"#;
+    for scope in [ExtractionScope::Clean, ExtractionScope::Article] {
+        let doc = extract_document(
+            html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                scope,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.author.as_deref(), Some("A. Writer"));
+        for phrase in [
+            "By A. Writer",
+            "version is deprecated",
+            "Visible warning",
+            "substantive help",
+            "the revision",
+            "Issue form",
+            "Search Shortcut",
+        ] {
+            assert!(doc.content.contains(phrase), "{phrase}: {}", doc.content);
+        }
+    }
+    assert!(ParsedHtml::parse(
+        "<meta name=author content='GitHub User'><nav><a href='/repo'>GitHub User</a></nav>"
+    )
+    .document_metadata()
+    .author
+    .is_none());
+    let full = e2_render(
+        include_str!("corpus/frontier_docs_chrome_and_noprint.html"),
+        ExtractionScope::Full,
+    );
+    assert!(
+        full.contains("Stale package") && full.contains("Report an issue"),
+        "{full}"
+    );
+}
+
+#[test]
+fn streaming_grid_preserves_unique_mobile_values_and_genuine_disclosures() {
+    let fixture = include_str!("corpus/frontier_render_nextjs_stream_and_icons.html");
+    let changed = fixture.replace("<div>25</div></div>", "<div>Unique quota</div></div>");
+    let body = e2_clean(&changed);
+    assert!(
+        body.contains("Unique quota")
+            && body.contains("Select Plan")
+            && body.contains("Mobile guide"),
+        "{body}"
+    );
+    let url = Url::parse("https://example.org/plans").unwrap();
+    let hidden = fixture
+        .replace(
+            "style=\"height:0px\"",
+            "hidden id=rates style=\"height:0px\"",
+        )
+        .replace("aria-expanded", "aria-controls=rates aria-expanded");
+    let doc =
+        extract_document(&hidden, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        !doc.content.contains("Monthly quota") && !doc.ui_gates.is_empty(),
+        "{doc:?}"
+    );
+    let body = render_reveal(
+        &hidden,
+        ExtractionScope::Clean,
+        pleb::extract::RevealPolicy::All,
+    );
+    assert!(
+        body.contains("Start for free") && body.contains("Monthly quota"),
+        "{body}"
+    );
+    let ordinary=e2_clean("<main><div class='grid grid-cols-3'><div>Card</div><div><svg><rect/></svg></div><div>News</div></div></main>");
+    assert!(!ordinary.contains("[icon]"));
+}
+
+#[test]
+fn collapsed_preview_requires_surviving_values_and_preserves_rescue() {
+    for (attributes, body, expected) in [
+        (
+            "role='complementary' style='height:0px'",
+            "<table><tr><td>Cost</td><td>75</td></tr></table>",
+            "75",
+        ),
+        (
+            "class='version-warning go-Hidden'",
+            "Inactive release details",
+            "Inactive release details",
+        ),
+        (
+            "hidden class='version-warning inactive'",
+            "Retired release details",
+            "Retired release details",
+        ),
+    ] {
+        let html=format!("<main><button aria-expanded='false' aria-controls='p'>Open rates</button><div id='p' {attributes}>{body}</div></main>");
+        let doc = extract_document(
+            &html,
+            &Url::parse("https://example.org/").unwrap(),
+            Some("text/html"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(
+            !doc.ui_gates.is_empty() && !doc.content.contains(expected),
+            "{doc:?}"
+        );
+        let md = render_reveal(
+            &html,
+            ExtractionScope::Clean,
+            pleb::extract::RevealPolicy::Disclosures,
+        );
+        assert!(
+            md.contains(expected) && (expected != "75" || md.contains("Cost")),
+            "{md}"
+        );
+    }
+    let html="<main><button aria-expanded=false aria-controls=p>Open rates</button><div id=p style='height:0px'><table><tr><td>Rate</td><td><span hidden><img src='/value' alt='Premium'></span></td></tr></table></div></main>";
+    let doc = extract_document(
+        html,
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!doc.ui_gates.is_empty(), "{doc:?}");
+}
+
+#[test]
+fn docs_widgets_require_bounded_classes_and_utility_shape() {
+    let md = e2_clean(
+        r#"<main>
+    <div role="alert" class="version-warning inactive">Deprecated</div>
+    <section class="conversion inactive"><h2>Unit conversion</h2>Warnings here</section>
+    <div class="version-warning go-Hidden" style="color:red">Stale</div>
+    <div class="version-warning go-Hidden" style="display:block">Current</div>
+    <div class="warning u-hidden"><h2>Read carefully</h2></div>
+    <div class="version-warning is-hidden" style="display: BLOCK">Reactivated</div>
+    <table><tr class="noprint"><td><a href="/wiki/Help:A">Alpha</a></td><td><a href="/wiki/Help:B">Beta</a></td></tr></table>
+    <div class="noprint"><a href="/login?next=/wiki/Help:edit">Login</a></div>
+    <div class="research">Use the Ctrl shortcut to search.</div>
+    <ul><li><a href="/edit/profile">Update profile</a></li><li><a href="/issues/new">Create ticket</a></li></ul></main>"#,
+    );
+    for phrase in [
+        "Deprecated",
+        "Unit conversion",
+        "Warnings here",
+        "Current",
+        "Read carefully",
+        "Reactivated",
+        "Alpha",
+        "Beta",
+        "Login",
+        "Use the Ctrl",
+        "Update profile",
+        "Create ticket",
+    ] {
+        assert!(md.contains(phrase), "{phrase} {md}");
+    }
+    assert!(!md.contains("Stale"), "{md}");
+}
+
+#[test]
+fn comparison_picker_and_icons_require_corroboration() {
+    let fixture = include_str!("corpus/frontier_render_nextjs_stream_and_icons.html");
+    for (changed, expected) in [
+        (
+            fixture.replace("Select Plan", "Select Plan (mobile billing is annual only)"),
+            "annual only",
+        ),
+        (
+            fixture.replace(
+                "</select>",
+                "</select><select><option>Monthly billing</option></select>",
+            ),
+            "Monthly billing",
+        ),
+        (
+            fixture.replace(
+                "Mobile guide</a>",
+                "Mobile guide</a><div><h3>Other</h3><div>Unique section</div></div>",
+            ),
+            "Select Plan",
+        ),
+        (fixture.replace("<option>Pro</option>", ""), "Select Plan"),
+    ] {
+        let md = e2_clean(&changed);
+        assert!(md.contains(expected), "{md}");
+    }
+    let md =
+        e2_clean(&fixture.replace("<div><svg>", "<div data-grid-cell><svg class='icon-check'>"));
+    assert!(md.contains("[icon]") && !md.contains('✓'), "{md}");
+    let row="<div class='grid grid-cols-3'><div>Staff</div><div><svg><rect/></svg></div><div><span class='sr-only'>Decorative</span></div></div>";
+    let md = e2_clean(&format!(
+        "<main><div class='grid'><div><h3>Directory</h3></div>{row}{row}</div></main>"
+    ));
+    assert!(!md.contains("[icon]") && !md.contains("Decorative"), "{md}");
+}
+
+#[test]
+fn stream_completion_requires_executable_calls_and_owned_panels() {
+    for script in [
+        r#"<script type="text/plain">$RC("B:1","S:1")</script>"#,
+        r#"<script>// $RC("B:1","S:1")</script>"#,
+        r#"<script>/* $RC("B:1","S:1") */</script>"#,
+        r#"<script>let example='$RC("B:1","S:1")'</script>"#,
+    ] {
+        let md = e2_clean(&format!(
+            r#"<main>Intro<!--$?--><template id="B:1"></template><!--/$--></main><div hidden role="tabpanel" id="S:1">Unclaimed text</div>{script}"#
+        ));
+        assert!(!md.contains("Unclaimed"), "{md}");
+    }
+    for attrs in ["id='S:2'", "role='tabpanel'"] {
+        let html=format!("<main>Intro<div><button aria-expanded=false>Show more</button><div hidden {attrs}>Independent content that belongs to another component</div></div></main>");
+        let md = render_reveal(
+            &html,
+            ExtractionScope::Clean,
+            pleb::extract::RevealPolicy::Disclosures,
+        );
+        assert!(!md.contains("Independent"), "{md}");
+    }
+}
+
+#[test]
+fn nested_utilities_and_shared_preview_scale_linearly() {
+    for shared in [false, true] {
+        let measure = |n: usize| {
+            let html = if shared {
+                format!(
+                    "<main>{}<div id=p style='height:0px'><table>{}</table></div></main>",
+                    "<button aria-expanded=false aria-controls=p>Rates</button>".repeat(n),
+                    "<tr><td>Value</td><td>75</td></tr>".repeat(n)
+                )
+            } else {
+                format!(
+                    "<main>{}Value{}</main>",
+                    "<div class=noprint>".repeat(n),
+                    "</div>".repeat(n)
+                )
+            };
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let md = e2_clean(&html);
+                    assert!(md.contains("Value"));
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let n = if shared { 400 } else { 600 };
+        let small = measure(n);
+        let large = measure(n * 4);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(10),
+            "{shared}: {small:?} -> {large:?}"
+        );
+    }
+}

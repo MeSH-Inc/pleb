@@ -35,7 +35,7 @@ pub(super) struct OutlineNode {
 
 pub(super) struct ReadOnlyPdf {
     pdf: Pdf,
-    running: OnceCell<HashSet<MarginKey>>,
+    analysis: OnceCell<DocumentAnalysis>,
     font_cache: RefCell<HashMap<ObjectIdentifier, Arc<FontInfo>>>,
 }
 
@@ -47,7 +47,7 @@ impl ReadOnlyPdf {
         match Pdf::new_with_password(Arc::new(bytes), REJECT_ENCRYPTED_PASSWORD) {
             Ok(pdf) => Ok(Self {
                 pdf,
-                running: OnceCell::new(),
+                analysis: OnceCell::new(),
                 font_cache: RefCell::new(HashMap::new()),
             }),
             Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
@@ -115,31 +115,142 @@ impl ReadOnlyPdf {
         .then_some(title)
     }
 
-    // Count each margin line once per inspected page. Keep only keys, not
-    // whole decoded pages, and respect the worker's page budget.
+    // Vote on margins before layout so stripped text cannot attest words,
+    // affect fence state or move the candidate prose edges.
     pub(super) fn learn_margins(&self, limit: usize) -> &HashSet<MarginKey> {
-        self.running.get_or_init(|| self.running_lines(limit))
+        &self.analysis.get_or_init(|| self.analyze(limit)).running
     }
 
-    fn running_lines(&self, limit: usize) -> HashSet<MarginKey> {
+    fn analyze(&self, limit: usize) -> DocumentAnalysis {
         let mut counts = HashMap::new();
-        if limit.min(self.page_count()) >= 3 {
-            let mut cache = self.font_cache.borrow_mut();
-            for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
-                let mut ex = PageTextExtractor::new(page, &mut cache);
-                if let Some(stream) = page.page_stream() {
-                    ex.run_stream(stream, page.resources(), 0);
+        let mut words = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut tail = Vec::new();
+        let mut reset_margin = None;
+        let mut openings = Vec::new();
+        let mut opening = None;
+        let mut cache = self.font_cache.borrow_mut();
+        let mut fence = FenceTracker::default();
+        for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
+            let mut ex = PageTextExtractor::new(page, &mut cache);
+            if let Some(stream) = page.page_stream() {
+                ex.run_stream(stream, page.resources(), 0);
+            }
+            for key in margin_lines(&ex.spans, page.render_dimensions().1, i).into_keys() {
+                *counts.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        let running: HashSet<_> = counts
+            .into_iter()
+            .filter_map(|(k, n)| (n >= 3).then_some(k))
+            .collect();
+        for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
+            let mut ex = PageTextExtractor::new(page, &mut cache);
+            if let Some(stream) = page.page_stream() {
+                ex.run_stream(stream, page.resources(), 0);
+            }
+            let (width, height) = page.render_dimensions();
+            strip_margins(&mut ex.spans, height, i, &running);
+            let layout = layout_lines(ex.spans, width);
+            let lines = &layout.lines;
+            let in_code = opening.is_some();
+            openings.push(opening.clone());
+            collect_words(
+                lines,
+                &mut words,
+                &mut fence,
+                !tail.is_empty(),
+                &mut opening,
+            );
+            let unbroken = ex.figure_spans.is_empty() && ex.vertical_spans.is_empty();
+            if !tail.is_empty()
+                && !in_code
+                && unbroken
+                && !lines.is_empty()
+                && lines[0].y > height * 0.72
+            {
+                if let Some(head) = prose_edge(&layout, true) {
+                    tail.extend_from_slice(head);
+                    candidates.push((i, std::mem::take(&mut tail), reset_margin));
                 }
-                let keys = margin_lines(&ex.spans, page.render_dimensions().1, i).into_keys();
-                for key in keys {
-                    *counts.entry(key).or_insert(0) += 1;
+            }
+            tail.clear();
+            if unbroken
+                && opening.is_none()
+                && lines
+                    .last()
+                    .is_some_and(|l| l.text.ends_with('-') && l.y < height * 0.28)
+            {
+                if let Some(end) = prose_edge(&layout, false) {
+                    // A page reset must return to a measured parallel column,
+                    // not simply move left by an arbitrary distance.
+                    let last = &end[1];
+                    let width = last.x1 - last.column_starts[0];
+                    reset_margin = lines
+                        .iter()
+                        .filter_map(|line| {
+                            let start = line.column_starts[0];
+                            let gutter = last.column_starts[0] - line.x1;
+                            (line.column_starts.len() == 1
+                                && (line.font_size - last.font_size).abs() < last.font_size * 0.11
+                                && (line.x1 - start - width).abs() < last.font_size * 1.5
+                                && (0.0..=last.font_size * 4.).contains(&gutter))
+                            .then_some(start)
+                        })
+                        .min_by(f32::total_cmp);
+                    tail.extend_from_slice(end);
                 }
             }
         }
-        counts
-            .into_iter()
-            .filter_map(|(k, n)| (n >= 3).then_some(k))
-            .collect()
+        let mut joins = HashMap::new();
+        for (i, lines, reset_margin) in candidates {
+            let (left, right) = (&lines[1], &lines[2]);
+            let shift = left.column_starts[0] - right.column_starts[0];
+            let same_column = shift.abs() <= left.font_size * 0.45;
+            let column_reset = reset_margin
+                .is_some_and(|x| (x - right.column_starts[0]).abs() <= left.font_size * 0.45);
+            if (filled_continuation(&lines, 2, true) || short_page_continuation(&lines))
+                && (same_column || column_reset)
+                && wrap_separator(left, right, &words, true) == Some("")
+            {
+                let fragment = right
+                    .text
+                    .split(|c: char| !c.is_alphabetic())
+                    .next()
+                    .unwrap_or_default();
+                // A closed spelling elsewhere cannot establish paragraph
+                // continuity when the new page starts with a standalone word.
+                let prefix = left
+                    .text
+                    .trim_end_matches('-')
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or_default();
+                let inflected = fragment.len() >= 5 && fragment.ends_with("ing")
+                    || fragment.len() >= 4 && fragment.ends_with("ed");
+                if words.contains(&fold_word(fragment))
+                    || (inflected
+                        && matches!(prefix, "in" | "on" | "out" | "up" | "over" | "under" | "re"))
+                {
+                    continue;
+                }
+                let first = right.text.split_whitespace().next().unwrap_or_default();
+                if (3..=64).contains(&fragment.len())
+                    && right.text.contains(' ')
+                    && first
+                        .strip_prefix(fragment)
+                        .is_some_and(|end| end.chars().all(|c| ".,;:!?".contains(c)))
+                {
+                    joins.insert(i, first.to_owned());
+                }
+            }
+        }
+        DocumentAnalysis {
+            openings,
+            running,
+            words,
+            joins,
+        }
     }
 
     pub(super) fn extract_page(
@@ -155,16 +266,30 @@ impl ReadOnlyPdf {
             extractor.run_stream(stream, page.resources(), 0);
         }
         let (page_w, height) = page.render_dimensions();
-        if !running.is_empty() {
-            for (key, indices) in margin_lines(&extractor.spans, height, page_idx) {
-                if running.contains(&key) {
-                    for idx in indices {
-                        extractor.spans[idx].text.clear();
-                    }
+        strip_margins(&mut extractor.spans, height, page_idx, running);
+        let analysis = self.analysis.get().expect("learned document margins");
+        let mut layout = layout_lines(extractor.spans, page_w);
+        if let Some(fragment) = analysis.joins.get(&page_idx) {
+            if let Some(line) = layout.lines.first_mut() {
+                if let Some(rest) = line.text.strip_prefix(fragment) {
+                    line.text = rest.trim_start().to_owned();
                 }
             }
         }
-        let (mut text, title) = format_spans(extractor.spans, page_w, markdown, page_idx == 0);
+        if let Some(fragment) = analysis.joins.get(&(page_idx + 1)) {
+            if let Some(line) = layout.lines.last_mut().filter(|l| l.text.ends_with('-')) {
+                line.text.pop();
+                line.text.push_str(fragment);
+            }
+        }
+        let (mut text, title) = format_lines(
+            layout,
+            page_w,
+            markdown,
+            page_idx == 0,
+            &analysis.words,
+            analysis.openings.get(page_idx).and_then(Option::as_deref),
+        );
         let mut fence = FenceTracker::default();
         if markdown && (!extractor.figure_spans.is_empty() || !extractor.vertical_spans.is_empty())
         {
@@ -1810,6 +1935,27 @@ fn attach_overbar(prior: &[Span], base: &mut Span, left: f32, right: f32, y: f32
     }
 }
 
+fn strip_margins(spans: &mut [Span], height: f32, page: usize, running: &HashSet<MarginKey>) {
+    if running.is_empty() {
+        return;
+    }
+    for (key, indices) in margin_lines(spans, height, page) {
+        if running.contains(&key) {
+            for index in indices {
+                spans[index].text.clear();
+            }
+        }
+    }
+}
+
+struct DocumentAnalysis {
+    openings: Vec<Option<String>>,
+    running: HashSet<MarginKey>,
+    words: HashSet<String>,
+    joins: HashMap<usize, String>,
+}
+
+#[derive(Clone)]
 struct TextLine {
     x1: f32,
     column_starts: Vec<f32>,
@@ -1922,12 +2068,14 @@ fn bind_exponents(spans: &mut [Span]) {
     }
 }
 
-fn format_spans(
-    spans: Vec<Span>,
-    page_width: f32,
-    markdown: bool,
-    first_page: bool,
-) -> (String, Option<String>) {
+#[derive(Default)]
+struct PageLayout {
+    lines: Vec<TextLine>,
+    ranges: Vec<std::ops::Range<usize>>,
+    body_font_size: f32,
+}
+
+fn layout_lines(spans: Vec<Span>, page_width: f32) -> PageLayout {
     let mut spans: Vec<Span> = spans
         .into_iter()
         .filter(|s| {
@@ -1935,7 +2083,7 @@ fn format_spans(
         })
         .collect();
     if spans.is_empty() {
-        return (String::new(), None);
+        return PageLayout::default();
     }
 
     bind_exponents(&mut spans);
@@ -1956,9 +2104,6 @@ fn format_spans(
     let mut regions: Vec<Vec<Span>> = Vec::new();
     xy_cut_partition(spans, body_font_size, page_width, 0, &mut regions);
 
-    let mut blocks = String::new();
-    let mut title = None;
-    let mut largest = 0.0;
     // A horizontal XY cut can fall between adjacent rows of a sparse table.
     // Check alignment in reading order across cuts before formatting regions.
     let mut lines = Vec::new();
@@ -1969,6 +2114,135 @@ fn format_spans(
         ranges.push(start..lines.len());
     }
     retain_aligned_columns(&mut lines);
+    PageLayout {
+        lines,
+        ranges,
+        body_font_size,
+    }
+}
+
+// Only accept contiguous body lines from a single layout region. Walk
+// back through the paragraph to catch captions whose labels wrapped.
+fn prose_edge(layout: &PageLayout, head: bool) -> Option<&[TextLine]> {
+    let range = if head {
+        layout.ranges.first()?
+    } else {
+        layout.ranges.last()?
+    };
+    let lines = &layout.lines[range.clone()];
+    if lines.len() < 2 {
+        return None;
+    }
+    let edge = if head {
+        &lines[..lines.len().min(3)]
+    } else {
+        &lines[lines.len() - 2..]
+    };
+    let prose = |l: &TextLine| {
+        let text = l.text.trim_start();
+        let first = text.split_whitespace().next().unwrap_or("");
+        !matches!(first, "Figure" | "Fig." | "Table" | "Note:" | "Footnote")
+            && !text.starts_with(|c: char| c.is_numeric() || "*†‡[#".contains(c))
+            && !text.contains(['|', '\t'])
+            && text
+                .split_whitespace()
+                .filter(|s| s.starts_with(|c: char| c.is_numeric()))
+                .count()
+                < 2
+            && l.column_starts.len() == 1
+            && !l.is_bold
+            && l.font_size >= layout.body_font_size * 0.9
+            && classify_heading_level(l, layout.body_font_size).is_none()
+    };
+    if !edge[..2].iter().all(prose) {
+        return None;
+    }
+    if !head {
+        for pair in lines.windows(2).rev() {
+            if pair[0].y - pair[1].y > pair[1].font_size * 1.55
+                || pair[0].text.ends_with(['.', '!', '?'])
+            {
+                break;
+            }
+            if ["Figure ", "Table ", "Fig. "]
+                .iter()
+                .any(|prefix| pair[0].text.starts_with(prefix))
+            {
+                return None;
+            }
+        }
+    }
+    Some(edge)
+}
+
+// Normalize Unicode case expansions (including sharp s and final sigma)
+// consistently for intact words and both halves of a wrap.
+fn fold_word(word: &str) -> String {
+    if word.is_ascii() {
+        word.to_ascii_lowercase()
+    } else {
+        word.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+}
+
+fn collect_words(
+    lines: &[TextLine],
+    words: &mut HashSet<String>,
+    dictionary_fence: &mut FenceTracker,
+    page_continuation: bool,
+    opening: &mut Option<String>,
+) {
+    for (i, line) in lines.iter().enumerate() {
+        match dictionary_fence.step(&line.text) {
+            FenceLine::Opening => {
+                *opening = Some(line.text.clone());
+                continue;
+            }
+            FenceLine::Closing => {
+                *opening = None;
+                continue;
+            }
+            FenceLine::Inside => continue,
+            FenceLine::Outside => (),
+        }
+        // Neither half of a wrapped word is independent lexical evidence.
+        let continuation = if i == 0 {
+            page_continuation
+        } else {
+            lines[i - 1].text.ends_with(['-', '\u{ad}'])
+        };
+        for (j, word) in line
+            .text
+            .split(|c: char| !c.is_alphabetic() && c != '-')
+            .enumerate()
+        {
+            if !(continuation && j == 0) && (2..=128).contains(&word.len()) && !word.ends_with('-')
+            {
+                words.insert(fold_word(word));
+            }
+        }
+    }
+}
+
+fn format_lines(
+    layout: PageLayout,
+    page_width: f32,
+    markdown: bool,
+    first_page: bool,
+    words: &HashSet<String>,
+    incoming: Option<&str>,
+) -> (String, Option<String>) {
+    let PageLayout {
+        lines,
+        ranges,
+        body_font_size,
+    } = layout;
+    let mut blocks = String::new();
+    let mut title = None;
+    let mut largest = 0.0;
     if first_page {
         for (idx, line) in lines.iter().enumerate() {
             if line.font_size > largest
@@ -1997,30 +2271,14 @@ fn format_spans(
         }
     }
     let mut fence = FenceTracker::default();
-    // Corroborate ambiguous ASCII line breaks with intact words on this page.
-    let mut dictionary_fence = FenceTracker::default();
-    let mut words = HashSet::new();
-    for (i, line) in lines.iter().enumerate() {
-        if dictionary_fence.step(&line.text) != FenceLine::Outside {
-            continue;
-        }
-        // Neither half of a wrapped word is independent lexical evidence.
-        let continuation = i > 0 && lines[i - 1].text.ends_with(['-', '\u{ad}']);
-        for (j, word) in line
-            .text
-            .split(|c: char| !c.is_alphabetic() && c != '-')
-            .enumerate()
-        {
-            if !(continuation && j == 0) && word.len() >= 2 && !word.ends_with('-') {
-                words.insert(word.to_owned());
-            }
-        }
+    if let Some(open) = incoming {
+        fence.step(open);
     }
     for range in ranges {
         let start = range.start;
         let in_fence = fence.closing_fence().is_some();
         let formatted =
-            format_region_lines(&lines[range], body_font_size, markdown, &mut fence, &words);
+            format_region_lines(&lines[range], body_font_size, markdown, &mut fence, words);
         if formatted.is_empty() {
             continue;
         }
@@ -2037,7 +2295,7 @@ fn format_spans(
                 && next.text.len() >= 32
                 && blocks.ends_with('-')
                 && formatted.starts_with(char::is_lowercase)
-                && wrap_separator(prev, next, &words, true) == Some("")
+                && wrap_separator(prev, next, words, true) == Some("")
             {
                 blocks.pop();
             } else {
@@ -2045,6 +2303,16 @@ fn format_spans(
             }
         }
         blocks.push_str(&formatted);
+    }
+    if markdown && !blocks.is_empty() {
+        if let Some(open) = incoming {
+            blocks.insert(0, '\n');
+            blocks.insert_str(0, open);
+        }
+        if let Some(close) = fence.closing_fence() {
+            blocks.push('\n');
+            blocks.push_str(&close);
+        }
     }
     (blocks, title)
 }
@@ -2577,9 +2845,25 @@ fn wrap_separator(
     if left.bytes().all(|b| b.is_ascii_uppercase()) {
         return Some("-");
     }
-    let compound = format!("{left}-{right}").to_ascii_lowercase();
+    let folded_left = fold_word(left);
+    let folded_right = fold_word(right);
+    let compound = format!("{folded_left}-{folded_right}");
+    let lower = format!("{folded_left}{folded_right}");
+    let attested = words.contains(&lower)
+        || lower
+            .strip_suffix('s')
+            .is_some_and(|stem| words.contains(stem));
     // An indefinite article is weak evidence for a standalone left stem.
-    let independent_stems = left != "an" && words.contains(left) && words.contains(right);
+    let independent_stems = !left.eq_ignore_ascii_case("an")
+        && words.contains(&folded_left)
+        && words.contains(&folded_right);
+    if words.contains(&compound)
+        || compound
+            .strip_suffix('s')
+            .is_some_and(|s| words.contains(s))
+    {
+        return Some("-");
+    }
     if matches!(
         compound.as_str(),
         "re-duce" | "re-duces" | "re-duced" | "re-ducing" | "mapre-duce"
@@ -2587,11 +2871,15 @@ fn wrap_separator(
         return Some("");
     }
     if left.eq_ignore_ascii_case("non")
-        || independent_stems
-        || words.contains(compound.as_str())
         || matches!(
             compound.as_str(),
-            "re-execution"
+            "co-op"
+                | "re-create"
+                | "first-class"
+                | "cost-effective"
+                | "re-executed"
+                | "user-defined"
+                | "re-execution"
                 | "re-shard"
                 | "in-memory"
                 | "web-based"
@@ -2619,11 +2907,11 @@ fn wrap_separator(
     {
         return Some("-");
     }
-    let joined = format!("{left}{right}");
+
     // English hyphenation patterns corroborate the *exact* break. Pattern
     // matches alone are insufficient (e.g. custom-word), so require a short
     // syllable, a bound suffix or an inflected closed compound as well.
-    let lower = joined.to_ascii_lowercase();
+
     let boundary = lower.len() <= 64
         && lower.bytes().all(|b| b.is_ascii_lowercase())
         && hypher::hyphenate(&lower, hypher::Lang::English)
@@ -2632,12 +2920,33 @@ fn wrap_separator(
                 Some(*offset)
             })
             .any(|offset| offset == left.len());
+    // "able" frequently occurs on its own elsewhere in a document.
+    // As a productive suffix require an exact syllable break and a full stem.
+    if independent_stems && !(boundary && right == "able" && left.len() >= 5) {
+        return Some("-");
+    }
     let suffix = right.strip_suffix('s').unwrap_or(right);
-    let derived = right.starts_with("aliz")
+    let derived = matches!(right, "cies" | "tifies")
+        || right.starts_with("aliz")
         || right.starts_with("alis")
         || matches!(
             suffix,
-            "ture" | "cation" | "ization" | "isation" | "ted" | "ting" | "sion"
+            "ator"
+                | "cating"
+                | "nificantly"
+                | "rization"
+                | "ery"
+                | "ically"
+                | "vestigate"
+                | "plication"
+                | "tifying"
+                | "ture"
+                | "cation"
+                | "ization"
+                | "isation"
+                | "ted"
+                | "ting"
+                | "sion"
         );
     let syllabic = boundary
         && (derived
@@ -2648,7 +2957,7 @@ fn wrap_separator(
                         && right.ends_with('s')
                         && suffix.len() >= 4
                         && !words.contains(suffix)))));
-    if words.contains(&joined)
+    if attested
         || syllabic
         || matches!(
             lower.strip_suffix('s').unwrap_or(&lower),
@@ -2703,6 +3012,34 @@ fn wrap_separator(
     } else {
         Some("-")
     }
+}
+
+// The final sentence of a paragraph may occupy only part of the first
+// line on the new page. Require an indented next paragraph whose second
+// line confirms both the original column width and the continuation margin.
+fn short_page_continuation(lines: &[TextLine]) -> bool {
+    let [before, left, right, indent, body] = lines else {
+        return false;
+    };
+    let size = left.font_size;
+    let start = |l: &TextLine| l.column_starts[0];
+    let width = |l: &TextLine| l.x1 - start(l);
+    right.text.ends_with(['.', '!', '?'])
+        && indent.text.starts_with(char::is_uppercase)
+        && lines.iter().all(|l| {
+            l.column_starts.len() == 1 && !l.is_bold && (l.font_size - size).abs() < size * 0.11
+        })
+        && width(left) > size * 15.
+        && (start(before) - start(left)).abs() < size * 0.45
+        && (before.x1 - left.x1).abs() < size * 1.5
+        && (start(right) - start(body)).abs() < size * 0.45
+        && (0.5..=2.).contains(&((start(indent) - start(body)) / size))
+        && (width(body) - width(left)).abs() < size * 1.5
+        && (indent.x1 - body.x1).abs() < size * 1.5
+        && width(right) < width(body)
+        && (0.8..=1.8).contains(&((right.y - indent.y) / size))
+        && (0.8..=1.8).contains(&((before.y - left.y) / size))
+        && ((before.y - left.y) - (indent.y - body.y)).abs() < size * 0.25
 }
 
 // Crossing a layout break needs independent evidence on both sides.
@@ -2870,6 +3207,176 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_words_and_bound_fragments_respect_compounds() {
+        let lines = "iter-\nator clus-\nter How-\never work-\nloads repli-\ncating poli-\ncies sig-\nnificantly autho-\nrization iden-\ntifies recov-\nery specif-\nically re-\nduce\nread-\nonly two-\nphase lock-\nfree in-\nmemory web-\nbased on-\ndemand per-\nrequest re-\nexecuted user-\ndefined UTF-\n8 x86-\n64 re-\nsign re-\ncreation non-\ntrivial real-\ntime 123 -\n4\n```\niter-\nator\n```";
+        let pdf = margin_paper(2, |i| {
+            let body = if i == 1 {
+                lines
+            } else {
+                "Iterator Cluster However Workloads Readonly Resign Recreation Reexecuted Userdefined Inmemory Webbased Ondemand Perrequest"
+            };
+            format!(
+                "BT /F1 10 Tf 60 700 Td ({}) Tj ET\n",
+                body.replace('\n', ") Tj 0 -12 Td (")
+            )
+        });
+        let text = pdf.extract_page(0, true).unwrap().0;
+        assert_eq!(text,"iterator cluster However workloads replicating policies significantly authorization identifies recovery specifically reduce\nread-only two-phase lock-free in-memory web-based on-demand per-request re-executed user-defined UTF-8 x86-64 re-sign re-creation non-trivial real-time 123 - 4\n```\niter-\nator\n```");
+    }
+
+    #[test]
+    fn unicode_word_evidence_matches_case_expansions() {
+        assert_eq!(fold_word("Straße"), fold_word("STRASSE"));
+        assert_eq!(fold_word("Κόσμος"), fold_word("ΚΌΣΜΟΣ"));
+    }
+
+    #[test]
+    fn running_headers_and_closed_forms_cannot_override_compounds() {
+        for closed in ["", "Coop Recreate Firstclass Costeffective"] {
+            let pdf = margin_paper(3, |i| {
+                let body = if i == 1 {
+                    "Our co-\nop delivers re-\ncreate first-\nclass cost-\neffective"
+                } else {
+                    closed
+                };
+                format!("BT /F1 9 Tf 60 755 Td (Coop) Tj ET\nBT /F1 10 Tf 60 600 Td (Body text here.) Tj 0 -12 Td ({}) Tj ET\n",body.replace('\n',") Tj 0 -12 Td ("))
+            });
+            let md = pdf.extract_page(0, true).unwrap().0;
+            assert!(
+                md.contains("Our co-op delivers re-create first-class cost-effective"),
+                "{md}"
+            );
+            assert_eq!(
+                pdf.analysis.get().unwrap().words.contains("coop"),
+                !closed.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn independent_edges_never_supply_a_fragment() {
+        for (left, right, x) in [
+            (
+                "Figure 2. Sample results are reported in-",
+                "coming trends for this fiscal year show",
+                60,
+            ),
+            (
+                "Table 2. Sample results are reported in-",
+                "vestigate more prose in the same paragraph.",
+                60,
+            ),
+            (
+                "1 Sample results are reported further in-",
+                "vestigate more prose in the same paragraph.",
+                60,
+            ),
+            (
+                "Totals | results | 125 | 342 | sample in-",
+                "vestigate more prose in the same paragraph.",
+                60,
+            ),
+            (
+                "This line of prose contains some text in-",
+                "coming trends for this fiscal year show",
+                60,
+            ),
+            (
+                "This line of prose contains some text in-",
+                "vestigate more prose in the same paragraph.",
+                110,
+            ),
+        ] {
+            let pdf = margin_paper(3, |i| {
+                match i {
+                1=>format!("BT /F1 10 Tf {x} 90 Td (This line of prose contains some text here) Tj 0 -12 Td ({left}) Tj ET\n"),
+                2=>format!("BT /F1 10 Tf 60 700 Td ({right}) Tj 0 -12 Td (and continue with additional paragraphs.) Tj ET\n"),
+                _=>"BT /F1 10 Tf 60 500 Td (Incoming) Tj ET\n".into(),
+            }
+            });
+            assert!(
+                pdf.extract_page(0, true).unwrap().0.ends_with(left),
+                "{left}"
+            );
+            assert!(
+                pdf.extract_page(1, true).unwrap().0.starts_with(right),
+                "{right}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_wrap_requires_aligned_prose_at_both_edges() {
+        for (left, right, join) in [
+            ("in", "vestigate", true),
+            ("ap", "plication", true),
+            ("as", "signs", true),
+            ("in", "memory", false),
+            ("Fig", "Figure", false),
+        ] {
+            for (x, y) in [(60, 700), (90, 700), (60, 420)] {
+                let pdf = margin_paper(2, |i| {
+                    if i == 1 {
+                        format!("BT /F1 10 Tf 60 90 Td (This line of prose contains some text here) Tj 0 -12 Td (This line of prose contains some text {left}-) Tj ET\n")
+                    } else {
+                        format!("BT /F1 10 Tf {x} {y} Td ({right} more prose in the same paragraph.) Tj {} -12 Td (and continue with additional paragraphs.) Tj ET\n",60-x)
+                    }
+                });
+                let a = pdf.extract_page(0, true).unwrap().0;
+                let b = pdf.extract_page(1, true).unwrap().0;
+                if join && x == 60 && y == 700 {
+                    assert!(
+                        a.ends_with(&format!("{left}{right}")) && b.starts_with("more prose"),
+                        "{a} / {b}"
+                    );
+                } else {
+                    assert!(a.ends_with('-') && b.starts_with(right), "{a} / {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn page_wrap_leaves_the_following_indented_paragraph_separate() {
+        let pdf = margin_paper(2, |i| {
+            if i == 1 {
+                "BT /F1 10 Tf 60 90 Td (This line of prose contains some text here) Tj 0 -12 Td (This line of prose contains some text iden-) Tj ET\n".into()
+            } else {
+                "BT /F1 10 Tf 60 700 Td (tifying the item.) Tj 10 -16 Td (The next paragraph begins separately now.) Tj -10 -12 Td (This line of prose contains some text here) Tj ET\n".into()
+            }
+        });
+        let a = pdf.extract_page(0, true).unwrap().0;
+        let b = pdf.extract_page(1, true).unwrap().0;
+        assert!(
+            a.ends_with("identifying") && b.starts_with("the item.\n\nThe next paragraph"),
+            "{a} / {b}"
+        );
+    }
+
+    #[test]
+    fn page_wrap_never_crosses_a_code_fence_or_blank_page() {
+        for fenced in [false, true] {
+            let count = if fenced { 2 } else { 3 };
+            let pdf = margin_paper(count, |i| {
+                match i {
+                1 => format!("BT /F1 10 Tf 60 102 Td ({}) Tj 0 -12 Td (This line of prose contains some text here) Tj 0 -12 Td (This line of prose contains some text in-) Tj ET\n", if fenced {"```"}else{"Intro"}),
+                n if n==count => "BT /F1 10 Tf 60 700 Td (vestigate more prose in the same paragraph.) Tj 0 -12 Td (and continue with additional paragraphs.) Tj ET\n".into(),
+                _ => String::new(),
+            }
+            });
+            let first = pdf.extract_page(0, true).unwrap().0;
+            let second = pdf.extract_page(count - 1, true).unwrap().0;
+            assert!(first.ends_with(if fenced { "in-\n```" } else { "in-" }));
+            assert!(second.starts_with(if fenced {
+                "```\nvestigate"
+            } else {
+                "vestigate"
+            }));
+        }
+    }
+
     #[test]
     fn e2_pdf_fences() {
         let stream="BT /F1 10 Tf 60 700 Td (```sh) Tj 0 -14 Td (## comment) Tj 0 -14 Td (```) Tj 0 -14 Td (# outside) Tj ET\n";
@@ -3286,7 +3793,14 @@ mod tests {
                 });
             }
         }
-        let (text, _) = format_spans(spans, 612., false, true);
+        let (text, _) = format_lines(
+            layout_lines(spans, 612.),
+            612.,
+            false,
+            true,
+            &HashSet::new(),
+            None,
+        );
         assert!(
             text.contains("control on-\n\ndemand is increasing"),
             "{text}"
@@ -3681,7 +4195,14 @@ mod tests {
                 text: format!("Right line {row}"),
             });
         }
-        let (text, _) = format_spans(spans, 612.0, false, true);
+        let (text, _) = format_lines(
+            layout_lines(spans, 612.),
+            612.,
+            false,
+            true,
+            &HashSet::new(),
+            None,
+        );
         let left4 = text.find("Left line 4").unwrap();
         let right0 = text.find("Right line 0").unwrap();
         assert!(

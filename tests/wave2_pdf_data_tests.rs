@@ -851,3 +851,53 @@ fn offline_pdf_ligatures_are_searchable_and_filename_titles_fall_back() {
         "{cues}"
     );
 }
+
+#[test]
+fn offline_spanning_code_fence_preserves_literal_page_and_section() {
+    let state = common::TempStateDir::new();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    for (i, body) in [
+        "Opening\n```rust",
+        "custom-\nword\niter-\nator",
+        "```\ncustomword iterator",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let stream = format!(
+            "BT /F1 10 Tf 60 700 Td ({}) Tj ET\n",
+            body.replace('\n', ") Tj 0 -12 Td (")
+        );
+        objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",5+2*i));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ));
+    }
+    let input = state.path().join("fenced.raw");
+    std::fs::write(&input, assemble_pdf(&objects, None)).unwrap();
+    for section in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("PLEB_HOME", state.path())
+            .env("PLEB_NO_HOME_CEF", "1")
+            .args(["extract", "--content-type", "application/pdf"]);
+        if section {
+            command.args(["--section", "Page 2"]);
+        }
+        let output = command.arg(&input).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let md = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            md.contains("## Page 2\n\n```rust\ncustom-\nword\niter-\nator\n```"),
+            "{md}"
+        );
+        for other in ["## Page 1", "## Page 3", "customword iterator"] {
+            assert_eq!(md.contains(other), !section, "{md}");
+        }
+    }
+}
