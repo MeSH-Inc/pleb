@@ -666,6 +666,13 @@ fn standalone_svg_offers_only_supported_extract_flags() {
 #[test]
 fn plain_manifest_omits_body_and_raw_rejects_projection() {
     let dir = TempStateDir::new();
+    let html = TABBED_HTML.replace(
+        "<h2>Install</h2>",
+        &format!(
+            "<h2>Overview</h2><p>{}</p><h2>Install</h2>",
+            "Detailed overview. ".repeat(1500)
+        ),
+    );
     let out = run_with_stdin(
         &[
             "extract",
@@ -675,10 +682,15 @@ fn plain_manifest_omits_body_and_raw_rejects_projection() {
             "--resources",
             "manifest",
         ],
-        TABBED_HTML.as_bytes(),
+        html.as_bytes(),
         dir.path().to_str().unwrap(),
     );
     assert!(out.status.success(), "{:?}", out.stderr);
+    let cues = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !cues.contains("Title:") && !cues.contains("Sections ("),
+        "{cues}"
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         text.contains("SDK Tabs") && text.contains("diagram.png") && !text.contains("npm install"),
@@ -885,4 +897,24 @@ fn offline_auto_reveal_and_manifest_use_static_pricing_page() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn offline_html_focus_matches_escaped_identifier() {
+    let dir = TempStateDir::new();
+    let result = run_with_stdin(
+        &[
+            "extract",
+            "--content-type",
+            "text/html",
+            "--focus",
+            "foo.bar_baz",
+            "-",
+        ],
+        b"<p>Test foo.bar_baz</p>",
+        dir.path().to_str().unwrap(),
+    );
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains(r"foo.bar\_baz"));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("matched no sections"));
 }

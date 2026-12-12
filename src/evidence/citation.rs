@@ -129,6 +129,10 @@ fn decimal(value: &str) -> Option<usize> {
         .flatten()
 }
 
+fn invalid_citation(reason: impl fmt::Display) -> EvidenceError {
+    EvidenceError::InvalidCitation(format!("{reason} (expected 'cite:<collection>/<snapshot_id>#<locator>[@start..end]', e.g. 'cite:audit/ev_0123456789abcdef#doc')"))
+}
+
 impl CitationLocator {
     pub fn parse(value: &str) -> Result<Self, EvidenceError> {
         let locator = match value {
@@ -147,17 +151,24 @@ impl CitationLocator {
                         .map(Self::Page)
                 }),
         };
-        locator.ok_or_else(|| EvidenceError::InvalidCitation(format!("invalid locator {value:?}")))
+        locator.ok_or_else(|| {
+            invalid_citation("invalid locator (expected doc, toc, tail, sec:N or page:N)")
+        })
     }
 }
 
 impl ByteSlice {
     pub fn parse(value: &str) -> Result<Self, EvidenceError> {
-        let slice = value.split_once("..").and_then(|(start, end)| {
-            let (start, end) = (decimal(start)?, decimal(end)?);
-            (start < end).then_some(Self { start, end })
-        });
-        slice.ok_or_else(|| EvidenceError::InvalidCitation(format!("invalid byte slice {value:?}")))
+        let (start, end) = value
+            .split_once("..")
+            .and_then(|(a, b)| Some((decimal(a)?, decimal(b)?)))
+            .ok_or_else(|| invalid_citation("invalid byte slice (expected start..end)"))?;
+        if start >= end {
+            return Err(invalid_citation(format_args!(
+                "invalid byte slice {start}..{end}: start must precede end"
+            )));
+        }
+        Ok(Self { start, end })
     }
 }
 
@@ -239,9 +250,7 @@ impl JsonSchema for CitationHandle {
 
 impl CitationHandle {
     pub fn parse(raw: &str) -> Result<Self, EvidenceError> {
-        let invalid = || {
-            EvidenceError::InvalidCitation(format!("invalid handle {raw:?} (expected 'cite:<collection>/<snapshot_id>#<locator>[@start..end]', e.g. 'cite:audit/ev_0123456789abcdef#doc')"))
-        };
+        let invalid = || invalid_citation("invalid handle");
         let qualified = raw.strip_prefix("cite:").ok_or_else(invalid)?;
         let (snapshot, fragment) = qualified.split_once('#').unwrap_or((qualified, "doc"));
         let (collection, snapshot_id) = snapshot.split_once('/').ok_or_else(invalid)?;

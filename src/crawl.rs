@@ -1363,7 +1363,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         discovered.push(seed_base_url.to_string());
     }
     let mut sitemap_total_matching = None;
-    let mut prefixes = HashMap::new();
+    let mut discovery = SitemapDiscovery::default();
     let mut sitemap_incomplete = false;
     let mut use_html = true;
     if options.use_sitemap && discovered.len() < limit {
@@ -1383,8 +1383,8 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
         if sitemap_result.page_urls.len() + discovered.len() >= limit {
             sitemap_total_matching = Some(sitemap_result.matches.len());
         }
-        prefixes = sitemap_result.prefixes;
-        for url in sitemap_result.page_urls {
+        discovery = sitemap_result;
+        for url in std::mem::take(&mut discovery.page_urls) {
             let norm = normalize_url(&url);
             if listed_urls.insert(norm) {
                 discovered.push(url);
@@ -1529,14 +1529,9 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
             .filter(|_| discovered.is_empty()),
         ctx.is_authenticated(),
     );
-    if from_sitemap == 0 && stop_reason != TraversalStopReason::FrontierExhausted {
-        for url in discovered.iter().filter_map(|u| Url::parse(u).ok()) {
-            record_prefix(&mut prefixes, &url, policy.path_filter);
-        }
-    }
     Ok(MapResult {
         prefix_counts: if stop_reason != TraversalStopReason::FrontierExhausted {
-            top_prefixes(prefixes, policy.path_filter)
+            discovery.combined_prefixes(&discovered, policy.path_filter)
         } else {
             Vec::new()
         },
@@ -1654,7 +1649,13 @@ fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
     Some(format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})"))
 }
 
-fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url, filter: Option<&str>) {
+#[derive(Clone, Default)]
+struct PrefixBuckets {
+    counts: HashMap<String, usize>,
+    has_descendants: bool,
+}
+
+fn record_prefix(prefixes: &mut PrefixBuckets, url: &Url, filter: Option<&str>) {
     let path = url.path();
     let depth = filter
         .unwrap_or_default()
@@ -1665,19 +1666,21 @@ fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url, filter: Optio
         .match_indices('/')
         .nth(depth + 1)
         .map_or_else(|| if depth == 0 { "/" } else { path }, |(i, _)| &path[..=i]);
-    *prefixes.entry(prefix.to_owned()).or_default() += 1;
+    // A direct leaf ending in / and a directory containing deeper URLs
+    // have identical bucket keys. Retain depth before discarding the path.
+    prefixes.has_descendants |= prefix.len() < path.len();
+    *prefixes.counts.entry(prefix.to_owned()).or_default() += 1;
 }
 
-fn top_prefixes(prefixes: HashMap<String, usize>, filter: Option<&str>) -> Vec<PrefixCount> {
-    // record_prefix retains the trailing slash for directory buckets.
+fn top_prefixes(prefixes: PrefixBuckets, filter: Option<&str>) -> Vec<PrefixCount> {
     if filter.is_some()
-        && prefixes
-            .iter()
-            .all(|(path, count)| *count == 1 && !path.ends_with('/'))
+        && !prefixes.has_descendants
+        && prefixes.counts.values().all(|&count| count == 1)
     {
         return Vec::new();
     }
     let mut counts: Vec<_> = prefixes
+        .counts
         .into_iter()
         .map(|(prefix, count)| PrefixCount { prefix, count })
         .collect();
@@ -1775,7 +1778,7 @@ enum ParsedSitemap {
 
 #[derive(Default)]
 struct SitemapDiscovery {
-    prefixes: HashMap<String, usize>,
+    prefixes: PrefixBuckets,
     incomplete: bool,
     matches: HashSet<String>,
     page_urls: Vec<String>,
@@ -1783,6 +1786,21 @@ struct SitemapDiscovery {
 }
 
 impl SitemapDiscovery {
+    fn combined_prefixes(
+        mut self,
+        discovered: &[String],
+        filter: Option<&str>,
+    ) -> Vec<PrefixCount> {
+        // Sitemap counts include matches beyond the result limit. Add only
+        // distinct final URLs from HTML, including any redirect replacements.
+        for url in discovered.iter().filter_map(|u| Url::parse(u).ok()) {
+            if !self.matches.contains(&normalize_crawl_url(&url)) {
+                record_prefix(&mut self.prefixes, &url, filter);
+            }
+        }
+        top_prefixes(self.prefixes, filter)
+    }
+
     fn needs_html(&self, limit: usize) -> bool {
         self.page_urls.len() < limit && (self.page_urls.is_empty() || self.incomplete)
     }
@@ -2186,17 +2204,35 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_sitemap_combines_html_prefixes_at_limit() {
+        let mut discovery = SitemapDiscovery {
+            incomplete: true,
+            ..Default::default()
+        };
+        let filter = Some("/docs/");
+        let url = Url::parse("https://example.org/docs/a/").unwrap();
+        discovery.record_page(url.clone(), normalize_crawl_url(&url), 2, filter);
+        assert!(discovery.needs_html(2));
+        let mut urls = discovery.page_urls.clone();
+        urls.push("https://example.org/docs/models/foo".into());
+        let counts = discovery.combined_prefixes(&urls, filter);
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[1].prefix, "/docs/models/");
+        assert!(counts.iter().all(|c| c.count == 1));
+    }
+
+    #[test]
     fn filtered_prefixes_go_one_level_deeper() {
-        let mut counts = HashMap::new();
+        let mut counts = PrefixBuckets::default();
         let url = Url::parse("https://example.org/docs/latest/api/start").unwrap();
         record_prefix(&mut counts, &url, Some("/docs/latest/"));
-        assert_eq!(counts["/docs/latest/api/"], 1);
+        assert_eq!(counts.counts["/docs/latest/api/"], 1);
     }
 
     #[test]
     fn flat_filtered_leaf_counts_are_silent_unless_a_bucket_is_useful() {
         let counts = |paths: &[&str]| {
-            let mut buckets = HashMap::new();
+            let mut buckets = PrefixBuckets::default();
             let filter = Some("/docs/");
             for path in paths {
                 let url = Url::parse(&format!("https://example.org/docs/{path}")).unwrap();
@@ -2205,12 +2241,23 @@ mod tests {
             top_prefixes(buckets, filter)
         };
         assert!(counts(&["a.html", "b.html"]).is_empty());
+        assert!(counts(&["a/", "b/", "c"]).is_empty());
+        assert_eq!(counts(&["a/", "b/child/"]).len(), 2);
+        assert_eq!(counts(&["a/?v=1", "a/?v=2"])[0].count, 2);
+        assert_eq!(counts(&["a/one/", "a/two/", "b/"])[0].count, 2);
         assert_eq!(counts(&["a.html", "api/item"]).len(), 2);
         let repeated = counts(&["a.html?v=1", "a.html?v=2", "b.html"]);
         assert_eq!(repeated.len(), 2);
         assert_eq!(repeated[0].count, 2);
         assert_eq!(
-            top_prefixes(HashMap::from([("/a.html".into(), 1)]), None).len(),
+            top_prefixes(
+                PrefixBuckets {
+                    counts: HashMap::from([("/a.html".into(), 1)]),
+                    ..Default::default()
+                },
+                None
+            )
+            .len(),
             1
         );
     }
@@ -2359,7 +2406,10 @@ mod tests {
     #[test]
     fn prefix_length_is_bounded_at_unicode_boundary() {
         let counts = top_prefixes(
-            HashMap::from([(format!("/{}/", "界".repeat(100)), 1)]),
+            PrefixBuckets {
+                counts: HashMap::from([(format!("/{}/", "界".repeat(100)), 1)]),
+                ..Default::default()
+            },
             None,
         );
         assert!(counts[0].prefix.len() <= 128 && counts[0].prefix.ends_with('…'));
@@ -2375,9 +2425,12 @@ mod tests {
         }
         assert_eq!(discovery.page_urls.len(), 100);
         assert_eq!(discovery.matches.len(), 250);
-        assert_eq!(discovery.prefixes["/docs/"], 250);
+        assert_eq!(discovery.prefixes.counts["/docs/"], 250);
         for n in 0..10 {
-            discovery.prefixes.insert(format!("/topic{n}/"), n + 1);
+            discovery
+                .prefixes
+                .counts
+                .insert(format!("/topic{n}/"), n + 1);
         }
         let counts = top_prefixes(discovery.prefixes.clone(), None);
         assert_eq!(counts.len(), 8);

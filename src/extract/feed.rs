@@ -188,6 +188,8 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             });
             if focus::phrase_span(part, phrase.as_deref()).is_some() {
                 *mask = 2;
+            } else if phrase.as_deref().is_some_and(focus::atomic_dotted) {
+                *mask = 0;
             }
             best = best.max(*mask);
         }
@@ -1019,6 +1021,35 @@ fn collapse_inline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_feed_queries_require_literal_entries() {
+        let url = Url::parse("https://example.org/rss").unwrap();
+        for (mime, body) in [
+            (
+                "application/rss+xml",
+                "<rss><channel><item><title>Python version TT now</title></item></channel></rss>",
+            ),
+            (
+                "application/atom+xml",
+                "<feed><entry><title>Python version TT now</title></entry></feed>",
+            ),
+            (
+                "application/feed+json",
+                r#"{"items":[{"title":"Python version TT now"}]}"#,
+            ),
+        ] {
+            for query in [".python-version", "TT.now"] {
+                let options = ExtractOptions {
+                    focus: Some(query.into()),
+                    ..Default::default()
+                };
+                let mut doc = extract_feed(body, &url, Some(mime), &options).unwrap();
+                project(&mut doc, &options, false);
+                assert!(doc.warning.unwrap().contains("matched no entries"));
+            }
+        }
+    }
 
     #[test]
     fn digest_limits_entries_and_summary_bytes_in_all_feed_formats() {

@@ -1936,7 +1936,7 @@ async fn localhost_cronet_native_callbacks_preserve_typed_capture_refusals() {
 #[test]
 fn offline_evidence_read_reports_invalid_citation_in_json() {
     let state = TempStateDir::new();
-    error(
+    let invalid = error(
         evidence(
             state.path(),
             &["read", "cite:audit/ev_0123456789abcdef#doc@2..1"],
@@ -1944,6 +1944,23 @@ fn offline_evidence_read_reports_invalid_citation_in_json() {
         1,
         "invalid_citation",
     );
+    let hint = string(&invalid, "hint");
+    for part in [
+        "cite:<collection>/<snapshot_id>#<locator>[@start..end]",
+        "evidence list",
+        "evidence outline",
+    ] {
+        assert!(hint.contains(part), "{hint}");
+    }
+    let url = "https://user:secret@example.org/path?token=private#fragment";
+    let invalid = error(
+        evidence(state.path(), &["read", url]),
+        1,
+        "invalid_citation",
+    );
+    for secret in ["user:", "secret", "token=", "private", "fragment"] {
+        assert!(!invalid.to_string().contains(secret), "{invalid}");
+    }
 }
 
 #[test]
@@ -2948,7 +2965,13 @@ fn offline_heading_only_roots_need_corroboration() {
         format!("audit/{}", string(&result, "snapshot_id"))
     };
     let body = "Object-oriented filesystem paths for applications.";
-    for (a, b) in [("ACME-123", "ACME-456"), ("Customer 123", "Customer 456")] {
+    for (a, b) in [
+        ("ACME-1.2.3", "ACME-1.2.4"),
+        ("ACME-123", "ACME-456"),
+        ("Customer 123", "Customer 456"),
+        ("ACME-123 3.12.16", "ACME-456 3.13.18"),
+        ("Customer 3.12.16", "Customer 3.13.18"),
+    ] {
         let record = |name: &str| {
             let path = write_input(
                 state,
@@ -3035,4 +3058,126 @@ fn offline_list_reads_new_summaries_and_isolates_damaged_legacy_records() {
     assert_eq!(output["snapshots"][0]["snapshot_id"], good);
     assert_eq!(output["snapshots"][0]["title"], "Healthy");
     assert_eq!(output["snapshots"][0]["unit_count"], 1);
+}
+
+#[test]
+fn offline_html_import_lists_clean_document_titles() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    for (html, expected) in [
+        (
+            "<title>RFC\n8288&#27;Web Linking</title><pre>Specification</pre>",
+            Some("RFC 8288 Web Linking"),
+        ),
+        (
+            "<body><title>Fragment &amp; title</title><p>Body</p>",
+            Some("Fragment & title"),
+        ),
+        (
+            "<h1>Real heading</h1><title>Late title</title>",
+            Some("Real heading"),
+        ),
+        (
+            "<body><template><title>Fake</title></template><title>Real</title><p>Body</p>",
+            Some("Real"),
+        ),
+        (
+            "<body><h1>&#27;\u{200b}</h1><title>Valid</title><p>Body</p>",
+            Some("Valid"),
+        ),
+        (
+            "<body><h1>&#27;</h1><title>&#27;</title><title>Next</title><p>Body</p>",
+            Some("Next"),
+        ),
+        (
+            "<body><h1>\u{202e}</h1><title>Safe</title><p>Body</p>",
+            Some("Safe"),
+        ),
+        ("<svg><title>Logo</title></svg><p>Body</p>", None),
+    ] {
+        let path = write_input(state, "rfc.html", html.as_bytes());
+        let receipt = success(import_file(state, "audit", &path, &[]));
+        assert_eq!(receipt["title"].as_str(), expected, "{receipt}");
+    }
+    let list = plain_command(state)
+        .args(["evidence", "list", "audit"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(
+        text.contains("RFC 8288 Web Linking") && !text.contains('\x1b'),
+        "{text}"
+    );
+}
+
+#[test]
+fn offline_pathlib_heading_only_root_uses_later_aligned_prose() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |version: &str, intro: &str, separator: &str| {
+        let doc = format!("# pathlib{separator}Object-oriented filesystem paths{separator}Python {version} documentation\n\n## Overview\n\n{}\n\n## Pure paths\n\nBuild a path without filesystem calls.\n\n## Concrete paths\n\nThese support real filesystem operations.\n", intro.repeat(600));
+        let path = write_input(state, "pathlib.md", doc.as_bytes());
+        let receipt = success(import_file(state, "audit", &path, &[]));
+        format!("audit/{}", string(&receipt, "snapshot_id"))
+    };
+    for (a, b, sep) in [("3.12.16", "3.13.18", " — "), ("3.12", "3.13", "—")] {
+        let left = save(a, "Original introduction. ", sep);
+        let right = save(b, "Revised opening. ", sep);
+        let diff = success(evidence(state, &["diff", &left, &right]));
+        assert_eq!(
+            diff["changed_units"][0]["left"]["locator"], "sec:0",
+            "{diff}"
+        );
+        assert_eq!(diff["changed_units"][0]["right"]["locator"], "sec:0");
+    }
+}
+
+#[test]
+fn offline_bad_citations_never_echo_input() {
+    let state = TempStateDir::new();
+    let valid = "cite:audit/ev_0123456789abcdef#doc";
+    for bad in [
+        "//user:secret@example.org/path?token=private",
+        "cite:audit/ev_0123456789abcdef#https://user:secret@example.org/path?token=private",
+        "cite:audit/ev_0123456789abcdef#example.org/path?token=private",
+        "cite:audit/ev_0123456789abcdef#doc@example.org/path?token=private",
+    ] {
+        for args in [
+            &["read", bad][..],
+            &["diff", bad, valid],
+            &["diff", valid, bad],
+        ] {
+            for output in [
+                plain_command(state.path())
+                    .arg("evidence")
+                    .args(args)
+                    .output()
+                    .unwrap(),
+                evidence(state.path(), args),
+            ] {
+                assert_eq!(output.status.code(), Some(1));
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if args[0] == "read" || bad.starts_with("cite:") {
+                    assert!(
+                        text.contains("cite:<collection>/<snapshot_id>#<locator>[@start..end]"),
+                        "{text}"
+                    );
+                }
+                for secret in [
+                    "user:",
+                    "secret",
+                    "example.org",
+                    "/path",
+                    "token=",
+                    "private",
+                ] {
+                    assert!(!text.contains(secret), "{text}");
+                }
+            }
+        }
+    }
 }

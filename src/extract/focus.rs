@@ -519,13 +519,14 @@ pub(super) fn focused_projection_with_source(
         }
     }
     let no_sections = sections.is_empty();
-    let compress = |body: &str, budget| {
+    let compress = |body: &str, budget, heading: &str| {
         compress_blocks(
             body,
             &query_terms,
             query,
             is_markdown,
             budget,
+            heading,
             if transcript {
                 TimestampMode::Captions
             } else if no_sections {
@@ -536,7 +537,7 @@ pub(super) fn focused_projection_with_source(
         )
     };
     if sections.is_empty() {
-        let candidate = compress(content, max_bytes)?;
+        let candidate = compress(content, max_bytes, "")?;
         if candidate.trim() == content.trim() && fits_safely(content, max_bytes, is_markdown) {
             return Some((content.to_owned(), false));
         }
@@ -584,7 +585,7 @@ pub(super) fn focused_projection_with_source(
         }
     }
     if !scores.iter().any(|&score| score > 0.0) {
-        return compress(&preamble, max_bytes)
+        return compress(&preamble, max_bytes, "")
             .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
     }
 
@@ -607,6 +608,9 @@ pub(super) fn focused_projection_with_source(
     let primary = &sections[top];
     let body_phrase = phrase_span(&primary.body, phrase.as_deref());
     let heading_phrase = phrase_span(&primary.heading, phrase.as_deref());
+    let definition = heading_phrase.is_some()
+        || (phrase.is_none() && first_hit(&primary.heading, &index).is_some())
+        || body_phrase.is_some_and(|(start, _)| start < 128);
     let needed = if heading_phrase.is_some() {
         0
     } else {
@@ -651,7 +655,7 @@ pub(super) fn focused_projection_with_source(
                 let selected = if body.len() <= room {
                     Some(body.to_string())
                 } else {
-                    compress(body, room)
+                    compress(body, room, "")
                 };
                 if let Some(text) = selected.filter(|s| {
                     !s.is_empty()
@@ -691,9 +695,18 @@ pub(super) fn focused_projection_with_source(
         let context = parent
             .filter(|&p| (empty_parent(p) || page_heading(&sections[p])) && !selection.selected[p]);
         let indices = &added[..1 + usize::from(context.is_some())];
-        let room = selection.body_capacity(indices, max_bytes);
+        let mut room = selection.body_capacity(indices, max_bytes);
+        // A long list of omitted headings can otherwise leave just a few
+        // letters of the definition even when a complete sentence fits.
+        if idx == top && definition && selection.show_marker && room < primary.body.len().min(128) {
+            selection.show_marker = false;
+            room = selection.body_capacity(indices, max_bytes);
+            if selection.try_add(indices, None, max_bytes) {
+                continue;
+            }
+        }
         if room > 0 && (idx != top || room >= needed) {
-            if let Some(compressed) = compress(&sections[idx].body, room) {
+            if let Some(compressed) = compress(&sections[idx].body, room, &sections[idx].heading) {
                 if !compressed.is_empty()
                     && (idx == top || meaningful_excerpt(&compressed))
                     && compressed.len() < sections[idx].body.len()
@@ -722,12 +735,8 @@ pub(super) fn focused_projection_with_source(
             prefix.push_str(&sections[parent].heading);
             prefix.push_str(PART_SEPARATOR);
         }
-        if let Some(p) = selection.metadata[top].breadcrumb {
-            prefix.push_str(&sections[p].heading);
-            prefix.push_str(" > ");
-        }
         if !section.heading.is_empty() {
-            prefix.push_str(&section.heading);
+            selection.metadata[top].push_heading(&mut prefix, &sections, top);
             prefix.push_str(PART_SEPARATOR);
         }
         if prefix.len().saturating_add(needed) > max_bytes {
@@ -749,7 +758,7 @@ pub(super) fn focused_projection_with_source(
                 true,
             ));
         }
-        if let Some(body) = compress(&section.body, budget) {
+        if let Some(body) = compress(&section.body, budget, &section.heading) {
             prefix.push_str(&body);
         } else if prefix.is_empty() {
             prefix.push_str(&section.heading);
@@ -836,6 +845,25 @@ struct FocusSection {
     label: String,
 }
 
+fn breadcrumb_label(s: &str) -> &str {
+    atx_heading_label(s.trim_start()).map_or(s, |(_, label)| label)
+}
+
+impl FocusSection {
+    fn push_heading(&self, out: &mut String, sections: &[SectionBlock<'_>], index: usize) {
+        let section = &sections[index];
+        if let Some(p) = self.breadcrumb {
+            out.extend(std::iter::repeat_n('#', section.level.into()));
+            out.push(' ');
+            out.push_str(breadcrumb_label(&sections[p].heading));
+            out.push_str(" > ");
+            out.push_str(breadcrumb_label(&section.heading));
+        } else {
+            out.push_str(&section.heading);
+        }
+    }
+}
+
 struct FocusSelection {
     metadata: Vec<FocusSection>,
     selected: Vec<bool>,
@@ -858,6 +886,10 @@ impl FocusSelection {
         for label in &labels {
             *counts.entry(label.to_ascii_lowercase()).or_insert(0usize) += 1;
         }
+        let label_bytes: Vec<_> = sections
+            .iter()
+            .map(|s| breadcrumb_label(&s.heading).len())
+            .collect();
         let metadata = sections
             .iter()
             .zip(labels)
@@ -906,12 +938,14 @@ impl FocusSelection {
                 if !label.is_empty() {
                     omitted.insert(index);
                 }
+                let parent = parent.filter(|p| Some(*p) != breadcrumb);
                 FocusSection {
+                    heading_bytes: breadcrumb.map_or(section.heading.len(), |p| {
+                        usize::from(section.level) + 4 + label_bytes[p] + label_bytes[index]
+                    }),
                     breadcrumb,
-                    heading_bytes: section.heading.len()
-                        + breadcrumb.map_or(0, |p| sections[p].heading.len() + 3),
                     body_bytes: section.body.len(),
-                    parent: parent.filter(|p| Some(*p) != breadcrumb),
+                    parent,
                     label,
                 }
             })
@@ -1027,11 +1061,7 @@ impl FocusSelection {
             if !content.is_empty() {
                 content.push_str(PART_SEPARATOR);
             }
-            if let Some(p) = self.metadata[index].breadcrumb {
-                content.push_str(&sections[p].heading);
-                content.push_str(" > ");
-            }
-            content.push_str(&section.heading);
+            self.metadata[index].push_heading(&mut content, sections, index);
             let body = overrides
                 .get(&index)
                 .map(String::as_str)
@@ -1344,7 +1374,9 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             prefer_declaration |= declaration;
         }
     }
-    if fence.step(closing) != FenceLine::Closing {
+    if (!prefer_exact && phrase.as_deref().is_some_and(atomic_dotted))
+        || fence.step(closing) != FenceLine::Closing
+    {
         return None;
     }
 
@@ -1439,8 +1471,8 @@ fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)
     hit
 }
 
-// For one compound or unsegmented phrase, split terms are a fallback
-// only. Keep the sparse BM25 rows and rank exact hits against one another.
+// Rank contiguous hits against one another. A single dotted identifier
+// requires a bounded match even if the individual terms scored highly.
 fn prioritize_matches(
     scores: &mut [f64],
     phrase: Option<&str>,
@@ -1453,6 +1485,9 @@ fn prioritize_matches(
         .map(|(i, _)| matches(i, p))
         .collect();
     if !exact.iter().any(|&hit| hit) {
+        if atomic_dotted(p) {
+            scores.fill(0.);
+        }
         return;
     }
     // Even a high-frequency heading cannot outrank a contiguous phrase.
@@ -1464,6 +1499,20 @@ fn prioritize_matches(
             *score = 0.;
         }
     }
+}
+
+pub(super) fn atomic_dotted(phrase: &str) -> bool {
+    phrase.contains('.')
+        && phrase
+            .strip_prefix('.')
+            .unwrap_or(phrase)
+            .split('.')
+            .all(|part| {
+                part.chars().any(char::is_alphanumeric)
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            })
 }
 
 pub(crate) fn priority_phrase(query: &str) -> Option<String> {
@@ -1479,7 +1528,31 @@ pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, us
     if text.len() < phrase.len() {
         return None;
     }
-    if phrase.chars().any(is_unsegmented_script) {
+    if atomic_dotted(phrase) && text.contains('\\') {
+        // Map visible Markdown positions back to the source, including escapes.
+        let mut visible = String::with_capacity(text.len());
+        let mut escapes = Vec::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+                escapes.push(visible.len());
+                visible.push(chars.next().unwrap());
+            } else {
+                visible.push(c);
+            }
+        }
+        let (a, b) = literal_span(&visible, phrase)?;
+        let offset = |i| i + escapes.partition_point(|&pos| pos < i);
+        return Some((offset(a), offset(b)));
+    }
+    literal_span(text, phrase)
+}
+
+pub(super) fn literal_span(text: &str, phrase: &str) -> Option<(usize, usize)> {
+    if text.len() < phrase.len() {
+        return None;
+    }
+    if !phrase.contains('.') && phrase.chars().any(is_unsegmented_script) {
         return text
             .to_ascii_lowercase()
             .find(phrase)
@@ -1493,9 +1566,11 @@ pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, us
             let before = &text[..start];
             let after = &text[end..];
             let dotted_neighbor = phrase.contains('.')
-                && (before
-                    .strip_suffix(['.', '-'])
-                    .is_some_and(|s| s.ends_with(word))
+                && ((phrase.starts_with(|c: char| c.is_ascii_digit())
+                    && before.ends_with(['-', '+']))
+                    || before
+                        .strip_suffix(['.', '-'])
+                        .is_some_and(|s| s.ends_with(word))
                     || after
                         .strip_prefix(['.', '-'])
                         .is_some_and(|s| s.starts_with(word)));
@@ -1680,6 +1755,7 @@ fn compress_blocks(
     query: &str,
     markdown: bool,
     max_bytes: usize,
+    heading: &str,
     timestamps: TimestampMode,
 ) -> Option<String> {
     let mut blocks = split_subblocks(body, timestamps);
@@ -1689,10 +1765,82 @@ fn compress_blocks(
         phrase_span(&blocks[i], Some(p)).is_some()
     });
 
+    // Rank the untouched blocks. Reserve the strongest match before
+    // allocating space to a definition or signature at the start.
+    let mut ranked = rank_indices(&scores);
+    if !heading.is_empty() && !blocks.is_empty() {
+        let index = QueryTermIndex::new(query_terms);
+        let hit = |s: &str| match phrase.as_deref() {
+            Some(p) => phrase_span(s, Some(p)),
+            None => first_hit(s, &index),
+        };
+        let top = ranked[0];
+        let heading_hit = hit(&strip_inline_markdown_links(heading)).is_some();
+        let signature = blocks[0].len() < 256
+            && blocks
+                .iter()
+                .take(2)
+                .any(|s| hit(s).is_some_and(|(start, _)| start < 128));
+        if heading_hit || signature {
+            let opening = &blocks[0];
+            if scores[top] > 0.
+                && blocks[top].len() > max_bytes
+                && !opening.starts_with("```")
+                && !opening.starts_with("~~~")
+            {
+                if let Some((start, end)) = hit(&blocks[top]) {
+                    // Keep a short signature and explanation together when
+                    // they fit. Otherwise use just the opening sentence.
+                    let gap = "\n\n[...]\n\n";
+                    let allowance = (max_bytes / 2)
+                        .min(256)
+                        .min(max_bytes.saturating_sub(gap.len() + end - start));
+                    let pair = signature
+                        && top >= 2
+                        && opening.len() + PART_SEPARATOR.len() + blocks[1].len() <= allowance;
+                    let length = opening.find(". ").map_or(opening.len(), |i| i + 1);
+                    if (top != 0 || end > max_bytes) && (pair || length <= allowance) {
+                        let intro = if pair {
+                            Cow::Owned(blocks[..2].join(PART_SEPARATOR))
+                        } else {
+                            Cow::Borrowed(&opening[..length])
+                        };
+                        let sep = if top == 1 + usize::from(pair) {
+                            PART_SEPARATOR
+                        } else {
+                            gap
+                        };
+                        let excerpt = matching_excerpt(
+                            &blocks[top],
+                            query_terms,
+                            max_bytes - intro.len() - sep.len(),
+                            markdown,
+                            phrase.as_deref(),
+                        );
+                        return Some(format!("{intro}{sep}{excerpt}"));
+                    }
+                }
+            }
+            let winner = (scores[top] > 0.).then_some(top);
+            scores[0] = scores[0].max(1.);
+            if signature && blocks.len() > 1 {
+                scores[1] = scores[1].max(1.);
+            }
+            ranked.sort_by_key(|&i| {
+                if Some(i) == winner {
+                    0
+                } else if i == 0 || (signature && i == 1) {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+    }
     let mut chosen = BTreeSet::new();
     let mut bytes = 0;
     let gap_bytes = "[...]\n\n".len();
-    for index in rank_indices(&scores) {
+    for index in ranked {
         if scores[index] == 0.0 {
             break;
         }
@@ -3098,7 +3246,7 @@ fn short_focus_selects_atomic_tokens_and_context_before_splits() {
         let doc = format!("## uv add\n\n### Options\n\n{noise}\n\n## uv run\n\n### Options\n\nSet {query}.\n\n### Usage\n\nUnique example");
         let text = focus_document(&doc, query, 16000, true).0;
         assert!(
-            text.contains("## uv run > ### Options") && !text.contains("## uv add"),
+            text.contains("### uv run > Options") && !text.contains("## uv add"),
             "{text}"
         );
         assert!(!text.contains("Unique example"));
@@ -3123,7 +3271,7 @@ fn short_focus_selects_atomic_tokens_and_context_before_splits() {
     .warning
     .unwrap()
     .contains("matched no sections"));
-    assert!(focused_projection(doc, "Useful.now", 128, true).is_some());
+    assert!(focused_projection(doc, "Useful.now", 128, true).is_none());
 }
 
 #[test]
@@ -3183,4 +3331,105 @@ fn nested_section_only_adds_page_context_for_pdf_documents() {
     assert!(extract_section_with_redaction(md, "Page 2", true, false)
         .content
         .contains("Unselected prose"));
+}
+
+#[test]
+fn dotted_misses_do_not_fall_back_to_components() {
+    let doc = "## Python version\n\nTT now 23 599 asyncio TaskGroup\n\n## Versions\n\n23.599.1";
+    for query in [".python-version", "TT.now", "23.599", "asyncio.TaskGroup"] {
+        for content in [doc, "Python version TT now 23 599 asyncio TaskGroup"] {
+            let projection = super::apply_projection_or_slice(
+                content,
+                &super::ExtractOptions {
+                    focus: Some(query.into()),
+                    max_bytes: Some(32),
+                    ..Default::default()
+                },
+            );
+            assert!(projection.warning.unwrap().contains("matched no sections"));
+            assert!(projection.content.len() <= 32);
+        }
+    }
+    assert!(focused_projection(doc, "TT.now version", 200, true).is_some());
+}
+
+#[test]
+fn opening_definitions_and_single_atx_breadcrumbs_survive_compression() {
+    for (heading, query, opening) in [
+        (
+            "## 2.1. Checkpointing",
+            "Checkpointing",
+            "A snapshot saves the current state.",
+        ),
+        (
+            "## Task groups",
+            "asyncio.TaskGroup",
+            "class asyncio.TaskGroup()\n\nA group waits for all its tasks.",
+        ),
+        (
+            "## Task groups",
+            "asyncio.TaskGroup",
+            "A group waits for all its tasks.\n\nclass asyncio.TaskGroup()",
+        ),
+    ] {
+        let doc = format!(
+            "{heading}\n\n{opening}\n\n{}",
+            format!("{query} example. ").repeat(100)
+        );
+        let text = focus_document(&doc, query, 160, true).0;
+        assert!(text.len() <= 160 && text.contains(opening), "{text}");
+    }
+    let doc = format!("## 2.1. Checkpointing\n\nA snapshot saves the current state. {}\n\n## Other information and further reading\n\nMore", "Details. ".repeat(100));
+    let text = focus_document(&doc, "Checkpointing", 100, true).0;
+    assert!(
+        text.contains("A snapshot saves the current state.") && text.len() <= 100,
+        "{text}"
+    );
+    let doc = "#### model\\_copy\n\n##### Parameters\n\nneedle\n\n#### model\\_dump\n\n##### Parameters\n\nother";
+    for budget in [42, 256] {
+        let text = focus_document(doc, "needle", budget, true).0;
+        assert!(
+            text.starts_with("##### model\\_copy > Parameters\n\nneedle"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn repeated_breadcrumbs_only_store_parent_indices() {
+    let parent = "X".repeat(65536);
+    let doc = format!("## {parent}\n\n{}", "### Options\n\nitem\n\n".repeat(10000));
+    let (_, sections) = split_sections(&doc);
+    let selection = FocusSelection::new(&sections, "", 0);
+    assert_eq!(sections.len(), 10001);
+    for metadata in &selection.metadata[1..] {
+        assert_eq!(metadata.breadcrumb, Some(0usize));
+        assert_eq!(
+            metadata.heading_bytes,
+            parent.len() + "###  > Options".len()
+        );
+    }
+    let mut heading = String::new();
+    selection.metadata[1].push_heading(&mut heading, &sections, 1);
+    assert_eq!(heading, format!("### {parent} > Options"));
+}
+
+#[test]
+fn atomic_spans_respect_source_boundaries() {
+    assert_eq!(phrase_span("-23.599", Some("23.599")), None);
+    assert_eq!(phrase_span("-23.599", Some("-23.599")), Some((0, 7)));
+    assert_eq!(phrase_span("模型.版本.后缀", Some("模型.版本")), None);
+    let text = r"前\_ test foo.bar\_baz.";
+    let (a, b) = phrase_span(text, Some("foo.bar_baz")).unwrap();
+    assert_eq!(&text[a..b], r"foo.bar\_baz");
+    assert!(focused_projection(text, "foo.bar_baz", 128, true).is_some());
+}
+
+#[test]
+fn opening_prose_does_not_displace_later_match() {
+    for middle in ["\n\nUnrelated background for a long and uninteresting historical overview of the project.\n\n".to_owned()," Background.".repeat(80)] {
+        let doc=format!("## Checkpointing\n\nA snapshot saves state.{middle} Checkpointing stores a snapshot.");
+        let text=focus_document(&doc,"Checkpointing",128,true).0;
+        assert!(text.len()<=128 && text.contains("A snapshot saves state.") && text.contains("Checkpointing stores a snapshot.") && !text.contains("Unrelated"),"{text}");
+    }
 }

@@ -2101,18 +2101,20 @@ mod document_tests {
 
 #[test]
 fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
-    let draft: ExtractedDocumentDraft =
-        ExtractedDocument::plain(None, "~~~json\n{}".into(), false).into();
-    let options = ExtractOptions {
-        focus: Some("secretIdentifier".into()),
-        ..Default::default()
-    };
-    let doc = draft.finish(&options, false, false, true);
-    assert!(doc.content.ends_with("\n~~~"));
-    let warning = doc.warning.unwrap();
-    assert!(warning.contains("matched no sections"));
-    assert!(!format!("warning: {warning}").contains("secretIdentifier"));
-    assert!(!serde_json::json!({"warning":warning})
-        .to_string()
-        .contains("secretIdentifier"));
+    for query in ["secretIdentifier", "secretIdentifier.hidden"] {
+        let draft: ExtractedDocumentDraft =
+            ExtractedDocument::plain(None, "~~~json\nhidden".into(), false).into();
+        let options = ExtractOptions {
+            focus: Some(query.into()),
+            ..Default::default()
+        };
+        let doc = draft.finish(&options, false, false, true);
+        assert!(doc.content.ends_with("\n~~~"));
+        let warning = doc.warning.unwrap();
+        assert!(warning.contains("matched no sections"));
+        assert!(!format!("warning: {warning}").contains("secretIdentifier"));
+        assert!(!serde_json::json!({"warning":warning})
+            .to_string()
+            .contains("secretIdentifier"));
+    }
 }

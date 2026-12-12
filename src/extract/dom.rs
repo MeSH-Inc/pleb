@@ -238,6 +238,24 @@ impl ParsedHtml {
         collapsed_node_text(title_el)
     }
 
+    /// Some saved HTML fragments put the document title outside the head.
+    /// Never promote an embedded graphic or template title to page metadata.
+    pub(crate) fn fallback_titles(&self) -> impl Iterator<Item = String> + '_ {
+        self.doc.elements().filter_map(|(node, el)| {
+            if el.name() != "title"
+                || node.ancestors().any(|a| {
+                    matches!(a.value(), Node::Fragment)
+                        || a.value()
+                            .as_element()
+                            .is_some_and(|el| matches!(el.name(), "svg" | "math" | "template"))
+                })
+            {
+                return None;
+            }
+            collapsed_node_text(node)
+        })
+    }
+
     /// Extract document provenance (`author`, normalized `published_date`) and structured
     /// paywall declaration (`isAccessibleForFree: false`) from HTML `<meta>` tags and JSON-LD.
     pub fn document_metadata(&self) -> DocumentMetadata {

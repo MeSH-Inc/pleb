@@ -424,7 +424,7 @@ pub async fn import_local_snapshot(
             content_type,
         )?,
     };
-    let projected = fetch::project_representation_offline(
+    let mut projected = fetch::project_representation_offline(
         pdf_worker_executable,
         &raw_bytes,
         &recipe,
@@ -432,6 +432,42 @@ pub async fn import_local_snapshot(
         &CanonicalExtractOptions::canonical().to_extract_options(),
     )
     .await?;
+    if matches!(recipe, ProjectionRecipe::Html { .. }) {
+        let doc = &mut projected.document;
+        fn clean_title(mut title: String) -> Option<String> {
+            title.retain(|c| !extract::is_concealed_unicode(c));
+            let title = title
+                .replace(char::is_control, " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            title
+                .chars()
+                .any(|c| {
+                    !c.is_whitespace()
+                        && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
+                })
+                .then_some(title)
+        }
+        doc.title = doc
+            .title
+            .take()
+            .and_then(clean_title)
+            .or_else(|| {
+                extract::focus::heading_boundaries(&doc.content)
+                    .filter(|h| h.level == 1)
+                    .find_map(|h| clean_title(extract::focus::normalize_heading_label(&h.label)))
+            })
+            .or_else(|| {
+                let html = extract::decode_text_bytes_cow(&raw_bytes, Some(content_type));
+                if !crate::contains_ascii_ci(html.as_bytes(), b"<title") {
+                    return None;
+                }
+                extract::ParsedHtml::parse(&html)
+                    .fallback_titles()
+                    .find_map(clean_title)
+            });
+    }
     let base_url = base_url.as_ref().map(url::Url::as_str);
     let record = EvidenceStore::commit_with_initial_manifest(
         state_dir,

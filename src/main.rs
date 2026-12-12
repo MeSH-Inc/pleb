@@ -1072,7 +1072,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     if !quiet {
                         use std::fmt::Write as _;
                         let mut block = String::new();
-                        for cue in fetch_stderr_cues(&res, &opts, ctx.is_authenticated()) {
+                        for cue in
+                            fetch_stderr_cues(&res, &opts, ctx.is_authenticated(), metadata_only)
+                        {
                             writeln!(block, "{cue}").unwrap();
                         }
                         if let Some(warning) = &res.warning {
@@ -1491,7 +1493,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 if !quiet {
                     use std::fmt::Write as _;
                     let mut block = String::new();
-                    if let Some(ref title) = doc.title {
+                    if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
                         writeln!(block, "Title: {title}").unwrap();
                     }
                     if let Some(provenance) = pleb::extract::format_provenance_line(
@@ -1500,12 +1502,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     ) {
                         writeln!(block, "{provenance}").unwrap();
                     }
-                    if let Some(cue) = extract_opts.sections_cue(
-                        doc.pre_slice_sections.as_ref(),
-                        &doc.content,
-                        Surface::CliExtract,
-                    ) {
-                        writeln!(block, "{cue}").unwrap();
+                    if !metadata_only {
+                        if let Some(cue) = extract_opts.sections_cue(
+                            doc.pre_slice_sections.as_ref(),
+                            &doc.content,
+                            Surface::CliExtract,
+                        ) {
+                            writeln!(block, "{cue}").unwrap();
+                        }
                     }
                     if !plan.resource_manifest {
                         if let Some(cue) =
@@ -2841,6 +2845,7 @@ fn fetch_stderr_cues(
     res: &fetch::FetchOutput,
     options: &FetchOptions,
     authenticated: bool,
+    metadata_only: bool,
 ) -> Vec<String> {
     let mut cues = Vec::new();
     let surface = Surface::CliFetch;
@@ -2853,16 +2858,20 @@ fn fetch_stderr_cues(
         ));
     }
     if !authenticated {
-        cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
+        if !metadata_only {
+            cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
+        }
         cues.extend(pleb::extract::format_provenance_line(
             res.published_date.as_deref(),
             res.author.as_deref(),
         ));
-        cues.extend(options.extract.sections_cue(
-            res.pre_slice_sections.as_ref(),
-            &res.content,
-            surface,
-        ));
+        if !metadata_only {
+            cues.extend(options.extract.sections_cue(
+                res.pre_slice_sections.as_ref(),
+                &res.content,
+                surface,
+            ));
+        }
     }
     if options.resources == ResourcePolicy::None && options.stage_resources.is_empty() {
         cues.extend(fetch::format_resource_cue_with_details(
@@ -3078,6 +3087,7 @@ mod tests {
                 host: "example.com".into(),
             },
         ));
+        assert!(robots.message.contains("; hint: "));
         for (error, hint) in [
             (missing, "pleb map"),
             (binary, "--raw -o"),
@@ -3191,7 +3201,7 @@ mod tests {
             }],
         };
         let options = FetchOptions::default();
-        let authenticated = fetch_stderr_cues(&output, &options, true);
+        let authenticated = fetch_stderr_cues(&output, &options, true, false);
         assert_eq!(
             authenticated,
             [
@@ -3201,7 +3211,9 @@ mod tests {
                 "Staged: 1 resource",
             ]
         );
-        let public = fetch_stderr_cues(&output, &options, false).join("\n");
+        let listing = fetch_stderr_cues(&output, &options, false, true).join("\n");
+        assert!(!listing.contains("Title:") && !listing.contains("Sections ("));
+        let public = fetch_stderr_cues(&output, &options, false, false).join("\n");
         for detail in [
             "Title: PrivateTitle",
             "Published: 2025-01-02 | Author: PrivateAuthor",

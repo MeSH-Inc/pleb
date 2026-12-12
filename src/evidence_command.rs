@@ -36,13 +36,14 @@ impl From<EvidenceError> for CliError {
             if robots {
                 let hint = "Evidence capture strictly enforces robots.txt. Choose a permitted URL or use pleb evidence import for authorized local material.";
                 cli.hint = Some(hint);
-                cli.message.push(' ');
+                cli.message.push_str("; hint: ");
                 cli.message.push_str(hint);
             }
             return cli;
         }
         Self {
             hint: match error {
+                EvidenceError::InvalidCitation(_) => Some("Use cite:<collection>/<snapshot_id>#<locator>[@start..end] (e.g. #doc or #sec:0). Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to copy a valid handle."),
                 EvidenceError::NotFound(_) => Some("Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to find valid locators."),
                 _ => None,
             },

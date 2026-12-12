@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::{
@@ -1004,8 +1006,11 @@ fn project_json(
                                 .is_some()
                         {
                             preferred.push(row);
-                        } else if focus.scanning() && focus.matches_value(row) {
-                            focus.hits.push(row);
+                        } else if focus.scanning() {
+                            let rank = focus.json_rank(row);
+                            if rank.0 > 0 {
+                                focus.insert(row, rank);
+                            }
                         }
                     }
                     if !wide {
@@ -1099,27 +1104,7 @@ fn project_json(
                             }
                         });
                         if let Some((path, value, start, end)) = hit {
-                            let cell = focused_cell(&value, start, end);
-                            let cell = if is_md {
-                                w.escape_md_cell(&cell, MAX_DATA_CELL_CHARS)
-                            } else {
-                                w.escape_text_cell(&cell, MAX_DATA_CELL_CHARS)
-                            };
-                            let path = if is_md {
-                                w.escape_md_cell(&path, 128)
-                            } else {
-                                w.escape_text_cell(&path, 128)
-                            };
-                            if w.len() + path.len() + cell.len() + 2 <= budget {
-                                w.push_line(&format!("{path}: {cell}"));
-                            } else if w.buf.is_empty() {
-                                let hit = &value[start..end];
-                                if path.len() + 2 + hit.len() <= budget {
-                                    w.push_line(&format!("{path}: {hit}"));
-                                } else {
-                                    w.push_line(hit);
-                                }
-                            } else {
+                            if !write_focus_cell(&mut w, is_md, budget, &path, &value, start..end) {
                                 break;
                             }
                         } else if let Some(key) = row
@@ -1169,6 +1154,40 @@ fn project_json(
     }
 }
 
+fn write_focus_cell(
+    w: &mut BoundedWriter,
+    is_md: bool,
+    budget: usize,
+    path: &str,
+    value: &str,
+    span: std::ops::Range<usize>,
+) -> bool {
+    let mut escape = |text: &str, limit| {
+        if is_md {
+            w.escape_md_cell(text, limit)
+        } else {
+            w.escape_text_cell(text, limit)
+        }
+    };
+    let cell = escape(
+        &focused_cell(value, span.start, span.end),
+        MAX_DATA_CELL_CHARS,
+    );
+    let path = escape(path, 128);
+    if w.len() + path.len() + cell.len() + 2 <= budget {
+        w.push_line(&format!("{path}: {cell}"))
+    } else if w.buf.is_empty() {
+        let hit = &value[span];
+        if path.len() + 2 + hit.len() <= budget {
+            w.push_line(&format!("{path}: {hit}"))
+        } else {
+            w.push_line(hit)
+        }
+    } else {
+        false
+    }
+}
+
 // Search decoded leaves and reconstruct the winning path on the way out.
 fn json_hit(
     value: &Value,
@@ -1203,29 +1222,125 @@ fn json_hit(
 
 // Keep a bounded prefix for small tables and misses while scanning past it for hits.
 struct RowFocus<T> {
-    terms: std::collections::HashSet<String>,
+    atomic: Vec<String>,
+    ranks: Vec<(usize, usize)>,
+    terms: HashSet<String>,
     hits: Vec<T>,
+}
+
+#[derive(Default)]
+struct RowScore<'a> {
+    literals: HashSet<usize>,
+    words: HashSet<&'a str>,
+}
+
+impl<'a> RowScore<'a> {
+    fn rank(&self) -> (usize, usize) {
+        (self.literals.len() + self.words.len(), self.literals.len())
+    }
+
+    // Report a new winning cell only on the first hit or an upgrade
+    // from an ordinary word to a complete dotted component.
+    fn observe<T>(&mut self, focus: &'a RowFocus<T>, text: &str) -> Option<(usize, usize)> {
+        let mut winner = None;
+        for (i, p) in focus.atomic.iter().enumerate() {
+            if let Some(span) = super::focus::literal_span(text, p) {
+                if self.literals.is_empty() {
+                    winner = Some(span);
+                }
+                self.literals.insert(i);
+            }
+        }
+        if !focus.terms.is_empty() {
+            super::focus::for_each_term_span(text, |a, b, t| {
+                if let Some(term) = focus.terms.get(t) {
+                    if self.literals.is_empty() && self.words.is_empty() {
+                        winner = Some((a, b));
+                    }
+                    self.words.insert(term);
+                }
+            });
+        }
+        winner
+    }
+
+    fn observe_json<T>(&mut self, focus: &'a RowFocus<T>, value: &Value) {
+        match value {
+            Value::Object(map) => map.values().for_each(|v| self.observe_json(focus, v)),
+            Value::Array(items) => items.iter().for_each(|v| self.observe_json(focus, v)),
+            Value::String(text) => {
+                self.observe(focus, text);
+            }
+            primitive => {
+                self.observe(focus, &primitive.to_string());
+            }
+        }
+    }
 }
 
 impl<T> RowFocus<T> {
     fn new(options: &ExtractOptions) -> Self {
+        let mut atomic = Vec::new();
+        let mut terms = HashSet::new();
+        for word in options
+            .focus
+            .as_deref()
+            .unwrap_or_default()
+            .trim_matches('"')
+            .split_whitespace()
+        {
+            if let Some(p) =
+                super::focus::priority_phrase(word).filter(|p| super::focus::atomic_dotted(p))
+            {
+                if !atomic.contains(&p) {
+                    atomic.push(p);
+                }
+            } else {
+                terms.extend(super::focus::tokenize_query_terms(word));
+            }
+        }
         Self {
-            terms: options
-                .focus
-                .as_deref()
-                .map(super::focus::tokenize_query_terms)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            atomic,
+            terms,
+            ranks: Vec::new(),
             hits: Vec::new(),
         }
     }
 
     fn scanning(&self) -> bool {
-        !self.terms.is_empty() && self.hits.len() < MAX_DATA_TABLE_ROWS
+        (!self.terms.is_empty() || !self.atomic.is_empty())
+            && (self.hits.len() < MAX_DATA_TABLE_ROWS
+                || self
+                    .ranks
+                    .last()
+                    .is_some_and(|&(count, _)| count < self.atomic.len() + self.terms.len()))
+    }
+
+    // Stable top-k by distinct query components, preferring literal dotted
+    // matches on ties. A full set of partial hits never stops the scan.
+    fn insert(&mut self, row: T, rank: (usize, usize)) -> Option<usize> {
+        let i = self.ranks.partition_point(|&r| r >= rank);
+        if i >= MAX_DATA_TABLE_ROWS {
+            return None;
+        }
+        self.ranks.insert(i, rank);
+        self.hits.insert(i, row);
+        self.ranks.truncate(MAX_DATA_TABLE_ROWS);
+        self.hits.truncate(MAX_DATA_TABLE_ROWS);
+        Some(i)
     }
 
     fn hit(&self, text: &str) -> Option<(usize, usize)> {
+        self.atomic
+            .iter()
+            .find_map(|p| super::focus::literal_span(text, p))
+            .or_else(|| self.word_hit(text))
+    }
+
+    fn word_hit(&self, text: &str) -> Option<(usize, usize)> {
+        if self.terms.is_empty() {
+            return None;
+        }
         let mut hit = None;
         super::focus::for_each_term_span(text, |start, end, term| {
             if hit.is_none() && self.terms.contains(term) {
@@ -1235,13 +1350,10 @@ impl<T> RowFocus<T> {
         hit
     }
 
-    fn matches_value(&self, value: &Value) -> bool {
-        match value {
-            Value::Object(map) => map.values().any(|v| self.matches_value(v)),
-            Value::Array(items) => items.iter().any(|v| self.matches_value(v)),
-            Value::String(text) => self.hit(text).is_some(),
-            primitive => self.hit(&primitive.to_string()).is_some(),
-        }
+    fn json_rank(&self, value: &Value) -> (usize, usize) {
+        let mut score = RowScore::default();
+        score.observe_json(self, value);
+        score.rank()
     }
 
     fn matches_key(&self, value: &Value) -> bool {
@@ -1255,23 +1367,67 @@ impl<T> RowFocus<T> {
     }
 
     fn select(
-        self,
+        &mut self,
         rows: &mut Vec<T>,
         total: usize,
         options: &ExtractOptions,
         preview_lossy: bool,
     ) -> super::AppliedSelection {
         if options.focus.is_none()
-            || (total <= MAX_DATA_TABLE_ROWS && (!preview_lossy || self.hits.is_empty()))
+            || (self.atomic.is_empty()
+                && total <= MAX_DATA_TABLE_ROWS
+                && (!preview_lossy || self.hits.is_empty()))
         {
             return super::AppliedSelection::None;
         }
         let matched = !self.hits.is_empty();
         if matched {
-            *rows = self.hits;
+            *rows = std::mem::take(&mut self.hits);
         }
         super::AppliedSelection::Rows { matched }
     }
+}
+
+// serde_json normalizes number spellings. On validated NDJSON lines with
+// dotted queries, quote numeric tokens for the display/search projection only.
+// Skip entire JSON strings, including escaped delimiters.
+fn preserve_numbers(line: &str, parsed: Value) -> Value {
+    let mut bytes = line.bytes().enumerate().peekable();
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some((i, b)) = bytes.next() {
+        match b {
+            b'"' => {
+                while let Some((_, ch)) = bytes.next() {
+                    match ch {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                while bytes
+                    .next_if(|&(_, c)| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+                    .is_some()
+                {}
+                let end = bytes.peek().map_or(line.len(), |&(j, _)| j);
+                out.push_str(&line[copied..i]);
+                out.push('"');
+                out.push_str(&line[i..end]);
+                out.push('"');
+                copied = end;
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        return parsed;
+    }
+    out.push_str(&line[copied..]);
+    serde_json::from_str(&out).unwrap_or(parsed)
 }
 
 fn project_ndjson(
@@ -1282,6 +1438,7 @@ fn project_ndjson(
     let mut focus = RowFocus::new(options);
     let mut parsed: Vec<Value> = Vec::new();
     let mut key_hits = Vec::new();
+    let mut cells = Vec::new();
     let mut total_lines = 0usize;
     let mut bad_lines = 0usize;
 
@@ -1294,10 +1451,30 @@ fn project_ndjson(
         if parsed.len() < MAX_DATA_TABLE_ROWS || focus.scanning() {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(v) => {
+                    let v = if focus.atomic.is_empty() {
+                        v
+                    } else {
+                        preserve_numbers(trimmed, v)
+                    };
                     if focus.scanning() {
-                        if focus.matches_value(&v) {
+                        let rank = focus.json_rank(&v);
+                        if rank.0 > 0 {
                             key_hits.clear();
-                            focus.hits.push(v.clone());
+                            if let Some(i) = focus.insert(v.clone(), rank) {
+                                let cell = json_hit(&v, &|s| {
+                                    if rank.1 > 0 {
+                                        focus
+                                            .atomic
+                                            .iter()
+                                            .find_map(|p| super::focus::literal_span(s, p))
+                                    } else {
+                                        focus.word_hit(s)
+                                    }
+                                })
+                                .expect("ranked value contains a matching leaf");
+                                cells.insert(i, cell);
+                                cells.truncate(MAX_DATA_TABLE_ROWS);
+                            }
                         } else if focus.hits.is_empty()
                             && key_hits.len() < MAX_DATA_TABLE_ROWS
                             && focus.matches_key(&v)
@@ -1365,6 +1542,31 @@ fn project_ndjson(
         w.push_line("");
     }
     write_json_array(&mut w, &parsed, is_md, 3, 0);
+    let budget = options
+        .max_bytes
+        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+    if matches!(selection, super::AppliedSelection::Rows { matched: true })
+        && !cells.is_empty()
+        && (w.len() > budget
+            || w.truncated
+            || parsed.iter().any(|row| {
+                row.as_object().is_none_or(|m| {
+                    m.len() > MAX_DATA_TOP_KEYS
+                        || m.values().any(|v| {
+                            !is_scalar(v)
+                                || v.as_str().is_some_and(|s| s.len() > MAX_DATA_CELL_CHARS)
+                        })
+                })
+            }))
+    {
+        w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+        for (path, value, a, b) in cells {
+            if !write_focus_cell(&mut w, is_md, budget, &path, &value, a..b) {
+                break;
+            }
+        }
+        w.mark_structural_truncation();
+    }
     if !matches!(selection, super::AppliedSelection::Rows { matched: true })
         && total_lines > MAX_DATA_TABLE_ROWS
         && !w.is_full()
@@ -1690,6 +1892,7 @@ fn project_delimited(
     loop {
         let keep_row = rows.len() < MAX_DATA_TABLE_ROWS || focus.scanning();
         let mut hit = None;
+        let mut score = RowScore::default();
         let materialize_cols = if focus.scanning() {
             usize::MAX
         } else if keep_row {
@@ -1706,9 +1909,9 @@ fn project_delimited(
                 if !keep_row {
                     return;
                 }
-                if focus.scanning() && hit.is_none() {
-                    if let Some((start, end)) = focus.hit(cell) {
-                        hit = Some((idx, focused_cell(cell, start, end)));
+                if focus.scanning() {
+                    if let Some((a, b)) = score.observe(&focus, cell) {
+                        hit = Some((idx, focused_cell(cell, a, b), cell[a..b].to_owned()));
                     }
                 }
                 if idx >= MAX_DATA_TOP_KEYS {
@@ -1738,13 +1941,15 @@ fn project_delimited(
                 let next_idx = headers.len() + 1;
                 headers.push(format!("col_{next_idx}"));
             }
-            if let Some((idx, preview)) = hit {
+            if let Some((idx, preview, literal)) = hit {
                 let mut row = current_row.clone();
                 if idx < row.len() {
                     row[idx] = preview.clone();
                 }
-                matching_columns.push((idx, preview));
-                focus.hits.push(row);
+                if let Some(i) = focus.insert(row, score.rank()) {
+                    matching_columns.insert(i, (idx, preview, literal));
+                    matching_columns.truncate(MAX_DATA_TABLE_ROWS);
+                }
             }
             if rows.len() < MAX_DATA_TABLE_ROWS {
                 rows.push(std::mem::take(&mut current_row));
@@ -1842,7 +2047,7 @@ fn project_delimited(
             .enumerate()
             .map(|(number, r)| {
                 let first = matched.then(|| &matching_columns[number]);
-                let leading = first.map(|(idx, value)| {
+                let leading = first.map(|(idx, value, _)| {
                     let name = headers
                         .get(*idx)
                         .cloned()
@@ -1855,7 +2060,7 @@ fn project_delimited(
                         headers
                             .iter()
                             .enumerate()
-                            .filter(|(idx, _)| first.is_none_or(|(col, _)| idx != col))
+                            .filter(|(idx, _)| first.is_none_or(|(col, ..)| idx != col))
                             .map(|(idx, h)| (h.clone(), r.get(idx).cloned().unwrap_or_default())),
                     )
                     .take(MAX_DATA_TOP_KEYS)
@@ -1875,6 +2080,29 @@ fn project_delimited(
         write_text_table(&mut w, &headers, &rows, displayed_total);
     }
 
+    if matched && (w.len() > budget || w.truncated) {
+        w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+        for (idx, preview, literal) in matching_columns {
+            let path = headers
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("col_{}", idx + 1));
+            let (value, start) = preview
+                .find(&literal)
+                .map_or((&literal, 0), |i| (&preview, i));
+            if !write_focus_cell(
+                &mut w,
+                is_md,
+                budget,
+                &path,
+                value,
+                start..start + literal.len(),
+            ) {
+                break;
+            }
+        }
+        w.mark_structural_truncation();
+    }
     let truncated = w.is_truncated()
         || input_too_large
         || total_rows > MAX_DATA_TABLE_ROWS
@@ -2331,5 +2559,149 @@ fn focused_array_preserves_decoded_winners_before_row_and_column_caps() {
             "{}",
             doc.content
         );
+    }
+}
+
+#[test]
+fn dotted_rows_match_bounded_values_before_and_after_preview_cap() {
+    for format in [DataFormat::Csv, DataFormat::Tsv, DataFormat::Ndjson] {
+        for (query, noise) in [
+            ("23.599", "23 599 123.599 23.599.1"),
+            ("82.603", "82 603 82.6030"),
+            ("TT.now", "TT now TT.now.more"),
+            (".python-version", "python version .python-version-old"),
+        ] {
+            for count in [1, 502] {
+                let csv = format!(
+                    "name,value\n{}winner,{query}\n",
+                    format!("noise,{noise}\n").repeat(count)
+                );
+                let body = match format {
+                    DataFormat::Csv => csv,
+                    DataFormat::Tsv => csv.replace(',', "\t"),
+                    DataFormat::Ndjson => format!(
+                        "{}{{\"winner\":\"{query}\"}}\n",
+                        format!("{{\"noise\":\"{noise}\"}}\n").repeat(count)
+                    ),
+                    _ => unreachable!(),
+                };
+                let doc = extract_structured_data(
+                    &body,
+                    format,
+                    &ExtractOptions {
+                        focus: Some(query.into()),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    doc.content.contains("winner")
+                        && !doc.content.contains("noise")
+                        && doc.content.contains("Showing 1 matching rows"),
+                    "{}",
+                    doc.content
+                );
+            }
+        }
+    }
+    let body = "{\"TT.now\":42}\n{\"TT\":\"now\"}\n";
+    let mut options = ExtractOptions {
+        focus: Some("TT.now".into()),
+        ..Default::default()
+    };
+    assert!(extract_structured_data(body, DataFormat::Ndjson, &options)
+        .content
+        .contains("Showing 1 matching rows"));
+    options.focus = Some("TT.other".into());
+    assert!(extract_structured_data(body, DataFormat::Ndjson, &options)
+        .warning
+        .unwrap()
+        .contains("matched no rows"));
+}
+
+#[test]
+fn atomic_rows_preserve_source_numbers_and_winning_cells() {
+    let extract = |body: &str, format, q: &str, budget| {
+        extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                focus: Some(q.into()),
+                max_bytes: Some(budget),
+                ..Default::default()
+            },
+        )
+    };
+    let nums = r#"{"a":-23.599}
+{"b":23.5990}
+{"c":2.3599e1}"#;
+    let miss = extract(nums, DataFormat::Ndjson, "23.599", 512);
+    assert!(miss.warning.unwrap().contains("matched no rows"));
+    for q in ["23.5990", "-23.599", "2.3599e1"] {
+        let doc = extract(nums, DataFormat::Ndjson, q, 512);
+        assert!(
+            doc.content.contains(q) && doc.content.contains("Showing 1 matching rows"),
+            "{}",
+            doc.content
+        );
+    }
+    for (format, body, expected) in [
+        (DataFormat::Csv, "country,value\nRwanda,23.599\n", "23.599"),
+        (
+            DataFormat::Ndjson,
+            r#"{"n":{"value":"23.599"}}"#,
+            "n.value: 23.599",
+        ),
+        (DataFormat::Ndjson, r#"{"value":23.599}"#, "23.599"),
+    ] {
+        for budget in [64, 16000] {
+            let doc = extract(body, format, "23.599", budget);
+            assert!(
+                doc.content.len() <= budget && doc.content.contains(expected),
+                "{}",
+                doc.content
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_queries_rank_complete_rows_above_capped_partial_hits() {
+    for (format, header, noise, partial, winner) in [
+        (
+            DataFormat::Csv,
+            "value,name",
+            "55.23,23",
+            "56,Rwanda",
+            "23.599,Rwanda",
+        ),
+        (
+            DataFormat::Ndjson,
+            "",
+            r#"{"v":55.23,"name":"23"}"#,
+            r#"{"v":56,"name":"Rwanda"}"#,
+            r#"{"v":23.599,"name":"Rwanda"}"#,
+        ),
+    ] {
+        for prefix in [noise, partial] {
+            let body = format!("{header}\n{}{winner}\n", format!("{prefix}\n").repeat(210));
+            let doc = extract_structured_data(
+                &body,
+                format,
+                &ExtractOptions {
+                    focus: Some("23.599 Rwanda".into()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                doc.content.contains("23.599") && !doc.content.contains("55.23"),
+                "{}",
+                doc.content
+            );
+            assert!(
+                doc.content.find("23.599") < doc.content.find("56") || prefix == noise,
+                "{}",
+                doc.content
+            );
+        }
     }
 }

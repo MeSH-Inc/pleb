@@ -66,8 +66,12 @@ impl FromStr for DiffReference {
             )
         })?;
         Ok(Self::Snapshot {
-            collection: collection.parse()?,
-            snapshot_id: snapshot_id.parse()?,
+            collection: collection
+                .parse()
+                .map_err(|_| EvidenceError::InvalidInput("invalid collection name".into()))?,
+            snapshot_id: snapshot_id
+                .parse()
+                .map_err(|_| EvidenceError::InvalidInput("invalid snapshot ID".into()))?,
         })
     }
 }
@@ -786,10 +790,16 @@ fn secondary_path(unit: &PassageUnit, single_root: bool) -> Option<Vec<String>> 
 // version syntax or a nonempty common body for changed root titles.
 #[cfg(test)]
 fn related_roots(a: &str, b: &str) -> bool {
-    roots_with_context(a, b, "", "")
+    roots_with_context(a, b, "", "", std::iter::empty())
 }
 
-fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bool {
+fn roots_with_context<'a>(
+    a: &str,
+    b: &str,
+    left_tail: &str,
+    right_tail: &str,
+    children: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
     fn split(s: &str) -> (&str, &str) {
         s.split_once('\n').unwrap_or((s, ""))
     }
@@ -825,16 +835,31 @@ fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bo
     if record(ha) || record(hb) {
         return false;
     }
-    let version = |heading: &str| {
-        heading.split_whitespace().any(|token| {
-            let token = token.trim_matches(['(', ')', ',']);
+    // Keep all non-version numbers in the identity, including product and
+    // record IDs. Separators may abut the version in generated page titles.
+    let version_key = |heading: &str| {
+        let mut found = false;
+        let mut key = Vec::new();
+        for token in heading
+            .split(|c: char| c.is_whitespace() || "-—–|:/(),".contains(c))
+            .filter(|s| !s.is_empty())
+        {
             let value = token.strip_prefix(['v', 'V']).unwrap_or(token);
-            (value.len() != token.len() || value.contains('.'))
+            let parts = value.split('.').count();
+            if ((2..=3).contains(&parts) || (parts == 1 && value != token))
                 && value
                     .split('.')
                     .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })
+            {
+                found = true;
+                key.push("<version>".to_owned());
+            } else {
+                key.push(token.to_lowercase());
+            }
+        }
+        found.then_some(key)
     };
+    let same_versioned_title = || version_key(ha).is_some_and(|key| Some(key) == version_key(hb));
     // Compare a bounded sample of ordered word pairs. A shared footer or
     // isolated product name is weak evidence for a renumbered document.
     let pairs = |body: &str| {
@@ -853,8 +878,20 @@ fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bo
         let shared = a.intersection(&b).count();
         shared >= 3 && shared * 2 >= a.len().max(b.len())
     };
+    // A hyphenated numeric suffix may be a record number. Require shared
+    // substantive prose instead of treating a common status as identity.
+    let attached = |heading: &str| {
+        heading.split_whitespace().any(|word| {
+            word.rsplit_once('-').is_some_and(|(prefix, suffix)| {
+                prefix.ends_with(char::is_alphanumeric)
+                    && suffix.starts_with(|c: char| c.is_ascii_digit())
+                    && suffix.contains('.')
+            })
+        })
+    };
+    let ambiguous = attached(ha) || attached(hb);
     if ba.trim().is_empty() && bb.trim().is_empty() {
-        if !version(ha) || !version(hb) {
+        if !same_versioned_title() {
             return false;
         }
         // The unique root's normalized path already matches. Require actual
@@ -868,7 +905,7 @@ fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bo
         };
         let corroborates = |left: &str, right: &str| {
             let (a, b) = (prose(left), prose(right));
-            (!a.trim().is_empty() && a.trim() == b.trim()) || similar(&a, &b)
+            (!ambiguous && !a.trim().is_empty() && a.trim() == b.trim()) || similar(&a, &b)
         };
         // A stable introductory section can be followed by extensive edits.
         fn first_section(tail: &str) -> &str {
@@ -878,12 +915,20 @@ fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bo
                 .map_or(sample.len(), |h| h.start);
             &sample[..end]
         }
+        // The introduction may have been rewritten. Look for corroborating
+        // prose in two aligned children beyond that initial sample.
         return corroborates(first_section(left_tail), first_section(right_tail))
-            || corroborates(left_tail, right_tail);
+            || corroborates(left_tail, right_tail)
+            || children
+                .take(128)
+                .filter(|(left, right)| corroborates(left, right))
+                .nth(1)
+                .is_some();
     }
-    (version(ha) && version(hb))
-        || (!ba.trim().is_empty() && ba.trim() == bb.trim())
-        || similar(ba, bb)
+    if ambiguous {
+        return similar(ba, bb);
+    }
+    same_versioned_title() || (!ba.trim().is_empty() && ba.trim() == bb.trim()) || similar(ba, bb)
 }
 
 fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> DiffDetails {
@@ -987,6 +1032,8 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
             }
         }
     }
+    // The boolean sort key puts child paths before the root, so root
+    // corroboration can reuse the unambiguous matches already collected.
     for ((root, path), (mut a, mut b)) in secondary {
         a.sort_by_key(|unit| unit.byte_start);
         b.sort_by_key(|unit| unit.byte_start);
@@ -998,6 +1045,15 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
                         &right_projection[r.byte_start..r.byte_end],
                         &left_projection[l.byte_end..],
                         &right_projection[r.byte_end..],
+                        changes
+                            .iter()
+                            .filter(|(a, b)| a.heading_path.len() > 1 && b.heading_path.len() > 1)
+                            .map(|(a, b)| {
+                                (
+                                    &left_projection[a.byte_start..a.byte_end],
+                                    &right_projection[b.byte_start..b.byte_end],
+                                )
+                            }),
                     ) =>
             {
                 removed_units.push(left_summary(l));
