@@ -25,7 +25,11 @@ pub struct SearchArguments {
     #[serde(default)]
     pub mode: SearchMode,
     /// Recency filter.
-    #[arg(long, value_enum)]
+    #[arg(
+        long,
+        value_enum,
+        long_help = "Recency filter. With --provider auto the filter follows the usual provider order, including the DuckDuckGo fallback. Use --provider to pin a source."
+    )]
     #[serde(default)]
     pub freshness: Option<Freshness>,
     /// Domain filter.

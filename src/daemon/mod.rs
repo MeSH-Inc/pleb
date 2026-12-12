@@ -18,3 +18,42 @@ pub use protocol::{
 };
 #[cfg(unix)]
 pub use server::run_daemon;
+
+#[derive(Default, serde::Serialize)]
+pub struct DaemonStatusJson {
+    pub supported: bool,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub protocol_version: Option<u32>,
+    pub build_id: Option<String>,
+    pub active_requests: usize,
+    pub cronet_slots: usize,
+    pub cef_renderers_alive: usize,
+}
+
+pub async fn daemon_status_json(state_dir: &std::path::Path) -> DaemonStatusJson {
+    #[cfg(unix)]
+    {
+        match daemon_ping(state_dir).await {
+            Some(st) => DaemonStatusJson {
+                supported: true,
+                running: true,
+                pid: Some(st.pid),
+                protocol_version: Some(st.protocol_version),
+                build_id: Some(st.build_id),
+                active_requests: st.active_requests,
+                cronet_slots: st.cronet_slots,
+                cef_renderers_alive: st.cef_renderers_alive,
+            },
+            None => DaemonStatusJson {
+                supported: true,
+                ..Default::default()
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state_dir;
+        DaemonStatusJson::default()
+    }
+}

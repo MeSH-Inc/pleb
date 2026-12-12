@@ -733,11 +733,18 @@ fn offline_diff_aligns_shifted_headings_and_bounds_utf8_output() {
     ));
     assert_eq!(latest["changed_units"][0]["left"]["heading"], "Target");
     assert_ne!(latest["left_citation"], latest["right_citation"]);
-    error(
+    let mixed = error(
         evidence(state, &["diff", &old_slice, &whole_right]),
         1,
         "invalid_input",
     );
+    assert!(string(&mixed, "hint").contains("two cite:"));
+    let missing = error(
+        evidence(state, &["read", &format!("cite:{whole_left}#sec:99")]),
+        1,
+        "not_found",
+    );
+    assert!(string(&missing, "hint").contains("evidence outline"));
     error(
         evidence(
             state,
@@ -2900,6 +2907,17 @@ fn offline_diff_shares_hunks_and_preserves_uncomputed_units() {
             &recommended.to_string(),
         ],
     ));
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["recommended_max_bytes"], recommended);
+    assert_eq!(full["truncated"], false);
+    assert!(full["recommended_max_bytes"].is_null());
+    let plain = plain_command(state)
+        .args(["evidence", "diff", &left, &right, "--max-bytes", "256"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(text.matches("pass --max-bytes").count(), 1);
+    assert!(text.contains("Changed 100 / Added 1 / Removed 1 / Unchanged 0 / Truncated"));
     assert!(full["changed_units"]
         .as_array()
         .unwrap()
@@ -2914,4 +2932,107 @@ fn offline_diff_shares_hunks_and_preserves_uncomputed_units() {
     let bad = error(evidence(state, &["outline", "bad"]), 1, "invalid_input");
     assert!(string(&bad, "error").contains("outline expects collection/snapshot_id"));
     assert!(!string(&bad, "error").contains("diff operand"));
+}
+
+#[test]
+fn offline_heading_only_roots_need_corroboration() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |title: &str, body: &str| {
+        let input = write_input(
+            state,
+            "manual.md",
+            format!("# {title}\n\n## Overview\n\n{body}\n").as_bytes(),
+        );
+        let result = success(import_file(state, "audit", &input, &[]));
+        format!("audit/{}", string(&result, "snapshot_id"))
+    };
+    let body = "Object-oriented filesystem paths for applications.";
+    for (a, b) in [("ACME-123", "ACME-456"), ("Customer 123", "Customer 456")] {
+        let record = |name: &str| {
+            let path = write_input(
+                state,
+                "record.md",
+                format!("# {name}\n\n## Status\n\nOpen\n").as_bytes(),
+            );
+            let result = success(import_file(state, "audit", &path, &[]));
+            format!("audit/{}", string(&result, "snapshot_id"))
+        };
+        let diff = success(evidence(state, &["diff", &record(a), &record(b)]));
+        assert_eq!(diff["removed_units"][0]["locator"], "sec:0", "{diff}");
+        assert_eq!(diff["added_units"][0]["locator"], "sec:0", "{diff}");
+    }
+    for (family, other_body, aligned) in [
+        ("Python pathlib", body, true),
+        ("Python pathlib", "Other material.", false),
+        ("Support Ticket", body, false),
+        ("Record", body, false),
+    ] {
+        let left = save(&format!("{family} 3.12"), body);
+        let right = save(&format!("{family} 3.13"), other_body);
+        let diff = success(evidence(state, &["diff", &left, &right]));
+        assert_eq!(
+            diff["changed_units"][0]["left"]["locator"] == "sec:0",
+            aligned,
+            "{diff}"
+        );
+        if !aligned {
+            assert_eq!(diff["removed_units"][0]["locator"], "sec:0");
+        }
+    }
+    let list = plain_command(state)
+        .args(["evidence", "list", "audit"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(
+        text.contains("Python pathlib 3.12")
+            && text.contains("2 units")
+            && text.contains("local import"),
+        "{text}"
+    );
+}
+
+#[test]
+fn offline_list_reads_new_summaries_and_isolates_damaged_legacy_records() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |title: &str| {
+        let path = write_input(state, "one.md", format!("# {title}\n\nBody\n").as_bytes());
+        success(import_file(state, "audit", &path, &[]))["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let damaged = save("Damaged");
+    let good = save("Healthy");
+    let root = state.join("evidence/audit");
+    let path = root.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    fs::write(root.join(format!("snapshots/{damaged}.json")), b"bad").unwrap();
+    let list = || success(evidence(state, &["list", "audit"]));
+    assert_eq!(list()["snapshots"].as_array().unwrap().len(), 2);
+    manifest["snapshots"][&good]["title"] = json!("One\nTwo\u{1b}Three");
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let plain = plain_command(state)
+        .args(["evidence", "list", "audit"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line.ends_with("One Two Three · 1 unit · local import")),
+        "{text}"
+    );
+    for entry in manifest["snapshots"].as_object_mut().unwrap().values_mut() {
+        for key in ["title", "unit_count", "origin_kind"] {
+            entry.as_object_mut().unwrap().remove(key);
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let output = list();
+    assert_eq!(output["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(output["snapshots"][0]["snapshot_id"], good);
+    assert_eq!(output["snapshots"][0]["title"], "Healthy");
+    assert_eq!(output["snapshots"][0]["unit_count"], 1);
 }

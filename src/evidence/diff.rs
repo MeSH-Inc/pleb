@@ -142,6 +142,18 @@ pub enum DiffTarget {
     },
 }
 
+impl DiffTarget {
+    pub fn has_mixed_references(&self) -> bool {
+        match self {
+            Self::Pair { left, right } => {
+                matches!(left, DiffReference::Citation(_))
+                    != matches!(right, DiffReference::Citation(_))
+            }
+            Self::LatestForUrl { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ComparisonMode {
@@ -151,6 +163,9 @@ pub enum ComparisonMode {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DiffOutput {
+    pub truncated: bool,
+    /// Full window for computed changes, or null when more bytes cannot help.
+    pub recommended_max_bytes: Option<usize>,
     pub comparison_mode: ComparisonMode,
     pub left_citation: String,
     pub right_citation: String,
@@ -282,7 +297,29 @@ pub(crate) async fn diff_evidence_with_access(
             align_snapshots(&left, &right, budget),
         )
     };
+    let (truncated, recommended_max_bytes) = match &details {
+        DiffDetails::Passage {
+            line_diff_truncated,
+            line_diff_total_bytes,
+            ..
+        } => (
+            *line_diff_truncated,
+            line_diff_total_bytes.filter(|&total| total > budget),
+        ),
+        DiffDetails::Snapshot { changed_units, .. } => {
+            let total = changed_units
+                .iter()
+                .map(|u| u.line_diff_window_bytes)
+                .sum::<usize>();
+            (
+                changed_units.iter().any(|u| u.line_diff_truncated),
+                (total > budget).then_some(total),
+            )
+        }
+    };
     Ok(DiffOutput {
+        truncated,
+        recommended_max_bytes,
         comparison_mode: if reextract {
             ComparisonMode::Reextracted
         } else {
@@ -312,14 +349,16 @@ pub(super) fn stage_diff(
     reextract: bool,
     required_access: super::McpAccess,
 ) -> Result<StagedDiff, EvidenceError> {
+    if target.has_mixed_references() {
+        return Err(EvidenceError::InvalidInput(
+            "diff operands must both be citations or both be snapshot references. \
+             Use two cite:<collection>/<id>#<locator> handles or two <collection>/<id> references."
+                .into(),
+        ));
+    }
     let (left_handle, right_handle, literal, left, right) = match target {
         DiffTarget::Pair { left, right } => {
             let literal = matches!(left, DiffReference::Citation(_));
-            if literal != matches!(right, DiffReference::Citation(_)) {
-                return Err(EvidenceError::InvalidInput(
-                    "diff operands must both be citations or both be snapshot references".into(),
-                ));
-            }
             let left = left.into_handle();
             let right = right.into_handle();
             let store = existing_store(state_dir, &left.collection, required_access)?;
@@ -745,7 +784,12 @@ fn secondary_path(unit: &PassageUnit, single_root: bool) -> Option<Vec<String>> 
 
 // Bare numbers can just as easily be issue IDs. Only trust explicit
 // version syntax or a nonempty common body for changed root titles.
+#[cfg(test)]
 fn related_roots(a: &str, b: &str) -> bool {
+    roots_with_context(a, b, "", "")
+}
+
+fn roots_with_context(a: &str, b: &str, left_tail: &str, right_tail: &str) -> bool {
     fn split(s: &str) -> (&str, &str) {
         s.split_once('\n').unwrap_or((s, ""))
     }
@@ -765,6 +809,7 @@ fn related_roots(a: &str, b: &str) -> bool {
                     | "case"
                     | "bug"
                     | "order"
+                    | "customer"
                     | "record"
                     | "invoice"
                     | "request"
@@ -803,12 +848,42 @@ fn related_roots(a: &str, b: &str) -> bool {
             .map(|w| (w[0].clone(), w[1].clone()))
             .collect::<HashSet<_>>()
     };
-    let similar = || {
-        let (a, b) = (pairs(ba), pairs(bb));
+    let similar = |a: &str, b: &str| {
+        let (a, b) = (pairs(a), pairs(b));
         let shared = a.intersection(&b).count();
         shared >= 3 && shared * 2 >= a.len().max(b.len())
     };
-    (version(ha) && version(hb)) || (!ba.trim().is_empty() && ba.trim() == bb.trim()) || similar()
+    if ba.trim().is_empty() && bb.trim().is_empty() {
+        if !version(ha) || !version(hb) {
+            return false;
+        }
+        // The unique root's normalized path already matches. Require actual
+        // prose below it, not just a repeated sequence of child headings.
+        let prose = |tail: &str| {
+            tail[..tail.floor_char_boundary(8192)]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let corroborates = |left: &str, right: &str| {
+            let (a, b) = (prose(left), prose(right));
+            (!a.trim().is_empty() && a.trim() == b.trim()) || similar(&a, &b)
+        };
+        // A stable introductory section can be followed by extensive edits.
+        fn first_section(tail: &str) -> &str {
+            let sample = &tail[..tail.floor_char_boundary(8192)];
+            let end = crate::extract::focus::heading_boundaries(sample)
+                .nth(1)
+                .map_or(sample.len(), |h| h.start);
+            &sample[..end]
+        }
+        return corroborates(first_section(left_tail), first_section(right_tail))
+            || corroborates(left_tail, right_tail);
+    }
+    (version(ha) && version(hb))
+        || (!ba.trim().is_empty() && ba.trim() == bb.trim())
+        || similar(ba, bb)
 }
 
 fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> DiffDetails {
@@ -918,9 +993,11 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
         match (a.as_slice(), b.as_slice()) {
             ([l], [r])
                 if root
-                    && !related_roots(
+                    && !roots_with_context(
                         &left_projection[l.byte_start..l.byte_end],
                         &right_projection[r.byte_start..r.byte_end],
+                        &left_projection[l.byte_end..],
+                        &right_projection[r.byte_end..],
                     ) =>
             {
                 removed_units.push(left_summary(l));

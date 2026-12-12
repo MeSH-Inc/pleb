@@ -64,6 +64,8 @@ OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, r
 
 Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
 
+`--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
+
 Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
 
 Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output.

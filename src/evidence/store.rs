@@ -45,6 +45,12 @@ pub struct ManifestSnapshotEntry {
     pub bytes_on_disk: u64,
     pub captured_at_unix: u64,
     pub final_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<OriginKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -710,6 +716,9 @@ impl EvidenceStore {
                 bytes_on_disk,
                 captured_at_unix: record.captured_at_unix,
                 final_url: record.final_url.clone(),
+                title: record.title.as_deref().map(summary_title),
+                unit_count: Some(record.units.len()),
+                origin_kind: Some(record.origin_kind),
             },
         );
         manifest.total_bytes = total_bytes;
@@ -1318,6 +1327,10 @@ fn collection_names(directory: &Directory) -> Result<Vec<CollectionName>, Eviden
         .iter()
         .filter_map(|name| CollectionName::parse(name).ok())
         .collect())
+}
+
+pub(super) fn summary_title(title: &str) -> String {
+    title[..title.floor_char_boundary(256)].to_owned()
 }
 
 fn record_filename(id: &SnapshotId) -> String {

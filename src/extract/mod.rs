@@ -524,7 +524,7 @@ pub fn extract_document(
     extract_document_parsed(body, None, page_url, content_type, options)
 }
 
-pub(crate) fn is_concealed_unicode(c: char) -> bool {
+pub fn is_concealed_unicode(c: char) -> bool {
     matches!(
         c,
         '\u{E0000}'..='\u{E007F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'

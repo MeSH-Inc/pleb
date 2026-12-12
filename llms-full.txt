@@ -149,7 +149,7 @@ These apply to every subcommand, before or after its name.
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | BM25 query. Projects long Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--focus` | `focus` | string | — | BM25 query. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
 | `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
@@ -165,7 +165,7 @@ These apply to every subcommand, before or after its name.
 | `--wait-for-selector` | `wait_for_selector` | string | — | CSS selector to await. |
 <!-- /pleb:reference -->
 
-- `--raw` writes response bytes without extraction; it rejects extraction and projection flags, `--json`, `--jsonl`, `--stage`, and batch mode.
+- `--raw` writes response bytes without extraction; it rejects extraction and projection flags including `--max-bytes`, `--json`, `--jsonl`, `--stage`, and batch mode.
 - `--scope`: `clean` prunes page chrome, `article` keeps the main content, `full` keeps the verbatim body, frontmatter, feeds and transcripts.
 - `--reveal` targets hidden in-landmark `[role="tabpanel"]` tabs, `[aria-expanded="false"]` disclosures, or both, up to `32` panels. Disclosures use `aria-controls` when present. Without it, a button can reveal one adjacent hidden or inert panel with at least 32 bytes of text in the same wrapper. Browser renders click controls inside `<main>`/`[role="main"]` before capture, skipping navigation, form, authentication and destructive controls and stopping cleanly on navigation; `--render cronet`, `--no-navigate`, and `pleb extract` rescue only panels already in the DOM.
 - `--scroll` runs bounded progressive downward scrolls over CEF `v6-meta` or navigated CDP with quiet-window waits and an early exit when the page stops growing. Browser renders also index same-origin `GET` `2xx` JSON `XHR`/`Fetch` responses into `ResourceKind::Dataset` under `"Network XHR"`.
@@ -175,11 +175,12 @@ These apply to every subcommand, before or after its name.
 - `--source auto` follows raw forge URLs and RFC 8288/HTML Markdown mirrors; `negotiate` sends `Accept: text/markdown` and probes `<path>.md`; `literal` fetches exactly the requested URL with no host rewrites, raw-source rewrites, or negotiation.
 - `--resources none` makes zero subresource requests and indexes resources into JSON and the `stderr` cue; `transcripts` fetches WebVTT/SRT and YouTube captions. `--tools manifest` appends `## Page Tools (WebMCP)`.
 - `--stage-resources`, `--stage` and `--referer` write content-addressed `0o600` files into `<state_dir>/artifacts/` (magic-byte validated, `256 MiB` LRU eviction). Copy resource IDs from the current page's manifest or cue.
+- `--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
 - `--max-bytes` emits `Next-Offset:` / `next_offset` when more content remains; `--focus` uses it or a `16,000`-byte budget.
 - First-class formats: HTML, native Markdown, PDF (isolated supervised child worker with `## Page <n>` sections; scanned/image-only PDFs emit `content_outcome: "image_only_document"`, encrypted/corrupt PDFs exit `5`), structured JSON/NDJSON/CSV/TSV data (bounded Markdown tables/summaries in `clean`/`article`, fenced pretty blocks in `full`, verbatim via `--raw`), RSS/Atom/JSON feeds, WebVTT/SRT transcripts, and YouTube watch metadata/captions. OpenAPI 3.x and Swagger 2.0 JSON use individual method and path sections with parameters, request bodies, and response schemas.
 - Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
 - MCP `pleb_evidence` accepts `action: "outline"` with `collection`, `snapshot_id`, optional unit `offset` and `limit` (1–50, default 8). Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output. `unit_count` covers the complete archive and `units_omitted` counts hidden units.
-- YouTube watch pages on `youtube.com` provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. pleb warns when that happens.
+- YouTube watch pages on `youtube.com` provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. When that happens, `--render cef` cannot bypass YouTube’s session gate. Look for a linked transcript or companion docs.
 - Authenticated handoff (CLI-only, omitted from MCP): `--storage-state` with a mandatory `--cookie-domain` (offline Mozilla PSL validated bare DNS host, or exact `localhost` with explicit port) runs in an isolated `AuthenticatedRuntime` with zero `~/.pleb`, `daemon.sock`, `site-cache.json`, CEF, or Web Bot Auth access; serializes batch/crawl requests for deterministic `Set-Cookie` rotation; and isolates `--render cdp` inside a disposable `Target.createBrowserContext` / `Target.disposeBrowserContext` on `/devtools/browser` endpoints. `--output-dir` receives authenticated staged files.
 - Batch mode caps concurrent fetches per host at `2`; `--jsonl` flushes anonymous stdin results before input EOF, while authenticated batches preflight all URLs and then stream serially. Non-JSON `stderr` emits `UI-Gated: ... | untrusted labels: ...` when gated controls exist (`cloudflare_challenge`/`bot_challenge` -> human pane; `login_wall`/`cookie_wall` -> Playwright; `in DOM` -> `--render cronet --reveal tabs`; `unmounted`/`visual canvas`/`modal` -> Playwright; returning -> `pleb extract` or `--no-navigate`).
 
@@ -206,7 +207,7 @@ These apply to every subcommand, before or after its name.
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | BM25 query. Projects long Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--focus` | `focus` | string | — | BM25 query. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
 | `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
@@ -214,7 +215,7 @@ These apply to every subcommand, before or after its name.
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 <!-- /pleb:reference -->
 
-`--reveal` performs static rescue only; network flags such as `--max-response-bytes` are unknown here; `--metadata-only` requires `--json`; `-o` writes atomically on success. Binary inputs exit `5`, while valid UTF-16 BOM HTML and valid PDFs are accepted.
+`--reveal` performs static rescue only; network flags such as `--max-response-bytes` are unknown here. Unless paired with `--resources manifest` for a plain resource listing, `--metadata-only` requires `--json`; `-o` writes atomically on success. Binary inputs exit `5`, while valid UTF-16 BOM HTML and valid PDFs are accepted.
 
 ### `pleb search`
 

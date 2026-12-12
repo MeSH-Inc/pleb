@@ -40,7 +40,7 @@ pub struct TextArguments {
 pub struct SelectionArguments {
     /// BM25 query.
     ///
-    /// Projects long Markdown or text onto the sections relevant to the query, within
+    /// Projects Markdown or text onto the sections relevant to the query, within
     /// `max_bytes` or a 16,000-byte budget.
     #[arg(
         long,

@@ -109,41 +109,44 @@ impl PreSliceSections {
             return None;
         }
         let (_, sections) = split_sections(markdown);
-        let headings: Vec<(u8, String)> = sections
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, sec)| {
-                let label = sanitize_section_cue_label(
-                    &normalize_heading_label(&sec.heading),
-                    MAX_SECTION_CUE_LABEL_BYTES,
-                )?;
-                let size = format_byte_size(section_subtree_bytes(&sections, idx));
-                Some((sec.level, format!("{label} ({size})")))
-            })
-            .collect();
+        let mut headings = Vec::new();
+        let mut umbrella = None;
+        let mut h2_count = 0;
+        for (idx, sec) in sections.iter().enumerate() {
+            if umbrella.is_some_and(|level| sec.level <= level) {
+                umbrella = None;
+            }
+            let bytes = section_subtree_bytes(&sections, idx);
+            if sec.level <= 2 && bytes >= content_bytes - content_bytes / 4 {
+                umbrella.get_or_insert(sec.level);
+            }
+            if let Some(label) = sanitize_section_cue_label(
+                &normalize_heading_label(&sec.heading),
+                MAX_SECTION_CUE_LABEL_BYTES,
+            ) {
+                h2_count += usize::from(sec.level == 2);
+                headings.push((
+                    sec.level,
+                    umbrella.is_some(),
+                    format!("{label} ({})", format_byte_size(bytes)),
+                ));
+            }
+        }
         if headings.len() < 2 {
             return None;
         }
-
-        let h2_labels: Vec<String> = headings
-            .iter()
-            .filter(|(lvl, _)| *lvl == 2)
-            .map(|(_, label)| label.clone())
+        let shallow = headings.iter().filter(|(level, _, _)| *level <= 3).count();
+        let display_labels: Vec<_> = headings
+            .into_iter()
+            .filter(|&(level, expand, _)| {
+                if h2_count >= 2 {
+                    level == 2 || (expand && level == 3)
+                } else {
+                    shallow < 2 || level <= 3
+                }
+            })
+            .map(|(_, _, label)| label)
             .collect();
-        let display_labels = if h2_labels.len() >= 2 {
-            h2_labels
-        } else {
-            let shallow: Vec<String> = headings
-                .iter()
-                .filter(|(lvl, _)| *lvl <= 3)
-                .map(|(_, label)| label.clone())
-                .collect();
-            if shallow.len() >= 2 {
-                shallow
-            } else {
-                headings.into_iter().map(|(_, label)| label).collect()
-            }
-        };
 
         Some(Self {
             content_bytes,
@@ -425,7 +428,10 @@ pub fn focus_document(
     is_markdown: bool,
 ) -> (String, bool) {
     match focused_projection(content, query, max_bytes, is_markdown) {
-        Some((projected, _)) => (projected, content.len() > max_bytes),
+        Some((projected, truncated)) => {
+            let changed = truncated || projected != content;
+            (projected, changed)
+        }
         None => truncate_for_mode(content, max_bytes, is_markdown),
     }
 }
@@ -454,16 +460,7 @@ pub(super) fn focused_projection_with_source(
     }
 
     let (preamble, mut sections) = split_sections(content);
-    if content.len() <= max_bytes {
-        let index = QueryTermIndex::new(&query_terms);
-        let matched = first_hit(&preamble, &index).is_some()
-            || sections.iter().any(|section| {
-                first_hit(&strip_inline_markdown_links(&section.heading), &index).is_some()
-                    || first_hit(&section.body, &index).is_some()
-            });
-        return matched.then(|| truncate_for_mode(content, max_bytes, is_markdown));
-    }
-    if is_markdown && preamble.is_empty() && sections.len() == 1 {
+    if content.len() > max_bytes && is_markdown && preamble.is_empty() && sections.len() == 1 {
         let heading = &sections[0].heading;
         let budget = max_bytes.saturating_sub(heading.len() + PART_SEPARATOR.len());
         if let Some(code) = focus_code(&sections[0].body, query, &query_terms, budget) {
@@ -489,21 +486,27 @@ pub(super) fn focused_projection_with_source(
     };
     if sections.is_empty() {
         let candidate = compress(content, max_bytes)?;
-        return Some((
-            truncate_for_mode(&candidate, max_bytes, is_markdown).0,
-            true,
-        ));
+        if candidate.trim() == content.trim() && fits_safely(content, max_bytes, is_markdown) {
+            return Some((content.to_owned(), false));
+        }
+        let (text, truncated) = truncate_for_mode(&candidate, max_bytes, is_markdown);
+        return Some((text, truncated || content.len() > max_bytes));
     }
 
     let phrase = priority_phrase(query);
     // Score exact preamble hits alongside the headings before dropping context.
     let exact_intro = phrase_span(&preamble, phrase.as_deref()).is_some();
     if exact_intro {
-        sections.push(SectionBlock {
-            heading: Cow::Borrowed(""),
-            level: 1,
-            body: Cow::Borrowed(&preamble),
-        });
+        // The headingless first block competes for bytes like any other
+        // hit, but cannot become a parent of a real heading.
+        sections.insert(
+            0,
+            SectionBlock {
+                heading: Cow::Borrowed(""),
+                level: 1,
+                body: Cow::Borrowed(&preamble),
+            },
+        );
     }
     let mut scores = bm25_section_scores(&sections, &query_terms);
     prioritize_matches(&mut scores, phrase.as_deref(), |i, p| {
@@ -511,14 +514,6 @@ pub(super) fn focused_projection_with_source(
         phrase_span(&section.body, Some(p)).is_some()
             || phrase_span(&strip_inline_markdown_links(&section.heading), Some(p)).is_some()
     });
-    if exact_intro {
-        sections.pop();
-        let intro = scores.pop().unwrap();
-        if scores.iter().all(|&s| s <= intro) {
-            return compress(&preamble, max_bytes)
-                .map(|text| (truncate_for_mode(&text, max_bytes, is_markdown).0, true));
-        }
-    }
     // HTML listings before the first heading would otherwise be discarded
     // whenever a later heading mentions the same identifier.
     if is_markdown
@@ -543,7 +538,7 @@ pub(super) fn focused_projection_with_source(
     }
 
     let toc_budget = (max_bytes / 10).clamp(120, 560);
-    let omitted_preamble = preamble.len() > max_bytes / 5;
+    let omitted_preamble = !exact_intro && preamble.len() > max_bytes / 5;
     let index = QueryTermIndex::new(&query_terms);
     let mut lost_preamble = false;
     if omitted_preamble {
@@ -551,7 +546,7 @@ pub(super) fn focused_projection_with_source(
             lost_preamble |= index.map.contains_key(term)
         });
     }
-    let preamble = if omitted_preamble {
+    let preamble = if exact_intro || omitted_preamble {
         ""
     } else {
         preamble.as_ref()
@@ -579,16 +574,17 @@ pub(super) fn focused_projection_with_source(
                 .is_some_and(|next| next.level > sections[idx].level)
     };
     // Preserve the document title and short parent context for selected hits.
-    if sections[0].level == 1 && !empty_parent(0) {
-        let is_toc_intro = sections[0].body.len() > 512
-            && is_link_heavy_markdown(&sections[0].body)
-            && ranked.first().copied() != Some(0);
+    let first = usize::from(exact_intro);
+    if sections[first].level == 1 && !empty_parent(first) {
+        let is_toc_intro = sections[first].body.len() > 512
+            && is_link_heavy_markdown(&sections[first].body)
+            && ranked.first().copied() != Some(first);
         if is_toc_intro {
-            if selection.try_add(&[0], Some(0), max_bytes / 3) {
-                overrides.insert(0, String::new());
+            if selection.try_add(&[first], Some(0), max_bytes / 3) {
+                overrides.insert(first, String::new());
             }
         } else {
-            selection.try_add(&[0], None, max_bytes / 3);
+            selection.try_add(&[first], None, max_bytes / 3);
         }
     }
     for &idx in &ranked {
@@ -632,6 +628,14 @@ pub(super) fn focused_projection_with_source(
         if selection.try_add(added, None, max_bytes) {
             continue;
         }
+        // Do not let the optional collapsed-section cue crowd out a
+        // matching preamble or the section that explains it.
+        if exact_intro && selection.show_marker && !selection.omitted.is_empty() {
+            selection.show_marker = false;
+            if selection.try_add(added, None, max_bytes) {
+                continue;
+            }
+        }
 
         let context = parent
             .filter(|&p| (empty_parent(p) || page_heading(&sections[p])) && !selection.selected[p]);
@@ -667,8 +671,14 @@ pub(super) fn focused_projection_with_source(
             prefix.push_str(&sections[parent].heading);
             prefix.push_str(PART_SEPARATOR);
         }
-        prefix.push_str(&section.heading);
-        prefix.push_str(PART_SEPARATOR);
+        if let Some(p) = selection.metadata[top].breadcrumb {
+            prefix.push_str(&sections[p].heading);
+            prefix.push_str(" > ");
+        }
+        if !section.heading.is_empty() {
+            prefix.push_str(&section.heading);
+            prefix.push_str(PART_SEPARATOR);
+        }
         if prefix.len().saturating_add(needed) > max_bytes {
             prefix.clear();
         }
@@ -698,6 +708,18 @@ pub(super) fn focused_projection_with_source(
         return Some((truncate_for_mode(&prefix, max_bytes, is_markdown).0, true));
     }
 
+    // Preserve the source layout when selection kept the entire document.
+    if selection.selected.iter().all(|&selected| selected)
+        && !omitted_preamble
+        && overrides.is_empty()
+        && selection
+            .metadata
+            .iter()
+            .all(|section| section.breadcrumb.is_none())
+        && fits_safely(content, max_bytes, is_markdown)
+    {
+        return Some((content.to_owned(), false));
+    }
     let (rendered, repaired) = selection.render(preamble, &sections, &overrides, is_markdown);
     if fits_safely(&rendered, max_bytes, is_markdown) {
         let truncated = repaired
@@ -756,6 +778,7 @@ const COLLAPSED_PREFIX: &str = "<!-- Collapsed sections: ";
 const COLLAPSED_SUFFIX: &str = " -->";
 
 struct FocusSection {
+    breadcrumb: Option<usize>,
     heading_bytes: usize,
     body_bytes: usize,
     parent: Option<usize>,
@@ -769,16 +792,26 @@ struct FocusSelection {
     // Include the separator after each part, then subtract the trailing separator once.
     part_bytes: usize,
     label_budget: usize,
+    show_marker: bool,
 }
 
 impl FocusSelection {
     fn new(sections: &[SectionBlock<'_>], preamble: &str, toc_budget: usize) -> Self {
         let mut ancestors: Vec<usize> = Vec::new();
         let mut omitted = BTreeSet::new();
+        let mut counts = HashMap::new();
+        let labels: Vec<_> = sections
+            .iter()
+            .map(|s| normalize_heading_label(&s.heading))
+            .collect();
+        for label in &labels {
+            *counts.entry(label.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
         let metadata = sections
             .iter()
+            .zip(labels)
             .enumerate()
-            .map(|(index, section)| {
+            .map(|(index, (section, label))| {
                 while ancestors
                     .last()
                     .is_some_and(|&parent| sections[parent].level >= section.level)
@@ -795,15 +828,39 @@ impl FocusSelection {
                             .copied()
                             .filter(|&parent| sections[parent].body.len() < 300)
                     });
-                ancestors.push(index);
-                let label = normalize_heading_label(&section.heading);
+                let key = label.to_ascii_lowercase();
+                let breadcrumb = ancestors.last().copied().filter(|&p| {
+                    !page_heading(&sections[p])
+                        && counts[&key] > 1
+                        && matches!(
+                            key.as_str(),
+                            "options"
+                                | "parameters"
+                                | "examples"
+                                | "usage"
+                                | "arguments"
+                                | "flags"
+                                | "returns"
+                                | "errors"
+                                | "description"
+                                | "syntax"
+                                | "example"
+                                | "notes"
+                                | "see also"
+                        )
+                });
+                if !section.heading.is_empty() {
+                    ancestors.push(index);
+                }
                 if !label.is_empty() {
                     omitted.insert(index);
                 }
                 FocusSection {
-                    heading_bytes: section.heading.len(),
+                    breadcrumb,
+                    heading_bytes: section.heading.len()
+                        + breadcrumb.map_or(0, |p| sections[p].heading.len() + 3),
                     body_bytes: section.body.len(),
-                    parent,
+                    parent: parent.filter(|p| Some(*p) != breadcrumb),
                     label,
                 }
             })
@@ -817,6 +874,7 @@ impl FocusSelection {
             } else {
                 preamble.len() + PART_SEPARATOR.len()
             },
+            show_marker: true,
             label_budget: toc_budget
                 .saturating_sub(COLLAPSED_PREFIX.len() + COLLAPSED_SUFFIX.len()),
         }
@@ -825,7 +883,8 @@ impl FocusSelection {
     // Price the exact headings, separators and remaining collapsed labels.
     // The only optional ancestor here is an empty parent or page breadcrumb.
     fn body_capacity(&mut self, indices: &[usize], limit: usize) -> usize {
-        let mut bytes = self.part_bytes + PART_SEPARATOR.len();
+        let mut bytes = self.part_bytes
+            + usize::from(self.metadata[indices[0]].heading_bytes > 0) * PART_SEPARATOR.len();
         for &index in indices {
             debug_assert!(!self.selected[index]);
             bytes += self.metadata[index].heading_bytes + PART_SEPARATOR.len();
@@ -851,7 +910,10 @@ impl FocusSelection {
             };
             added_bytes += section.heading_bytes + PART_SEPARATOR.len();
             if body != 0 {
-                added_bytes += PART_SEPARATOR.len() + body;
+                added_bytes += body;
+                if section.heading_bytes > 0 {
+                    added_bytes += PART_SEPARATOR.len();
+                }
             }
             self.omitted.remove(&index);
         }
@@ -882,7 +944,7 @@ impl FocusSelection {
     }
 
     fn len_with_parts(&self, part_bytes: usize) -> usize {
-        let marker_bytes = if self.omitted.is_empty() {
+        let marker_bytes = if !self.show_marker || self.omitted.is_empty() {
             0
         } else {
             // Only visit the prefix that can fit in the fixed-size marker.
@@ -914,13 +976,19 @@ impl FocusSelection {
             if !content.is_empty() {
                 content.push_str(PART_SEPARATOR);
             }
+            if let Some(p) = self.metadata[index].breadcrumb {
+                content.push_str(&sections[p].heading);
+                content.push_str(" > ");
+            }
             content.push_str(&section.heading);
             let body = overrides
                 .get(&index)
                 .map(String::as_str)
                 .unwrap_or(&section.body);
             if !body.is_empty() {
-                content.push_str(PART_SEPARATOR);
+                if !section.heading.is_empty() {
+                    content.push_str(PART_SEPARATOR);
+                }
                 content.push_str(body);
             }
         }
@@ -930,7 +998,7 @@ impl FocusSelection {
             String::new()
         };
         content.push_str(&closure);
-        if !self.omitted.is_empty() {
+        if self.show_marker && !self.omitted.is_empty() {
             if !content.is_empty() {
                 content.push_str(PART_SEPARATOR);
             }
@@ -1331,14 +1399,16 @@ fn prioritize_matches(
     let exact: Vec<_> = scores
         .iter()
         .enumerate()
-        .map(|(i, s)| *s > 0. && matches(i, p))
+        .map(|(i, _)| matches(i, p))
         .collect();
     if !exact.iter().any(|&hit| hit) {
         return;
     }
+    // Even a high-frequency heading cannot outrank a contiguous phrase.
+    let bonus = scores.iter().copied().fold(0., f64::max) + 1.;
     for (score, hit) in scores.iter_mut().zip(exact) {
         if hit {
-            *score += 1000.;
+            *score += bonus;
         } else if !p.contains(' ') {
             *score = 0.;
         }
@@ -1348,7 +1418,7 @@ fn prioritize_matches(
 pub(crate) fn priority_phrase(query: &str) -> Option<String> {
     let q = query.trim().trim_matches('"');
     (q.len() <= 512
-        && (q.contains(['-', '_', ' '])
+        && (q.contains(['-', '_', '.', ' '])
             || (q.chars().any(is_unsegmented_script) && q.chars().nth(1).is_some())))
     .then(|| q.to_ascii_lowercase())
 }
@@ -1369,7 +1439,16 @@ pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, us
         .match_indices(phrase)
         .find_map(|(start, _)| {
             let end = start + phrase.len();
-            (!text[..start].ends_with(word) && !text[end..].starts_with(word))
+            let before = &text[..start];
+            let after = &text[end..];
+            let dotted_neighbor = phrase.contains('.')
+                && (before
+                    .strip_suffix(['.', '-'])
+                    .is_some_and(|s| s.ends_with(word))
+                    || after
+                        .strip_prefix(['.', '-'])
+                        .is_some_and(|s| s.starts_with(word)));
+            (!before.ends_with(word) && !after.starts_with(word) && !dotted_neighbor)
                 .then_some((start, end))
         })
 }
@@ -2197,6 +2276,13 @@ fn emit_identifier_tokens(
     emit: &mut impl FnMut(usize, usize, &str),
 ) {
     let leading = raw.trim_start_matches(|ch: char| !ch.is_alphanumeric());
+    // Retain the dot in hidden filenames, including "./.config" paths.
+    let prefix = raw.len() - leading.len();
+    let leading = if prefix > 0 && raw[..prefix].ends_with('.') {
+        &raw[prefix - 1..]
+    } else {
+        leading
+    };
     let identifier = leading.trim_end_matches(|ch: char| !ch.is_alphanumeric());
     if identifier.is_empty() {
         return;
@@ -2212,6 +2298,17 @@ fn emit_identifier_tokens(
         );
     }
 
+    // Keep dotted components intact even when all of their numeric parts
+    // are too short to index independently.
+    if identifier.contains('.') && identifier.contains(['/', '=', ':']) {
+        let mut start = offset;
+        for component in identifier.split(['/', '=', ':']) {
+            if component.contains('.') && component.chars().any(char::is_alphanumeric) {
+                emit_lowercased(start, start + component.len(), component, lower_buf, emit);
+            }
+            start += component.len() + 1;
+        }
+    }
     // Every connector is one ASCII byte. Emit the original range before normalizing.
     let mut segment_start = offset;
     for segment in identifier.split(|ch: char| !ch.is_alphanumeric()) {
@@ -2361,7 +2458,11 @@ impl<'a> QueryTermIndex<'a> {
                 let idx = weights.len();
                 map.insert(term.as_str(), idx);
                 // The tokenizer also emits the parts. Prefer the literal header or flag.
-                weights.push(if term.contains(['-', '_']) { 12 } else { 1 });
+                weights.push(if term.contains(['-', '_', '.']) {
+                    12
+                } else {
+                    1
+                });
             }
         }
         Self { map, weights }
@@ -2893,4 +2994,124 @@ fn html_source_before_headings_keeps_declaration_and_earlier_match_notice() {
             && text.matches("y();").count() == 15,
         "{text}"
     );
+}
+
+#[test]
+fn matching_intro_leaves_room_for_sections() {
+    for query in ["TT.now", "Table 2"] {
+        let doc = format!(
+            "{query}\n\n## Example\n\nAnother useful {query} example.\n\n## More\n\nOther body"
+        );
+        for budget in [DEFAULT_FOCUS_MAX_BYTES, doc.find("\n\n## More").unwrap()] {
+            let (text, truncated) = focused_projection(&doc, query, budget, true).unwrap();
+            assert!(
+                text.starts_with(query)
+                    && text.contains("## Example")
+                    && text.matches(query).count() == 2
+                    && !truncated,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dotted_path_and_assignment_hits_beat_extended_compounds() {
+    for (query, hit, noise) in [
+        ("1.2", "value=1.2", "1.2.3"),
+        (
+            ".python-version",
+            "configs/.python-version",
+            ".python-version-old",
+        ),
+    ] {
+        let doc = format!(
+            "## Noise\n\n{}\n\n## Result\n\n{hit}",
+            format!("{noise} ").repeat(12)
+        );
+        let text = focused_projection(&doc, query, 16000, true).unwrap().0;
+        assert!(text.contains(hit) && !text.contains(noise), "{text}");
+        assert_eq!(phrase_span(noise, Some(query)), None);
+    }
+}
+
+#[test]
+fn short_focus_selects_atomic_tokens_and_context_before_splits() {
+    for (query, noise) in [
+        ("23.599", "23 599 23.599.1"),
+        ("TT.now", "TT now"),
+        (".python-version", "python-version"),
+        ("1.100.1", "1 100 1"),
+    ] {
+        assert!(tokenize_query_terms(query).contains(&query.to_ascii_lowercase()));
+        let doc = format!("## uv add\n\n### Options\n\n{noise}\n\n## uv run\n\n### Options\n\nSet {query}.\n\n### Usage\n\nUnique example");
+        let text = focus_document(&doc, query, 16000, true).0;
+        assert!(
+            text.contains("## uv run > ### Options") && !text.contains("## uv add"),
+            "{text}"
+        );
+        assert!(!text.contains("Unique example"));
+        let unique = focus_document(&doc, "Unique", 16000, true).0;
+        assert!(unique.contains("### Usage") && !unique.contains("> ### Usage"));
+        for limit in [12, 28, 60, 100] {
+            let small = focus_document(&doc, query, limit, true).0;
+            assert!(
+                small.len() <= limit && small.contains(&query[..limit.min(query.len())]),
+                "{query} {limit} {small}"
+            );
+        }
+    }
+    let doc = "## One\n\nUseful details\n\n## Two\n\nOther details";
+    assert!(super::apply_projection_or_slice(
+        doc,
+        &super::ExtractOptions {
+            focus: Some("absent".into()),
+            ..Default::default()
+        }
+    )
+    .warning
+    .unwrap()
+    .contains("matched no sections"));
+    assert!(focused_projection(doc, "Useful.now", 128, true).is_some());
+}
+
+#[test]
+fn contiguous_focus_beats_scattered_heading_hits() {
+    for query in ["Table 2", "Election Safety"] {
+        let scattered = query.replace(' ', " unrelated ");
+        let doc = format!(
+            "## {scattered}\n\n{}\n\n## Result\n\n{query} is here.",
+            scattered.repeat(50)
+        );
+        let text = focus_document(&doc, query, 64, true).0;
+        assert!(text.contains(query), "{text}");
+    }
+}
+
+#[test]
+fn umbrella_sections_cue_includes_child_headings() {
+    let cue = |a: usize, b: usize| {
+        let md = format!(
+            "## Intro\n\n{}\n\n## Reference\n\n### Detail\n\n{}",
+            "a".repeat(a),
+            "b".repeat(b)
+        );
+        format_sections_cue(&md, md.len(), Surface::CliFetch).unwrap()
+    };
+    for root in ["# Manual\n\n## Reference", "## Reference"] {
+        for percent in [74, 75] {
+            let prefix = format!("{root}\n\n### Detail\n\n");
+            let subtree = format!("{prefix}{}", "b".repeat(160 * percent - prefix.len()));
+            let suffix = "\n\n# Other\n\n## Intro\n\n### Outside\n\n";
+            let md = format!(
+                "{subtree}{suffix}{}",
+                "a".repeat(16000 - subtree.len() - suffix.len())
+            );
+            let summary = format_sections_cue(&md, md.len(), Surface::CliFetch).unwrap();
+            assert_eq!(summary.contains("Detail"), percent == 75, "{summary}");
+            assert!(!summary.contains("Outside"));
+        }
+    }
+    assert!(cue(1000, 12000).contains("Detail"));
+    assert!(!cue(7000, 7000).contains("Detail"));
 }

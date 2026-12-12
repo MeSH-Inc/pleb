@@ -666,8 +666,14 @@ impl ParsedHtml {
 
     pub(crate) fn satisfies_reveal(&self, options: &super::ExtractOptions) -> bool {
         let mut doc = self.doc.clone();
+        // Full scope skips gate discovery during rendering. Probe separately
+        // so a missing panel can still request a browser.
+        let scope = match options.scope {
+            ExtractionScope::Full => ExtractionScope::Clean,
+            scope => scope,
+        };
         let (plan, _, _, survivors) =
-            Self::prune_with_gates(&mut doc, options.scope, options.reveal, options.format);
+            Self::prune_with_gates(&mut doc, scope, options.reveal, OutputFormat::Markdown);
         plan.satisfies(options.reveal, &survivors)
     }
 

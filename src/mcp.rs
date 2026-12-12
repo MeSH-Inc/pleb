@@ -440,7 +440,7 @@ async fn call_tool(
         ToolCall::Search(plan) => call_search(ctx, budget, plan).await,
         ToolCall::Crawl(plan) => call_crawl(ctx, budget, plan).await,
         ToolCall::Map(plan) => call_map(ctx, budget, plan).await,
-        ToolCall::Status => match build_mcp_status(ctx) {
+        ToolCall::Status => match build_mcp_status(ctx).await {
             Ok(status) => format_mcp_status(budget, status),
             Err(err) => Ok(tool_error(
                 budget.structured,
@@ -3198,8 +3198,12 @@ fn fit_evidence_prefix(
         .count();
     let minimum =
         usize::from(metadata["action"] == "search" && metadata["match_outcome"] == "matched");
+    let diff_truncated = metadata["truncated"] == true;
     let mut candidate = |prefix: usize| {
         let count = prefix + minimum;
+        if metadata["action"] == "diff" {
+            metadata["truncated"] = json!(diff_truncated || count < total);
+        }
         let mut remaining = count;
         for (&field, items) in fields.iter().zip(&lists) {
             let retained = remaining.min(items.len());
@@ -3221,10 +3225,12 @@ fn fit_evidence_line_diff(
         _ => unreachable!("passage diff contains line diff text"),
     };
     let truncated = metadata["line_diff_truncated"] == true;
+    let overall = metadata["truncated"] == true;
     fit_evidence(budget, line_diff.len(), |count| {
         let end = crate::extract::floor_char_boundary(&line_diff, count);
         metadata["line_diff"] = json!(&line_diff[..end]);
         metadata["line_diff_truncated"] = json!(truncated || end < line_diff.len());
+        metadata["truncated"] = json!(overall || truncated || end < line_diff.len());
         set_omission(metadata, "omitted_line_diff_bytes", line_diff.len() - end);
         evidence_success(budget, metadata)
     })
@@ -3346,7 +3352,7 @@ fn evidence_tool_error(budget: WireBudget<'_>, error: &EvidenceError) -> Value {
     fit_evidence(budget, message.len(), &mut candidate).expect("bounded evidence error envelope")
 }
 
-fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
+async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let state_dir = &ctx.config.state_dir;
     let credentials = crate::auth::resolve_all_provider_results(state_dir)?;
     let search_providers = search::search_provider_statuses_from_results(state_dir, &credentials)?;
@@ -3370,6 +3376,7 @@ fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
             "url": cdp_url,
             "prefer_cdp": ctx.config.prefer_cdp,
         },
+        "daemon": crate::daemon::daemon_status_json(state_dir).await,
         "state_dir": state_dir.display().to_string(),
         "page_cache": crate::policy::page_cache::page_cache_stats(state_dir),
         "search_providers": search_providers,
@@ -3891,6 +3898,9 @@ mod wire_tests {
                 let total = fields.len() * items.len();
                 assert!(retained > 0 && retained < total, "{action}");
                 assert_eq!(metadata[omission], total - retained);
+                if action == "diff" {
+                    assert_eq!(metadata["truncated"], true);
+                }
             }
         }
         let budget = WireBudget {
@@ -3908,6 +3918,7 @@ mod wire_tests {
         assert!(!diff.is_empty() && diff.len() < full_diff.len());
         assert!(full_diff.starts_with(diff));
         assert_eq!(metadata["line_diff_truncated"], true);
+        assert_eq!(metadata["truncated"], true);
         assert_eq!(
             metadata["omitted_line_diff_bytes"],
             full_diff.len() - diff.len()

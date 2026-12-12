@@ -1236,21 +1236,17 @@ for raw in sys.stdin:
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
+fn challenge_renderer_context(state_dir: &TempStateDir) -> RuntimeContext {
     use std::os::unix::fs::PermissionsExt;
-
-    let origin = spawn_escalation_origin_server().await;
-    for path in ["/js-shell", "/blocked-page"] {
-        let state_dir = TempStateDir::new();
-        let cef_dir = state_dir.path().join("cef");
-        std::fs::create_dir_all(&cef_dir).unwrap();
-        let renderer_bin = cef_dir.join("pleb-renderer");
-        let script = format!(
-            r#"#!/usr/bin/env python3
+    let cef_dir = state_dir.path().join("cef");
+    std::fs::create_dir_all(&cef_dir).unwrap();
+    let renderer_bin = cef_dir.join("pleb-renderer");
+    let script = format!(
+        r#"#!/usr/bin/env python3
 # PLEB_RENDERER_PROTOCOL=v6-meta
 # PLEB_RENDERER_SANDBOX=sandbox-v1
 import json, sys
+open({marker:?}, "a").close()
 
 sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
 sys.stdout.flush()
@@ -1266,20 +1262,29 @@ for raw in sys.stdin:
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
 "#,
-            platform = pleb::transport::cef::expected_platform_sandbox()
-        );
-        std::fs::write(&renderer_bin, script).unwrap();
-        std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let ctx = RuntimeContext::new(RuntimeConfig {
-            state_dir: state_dir.path().to_path_buf(),
-            timeout: Duration::from_secs(10),
-            cef_timeout: Duration::from_secs(10),
-            cef_renderer_executable: Some(renderer_bin),
-            no_web_bot_auth: true,
-            ..Default::default()
-        })
-        .unwrap();
+        marker = state_dir.path().join("spawned"),
+        platform = pleb::transport::cef::expected_platform_sandbox()
+    );
+    std::fs::write(&renderer_bin, script).unwrap();
+    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    RuntimeContext::new(RuntimeConfig {
+        state_dir: state_dir.path().to_path_buf(),
+        timeout: Duration::from_secs(10),
+        cef_timeout: Duration::from_secs(10),
+        cef_renderer_executable: Some(renderer_bin),
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap()
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_cef_escalation_preserves_rendered_challenge_classification() {
+    let origin = spawn_escalation_origin_server().await;
+    for path in ["/js-shell", "/blocked-page"] {
+        let state_dir = TempStateDir::new();
+        let ctx = challenge_renderer_context(&state_dir);
         let result =
             fetch_document(&ctx, &format!("{origin}{path}"), &FetchOptions::default()).await;
         assert!(
@@ -1308,6 +1313,78 @@ for raw in sys.stdin:
             assert_eq!(ctx.site_cache.get(&key).unwrap().strategy, "cef");
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offline_auto_reveal_all_keeps_static_and_switch_only_pages_static() {
+    use pleb::policy::page_cache::{now_unix_secs, AcceptClass, PageCacheKey, PageCacheStoreInput};
+    use pleb::transport::HttpCacheEvidence;
+    let state = TempStateDir::new();
+    let ctx = challenge_renderer_context(&state);
+    let marker = state.path().join("spawned");
+    let seed = |path: &str, body: &[u8]| {
+        let url = format!("https://example.org/{path}");
+        let key = PageCacheKey::build(&url.parse().unwrap(), AcceptClass::Html).key_hex();
+        let cache = &ctx.page_cache;
+        assert!(cache
+            .store(
+                cache.current_generation(),
+                None,
+                &key,
+                &PageCacheStoreInput {
+                    request_url: url.clone(),
+                    final_url: url.clone(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "cronet".into(),
+                    content_outcome: pleb::fetch::ContentOutcome::Complete,
+                    body
+                },
+                &HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    anonymous_cache_request: true,
+                    cache_control: vec!["public, max-age=300".into()],
+                    ..Default::default()
+                },
+                now_unix_secs()
+            )
+            .unwrap());
+        url
+    };
+    let opts = FetchOptions {
+        render: RenderMode::Auto,
+        extract: ExtractOptions {
+            reveal: pleb::extract::RevealPolicy::All,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plain = seed("plain", b"<main><p>Plain HTML</p></main>");
+    let pricing = seed(
+        "pricing",
+        br#"<main><h1>Pricing</h1>
+        <button role="switch" aria-checked="false">Annual pricing</button>
+        <p>Starter plan</p></main>"#,
+    );
+    for (url, expected) in [(plain, "Plain HTML"), (pricing, "Starter plan")] {
+        let result = fetch_document(&ctx, &url, &opts).await.unwrap();
+        assert!(result.cached && result.content.contains(expected));
+        assert!(!marker.exists(), "{url}");
+    }
+    // Positive control: the same static acquisition must escalate a missing panel.
+    let url = seed("unmounted", UNMOUNTED_HTML);
+    let key = pleb::policy::SiteCache::key(&url.parse().unwrap());
+    ctx.site_cache.record(&key, "cef", 1);
+    let result = fetch_document(&ctx, &url, &opts).await;
+    assert!(
+        matches!(result, Err(FetchError::Challenge { .. })),
+        "{result:?}"
+    );
+    assert!(marker.exists());
+    assert_eq!(ctx.site_cache.get(&key).unwrap().strategy, "cef");
 }
 
 #[cfg(unix)]
@@ -2307,6 +2384,13 @@ async fn spawn_fetch_mock_cdp_server(
     format!("ws://127.0.0.1:{}/devtools/browser", addr.port())
 }
 
+const UNMOUNTED_HTML: &[u8] = br#"<main><h1>Plans</h1>
+    <div role="tablist">
+        <button role="tab" aria-selected="true">Basic</button>
+        <button role="tab" aria-selected="false" aria-controls="pro">Pro</button>
+    </div>
+    <p>Basic plan includes unlimited reading.</p></main>"#;
+
 async fn spawn_escalation_origin_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2329,6 +2413,7 @@ async fn spawn_escalation_origin_server() -> String {
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/");
                 let resp = match path {
+                    "/unmounted" => http_response("200 OK", "text/html", UNMOUNTED_HTML),
                     "/blocked-page" => http_response(
                         "403 Forbidden",
                         "text/html",

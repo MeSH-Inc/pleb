@@ -14,15 +14,47 @@ use serde::Serialize;
 
 use crate::{print_json, CliError};
 
+fn plain_title(title: Option<&str>) -> String {
+    let title = title
+        .unwrap_or_default()
+        .replace(char::is_control, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() {
+        "(untitled)".into()
+    } else {
+        title
+    }
+}
+
 impl From<EvidenceError> for CliError {
     fn from(error: EvidenceError) -> Self {
         if let EvidenceError::Fetch(error) = error {
-            return Self::from_fetch(error);
+            let robots = matches!(error, pleb::fetch::FetchError::RobotsDisallowed { .. });
+            let mut cli = Self::from_fetch(error);
+            if robots {
+                let hint = "Evidence capture strictly enforces robots.txt. Choose a permitted URL or use pleb evidence import for authorized local material.";
+                cli.hint = Some(hint);
+                cli.message.push(' ');
+                cli.message.push_str(hint);
+            }
+            return cli;
         }
         Self {
+            hint: match error {
+                EvidenceError::NotFound(_) => Some("Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to find valid locators."),
+                _ => None,
+            },
             kind: error.kind(),
             exit_code: error.exit_code() as u8,
-            message: error.to_string(),
+            message: match &error {
+                EvidenceError::NotFound(value) => match value.parse::<pleb::evidence::CitationHandle>() {
+                    Ok(handle) => format!("{error}. Run pleb evidence outline {}/{} to find valid locators.", handle.collection, handle.snapshot_id),
+                    Err(_) => error.to_string(),
+                },
+                _ => error.to_string(),
+            },
             block_reason: None,
         }
     }
@@ -149,11 +181,25 @@ pub fn try_run_sync(
                 ListOutput::Snapshots { summary, snapshots } => {
                     print_collection(summary);
                     for snapshot in snapshots {
-                        if let Some(url) = &snapshot.final_url {
-                            println!("- `{}` ({url})", snapshot.citation);
+                        let origin = match snapshot.origin_kind {
+                            pleb::evidence::OriginKind::LocalImport => "local import",
+                            pleb::evidence::OriginKind::PublicHttp => "public HTTP",
+                        };
+                        let title = plain_title(snapshot.title.as_deref());
+                        let units = if snapshot.unit_count == 1 {
+                            "unit"
                         } else {
-                            println!("- `{}`", snapshot.citation);
-                        }
+                            "units"
+                        };
+                        let url = snapshot
+                            .final_url
+                            .as_ref()
+                            .map(|url| format!(" {url}"))
+                            .unwrap_or_default();
+                        println!(
+                            "- `{}` · {title} · {} {units} · {origin}{url}",
+                            snapshot.citation, snapshot.unit_count
+                        );
                     }
                 }
             })?;
@@ -224,14 +270,26 @@ pub async fn run(
         }
         EvidenceAction::Diff(args) => {
             let (reextract, max_bytes) = (args.reextract, args.max_bytes.map(Bounded::as_usize));
+            let target = args.into_target()?;
+            let mixed = target.has_mixed_references();
             let result = diff_evidence(
                 state_dir,
                 pdf_worker,
-                args.into_target()?,
+                target,
                 reextract,
                 max_bytes,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                let invalid = matches!(error, EvidenceError::InvalidInput(_));
+                let mut cli = CliError::from(error);
+                if mixed && invalid {
+                    cli.hint = Some(
+                        "Use two collection/snapshot_id references for alignment or two cite: handles for passage comparison.",
+                    );
+                }
+                cli
+            })?;
             emit(json, &result, print_diff)?;
         }
         EvidenceAction::Init(_)
@@ -345,7 +403,6 @@ fn print_diff(result: &DiffOutput) {
                 *line_diff_truncated,
                 *line_diff_total_bytes,
                 *line_diff_skipped,
-                0,
             );
         }
         DiffDetails::Snapshot {
@@ -355,20 +412,32 @@ fn print_diff(result: &DiffOutput) {
             ambiguous_units,
             unchanged_unit_count,
         } => {
-            println!("- Unchanged passages: {unchanged_unit_count}");
-            let combined: usize = changed_units.iter().map(|u| u.line_diff_window_bytes).sum();
+            let truncated = changed_units
+                .iter()
+                .filter(|u| u.line_diff_truncated)
+                .count();
+            let advice = result
+                .recommended_max_bytes
+                .map(|n| format!(" — pass --max-bytes {n}"))
+                .unwrap_or_default();
+            println!("Changed {} / Added {} / Removed {} / Unchanged {unchanged_unit_count} / Truncated {truncated}{advice}", changed_units.len(), added_units.len(), removed_units.len());
+            if changed_units.iter().any(|u| {
+                matches!(
+                    u.line_diff_skipped,
+                    Some(
+                        pleb::evidence::diff::DiffLimit::Lines
+                            | pleb::evidence::diff::DiffLimit::EditWork
+                    )
+                )
+            }) {
+                println!("Comparison limit reached. Compare smaller citation ranges.");
+            }
             for unit in changed_units {
                 println!(
                     "\nChanged `{}` ({}) → `{}` ({})",
                     unit.left.citation, unit.left.heading, unit.right.citation, unit.right.heading
                 );
-                print_line_diff(
-                    &unit.line_diff,
-                    unit.line_diff_truncated,
-                    unit.line_diff_total_bytes,
-                    unit.line_diff_skipped,
-                    combined,
-                );
+                print_diff_body(&unit.line_diff);
             }
             for unit in added_units {
                 println!("- Added `{}` ({})", unit.citation, unit.heading);
@@ -394,19 +463,12 @@ fn print_line_diff(
     truncated: bool,
     total: Option<usize>,
     skipped: Option<pleb::evidence::diff::DiffLimit>,
-    combined: usize,
 ) {
-    if !diff.is_empty() {
-        println!();
-        for line in diff.lines() {
-            println!("    {line}");
-        }
-    }
+    print_diff_body(diff);
     if truncated {
         let shown = diff.len();
         if let Some(total) = total {
-            let recommended = combined.max(total);
-            println!("\n> Line diff truncated at {shown} of {total} bytes — pass --max-bytes {recommended} for more.");
+            println!("\n> Line diff truncated at {shown} of {total} bytes — pass --max-bytes {total} for more.");
         } else {
             use pleb::evidence::diff::DiffLimit;
             let reason = match skipped {
@@ -419,6 +481,15 @@ fn print_line_diff(
                 None => "comparison limit",
             };
             println!("\n> Line diff unavailable due to the {reason}.");
+        }
+    }
+}
+
+fn print_diff_body(diff: &str) {
+    if !diff.is_empty() {
+        println!();
+        for line in diff.lines() {
+            println!("    {line}");
         }
     }
 }

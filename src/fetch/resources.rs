@@ -289,21 +289,76 @@ async fn fetch_single_subresource(
     }
 }
 
-fn transcript_warning(status: u16, body: &[u8]) -> Option<String> {
+fn transcript_warning(status: u16, body: &[u8], anonymous_timedtext: bool) -> Option<String> {
     if status != 200 || !std::str::from_utf8(body).ok()?.trim().is_empty() {
         return None;
+    }
+    if anonymous_timedtext && body.is_empty() {
+        return Some("Anonymous YouTube timedtext returned 0 bytes (HTTP 200). --render cef cannot bypass YouTube's session gate. Look for a linked transcript or companion docs.".into());
     }
     Some(format!("transcript track returned empty body (HTTP 200, {} bytes). The upstream service may require an interactive browser session.", body.len()))
 }
 
+fn merge_track_warning(
+    warning: &mut Option<String>,
+    seen: &mut HashSet<(bool, usize)>,
+    url: &url::Url,
+    authenticated: bool,
+    status: u16,
+    body: &[u8],
+) {
+    let timedtext = !authenticated && extract::youtube::is_timedtext(url);
+    super::merge_warning(
+        warning,
+        transcript_warning(status, body, timedtext)
+            .filter(|_| seen.insert((timedtext, body.len()))),
+    );
+}
+
+#[test]
+fn duplicate_tracks_and_other_origins_keep_distinct_diagnostics() {
+    let youtube = "https://www.youtube.com/api/timedtext?v=test"
+        .parse()
+        .unwrap();
+    let other = "https://media.example.org/api/timedtext".parse().unwrap();
+    let mut seen = HashSet::new();
+    let mut warning = None;
+    for _ in 0..2 {
+        merge_track_warning(&mut warning, &mut seen, &youtube, false, 200, b"");
+    }
+    assert_eq!(warning, transcript_warning(200, b"", true));
+    for (url, authenticated) in [(&other, false), (&youtube, true)] {
+        let mut generic = None;
+        let mut seen = HashSet::new();
+        merge_track_warning(&mut generic, &mut seen, url, authenticated, 403, b"");
+        assert!(generic.is_none());
+        merge_track_warning(&mut generic, &mut seen, url, authenticated, 200, b"");
+        assert_eq!(generic, transcript_warning(200, b"", false));
+    }
+    merge_track_warning(&mut warning, &mut seen, &other, false, 200, b"");
+    assert!(warning
+        .unwrap()
+        .contains("transcript track returned empty body"));
+}
+
 #[test]
 fn empty_track_is_diagnosed() {
-    assert!(transcript_warning(200, b"")
+    let warning = transcript_warning(200, b"", true).unwrap();
+    assert!(
+        warning.contains("timedtext returned 0 bytes")
+            && warning.contains("--render cef cannot bypass")
+    );
+    assert!(transcript_warning(403, b"", true).is_none());
+    for (host, expected) in [("www.youtube.com", true), ("notyoutube.com", false)] {
+        let url = url::Url::parse(&format!("https://{host}/api/timedtext?v=test")).unwrap();
+        assert_eq!(extract::youtube::is_timedtext(&url), expected);
+    }
+    assert!(transcript_warning(200, b"", false)
         .unwrap()
         .contains("HTTP 200, 0 bytes"));
-    assert!(transcript_warning(200, b" \n").is_some());
-    assert!(transcript_warning(200, b"WEBVTT").is_none());
-    assert!(transcript_warning(404, b"").is_none());
+    assert!(transcript_warning(200, b" \n", false).is_some());
+    assert!(transcript_warning(200, b"WEBVTT", false).is_none());
+    assert!(transcript_warning(404, b"", false).is_none());
 }
 
 fn select_resources(
@@ -536,10 +591,13 @@ pub(super) async fn enrich_document_resources(
         let res_final_url = url::Url::parse(&resp.final_url).unwrap_or_else(|_| item.url.clone());
 
         if item.kind == ResourceKind::Transcript {
-            super::merge_warning(
+            merge_track_warning(
                 warning,
-                transcript_warning(resp.status, &resp.body)
-                    .filter(|_| empty_tracks.insert(resp.body.len())),
+                &mut empty_tracks,
+                &res_final_url,
+                ctx.is_authenticated(),
+                resp.status,
+                &resp.body,
             );
             let ct = match resp.content_type.as_deref() {
                 Some(raw)

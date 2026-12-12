@@ -62,6 +62,13 @@ struct CaptionName {
     simple_text: Option<String>,
 }
 
+pub(crate) fn is_timedtext(url: &Url) -> bool {
+    url.path() == "/api/timedtext"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "youtube.com" || host.ends_with(".youtube.com"))
+}
+
 pub fn has_embedded_youtube_metadata(body: &str) -> bool {
     parse_player_response(body)
         .and_then(|p| p.video_details)

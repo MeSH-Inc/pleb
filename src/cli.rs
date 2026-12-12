@@ -466,7 +466,7 @@ pub struct FetchCommandLine {
     /// Write the raw response bytes, without extraction, to stdout or `--output`.
     #[arg(long, conflicts_with_all = [
         "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
-        "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
     ])]
     pub raw: bool,
     /// Stage one fetched asset into `<state_dir>/artifacts/` and print its local path.

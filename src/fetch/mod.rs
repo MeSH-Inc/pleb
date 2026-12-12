@@ -86,7 +86,8 @@ fn format_unsupported_content(
     reason: UnsupportedContentReason,
 ) -> String {
     let ct = content_type.unwrap_or("unknown");
-    let quoted = shell_quote(url);
+    let url = diagnostic_path(url);
+    let quoted = shell_quote(&url);
     match reason {
         UnsupportedContentReason::BinaryPayload => format!(
             "unsupported binary content ({ct}) on {url} ({byte_count} bytes); save it with `pleb fetch --stage {quoted}`"
@@ -111,7 +112,7 @@ pub enum FetchError {
     #[error("blocked by robots.txt on {host}: {}", robots_diagnostic(.url))]
     RobotsDisallowed { host: String, url: String },
 
-    #[error("HTTP {status} blocked ({reason}) fetching {url}: {detail}")]
+    #[error("HTTP {status} blocked ({reason}) fetching {}: {detail}", diagnostic_path(.url))]
     Blocked {
         url: String,
         status: u16,
@@ -119,14 +120,14 @@ pub enum FetchError {
         detail: String,
     },
 
-    #[error("challenge encountered (HTTP {status}) on {url}: {reason}")]
+    #[error("challenge encountered (HTTP {status}) on {}: {reason}", diagnostic_path(.url))]
     Challenge {
         url: String,
         status: u16,
         reason: String,
     },
 
-    #[error("HTTP {status} error fetching {url}")]
+    #[error("HTTP {status} error fetching {}", diagnostic_path(.url))]
     HttpError { url: String, status: u16 },
 
     #[error("{}", format_unsupported_content(url, content_type.as_deref(), *byte_count, *reason))]
@@ -143,10 +144,10 @@ pub enum FetchError {
     #[error("CDP renderer unavailable: {0}")]
     CdpUnavailable(String),
 
-    #[error("timed out fetching {url}: {detail}")]
+    #[error("timed out fetching {}: {detail}", diagnostic_path(.url))]
     Timeout { url: String, detail: String },
 
-    #[error("response body from {url} exceeded {limit_bytes} byte limit")]
+    #[error("response body from {} exceeded {limit_bytes} byte limit", diagnostic_path(.url))]
     ResponseTooLarge { url: String, limit_bytes: usize },
 
     #[error(transparent)]
@@ -815,7 +816,7 @@ fn robots_diagnostic(raw: &str) -> String {
     diagnostic_path(&failure_url(raw))
 }
 
-pub(crate) fn diagnostic_path(raw: &str) -> String {
+pub fn diagnostic_path(raw: &str) -> String {
     let origin = sanitize_capture_origin(raw);
     match url::Url::parse(raw) {
         Ok(url) if origin != "redacted-origin" && raw != origin => {

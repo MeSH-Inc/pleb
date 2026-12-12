@@ -41,7 +41,7 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
    - For fenced source files, `--focus` includes up to 15 surrounding lines on each side. A matching declaration can include up to 48 preceding lines of contiguous documentation comments and attributes.
    - Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. JSONL reports `omitted: true` if even the metadata exceeds its share. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
    - MCP `pleb_evidence` accepts `action: "outline"` with `collection`, `snapshot_id`, optional unit `offset` and `limit` (1–50, default 8). Capture and import preview up to 50 units. List stored handles offline with `pleb evidence outline audit/ev_0123456789abcdef --offset 50 --limit 50`. Add `--json` for structured output. `unit_count` covers the complete archive and `units_omitted` counts hidden units.
-   - YouTube watch pages on `youtube.com` provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. pleb warns when that happens. Use `--resources transcripts` to inline captions.
+   - YouTube watch pages on `youtube.com` provide metadata and caption tracks through `ytInitialPlayerResponse`. Chapters come from `ytInitialData` or timestamped description lines, with no extra request. Transcript IDs stay stable when signed URLs rotate, so `--stage-resources <id>` can use the current track URL. An anonymous timedtext response can return HTTP 200 with zero bytes. When that happens, `--render cef` cannot bypass YouTube’s session gate. Look for a linked transcript or companion docs. Use `--resources transcripts` to inline captions.
    - **Anonymous HTTP pagination cache (`--no-cache`):** strictly anonymous, public-response HTTP cache under `<state_dir>/page-cache/` (`64 MiB` LRU, RFC 9111 `Cache-Control`/`Vary`/`Expires`/`Date`/`Age` fail-closed gates + conditional `304` revalidation) accelerates follow-up `--outline`, `--section`, `--offset`, `--focus`, and `--reveal` calls; never populated for `--storage-state`, CEF/CDP renders, `Set-Cookie` responses, or `private`/`no-store` headers; pass `--no-cache` to bypass. Large Markdown fetches (`>= 12,000 bytes` with `2+` headings) print a one-line `Sections (...)` heading cue on `stderr` / MCP headers pointing at `--section`, `--focus`, or `--outline`.
    - **Extraction scopes (`--scope`):** `clean` (default: strips nav/footer/aside/banners/scripts across the whole page), `article` (scopes to primary `<article>` / `<main>`), or `full` (keeps full body, YAML frontmatter, and verbatim feed/transcript XML/JSON).
    - **Transport & redirect SSRF guard:** both Cronet (Chromium 154) and `reqwest` block `3xx` redirects to non-HTTP(S) schemes or private/loopback/IMDS hosts from public origins (`redirect_blocked` transport error).
@@ -143,7 +143,7 @@ For standalone SVG files, `pleb extract diagram.svg` returns embedded labels and
 
 Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an alias for `--expect-sha256`. Plain `pleb evidence read --verify-blob` reports successful verification on stderr.
 
-1. **Pin evidence explicitly.** Initialize a local collection, capture a fresh unsigned anonymous public URL, or import a local file offline. Ordinary fetch and extract calls leave evidence untouched. Public capture refusals report a redacted category in the `invalid_input` diagnostic (`set_cookie`, `unsupported_vary`, `no_store`, `private`, `incomplete_headers`, `invalid_cache_control`, `authenticated_request`, or `transport_used_cookies`). For imports into MCP-exposed collections, pass `--allow-mcp-exposure` only when those bytes are intended for MCP readers.
+1. **Pin evidence explicitly.** Initialize a local collection, capture a fresh unsigned anonymous public URL, or import a local file offline. Evidence capture strictly enforces `robots.txt`. Use `-` as the import path to read authorized local content from stdin. Ordinary fetch and extract calls leave evidence untouched. Public capture refusals report a redacted category in the `invalid_input` diagnostic (`set_cookie`, `unsupported_vary`, `no_store`, `private`, `incomplete_headers`, `invalid_cache_control`, `authenticated_request`, or `transport_used_cookies`). For imports into MCP-exposed collections, pass `--allow-mcp-exposure` only when those bytes are intended for MCP readers.
 2. **Replay or compare offline.** Use single-quoted handles in the form `'cite:<collection>/<snapshot_id>#<locator>[@start..end]'`. Read with `--verify-blob` to verify original source bytes. Search returns a whole-passage `citation` for each hit. Pass its `snippet_citation` to read to replay the displayed snippet byte-for-byte. Empty snippets carry `snippet_citation: null`. Plain-text CLI search shows the sliced citation with its parent whole-passage citation when they differ. Read the parent for context. Searches without lexical overlap return `no_match`. Use `--reextract` on diff to compare with the current extractor.
 3. **Grant MCP access explicitly.** `--mcp-access` accepts `none` (default), `read-only`, or `read-write`. Use `pleb evidence init shared-audit --mcp-access read-write` before MCP capture or single-snapshot delete. `read-only` permits list, outline, read, search, and diff. Absent and unexposed collection names return `evidence_access_denied`. Import and `delete --all` are CLI-only.
 4. **Manage local state.** List before deleting and retain the citations you need to replay. `pleb session clear` preserves `<state_dir>/evidence/`.
@@ -152,6 +152,7 @@ Both `pleb fetch` and `pleb evidence capture` accept `--expected-sha256` as an a
 pleb evidence init audit
 pleb evidence capture audit 'https://example.com/'
 pleb evidence import audit './notes.md'
+cat notes.md | pleb evidence import audit - --content-type text/markdown
 pleb evidence read 'cite:audit/ev_0123456789abcdef#doc' --verify-blob
 pleb evidence search audit 'example domain'
 pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
@@ -162,9 +163,13 @@ pleb evidence delete audit ev_0123456789abcdef
 
 To align sections across whole snapshots, pass two `<collection>/<snapshot_id>` references, as in `pleb evidence diff audit/ev_0123456789abcdef audit/ev_fedcba9876543210`.
 
+For a truncated diff, use the suggested `--max-bytes` value. JSON reports `truncated` and `recommended_max_bytes`. A null recommendation means increasing the byte budget will not help. Compare smaller passages if a work limit was reached.
+
 Replace the sample snapshot IDs with IDs from capture, import, or list. Use `pleb schema evidence` for the offline contracts.
 
 ## Exit Codes and JSON Contracts
+
+`--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
 
 Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
 

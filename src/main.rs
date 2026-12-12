@@ -14,6 +14,7 @@ use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeCo
 use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
+use pleb::daemon::{daemon_status_json, DaemonStatusJson};
 use pleb::extract::{format_page_section, InDomRescue, OutputFormat, RevealPolicy};
 use pleb::fetch::{
     self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput, FetchOptions,
@@ -39,6 +40,7 @@ const BUNDLED_SKILL_MD: &str = include_str!("../skills/pleb/SKILL.md");
 struct CliError {
     message: String,
     kind: &'static str,
+    hint: Option<&'static str>,
     block_reason: Option<pleb::policy::BlockReason>,
     exit_code: u8,
 }
@@ -48,6 +50,7 @@ impl CliError {
         Self {
             message: message.into(),
             kind: "invalid_input",
+            hint: None,
             block_reason: None,
             exit_code: 1,
         }
@@ -59,6 +62,15 @@ impl CliError {
 
     fn from_fetch(err: FetchError) -> Self {
         Self {
+            hint: match &err {
+                FetchError::HttpError { status: 404, .. } => {
+                    Some("Check the URL or use pleb map on the site root to find available pages.")
+                }
+                FetchError::UnsupportedContentType { .. } => Some(
+                    "Use --stage to save this asset or --raw -o <path> to download the response.",
+                ),
+                _ => None,
+            },
             kind: err.kind(),
             block_reason: err.block_reason(),
             exit_code: err.exit_code().clamp(1, 255) as u8,
@@ -70,6 +82,7 @@ impl CliError {
         Self {
             message: err.to_string(),
             kind,
+            hint: None,
             block_reason: None,
             exit_code: 1,
         }
@@ -105,18 +118,6 @@ struct ExtractOutput<'a> {
     tools: &'a [pleb::extract::WebMcpToolDescriptor],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     ui_gates: &'a [pleb::extract::UiGateDescriptor],
-}
-
-#[derive(Default, Serialize)]
-struct DaemonStatusJson {
-    supported: bool,
-    running: bool,
-    pid: Option<u32>,
-    protocol_version: Option<u32>,
-    build_id: Option<String>,
-    active_requests: usize,
-    cronet_slots: usize,
-    cef_renderers_alive: usize,
 }
 
 #[derive(Serialize)]
@@ -823,9 +824,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--output-dir can only be used with --storage-state",
                 ));
             }
-            if metadata_only && !(json || jsonl) {
+            if metadata_only && !(json || jsonl || opts.resources == ResourcePolicy::Manifest) {
                 return Err(CliError::invalid_input(
-                    "--metadata-only requires --json or --jsonl",
+                    "--metadata-only requires --json, --jsonl or --resources manifest",
                 ));
             }
             if !no_navigate && urls.is_empty() {
@@ -998,6 +999,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 return Ok(ExitCode::SUCCESS);
             }
 
+            let manifest_offset = if metadata_only && !json && !jsonl {
+                std::mem::take(&mut opts.extract.offset)
+            } else {
+                0
+            };
             if !batch_mode {
                 let (display_url, target) = if no_navigate {
                     (
@@ -1012,7 +1018,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     let u = target_urls[0].clone();
                     (u.clone(), fetch::FetchTarget::Navigate(u))
                 };
-                let res = fetch::fetch_target(&ctx, target, &opts)
+                let mut res = fetch::fetch_target(&ctx, target, &opts)
                     .await
                     .map_err(CliError::from_fetch)?;
 
@@ -1052,6 +1058,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         println!("{}", encoded);
                     }
                 } else {
+                    if metadata_only {
+                        (res.content, res.truncated, res.next_offset) = plain_manifest(
+                            &mut res.title,
+                            res.content_type.as_deref(),
+                            &res.resources,
+                            opts.extract.scope,
+                            manifest_offset,
+                            opts.extract.max_bytes,
+                        );
+                        res.content_bytes = res.content.len();
+                    }
                     if !quiet {
                         use std::fmt::Write as _;
                         let mut block = String::new();
@@ -1060,6 +1077,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         }
                         if let Some(warning) = &res.warning {
                             writeln!(block, "Warning: {}", warning).unwrap();
+                        }
+                        if metadata_only {
+                            writeln!(
+                                block,
+                                "Bytes: {} | Truncated: {}",
+                                res.content_bytes, res.truncated
+                            )
+                            .unwrap();
                         }
                         if let Some(next_offset) = res.next_offset {
                             writeln!(block, "Next-Offset: {}", next_offset).unwrap();
@@ -1131,6 +1156,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
             let (format, scope) = (opts.extract.format, opts.extract.scope);
             let source = opts.source;
+            let entry_limit = opts.extract.max_entries;
+            let manifest_limit = opts.extract.max_bytes;
             let batch_opts = BatchFetchOptions {
                 fetch: opts,
                 concurrency,
@@ -1198,7 +1225,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let mut results = fetch::fetch_batch(ctx, target_urls, batch_opts, |_, _| {}).await;
 
             results.sort_by_key(|(idx, _)| *idx);
-            let ordered: Vec<BatchItemResult> = results.into_iter().map(|(_, item)| item).collect();
+            let mut ordered: Vec<BatchItemResult> =
+                results.into_iter().map(|(_, item)| item).collect();
             let exit_code = fetch::batch_exit_code(&ordered);
 
             if json {
@@ -1208,20 +1236,46 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } else {
                 let total = ordered.len();
                 let mut printed_any = false;
-                for (i, item) in ordered.iter().enumerate() {
+                for (i, item) in ordered.iter_mut().enumerate() {
                     match item {
                         BatchItemResult::Success(s) => {
+                            if metadata_only {
+                                let (page, truncated, next) = plain_manifest(
+                                    &mut s.title,
+                                    s.content_type.as_deref(),
+                                    &s.resources,
+                                    scope,
+                                    manifest_offset,
+                                    manifest_limit,
+                                );
+                                s.content_bytes = page.len();
+                                s.content = Some(page);
+                                s.next_offset = next;
+                                s.truncated = truncated;
+                                s.slice_origin = pleb::extract::SliceOrigin {
+                                    start_offset: manifest_offset,
+                                    prefix_bytes: 0,
+                                    source_bytes: s.content_bytes,
+                                };
+                            }
                             if !quiet {
+                                let target = if batch_is_authenticated {
+                                    fetch::sanitize_diagnostic_origin(&s.url)
+                                } else {
+                                    fetch::diagnostic_path(&s.url)
+                                };
                                 if let Some(cue) = markdown_source_cue(source, &s.strategy) {
-                                    eprintln!("{cue}");
+                                    eprintln!("[{target}] {cue}");
+                                }
+                                if s.feed_ends.is_some() {
+                                    if let Some(cue) =
+                                        feed_cue(s.content_bytes, s.truncated, entry_limit)
+                                    {
+                                        eprintln!("[{target}] {cue}");
+                                    }
                                 }
                                 if let Some(ref warning) = s.warning {
-                                    let warn_url = if batch_is_authenticated {
-                                        fetch::sanitize_diagnostic_origin(&s.url)
-                                    } else {
-                                        s.url.clone()
-                                    };
-                                    eprintln!("warning [{}]: {}", warn_url, warning);
+                                    eprintln!("warning [{target}]: {warning}");
                                 }
                             }
                             let cue = pleb::extract::format_ui_gates_cue_with_details(
@@ -1317,8 +1371,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let mut plan = arguments
                 .validate()
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
-            if plan.metadata_only && !json {
-                return Err(CliError::invalid_input("--metadata-only requires --json"));
+            if plan.metadata_only && !(json || plan.resource_manifest) {
+                return Err(CliError::invalid_input(
+                    "--metadata-only requires --json or --resources manifest",
+                ));
             }
             plan.options.max_entries = max_entries.map(|n| n.as_usize());
             let max_input_bytes = max_input_bytes.as_usize();
@@ -1356,8 +1412,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             });
 
             let start = std::time::Instant::now();
-            let extract_opts = &plan.options;
             let metadata_only = plan.metadata_only;
+            let manifest_offset = if metadata_only && !json {
+                std::mem::take(&mut plan.options.offset)
+            } else {
+                0
+            };
+            let extract_opts = &plan.options;
 
             let offline = fetch::extract_offline_bytes(
                 &raw_bytes,
@@ -1373,18 +1434,29 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 fetch::OfflineExtractError::UnsupportedContent(message) => CliError {
                     message,
                     kind: "unsupported_content_type",
+                    hint: None,
                     block_reason: None,
                     exit_code: 5,
                 },
                 fetch::OfflineExtractError::Extract(e) => CliError::runtime("extract_error", e),
             })?;
             let fetch::OfflineExtractResult {
-                document: doc,
+                document: mut doc,
                 content_type,
                 content_outcome,
                 acquired_sha256,
             } = offline;
             let timing_ms = start.elapsed().as_millis() as u64;
+            if metadata_only && !json {
+                (doc.content, doc.truncated, doc.next_offset) = plain_manifest(
+                    &mut doc.title,
+                    Some(&content_type),
+                    &doc.resources,
+                    extract_opts.scope,
+                    manifest_offset,
+                    extract_opts.max_bytes,
+                );
+            }
             let content_bytes = doc.content.len();
 
             if json {
@@ -1456,8 +1528,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     ) {
                         writeln!(block, "{cue}").unwrap();
                     }
+                    if doc.feed_ends.is_some() {
+                        if let Some(cue) =
+                            feed_cue(content_bytes, doc.truncated, extract_opts.max_entries)
+                        {
+                            writeln!(block, "{cue}").unwrap();
+                        }
+                    }
                     if let Some(ref warning) = doc.warning {
                         writeln!(block, "Warning: {warning}").unwrap();
+                    }
+                    if metadata_only {
+                        writeln!(block, "Truncated: {}", doc.truncated).unwrap();
                     }
                     if let Some(next_offset) = doc.next_offset {
                         writeln!(block, "Next-Offset: {next_offset}").unwrap();
@@ -1636,33 +1718,6 @@ fn print_daemon_status(status: &DaemonStatusJson) {
     }
 }
 
-async fn daemon_status_json(state_dir: &std::path::Path) -> DaemonStatusJson {
-    #[cfg(unix)]
-    {
-        match daemon::daemon_ping(state_dir).await {
-            Some(st) => DaemonStatusJson {
-                supported: true,
-                running: true,
-                pid: Some(st.pid),
-                protocol_version: Some(st.protocol_version),
-                build_id: Some(st.build_id),
-                active_requests: st.active_requests,
-                cronet_slots: st.cronet_slots,
-                cef_renderers_alive: st.cef_renderers_alive,
-            },
-            None => DaemonStatusJson {
-                supported: true,
-                ..Default::default()
-            },
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = state_dir;
-        DaemonStatusJson::default()
-    }
-}
-
 const MAX_SECRET_INPUT_BYTES: usize = 4096;
 
 fn validate_secret_input(
@@ -1837,6 +1892,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
                 return Err(CliError {
                     message: "interrupted".to_string(),
                     kind: "interrupted",
+                    hint: None,
                     block_reason: None,
                     exit_code: 130,
                 });
@@ -1860,6 +1916,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         return Err(CliError {
             message: "interrupted".to_string(),
             kind: "interrupted",
+            hint: None,
             block_reason: None,
             exit_code: 130,
         });
@@ -2670,19 +2727,23 @@ fn write_cli_output_file(path: &Path, bytes: &[u8], private_atomic: bool) -> Res
 
 fn emit_cli_error(err: &CliError, json: bool) {
     if json {
-        let mut payload = serde_json::json!({
-            "error": err.message,
-            "kind": err.kind,
-            "exit_code": err.exit_code,
-            "hint": fetch::recovery_hint(err.kind),
-        });
-        if let Some(reason) = err.block_reason {
-            payload["block_reason"] = serde_json::json!(reason);
-        }
-        eprintln!("{}", payload);
+        eprintln!("{}", cli_error_json(err));
     } else {
         eprintln!("{}", plain_cli_error(err));
     }
+}
+
+fn cli_error_json(err: &CliError) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "error": err.message,
+        "kind": err.kind,
+        "exit_code": err.exit_code,
+        "hint": err.hint.unwrap_or_else(|| fetch::recovery_hint(err.kind)),
+    });
+    if let Some(reason) = err.block_reason {
+        payload["block_reason"] = serde_json::json!(reason);
+    }
+    payload
 }
 
 fn plain_cli_error(err: &CliError) -> String {
@@ -2717,6 +2778,59 @@ fn staged_asset_cue(res: &fetch::StagedAssetOutput, authenticated: bool) -> Stri
     )
 }
 
+fn feed_cue(bytes: usize, truncated: bool, max_entries: Option<usize>) -> Option<String> {
+    if !truncated && bytes <= 12 * 1024 {
+        return None;
+    }
+    Some(match max_entries {
+        Some(limit) => format!("Feed: requested up to {limit} entries (--max-entries <N>)"),
+        None => "Feed: pass --max-entries <N> to choose the entry count".into(),
+    })
+}
+
+fn printable(c: char, scope: pleb::extract::ExtractionScope) -> bool {
+    !c.is_control()
+        && (scope == pleb::extract::ExtractionScope::Full
+            || !pleb::extract::is_concealed_unicode(c))
+}
+
+fn terminal_title(value: &str, scope: pleb::extract::ExtractionScope) -> String {
+    value.chars().filter(|&c| printable(c, scope)).collect()
+}
+
+fn plain_manifest(
+    title: &mut Option<String>,
+    mime: Option<&str>,
+    resources: &[pleb::extract::ResourceDescriptor],
+    scope: pleb::extract::ExtractionScope,
+    offset: usize,
+    limit: Option<usize>,
+) -> (String, bool, Option<usize>) {
+    if let Some(title) = title {
+        title.retain(|c| printable(c, scope));
+    }
+    let mut text = format!(
+        "Title: {}\nContent-Type: {}\nResources: {}\n\n{}",
+        title.as_deref().unwrap_or("(untitled)"),
+        terminal_title(mime.unwrap_or("unknown"), scope),
+        resources.len(),
+        pleb::extract::format_resource_manifest_markdown(resources)
+    );
+    text.retain(|c| c == '\n' || printable(c, scope));
+    let start = text.ceil_char_boundary(offset.min(text.len()));
+    let end = text.floor_char_boundary(
+        start
+            .saturating_add(limit.unwrap_or(usize::MAX))
+            .min(text.len()),
+    );
+    let truncated = end < text.len();
+    (
+        text[start..end].to_owned(),
+        truncated,
+        (truncated && end > start).then_some(end),
+    )
+}
+
 fn markdown_source_cue(source: pleb::policy::SourceMode, strategy: &str) -> Option<String> {
     (source == pleb::policy::SourceMode::Auto
         && matches!(strategy, "markdown_mirror" | "markdown_negotiated"))
@@ -2731,6 +2845,13 @@ fn fetch_stderr_cues(
     let mut cues = Vec::new();
     let surface = Surface::CliFetch;
     cues.extend(markdown_source_cue(options.source, &res.strategy));
+    if res.feed_ends.is_some() {
+        cues.extend(feed_cue(
+            res.content_bytes,
+            res.truncated,
+            options.extract.max_entries,
+        ));
+    }
     if !authenticated {
         cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
         cues.extend(pleb::extract::format_provenance_line(
@@ -2780,6 +2901,12 @@ mod tests {
 
     #[test]
     fn only_automatic_markdown_needs_a_literal_source_cue() {
+        let url = "https://example.org/guide?access_token=secret#frag";
+        assert_eq!(fetch::diagnostic_path(url), "https://example.org/guide");
+        assert_eq!(
+            fetch::sanitize_diagnostic_origin(url),
+            "https://example.org"
+        );
         use pleb::policy::SourceMode;
         for strategy in ["markdown_mirror", "markdown_negotiated"] {
             assert!(markdown_source_cue(SourceMode::Auto, strategy)
@@ -2882,6 +3009,7 @@ mod tests {
         ] {
             let mut opts = ExtractOptions {
                 focus: focus.map(String::from),
+                max_entries: Some(3),
                 sections: selectors.into_iter().map(String::from).collect(),
                 ..Default::default()
             };
@@ -2899,7 +3027,9 @@ mod tests {
             assert_eq!(row.next_offset, first.next_offset);
             assert_eq!(row.content.as_deref(), Some(&doc.content[..first.end]));
             opts.max_bytes = Some(first.end);
-            assert_eq!(extract(&opts).next_offset, first.next_offset);
+            let clipped = extract(&opts);
+            assert!(clipped.truncated);
+            assert_eq!(clipped.next_offset, first.next_offset);
             if let Some(offset) = first.next_offset {
                 opts.max_bytes = None;
                 opts.offset = offset;
@@ -2925,6 +3055,46 @@ mod tests {
             value,
             serde_json::json!({"index":511,"omitted":true,"kind":"unsupported_content_type"})
         );
+    }
+
+    #[test]
+    fn remote_recovery_hints_are_specific_and_secret_free() {
+        let url = "https://user:secret@example.com/page?key=secret#frag";
+        let missing = CliError::from_fetch(FetchError::HttpError {
+            status: 404,
+            url: url.into(),
+        });
+        let binary = CliError::from_fetch(FetchError::UnsupportedContentType {
+            url: "https://user:secret@redirect.example.org/file?key=secret#frag".into(),
+            content_type: None,
+            byte_count: 1,
+            reason: fetch::UnsupportedContentReason::BinaryPayload,
+        });
+        assert!(missing.message.contains("https://example.com/page"));
+        assert!(binary.message.contains("https://redirect.example.org/file"));
+        let robots = CliError::from(pleb::evidence::EvidenceError::Fetch(
+            FetchError::RobotsDisallowed {
+                url: url.into(),
+                host: "example.com".into(),
+            },
+        ));
+        for (error, hint) in [
+            (missing, "pleb map"),
+            (binary, "--raw -o"),
+            (robots, "robots.txt"),
+        ] {
+            let json = cli_error_json(&error);
+            assert!(json["hint"].as_str().unwrap().contains(hint));
+            for text in [json.to_string(), plain_cli_error(&error)] {
+                for secret in ["user:", "secret", "?key=", "#frag"] {
+                    assert!(!text.contains(secret), "{text}");
+                }
+            }
+        }
+        assert!(feed_cue(12289, false, None)
+            .unwrap()
+            .contains("--max-entries"));
+        assert!(feed_cue(12288, false, None).is_none());
     }
 
     #[test]

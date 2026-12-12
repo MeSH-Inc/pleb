@@ -122,6 +122,9 @@ pub fn extract_feed(
         }
         format!("feed contains {total} entries; showing first {shown}")
     });
+    // An explicit entry cap is an intentional selection. A byte cut still
+    // warrants a warning, even if the user also supplied an entry cap.
+    let warning = warning.filter(|_| clipped || options.max_entries.is_none());
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
     if !options.outline {
         doc.feed_ends = Some(ends);
@@ -1048,6 +1051,7 @@ mod tests {
                     ..Default::default()
                 };
                 let one = extract_feed(&body, &url, Some(mime), &options).unwrap();
+                assert!(one.truncated && one.warning.is_none());
                 assert_eq!(one.content.matches("Story").count(), 1);
                 options.max_entries = Some(51);
                 let entry = one.content.split("\n\n_Showing ").next().unwrap();

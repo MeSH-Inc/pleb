@@ -954,6 +954,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     assert_eq!(error_result["isError"], true, "{error_result}");
     assert_eq!(responses[3]["result"]["isError"], false);
     let mcp_status = status_result["structuredContent"].clone();
+    assert_eq!(mcp_status["daemon"], status["daemon"]);
     let mcp_error = error_result["structuredContent"].clone();
     check_entry(
         "status",
@@ -973,7 +974,10 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
         "MCP structured status",
         &operations["status"]["outputs"]["mcp_structured"],
         std::slice::from_ref(status_metadata),
-        &[without(status_metadata, "cef_renderer")],
+        &[
+            without(status_metadata, "cef_renderer"),
+            without(status_metadata, "daemon"),
+        ],
     );
     let extracted = &responses[3]["result"]["structuredContent"];
     let mut duplicate_body = extracted.clone();
@@ -1138,7 +1142,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert_eq!(bytes, 9152, "tools/list wire bytes including LF");
+                assert_eq!(bytes, 9153, "tools/list wire bytes including LF");
             }
 
             eprintln!(
@@ -1170,7 +1174,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             tool["annotations"],
             json!({
                 "readOnlyHint": !matches!(name,"fetch"|"evidence"), "idempotentHint": !matches!(name,"fetch"|"evidence"),
-                "destructiveHint": matches!(name,"fetch"|"evidence"), "openWorldHint": !matches!(name,"status"|"extract")
+                "destructiveHint": name == "evidence", "openWorldHint": !matches!(name,"status"|"extract")
             })
         );
         assert_eq!(tool.as_object().unwrap().len(), 4);
@@ -1838,7 +1842,7 @@ fn offline_evidence_outputs_validate_against_their_schema() {
     check_evidence_output(&catalog, "cli_init_json", &initialized);
 
     let path = state.path().join("manual.md");
-    let import = |text| {
+    let import = |text: &str| {
         std::fs::write(&path, text).unwrap();
         cli(&[
             "import",
@@ -1889,7 +1893,78 @@ fn offline_evidence_outputs_validate_against_their_schema() {
         ("cli_list_json", cli(&["list"])),
         ("cli_list_json", cli(&["list", "audit"])),
     ] {
+        if name == "cli_diff_json" {
+            assert_eq!(output["truncated"], false);
+            assert_eq!(output.get("recommended_max_bytes"), Some(&Value::Null));
+            check_entry(
+                name,
+                &catalog["outputs"][name],
+                std::slice::from_ref(&output),
+                &[
+                    without(&output, "truncated"),
+                    without(&output, "recommended_max_bytes"),
+                ],
+            );
+        }
         check_evidence_output(&catalog, name, &output);
+    }
+    let work_left = import(&format!(
+        "# Work\n\n{}middle\n{}",
+        "a\n".repeat(400),
+        "c\n".repeat(400)
+    ));
+    let work_right = import(&format!(
+        "# Work\n\n{}middle\n{}",
+        "b\n".repeat(400),
+        "d\n".repeat(400)
+    ));
+    // One changed unit exceeds the wire cap in both comparison modes.
+    let big_left = import(&format!("# Large\n\n{}\n", "a".repeat(140_000)));
+    let big_right = import(&format!("# Large\n\n{}\n", "b".repeat(140_000)));
+    for passage in [true, false] {
+        let operand = |row: &Value| {
+            if passage {
+                row["citation"].as_str().unwrap().to_owned()
+            } else {
+                format!("audit/{}", row["snapshot_id"].as_str().unwrap())
+            }
+        };
+        let work = cli(&["diff", &operand(&work_left), &operand(&work_right)]);
+        assert_eq!(work["truncated"], true);
+        assert!(work["recommended_max_bytes"].is_null());
+        let unit = if passage {
+            &work
+        } else {
+            &work["changed_units"][0]
+        };
+        assert_eq!(unit["line_diff_skipped"], "edit_work");
+        check_evidence_output(&catalog, "cli_diff_json", &work);
+        let (left, right) = (operand(&big_left), operand(&big_right));
+        let clipped = cli(&["diff", &left, &right, "--max-bytes", "128"]);
+        assert_eq!(clipped["truncated"], true);
+        assert!(clipped["recommended_max_bytes"].as_u64().unwrap() > 128);
+        check_evidence_output(&catalog, "cli_diff_json", &clipped);
+        let responses = mcp_exchange(
+            state.path(),
+            [
+                (0, "initialize", initialize_params("2025-06-18")),
+                (
+                    1,
+                    "tools/call",
+                    json!({"name":"pleb_evidence","arguments":{"action":"diff","left":left,"right":right,"max_bytes":500000}}),
+                ),
+            ],
+        );
+        let wire = &responses[1]["result"]["structuredContent"];
+        assert_eq!(wire["truncated"], true, "{}", responses[1]["error"]);
+        assert_eq!(wire["recommended_max_bytes"], Value::Null);
+        if passage {
+            assert_eq!(wire["line_diff_truncated"], true);
+            assert!(wire["omitted_line_diff_bytes"].as_u64().unwrap() > 0);
+        } else {
+            assert_eq!(wire["omitted_units"], 1);
+        }
+        check_evidence_output(&catalog, "mcp_structured", wire);
     }
     let requests = [
         json!({"action":"outline","collection":"audit","snapshot_id":id,"offset":0,"limit":1}),

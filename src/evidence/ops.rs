@@ -696,6 +696,9 @@ pub(crate) fn read_evidence_citation_with_access(
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SnapshotSummary {
+    pub title: Option<String>,
+    pub unit_count: usize,
+    pub origin_kind: OriginKind,
     pub snapshot_id: SnapshotId,
     pub citation: String,
     pub final_url: Option<String>,
@@ -735,21 +738,37 @@ pub(crate) fn list_evidence_with_access(
         let locked = store.lock_collection_with_access(collection, required_access)?;
         let manifest = locked.manifest();
         let summary = manifest.into();
-        let snapshots = manifest
-            .snapshots
-            .iter()
-            .map(|(id, entry)| {
-                Ok(SnapshotSummary {
-                    citation: document_citation(collection, id),
-                    snapshot_id: SnapshotId::parse(id)?,
-                    final_url: entry.final_url.clone(),
-                    acquired_sha256: entry.acquired_sha256.clone(),
-                    projected_sha256: entry.projected_sha256.clone(),
-                    bytes_on_disk: entry.bytes_on_disk,
-                    captured_at_unix: entry.captured_at_unix,
-                })
-            })
-            .collect::<Result<_, EvidenceError>>()?;
+        let mut snapshots = Vec::with_capacity(manifest.snapshots.len());
+        for (id, entry) in &manifest.snapshots {
+            let snapshot_id = SnapshotId::parse(id)?;
+            let (title, unit_count, origin_kind) = match (entry.unit_count, entry.origin_kind) {
+                (Some(count), Some(origin)) => (entry.title.clone(), count, origin),
+                _ => {
+                    // Only legacy entries need a verified record. Skip damaged
+                    // legacy summaries without losing unrelated handles.
+                    let Ok(record) = locked.read_record(&snapshot_id, entry) else {
+                        continue;
+                    };
+                    (
+                        record.title.as_deref().map(super::store::summary_title),
+                        record.units.len(),
+                        record.origin_kind,
+                    )
+                }
+            };
+            snapshots.push(SnapshotSummary {
+                title,
+                unit_count,
+                origin_kind,
+                citation: document_citation(collection, id),
+                snapshot_id,
+                final_url: entry.final_url.clone(),
+                acquired_sha256: entry.acquired_sha256.clone(),
+                projected_sha256: entry.projected_sha256.clone(),
+                bytes_on_disk: entry.bytes_on_disk,
+                captured_at_unix: entry.captured_at_unix,
+            });
+        }
         Ok(ListOutput::Snapshots { summary, snapshots })
     } else {
         let collections =

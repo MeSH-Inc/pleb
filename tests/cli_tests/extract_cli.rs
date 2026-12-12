@@ -662,3 +662,227 @@ fn standalone_svg_offers_only_supported_extract_flags() {
         assert!(!String::from_utf8_lossy(stream).contains("--raw"));
     }
 }
+
+#[test]
+fn plain_manifest_omits_body_and_raw_rejects_projection() {
+    let dir = TempStateDir::new();
+    let out = run_with_stdin(
+        &[
+            "extract",
+            "--url",
+            "https://example.org",
+            "--metadata-only",
+            "--resources",
+            "manifest",
+        ],
+        TABBED_HTML.as_bytes(),
+        dir.path().to_str().unwrap(),
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("SDK Tabs") && text.contains("diagram.png") && !text.contains("npm install"),
+        "{text}"
+    );
+    let out = pleb(dir.path())
+        .args(["fetch", "--raw", "--max-bytes", "20", "https://example.org"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(message.contains("--raw") && message.contains("--max-bytes"));
+    let out = pleb(dir.path())
+        .args(["search", "--help"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("DuckDuckGo fallback"));
+}
+
+#[test]
+fn plain_manifest_sanitizes_before_paginating() {
+    let dir = TempStateDir::new();
+    let html = TABBED_HTML
+        .replace("SDK Tabs", "SDK\u{202e}\x1b Tabs")
+        .replace("Install", "Inst\u{202e}\x07all")
+        .replace("Arch diagram", "Arch\u{202e}\x1b diagram");
+    for scope in ["clean", "article", "full"] {
+        let run = |extra: &[&str]| {
+            let mut args = vec![
+                "extract",
+                "--url",
+                "https://example.org",
+                "--scope",
+                scope,
+                "--resources",
+                "manifest",
+                "--metadata-only",
+            ];
+            args.extend_from_slice(extra);
+            let out = run_with_stdin(&args, html.as_bytes(), dir.path().to_str().unwrap());
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{stderr}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(!text.contains(['\x1b', '\x07']) && !stderr.contains(['\x1b', '\x07']));
+            assert!(
+                stderr.contains(&format!("Bytes: {} |", text.len())),
+                "{stderr}"
+            );
+            (text, stderr)
+        };
+        let full = run(&[]).0;
+        assert_eq!(full.contains('\u{202e}'), scope == "full", "{full}");
+        assert!(full.contains("diagram.png"));
+        let mut joined = String::new();
+        loop {
+            let (page, stderr) =
+                run(&["--offset", &joined.len().to_string(), "--max-bytes", "128"]);
+            assert!(!page.is_empty() && page.len() <= 128);
+            joined.push_str(&page);
+            assert!(full.starts_with(&joined));
+            if !stderr.contains("Next-Offset:") {
+                break;
+            }
+            assert!(stderr.contains(&format!("Next-Offset: {}", joined.len())));
+        }
+        assert_eq!(joined, full);
+    }
+}
+
+#[test]
+fn feed_limit_is_informational() {
+    let dir = TempStateDir::new();
+    let input = format!(
+        "<rss><channel><item><title>A</title></item>
+        <item><title>{}</title></item><item><title>C</title></item></channel></rss>",
+        "B".repeat(100)
+    );
+    let clipped = run_with_stdin(
+        &[
+            "extract",
+            "--content-type",
+            "application/rss+xml",
+            "--max-entries",
+            "2",
+            "--max-bytes",
+            "48",
+            "--json",
+        ],
+        input.as_bytes(),
+        dir.path().to_str().unwrap(),
+    );
+    assert!(clipped.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&clipped.stdout).unwrap();
+    assert_eq!(result["truncated"], true);
+    assert!(
+        result["warning"]
+            .as_str()
+            .unwrap()
+            .contains("showing first 1"),
+        "{result}"
+    );
+    let out = run_with_stdin(
+        &[
+            "extract",
+            "--content-type",
+            "application/rss+xml",
+            "--max-entries",
+            "1",
+        ],
+        b"<rss><channel><item><title>A</title></item><item><title>B</title></item></channel></rss>",
+        dir.path().to_str().unwrap(),
+    );
+    let cue = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        out.status.success() && cue.contains("--max-entries <N>") && !cue.contains("Warning:"),
+        "{cue}"
+    );
+}
+
+#[test]
+fn offline_auto_reveal_and_manifest_use_static_pricing_page() {
+    use pleb::policy::page_cache::{
+        now_unix_secs, AcceptClass, PageCache, PageCacheKey, PageCacheStoreInput,
+    };
+    use pleb::transport::HttpCacheEvidence;
+    let dir = TempStateDir::new();
+    let cache = PageCache::new(dir.path().to_owned());
+    let page = "https://example.org/pricing";
+    let html = b"<main><h1>Pricing</h1><button role=switch aria-checked=false>Annual pricing</button><p>Starter plan</p><img width=800 height=600 alt='Pricing diagram' src='/plans.png'></main>";
+    let store = |url: &str, strategy: &str, body: &[u8], mime: &str| {
+        let key = PageCacheKey::build(&url.parse().unwrap(), AcceptClass::Html).key_hex();
+        assert!(cache
+            .store(
+                cache.current_generation(),
+                None,
+                &key,
+                &PageCacheStoreInput {
+                    request_url: url.into(),
+                    final_url: url.into(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some(mime.into()),
+                    strategy: strategy.into(),
+                    content_outcome: pleb::fetch::ContentOutcome::Complete,
+                    body
+                },
+                &HttpCacheEvidence {
+                    cache_evidence_complete: true,
+                    anonymous_cache_request: true,
+                    markdown_discovery_checked: true,
+                    cache_control: vec!["public, max-age=300".into()],
+                    ..Default::default()
+                },
+                now_unix_secs()
+            )
+            .unwrap());
+    };
+    store(page, "cronet", html, "text/html");
+    let run = |args: &[&str]| {
+        let out = pleb(dir.path())
+            .args(["fetch", "--no-daemon", "--no-web-bot-auth"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        (String::from_utf8(out.stdout).unwrap(), stderr)
+    };
+    let (text, stderr) = run(&[
+        page,
+        "--source",
+        "literal",
+        "--reveal",
+        "all",
+        "--metadata-only",
+        "--resources",
+        "manifest",
+    ]);
+    assert!(
+        text.contains("plans.png") && !text.contains("Starter plan"),
+        "{text}"
+    );
+    assert!(
+        stderr.contains("Strategy: cronet") && stderr.contains("Cached: true"),
+        "{stderr}"
+    );
+    let urls = [
+        "https://example.org/alpha",
+        "https://example.org/beta?key=secret",
+    ];
+    let strategies = ["markdown_negotiated", "markdown_mirror"];
+    for (url, strategy) in urls.into_iter().zip(strategies) {
+        store(url, strategy, b"# Example\n\nBody", "text/markdown");
+    }
+    let (_, stderr) = run(&urls);
+    assert!(!stderr.contains("secret"), "{stderr}");
+    for (url, strategy) in urls.into_iter().zip(strategies) {
+        let url = url.split('?').next().unwrap();
+        assert!(
+            stderr.contains(&format!("[{url}] Using {strategy}")),
+            "{stderr}"
+        );
+    }
+}

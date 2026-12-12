@@ -253,7 +253,7 @@ pub fn format_ui_gates_cue_with_details(
     let mut modal_count = 0usize;
     let mut canvas_count = 0usize;
     let mut any_capped = false;
-    let mut has_in_dom_disclosure = false;
+
     let mut visible_labels: Vec<String> = Vec::new();
 
     for gate in gates {
@@ -272,22 +272,17 @@ pub fn format_ui_gates_cue_with_details(
                     unmounted_tabs += gate.gated_count.saturating_sub(gate.in_dom_labels.len());
                 }
             },
-            UiGateKind::Disclosure => {
-                if !gate.in_dom_labels.is_empty() {
-                    has_in_dom_disclosure = true;
+            UiGateKind::Disclosure => match gate.presence {
+                UiGatePresence::InDom => in_dom_disclosures += gate.gated_count,
+                UiGatePresence::Unmounted | UiGatePresence::Opaque => {
+                    unmounted_disclosures += gate.gated_count;
                 }
-                match gate.presence {
-                    UiGatePresence::InDom => in_dom_disclosures += gate.gated_count,
-                    UiGatePresence::Unmounted | UiGatePresence::Opaque => {
-                        unmounted_disclosures += gate.gated_count;
-                    }
-                    UiGatePresence::Mixed => {
-                        in_dom_disclosures += gate.in_dom_labels.len();
-                        unmounted_disclosures +=
-                            gate.gated_count.saturating_sub(gate.in_dom_labels.len());
-                    }
+                UiGatePresence::Mixed => {
+                    in_dom_disclosures += gate.in_dom_labels.len();
+                    unmounted_disclosures +=
+                        gate.gated_count.saturating_sub(gate.in_dom_labels.len());
                 }
-            }
+            },
             UiGateKind::Switch => switch_count += gate.gated_count,
             UiGateKind::Pagination => {
                 pagination_count += gate.gated_count;
@@ -297,13 +292,8 @@ pub fn format_ui_gates_cue_with_details(
         }
     }
 
-    let has_non_in_dom = unmounted_tabs
-        + unmounted_disclosures
-        + switch_count
-        + pagination_count
-        + modal_count
-        + canvas_count
-        > 0;
+    let has_unmounted = unmounted_tabs + unmounted_disclosures > 0;
+    let has_opaque = switch_count + pagination_count + modal_count + canvas_count > 0;
     let in_dom_total = in_dom_tabs + in_dom_disclosures;
 
     let mut summary_parts = Vec::new();
@@ -346,43 +336,52 @@ pub fn format_ui_gates_cue_with_details(
         return None;
     }
 
-    let action = if any_capped && !has_non_in_dom {
+    let action = if any_capped && !has_unmounted {
         return Some(format!(
             "UI-Gated: {} additional in-DOM panels omitted by {MAX_EXPANDED_PANELS}-panel cap",
             in_dom_total
         ));
-    } else if !has_non_in_dom && in_dom_rescue != InDomRescue::Unavailable {
-        let reveal = match (in_dom_tabs > 0, has_in_dom_disclosure) {
+    } else if !any_capped
+        && in_dom_total > 0
+        && !has_unmounted
+        && in_dom_rescue != InDomRescue::Unavailable
+    {
+        let reveal = match (in_dom_tabs > 0, in_dom_disclosures > 0) {
             (true, true) => "all",
             (false, true) => "disclosures",
             _ => "tabs",
         };
         in_dom_rescue.action(surface, reveal)
-    } else if has_non_in_dom {
-        Some(match (unmounted_tabs > 0, unmounted_disclosures > 0) {
-            (true, true) => surface.fetch_action("reveal", "all"),
-            (true, false) => surface.fetch_action("reveal", "tabs"),
-            (false, true) => surface.fetch_action("reveal", "disclosures"),
-            (false, false) => match surface {
-                crate::arguments::Surface::CliFetch => {
-                    "escalate to browser or attach via --no-navigate"
+    } else if has_unmounted || has_opaque {
+        Some(
+            match (
+                unmounted_tabs + in_dom_tabs > 0,
+                unmounted_disclosures + in_dom_disclosures > 0,
+            ) {
+                (true, true) => surface.fetch_action("reveal", "all"),
+                (true, false) => surface.fetch_action("reveal", "tabs"),
+                (false, true) => surface.fetch_action("reveal", "disclosures"),
+                (false, false) => match surface {
+                    crate::arguments::Surface::CliFetch => {
+                        "escalate to browser or attach via --no-navigate"
+                    }
+                    crate::arguments::Surface::CliExtract => {
+                        "escalate to browser or attach via pleb fetch --no-navigate"
+                    }
+                    crate::arguments::Surface::McpFetch => {
+                        "escalate to browser or attach via no_navigate=true"
+                    }
+                    crate::arguments::Surface::McpExtract
+                    | crate::arguments::Surface::McpSearch
+                    | crate::arguments::Surface::McpCrawl
+                    | crate::arguments::Surface::McpMap
+                    | crate::arguments::Surface::McpStatus => {
+                        "escalate to browser or attach via pleb_fetch no_navigate=true"
+                    }
                 }
-                crate::arguments::Surface::CliExtract => {
-                    "escalate to browser or attach via pleb fetch --no-navigate"
-                }
-                crate::arguments::Surface::McpFetch => {
-                    "escalate to browser or attach via no_navigate=true"
-                }
-                crate::arguments::Surface::McpExtract
-                | crate::arguments::Surface::McpSearch
-                | crate::arguments::Surface::McpCrawl
-                | crate::arguments::Surface::McpMap
-                | crate::arguments::Surface::McpStatus => {
-                    "escalate to browser or attach via pleb_fetch no_navigate=true"
-                }
-            }
-            .to_string(),
-        })
+                .to_string(),
+            },
+        )
     } else if matches!(
         surface,
         crate::arguments::Surface::McpFetch | crate::arguments::Surface::McpExtract
@@ -623,7 +622,28 @@ pub(crate) fn plan_disclosures_and_gates(
     let mut grouped_tabs: HashMap<TabGroupKey, Vec<TabCandidate>> = HashMap::new();
     for tab in &state.tabs {
         if let TabGroupKey::Parent(pid) = tab.group_key {
-            if state.parent_tab_counts.get(&pid).copied().unwrap_or(0) < 2 {
+            if state.parent_tab_counts.get(&pid).copied().unwrap_or(0) < 2
+                && resolve_tab_panel(
+                    doc,
+                    tab.node_id,
+                    baseline_root_id,
+                    doc_has_landmark,
+                    &state,
+                    &claimed_panels,
+                )
+                .is_none()
+            {
+                // A lone unpaired tab may mount its panel only on activation.
+                unresolved_trigger |= effective_reveal.reveals_tabs()
+                    && tab.aria_selected != Some(true)
+                    && state.nodes.get(&tab.node_id).is_some_and(|meta| {
+                        is_visible_in_landmark_control(
+                            meta,
+                            baseline_root_id,
+                            doc_has_landmark,
+                            &state.nodes,
+                        )
+                    });
                 continue;
             }
         }
@@ -1171,8 +1191,8 @@ pub(crate) fn plan_disclosures_and_gates(
 
 impl DisclosurePlan {
     // Inspect the uncapped plan, including controls beyond the public descriptor limit.
+    // No matching controls means there is nothing for a browser to activate.
     pub(super) fn satisfies(&self, reveal: RevealPolicy, survivors: &HashSet<NodeId>) -> bool {
-        let mut expanded = false;
         if self.unresolved_trigger {
             return false;
         }
@@ -1183,14 +1203,16 @@ impl DisclosurePlan {
                 continue;
             }
             for item in &gate.items {
-                if !matches!(item, PendingGateItem::Expanded { panel_ids, .. } if panel_ids.iter().all(|id| survivors.contains(id)))
-                {
-                    return false;
+                match item {
+                    PendingGateItem::Expanded { panel_ids, .. }
+                        if panel_ids.iter().all(|id| survivors.contains(id)) => {}
+                    // Browser escalation cannot lift the static panel cap.
+                    PendingGateItem::InDom { .. } if gate.capped => {}
+                    _ => return false,
                 }
-                expanded = true;
             }
         }
-        expanded
+        true
     }
 }
 
@@ -2156,6 +2178,25 @@ mod tests {
     use url::Url;
 
     #[test]
+    fn lone_paired_tab_expands_and_missing_panel_escalates() {
+        let html = "<main>
+            <button role=tab aria-controls=rust aria-selected=false>Rust</button>
+            <div role=tabpanel id=rust hidden><p>Install cargo</p></div></main>";
+        let opts = ExtractOptions {
+            reveal: RevealPolicy::Tabs,
+            ..Default::default()
+        };
+        let url = Url::parse("https://example.org").unwrap();
+        let doc = extract_document_parsed(html, None, &url, Some("text/html"), &opts).unwrap();
+        assert!(doc.content.contains("Install cargo"), "{}", doc.content);
+        assert!(crate::extract::ParsedHtml::parse(html).satisfies_reveal(&opts));
+        assert!(
+            !crate::extract::ParsedHtml::parse(&html.replace("id=rust", "id=other"))
+                .satisfies_reveal(&opts)
+        );
+    }
+
+    #[test]
     fn explicit_false_tab_with_duplicate_id_is_unmounted_while_unattributed_tab_is_ignored() {
         let html = r#"
             <html><body><main>
@@ -2183,5 +2224,73 @@ mod tests {
         assert_eq!(gate.presence, UiGatePresence::Mixed);
         assert_eq!(gate.in_dom_labels, vec!["Rust"]);
         assert_eq!(gate.unmounted_labels, vec!["DupTab"]);
+    }
+}
+
+#[test]
+fn switches_do_not_require_browser_reveal_or_hide_panel_actions() {
+    use crate::arguments::Surface;
+    use crate::extract::{ExtractOptions, ParsedHtml};
+    let html = "<main><h1>Pricing</h1><button role=switch aria-checked=false>Annual pricing</button></main>";
+    for reveal in [
+        RevealPolicy::Tabs,
+        RevealPolicy::Disclosures,
+        RevealPolicy::All,
+    ] {
+        let options = ExtractOptions {
+            reveal,
+            ..Default::default()
+        };
+        assert!(ParsedHtml::parse(html).satisfies_reveal(&options));
+        let dynamic = html.replace(
+            "</main>",
+            "<button aria-expanded=false aria-controls=missing>More details</button></main>",
+        );
+        assert_eq!(
+            ParsedHtml::parse(&dynamic).satisfies_reveal(&options),
+            reveal == RevealPolicy::Tabs
+        );
+    }
+    let gate = |kind, presence| UiGateDescriptor {
+        identifier: "g_test".into(),
+        kind,
+        presence,
+        section_heading: None,
+        active_label: None,
+        in_dom_labels: vec![],
+        unmounted_labels: vec![],
+        gated_count: 1,
+        capped: false,
+        untrusted_content: true,
+    };
+    let mut capped = gate(UiGateKind::Tablist, UiGatePresence::InDom);
+    capped.capped = true;
+    let cue = format_ui_gates_cue(
+        &[capped, gate(UiGateKind::Switch, UiGatePresence::Opaque)],
+        InDomRescue::NetworkReveal,
+        Surface::CliFetch,
+    )
+    .unwrap();
+    assert!(
+        cue.contains("32-panel cap") && !cue.contains("--reveal"),
+        "{cue}"
+    );
+    for (kind, action) in [
+        (UiGateKind::Tablist, "tabs"),
+        (UiGateKind::Disclosure, "disclosures"),
+    ] {
+        let cue = format_ui_gates_cue(
+            &[
+                gate(UiGateKind::Switch, UiGatePresence::Opaque),
+                gate(kind, UiGatePresence::InDom),
+            ],
+            InDomRescue::NetworkReveal,
+            Surface::CliFetch,
+        )
+        .unwrap();
+        assert!(
+            cue.contains("switch") && cue.contains(&format!("--reveal {action}")),
+            "{cue}"
+        );
     }
 }
