@@ -18,6 +18,8 @@ pub const MAX_PDF_PAGES: usize = 200;
 pub const MAX_PDF_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_PDF_WORKERS: usize = 2;
+pub const MAX_PDF_WORKER_RSS_BYTES: u64 = 512 * 1024 * 1024;
+pub const PDF_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const MAX_WORKER_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WORKER_META_BYTES: usize = 64 * 1024;
@@ -181,6 +183,7 @@ pub(crate) async fn extract_pdf_for_document(
         options,
         worker_executable,
         PDF_EXTRACT_TIMEOUT,
+        MAX_PDF_WORKER_RSS_BYTES,
         redact_authenticated_misses,
     )
     .await
@@ -192,7 +195,65 @@ pub async fn extract_pdf_supervised_with_timeout(
     worker_executable: Option<&Path>,
     timeout: Duration,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
-    extract_pdf_worker(pdf_bytes, options, worker_executable, timeout, false).await
+    extract_pdf_worker(
+        pdf_bytes,
+        options,
+        worker_executable,
+        timeout,
+        MAX_PDF_WORKER_RSS_BYTES,
+        false,
+    )
+    .await
+}
+
+pub async fn extract_pdf_supervised_with_limits(
+    pdf_bytes: &[u8],
+    options: &ExtractOptions,
+    worker_executable: Option<&Path>,
+    timeout: Duration,
+    max_rss_bytes: u64,
+) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
+    extract_pdf_worker(
+        pdf_bytes,
+        options,
+        worker_executable,
+        timeout,
+        max_rss_bytes,
+        false,
+    )
+    .await
+}
+
+/// Samples resident memory (RSS) in bytes for `pid` on macOS and Linux.
+pub(crate) fn sample_process_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        (ret == size).then_some(info.pti_resident_size)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = u64::try_from(page_size).ok()?;
+        resident_pages.checked_mul(page_size)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 async fn extract_pdf_worker(
@@ -200,6 +261,7 @@ async fn extract_pdf_worker(
     options: &ExtractOptions,
     worker_executable: Option<&Path>,
     timeout: Duration,
+    max_rss_bytes: u64,
     redact_authenticated_misses: bool,
 ) -> std::result::Result<PdfExtractionResult, PdfWorkerError> {
     if pdf_bytes.len() > DEFAULT_PDF_MAX_RESPONSE_BYTES {
@@ -321,12 +383,34 @@ async fn extract_pdf_worker(
             Ok(PdfWorkerResponse { meta, content })
         };
 
+        let child_pid = child.id();
+        let rss_watchdog = async {
+            if max_rss_bytes == 0 {
+                std::future::pending::<()>().await;
+            }
+            let mut ticker = tokio::time::interval(PDF_WATCHDOG_POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Some(pid) = child_pid {
+                    if sample_process_rss_bytes(pid).is_some_and(|rss| rss > max_rss_bytes) {
+                        break;
+                    }
+                }
+            }
+        };
+
         let outcome = tokio::select! {
             biased;
             _ = res_tx.closed() => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 return;
+            }
+            _ = rss_watchdog => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(PdfWorkerError::WorkerFailed)
             }
             res = tokio::time::timeout_at(deadline, async {
                 let resp = run_worker.await?;
@@ -395,7 +479,13 @@ pub fn run_pdf_worker_stdio() -> i32 {
     apply_worker_rlimits();
 
     let resp = match read_worker_request() {
-        Ok((req, pdf_bytes)) => extract_pdf_in_worker(&req, pdf_bytes),
+        Ok((req, pdf_bytes)) => {
+            if apply_worker_post_stdin_sandbox().is_err() {
+                error_response(PdfWorkerError::WorkerFailed)
+            } else {
+                extract_pdf_in_worker(&req, pdf_bytes)
+            }
+        }
         Err(err) => error_response(err),
     };
 
@@ -404,6 +494,206 @@ pub fn run_pdf_worker_stdio() -> i32 {
     } else {
         1
     }
+}
+
+/// Classic BPF instruction matching Linux `struct sock_filter`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeccompFilterInsn {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+/// Builds a classic BPF seccomp filter that verifies `seccomp_data.arch == audit_arch`
+/// (killing the process on mismatch) and rejects every syscall number in `denied_syscalls`
+/// with `EPERM`, while permitting allocator/stdout/exit syscalls across glibc versions.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn build_pdf_worker_seccomp_filter(
+    audit_arch: u32,
+    denied_syscalls: &[u32],
+) -> Vec<SeccompFilterInsn> {
+    assert!(
+        denied_syscalls.len() <= 200,
+        "denied syscall list must fit within classic BPF 8-bit jump offset"
+    );
+    let mut insns = Vec::with_capacity(denied_syscalls.len() + 6);
+    // [0] A = seccomp_data.arch (offset 4)
+    insns.push(SeccompFilterInsn {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    // [1] if A == audit_arch -> [3], else -> [2]
+    insns.push(SeccompFilterInsn {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: audit_arch,
+    });
+    // [2] kill process on unexpected syscall ABI arch
+    insns.push(SeccompFilterInsn {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    // [3] A = seccomp_data.nr (offset 0)
+    insns.push(SeccompFilterInsn {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    });
+    let total = denied_syscalls.len();
+    for (idx, &nr) in denied_syscalls.iter().enumerate() {
+        // Jump over remaining comparisons plus the ALLOW return directly to the final DENY return.
+        let jt = (total - idx) as u8;
+        insns.push(SeccompFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt,
+            jf: 0,
+            k: nr,
+        });
+    }
+    // [4 + total] default ALLOW
+    insns.push(SeccompFilterInsn {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
+    // [5 + total] DENY with EPERM
+    insns.push(SeccompFilterInsn {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    });
+    insns
+}
+
+/// Applies post-stdin syscall restriction inside the PDF worker process.
+/// On Linux x86_64/aarch64, enables `PR_SET_NO_NEW_PRIVS` and installs a `seccomp-BPF`
+/// filter blocking filesystem opens/mutations, network sockets, exec, and process spawning
+/// before untrusted PDF bytes are parsed.
+fn apply_worker_post_stdin_sandbox() -> Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SeccompFilterInsn,
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+        #[cfg(target_arch = "aarch64")]
+        const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
+        // Generic Linux syscalls shared across x86_64 and aarch64 (plus universal 435/437 ABI numbers).
+        let mut denied: Vec<u32> = vec![
+            libc::SYS_openat as u32,
+            437, // openat2
+            libc::SYS_socket as u32,
+            libc::SYS_connect as u32,
+            libc::SYS_bind as u32,
+            libc::SYS_listen as u32,
+            libc::SYS_accept as u32,
+            libc::SYS_accept4 as u32,
+            libc::SYS_sendto as u32,
+            libc::SYS_recvfrom as u32,
+            libc::SYS_sendmsg as u32,
+            libc::SYS_recvmsg as u32,
+            libc::SYS_execve as u32,
+            libc::SYS_execveat as u32,
+            libc::SYS_clone as u32,
+            435, // clone3
+            libc::SYS_ptrace as u32,
+            libc::SYS_mount as u32,
+            libc::SYS_umount2 as u32,
+            libc::SYS_unlinkat as u32,
+            libc::SYS_renameat as u32,
+            libc::SYS_renameat2 as u32,
+            libc::SYS_mkdirat as u32,
+            libc::SYS_symlinkat as u32,
+            libc::SYS_linkat as u32,
+        ];
+        #[cfg(target_arch = "x86_64")]
+        denied.extend_from_slice(&[
+            libc::SYS_open as u32,
+            libc::SYS_creat as u32,
+            libc::SYS_fork as u32,
+            libc::SYS_vfork as u32,
+            libc::SYS_unlink as u32,
+            libc::SYS_rename as u32,
+            libc::SYS_mkdir as u32,
+            libc::SYS_symlink as u32,
+            libc::SYS_link as u32,
+        ]);
+
+        let filter = build_pdf_worker_seccomp_filter(AUDIT_ARCH, &denied);
+        let prog = SockFprog {
+            len: u16::try_from(filter.len()).context("seccomp filter length overflow")?,
+            filter: filter.as_ptr(),
+        };
+
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                bail!(
+                    "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            ) != 0
+            {
+                let err = std::io::Error::last_os_error();
+                // Containers with seccomp disabled at the kernel/runtime layer return EINVAL/ENOSYS.
+                if err.raw_os_error() != Some(libc::ENOSYS)
+                    && err.raw_os_error() != Some(libc::EINVAL)
+                {
+                    bail!("prctl(PR_SET_SECCOMP) failed: {err}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fuzz/regression entry point exercising the in-process PDF parser with strict bounds.
+#[doc(hidden)]
+pub fn fuzz_parse_pdf_bytes(bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let req = PdfWorkerRequestHeader {
+        format: PdfWorkerFormat::Markdown,
+        max_pages: 16,
+        max_text_bytes: 256 * 1024,
+        strip_concealed_unicode: true,
+    };
+    let _ = extract_pdf_in_worker(&req, bytes.to_vec());
 }
 
 fn apply_worker_rlimits() {
@@ -717,5 +1007,69 @@ mod tests {
         assert!(out.contains("#### Intro"));
         assert!(out.contains("# Inside fence"));
         assert!(out.contains("###### Deep"));
+    }
+
+    #[test]
+    fn sample_process_rss_bytes_reports_nonzero_for_current_process() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let rss = sample_process_rss_bytes(std::process::id())
+                .expect("RSS sampling should succeed for current process");
+            assert!(
+                rss > 1024 * 1024,
+                "expected >1 MiB RSS for test runner, got {rss}"
+            );
+        }
+    }
+
+    #[test]
+    fn seccomp_bpf_filter_enforces_arch_and_denylist_verdicts() {
+        fn eval_bpf(prog: &[SeccompFilterInsn], arch: u32, nr: u32) -> u32 {
+            let mut pc = 0usize;
+            let mut acc = 0u32;
+            while pc < prog.len() {
+                let insn = prog[pc];
+                match insn.code {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        acc = match insn.k {
+                            0 => nr,
+                            4 => arch,
+                            other => panic!("unexpected seccomp_data offset {other}"),
+                        };
+                        pc += 1;
+                    }
+                    c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
+                        let jump = if acc == insn.k { insn.jt } else { insn.jf };
+                        pc += 1 + usize::from(jump);
+                    }
+                    c if c == (BPF_RET | BPF_K) => return insn.k,
+                    other => panic!("unexpected BPF opcode 0x{other:x}"),
+                }
+            }
+            panic!("BPF program fell off end without RET");
+        }
+
+        const TEST_ARCH: u32 = 0xc000_003e;
+        let denied = [2u32, 41, 59, 257, 435, 437];
+        let prog = build_pdf_worker_seccomp_filter(TEST_ARCH, &denied);
+
+        // Wrong ABI architecture is killed immediately.
+        assert_eq!(eval_bpf(&prog, 0x4000_0003, 1), SECCOMP_RET_KILL_PROCESS);
+        // Every denied syscall returns EPERM.
+        for nr in denied {
+            assert_eq!(
+                eval_bpf(&prog, TEST_ARCH, nr),
+                SECCOMP_RET_ERRNO_EPERM,
+                "denied syscall {nr} must return EPERM"
+            );
+        }
+        // Allowed runtime syscalls (write=1, mmap=9, brk=12, exit_group=231) pass.
+        for allowed in [1u32, 9, 12, 231] {
+            assert_eq!(
+                eval_bpf(&prog, TEST_ARCH, allowed),
+                SECCOMP_RET_ALLOW,
+                "allowed syscall {allowed} must be permitted"
+            );
+        }
     }
 }

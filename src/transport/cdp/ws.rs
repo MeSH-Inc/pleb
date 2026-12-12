@@ -835,6 +835,28 @@ fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
     }
 }
 
+/// Fuzz/regression entry point exercising WebSocket frame header decoding and masking.
+#[doc(hidden)]
+pub fn fuzz_decode_ws_frame(data: &[u8], is_client: bool) {
+    let ws = WsStream::new(
+        tokio::io::empty(),
+        data.to_vec(),
+        0,
+        is_client,
+        64 * 1024,
+        64 * 1024,
+    );
+    if let Ok(Some(hdr)) = ws.try_parse_frame_header() {
+        if let Some(mask) = hdr.mask {
+            let mut sample = data
+                .get(hdr.header_len..hdr.header_len.saturating_add(256).min(data.len()))
+                .unwrap_or(&[])
+                .to_vec();
+            apply_mask(&mut sample, mask);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

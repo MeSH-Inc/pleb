@@ -394,6 +394,51 @@ async fn pdf_worker_timeout_kills_reaps_child_and_releases_semaphore_slot() {
     assert!(ok.document.content.contains("Fast follow-up"));
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn pdf_worker_rss_watchdog_kills_runaway_child_and_releases_semaphore_slot() {
+    use pleb::extract::pdf::extract_pdf_supervised_with_limits;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = HermeticStateDir::new();
+    let balloon = dir.path().join("fake-rss-balloon-worker.py");
+    std::fs::write(
+        &balloon,
+        "#!/usr/bin/env python3\nimport time\nbuf = bytearray(32 * 1024 * 1024)\nfor i in range(0, len(buf), 4096):\n    buf[i] = 1\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&balloon, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pdf_bytes = build_minimal_text_pdf(&["Post-watchdog follow-up"]);
+    let start = Instant::now();
+    let err = extract_pdf_supervised_with_limits(
+        &pdf_bytes,
+        &ExtractOptions::default(),
+        Some(&balloon),
+        Duration::from_secs(15),
+        8 * 1024 * 1024, // 8 MiB watchdog ceiling
+    )
+    .await
+    .expect_err("runaway 32 MiB child must be terminated by parent RSS watchdog");
+    assert_eq!(err, PdfWorkerError::WorkerFailed);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "RSS watchdog must kill and reap promptly, took {:?}",
+        start.elapsed()
+    );
+
+    // Concurrency slot must be released cleanly after watchdog kill + reap.
+    let ok = extract_pdf_supervised_with_timeout(
+        &pdf_bytes,
+        &ExtractOptions::default(),
+        Some(std::path::Path::new(env!("CARGO_BIN_EXE_pleb"))),
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("real worker should succeed immediately after RSS watchdog kill");
+    assert!(ok.document.content.contains("Post-watchdog follow-up"));
+}
+
 #[tokio::test]
 async fn structured_data_online_offline_and_raw_passthrough() {
     let raw_json = br#"{"status":"ok","items":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"}]}"#;

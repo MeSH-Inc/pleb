@@ -2100,6 +2100,12 @@ fn decode_sitemap_body(body: &[u8], content_type: Option<&str>) -> Option<String
     }
 }
 
+/// Fuzz/regression entry point exercising XML sitemap parsing.
+#[doc(hidden)]
+pub fn fuzz_parse_sitemap(xml: &str) {
+    let _ = parse_sitemap_xml(xml);
+}
+
 // Validate the sitemap envelope and nesting without building a second XML tree.
 fn parse_sitemap_xml(xml: &str) -> Option<ParsedSitemap> {
     let mut rest = xml.trim_start_matches('\u{feff}').trim_end();

@@ -167,6 +167,15 @@ impl RobotsRules {
     }
 }
 
+/// Fuzz/regression entry point exercising RFC 9309 `robots.txt` parsing and wildcard matching.
+#[doc(hidden)]
+pub fn fuzz_parse_robots(body: &str) {
+    let rules = RobotsRules::parse(body, AGENT_NAME);
+    let _ = rules.is_url_allowed("https://fuzz.example/");
+    let _ = rules.is_url_allowed("https://fuzz.example/docs/api/v1/items?page=2");
+    let _ = rules.is_url_allowed("https://fuzz.example/admin/secret.html");
+}
+
 struct CacheEntry {
     rules: Arc<RobotsRules>,
     fetched_at: Instant,

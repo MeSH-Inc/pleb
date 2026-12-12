@@ -2057,6 +2057,18 @@ fn parse_chunk_size(line: &[u8]) -> Result<u64, Http1Error> {
         .map_err(|_| Http1Error::Protocol("overflow in HTTP chunk size".into()))
 }
 
+/// Fuzz/regression entry point exercising HTTP/1.1 head, chunk-size, and Content-Encoding parsing.
+#[doc(hidden)]
+pub fn fuzz_parse_http1_bytes(data: &[u8]) {
+    if let Ok((_, _, headers)) = parse_response_head(data) {
+        let _ = crate::transport::encoding::parse_content_encodings(&headers);
+    }
+    for line in data.split(|&b| b == b'\n').take(32) {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        let _ = parse_chunk_size(trimmed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,8 @@ mod cronet;
 mod cronet_ffi;
 pub(crate) mod encoding;
 pub(crate) mod http1;
+#[doc(hidden)]
+pub use http1::fuzz_parse_http1_bytes;
 pub mod reveal;
 pub mod web_bot_auth;
 

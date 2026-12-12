@@ -1,0 +1,57 @@
+[package]
+name = "pleb-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pleb = { path = ".." }
+url = "2"
+
+[[bin]]
+name = "fuzz_http1_head"
+path = "fuzz_targets/fuzz_http1_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ws_frame"
+path = "fuzz_targets/fuzz_ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_html_extract"
+path = "fuzz_targets/fuzz_html_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_feed_and_sitemap"
+path = "fuzz_targets/fuzz_feed_and_sitemap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_citation_and_cache"
+path = "fuzz_targets/fuzz_citation_and_cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pdf_worker"
+path = "fuzz_targets/fuzz_pdf_worker.rs"
+test = false
+doc = false
+bench = false
