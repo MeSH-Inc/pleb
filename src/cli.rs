@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use crate::arguments::evidence::{
     EvidenceCaptureArguments, EvidenceDeleteArguments, EvidenceDiffArguments,
     EvidenceImportArguments, EvidenceInitArguments, EvidenceListArguments, EvidenceReadArguments,
-    EvidenceSearchArguments,
+    EvidenceSearchArguments, EvidenceVerifyArguments,
 };
 use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
@@ -538,6 +538,8 @@ pub enum EvidenceAction {
     Diff(EvidenceDiffArguments),
     /// List collections or their snapshots
     List(EvidenceListArguments),
+    /// Verify stored manifests, records, projections, and blobs offline
+    Verify(EvidenceVerifyArguments),
     /// Delete a snapshot or collection
     Delete(EvidenceDeleteArguments),
 }

@@ -86,6 +86,7 @@ Commands:
   search   Search the passages in a collection
   diff     Compare citations or align snapshots
   list     List collections or their snapshots
+  verify   Verify stored manifests, records, projections, and blobs offline
   delete   Delete a snapshot or collection
   help     Print this message or the help of the given subcommand(s)
 

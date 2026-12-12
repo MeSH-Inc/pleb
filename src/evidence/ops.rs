@@ -941,3 +941,106 @@ pub(crate) fn outline_with_access(
         units,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct VerifyIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CollectionVerifyReport {
+    pub collection: CollectionName,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    pub snapshots_checked: usize,
+    pub blobs_verified: usize,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphan_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<VerifyIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct VerifyOutput {
+    pub ok: bool,
+    pub collections_checked: usize,
+    pub snapshots_verified: usize,
+    pub blobs_verified: usize,
+    pub collections: Vec<CollectionVerifyReport>,
+}
+
+/// Offline integrity and schema verification scan over one or all evidence collections.
+/// Never creates missing state directories or mutates on-disk archives.
+pub fn verify_evidence(
+    state_dir: &Path,
+    collection: Option<&CollectionName>,
+) -> Result<VerifyOutput, EvidenceError> {
+    let Some(store) = EvidenceStore::open_existing(state_dir)? else {
+        if let Some(name) = collection {
+            return Err(EvidenceError::NotFound(name.to_string()));
+        }
+        return Ok(VerifyOutput {
+            ok: true,
+            collections_checked: 0,
+            snapshots_verified: 0,
+            blobs_verified: 0,
+            collections: Vec::new(),
+        });
+    };
+
+    let names = match collection {
+        Some(name) => vec![name.clone()],
+        None => store.existing_collection_names()?,
+    };
+
+    let mut reports = Vec::with_capacity(names.len());
+    for name in names {
+        match store.lock_collection(&name) {
+            Ok(locked) => reports.push(locked.verify_offline()),
+            Err(EvidenceError::NotFound(_)) if collection.is_some() => {
+                return Err(EvidenceError::NotFound(name.to_string()));
+            }
+            Err(error) => {
+                let schema_version = match &error {
+                    EvidenceError::UnsupportedSchemaVersion { found, .. } => Some(*found),
+                    _ => None,
+                };
+                reports.push(CollectionVerifyReport {
+                    collection: name,
+                    ok: false,
+                    schema_version,
+                    snapshots_checked: 0,
+                    blobs_verified: 0,
+                    total_bytes: 0,
+                    orphan_files: Vec::new(),
+                    issues: vec![VerifyIssue {
+                        snapshot_id: None,
+                        kind: error.kind().into(),
+                        detail: error.to_string(),
+                    }],
+                });
+            }
+        }
+    }
+
+    let ok = reports.iter().all(|r| r.ok);
+    let collections_checked = reports.len();
+    let snapshots_verified = reports
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| r.snapshots_checked)
+        .sum();
+    let blobs_verified = reports.iter().map(|r| r.blobs_verified).sum();
+    Ok(VerifyOutput {
+        ok,
+        collections_checked,
+        snapshots_verified,
+        blobs_verified,
+        collections: reports,
+    })
+}

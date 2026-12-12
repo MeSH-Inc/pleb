@@ -55,6 +55,7 @@
                 "timeout",
                 "transport",
                 "unsupported_content_type",
+                "unsupported_schema_version",
                 "wire_limit"
               ],
               "type": "string"
@@ -158,6 +159,7 @@
                 "timeout",
                 "transport",
                 "unsupported_content_type",
+                "unsupported_schema_version",
                 "wire_limit"
               ],
               "type": "string"
@@ -237,6 +239,7 @@
                 "timeout",
                 "transport",
                 "unsupported_content_type",
+                "unsupported_schema_version",
                 "wire_limit"
               ],
               "type": "string"
@@ -7937,6 +7940,7 @@
                     "timeout",
                     "transport",
                     "unsupported_content_type",
+                    "unsupported_schema_version",
                     "wire_limit"
                   ],
                   "type": "string"
@@ -8720,6 +8724,7 @@
                     "timeout",
                     "transport",
                     "unsupported_content_type",
+                    "unsupported_schema_version",
                     "wire_limit"
                   ],
                   "type": "string"
@@ -9784,6 +9789,7 @@
                     "timeout",
                     "transport",
                     "unsupported_content_type",
+                    "unsupported_schema_version",
                     "wire_limit"
                   ],
                   "type": "string"

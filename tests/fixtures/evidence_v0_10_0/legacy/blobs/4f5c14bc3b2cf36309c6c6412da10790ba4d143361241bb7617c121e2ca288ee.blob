@@ -1,0 +1,7 @@
+# Legacy Evidence
+
+Frozen v0.10.0 archive.
+
+## Guarantees
+
+Citations replay byte-identically across upgrades.

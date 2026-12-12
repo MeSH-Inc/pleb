@@ -3289,3 +3289,221 @@ fn offline_untitled_pre_import_has_no_empty_labels() {
         );
     }
 }
+
+fn copy_fixture_private(src: &Path, dst: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(dst).unwrap();
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_fixture_private(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn offline_extractor_version_is_decoupled_from_package_version() {
+    let version = pleb::evidence::current_extractor_version();
+    assert_eq!(
+        version,
+        format!("pleb-extract-e{}", pleb::evidence::EXTRACTOR_EPOCH)
+    );
+    assert!(
+        !version.contains(env!("CARGO_PKG_VERSION")),
+        "extractor version must not embed CARGO_PKG_VERSION: {version}"
+    );
+}
+
+#[test]
+fn offline_v0_10_0_frozen_fixture_replays_byte_identical_and_verifies() {
+    let fixture_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence_v0_10_0");
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    copy_fixture_private(&fixture_root, &state.join("evidence"));
+
+    // Assert the frozen fixture preserves exact v0.10.0 on-disk schema markers.
+    let manifest_text = fs::read_to_string(state.join("evidence/legacy/manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    let snap_id = manifest["snapshots"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let record_text =
+        fs::read_to_string(state.join(format!("evidence/legacy/snapshots/{snap_id}.json")))
+            .unwrap();
+    let record: Value = serde_json::from_str(&record_text).unwrap();
+    assert!(
+        record.get("schema_version").is_none(),
+        "v0.10.0 snapshot fixture must omit per-record schema_version"
+    );
+    assert_eq!(record["strategy"], "reqwest");
+    assert_eq!(record["extractor_version"], "0.10.0+e2");
+
+    // Replay via list, outline, read --verify-blob, search, and verify.
+    let listed = success(evidence(state, &["list", "legacy"]));
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 1);
+
+    let outline = success(evidence(state, &["outline", &format!("legacy/{snap_id}")]));
+    assert_eq!(outline["unit_count"], 2);
+
+    let citation = format!("cite:legacy/{snap_id}#sec:1");
+    let read = success(evidence(state, &["read", &citation, "--verify-blob"]));
+    assert_eq!(read["integrity"]["record_verified"], true);
+    assert_eq!(read["integrity"]["projection_verified"], true);
+    assert_eq!(read["integrity"]["unit_verified"], true);
+    assert_eq!(read["integrity"]["blob_verified"], true);
+    assert_eq!(read["provenance"]["strategy"], "reqwest");
+    assert_eq!(
+        read["content"],
+        "## Guarantees\n\nCitations replay byte-identically across upgrades.\n"
+    );
+
+    let search = success(evidence(state, &["search", "legacy", "byte-identically"]));
+    assert_eq!(search["match_outcome"], "matched");
+    assert_eq!(search["matches"][0]["citation"], citation);
+
+    let verified = success(evidence(state, &["verify", "legacy"]));
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["collections_checked"], 1);
+    assert_eq!(verified["snapshots_verified"], 1);
+    assert_eq!(verified["blobs_verified"], 1);
+}
+
+#[test]
+fn offline_unsupported_schema_version_distinguished_from_corruption_and_verify_detects_tamper() {
+    use pleb::fetch::sha256_hex;
+
+    let dir = TempStateDir::new();
+    let state = dir.path();
+
+    // Missing state dir: `evidence verify` without collection is read-only and non-creating.
+    let empty_verify = success(evidence(state, &["verify"]));
+    assert_eq!(empty_verify["ok"], true);
+    assert_eq!(empty_verify["collections_checked"], 0);
+    assert!(!state.join("evidence").exists());
+
+    // Create a healthy collection with one snapshot.
+    let input = write_input(
+        state,
+        "policy.md",
+        b"# Policy\n\n## Durability\n\nArchived snapshots survive upgrades.\n",
+    );
+    let imported = success(import_file(state, "audit", &input, &[]));
+    let snap_id = string(&imported, "snapshot_id").to_string();
+    let citation = format!("cite:audit/{snap_id}#doc");
+
+    // 1. Crash-injection orphans: leftover .tmp files and unreferenced snapshot/blob files.
+    fs::write(state.join("evidence/audit/.tmp-manifest"), b"partial").unwrap();
+    fs::write(
+        state.join("evidence/audit/snapshots/ev_deadbeef01234567.json"),
+        b"{}",
+    )
+    .unwrap();
+    let zero_digest = "0".repeat(64);
+    fs::write(
+        state.join(format!("evidence/audit/blobs/{zero_digest}.blob")),
+        b"orphan",
+    )
+    .unwrap();
+    let with_orphans = success(evidence(state, &["verify", "audit"]));
+    assert_eq!(with_orphans["ok"], true);
+    assert_eq!(
+        with_orphans["collections"][0]["orphan_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3,
+        "{with_orphans}"
+    );
+    // Subsequent import triggers orphan collection while preserving committed snapshot.
+    let input2 = write_input(state, "policy2.md", b"# Policy 2\n\nSecond snapshot.\n");
+    let _ = success(import_file(state, "audit", &input2, &[]));
+    let after_gc = success(evidence(state, &["verify", "audit"]));
+    assert_eq!(after_gc["ok"], true);
+    assert!(after_gc["collections"][0].get("orphan_files").is_none());
+
+    // 2. Future snapshot record schema_version (even with unknown fields & updated digest)
+    //    reports `unsupported_schema_version` (exit 8), NOT `integrity_mismatch`.
+    let snap_path = state.join(format!("evidence/audit/snapshots/{snap_id}.json"));
+    let orig_snap = fs::read(&snap_path).unwrap();
+    let manifest_path = state.join("evidence/audit/manifest.json");
+    let orig_manifest = fs::read(&manifest_path).unwrap();
+
+    let future_record = br#"{"schema_version":99,"future_only_field":true}"#;
+    fs::write(&snap_path, future_record).unwrap();
+    let mut manifest_val: Value = serde_json::from_slice(&orig_manifest).unwrap();
+    let old_entry_bytes = manifest_val["snapshots"][&snap_id]["bytes_on_disk"]
+        .as_u64()
+        .unwrap();
+    let proj_bytes = old_entry_bytes - orig_snap.len() as u64;
+    let new_entry_bytes = proj_bytes + future_record.len() as u64;
+    manifest_val["snapshots"][&snap_id]["record_sha256"] = json!(sha256_hex(future_record));
+    manifest_val["snapshots"][&snap_id]["bytes_on_disk"] = json!(new_entry_bytes);
+    manifest_val["total_bytes"] =
+        json!(manifest_val["total_bytes"].as_u64().unwrap() - old_entry_bytes + new_entry_bytes);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest_val).unwrap()).unwrap();
+
+    let read_err = error(
+        evidence(state, &["read", &citation]),
+        8,
+        "unsupported_schema_version",
+    );
+    assert!(string(&read_err, "hint").contains("Upgrade pleb"));
+    let verify_future_snap = evidence(state, &["verify", "audit"]);
+    assert_eq!(verify_future_snap.status.code(), Some(8));
+    let verify_json: Value = serde_json::from_slice(&verify_future_snap.stdout).unwrap();
+    assert_eq!(verify_json["ok"], false);
+    assert_eq!(
+        verify_json["collections"][0]["issues"][0]["kind"],
+        "unsupported_schema_version"
+    );
+
+    // 3. Future manifest schema_version (missing v1 fields) also reports
+    //    `unsupported_schema_version` (exit 8) rather than corruption.
+    fs::write(&snap_path, &orig_snap).unwrap();
+    fs::write(&manifest_path, br#"{"schema_version":99,"v2_only":true}"#).unwrap();
+    error(
+        evidence(state, &["list", "audit"]),
+        8,
+        "unsupported_schema_version",
+    );
+    let verify_future_manifest = evidence(state, &["verify", "audit"]);
+    assert_eq!(verify_future_manifest.status.code(), Some(8));
+    let verify_json: Value = serde_json::from_slice(&verify_future_manifest.stdout).unwrap();
+    assert_eq!(verify_json["ok"], false);
+    assert_eq!(verify_json["collections"][0]["schema_version"], 99);
+    assert_eq!(
+        verify_json["collections"][0]["issues"][0]["kind"],
+        "unsupported_schema_version"
+    );
+
+    // 4. Restoring manifest and tampering with blob bytes reports `integrity_mismatch` (exit 8).
+    fs::write(&manifest_path, &orig_manifest).unwrap();
+    let blob_digest = manifest_val["snapshots"][&snap_id]["acquired_sha256"]
+        .as_str()
+        .unwrap();
+    let blob_path = state.join(format!("evidence/audit/blobs/{blob_digest}.blob"));
+    let mut blob_bytes = fs::read(&blob_path).unwrap();
+    blob_bytes[0] ^= 0xff;
+    fs::write(&blob_path, &blob_bytes).unwrap();
+    let verify_tamper = evidence(state, &["verify", "audit"]);
+    assert_eq!(verify_tamper.status.code(), Some(8));
+    let verify_json: Value = serde_json::from_slice(&verify_tamper.stdout).unwrap();
+    assert_eq!(verify_json["ok"], false);
+    assert_eq!(
+        verify_json["collections"][0]["issues"][0]["kind"],
+        "integrity_mismatch"
+    );
+}

@@ -978,7 +978,7 @@ When `--json` or `--jsonl` is passed, CLI errors are emitted on `stderr` as a si
 
 When an error is a block or challenge, `"block_reason"` is included on `stderr` (and on `BatchItemFailure`): `cloudflare_challenge`, `bot_challenge`, `edge_waf_block`, `origin_forbidden`, `login_wall`, `cookie_wall`, or `rate_limited`.
 
-Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
+Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `unsupported_schema_version`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`. Run `pleb evidence verify [collection]` offline to audit manifest schemas, snapshot records, projections, and blob SHA-256 digests (exit `0` when intact, `8` on integrity or schema failure).
 
 ---
 

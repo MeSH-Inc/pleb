@@ -103,8 +103,35 @@ fn require_access(actual: McpAccess, required: McpAccess) -> Result<(), Evidence
     permitted.then_some(()).ok_or_else(collection_access_denied)
 }
 
+fn default_record_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+#[derive(Deserialize)]
+struct SchemaVersionPeek {
+    schema_version: Option<u32>,
+}
+
+fn peek_schema_version(bytes: &[u8], target: &str) -> Result<(), EvidenceError> {
+    if let Ok(SchemaVersionPeek {
+        schema_version: Some(found),
+    }) = serde_json::from_slice::<SchemaVersionPeek>(bytes)
+    {
+        if found != SCHEMA_VERSION {
+            return Err(EvidenceError::UnsupportedSchemaVersion {
+                target: target.into(),
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotRecord {
+    #[serde(default = "default_record_schema_version")]
+    pub schema_version: u32,
     pub snapshot_id: SnapshotId,
     pub collection: CollectionName,
     pub origin_kind: OriginKind,
@@ -196,6 +223,7 @@ impl<'input> CommitSnapshot<'input> {
             &units,
         ))?;
         Ok(SnapshotRecord {
+            schema_version: SCHEMA_VERSION,
             snapshot_id: SnapshotId::derive(b""),
             collection: name.clone(),
             origin_kind: params.origin_kind,
@@ -787,6 +815,11 @@ impl EvidenceStore {
         self.list_collections_with_access(McpAccess::None)
     }
 
+    pub(super) fn existing_collection_names(&self) -> Result<Vec<CollectionName>, EvidenceError> {
+        let _registry = self.locks.lock_optional(REGISTRY_LOCK, false)?;
+        collection_names(&self.directory)
+    }
+
     pub(super) fn list_collections_with_access(
         &self,
         required: McpAccess,
@@ -991,9 +1024,16 @@ impl LockedCollection {
         lock: Lock,
     ) -> Result<Self, EvidenceError> {
         let bytes = directory.read_required(MANIFEST, MAX_MANIFEST_BYTES)?;
+        peek_schema_version(&bytes, MANIFEST)?;
         let manifest: CollectionManifest = decode_json(&bytes, MANIFEST)?;
+        if manifest.schema_version != SCHEMA_VERSION {
+            return Err(EvidenceError::UnsupportedSchemaVersion {
+                target: MANIFEST.into(),
+                found: manifest.schema_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
         if manifest.collection != *name
-            || manifest.schema_version != SCHEMA_VERSION
             || !(1..=MAX_TOTAL_BYTES).contains(&manifest.max_total_bytes)
             || !(1..=MAX_SNAPSHOTS).contains(&manifest.max_snapshots)
             || manifest.snapshots.len() > manifest.max_snapshots
@@ -1097,7 +1137,15 @@ impl LockedCollection {
         if sha256_hex(&encoded) != entry.record_sha256 {
             return Err(integrity(&record_name));
         }
+        peek_schema_version(&encoded, &record_name)?;
         let record: SnapshotRecord = decode_json(&encoded, &record_name)?;
+        if record.schema_version != SCHEMA_VERSION {
+            return Err(EvidenceError::UnsupportedSchemaVersion {
+                target: record_name,
+                found: record.schema_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
         if record.snapshot_id != *snapshot_id
             || record.collection != self.manifest.collection
             || record.acquired_sha256 != entry.acquired_sha256
@@ -1189,6 +1237,155 @@ impl LockedCollection {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub(super) fn list_orphan_files(&self) -> Result<Vec<String>, EvidenceError> {
+        let mut orphans = Vec::new();
+        for name in self.directory.names()? {
+            if name.starts_with(".tmp-") {
+                orphans.push(name);
+            }
+        }
+        for name in self.snapshots.names()? {
+            let is_orphan = name.starts_with(".tmp-")
+                || [".json", ".md"].into_iter().any(|suffix| {
+                    name.strip_suffix(suffix).is_some_and(|id| {
+                        SnapshotId::parse(id).is_ok() && !self.manifest.snapshots.contains_key(id)
+                    })
+                });
+            if is_orphan {
+                orphans.push(format!("snapshots/{name}"));
+            }
+        }
+        let live_blobs: std::collections::HashSet<&str> = self
+            .manifest
+            .snapshots
+            .values()
+            .map(|entry| entry.acquired_sha256.as_str())
+            .collect();
+        for name in self.blobs.names()? {
+            let is_orphan = name.starts_with(".tmp-")
+                || name
+                    .strip_suffix(".blob")
+                    .is_some_and(|digest| valid_digest(digest) && !live_blobs.contains(digest));
+            if is_orphan {
+                orphans.push(format!("blobs/{name}"));
+            }
+        }
+        orphans.sort();
+        Ok(orphans)
+    }
+
+    pub(super) fn verify_offline(&self) -> super::ops::CollectionVerifyReport {
+        use super::ops::{CollectionVerifyReport, VerifyIssue};
+
+        let mut issues = Vec::new();
+        let mut blob_sizes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut computed_total_bytes = 0u64;
+        let mut snapshots_checked = 0usize;
+        let mut blobs_verified = 0usize;
+
+        for (id, entry) in &self.manifest.snapshots {
+            snapshots_checked += 1;
+            let snapshot_id = match SnapshotId::parse(id) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    issues.push(VerifyIssue {
+                        snapshot_id: Some(id.clone()),
+                        kind: "integrity_mismatch".into(),
+                        detail: format!("invalid snapshot id in manifest: {id}"),
+                    });
+                    continue;
+                }
+            };
+            let record = match self.read_record_and_projection(&snapshot_id, entry) {
+                Ok((record, _)) => record,
+                Err(error) => {
+                    issues.push(VerifyIssue {
+                        snapshot_id: Some(id.clone()),
+                        kind: error.kind().into(),
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            computed_total_bytes = computed_total_bytes.saturating_add(entry.bytes_on_disk);
+            match blob_sizes.entry(record.acquired_sha256.clone()) {
+                std::collections::btree_map::Entry::Occupied(existing) => {
+                    if *existing.get() != record.source_bytes {
+                        issues.push(VerifyIssue {
+                            snapshot_id: Some(id.clone()),
+                            kind: "integrity_mismatch".into(),
+                            detail: format!(
+                                "blob size conflict for {}",
+                                blob_filename(existing.key())
+                            ),
+                        });
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    match self.verify_blob(&record.acquired_sha256, record.source_bytes) {
+                        Ok(()) => {
+                            blobs_verified += 1;
+                            computed_total_bytes =
+                                computed_total_bytes.saturating_add(record.source_bytes);
+                            slot.insert(record.source_bytes);
+                        }
+                        Err(error) => {
+                            issues.push(VerifyIssue {
+                                snapshot_id: Some(id.clone()),
+                                kind: error.kind().into(),
+                                detail: error.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if issues.is_empty() && computed_total_bytes != self.manifest.total_bytes {
+            issues.push(VerifyIssue {
+                snapshot_id: None,
+                kind: "integrity_mismatch".into(),
+                detail: format!(
+                    "manifest total_bytes {} does not match verified bytes {}",
+                    self.manifest.total_bytes, computed_total_bytes
+                ),
+            });
+        }
+        if computed_total_bytes > self.manifest.max_total_bytes {
+            issues.push(VerifyIssue {
+                snapshot_id: None,
+                kind: "integrity_mismatch".into(),
+                detail: format!(
+                    "verified bytes {} exceed collection budget {}",
+                    computed_total_bytes, self.manifest.max_total_bytes
+                ),
+            });
+        }
+
+        let orphan_files = match self.list_orphan_files() {
+            Ok(files) => files,
+            Err(error) => {
+                issues.push(VerifyIssue {
+                    snapshot_id: None,
+                    kind: error.kind().into(),
+                    detail: error.to_string(),
+                });
+                Vec::new()
+            }
+        };
+
+        CollectionVerifyReport {
+            collection: self.manifest.collection.clone(),
+            ok: issues.is_empty(),
+            schema_version: Some(self.manifest.schema_version),
+            snapshots_checked,
+            blobs_verified,
+            total_bytes: self.manifest.total_bytes,
+            orphan_files,
+            issues,
+        }
     }
 
     fn verify_membership(&self) -> Result<VerifiedMembership, EvidenceError> {

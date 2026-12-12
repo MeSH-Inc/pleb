@@ -1650,7 +1650,7 @@ fn option_enums_spell_variants_identically_everywhere() {
     let cli_actions: Vec<_> = cli_evidence
         .get_subcommands()
         .map(|command| json!(command.get_name()))
-        .filter(|action| action != "init" && action != "import")
+        .filter(|action| action != "init" && action != "import" && action != "verify")
         .collect();
     let catalog = schema_catalog();
     assert_eq!(

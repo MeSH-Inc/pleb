@@ -6,7 +6,8 @@ use pleb::context::{RuntimeConfig, RuntimeContext};
 use pleb::evidence::diff::{diff_evidence, DiffDetails, DiffOutput};
 use pleb::evidence::ops::{
     capture_public_snapshot, delete_evidence, import_local_snapshot, init_collection,
-    list_evidence, read_evidence_citation, CaptureOutput, CollectionSummary, ListOutput,
+    list_evidence, read_evidence_citation, verify_evidence, CaptureOutput, CollectionSummary,
+    ListOutput,
 };
 use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
 use pleb::evidence::{EvidenceError, McpAccess};
@@ -45,6 +46,7 @@ impl From<EvidenceError> for CliError {
             hint: match error {
                 EvidenceError::InvalidCitation(_) => Some("Use cite:<collection>/<snapshot_id>#<locator>[@start..end] (e.g. #doc or #sec:0). Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to copy a valid handle."),
                 EvidenceError::NotFound(_) => Some("Run pleb evidence list <collection> then pleb evidence outline <collection>/<snapshot_id> to find valid locators."),
+                EvidenceError::UnsupportedSchemaVersion { .. } => Some("Upgrade pleb to read evidence written by a newer schema version."),
                 _ => None,
             },
             kind: error.kind(),
@@ -206,6 +208,39 @@ pub fn try_run_sync(
             })?;
             Ok(ExitCode::SUCCESS)
         })(),
+        EvidenceAction::Verify(args) => (|| {
+            let result = verify_evidence(state_dir, args.collection.as_ref())?;
+            emit(json, &result, |result| {
+                if result.collections.is_empty() {
+                    println!("No evidence collections to verify.");
+                    return;
+                }
+                for report in &result.collections {
+                    let status = if report.ok { "OK" } else { "FAILED" };
+                    println!(
+                        "{status} `{}` · {} snapshots · {} blobs · {} bytes{}",
+                        report.collection,
+                        report.snapshots_checked,
+                        report.blobs_verified,
+                        report.total_bytes,
+                        if report.orphan_files.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {} orphan file(s)", report.orphan_files.len())
+                        }
+                    );
+                    for issue in &report.issues {
+                        let target = issue.snapshot_id.as_deref().unwrap_or("manifest");
+                        println!("  - [{target}] {}: {}", issue.kind, issue.detail);
+                    }
+                }
+            })?;
+            Ok(if result.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(8)
+            })
+        })(),
         EvidenceAction::Delete(args) => (|| {
             let (collection, target) = args.into_target()?;
             let result = delete_evidence(state_dir, &collection, target)?;
@@ -298,6 +333,7 @@ pub async fn run(
         | EvidenceAction::Search(_)
         | EvidenceAction::Outline(_)
         | EvidenceAction::List(_)
+        | EvidenceAction::Verify(_)
         | EvidenceAction::Delete(_) => unreachable!("sync evidence actions handled above"),
     }
     Ok(ExitCode::SUCCESS)

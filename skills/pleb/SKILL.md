@@ -159,6 +159,7 @@ pleb evidence search audit 'example domain'
 pleb evidence diff 'cite:audit/ev_0123456789abcdef#doc' 'cite:audit/ev_fedcba9876543210#doc'
 pleb evidence outline audit/ev_0123456789abcdef --limit 10 --json
 pleb evidence list audit
+pleb evidence verify audit
 pleb evidence delete audit ev_0123456789abcdef
 ```
 
@@ -184,7 +185,7 @@ Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `r
 
 Run `pleb schema [operation]` offline to get standalone Draft 2020-12 schemas for MCP inputs, CLI JSON and JSONL outputs, and typed errors. Omit the operation for the full catalog.
 
-Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
+Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `unsupported_schema_version`, `invalid_citation`, `not_found`, `incomplete_document`, `evidence_access_denied`, and `evidence_error`.
 
 | Code | Meaning |
 | :--- | :--- |

@@ -25,7 +25,7 @@ use crate::fetch::FetchError;
 pub const EXTRACTOR_EPOCH: u32 = 2;
 
 pub fn current_extractor_version() -> String {
-    format!("{}+e{EXTRACTOR_EPOCH}", env!("CARGO_PKG_VERSION"))
+    format!("pleb-extract-e{EXTRACTOR_EPOCH}")
 }
 
 #[derive(
@@ -109,6 +109,12 @@ pub enum EvidenceError {
     BudgetExceeded(String),
     #[error("evidence integrity mismatch: {0}")]
     IntegrityMismatch(String),
+    #[error("unsupported evidence schema version {found} in {target} (supported: {supported})")]
+    UnsupportedSchemaVersion {
+        target: String,
+        found: u32,
+        supported: u32,
+    },
     #[error("evidence not found: {0}")]
     NotFound(String),
     #[error("incomplete document: {0}")]
@@ -127,6 +133,7 @@ impl EvidenceError {
         Self::InvalidCitation(_) => "invalid_citation",
         Self::BudgetExceeded(_) => "budget_exceeded",
         Self::IntegrityMismatch(_) => "integrity_mismatch",
+        Self::UnsupportedSchemaVersion { .. } => "unsupported_schema_version",
         Self::NotFound(_) => "not_found",
         Self::IncompleteDocument(_) => "incomplete_document",
         Self::AccessDenied(_) => "evidence_access_denied",
@@ -138,7 +145,9 @@ impl EvidenceError {
         match self {
             Self::Fetch(error) => error.exit_code(),
             Self::InvalidInput(_) | Self::InvalidCitation(_) => 6,
-            Self::IntegrityMismatch(_) | Self::BudgetExceeded(_) => 8,
+            Self::IntegrityMismatch(_)
+            | Self::UnsupportedSchemaVersion { .. }
+            | Self::BudgetExceeded(_) => 8,
             Self::NotFound(_)
             | Self::IncompleteDocument(_)
             | Self::AccessDenied(_)

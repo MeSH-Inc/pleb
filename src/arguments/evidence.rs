@@ -172,6 +172,12 @@ pub struct EvidenceListArguments {
 }
 
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EvidenceVerifyArguments {
+    /// Collection to verify (omit to verify all collections offline).
+    pub collection: Option<CollectionName>,
+}
+
+#[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EvidenceDeleteArguments {
     pub collection: CollectionName,
     #[arg(required_unless_present = "all", conflicts_with = "all")]
