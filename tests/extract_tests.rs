@@ -6852,7 +6852,8 @@ fn e2_unknown_icons() {
         text.contains("Check availability")
             && !text.contains(['✓', '—'])
             && text.matches("free=[icon]").count() == 2
-            && text.matches("free=[unknown]").count() == 2,
+            && text.matches("free=[unknown]").count() == 1
+            && text.contains("Row4: pro=Unlimited"),
         "{text}"
     );
 }
@@ -6988,4 +6989,197 @@ fn e2_deep_widgets() {
     .unwrap();
     assert!(doc.content.contains("Preserved"));
     assert_eq!(doc.resources.len(), 1);
+}
+
+#[test]
+fn directory_and_chrome_do_not_displace_content() {
+    let links =
+        "<ul><li><a href='/a'>Noise</a><li><a href='/b'>More</a><li><a href='/c'>Other</a></ul>";
+    let body = format!("<main><div id=side-menu>{links}</div><p>{}</p><h3>Links</h3><ul class=sidebar><li><a href='/d'>Sidebar</a><li><a href='/e'>Info</a><li><a href='/f'>Menu</a></ul><div class=link-farm>{links}</div><nav>{links}</nav></main>","a".repeat(256));
+    let md = e2_clean(&body);
+    assert!(
+        !md.contains("Noise") && !md.contains("Sidebar") && md.contains(&"a".repeat(256)),
+        "{md}"
+    );
+    let numbers = "<code><span>901</span><span>902</span><span>903</span></code>";
+    for html in [
+        format!("<pre class=line-numbers>{numbers}</pre><p>No adjacent source</p>"),
+        format!("<table><tr><th>Values</th></tr><tr><td><pre class=line-numbers>{numbers}</pre><pre>Data</pre></td></tr></table>"),
+        format!("<pre class=line-numbers>{}</pre><pre>Data</pre>",numbers.replace("902","909")),
+    ] {
+        assert!(e2_clean(&html).contains("901"),"{html}");
+    }
+}
+
+#[test]
+fn responsive_tables_keep_unique_data_and_flex_preserves_punctuation() {
+    let wide =
+        "<table class='hidden md:table'><tr><th>Name</th></tr><tr><td>Original</td></tr></table>";
+    let mobile = wide.replace("hidden md:table", "md:hidden");
+    let both = format!("{wide}{mobile}");
+    assert_eq!(e2_clean(&both).matches("Original").count(), 1);
+    for changed in [
+        mobile.replace("Original", "Unique"),
+        mobile.replace("Original", "<a href='/extra'>Original</a>"),
+        mobile.replace("md:hidden", "other"),
+    ] {
+        let md = e2_clean(&format!("{wide}{changed}"));
+        assert_eq!(md.matches("Name").count(), 2, "{md}");
+    }
+    let md=e2_clean("<main><div class=inline-flex>First</div><div class=inline-flex>Second</div><span class=inline-flex>,</span> (<a href='/a'>1</a><a href='/b'>2</a>)</main>");
+    assert!(md.contains("First Second,") && md.contains(")[2]("), "{md}");
+}
+
+#[test]
+fn f2_gutter_requires_individual_matching_line_targets() {
+    for code in [
+        "<a href='/one'>1</a><a href='/two'>2</a><a href='/three'>3</a>",
+        "<a href='/one'>1</a>\n<a href='/two'>2</a>\n<a href='/three'>3</a>",
+        "<span class=num>1\n2\n3</span>",
+        "<span id=1>1\n2\n3</span>",
+        "<a href='#1'>1</a><a href='#3'>2</a><a href='#3'>3</a>",
+    ] {
+        let md = e2_clean(&format!(
+            "<pre class=line-numbers><code>{code}</code></pre><pre>Data</pre>"
+        ));
+        assert!(md.contains('2') && md.contains("Data"), "{md}");
+    }
+    for code in [
+        "<span id=L1>1</span><span id=L2>2</span><span id=L3>3</span>",
+        "<a href='#L1'>1</a><a href='#L2'>2</a><a href='#L3'>3</a>",
+    ] {
+        let md = e2_clean(&format!(
+            "<pre class=line-numbers><code>{code}</code></pre><pre>Data</pre>"
+        ));
+        assert!(!md.contains('2') && md.contains("Data"), "{md}");
+    }
+}
+
+#[test]
+fn f2_directory_ignores_discarded_links_but_yields_to_prose() {
+    let menu="<div id=side-menu><h3>Files</h3><ul><li><a href=a>Cargo.toml</a><li><a href=b>README.md</a><li><a href=c>LICENSE</a></ul></div>";
+    let links = format!("<a href=x>{}</a>", "Noise".repeat(19)).repeat(3);
+    for tag in ["aside", "nav", "footer", "header"] {
+        let bare = menu.replace("<h3>Files</h3>", "");
+        let md = e2_clean(&format!("{bare}<{tag}>{links}</{tag}>"));
+        assert!(
+            md.contains("Cargo.toml") && !md.contains("Noise"),
+            "{tag} {md}"
+        );
+    }
+    let md = e2_clean(&format!(
+        "<main>{menu}<p>{}</p></main>",
+        "Article ".repeat(40)
+    ));
+    assert!(!md.contains("Cargo.toml") && md.contains("Article"), "{md}");
+}
+
+#[test]
+fn f2_heading_and_columns_do_not_protect_chrome() {
+    for (tag, class) in [
+        ("ul", "related-articles"),
+        ("ul", "pagination"),
+        ("ul", "tag-cloud"),
+        ("ol", "breadcrumb"),
+        ("ul", "article-sidebar-links"),
+    ] {
+        for wrapper in ["", "columns"] {
+            let list=format!("<{tag} class='{class}'><li><a href=a>Noise</a><li><a href=b>Older</a><li><a href=c>Next</a></{tag}>");
+            let list = if wrapper.is_empty() {
+                list
+            } else {
+                format!("<div class=columns>{list}</div>")
+            };
+            let md = e2_clean(&format!("<div id=main><h3>Resources</h3>{list}</div>"));
+            assert!(!md.contains("Noise"), "{class} {md}");
+        }
+    }
+}
+
+#[test]
+fn f2_radio_frequency_needs_billing_context() {
+    for controls in ["<div role=radiogroup aria-label='Delivery frequency'><button role=radio aria-checked=true>Daily</button><button role=radio>Monthly</button></div>", "<button role=radio>Yearly</button>"] {
+        let doc=extract_document(&format!("<main>{controls}</main>"),&Url::parse("https://example.org").unwrap(), Some("text/html"),&Default::default()).unwrap();
+        assert!(doc.ui_gates.is_empty(),"{:?}",doc.ui_gates);
+    }
+}
+
+#[test]
+fn f2_nested_radios_have_one_label_walk() {
+    let body = format!(
+        "<main><div role=radiogroup aria-label=Billing>{}Monthly{}</div></main>",
+        "<div role=radio>".repeat(1600),
+        "</div>".repeat(1600)
+    );
+    let doc = extract_document(
+        &body,
+        &Url::parse("https://example.org").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(doc.ui_gates.len(), 1);
+    assert_eq!(doc.ui_gates[0].unmounted_labels, ["Monthly"]);
+}
+
+#[test]
+fn f2_responsive_tables_keep_distinct_semantics() {
+    let wide =
+        "<table class='hidden md:table'><tr><th>Name</th></tr><tr><td>Same</td></tr></table>";
+    let mobile = wide.replace("hidden md:table", "md:hidden");
+    for attr in ["aria-label", "aria-labelledby", "summary"] {
+        let md = e2_clean(&format!(
+            "{}{}",
+            wide.replace("<table", &format!("<table {attr}=Basic")),
+            mobile.replace("<table", &format!("<table {attr}=Enterprise"))
+        ));
+        assert_eq!(md.matches("Same").count(), 2, "{attr} {md}");
+    }
+    for other in [
+        mobile.replace("<th>", "<th scope=row>"),
+        mobile.replace("<td>", "<td role=rowheader>"),
+        mobile.replace("<td>", "<th>").replace("</td>", "</th>"),
+        mobile.replace("<tr>", "<caption>Enterprise</caption><tr>"),
+        format!("<h3>Enterprise</h3>{mobile}"),
+    ] {
+        let md = e2_clean(&format!("<h3>Basic</h3>{wide}{other}"));
+        assert_eq!(md.matches("Same").count(), 2, "{md}");
+    }
+}
+
+#[test]
+fn f2_inline_flex_boundaries() {
+    for (middle, expected) in [
+        ("<!--gap-->Second", "First Second Third"),
+        ("<strong>Second</strong>", "First **Second** Third"),
+        ("−$10", "First −$10 Third"),
+    ] {
+        let md=e2_clean(&format!("<main><span class=inline-flex>First</span><!--gap--><span class=inline-flex>{middle}</span><span class=inline-flex>Third</span><span class=inline-flex>,</span></main>"));
+        assert_eq!(md, format!("{expected},"));
+    }
+    assert_eq!(e2_clean("<div class='flex justify-between'><span>Compute Credits</span><span>−<!-- -->$10</span></div>"),"Compute Credits −$10");
+}
+
+#[test]
+fn f2_diagram_dimensions_and_filename_stems() {
+    for (name, style, expected) in [
+        ("diagram.png", "width:1px!important;height:1px!important", 0),
+        ("diagram.png", "width:100%;width:12px!important", 0),
+        ("diagram.png", "width:12px !IMPORTANT;width:100%", 0),
+        ("dot.gif", "", 0),
+        ("pixel.gif", "", 0),
+        ("spacer.gif", "", 0),
+        ("dot-product-diagram.png", "", 1),
+        ("pixel-density-diagram.png", "", 1),
+    ] {
+        let html=format!("<article><figure><img src='{name}' width=800 height=400 style='{style}'><figcaption>Vector product diagram</figcaption></figure></article>");
+        let doc = extract_document(
+            &html,
+            &Url::parse("https://example.org").unwrap(),
+            Some("text/html"),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(doc.resources.len(), expected, "{name} {style}");
+    }
 }

@@ -434,8 +434,16 @@ pub(super) fn markdown_draft(
     link_base: &url::Url,
     options: &ExtractOptions,
 ) -> Result<extract::ExtractedDocumentDraft, FetchError> {
+    let decoded = extract::decode_text_bytes(bytes, content_type);
+    let body = if options.scope == extract::ExtractionScope::Full
+        || options.format == extract::OutputFormat::Html
+    {
+        &decoded
+    } else {
+        extract::native_markdown::strip_schema_footer(&decoded)
+    };
     Ok(extract::extract_document_core(
-        &extract::decode_text_bytes(bytes, content_type),
+        body,
         None,
         page_url,
         link_base,
@@ -469,13 +477,14 @@ pub(super) fn raw_forge_draft(
         ProjectionRecipe::RawForgeMarkdown {
             raw_url,
             logical_url,
-        } => markdown_draft(
-            bytes,
-            content_type,
+        } => Ok(extract::extract_document_core(
+            &extract::decode_text_bytes(bytes, content_type),
+            None,
             &super::parse_http_url(raw_url)?,
             &super::parse_http_url(logical_url)?,
+            Some("text/markdown"),
             options,
-        ),
+        )?),
         ProjectionRecipe::StructuredData {
             content_type: mime,
             base_url: Some(url),
@@ -594,6 +603,10 @@ Use `<script type="application/ld+json">inline</script>`.
 
 <script
  type="application/ld+json">{"name":"metadata"}</script>
+
+```json
+{"@context":"https://schema.org","@type":"WebPage","name":"footer metadata"}
+```
 "#;
         let options = CanonicalExtractOptions::canonical().to_extract_options();
         for strategy in ["markdown_negotiated", "markdown_mirror"] {
@@ -608,6 +621,19 @@ Use `<script type="application/ld+json">inline</script>`.
             );
             assert!(!doc.content.contains("metadata"), "{}", doc.content);
         }
+        let mut full = options.clone();
+        full.scope = extract::ExtractionScope::Full;
+        let draft = markdown_draft(body, None, &url, &url, &full).unwrap();
+        assert!(draft.document.content.contains("footer metadata"));
+        let forge = ProjectionRecipe::RawForgeMarkdown {
+            raw_url: url.to_string(),
+            logical_url: url.to_string(),
+        };
+        let doc = project_representation_offline(None, body, &forge, None, &options)
+            .await
+            .unwrap()
+            .document;
+        assert!(doc.content.contains("footer metadata"));
     }
 
     #[test]

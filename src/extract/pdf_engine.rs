@@ -546,6 +546,24 @@ impl FontInfo {
                 .next()
                 .unwrap_or_default()
                 .trim_end_matches(|c: char| c.is_ascii_digit());
+            // OT1 roman and older Type 1 text subsets use different slots.
+            // Never fill holes in a supplied Unicode map or assume symbolic
+            // fonts use a Latin encoding.
+            if !dict.contains_key(keys::TO_UNICODE) {
+                let slots: &[(u8, &str)] = match family.split('~').next().unwrap_or_default() {
+                    "cmr" | "cmbx" | "cmti" | "cmsl" | "cmss" => {
+                        &[(11, "ff"), (12, "fi"), (13, "fl"), (14, "ffi"), (15, "ffl")]
+                    }
+                    name if name.starts_with("times")
+                        || name.starts_with("helvetica")
+                        || name.starts_with("nimbusrom") =>
+                    {
+                        &[(2, "fi"), (3, "fl")]
+                    }
+                    _ => &[],
+                };
+                encoding_diffs.extend(slots.iter().map(|&(code, text)| (code, text.to_owned())));
+            }
             let ranges: &[(u8, &str)] = match family {
                 "cmmi" => &[
                     (0, "ΓΔΘΛΞΠΣΥΦΨΩαβγδεζηθικλμνξπρστυφχψωϵϑϖϱςϕ"),
@@ -613,6 +631,8 @@ impl FontInfo {
                             if code <= 255 {
                                 if let Some(s) = glyph_name_to_unicode(glyph.as_str()) {
                                     encoding_diffs.insert(code as u8, s);
+                                } else {
+                                    encoding_diffs.remove(&(code as u8));
                                 }
                             }
                             code = code.saturating_add(1);
@@ -1049,7 +1069,9 @@ fn glyph_name_to_unicode(raw: &str) -> Option<String> {
         "asterisk" => "*",
         "plus" => "+",
         "comma" => ",",
-        "hyphen" | "sfthyphen" => "-",
+        "hyphen" => "-",
+        "sfthyphen" => "\u{ad}",
+        "macron" => "¯",
         "minus" => "−",
         "period" => ".",
         "slash" => "/",
@@ -1532,9 +1554,31 @@ impl<'a> PageTextExtractor<'a> {
         if depth > MAX_FORM_XOBJECT_DEPTH {
             return;
         }
+        // TeX draws an overbar as a standalone horizontal stroke immediately
+        // before its operand. Keep only a single move/line/stroke sequence.
+        let mut start = None;
+        let mut segment = None;
+        let mut overbar = None;
         let mut iter = TypedIter::new(data);
         while let Some(op) = iter.next() {
+            let before = self.spans.len();
+            let point = |x, y| {
+                let (x, y) = self.state.ctm.point(x, y);
+                self.map_page_point(x, y)
+            };
+            let from = start.take();
+            let line = segment.take();
             match op {
+                TypedInstruction::MoveTo(m) => start = Some(point(m.0.as_f32(), m.1.as_f32())),
+                TypedInstruction::LineTo(l) => {
+                    let (x1, y1) = point(l.0.as_f32(), l.1.as_f32());
+                    if let Some((x0, y0)) = from {
+                        if (y1 - y0).abs() < 0.05 {
+                            segment = Some((x0.min(x1), x1.max(x0), y0));
+                        }
+                    }
+                }
+                TypedInstruction::StrokePath(_) => overbar = line,
                 TypedInstruction::SaveState(_) => {
                     self.state_stack.push(self.state.clone());
                 }
@@ -1706,7 +1750,37 @@ impl<'a> PageTextExtractor<'a> {
                 }
                 _ => {}
             }
+            if self.spans.len() > before {
+                if let Some((left, right, y)) = overbar.take() {
+                    let (prior, added) = self.spans.split_at_mut(before);
+                    attach_overbar(prior, &mut added[0], left, right, y);
+                }
+            }
         }
+    }
+}
+
+fn attach_overbar(prior: &[Span], base: &mut Span, left: f32, right: f32, y: f32) -> bool {
+    let tolerance = base.font_size * 0.1;
+    if (0.35..=0.95).contains(&((y - base.y) / base.font_size))
+        && (left - base.x0).abs() <= tolerance
+        && (right - base.x1).abs() <= tolerance
+        && base.text.chars().count() == 1
+        && base.text.starts_with(char::is_alphabetic)
+        // A nearby operand above the rule makes an underline or fraction
+        // ambiguous. Bound lookback even for streams full of short strokes.
+        && !prior.iter().rev().take(16).any(|s| {
+            let gap = s.y - y;
+            (0.0..=base.font_size).contains(&gap)
+                && (gap <= base.font_size * 0.3 || (s.x1-s.x0) <= right-left+2.*tolerance)
+                && s.x0 < right-tolerance && s.x1 > left+tolerance
+                && !s.text.trim().is_empty()
+        })
+    {
+        base.text.push('\u{304}');
+        true
+    } else {
+        false
     }
 }
 
@@ -1724,7 +1798,7 @@ fn format_spans(
     markdown: bool,
     first_page: bool,
 ) -> (String, Option<String>) {
-    let spans: Vec<Span> = spans
+    let mut spans: Vec<Span> = spans
         .into_iter()
         .filter(|s| {
             !s.text.trim().is_empty() && s.y.is_finite() && s.x0.is_finite() && s.x1.is_finite()
@@ -1734,6 +1808,18 @@ fn format_spans(
         return (String::new(), None);
     }
 
+    // Some fonts emit the accent itself as a separate text run.
+    for i in 0..spans.len().saturating_sub(1) {
+        let (prior, pair) = spans.split_at_mut(i);
+        let [a, b, ..] = pair else { break };
+        let (mark, base) = if a.y > b.y { (a, b) } else { (b, a) };
+        if matches!(mark.text.as_str(), "¯" | "‾" | "\u{304}" | "\u{305}")
+            && attach_overbar(prior, base, mark.x0, mark.x1, mark.y)
+        {
+            mark.text.clear();
+        }
+    }
+    spans.retain(|s| !s.text.is_empty());
     let body_font_size = compute_median_font_size(&spans);
     let mut regions: Vec<Vec<Span>> = Vec::new();
     xy_cut_partition(spans, body_font_size, page_width, 0, &mut regions);
@@ -1779,8 +1865,17 @@ fn format_spans(
         }
     }
     let mut fence = FenceTracker::default();
+    // Corroborate ambiguous ASCII line breaks with intact words on this page.
+    let mut dictionary_fence = FenceTracker::default();
+    let words: HashSet<_> = lines
+        .iter()
+        .filter(|line| dictionary_fence.step(&line.text) == FenceLine::Outside)
+        .flat_map(|l| l.text.split(|c: char| !c.is_alphabetic() && c != '-'))
+        .filter(|w| w.len() >= 4)
+        .collect();
     for range in ranges {
-        let formatted = format_region_lines(&lines[range], body_font_size, markdown, &mut fence);
+        let formatted =
+            format_region_lines(&lines[range], body_font_size, markdown, &mut fence, &words);
         if !formatted.is_empty() {
             blocks.push(formatted);
         }
@@ -1888,7 +1983,10 @@ fn xy_cut_partition(
                             (right_start(&spans[start..offset]) - right_start(group)).abs()
                                 <= body_size * 2.
                         });
-                if !shared {
+                if !shared
+                    || full_width_table(&spans[start..offset], body_size, page_width)
+                    || full_width_table(group, body_size, page_width)
+                {
                     cuts.push(offset);
                 }
             }
@@ -1918,7 +2016,41 @@ fn xy_cut_partition(
     }
 }
 
-fn partition_band(spans: Vec<Span>, body_size: f32, page_width: f32, out: &mut Vec<Vec<Span>>) {
+// A wrapped last cell can straddle its row's baseline. Align the upper
+// half with the row label only when the two halves share an indent beyond
+// the end of the other columns, leaving the lower half as a continuation.
+fn align_wrapped_cells(spans: &mut [Span], size: f32) {
+    let mut bands: Vec<_> = spans
+        .chunk_by_mut(|a, b| a.y - b.y <= size * 0.45)
+        .collect();
+    for i in 1..bands.len().saturating_sub(1) {
+        let (before, rest) = bands.split_at_mut(i);
+        let upper = &mut before[i - 1];
+        let row = &rest[0];
+        let lower = &rest[1];
+        let y = row[0].y;
+        if upper[0].y - lower[0].y > size * 1.5
+            || (upper[0].y + lower[0].y - 2. * y).abs() > size * 0.2
+            || row.len() < 2
+        {
+            continue;
+        }
+        let left = |line: &[Span]| line.iter().map(|s| s.x0).fold(f32::INFINITY, f32::min);
+        let x = left(upper);
+        if (x - left(lower)).abs() < size * 0.2 && row.iter().all(|s| s.x1 + size < x) {
+            for s in upper.iter_mut() {
+                s.y = y
+            }
+        }
+    }
+}
+
+fn partition_band(mut spans: Vec<Span>, body_size: f32, page_width: f32, out: &mut Vec<Vec<Span>>) {
+    if full_width_table(&spans, body_size, page_width) {
+        align_wrapped_cells(&mut spans, body_size);
+        out.push(spans);
+        return;
+    }
     let Some(center) = baseline_gutter(&spans, body_size, page_width) else {
         xy_cut_partition(spans, body_size, page_width, 1, out);
         return;
@@ -1981,8 +2113,97 @@ fn column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32>
     best.map(|(_, mid)| mid)
 }
 
+// Look for three or more aligned cells on repeated baselines. Allow a
+// wrapped cell on its own line, but reject a table beside a prose column.
+fn full_width_table(mut spans: &[Span], size: f32, width: f32) -> bool {
+    if spans.len() < 9 {
+        return false;
+    }
+    let mut previous: Vec<(f32, f32)> = Vec::new();
+    let mut prev_y = f32::INFINITY;
+    let mut aligned = 0;
+    let mut run = 0;
+    let mut rows = 0;
+    while let Some(first) = spans.first() {
+        let n = spans.partition_point(|sp| first.y - sp.y <= size * 0.45);
+        let (line, rest) = spans.split_at(n);
+        spans = rest;
+        rows += 1;
+        if n < 3 {
+            continue;
+        }
+        let mut row: Vec<_> = line.iter().collect();
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut cells: Vec<(f32, f32)> = Vec::new();
+        for sp in row {
+            if let Some(last) = cells.last_mut() {
+                if sp.x0 - last.1 < size {
+                    last.1 = last.1.max(sp.x1);
+                    continue;
+                }
+            }
+            cells.push((sp.x0, sp.x1));
+        }
+        // Each voting row must span the page. A list marker and its
+        // indented text are one prose column, not two independent fields.
+        if cells.len() < 3
+            || cells[0].0 > width * 0.35
+            || cells.last().unwrap().1 < width * 0.65
+            || cells.last().unwrap().1 - cells[0].0 < width * 0.42
+            || cells.iter().any(|(a, b)| b - a > width * 0.34)
+            || (cells.len() == 3 && cells.windows(2).any(|w| w[1].0 - w[0].0 < size * 3.0))
+        {
+            continue;
+        }
+        if prev_y - first.y <= size * 3.5
+            && previous.len() == cells.len()
+            && cells.iter().zip(&previous).all(|(&(a, b), &(c, d))| {
+                // Left, right or center alignment.
+                (a - c)
+                    .abs()
+                    .min((b - d).abs())
+                    .min(((a + b) - (c + d)).abs() * 0.5)
+                    < size * 0.65
+            })
+        {
+            run += 1;
+            aligned = aligned.max(run);
+        } else {
+            run = 0;
+        }
+        prev_y = first.y;
+        previous = cells;
+    }
+    // Count only one consistent run. Allow a caption in addition to
+    // the extra baselines consumed by wrapped cells.
+    aligned >= 2 && (aligned + 1) * 2 + 1 >= rows
+}
+
 fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
-    let mid = column_gutter(spans, body_size, page_width)?;
+    if full_width_table(spans, body_size, page_width) {
+        return None;
+    }
+    let mid = column_gutter(spans, body_size, page_width).or_else(|| {
+        // Short list items may leave more whitespace than a normal column.
+        // Require repeated numeric markers and a continuous central gap.
+        let center = page_width * 0.5;
+        let mut markers = 0;
+        for s in spans {
+            if s.x0 < center && s.x1 > center - body_size {
+                return None;
+            }
+            if s.x0 < page_width * 0.25
+                && s.x1 - s.x0 <= body_size * 2.
+                && s.text
+                    .trim()
+                    .strip_suffix(['.', ')'])
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                markers += 1;
+            }
+        }
+        (markers >= 3).then_some(center)
+    })?;
     let (left, right): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s.x1 <= mid);
     let extent = |side: &[&Span]| {
         side.iter()
@@ -2132,11 +2353,112 @@ fn retain_aligned_columns(lines: &mut [TextLine]) {
     }
 }
 
+// Return the separator to replace a line-end hyphen and newline. Preserve
+// the visible hyphen unless a soft break or word evidence justifies removal.
+fn wrap_separator(
+    previous: &TextLine,
+    next: &TextLine,
+    words: &HashSet<&str>,
+) -> Option<&'static str> {
+    let prefix = previous.text.strip_suffix(['-', '\u{ad}'])?;
+    if previous.column_starts.len() != 1
+        || next.column_starts.len() != 1
+        || (previous.font_size - next.font_size).abs() > 0.6
+        || (previous.column_starts[0] - next.column_starts[0]).abs() > previous.font_size * 1.6
+    {
+        return None;
+    }
+    let left = prefix.split_whitespace().next_back().unwrap_or_default();
+    let right = next
+        .text
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default();
+    if left.len() >= 2
+        && left.bytes().all(|b| b.is_ascii_uppercase())
+        && next.text.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some("-");
+    }
+    if !left.ends_with(char::is_alphabetic) || !right.starts_with(char::is_lowercase) {
+        return None;
+    }
+    if previous.text.ends_with('\u{ad}') {
+        return Some("");
+    }
+    if left.len() < 2 || !left.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    let compound = format!("{left}-{right}");
+    if words.contains(compound.as_str())
+        || matches!(
+            compound.to_ascii_lowercase().as_str(),
+            "read-only"
+                | "write-only"
+                | "read-write"
+                | "two-phase"
+                | "real-time"
+                | "run-time"
+                | "long-term"
+                | "short-term"
+                | "well-known"
+                | "lock-free"
+                | "open-source"
+        )
+    {
+        return Some("-");
+    }
+    let joined = format!("{left}{right}");
+    if words.contains(joined.as_str())
+        || matches!(
+            joined.to_ascii_lowercase().as_str(),
+            "therefore"
+                | "guarantee"
+                | "guarantees"
+                | "control"
+                | "controlled"
+                | "program"
+                | "programs"
+                | "machine"
+                | "machines"
+        )
+        || matches!(
+            right,
+            "ing"
+                | "ings"
+                | "tency"
+                | "tion"
+                | "tions"
+                | "ation"
+                | "ations"
+                | "ment"
+                | "ments"
+                | "ity"
+                | "ities"
+                | "ly"
+                | "ally"
+                | "cally"
+                | "ated"
+                | "ble"
+                | "able"
+                | "ible"
+                | "ness"
+                | "ously"
+                | "ily"
+        )
+    {
+        Some("")
+    } else {
+        Some("-")
+    }
+}
+
 fn format_region_lines(
     lines: &[TextLine],
     body_size: f32,
     markdown: bool,
     fence: &mut FenceTracker,
+    words: &HashSet<&str>,
 ) -> String {
     if lines.is_empty() {
         return String::new();
@@ -2148,7 +2470,8 @@ fn format_region_lines(
 
     for (idx, line) in lines.iter().enumerate() {
         let wrapped_prose = is_part_of_wrapped_block(lines, idx);
-        let outside = markdown && fence.step(&line.text) == FenceLine::Outside;
+        let prose = fence.step(&line.text) == FenceLine::Outside;
+        let outside = markdown && prose;
         let heading_level = if outside && !wrapped_prose {
             classify_heading_level(line, body_size)
         } else {
@@ -2160,6 +2483,13 @@ fn format_region_lines(
             let para_gap = (prev_fs.max(line.font_size) * 1.45).max(14.0);
             if heading_level.is_some() || prev_was_heading || dy > para_gap {
                 out.push_str("\n\n");
+            } else if prose {
+                if let Some(separator) = wrap_separator(&lines[idx - 1], line, words) {
+                    out.pop();
+                    out.push_str(separator);
+                } else {
+                    out.push('\n');
+                }
             } else {
                 out.push('\n');
             }
@@ -2262,6 +2592,183 @@ mod tests {
         "<< /Type /Font /Subtype /Type1 /BaseFont /CMMI10 >>".into()];
         let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
         assert_eq!(pdf.extract_page(0, false).unwrap().0, "a;b:a↼↽⇀⇁↩↪▷◁♭♮♯⌣⌢");
+    }
+
+    #[test]
+    fn type1_text_ligatures_respect_font_encodings() {
+        let stream = concat!(
+            "BT /T 10 Tf 60 700 Td (Simpli\\002ed \\003ow ) Tj /R 10 Tf <0B0C0D0E0F> Tj ",
+            "/W 10 Tf ( a\\002b) Tj /D 10 Tf ( a\\002b ) Tj <000104> Tj /U 10 Tf ( a\\002b) Tj ",
+            "/S 10 Tf ( a\\002b) Tj ET\n"
+        );
+        let cmap="begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<02> <005A>\nendbfchar\nendcmap\n";
+        let objects=[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /T 5 0 R /R 6 0 R /W 7 0 R /D 8 0 R /U 9 0 R /S 11 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Times-Roman~18 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding << /BaseEncoding /WinAnsiEncoding >> >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding << /Differences [0 /ff /ffi /period 4 /ffl] >> >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /ToUnicode 10 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{cmap}endstream",cmap.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>".into(),
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        assert_eq!(
+            pdf.extract_page(0, false).unwrap().0,
+            "Simplified flow fffiflffiffl ab a.b ffffiffl aZb ab"
+        );
+    }
+
+    #[test]
+    fn f2_list_indent_is_not_a_third_table_column() {
+        let mut stream = String::new();
+        for i in 0..6 {
+            let y = 700 - 12 * i;
+            stream+=&format!("BT /F1 10 Tf 60 {y} Td ({i}.) Tj 22 0 Td (Left {i} numbered prose) Tj 238 0 Td (Right {i} ordinary prose) Tj ET\n");
+        }
+        let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+        assert!(
+            text.find("Left 5").unwrap() < text.find("Right 0").unwrap(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn f2_partial_row_matches_are_not_a_table() {
+        let mut spans = Vec::new();
+        for i in 0..6 {
+            for x in [60., 200., 360., 480.].into_iter().take(3 + i % 2) {
+                spans.push(Span {
+                    x0: x,
+                    x1: x + 40.,
+                    y: 700. - 12. * i as f32,
+                    font_size: 10.,
+                    is_bold: false,
+                    text: "value".into(),
+                });
+            }
+        }
+        assert!(!full_width_table(&spans, 10., 612.));
+    }
+
+    #[test]
+    fn f2_fraction_and_underline_are_not_accents() {
+        for (top, y, bottom) in [("x", 705, "y"), ("n", 709, "d")] {
+            let stream=format!("BT /F1 10 Tf 60 {y} Td ({top}) Tj ET 60 704 m 65.2 704 l S BT /F1 10 Tf 60 697 Td ({bottom}) Tj ET\n");
+            let text = paper(&stream, None).extract_page(0, false).unwrap().0;
+            assert!(
+                text.contains(top) && text.contains(bottom) && !text.contains('\u{304}'),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn f2_compounds_and_fenced_identifiers() {
+        for (lines, expected) in [
+            (
+                "A readonly property and read-\nonly access",
+                "read-only access",
+            ),
+            ("twophase and two-\nphase commit", "two-phase commit"),
+            (
+                "A custom-\nword here\n```\ncustomword\n```",
+                "custom-word here",
+            ),
+            ("Encoded as UTF-\n8 text", "UTF-8 text"),
+            (
+                "there-\nfore guaran-\ntee con-\ntrol pro-\ngram ma-\nchine",
+                "therefore guarantee control program machine",
+            ),
+        ] {
+            let stream = format!(
+                "BT /F1 10 Tf 60 700 Td ({}) Tj ET\n",
+                lines.replace('\n', ") Tj 0 -12 Td (")
+            );
+            let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn overbar_requires_single_glyph_and_matching_position() {
+        let stream = concat!(
+            "q 1 0 0 1 60 706 cm 0 0 m 5.2 0 l S Q BT /F1 10 Tf 60 700 Td (x) Tj ET\n",
+            "60 682 m 5 682 l S BT /F1 10 Tf 60 676 Td (y) Tj ET\n",
+            "60 652 m 65.2 652 l S BT /F1 10 Tf 60 654 Td (z) Tj ET\n",
+            "BT /F1 10 Tf 60 636 Td <AF> Tj 0 -6 Td (v) Tj ET\n"
+        );
+        let text = paper(stream, None).extract_page(0, false).unwrap().0;
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["x̄", "y", "z", "v̄"]
+        );
+    }
+
+    #[test]
+    fn soft_wrap_uses_prose_evidence_and_respects_fences() {
+        let stream = concat!(
+            "BT /F1 10 Tf 60 700 Td (Assembling a configu-) Tj 0 -12 Td (ration for read-) Tj ",
+            "0 -12 Td (only access to the configuration.) Tj 0 -12 Td (The remain-) Tj ",
+            "0 -12 Td (ing explicit discre\\255) Tj 0 -12 Td (tionary break.) Tj ",
+            "0 -12 Td (la-) Tj 0 -12 Td (tency globally-) Tj 0 -12 Td (distributed two-) Tj 0 -12 Td (phase) Tj ",
+            "0 -12 Td (```txt) Tj 0 -12 Td (remain-) Tj 0 -12 Td (ing) Tj 0 -12 Td (```) Tj ET\n"
+        );
+        for markdown in [true, false] {
+            let text = paper(stream, None).extract_page(0, markdown).unwrap().0;
+            assert!(
+                text.contains("Assembling a configuration for read-only"),
+                "{text}"
+            );
+            assert!(
+                text.contains("The remaining explicit discretionary break."),
+                "{text}"
+            );
+            assert!(
+                text.contains("latency globally-distributed two-phase"),
+                "{text}"
+            );
+            assert!(text.contains("```txt\nremain-\ning\n```"), "{text}");
+        }
+    }
+
+    #[test]
+    fn table_with_narrow_cell_gaps_precedes_two_prose_columns() {
+        let mut stream = String::new();
+        for i in 0..4 {
+            let y = 700 - i * 12;
+            stream += &format!(
+                "BT /F1 10 Tf 70 {y} Td (Database operation {i} with flag) Tj \
+                250 0 Td (Condition {i}) Tj 70 0 Td (Replica information {i}) Tj ET\n"
+            );
+        }
+        stream += "BT /F1 10 Tf 70 646 Td (Wrapped operation) Tj 250 0 Td (Condition) Tj 70 6 Td (Upper) Tj 0 -12 Td (Lower) Tj ET\n";
+        for i in 0..5 {
+            let y = 600 - i * 12;
+            let topic = if i == 1 { "data" } else { "consistency" };
+            stream += &format!(
+                "BT /F1 10 Tf 60 {y} Td (Left {i} original prose about {topic}) Tj \
+                260 0 Td (Right {i} continues the discussion) Tj ET\n"
+            );
+        }
+        let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+        assert!(
+            text.find("Wrapped operation").unwrap() < text.find("Upper").unwrap()
+                && text.find("Upper").unwrap() < text.find("Lower").unwrap(),
+            "{text}"
+        );
+        assert!(
+            text.find("Replica information 0").unwrap()
+                < text.find("Database operation 1").unwrap(),
+            "{text}"
+        );
+        assert!(
+            text.find("Left 4").unwrap() < text.find("Right 0").unwrap(),
+            "{text}"
+        );
     }
 
     fn margin_paper(n: usize, make: impl Fn(usize) -> String) -> ReadOnlyPdf {

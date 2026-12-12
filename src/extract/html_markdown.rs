@@ -519,10 +519,7 @@ fn handle_element<'a>(
         if let Some(rows) = labelled_grid_rows(node) {
             for row in rows {
                 // Empty plan slots on a group label aren't boolean values.
-                if row[1..].iter().all(|cell| {
-                    cell.children()
-                        .all(|n| matches!(n.value(), Node::Text(t) if t.trim().is_empty()))
-                }) {
+                if row[1..].iter().copied().all(empty_grid_cell) {
                     let feature =
                         render_children(row[0].children(), in_interactive, hooks, opts, seen_hrefs);
                     push_block_output(
@@ -531,24 +528,35 @@ fn handle_element<'a>(
                     );
                     continue;
                 }
-                let mut cells = row.into_iter().map(|cell| {
-                    let value =
-                        render_children(cell.children(), in_interactive, hooks, opts, seen_hrefs);
-                    let value = normalize_table_cell(&value);
-                    match cell.value().as_element().and_then(super::dom::grid_column) {
-                        Some(label)
-                            if value.is_empty()
-                                && cell
-                                    .value()
-                                    .as_element()
-                                    .is_some_and(|e| e.attr("data-plan").is_some()) =>
-                        {
-                            format!("{label}=[unknown]")
+                let mut cells = row
+                    .into_iter()
+                    .filter(|cell| {
+                        !matches!(cell.value(),Node::Element(e) if e.attr("data-plan").is_some())
+                            || !empty_grid_cell(*cell)
+                    })
+                    .map(|cell| {
+                        let value = render_children(
+                            cell.children(),
+                            in_interactive,
+                            hooks,
+                            opts,
+                            seen_hrefs,
+                        );
+                        let value = normalize_table_cell(&value);
+                        match cell.value().as_element().and_then(super::dom::grid_column) {
+                            Some(label)
+                                if value.is_empty()
+                                    && cell
+                                        .value()
+                                        .as_element()
+                                        .is_some_and(|e| e.attr("data-plan").is_some()) =>
+                            {
+                                format!("{label}=[unknown]")
+                            }
+                            Some(label) => format!("{label}={value}"),
+                            None => value,
                         }
-                        Some(label) => format!("{label}={value}"),
-                        None => value,
-                    }
-                });
+                    });
                 let feature = cells.next().expect("validated grid row");
                 let values = cells.collect::<Vec<_>>().join(", ");
                 push_block_output(frames, &format!("\n\n{feature}: {values}\n\n"));
@@ -636,7 +644,41 @@ fn handle_element<'a>(
     }
 
     let child_interactive = in_interactive || is_svg_chrome_ancestor(el);
-    let block_el = is_block_element(tag);
+    let flex_item = |e: &Element| {
+        matches!(e.name(), "span" | "div" | "button") && has_class_token(e, "inline-flex")
+    };
+    let block_el = is_block_element(tag) && !flex_item(el);
+    if matches!(tag, "div" | "span" | "button")
+        && node
+            .prev_siblings()
+            .find(|n| !matches!(n.value(), Node::Comment(_)))
+            .and_then(|p| p.value().as_element())
+            .is_some_and(|prev| {
+                (flex_item(el) && flex_item(prev))
+                    || (tag == "span"
+                        && prev.name() == "span"
+                        && node
+                            .parent()
+                            .and_then(|p| p.value().as_element())
+                            .is_some_and(|p| {
+                                p.attr("class").is_some_and(|c| c.len() <= 512)
+                                    && has_class_token(p, "flex")
+                                    && has_class_token(p, "justify-between")
+                            }))
+            })
+        && frames.last().is_some_and(|f| {
+            f.buf
+                .trim_end_matches(['*', '_', '~', '`'])
+                .ends_with(char::is_alphanumeric)
+        })
+        && node
+            .descendants()
+            .take(8)
+            .find_map(|n| n.value().as_text())
+            .is_some_and(|t| t.starts_with(|c: char| c.is_alphanumeric() || "$£€−".contains(c)))
+    {
+        push_inline_output(frames, " ");
+    }
 
     // Handle <ol> specially so each direct <li> gets its sequential number prefix.
     if tag == "ol" {
@@ -1152,6 +1194,19 @@ fn render_unwrapped_layout_table(
 
 // Flat CSS matrices have one unlabelled feature followed by the same
 // explicit, ordered column names in every row. Validate before rendering.
+fn empty_grid_cell(cell: NodeRef<'_>) -> bool {
+    cell.descendants().skip(1).all(|n| match n.value() {
+        Node::Comment(_) => true,
+        Node::Text(t) => t.trim().is_empty(),
+        Node::Element(e) => {
+            matches!(e.name(), "div" | "span" | "p" | "br")
+                && e.attr("role").is_none()
+                && e.attr("aria-label").is_none()
+        }
+        _ => false,
+    })
+}
+
 fn labelled_grid_rows(node: NodeRef<'_>) -> Option<Vec<Vec<NodeRef<'_>>>> {
     let mut rows: Vec<Vec<_>> = Vec::new();
     let mut columns = Vec::new();
@@ -1219,6 +1274,175 @@ fn is_short_grid_cell(cell: NodeRef<'_>) -> bool {
                 )
         })
         && collapsed_node_text(cell).is_none_or(|t| t.len() <= 200)
+}
+
+#[derive(PartialEq)]
+struct ResponsiveCell {
+    text: String,
+    header: bool,
+}
+
+// Compare plain responsive tables only. Stop on nested tables, controls,
+// links or icons whose semantics would be lost in a text comparison.
+fn responsive_rows(table: NodeRef<'_>) -> Option<Vec<Vec<ResponsiveCell>>> {
+    for n in table.descendants() {
+        if let Node::Element(e) = n.value() {
+            if [
+                "aria-label",
+                "aria-labelledby",
+                "summary",
+                "title",
+                "role",
+                "scope",
+                "headers",
+            ]
+            .iter()
+            .any(|attr| e.attr(attr).is_some())
+            {
+                return None;
+            }
+            if n.id() != table.id()
+                && !matches!(
+                    e.name(),
+                    "thead"
+                        | "tbody"
+                        | "tfoot"
+                        | "tr"
+                        | "td"
+                        | "th"
+                        | "span"
+                        | "br"
+                        | "strong"
+                        | "b"
+                        | "small"
+                )
+            {
+                return None;
+            }
+        }
+    }
+    let table = table_rows(table)?;
+    if table.has_spans || table.caption_node.is_some() {
+        return None;
+    }
+    Some(
+        table
+            .rows
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| {
+                        let mut text = String::new();
+                        for n in c.node.descendants() {
+                            match n.value() {
+                                Node::Text(t) => text.push_str(t),
+                                Node::Element(e) if e.name() == "br" => text.push('\n'),
+                                _ => {}
+                            }
+                        }
+                        ResponsiveCell {
+                            text: text.trim().to_owned(),
+                            header: c.is_th,
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+// Mobile tables often repeat the column name next to each value. Match
+// every pair in row-major order, retaining any missing corner heading.
+fn responsive_clone(desktop: NodeRef<'_>, mobile: NodeRef<'_>) -> Option<Vec<(NodeId, NodeId)>> {
+    let wide = responsive_rows(desktop)?;
+    let narrow = responsive_rows(mobile)?;
+    if wide == narrow {
+        return Some(Vec::new());
+    }
+    let (header, rows) = wide.split_first()?;
+    let width = header.len();
+    if width < 2 || rows.is_empty() || rows.len().checked_mul(width)? != narrow.len() {
+        return None;
+    }
+    let corner = header[0].text.is_empty();
+    for (row, pairs) in rows.iter().zip(narrow.chunks_exact(width)) {
+        if row.len() != width {
+            return None;
+        }
+        for (i, pair) in pairs.iter().enumerate() {
+            let [key, value] = pair.as_slice() else {
+                return None;
+            };
+            let missing = i == 0 && corner;
+            if !key.header
+                || value.header
+                || row[i].header
+                || !header[i].header
+                || key != (if missing { &narrow[0][0] } else { &header[i] })
+            {
+                return None;
+            }
+            // A desktop row label may include a second descriptive line.
+            if value != &row[i]
+                && !(missing
+                    && !value.text.is_empty()
+                    && row[i]
+                        .text
+                        .strip_prefix(&value.text)
+                        .is_some_and(|s| s.starts_with('\n')))
+            {
+                return None;
+            }
+        }
+    }
+    let mut moves = Vec::new();
+    if corner {
+        let target = table_rows(desktop)?.rows[0].cells[0].node.id();
+        let source = table_rows(mobile)?.rows[0].cells[0].node;
+        moves.extend(source.children().map(|n| (target, n.id())));
+    }
+    Some(moves)
+}
+
+pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html) {
+    let mut clones = Vec::new();
+    for (mobile, el) in doc.elements() {
+        if el.name() != "table" {
+            continue;
+        }
+        let Some(bp) = el
+            .attr("class")
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .find_map(|s| s.strip_suffix(":hidden"))
+        else {
+            continue;
+        };
+        if !matches!(bp, "xs" | "sm" | "md" | "lg" | "xl" | "2xl") {
+            continue;
+        }
+        let Some(desktop) = mobile.prev_siblings().find(|n| n.value().is_element()) else {
+            continue;
+        };
+        let Some(d) = desktop.value().as_element() else {
+            continue;
+        };
+        if d.name() == "table"
+            && has_class_token(d, "hidden")
+            && has_class_token(d, &format!("{bp}:table"))
+        {
+            if let Some(moves) = responsive_clone(desktop, mobile) {
+                clones.push((mobile.id(), moves));
+            }
+        }
+    }
+    for (id, moves) in clones {
+        for (parent, child) in moves {
+            doc.tree.get_mut(parent).unwrap().append_id(child);
+        }
+        doc.tree.get_mut(id).unwrap().detach();
+    }
 }
 
 struct RawCell<'a> {

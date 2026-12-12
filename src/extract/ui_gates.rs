@@ -523,6 +523,7 @@ struct WalkContext {
     nearest_hidden_ancestor: Option<NodeId>,
     in_boilerplate: bool,
     in_form: bool,
+    in_radio: bool,
     ancestor_hard_excluded: bool,
     in_link: bool,
     in_code: bool,
@@ -577,6 +578,7 @@ pub(crate) fn plan_disclosures_and_gates(
         nearest_hidden_ancestor: None,
         in_boilerplate: false,
         in_form: false,
+        in_radio: false,
         ancestor_hard_excluded: false,
         in_link: false,
         in_code: false,
@@ -998,12 +1000,32 @@ pub(crate) fn plan_disclosures_and_gates(
                 extract_bounded_visible_text(doc.tree.get(label_id)?, MAX_UI_GATE_LABEL_BYTES)
             });
         if let Some(label) = label {
-            if el.attr("role") != Some("switch")
-                && ![el.attr("id").unwrap_or_default(), &label].iter().any(|s| {
+            let role = el.attr("role").map(str::trim);
+            let id = el.attr("id").unwrap_or_default();
+            if role == Some("radio") {
+                let billing_context = node
+                    .ancestors()
+                    .take(3)
+                    .filter_map(|n| n.value().as_element())
+                    .flat_map(|e| [e.attr("aria-label"), e.attr("id"), e.attr("class")])
+                    .flatten()
+                    .filter(|s| s.len() <= 512)
+                    .any(billing_cue);
+                if !billing_context && !billing_cue(&label) && !billing_cue(id) {
+                    continue;
+                }
+            } else if role != Some("switch")
+                && ![id, &label].iter().any(|s| {
                     s.split(|c: char| !c.is_alphanumeric()).any(|word| {
                         matches!(
                             word.to_ascii_lowercase().as_str(),
-                            "billing" | "pricing" | "monthly" | "annual" | "yearly"
+                            "billing"
+                                | "pricing"
+                                | "monthly"
+                                | "annual"
+                                | "yearly"
+                                | "plan"
+                                | "annually"
                         )
                     })
                 })
@@ -1676,7 +1698,11 @@ fn analyze_tree<'a>(
                                     matches!(t, "billing" | "pricing" | "toggle" | "switch")
                                 })
                             });
-                        if !is_disabled && (role == Some("switch") || toggle) {
+                        // Only outer radios own a label walk, so their subtrees are disjoint.
+                        let radio = !ctx.in_radio
+                            && role == Some("radio")
+                            && el.attr("aria-checked") != Some("true");
+                        if !is_disabled && (role == Some("switch") || toggle || radio) {
                             state.switches.push(ControlCandidate {
                                 node_id: node.id(),
                                 section_heading: state.current_section_heading.clone(),
@@ -1748,6 +1774,7 @@ fn analyze_tree<'a>(
                         nearest_hidden_ancestor: child_hidden_ancestor,
                         in_boilerplate: ctx.in_boilerplate || is_bp_el,
                         in_form: ctx.in_form || tag == "form",
+                        in_radio: ctx.in_radio || role == Some("radio"),
                         ancestor_hard_excluded: ctx.ancestor_hard_excluded
                             || visibility == ElementVisibility::HardExcluded,
                         in_link: ctx.in_link || is_nav_control,
@@ -1823,6 +1850,23 @@ fn node_inside(
         return false;
     };
     node_meta.enter >= root_meta.enter && node_meta.exit <= root_meta.exit
+}
+
+fn billing_cue(text: &str) -> bool {
+    text.contains(['$', '€', '£'])
+        || text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "bill"
+                    | "billing"
+                    | "plan"
+                    | "plans"
+                    | "price"
+                    | "pricing"
+                    | "tier"
+                    | "subscription"
+            )
+        })
 }
 
 fn is_visible_in_landmark_control(

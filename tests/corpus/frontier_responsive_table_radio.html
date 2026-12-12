@@ -1,0 +1,10 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/test","content_type":"text/html","variants":[{"name":"clean","scope":"clean","expected_substrings":["From $25","| Size | Price |","| Micro | $10 |","Storage: pro=Unlimited"],"forbidden_substrings":["**Size**","[unknown]"],"expected_ui_gate_count":1,"expected_ui_gates":[{"kind":"switch","presence":"unmounted","unmounted_labels":["Yearly"]}]}]} -->
+<main><h2>Pricing</h2>
+<div role="radiogroup" aria-label="Billing"><button role="radio" aria-checked="true">Monthly</button><button role="radio" aria-checked="false">Yearly</button></div>
+<form><button role="radio">Annual billing</button><input type="radio" aria-label="Monthly billing"></form>
+<span class="inline-flex">From</span><span class="inline-flex">$25</span>
+<table class="hidden lg:table"><tr><th>Size</th><th>Price</th></tr><tr><td>Micro</td><td>$10</td></tr></table>
+<table class="lg:hidden"><tr><th>Size</th><td>Micro</td></tr><tr><th>Price</th><td>$10</td></tr></table>
+<div data-grid><div data-grid-cell>Storage</div>
+<div data-grid-cell data-plan="free"><div><p> </p></div></div>
+<div data-grid-cell data-plan="pro">Unlimited</div></div></main>

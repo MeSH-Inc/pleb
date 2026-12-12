@@ -118,6 +118,70 @@ pub(crate) fn extract_native_markdown_with_bases(
     Ok(doc)
 }
 
+/// Some HTML-to-Markdown mirrors serialize page metadata as a final code block.
+/// Check only the last fence pair, leaving examples and ambiguous input intact.
+pub(crate) fn strip_schema_footer(md: &str) -> &str {
+    #[derive(serde::Deserialize)]
+    struct Schema {
+        #[serde(rename = "@context")]
+        context: String,
+        #[serde(rename = "@type")]
+        kind: String,
+    }
+
+    let Some(body) = md.trim_end().strip_suffix("\n```") else {
+        return md;
+    };
+    let Some((prefix, block)) = body.rsplit_once("\n```") else {
+        return md;
+    };
+    let Some((language, json)) = block.split_once('\n') else {
+        return md;
+    };
+    if !language.trim().eq_ignore_ascii_case("json")
+        || prefix.trim().is_empty()
+        || prefix.trim_end().ends_with(':')
+        || prefix
+            .trim_end()
+            .lines()
+            .next_back()
+            .and_then(|line| super::markdown::split_atx_heading(line.trim_start()))
+            .is_some_and(|(_, _, heading)| {
+                heading.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                    matches!(
+                        word.to_ascii_lowercase().as_str(),
+                        "example" | "examples" | "tutorial"
+                    )
+                })
+            })
+        || !json.trim_start().starts_with('{')
+    {
+        return md;
+    }
+    let Ok(schema) = serde_json::from_str::<Schema>(json) else {
+        return md;
+    };
+    if schema.kind.trim().is_empty()
+        || !matches!(
+            schema.context.trim_end_matches('/'),
+            "https://schema.org" | "http://schema.org"
+        )
+    {
+        return md;
+    }
+    // A literal triple-backtick example inside a longer fence, HTML block
+    // or comment is not a standalone footer.
+    let mut blocks = MarkdownBlocks::default();
+    for line in prefix.split('\n') {
+        blocks.step(line.trim_end_matches('\r'));
+    }
+    if matches!(blocks.step("json"), MarkdownLine::Text) {
+        prefix.trim_end()
+    } else {
+        md
+    }
+}
+
 // Remove only complete top-level raw HTML blocks. Keep the original bytes
 // until the closing tag has been checked, including any ambiguous examples.
 fn strip_json_ld(md: &str) -> Cow<'_, str> {
@@ -1527,5 +1591,29 @@ fn e2_unclosed_json_example() {
         let md =
             format!("<script type='application/ld+json'>\nKeep prose\n{boundary}\n</script>\n```");
         assert_eq!(strip_json_ld(&md), md);
+    }
+}
+
+#[test]
+fn schema_footer_requires_a_complete_standalone_schema_object_at_eof() {
+    let block = "```json\n{\"@context\":\"https://schema.org/\",\"@type\":\"Article\"}\n```";
+    let page = format!("# News\n\n{block}\n\n");
+    assert_eq!(strip_schema_footer(&page), "# News");
+    assert_eq!(strip_schema_footer(&page.replace('\n', "\r\n")), "# News");
+    for example in [
+        block.to_owned(),
+        format!("# JSON-LD Example\n\n{block}"),
+        format!("## Structured Data Example\n{block}"),
+        format!("### JSON-LD Tutorial\n{block}"),
+        format!("For example:\n\n{block}"),
+        format!("{page}More tutorial prose"),
+        format!("````markdown\n{page}"),
+        format!("<pre>\n{page}"),
+        page.replace("schema.org", "schema.org.example"),
+        page.replace("@type", "type"),
+        page.replace('}', "} extra prose"),
+        page.replace("```json", "```js"),
+    ] {
+        assert_eq!(strip_schema_footer(&example), example);
     }
 }

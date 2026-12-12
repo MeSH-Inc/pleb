@@ -1,6 +1,12 @@
-<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/test","content_type":"text/html","variants":[{"name":"clean","scope":"clean","expected_substrings":["pub fn run","First step","Second step","21","22","23","24"],"forbidden_substrings":["71","72","73"]}]} -->
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/test","content_type":"text/html","variants":[{"name":"clean","scope":"clean","expected_substrings":["pub fn run","First step","Second step","21","22","23","24","fn live","1\n2\n3","Values"],"forbidden_substrings":["71","72","73","811","812","813"]}]} -->
 <main><div data-nosnippet><span id="71">71</span>
 <span id="72">72</span>
 <span id="73">73</span></div><pre><code>pub fn run() {}</code></pre>
 <ol><li>First step</li><li>Second step</li></ol>
-<table><tr><td>21</td><td>22</td></tr><tr><td>23</td><td>24</td></tr></table></main>
+<table><tr><td>21</td><td>22</td></tr><tr><td>23</td><td>24</td></tr></table><div data-nosnippet><pre id="line-numbers"><code><a href="#811">811</a>
+<a href="#812">812</a>
+<a href="#813">813</a></code></pre></div><div><pre><code>fn live() {}</code></pre></div>
+<pre class="line-numbers"><code>1
+2
+3</code></pre><pre>example</pre>
+<table><tr><th>Values</th></tr><tr><td>1</td></tr></table></main>

@@ -90,7 +90,6 @@ const IMAGE_NOISE_URL_PATTERNS: &[&str] = &[
     "usericon",
     "emoji",
     "1x1",
-    "pixel",
 ];
 
 /// Compute a deterministic URL-derived resource identifier (`r_<8hex>`) so resource IDs stay
@@ -377,15 +376,11 @@ fn walk_for_resources(
 
         if tag == "picture" {
             if let Some((src, alt, title)) = resolve_picture_image(node) {
-                let img_el = node.children().find_map(|child| match child.value() {
-                    Node::Element(e) if e.name() == "img" => Some(e),
-                    _ => None,
-                });
                 maybe_index_image(
                     &src,
                     alt.as_deref(),
                     title.as_deref(),
-                    img_el,
+                    node,
                     (in_figure, in_article),
                     current_caption,
                     ctx,
@@ -400,7 +395,7 @@ fn walk_for_resources(
                     &src,
                     el.attr("alt"),
                     el.attr("title"),
-                    Some(el),
+                    node,
                     (in_figure, in_article),
                     current_caption,
                     ctx,
@@ -511,15 +506,58 @@ pub(super) fn embedded_svg_label(el: &Element, caption: Option<&str>) -> Option<
         .or_else(|| el.attr("title").and_then(collapse_non_empty))
 }
 
+fn adjacent_diagram_cue(node: NodeRef<'_>) -> bool {
+    // Inspect only a bounded caption prefix, never the enclosing article.
+    let cue = |sibling: NodeRef<'_>| {
+        if !sibling
+            .value()
+            .as_element()
+            .is_some_and(|e| matches!(e.name(), "p" | "figcaption"))
+        {
+            return false;
+        }
+        let text: String = sibling
+            .descendants()
+            .take(16)
+            .filter_map(|n| n.value().as_text())
+            .flat_map(|t| t.text.chars())
+            .take(128)
+            .collect();
+        let mut words = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .take(6);
+        words.any(|w| w.eq_ignore_ascii_case("diagram") || w.eq_ignore_ascii_case("figure"))
+    };
+    let visible = |n: &NodeRef<'_>| {
+        !matches!(n.value(), Node::Comment(_))
+            && !n
+                .value()
+                .as_text()
+                .is_some_and(|t| t.text.trim().is_empty())
+    };
+    node.next_siblings().find(visible).is_some_and(cue)
+        || node.prev_siblings().find(visible).is_some_and(cue)
+}
+
 fn maybe_index_image(
     raw_src: &str,
     alt: Option<&str>,
     title: Option<&str>,
-    el: Option<&Element>,
+    node: NodeRef<'_>,
     (in_figure, in_article): (bool, bool),
     figure_caption: Option<&str>,
     ctx: &mut ResourceIndexContext<'_>,
 ) {
+    let el = node
+        .value()
+        .as_element()
+        .filter(|e| e.name() == "img")
+        .or_else(|| {
+            node.child_elements()
+                .filter_map(|child| child.value().as_element())
+                .find(|e| e.name() == "img")
+        });
     if let Some(img_el) = el {
         if img_el.attr("role").is_some_and(|r| {
             let t = r.trim();
@@ -542,8 +580,11 @@ fn maybe_index_image(
         el?.attr("style")?
             .split(';')
             .filter_map(|s| s.split_once(':'))
-            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-            .map(|(_, v)| v.trim())
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| super::dom::css_priority(v))
+            // The last declaration wins within a priority level.
+            .max_by_key(|(_, important)| *important)
+            .map(|(value, _)| value)
     };
     let dimension = |key: &str| {
         css(key)
@@ -566,6 +607,27 @@ fn maybe_index_image(
     }
 
     let alt_clean = alt.and_then(collapse_non_empty);
+    if alt_clean.is_none()
+        && resolved_url
+            .path()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| {
+                matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "crest"
+                        | "badge"
+                        | "emblem"
+                        | "tracker"
+                        | "icon"
+                        | "icons"
+                        | "logo"
+                        | "logos"
+                        | "sprite"
+                )
+            })
+    {
+        return;
+    }
     let title_clean = title.and_then(collapse_non_empty);
     let label = if in_figure {
         figure_caption
@@ -588,6 +650,10 @@ fn maybe_index_image(
     let mime_hint = infer_image_mime(resolved_url.path());
     let is_svg = mime_hint.as_deref() == Some("image/svg+xml");
     let is_diagram = has_technical_visual_cue(label.as_deref(), resolved_url.path())
+        || (in_article
+            && alt_clean.is_none()
+            && mime_hint.is_some()
+            && (in_figure || adjacent_diagram_cue(node)))
         || (is_svg && (in_figure || large_dims));
 
     // Article illustrations often have no alt text or intrinsic dimensions.
@@ -736,9 +802,19 @@ fn resolve_http_url(raw: &str, base_url: &Url) -> Option<Url> {
     matches!(parsed.scheme(), "http" | "https").then_some(parsed)
 }
 
+fn decorative_image_stem(path: &str) -> bool {
+    let filename = path.rsplit('/').next().unwrap_or_default();
+    let stem = filename.rsplit_once('.').map_or(filename, |(stem, _)| stem);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "dot" | "pixel" | "spacer"
+    )
+}
+
 pub(crate) fn is_image_noise_url(url: &Url) -> bool {
     let lower = url.as_str().to_ascii_lowercase();
-    if IMAGE_NOISE_URL_PATTERNS.iter().any(|p| lower.contains(p))
+    if decorative_image_stem(url.path())
+        || IMAGE_NOISE_URL_PATTERNS.iter().any(|p| lower.contains(p))
         || is_substack_small_avatar_url(&lower)
     {
         return true;
@@ -748,6 +824,7 @@ pub(crate) fn is_image_noise_url(url: &Url) -> bool {
         if IMAGE_NOISE_URL_PATTERNS
             .iter()
             .any(|p| decoded_lower.contains(p))
+            || decorative_image_stem(decoded_lower.split(['?', '#']).next().unwrap_or_default())
             || decoded_lower.ends_with(".ico")
         {
             return true;
@@ -1011,4 +1088,36 @@ pub fn format_resource_manifest_markdown(resources: &[ResourceDescriptor]) -> St
 
 pub(crate) fn escape_table_cell(raw: &str) -> String {
     collapse_inline_whitespace(raw).trim().replace('|', "\\|")
+}
+
+#[test]
+fn empty_alt_diagrams_need_article_context_and_survive_noise_checks() {
+    let html = Html::parse_document(
+        r#"
+        <figure><img alt="" src="outside.png"></figure>
+        <main>
+          <img alt="" src="uncued.png" width="100%">
+          <figure><img alt="" src="inside.png">
+            <img alt="" src="dot.gif" width="100%">
+            <img alt="" src="track.png" height="1">
+            <img alt="" src="small.png" style="width:100%;width:12px">
+            <img alt="" src="tools-icon.svg">
+            <img alt="" src="tools.png" class="icon">
+          </figure>
+          <img alt="" src="jsonv2/api.png" width="100%">
+          <p>This diagram provides an overview of this separation.</p>
+          <article><p>Figure 2 shows another layer.</p>
+            <picture><img alt="" src="layer.png"></picture></article>
+        </main>"#,
+    );
+    let url = Url::parse("https://example.org/").unwrap();
+    let images = index_resources_in_subtree(&html, html.root_element(), &url);
+    assert_eq!(images.len(), 3, "{images:?}");
+    for (image, path) in images
+        .iter()
+        .zip(["inside.png", "jsonv2/api.png", "layer.png"])
+    {
+        assert_eq!(image.kind, ResourceKind::Diagram);
+        assert_eq!(image.url, url.join(path).unwrap().as_str());
+    }
 }

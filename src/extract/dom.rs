@@ -1653,9 +1653,46 @@ fn source_gutter(node: NodeRef<'_>, el: &Element) -> bool {
     }
     let mut previous = None;
     let mut count = 0;
-    for n in node.descendants().skip(1) {
+    // Only a shallow gutter grammar is valid. In particular, code must
+    // contain wrapped numbers, never bare lines from a numeric example.
+    let mut stack = vec![(node.children(), false)];
+    while let Some((children, in_code)) = stack.last_mut() {
+        let Some(n) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let in_code = *in_code;
         match n.value() {
-            Node::Element(e) if !matches!(e.name(), "span" | "a" | "br" | "pre") => return false,
+            Node::Element(e) => {
+                if stack.len() > 4
+                    || !(matches!(e.name(), "span" | "a")
+                        || (!in_code && matches!(e.name(), "br" | "pre"))
+                        || (e.name() == "code"
+                            && matches!(n.parent().map(|p|p.value()),Some(Node::Element(p)) if p.name()=="pre")))
+                {
+                    return false;
+                }
+                if in_code {
+                    let target = match e.name() {
+                        "a" => e.attr("href").and_then(|href| href.strip_prefix('#')),
+                        "span" => e.attr("id"),
+                        _ => None,
+                    };
+                    let Some(target) = target else { return false };
+                    let Some(child) = n.first_child() else {
+                        return false;
+                    };
+                    let number = target.strip_prefix('L').unwrap_or(target);
+                    if child.next_sibling().is_some()
+                        || !number.bytes().all(|b| b.is_ascii_digit())
+                        || child.value().as_text().is_none_or(|t| t.trim() != number)
+                    {
+                        return false;
+                    }
+                }
+                stack.push((n.children(), e.name() == "code"));
+            }
+            Node::Text(t) if in_code && !t.trim().is_empty() => return false,
             Node::Text(t) => {
                 for word in t.lines().map(str::trim).filter(|s| !s.is_empty()) {
                     let Ok(number) = word.parse::<u32>() else {
@@ -2210,6 +2247,8 @@ fn prune_dom(
         return HashMap::new();
     }
 
+    super::html_markdown::dedup_responsive_tables(doc);
+
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
     let (mut metrics, _) = collect_doc_metrics(doc, None);
 
@@ -2243,11 +2282,96 @@ fn detach_nodes(doc: &mut Html, ids: Vec<NodeId>) {
     }
 }
 
+fn is_link_chrome(el: &Element, compounds: bool) -> bool {
+    [el.attr("class"), el.attr("id")]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            value.split_ascii_whitespace().any(|token| {
+                let token = token.to_ascii_lowercase().replace('_', "-");
+                if !compounds {
+                    return matches!(
+                        token.as_str(),
+                        "widget" | "newsletter" | "related" | "sidebar" | "link-farm"
+                    );
+                }
+                token.contains("tag-cloud")
+                    || token.contains("link-farm")
+                    || token.split('-').any(|part| {
+                        matches!(
+                            part,
+                            "widget"
+                                | "newsletter"
+                                | "related"
+                                | "sidebar"
+                                | "pagination"
+                                | "breadcrumb"
+                                | "breadcrumbs"
+                                | "tagcloud"
+                        )
+                    })
+            })
+        })
+}
+
 fn collect_link_density_prune_ids(
     root: NodeRef<'_>,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
+    let removable_aside = |node: NodeRef<'_>| {
+        node.value()
+            .as_element()
+            .is_some_and(|e| e.name() == "aside")
+            && metrics.get(&node.id()).is_none_or(|m| {
+                !m.has_landmark
+                    && !m.has_h1
+                    && !m.has_table_header
+                    && m.code_bytes == 0
+                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
+            })
+    };
+    // A directory index may be the only content of an otherwise empty
+    // source viewer. Protect its enclosing layout, but not adjacent menus.
+    let mut layouts = HashSet::new();
+    let directory = root
+        .descendants()
+        .find(|n| matches!(n.value(),Node::Element(e) if e.attr("id")==Some("side-menu")))
+        .filter(|menu| {
+            let Some(body) = root
+                .child_elements()
+                .find(|n| matches!(n.value(),Node::Element(e) if e.name()=="body"))
+                .and_then(|n| metrics.get(&n.id()))
+            else {
+                return false;
+            };
+            metrics.get(&menu.id()).is_some_and(|m| {
+                if m.link_count == 0 || body.code_bytes != 0 {
+                    return false;
+                }
+                // Nav, footer and boilerplate headers are already detached.
+                // Discount only outermost discarded asides, never the menu twice.
+                let mut remaining = body.prose_bytes.saturating_sub(m.prose_bytes);
+                let mut pending = vec![root];
+                while let Some(n) = pending.pop() {
+                    if n.id() == menu.id() {
+                        continue;
+                    }
+                    if removable_aside(n) {
+                        if let Some(aside) = metrics.get(&n.id()) {
+                            remaining = remaining.saturating_sub(aside.prose_bytes);
+                        }
+                    } else {
+                        pending.extend(n.child_elements());
+                    }
+                }
+                remaining < 256
+            })
+        })
+        .map(|menu| {
+            layouts.extend(menu.ancestors().map(|n| n.id()));
+            menu.id()
+        });
     let mut stack = vec![(root, false, false, false)];
     while let Some((node, in_protected, in_header, in_content)) = stack.pop() {
         let Node::Element(el) = node.value() else {
@@ -2258,33 +2382,23 @@ fn collect_link_density_prune_ids(
         };
 
         let tag = el.name();
-        let now_protected = in_protected || is_protected_container(el);
+        let now_protected =
+            in_protected || is_protected_container(el) || directory == Some(node.id());
         let now_header = in_header || tag == "header";
         let content = in_content
+            || matches!(el.attr("id"), Some("main" | "content" | "main-content"))
             || is_landmark_element(el)
             || (tag == "table" && metrics.get(&node.id()).is_some_and(|m| m.has_table_header));
         // A substantial explanatory aside is part of the article. Evaluate
         // it after stripping forms and hidden chrome, with the other widgets.
-        if tag == "aside"
-            && metrics.get(&node.id()).is_none_or(|m| {
-                !m.has_landmark
-                    && !m.has_h1
-                    && !m.has_table_header
-                    && m.code_bytes == 0
-                    && m.prose_bytes.saturating_sub(m.link_text_bytes) < 180
-            })
-        {
+        if removable_aside(node) {
             out.push(node.id());
             continue;
         }
-        if matches!(tag, "div" | "section" | "ul")
-            && (!content || has_class_token(el, "widget") || has_class_token(el, "newsletter"))
-            && el.attr("class").is_some_and(|classes| {
-                classes.split_ascii_whitespace().any(|c| {
-                    c.split(['-', '_'])
-                        .any(|part| matches!(part, "widget" | "newsletter" | "related" | "sidebar"))
-                })
-            })
+        if matches!(tag, "div" | "section" | "ul" | "ol")
+            // Editorial sections such as "related-work" can contain
+            // citations. Inside content, expand matching only on lists.
+            && is_link_chrome(el, !content || matches!(tag,"ul"|"ol") || has_class_token(el,"columns"))
             && metrics.get(&node.id()).is_some_and(|m| {
                 !m.has_landmark
                     && !m.has_h1
@@ -2314,11 +2428,14 @@ fn collect_link_density_prune_ids(
             continue;
         }
 
-        if !now_protected && !matches!(tag, "html" | "body" | "head" | "header") {
+        if (!now_protected || (el.attr("id") == Some("side-menu") && directory != Some(node.id())))
+            && !layouts.contains(&node.id())
+            && !matches!(tag, "html" | "body" | "head" | "header")
+        {
             if let Some(m) = metrics.get(&node.id()) {
                 let min_links = if in_header { 2 } else { 3 };
                 if !m.has_landmark
-                    && m.heading_count == 0
+                    && (m.heading_count == 0 || el.attr("id") == Some("side-menu"))
                     && m.code_bytes == 0
                     && m.link_count >= min_links
                     && m.prose_bytes > 0
@@ -2331,8 +2448,25 @@ fn collect_link_density_prune_ids(
             }
         }
 
-        for child in node.children().rev() {
-            stack.push((child, now_protected, now_header, content));
+        // A heading can introduce a standalone list, or an API index
+        // with an intervening explanatory paragraph (including bare body).
+        let mut heading = false;
+        for child in node.child_elements() {
+            let e = child.value().as_element().unwrap();
+            let columns = e.name() == "div"
+                && has_class_token(e, "columns")
+                && child.child_elements().any(|c| {
+                    c.value()
+                        .as_element()
+                        .is_some_and(|l| matches!(l.name(), "ul" | "ol"))
+                });
+            let primary = heading
+                && !now_header
+                && tag != "aside"
+                && !is_link_chrome(e, true)
+                && (columns || (content && matches!(e.name(), "ul" | "ol")));
+            heading = is_heading_tag(e.name()) || (heading && e.name() == "p");
+            stack.push((child, now_protected || primary, now_header, content));
         }
     }
 }
@@ -2608,6 +2742,16 @@ fn is_offscreen_px(val: &str) -> bool {
             .is_some_and(|n| n <= -1000.0)
 }
 
+pub(super) fn css_priority(value: &str) -> (&str, bool) {
+    let value = value.trim();
+    if let Some((v, suffix)) = value.rsplit_once('!') {
+        if suffix.trim().eq_ignore_ascii_case("important") {
+            return (v.trim_end(), true);
+        }
+    }
+    (value, false)
+}
+
 fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
     let (mut overflow_hidden, mut zero_box, mut positioned, mut offscreen) =
         (false, false, false, false);
@@ -2618,13 +2762,7 @@ fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
             continue;
         };
         let (prop, trimmed) = (prop.trim(), raw.trim());
-        let val = trimmed
-            .len()
-            .checked_sub(10)
-            .filter(|&i| {
-                trimmed.is_char_boundary(i) && trimmed[i..].eq_ignore_ascii_case("!important")
-            })
-            .map_or(trimmed, |i| trimmed[..i].trim_end());
+        let (val, _) = css_priority(trimmed);
         let zero_clip = prop.eq_ignore_ascii_case("clip")
             && strip_prefix_ci(val, "rect(")
                 .and_then(|s| s.strip_suffix(')'))
