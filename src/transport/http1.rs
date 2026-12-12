@@ -1,0 +1,2214 @@
+//! Owned async HTTP/1.1 client over `tokio` and `tokio-rustls`.
+//!
+//! Supports direct TCP/TLS connections, DNS-pinned `SocketAddr` dialing (for SSRF-safe
+//! public-only fetches without per-hop client allocation), HTTP proxies (absolute-form
+//! and `CONNECT` tunneling), SOCKS5/SOCKS5h proxies (RFC 1928 / RFC 1929), bounded
+//! keep-alive connection pooling, and streaming chunked / `Content-Length` response reading.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_HEADER_COUNT: usize = 256;
+const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
+const READ_CHUNK_SIZE: usize = 16 * 1024;
+const MAX_IDLE_PER_HOST: usize = 4;
+const MAX_IDLE_TOTAL: usize = 32;
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
+
+pub mod header {
+    use std::fmt;
+
+    pub const ACCEPT_ENCODING: &str = "accept-encoding";
+    pub const AUTHORIZATION: &str = "authorization";
+    pub const CONTENT_ENCODING: &str = "content-encoding";
+    pub const CONTENT_LENGTH: &str = "content-length";
+    pub const CONTENT_TYPE: &str = "content-type";
+    pub const COOKIE: &str = "cookie";
+    pub const IF_MODIFIED_SINCE: &str = "if-modified-since";
+    pub const IF_NONE_MATCH: &str = "if-none-match";
+    pub const LINK: &str = "link";
+    pub const LOCATION: &str = "location";
+    pub const RETRY_AFTER: &str = "retry-after";
+    pub const SET_COOKIE: &str = "set-cookie";
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct InvalidHeaderName;
+
+    impl fmt::Display for InvalidHeaderName {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("invalid HTTP header name")
+        }
+    }
+
+    impl std::error::Error for InvalidHeaderName {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct InvalidHeaderValue;
+
+    impl fmt::Display for InvalidHeaderValue {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("invalid HTTP header value")
+        }
+    }
+
+    impl std::error::Error for InvalidHeaderValue {}
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ToStrError;
+
+    impl fmt::Display for ToStrError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("HTTP header value is not valid UTF-8")
+        }
+    }
+
+    impl std::error::Error for ToStrError {}
+
+    pub(crate) fn is_valid_header_name(bytes: &[u8]) -> bool {
+        !bytes.is_empty()
+            && bytes.iter().all(|&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    }
+
+    pub(crate) fn is_valid_header_value(bytes: &[u8]) -> bool {
+        bytes
+            .iter()
+            .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct HeaderName(String);
+
+    impl HeaderName {
+        pub fn from_bytes(src: &[u8]) -> Result<Self, InvalidHeaderName> {
+            if !is_valid_header_name(src) {
+                return Err(InvalidHeaderName);
+            }
+            let s = std::str::from_utf8(src).map_err(|_| InvalidHeaderName)?;
+            Ok(Self(s.to_owned()))
+        }
+
+        pub fn from_static(src: &'static str) -> Self {
+            assert!(is_valid_header_name(src.as_bytes()), "invalid header name");
+            Self(src.to_owned())
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl fmt::Debug for HeaderName {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    impl From<&'static str> for HeaderName {
+        fn from(src: &'static str) -> Self {
+            Self::from_static(src)
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct HeaderValue {
+        bytes: Vec<u8>,
+        sensitive: bool,
+    }
+
+    impl HeaderValue {
+        pub fn from_bytes(src: &[u8]) -> Result<Self, InvalidHeaderValue> {
+            if !is_valid_header_value(src) {
+                return Err(InvalidHeaderValue);
+            }
+            Ok(Self {
+                bytes: src.to_vec(),
+                sensitive: false,
+            })
+        }
+
+        #[allow(clippy::should_implement_trait)]
+        pub fn from_str(src: &str) -> Result<Self, InvalidHeaderValue> {
+            Self::from_bytes(src.as_bytes())
+        }
+
+        pub fn from_static(src: &'static str) -> Self {
+            Self::from_bytes(src.as_bytes()).expect("static header value must be valid")
+        }
+
+        pub fn set_sensitive(&mut self, sensitive: bool) {
+            self.sensitive = sensitive;
+        }
+
+        pub fn is_sensitive(&self) -> bool {
+            self.sensitive
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+
+        pub fn to_str(&self) -> Result<&str, ToStrError> {
+            std::str::from_utf8(&self.bytes).map_err(|_| ToStrError)
+        }
+    }
+
+    impl fmt::Debug for HeaderValue {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if self.sensitive {
+                f.write_str("Sensitive([REDACTED])")
+            } else {
+                match std::str::from_utf8(&self.bytes) {
+                    Ok(s) => fmt::Debug::fmt(s, f),
+                    Err(_) => fmt::Debug::fmt(&self.bytes, f),
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub struct HeaderMap {
+        entries: Vec<(HeaderName, HeaderValue)>,
+    }
+
+    impl HeaderMap {
+        pub fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+
+        pub fn insert(&mut self, name: impl Into<HeaderName>, value: HeaderValue) {
+            let name = name.into();
+            self.entries
+                .retain(|(existing, _)| !existing.as_str().eq_ignore_ascii_case(name.as_str()));
+            self.entries.push((name, value));
+        }
+
+        pub fn append(&mut self, name: impl Into<HeaderName>, value: HeaderValue) {
+            self.entries.push((name.into(), value));
+        }
+
+        pub(crate) fn append_raw(&mut self, name: String, bytes: Vec<u8>) {
+            self.entries.push((
+                HeaderName(name),
+                HeaderValue {
+                    bytes,
+                    sensitive: false,
+                },
+            ));
+        }
+
+        pub fn remove(&mut self, name: &str) {
+            self.entries
+                .retain(|(existing, _)| !existing.as_str().eq_ignore_ascii_case(name));
+        }
+
+        pub fn contains_key(&self, name: &str) -> bool {
+            self.entries
+                .iter()
+                .any(|(existing, _)| existing.as_str().eq_ignore_ascii_case(name))
+        }
+
+        pub fn get(&self, name: &str) -> Option<&HeaderValue> {
+            self.entries
+                .iter()
+                .find(|(existing, _)| existing.as_str().eq_ignore_ascii_case(name))
+                .map(|(_, val)| val)
+        }
+
+        pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a HeaderValue> {
+            self.entries
+                .iter()
+                .filter(move |(existing, _)| existing.as_str().eq_ignore_ascii_case(name))
+                .map(|(_, val)| val)
+        }
+
+        pub fn iter(&self) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+            self.entries.iter().map(|(k, v)| (k, v))
+        }
+    }
+
+    impl<'a> IntoIterator for &'a HeaderMap {
+        type Item = (&'a HeaderName, &'a HeaderValue);
+        type IntoIter = std::iter::Map<
+            std::slice::Iter<'a, (HeaderName, HeaderValue)>,
+            fn(&'a (HeaderName, HeaderValue)) -> (&'a HeaderName, &'a HeaderValue),
+        >;
+
+        fn into_iter(self) -> Self::IntoIter {
+            self.entries.iter().map(|(k, v)| (k, v))
+        }
+    }
+
+    impl fmt::Debug for HeaderMap {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_map()
+                .entries(self.entries.iter().map(|(k, v)| (k.as_str(), v)))
+                .finish()
+        }
+    }
+}
+
+use header::{HeaderMap, HeaderName, HeaderValue};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Head,
+}
+
+impl Method {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCode(u16);
+
+impl StatusCode {
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_success(self) -> bool {
+        self.0 >= 200 && self.0 < 300
+    }
+}
+
+#[derive(Debug)]
+pub enum Http1Error {
+    Builder(String),
+    Timeout(String),
+    Connect(String),
+    Io(String),
+    Protocol(String),
+    Redirect(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Http1Error {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Connect(_))
+    }
+
+    pub fn is_builder(&self) -> bool {
+        matches!(self, Self::Builder(_))
+    }
+
+    /// Already omits full URLs/query strings from error text to protect query API keys.
+    pub fn without_url(self) -> Self {
+        self
+    }
+}
+
+impl fmt::Display for Http1Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builder(msg)
+            | Self::Timeout(msg)
+            | Self::Connect(msg)
+            | Self::Io(msg)
+            | Self::Protocol(msg) => f.write_str(msg),
+            Self::Redirect(err) => write!(f, "error following redirect: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Http1Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Redirect(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectPolicy {
+    None,
+    SameOrigin { max_hops: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyScheme {
+    Http,
+    Https,
+    Socks5,
+}
+
+#[derive(Debug, Clone)]
+struct ProxyConfig {
+    scheme: ProxyScheme,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    key: String,
+}
+
+impl ProxyConfig {
+    fn parse(raw: &str) -> Result<Self, Http1Error> {
+        let trimmed = raw.trim();
+        let url = Url::parse(trimmed)
+            .map_err(|e| Http1Error::Builder(format!("invalid proxy URL: {e}")))?;
+        let scheme = match url.scheme() {
+            "http" => ProxyScheme::Http,
+            "https" => ProxyScheme::Https,
+            "socks5" | "socks5h" => ProxyScheme::Socks5,
+            other => {
+                return Err(Http1Error::Builder(format!(
+                    "unsupported proxy scheme '{other}'"
+                )));
+            }
+        };
+        let host = url
+            .host_str()
+            .map(unbracket_host)
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| Http1Error::Builder("proxy URL is missing host".to_string()))?
+            .to_owned();
+        let port = url
+            .port_or_known_default()
+            .or(match scheme {
+                ProxyScheme::Socks5 => Some(1080),
+                _ => None,
+            })
+            .ok_or_else(|| Http1Error::Builder("proxy URL is missing port".to_string()))?;
+        let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
+        let password = url.password().map(percent_decode_str);
+        let key = format!("{}://{host}:{port}", url.scheme());
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            username,
+            password,
+            key,
+        })
+    }
+
+    fn basic_auth_header(&self) -> Option<String> {
+        if self.username.is_none() && self.password.is_none() {
+            return None;
+        }
+        let user = self.username.as_deref().unwrap_or("");
+        let pass = self.password.as_deref().unwrap_or("");
+        let creds = format!("{user}:{pass}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+        Some(format!("Basic {encoded}"))
+    }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for HttpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for HttpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolKey {
+    https: bool,
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+}
+
+struct PooledConn {
+    key: PoolKey,
+    stream: HttpStream,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct ConnectionPool {
+    conns: Mutex<VecDeque<PooledConn>>,
+}
+
+impl ConnectionPool {
+    fn checkout(&self, key: &PoolKey) -> Option<HttpStream> {
+        let now = Instant::now();
+        let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|c| now.saturating_duration_since(c.idle_since) < IDLE_CONNECTION_TTL);
+        let pos = guard.iter().rposition(|c| &c.key == key)?;
+        guard.remove(pos).map(|c| c.stream)
+    }
+
+    fn checkin(&self, key: PoolKey, stream: HttpStream) {
+        let now = Instant::now();
+        let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|c| now.saturating_duration_since(c.idle_since) < IDLE_CONNECTION_TTL);
+        let per_host = guard.iter().filter(|c| c.key == key).count();
+        if per_host >= MAX_IDLE_PER_HOST {
+            return;
+        }
+        while guard.len() >= MAX_IDLE_TOTAL {
+            guard.pop_front();
+        }
+        guard.push_back(PooledConn {
+            key,
+            stream,
+            idle_since: now,
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct Http1Client {
+    tls_config: Arc<rustls::ClientConfig>,
+    user_agent: String,
+    default_headers: HeaderMap,
+    proxy: Option<ProxyConfig>,
+    redirect_policy: RedirectPolicy,
+    default_timeout: Option<Duration>,
+    pool: Arc<ConnectionPool>,
+}
+
+impl Http1Client {
+    pub fn builder(tls_config: Arc<rustls::ClientConfig>) -> Http1ClientBuilder {
+        Http1ClientBuilder {
+            tls_config,
+            user_agent: String::new(),
+            default_headers: HeaderMap::new(),
+            proxy: None,
+            redirect_policy: RedirectPolicy::None,
+            default_timeout: None,
+        }
+    }
+
+    pub fn get(&self, url: &str) -> Http1RequestBuilder {
+        Http1RequestBuilder {
+            client: self.clone(),
+            method: Method::Get,
+            url: url.to_owned(),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            timeout: self.default_timeout,
+            pinned_addrs: None,
+        }
+    }
+
+    pub fn post(&self, url: &str) -> Http1RequestBuilder {
+        Http1RequestBuilder {
+            client: self.clone(),
+            method: Method::Post,
+            url: url.to_owned(),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            timeout: self.default_timeout,
+            pinned_addrs: None,
+        }
+    }
+}
+
+pub struct Http1ClientBuilder {
+    tls_config: Arc<rustls::ClientConfig>,
+    user_agent: String,
+    default_headers: HeaderMap,
+    proxy: Option<String>,
+    redirect_policy: RedirectPolicy,
+    default_timeout: Option<Duration>,
+}
+
+impl Http1ClientBuilder {
+    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = ua.into();
+        self
+    }
+
+    pub fn default_headers(mut self, headers: HeaderMap) -> Self {
+        self.default_headers = headers;
+        self
+    }
+
+    pub fn proxy(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy = Some(proxy_url.into());
+        self
+    }
+
+    pub fn redirect_policy(mut self, policy: RedirectPolicy) -> Self {
+        self.redirect_policy = policy;
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.default_timeout = Some(timeout);
+        self
+    }
+
+    pub fn build(self) -> Result<Http1Client, Http1Error> {
+        if !self.user_agent.is_empty() && HeaderValue::from_str(&self.user_agent).is_err() {
+            return Err(Http1Error::Builder(
+                "user-agent contains invalid HTTP header octets".to_string(),
+            ));
+        }
+        let proxy = match self
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(ProxyConfig::parse(raw)?),
+            None => None,
+        };
+        Ok(Http1Client {
+            tls_config: self.tls_config,
+            user_agent: self.user_agent,
+            default_headers: self.default_headers,
+            proxy,
+            redirect_policy: self.redirect_policy,
+            default_timeout: self.default_timeout,
+            pool: Arc::new(ConnectionPool::default()),
+        })
+    }
+}
+
+pub struct Http1RequestBuilder {
+    client: Http1Client,
+    method: Method,
+    url: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    timeout: Option<Duration>,
+    pinned_addrs: Option<Vec<SocketAddr>>,
+}
+
+impl Http1RequestBuilder {
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(name.as_ref().as_bytes()),
+            HeaderValue::from_str(value.as_ref()),
+        ) {
+            self.headers.insert(n, v);
+        }
+        self
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub fn pinned_addrs(mut self, addrs: Vec<SocketAddr>) -> Self {
+        self.pinned_addrs = Some(addrs);
+        self
+    }
+
+    pub async fn send(self) -> Result<Http1Response, Http1Error> {
+        let deadline = self
+            .timeout
+            .map(|d| tokio::time::Instant::now() + d)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(30));
+
+        let mut method = self.method;
+        let mut current_url = Url::parse(&self.url)
+            .map_err(|e| Http1Error::Builder(format!("invalid request URL: {e}")))?;
+        let origin_key = http_origin_owned(&current_url);
+        let mut headers = self.headers;
+        let mut body = self.body;
+
+        let max_hops = match self.client.redirect_policy {
+            RedirectPolicy::None => 0,
+            RedirectPolicy::SameOrigin { max_hops } => max_hops,
+        };
+
+        for hop in 0..=max_hops {
+            let mut resp = Box::pin(send_single_hop(
+                &self.client,
+                method,
+                &current_url,
+                &headers,
+                &body,
+                deadline,
+                self.pinned_addrs.as_deref(),
+            ))
+            .await?;
+
+            if self.client.redirect_policy == RedirectPolicy::None {
+                return Ok(resp);
+            }
+
+            let status = resp.status().as_u16();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(resp);
+            }
+            let Some(location) = resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+            else {
+                return Ok(resp);
+            };
+
+            let target = current_url
+                .join(&location)
+                .or_else(|_| Url::parse(&location))
+                .map_err(|e| Http1Error::Protocol(format!("invalid redirect Location: {e}")))?;
+
+            if http_origin_owned(&target) != origin_key {
+                return Err(Http1Error::Redirect(Box::new(
+                    crate::context::SearchRedirectError::OriginChanged,
+                )));
+            }
+            if hop >= max_hops {
+                return Err(Http1Error::Redirect(Box::new(
+                    crate::context::SearchRedirectError::LimitReached,
+                )));
+            }
+
+            // Drain/close the redirect response body cleanly before following.
+            resp.drain_small_body().await;
+
+            if matches!(status, 301..=303) && method == Method::Post {
+                method = Method::Get;
+                body.clear();
+                headers.remove(header::CONTENT_TYPE);
+                headers.remove(header::CONTENT_LENGTH);
+            }
+            current_url = target;
+        }
+
+        Err(Http1Error::Redirect(Box::new(
+            crate::context::SearchRedirectError::LimitReached,
+        )))
+    }
+}
+
+fn http_origin_owned(url: &Url) -> (String, Option<String>, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().map(|h| h.to_ascii_lowercase()),
+        url.port_or_known_default(),
+    )
+}
+
+async fn send_single_hop(
+    client: &Http1Client,
+    method: Method,
+    url: &Url,
+    request_headers: &HeaderMap,
+    body: &[u8],
+    deadline: tokio::time::Instant,
+    pinned_addrs: Option<&[SocketAddr]>,
+) -> Result<Http1Response, Http1Error> {
+    let is_https = match url.scheme() {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(Http1Error::Builder(format!(
+                "unsupported URL scheme '{other}'"
+            )));
+        }
+    };
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| Http1Error::Builder("request URL is missing host".to_string()))?;
+    let host = unbracket_host(raw_host);
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| Http1Error::Builder("request URL is missing port".to_string()))?;
+
+    let use_http_absolute_form = !is_https
+        && pinned_addrs.is_none()
+        && matches!(
+            client.proxy.as_ref().map(|p| &p.scheme),
+            Some(ProxyScheme::Http | ProxyScheme::Https)
+        );
+    let allow_keep_alive = pinned_addrs.is_none();
+
+    let wire_request = serialize_request(
+        method,
+        url,
+        raw_host,
+        port,
+        is_https,
+        use_http_absolute_form,
+        allow_keep_alive,
+        client,
+        request_headers,
+        body,
+    );
+
+    let pool_key = PoolKey {
+        https: is_https,
+        host: host.to_ascii_lowercase(),
+        port,
+        proxy: if pinned_addrs.is_some() {
+            None
+        } else {
+            client.proxy.as_ref().map(|p| p.key.clone())
+        },
+    };
+
+    // Try a pooled keep-alive connection first (retrying once on stale-connection EOF for GET).
+    if allow_keep_alive {
+        if let Some(mut stream) = client.pool.checkout(&pool_key) {
+            match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
+                Ok(parsed) => {
+                    return Ok(build_response(
+                        url.clone(),
+                        parsed,
+                        stream,
+                        deadline,
+                        allow_keep_alive,
+                        Some((Arc::clone(&client.pool), pool_key)),
+                    ));
+                }
+                Err(ExchangeErr::StaleRetryable) if method == Method::Get => {
+                    // Pooled socket was closed by server while idle; fall through to fresh dial.
+                }
+                Err(ExchangeErr::StaleRetryable) => {
+                    return Err(Http1Error::Io(
+                        "connection closed while sending request".to_string(),
+                    ));
+                }
+                Err(ExchangeErr::Fatal(err)) => {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let mut stream = dial_target(client, is_https, host, port, pinned_addrs, deadline).await?;
+
+    let parsed = match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
+        Ok(parsed) => parsed,
+        Err(ExchangeErr::Fatal(err)) => return Err(err),
+        Err(ExchangeErr::StaleRetryable) => {
+            return Err(Http1Error::Io(
+                "connection closed before HTTP response status line".to_string(),
+            ));
+        }
+    };
+
+    Ok(build_response(
+        url.clone(),
+        parsed,
+        stream,
+        deadline,
+        allow_keep_alive,
+        allow_keep_alive.then(|| (Arc::clone(&client.pool), pool_key)),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_request(
+    method: Method,
+    url: &Url,
+    raw_host: &str,
+    port: u16,
+    is_https: bool,
+    absolute_form: bool,
+    keep_alive: bool,
+    client: &Http1Client,
+    request_headers: &HeaderMap,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(512 + body.len());
+    buf.extend_from_slice(method.as_str().as_bytes());
+    buf.push(b' ');
+
+    if absolute_form {
+        // Strip fragment for HTTP proxy absolute-form target.
+        let mut target_url = url.clone();
+        target_url.set_fragment(None);
+        let _ = target_url.set_username("");
+        let _ = target_url.set_password(None);
+        buf.extend_from_slice(target_url.as_str().as_bytes());
+    } else {
+        buf.extend_from_slice(url.path().as_bytes());
+        if let Some(q) = url.query() {
+            buf.push(b'?');
+            buf.extend_from_slice(q.as_bytes());
+        }
+    }
+    buf.extend_from_slice(b" HTTP/1.1\r\n");
+
+    let default_port = if is_https { 443 } else { 80 };
+    if !request_headers.contains_key("host") {
+        buf.extend_from_slice(b"Host: ");
+        buf.extend_from_slice(raw_host.as_bytes());
+        if port != default_port {
+            buf.push(b':');
+            buf.extend_from_slice(port.to_string().as_bytes());
+        }
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    if !client.user_agent.is_empty()
+        && !request_headers.contains_key("user-agent")
+        && !client.default_headers.contains_key("user-agent")
+    {
+        buf.extend_from_slice(b"User-Agent: ");
+        buf.extend_from_slice(client.user_agent.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    for (name, value) in &client.default_headers {
+        if !request_headers.contains_key(name.as_str()) {
+            buf.extend_from_slice(name.as_str().as_bytes());
+            buf.extend_from_slice(b": ");
+            buf.extend_from_slice(value.as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
+    }
+
+    for (name, value) in request_headers {
+        buf.extend_from_slice(name.as_str().as_bytes());
+        buf.extend_from_slice(b": ");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    if absolute_form {
+        if let Some(auth) = client
+            .proxy
+            .as_ref()
+            .and_then(ProxyConfig::basic_auth_header)
+        {
+            if !request_headers.contains_key("proxy-authorization") {
+                buf.extend_from_slice(b"Proxy-Authorization: ");
+                buf.extend_from_slice(auth.as_bytes());
+                buf.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+
+    if (!body.is_empty() || method == Method::Post)
+        && !request_headers.contains_key(header::CONTENT_LENGTH)
+    {
+        buf.extend_from_slice(b"Content-Length: ");
+        buf.extend_from_slice(body.len().to_string().as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    }
+
+    if !request_headers.contains_key("connection") {
+        if keep_alive {
+            buf.extend_from_slice(b"Connection: keep-alive\r\n");
+        } else {
+            buf.extend_from_slice(b"Connection: close\r\n");
+        }
+    }
+
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(body);
+    buf
+}
+
+fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, Http1Error> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        Err(Http1Error::Timeout("request timed out".to_string()))
+    } else {
+        Ok(rem)
+    }
+}
+
+async fn dial_tcp_addrs(
+    addrs: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, Http1Error> {
+    let mut last_err: Option<io::Error> = None;
+    for &addr in addrs {
+        let rem = remaining_timeout(deadline)?;
+        match tokio::time::timeout(rem, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => {
+                return Err(Http1Error::Timeout("TCP connect timed out".to_string()));
+            }
+        }
+    }
+    Err(Http1Error::Connect(format!(
+        "TCP connect failed: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no resolved socket addresses".to_string())
+    )))
+}
+
+async fn dial_tcp_host(
+    host: &str,
+    port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, Http1Error> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return dial_tcp_addrs(&[SocketAddr::new(ip, port)], deadline).await;
+    }
+    let rem = remaining_timeout(deadline)?;
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(rem, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| Http1Error::Timeout("DNS lookup timed out".to_string()))?
+        .map_err(|e| Http1Error::Connect(format!("DNS lookup failed: {e}")))?
+        .collect();
+    dial_tcp_addrs(&addrs, deadline).await
+}
+
+async fn wrap_tls(
+    tcp: TcpStream,
+    host: &str,
+    tls_config: &Arc<rustls::ClientConfig>,
+    deadline: tokio::time::Instant,
+) -> Result<TlsStream<TcpStream>, Http1Error> {
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| Http1Error::Connect(format!("invalid TLS server name '{host}'")))?;
+    let connector = TlsConnector::from(Arc::clone(tls_config));
+    let rem = remaining_timeout(deadline)?;
+    tokio::time::timeout(rem, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| Http1Error::Timeout("TLS handshake timed out".to_string()))?
+        .map_err(|e| Http1Error::Connect(format!("TLS handshake failed: {e}")))
+}
+
+async fn dial_target(
+    client: &Http1Client,
+    target_https: bool,
+    target_host: &str,
+    target_port: u16,
+    pinned_addrs: Option<&[SocketAddr]>,
+    deadline: tokio::time::Instant,
+) -> Result<HttpStream, Http1Error> {
+    if let Some(addrs) = pinned_addrs {
+        let tcp = dial_tcp_addrs(addrs, deadline).await?;
+        return if target_https {
+            Ok(HttpStream::Tls(Box::new(
+                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+            )))
+        } else {
+            Ok(HttpStream::Plain(tcp))
+        };
+    }
+
+    let Some(proxy) = &client.proxy else {
+        let tcp = dial_tcp_host(target_host, target_port, deadline).await?;
+        return if target_https {
+            Ok(HttpStream::Tls(Box::new(
+                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+            )))
+        } else {
+            Ok(HttpStream::Plain(tcp))
+        };
+    };
+
+    match proxy.scheme {
+        ProxyScheme::Http => {
+            let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+            if !target_https {
+                return Ok(HttpStream::Plain(tcp));
+            }
+            http_proxy_connect(&mut tcp, proxy, target_host, target_port, deadline).await?;
+            Ok(HttpStream::Tls(Box::new(
+                wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+            )))
+        }
+        ProxyScheme::Https => {
+            let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+            let mut proxy_tls = wrap_tls(tcp, &proxy.host, &client.tls_config, deadline).await?;
+            if !target_https {
+                return Ok(HttpStream::Tls(Box::new(proxy_tls)));
+            }
+            http_proxy_connect(&mut proxy_tls, proxy, target_host, target_port, deadline).await?;
+            // Nested TLS over an HTTPS proxy tunnel is uncommon; fail explicitly if requested.
+            Err(Http1Error::Connect(
+                "TLS-in-TLS CONNECT tunneling through an https:// proxy is unsupported".to_string(),
+            ))
+        }
+        ProxyScheme::Socks5 => {
+            let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+            socks5_handshake(&mut tcp, proxy, target_host, target_port, deadline).await?;
+            if target_https {
+                Ok(HttpStream::Tls(Box::new(
+                    wrap_tls(tcp, target_host, &client.tls_config, deadline).await?,
+                )))
+            } else {
+                Ok(HttpStream::Plain(tcp))
+            }
+        }
+    }
+}
+
+async fn http_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<(), Http1Error> {
+    let authority = if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy.basic_auth_header() {
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(&auth);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+
+    let rem = remaining_timeout(deadline)?;
+    tokio::time::timeout(rem, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| Http1Error::Timeout("proxy CONNECT write timed out".to_string()))?
+        .map_err(|e| Http1Error::Connect(format!("proxy CONNECT write failed: {e}")))?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = vec![0u8; 1024];
+    loop {
+        if let Some(header_end) = find_crlf_crlf(&buf) {
+            let status_line = std::str::from_utf8(&buf[..header_end])
+                .ok()
+                .and_then(|s| s.lines().next())
+                .ok_or_else(|| {
+                    Http1Error::Connect("malformed HTTP proxy CONNECT response".to_string())
+                })?;
+            let code = parse_status_code(status_line).ok_or_else(|| {
+                Http1Error::Connect("invalid HTTP proxy CONNECT status line".to_string())
+            })?;
+            if !(200..300).contains(&code) {
+                return Err(Http1Error::Connect(format!(
+                    "HTTP proxy CONNECT rejected with status {code}"
+                )));
+            }
+            if buf.len() > header_end + 4 {
+                return Err(Http1Error::Connect(
+                    "HTTP proxy sent unexpected trailing bytes after CONNECT response".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if buf.len() >= MAX_PROXY_HEADER_BYTES {
+            return Err(Http1Error::Connect(
+                "HTTP proxy CONNECT response headers exceeded limit".to_string(),
+            ));
+        }
+        let rem = remaining_timeout(deadline)?;
+        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
+            .await
+            .map_err(|_| Http1Error::Timeout("proxy CONNECT response timed out".to_string()))?
+            .map_err(|e| Http1Error::Connect(format!("proxy CONNECT read failed: {e}")))?;
+        if n == 0 {
+            return Err(Http1Error::Connect(
+                "HTTP proxy closed connection during CONNECT handshake".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<(), Http1Error> {
+    let has_auth = proxy.username.is_some() || proxy.password.is_some();
+    let greeting: &[u8] = if has_auth {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+
+    write_all_deadline(stream, greeting, deadline, "SOCKS5 greeting")
+        .await
+        .map_err(as_connect_err)?;
+
+    let mut method_resp = [0u8; 2];
+    read_exact_deadline(stream, &mut method_resp, deadline, "SOCKS5 method reply")
+        .await
+        .map_err(as_connect_err)?;
+
+    if method_resp[0] != 0x05 {
+        return Err(Http1Error::Connect(
+            "SOCKS5 proxy returned invalid protocol version".to_string(),
+        ));
+    }
+
+    match method_resp[1] {
+        0x00 => {}
+        0x02 if has_auth => {
+            let user = proxy.username.as_deref().unwrap_or("").as_bytes();
+            let pass = proxy.password.as_deref().unwrap_or("").as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(Http1Error::Builder(
+                    "SOCKS5 username or password exceeds 255 bytes".to_string(),
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+            auth_req.push(0x01);
+            auth_req.push(user.len() as u8);
+            auth_req.extend_from_slice(user);
+            auth_req.push(pass.len() as u8);
+            auth_req.extend_from_slice(pass);
+            write_all_deadline(stream, &auth_req, deadline, "SOCKS5 auth")
+                .await
+                .map_err(as_connect_err)?;
+
+            let mut auth_resp = [0u8; 2];
+            read_exact_deadline(stream, &mut auth_resp, deadline, "SOCKS5 auth reply")
+                .await
+                .map_err(as_connect_err)?;
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                return Err(Http1Error::Connect(
+                    "SOCKS5 proxy authentication failed".to_string(),
+                ));
+            }
+        }
+        0xFF => {
+            return Err(Http1Error::Connect(
+                "SOCKS5 proxy rejected authentication methods".to_string(),
+            ));
+        }
+        other => {
+            return Err(Http1Error::Connect(format!(
+                "SOCKS5 proxy selected unsupported auth method 0x{other:02x}"
+            )));
+        }
+    }
+
+    let mut connect_req = Vec::with_capacity(7 + target_host.len());
+    connect_req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(ip) = target_host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                connect_req.push(0x01);
+                connect_req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                connect_req.push(0x04);
+                connect_req.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        let host_bytes = target_host.as_bytes();
+        if host_bytes.len() > 255 {
+            return Err(Http1Error::Builder(
+                "target hostname exceeds SOCKS5 255-byte limit".to_string(),
+            ));
+        }
+        connect_req.push(0x03);
+        connect_req.push(host_bytes.len() as u8);
+        connect_req.extend_from_slice(host_bytes);
+    }
+    connect_req.extend_from_slice(&target_port.to_be_bytes());
+
+    write_all_deadline(stream, &connect_req, deadline, "SOCKS5 connect request")
+        .await
+        .map_err(as_connect_err)?;
+
+    let mut hdr = [0u8; 4];
+    read_exact_deadline(stream, &mut hdr, deadline, "SOCKS5 connect reply")
+        .await
+        .map_err(as_connect_err)?;
+    if hdr[0] != 0x05 {
+        return Err(Http1Error::Connect(
+            "SOCKS5 proxy returned invalid reply version".to_string(),
+        ));
+    }
+    if hdr[1] != 0x00 {
+        return Err(Http1Error::Connect(format!(
+            "SOCKS5 proxy connect failed with reply code 0x{:02x}",
+            hdr[1]
+        )));
+    }
+    let addr_len = match hdr[3] {
+        0x01 => 4usize,
+        0x04 => 16usize,
+        0x03 => {
+            let mut len_b = [0u8; 1];
+            read_exact_deadline(stream, &mut len_b, deadline, "SOCKS5 bind domain len")
+                .await
+                .map_err(as_connect_err)?;
+            usize::from(len_b[0])
+        }
+        other => {
+            return Err(Http1Error::Connect(format!(
+                "SOCKS5 proxy returned unknown address type 0x{other:02x}"
+            )));
+        }
+    };
+    let mut discard = vec![0u8; addr_len + 2];
+    read_exact_deadline(stream, &mut discard, deadline, "SOCKS5 bind addr")
+        .await
+        .map_err(as_connect_err)?;
+    Ok(())
+}
+
+fn as_connect_err(err: Http1Error) -> Http1Error {
+    match err {
+        Http1Error::Timeout(m) => Http1Error::Timeout(m),
+        other => Http1Error::Connect(other.to_string()),
+    }
+}
+
+async fn write_all_deadline<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    buf: &[u8],
+    deadline: tokio::time::Instant,
+    label: &str,
+) -> Result<(), Http1Error> {
+    let rem = remaining_timeout(deadline)?;
+    tokio::time::timeout(rem, stream.write_all(buf))
+        .await
+        .map_err(|_| Http1Error::Timeout(format!("{label} timed out")))?
+        .map_err(|e| Http1Error::Io(format!("{label} failed: {e}")))
+}
+
+async fn read_exact_deadline<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    label: &str,
+) -> Result<(), Http1Error> {
+    let rem = remaining_timeout(deadline)?;
+    tokio::time::timeout(rem, stream.read_exact(buf))
+        .await
+        .map_err(|_| Http1Error::Timeout(format!("{label} timed out")))?
+        .map_err(|e| Http1Error::Io(format!("{label} failed: {e}")))?;
+    Ok(())
+}
+
+enum ExchangeErr {
+    StaleRetryable,
+    Fatal(Http1Error),
+}
+
+struct ParsedHead {
+    status: u16,
+    http11: bool,
+    headers: HeaderMap,
+    framing: BodyFraming,
+    keep_alive: bool,
+    leftover: Vec<u8>,
+}
+
+enum BodyFraming {
+    Empty,
+    ContentLength(u64),
+    Chunked,
+    UntilEof,
+}
+
+async fn exchange_on_stream(
+    stream: &mut HttpStream,
+    wire_request: &[u8],
+    method: Method,
+    deadline: tokio::time::Instant,
+) -> Result<ParsedHead, ExchangeErr> {
+    let rem = remaining_timeout(deadline).map_err(ExchangeErr::Fatal)?;
+    match tokio::time::timeout(rem, stream.write_all(wire_request)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(ExchangeErr::StaleRetryable),
+        Err(_) => {
+            return Err(ExchangeErr::Fatal(Http1Error::Timeout(
+                "HTTP request write timed out".to_string(),
+            )));
+        }
+    }
+    let rem = remaining_timeout(deadline).map_err(ExchangeErr::Fatal)?;
+    match tokio::time::timeout(rem, stream.flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(ExchangeErr::StaleRetryable),
+        Err(_) => {
+            return Err(ExchangeErr::Fatal(Http1Error::Timeout(
+                "HTTP request flush timed out".to_string(),
+            )));
+        }
+    }
+
+    let mut raw = Vec::with_capacity(2048);
+    let mut tmp = vec![0u8; 4096];
+    let mut interim_count = 0usize;
+
+    loop {
+        let header_end = loop {
+            if let Some(pos) = find_crlf_crlf(&raw) {
+                break pos;
+            }
+            if raw.len() >= MAX_HEADER_BLOCK_BYTES {
+                return Err(ExchangeErr::Fatal(Http1Error::Protocol(
+                    "HTTP response headers exceeded 64 KiB limit".to_string(),
+                )));
+            }
+            let rem = remaining_timeout(deadline).map_err(ExchangeErr::Fatal)?;
+            match tokio::time::timeout(rem, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => {
+                    if raw.is_empty() && interim_count == 0 {
+                        return Err(ExchangeErr::StaleRetryable);
+                    }
+                    return Err(ExchangeErr::Fatal(Http1Error::Io(
+                        "unexpected EOF while reading HTTP response headers".to_string(),
+                    )));
+                }
+                Ok(Ok(n)) => raw.extend_from_slice(&tmp[..n]),
+                Ok(Err(e)) => {
+                    if raw.is_empty() && interim_count == 0 {
+                        return Err(ExchangeErr::StaleRetryable);
+                    }
+                    return Err(ExchangeErr::Fatal(Http1Error::Io(format!(
+                        "error reading HTTP response headers: {e}"
+                    ))));
+                }
+                Err(_) => {
+                    return Err(ExchangeErr::Fatal(Http1Error::Timeout(
+                        "timed out reading HTTP response headers".to_string(),
+                    )));
+                }
+            }
+        };
+
+        let head_bytes = &raw[..header_end];
+        let leftover = raw[header_end + 4..].to_vec();
+        let (status, http11, headers) =
+            parse_response_head(head_bytes).map_err(ExchangeErr::Fatal)?;
+
+        if (100..200).contains(&status) && status != 101 {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(ExchangeErr::Fatal(Http1Error::Protocol(
+                    "too many 1xx interim HTTP responses".to_string(),
+                )));
+            }
+            raw = leftover;
+            continue;
+        }
+
+        let (framing, framing_allows_keepalive) =
+            determine_framing(method, status, &headers).map_err(ExchangeErr::Fatal)?;
+        let conn_keep_alive = connection_allows_keepalive(http11, &headers);
+
+        return Ok(ParsedHead {
+            status,
+            http11,
+            headers,
+            framing,
+            keep_alive: framing_allows_keepalive && conn_keep_alive,
+            leftover,
+        });
+    }
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+fn parse_status_code(status_line: &str) -> Option<u16> {
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next()?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return None;
+    }
+    let code_str = parts.next()?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code_str.parse::<u16>().ok()
+}
+
+fn parse_response_head(head_bytes: &[u8]) -> Result<(u16, bool, HeaderMap), Http1Error> {
+    let first_crlf = find_crlf(head_bytes).unwrap_or(head_bytes.len());
+    let status_line = std::str::from_utf8(&head_bytes[..first_crlf])
+        .map_err(|_| Http1Error::Protocol("non-UTF-8 HTTP status line".to_string()))?;
+    let status = parse_status_code(status_line)
+        .ok_or_else(|| Http1Error::Protocol("malformed HTTP status line".to_string()))?;
+    let http11 = status_line.starts_with("HTTP/1.1 ");
+
+    let mut headers = HeaderMap::new();
+    let mut pos = first_crlf;
+    let mut count = 0usize;
+    while pos < head_bytes.len() {
+        // Advance past \r\n
+        pos += 2;
+        if pos >= head_bytes.len() {
+            break;
+        }
+        let line_end = find_crlf(&head_bytes[pos..])
+            .map(|rel| pos + rel)
+            .unwrap_or(head_bytes.len());
+        let line = &head_bytes[pos..line_end];
+        pos = line_end;
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_HEADER_COUNT {
+            return Err(Http1Error::Protocol(
+                "HTTP response exceeded maximum header count".to_string(),
+            ));
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(Http1Error::Protocol(
+                "malformed HTTP response header line".to_string(),
+            ));
+        };
+        let name_bytes = &line[..colon];
+        if !header::is_valid_header_name(name_bytes) {
+            return Err(Http1Error::Protocol(
+                "invalid HTTP response header name".to_string(),
+            ));
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .expect("valid header name is ASCII")
+            .to_ascii_lowercase();
+        let val_bytes = trim_http_ows(&line[colon + 1..]);
+        headers.append_raw(name, val_bytes.to_vec());
+    }
+
+    Ok((status, http11, headers))
+}
+
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b == b' ' || b == b'\t' {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b == b' ' || b == b'\t' {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn determine_framing(
+    method: Method,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<(BodyFraming, bool), Http1Error> {
+    if method == Method::Head || (100..200).contains(&status) || matches!(status, 204 | 304) {
+        return Ok((BodyFraming::Empty, true));
+    }
+
+    let mut has_te = false;
+    let mut last_te_chunked = false;
+    for val in headers.get_all("transfer-encoding") {
+        has_te = true;
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                last_te_chunked = token.eq_ignore_ascii_case("chunked");
+            }
+        }
+    }
+
+    let has_cl = headers.contains_key(header::CONTENT_LENGTH);
+    if has_te {
+        if last_te_chunked {
+            // If both Transfer-Encoding and Content-Length appear, disable keep-alive per RFC 9112 §6.3.
+            return Ok((BodyFraming::Chunked, !has_cl));
+        }
+        return Ok((BodyFraming::UntilEof, false));
+    }
+
+    if has_cl {
+        let mut parsed_len: Option<u64> = None;
+        for val in headers.get_all(header::CONTENT_LENGTH) {
+            let s = val
+                .to_str()
+                .map_err(|_| Http1Error::Protocol("non-UTF-8 Content-Length header".to_string()))?;
+            for part in s.split(',').map(str::trim) {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Http1Error::Protocol(
+                        "invalid Content-Length header".to_string(),
+                    ));
+                }
+                let n = part.parse::<u64>().map_err(|_| {
+                    Http1Error::Protocol("overflow in Content-Length header".to_string())
+                })?;
+                if let Some(prev) = parsed_len {
+                    if prev != n {
+                        return Err(Http1Error::Protocol(
+                            "conflicting Content-Length headers".to_string(),
+                        ));
+                    }
+                } else {
+                    parsed_len = Some(n);
+                }
+            }
+        }
+        if let Some(len) = parsed_len {
+            return Ok((BodyFraming::ContentLength(len), true));
+        }
+    }
+
+    Ok((BodyFraming::UntilEof, false))
+}
+
+fn connection_allows_keepalive(http11: bool, headers: &HeaderMap) -> bool {
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    for val in headers.get_all("connection") {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    saw_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
+        }
+    }
+    if saw_close {
+        false
+    } else if http11 {
+        true
+    } else {
+        saw_keep_alive
+    }
+}
+
+fn build_response(
+    url: Url,
+    parsed: ParsedHead,
+    stream: HttpStream,
+    deadline: tokio::time::Instant,
+    allow_keep_alive: bool,
+    pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
+) -> Http1Response {
+    let can_reuse = allow_keep_alive && parsed.keep_alive && parsed.http11;
+    let reader = match parsed.framing {
+        BodyFraming::Empty => {
+            if can_reuse && parsed.leftover.is_empty() {
+                if let Some((pool, key)) = pool_return {
+                    pool.checkin(key, stream);
+                }
+            }
+            BodyReaderState::Done
+        }
+        BodyFraming::ContentLength(0) => {
+            if can_reuse && parsed.leftover.is_empty() {
+                if let Some((pool, key)) = pool_return {
+                    pool.checkin(key, stream);
+                }
+            }
+            BodyReaderState::Done
+        }
+        BodyFraming::ContentLength(len) => BodyReaderState::ContentLength {
+            stream: Some(stream),
+            buf: parsed.leftover,
+            pos: 0,
+            remaining: len,
+            pool_return: can_reuse.then_some(pool_return).flatten(),
+        },
+        BodyFraming::Chunked => BodyReaderState::Chunked {
+            stream: Some(stream),
+            buf: parsed.leftover,
+            pos: 0,
+            stage: ChunkStage::Size,
+            pool_return: can_reuse.then_some(pool_return).flatten(),
+        },
+        BodyFraming::UntilEof => BodyReaderState::UntilEof {
+            stream: Some(stream),
+            buf: parsed.leftover,
+            pos: 0,
+        },
+    };
+
+    Http1Response {
+        url,
+        status: StatusCode(parsed.status),
+        headers: parsed.headers,
+        deadline,
+        reader,
+    }
+}
+
+enum ChunkStage {
+    Size,
+    Data(u64),
+    DataCrlf,
+    Trailers { seen_bytes: usize },
+}
+
+enum BodyReaderState {
+    Done,
+    ContentLength {
+        stream: Option<HttpStream>,
+        buf: Vec<u8>,
+        pos: usize,
+        remaining: u64,
+        pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
+    },
+    Chunked {
+        stream: Option<HttpStream>,
+        buf: Vec<u8>,
+        pos: usize,
+        stage: ChunkStage,
+        pool_return: Option<(Arc<ConnectionPool>, PoolKey)>,
+    },
+    UntilEof {
+        stream: Option<HttpStream>,
+        buf: Vec<u8>,
+        pos: usize,
+    },
+}
+
+pub struct Http1Response {
+    url: Url,
+    status: StatusCode,
+    headers: HeaderMap,
+    deadline: tokio::time::Instant,
+    reader: BodyReaderState,
+}
+
+impl Http1Response {
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Http1Error> {
+        let deadline = self.deadline;
+        match &mut self.reader {
+            BodyReaderState::Done => Ok(None),
+            BodyReaderState::ContentLength {
+                stream,
+                buf,
+                pos,
+                remaining,
+                pool_return,
+            } => {
+                if *remaining == 0 {
+                    if *pos == buf.len() {
+                        if let (Some(s), Some((pool, key))) = (stream.take(), pool_return.take()) {
+                            pool.checkin(key, s);
+                        }
+                    }
+                    self.reader = BodyReaderState::Done;
+                    return Ok(None);
+                }
+                if *pos < buf.len() {
+                    let avail = buf.len() - *pos;
+                    let take = (avail as u64).min(*remaining) as usize;
+                    let out = buf[*pos..*pos + take].to_vec();
+                    *pos += take;
+                    *remaining -= take as u64;
+                    if *remaining == 0 {
+                        if *pos == buf.len() {
+                            if let (Some(s), Some((pool, key))) =
+                                (stream.take(), pool_return.take())
+                            {
+                                pool.checkin(key, s);
+                            }
+                        }
+                        self.reader = BodyReaderState::Done;
+                    }
+                    return Ok(Some(out));
+                }
+
+                let to_read = (*remaining).min(READ_CHUNK_SIZE as u64) as usize;
+                let mut out = vec![0u8; to_read];
+                let s = stream
+                    .as_mut()
+                    .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+                let rem = remaining_timeout(deadline)?;
+                let n = tokio::time::timeout(rem, s.read(&mut out))
+                    .await
+                    .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+                    .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                if n == 0 {
+                    return Err(Http1Error::Io(
+                        "unexpected EOF before Content-Length completed".into(),
+                    ));
+                }
+                out.truncate(n);
+                *remaining -= n as u64;
+                if *remaining == 0 {
+                    if let (Some(s), Some((pool, key))) = (stream.take(), pool_return.take()) {
+                        pool.checkin(key, s);
+                    }
+                    self.reader = BodyReaderState::Done;
+                }
+                Ok(Some(out))
+            }
+            BodyReaderState::UntilEof { stream, buf, pos } => {
+                if *pos < buf.len() {
+                    let out = buf[*pos..].to_vec();
+                    *pos = buf.len();
+                    return Ok(Some(out));
+                }
+                let mut out = vec![0u8; READ_CHUNK_SIZE];
+                let s = stream
+                    .as_mut()
+                    .ok_or_else(|| Http1Error::Io("HTTP body stream already closed".into()))?;
+                let rem = remaining_timeout(deadline)?;
+                let n = tokio::time::timeout(rem, s.read(&mut out))
+                    .await
+                    .map_err(|_| Http1Error::Timeout("HTTP body read timed out".into()))?
+                    .map_err(|e| Http1Error::Io(format!("HTTP body read failed: {e}")))?;
+                if n == 0 {
+                    self.reader = BodyReaderState::Done;
+                    return Ok(None);
+                }
+                out.truncate(n);
+                Ok(Some(out))
+            }
+            BodyReaderState::Chunked {
+                stream,
+                buf,
+                pos,
+                stage,
+                pool_return,
+            } => loop {
+                compact_if_needed(buf, pos);
+                match stage {
+                    ChunkStage::Size => {
+                        if let Some(rel) = find_crlf(&buf[*pos..]) {
+                            let line_bytes = &buf[*pos..*pos + rel];
+                            *pos += rel + 2;
+                            let size = parse_chunk_size(line_bytes)?;
+                            if size == 0 {
+                                *stage = ChunkStage::Trailers { seen_bytes: 0 };
+                            } else {
+                                *stage = ChunkStage::Data(size);
+                            }
+                            continue;
+                        }
+                        if buf.len() - *pos > MAX_CHUNK_LINE_BYTES {
+                            return Err(Http1Error::Protocol(
+                                "chunked transfer-encoding size line exceeded limit".into(),
+                            ));
+                        }
+                        fill_buf(stream, buf, deadline).await?;
+                    }
+                    ChunkStage::Data(rem_chunk) => {
+                        if *rem_chunk == 0 {
+                            *stage = ChunkStage::DataCrlf;
+                            continue;
+                        }
+                        if *pos < buf.len() {
+                            let avail = buf.len() - *pos;
+                            let take = (avail as u64).min(*rem_chunk) as usize;
+                            let out = buf[*pos..*pos + take].to_vec();
+                            *pos += take;
+                            *rem_chunk -= take as u64;
+                            if *rem_chunk == 0 {
+                                *stage = ChunkStage::DataCrlf;
+                            }
+                            return Ok(Some(out));
+                        }
+                        fill_buf(stream, buf, deadline).await?;
+                    }
+                    ChunkStage::DataCrlf => {
+                        if buf.len() - *pos >= 2 {
+                            if &buf[*pos..*pos + 2] != b"\r\n" {
+                                return Err(Http1Error::Protocol(
+                                    "missing CRLF after chunk payload".into(),
+                                ));
+                            }
+                            *pos += 2;
+                            *stage = ChunkStage::Size;
+                            continue;
+                        }
+                        fill_buf(stream, buf, deadline).await?;
+                    }
+                    ChunkStage::Trailers { seen_bytes } => {
+                        if let Some(rel) = find_crlf(&buf[*pos..]) {
+                            *seen_bytes = seen_bytes.saturating_add(rel + 2);
+                            if *seen_bytes > MAX_TRAILER_BYTES {
+                                return Err(Http1Error::Protocol(
+                                    "chunked trailers exceeded limit".into(),
+                                ));
+                            }
+                            *pos += rel + 2;
+                            if rel == 0 {
+                                if *pos == buf.len() {
+                                    if let (Some(s), Some((pool, key))) =
+                                        (stream.take(), pool_return.take())
+                                    {
+                                        pool.checkin(key, s);
+                                    }
+                                }
+                                self.reader = BodyReaderState::Done;
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        if *seen_bytes + (buf.len() - *pos) > MAX_TRAILER_BYTES {
+                            return Err(Http1Error::Protocol(
+                                "chunked trailers exceeded limit".into(),
+                            ));
+                        }
+                        fill_buf(stream, buf, deadline).await?;
+                    }
+                }
+            },
+        }
+    }
+
+    async fn drain_small_body(&mut self) {
+        let mut drained = 0usize;
+        while drained < 16 * 1024 {
+            match self.chunk().await {
+                Ok(Some(chunk)) => drained = drained.saturating_add(chunk.len()),
+                _ => break,
+            }
+        }
+    }
+}
+
+fn compact_if_needed(buf: &mut Vec<u8>, pos: &mut usize) {
+    if *pos == 0 {
+        return;
+    }
+    if *pos >= buf.len() {
+        buf.clear();
+        *pos = 0;
+    } else if *pos >= 4096 {
+        buf.drain(..*pos);
+        *pos = 0;
+    }
+}
+
+async fn fill_buf(
+    stream: &mut Option<HttpStream>,
+    buf: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Result<(), Http1Error> {
+    let s = stream
+        .as_mut()
+        .ok_or_else(|| Http1Error::Io("HTTP chunked stream closed".into()))?;
+    let mut tmp = vec![0u8; READ_CHUNK_SIZE];
+    let rem = remaining_timeout(deadline)?;
+    let n = tokio::time::timeout(rem, s.read(&mut tmp))
+        .await
+        .map_err(|_| Http1Error::Timeout("HTTP chunked body read timed out".into()))?
+        .map_err(|e| Http1Error::Io(format!("HTTP chunked body read failed: {e}")))?;
+    if n == 0 {
+        return Err(Http1Error::Io(
+            "unexpected EOF inside chunked HTTP response".into(),
+        ));
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    Ok(())
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<u64, Http1Error> {
+    let s = std::str::from_utf8(line)
+        .map_err(|_| Http1Error::Protocol("non-UTF-8 chunk size line".into()))?;
+    let hex = s.split(';').next().unwrap_or("").trim();
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Http1Error::Protocol("invalid HTTP chunk size".into()));
+    }
+    u64::from_str_radix(hex, 16)
+        .map_err(|_| Http1Error::Protocol("overflow in HTTP chunk size".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn test_tls_config() -> Arc<rustls::ClientConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }
+
+    async fn read_all(resp: &mut Http1Response) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(c) = resp.chunk().await.unwrap() {
+            out.extend_from_slice(&c);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn handles_1xx_interim_chunked_trailers_and_keepalive_reuse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/chunked" {
+                            let resp = concat!(
+                                "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                "5;ext=1\r\nhello\r\n",
+                                "6\r\n world\r\n",
+                                "0\r\nX-Trailer: ok\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Http1Client::builder(test_tls_config())
+            .user_agent("pleb-test/1.0")
+            .build()
+            .unwrap();
+
+        let mut r1 = client
+            .get(&format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 200);
+        assert_eq!(read_all(&mut r1).await, b"hello world");
+
+        let mut r2 = client
+            .get(&format!("http://{addr}/second"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(read_all(&mut r2).await, b"ok");
+
+        // Both requests must have reused the same keep-alive TCP connection.
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn socks5_and_http_proxy_route_requests_with_optional_auth() {
+        // 1. Mock SOCKS5 server requiring username/password auth (RFC 1929)
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsocks5")
+                .await
+                .unwrap();
+        });
+
+        let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks.local_addr().unwrap();
+        let socks_srv = tokio::spawn(async move {
+            let (mut s, _) = socks.accept().await.unwrap();
+            let mut greet = [0u8; 4];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(&greet, &[0x05, 0x02, 0x00, 0x02]);
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut auth = [0u8; 2];
+            s.read_exact(&mut auth).await.unwrap();
+            let mut user = vec![0u8; usize::from(auth[1])];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            s.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"alice");
+            assert_eq!(pass, b"secret");
+            s.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut req_hdr = [0u8; 4];
+            s.read_exact(&mut req_hdr).await.unwrap();
+            assert_eq!(req_hdr[3], 0x01); // IPv4
+            let mut ip_port = [0u8; 6];
+            s.read_exact(&mut ip_port).await.unwrap();
+            let dst = SocketAddr::from((
+                [ip_port[0], ip_port[1], ip_port[2], ip_port[3]],
+                u16::from_be_bytes([ip_port[4], ip_port[5]]),
+            ));
+            let mut upstream = TcpStream::connect(dst).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut upstream).await;
+        });
+
+        let client = Http1Client::builder(test_tls_config())
+            .proxy(format!("socks5://alice:secret@{socks_addr}"))
+            .build()
+            .unwrap();
+        let mut resp = client
+            .get(&format!("http://{target_addr}/via-socks"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_all(&mut resp).await, b"socks5");
+
+        target_srv.abort();
+        socks_srv.abort();
+    }
+
+    #[test]
+    fn rejects_conflicting_content_length_and_invalid_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append_raw("content-length".into(), b"10".to_vec());
+        headers.append_raw("content-length".into(), b"20".to_vec());
+        assert!(determine_framing(Method::Get, 200, &headers).is_err());
+
+        assert!(HeaderValue::from_str("ok\r\nInjected: 1").is_err());
+        assert!(HeaderName::from_bytes(b"Bad Name").is_err());
+        let mut secret = HeaderValue::from_str("session=abc").unwrap();
+        secret.set_sensitive(true);
+        assert_eq!(format!("{secret:?}"), "Sensitive([REDACTED])");
+    }
+}

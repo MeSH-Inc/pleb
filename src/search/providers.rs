@@ -1,6 +1,7 @@
 use crate::extract::html_tree::{has_ancestor_class, Html};
+use crate::transport::http1::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
+use crate::transport::http1::{Http1Client, Http1RequestBuilder};
 use anyhow::Result;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn execute_provider_request(
     provider: ConcreteProvider,
-    request: reqwest::RequestBuilder,
+    request: Http1RequestBuilder,
     now_secs: u64,
 ) -> Result<String, ProviderFailure> {
     let mut resp = request.send().await.map_err(|err| {
@@ -219,7 +220,7 @@ fn parse_failure(provider: ConcreteProvider, err: anyhow::Error) -> ProviderFail
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_json_provider(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     provider: ConcreteProvider,
     secret: &str,
@@ -308,7 +309,7 @@ pub(crate) async fn execute_json_provider(
 
 #[allow(clippy::too_many_arguments)]
 async fn search_brave(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     endpoint: &str,
     effective_query: &str,
@@ -352,7 +353,7 @@ struct TavilyRequest<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_tavily(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
@@ -402,7 +403,7 @@ struct SerperRequest<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_serper(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     endpoint: &str,
     effective_query: &str,
@@ -456,7 +457,7 @@ struct ExaRequest<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_exa(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     endpoint: &str,
     raw_query: &str,
@@ -514,7 +515,7 @@ pub(crate) fn build_searxng_search_url(
 }
 
 async fn search_searxng(
-    client: &reqwest::Client,
+    client: &Http1Client,
     timeout: Duration,
     base_url: &str,
     effective_query: &str,

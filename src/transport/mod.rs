@@ -5,6 +5,7 @@ pub mod cronet;
 #[cfg(feature = "cronet")]
 pub mod cronet_ffi;
 pub(crate) mod encoding;
+pub mod http1;
 pub mod reveal;
 pub mod web_bot_auth;
 
@@ -530,7 +531,7 @@ enum TransportBackend {
     #[cfg(feature = "cronet")]
     Cronet { engine: cronet::Engine },
     Reqwest {
-        client: reqwest::Client,
+        client: http1::Http1Client,
         cookie_jar: Option<Arc<std::sync::Mutex<SessionCookieJar>>>,
     },
     #[cfg(unix)]
@@ -587,11 +588,11 @@ pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
     Ok(ROOT_STORE.get().map(Arc::clone).unwrap_or(arc_store))
 }
 
-/// Process-wide cached `rustls::ClientConfig` for `reqwest` HTTP clients.
-pub(crate) fn shared_reqwest_tls_config() -> Result<rustls::ClientConfig> {
-    static TLS_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+/// Process-wide cached `rustls::ClientConfig` for HTTP/1.1 clients.
+pub(crate) fn shared_reqwest_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     if let Some(cfg) = TLS_CONFIG.get() {
-        return Ok(cfg.clone());
+        return Ok(Arc::clone(cfg));
     }
 
     let root_store = shared_native_root_store()?;
@@ -601,10 +602,10 @@ pub(crate) fn shared_reqwest_tls_config() -> Result<rustls::ClientConfig> {
         .map_err(|e| anyhow::anyhow!("failed to initialize HTTP TLS protocol versions: {e}"))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    // `reqwest` is compiled without the `http2` feature; mirror its default ALPN.
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let _ = TLS_CONFIG.set(cfg.clone());
-    Ok(TLS_CONFIG.get().cloned().unwrap_or(cfg))
+    let arc_cfg = Arc::new(cfg);
+    let _ = TLS_CONFIG.set(Arc::clone(&arc_cfg));
+    Ok(TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
 /// Process-wide cached `rustls::ClientConfig` for `wss://` CDP WebSocket connections.
@@ -626,23 +627,26 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
-fn build_reqwest_client(proxy: Option<&str>, http1_only: bool) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .use_preconfigured_tls(shared_reqwest_tls_config()?)
+fn build_reqwest_client(proxy: Option<&str>, _http1_only: bool) -> Result<http1::Http1Client> {
+    let mut builder = http1::Http1Client::builder(shared_reqwest_tls_config()?)
         .user_agent(chrome_user_agent())
-        .redirect(reqwest::redirect::Policy::none());
-
-    if http1_only {
-        builder = builder.http1_only();
-    }
+        .redirect_policy(http1::RedirectPolicy::None);
 
     if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
-    } else {
-        builder = builder.no_proxy();
+        builder = builder.proxy(proxy_url);
     }
 
     Ok(builder.build()?)
+}
+
+fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
+    static CLIENT: OnceLock<http1::Http1Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = build_reqwest_client(None, true)?;
+    let _ = CLIENT.set(client.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(client))
 }
 
 impl TransportClient {
@@ -1025,7 +1029,7 @@ impl TransportClient {
                     let val = auth.to_sensitive_header_value().map_err(|e| {
                         TransportError::new(TransportErrorKind::Network, e.to_string())
                     })?;
-                    headers.insert(reqwest::header::COOKIE, val);
+                    headers.insert(http1::header::COOKIE, val);
                 }
                 execute_reqwest_get(
                     client,
@@ -1041,6 +1045,7 @@ impl TransportClient {
                         single_hop: true,
                         require_public_capture_headers: opts.require_public_capture_headers,
                     },
+                    None,
                 )
                 .await
             }
@@ -1259,42 +1264,40 @@ struct ResponseHeaderPolicy {
 }
 
 async fn execute_reqwest_get(
-    client: &reqwest::Client,
+    client: &http1::Http1Client,
     url: &str,
-    headers: reqwest::header::HeaderMap,
+    headers: http1::header::HeaderMap,
     timeout: Duration,
     limits: BodySizeLimits,
     policy: ResponseHeaderPolicy,
+    pinned_addrs: Option<Vec<std::net::SocketAddr>>,
 ) -> Result<HttpResponse> {
-    let authenticated_request = headers.contains_key(reqwest::header::AUTHORIZATION)
+    let authenticated_request = headers.contains_key(http1::header::AUTHORIZATION)
         || headers.contains_key("signature")
         || url::Url::parse(url)
             .is_ok_and(|url| !url.username().is_empty() || url.password().is_some());
-    let mut resp = client
-        .get(url)
-        .headers(headers)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(map_reqwest_send_error)?;
+    let mut req = client.get(url).headers(headers).timeout(timeout);
+    if let Some(addrs) = pinned_addrs {
+        req = req.pinned_addrs(addrs);
+    }
+    let mut resp = req.send().await.map_err(map_reqwest_send_error)?;
     let final_url = resp.url().to_string();
     let status = resp.status().as_u16();
     let content_type = resp
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(http1::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let link_values: Vec<&str> = resp
         .headers()
-        .get_all(reqwest::header::LINK)
-        .iter()
+        .get_all(http1::header::LINK)
         .filter_map(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .collect();
     let link_header = (!link_values.is_empty()).then(|| link_values.join(", "));
     let location_header = if (300..400).contains(&status) {
         resp.headers()
-            .get(reqwest::header::LOCATION)
+            .get(http1::header::LOCATION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string())
     } else {
@@ -1302,8 +1305,7 @@ async fn execute_reqwest_get(
     };
     let set_cookies: Vec<String> = resp
         .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
+        .get_all(http1::header::SET_COOKIE)
         .filter_map(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -1653,10 +1655,10 @@ impl SessionCookieJar {
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_reqwest_hops(
-    no_redirect_client: &reqwest::Client,
+    no_redirect_client: &http1::Http1Client,
     cookie_jar: Option<&std::sync::Mutex<SessionCookieJar>>,
     url: &str,
-    mut headers: reqwest::header::HeaderMap,
+    mut headers: http1::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
     opts: &RequestHeaderOptions,
@@ -1679,15 +1681,15 @@ async fn execute_reqwest_hops(
         }
         let mut hop_headers = headers.clone();
         if let Some(jar) = cookie_jar {
-            if !hop_headers.contains_key(reqwest::header::COOKIE) {
+            if !hop_headers.contains_key(http1::header::COOKIE) {
                 if let Ok(parsed) = url::Url::parse(&current_url) {
                     let cookie_val = {
                         let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
                         guard.cookie_header_for(&parsed, SessionCookieJar::now_unix_secs())
                     };
                     if let Some(val) = cookie_val {
-                        if let Ok(hv) = reqwest::header::HeaderValue::from_str(&val) {
-                            hop_headers.insert(reqwest::header::COOKIE, hv);
+                        if let Ok(hv) = http1::header::HeaderValue::from_str(&val) {
+                            hop_headers.insert(http1::header::COOKIE, hv);
                         }
                     }
                 }
@@ -1707,6 +1709,7 @@ async fn execute_reqwest_hops(
                 single_hop: true,
                 require_public_capture_headers: opts.require_public_capture_headers,
             },
+            None,
         )
         .await?;
         if let Some(jar) = cookie_jar {
@@ -1763,13 +1766,13 @@ async fn execute_reqwest_hops(
             )));
         }
         // Never carry old representation validators across a redirect hop.
-        headers.remove(reqwest::header::IF_NONE_MATCH);
-        headers.remove(reqwest::header::IF_MODIFIED_SINCE);
+        headers.remove(http1::header::IF_NONE_MATCH);
+        headers.remove(http1::header::IF_MODIFIED_SINCE);
         if current_parsed
             .as_ref()
             .is_some_and(|prev| prev.origin() != target.origin())
         {
-            headers.remove(reqwest::header::AUTHORIZATION);
+            headers.remove(http1::header::AUTHORIZATION);
         }
         redirect_urls.push(target.to_string());
         current_url = target.into();
@@ -1783,7 +1786,7 @@ async fn execute_reqwest_hops(
 /// verified public socket addresses via `resolve_to_addrs`.
 async fn execute_public_only_get(
     url: &str,
-    mut headers: reqwest::header::HeaderMap,
+    mut headers: http1::header::HeaderMap,
     timeout: Duration,
     max_body_bytes: usize,
     opts: &RequestHeaderOptions,
@@ -1871,18 +1874,7 @@ async fn execute_public_only_get(
             )));
         }
 
-        let builder = reqwest::Client::builder()
-            .use_preconfigured_tls(shared_reqwest_tls_config()?)
-            .user_agent(chrome_user_agent())
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .resolve_to_addrs(host, &resolved);
-        let builder = if opts.force_http1 {
-            builder.http1_only()
-        } else {
-            builder
-        };
-        let pinned_client = builder.build()?;
+        let pinned_client = shared_pinned_http1_client()?;
 
         let mut resp = execute_reqwest_get(
             &pinned_client,
@@ -1898,6 +1890,7 @@ async fn execute_public_only_get(
                 single_hop: true,
                 require_public_capture_headers: opts.require_public_capture_headers,
             },
+            Some(resolved),
         )
         .await?;
         resp.cache_evidence.verified_public_egress = true;
@@ -1934,8 +1927,8 @@ async fn execute_public_only_get(
                 format!("blocked unsafe redirect to {target}"),
             )));
         }
-        headers.remove(reqwest::header::IF_NONE_MATCH);
-        headers.remove(reqwest::header::IF_MODIFIED_SINCE);
+        headers.remove(http1::header::IF_NONE_MATCH);
+        headers.remove(http1::header::IF_MODIFIED_SINCE);
         redirect_urls.push(target.to_string());
         current_url = target.into();
     }
@@ -1945,8 +1938,8 @@ async fn execute_public_only_get(
 fn request_headers_reqwest(
     url: &str,
     opts: &RequestHeaderOptions,
-) -> Result<reqwest::header::HeaderMap> {
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+) -> Result<http1::header::HeaderMap> {
+    use http1::header::{HeaderMap, HeaderName, HeaderValue};
     let mut headers = HeaderMap::new();
     for (name, value) in request_header_pairs(false, url, opts)? {
         headers.insert(
@@ -1957,7 +1950,7 @@ fn request_headers_reqwest(
     Ok(headers)
 }
 
-fn map_reqwest_send_error(err: reqwest::Error) -> anyhow::Error {
+fn map_reqwest_send_error(err: http1::Http1Error) -> anyhow::Error {
     if err.is_timeout() {
         return anyhow::Error::new(TransportError::new(
             TransportErrorKind::Timeout,

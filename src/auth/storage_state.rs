@@ -356,15 +356,16 @@ impl EphemeralAuthHeader {
         self.0.as_str()
     }
 
-    /// Converts the header into a `reqwest::header::HeaderValue` marked sensitive.
+    /// Converts the header into a sensitive `HeaderValue`.
     pub fn to_sensitive_header_value(
         &self,
-    ) -> Result<reqwest::header::HeaderValue, StorageStateError> {
-        let mut val = reqwest::header::HeaderValue::from_str(self.0.as_str()).map_err(|_| {
-            StorageStateError::InvalidCookie(
-                "cookie header contains invalid HTTP header octets".to_string(),
-            )
-        })?;
+    ) -> Result<crate::transport::http1::header::HeaderValue, StorageStateError> {
+        let mut val = crate::transport::http1::header::HeaderValue::from_str(self.0.as_str())
+            .map_err(|_| {
+                StorageStateError::InvalidCookie(
+                    "cookie header contains invalid HTTP header octets".to_string(),
+                )
+            })?;
         val.set_sensitive(true);
         Ok(val)
     }

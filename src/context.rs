@@ -19,10 +19,6 @@ pub(crate) enum SearchRedirectError {
     LimitReached,
 }
 
-fn http_origin(url: &url::Url) -> (&str, Option<&str>, Option<u16>) {
-    (url.scheme(), url.host_str(), url.port_or_known_default())
-}
-
 /// Isolated, invocation-owned state for domain-pinned `--storage-state`
 /// authenticated sessions.
 pub struct AuthenticatedSession {
@@ -321,7 +317,7 @@ pub struct RuntimeContext {
     pub robots: RobotsCache,
     robots_client: Mutex<Option<Arc<TransportClient>>>,
     auth_session: Option<Arc<AuthenticatedSession>>,
-    http_client: Mutex<Option<reqwest::Client>>,
+    http_client: Mutex<Option<crate::transport::http1::Http1Client>>,
     http1_client: Mutex<Option<Arc<TransportClient>>>,
     web_bot_auth_signer: Mutex<Option<Option<Arc<WebBotAuthSigner>>>>,
     cdp_renderer: Mutex<Option<Option<Arc<CdpRenderer>>>>,
@@ -558,7 +554,8 @@ impl RuntimeContext {
     }
 
     /// Lazily build the shared search-provider client with origin-bound redirects.
-    pub fn http_client(&self) -> Result<reqwest::Client> {
+    pub fn http_client(&self) -> Result<crate::transport::http1::Http1Client> {
+        use crate::transport::http1::{header, Http1Client, RedirectPolicy};
         let mut guard = self
             .http_client
             .lock()
@@ -566,29 +563,20 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
-        let mut default_headers = reqwest::header::HeaderMap::new();
+        let mut default_headers = header::HeaderMap::new();
         default_headers.insert(
-            reqwest::header::ACCEPT_ENCODING,
-            reqwest::header::HeaderValue::from_static("gzip, deflate"),
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("gzip, deflate"),
         );
-        let mut builder = reqwest::Client::builder()
-            .use_preconfigured_tls(crate::transport::shared_reqwest_tls_config()?)
+        let mut builder = Http1Client::builder(crate::transport::shared_reqwest_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().first().map(http_origin) != Some(http_origin(attempt.url())) {
-                    return attempt.error(SearchRedirectError::OriginChanged);
-                }
-                if attempt.previous().len() >= 5 {
-                    return attempt.error(SearchRedirectError::LimitReached);
-                }
-                attempt.follow()
-            }))
+            .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
             .timeout(self.config.timeout);
         if let Some(proxy_url) = self.config.proxy.as_deref() {
             let trimmed = proxy_url.trim();
             if !trimmed.is_empty() {
-                builder = builder.proxy(reqwest::Proxy::all(trimmed)?);
+                builder = builder.proxy(trimmed);
             }
         }
         let client = builder.build()?;

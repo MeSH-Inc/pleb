@@ -1,5 +1,6 @@
+use super::http1::header::{HeaderMap, CONTENT_ENCODING};
+use super::http1::{Http1Error, Http1Response};
 use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
-use reqwest::header::{HeaderMap, CONTENT_ENCODING};
 use std::io::{self, Write};
 
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
@@ -12,7 +13,7 @@ pub(crate) enum ContentEncoding {
 
 #[derive(Debug)]
 pub(crate) enum BodyReadError {
-    Transport(reqwest::Error),
+    Transport(Http1Error),
     TooLarge { limit_bytes: usize },
     Decode(String),
 }
@@ -251,10 +252,10 @@ fn decode_single_layer(
     decoder.finish(limit)
 }
 
-/// Reads a `reqwest::Response` body while streaming bounded `Content-Encoding` decompression
+/// Reads an `Http1Response` body while streaming bounded `Content-Encoding` decompression
 /// (`gzip`, `deflate`, and stacked combinations) directly into a `limit`-capped buffer.
 pub(crate) async fn read_reqwest_body_bounded(
-    resp: &mut reqwest::Response,
+    resp: &mut Http1Response,
     limit: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
     let encodings = parse_content_encodings(resp.headers())?;
@@ -305,10 +306,10 @@ pub(crate) async fn read_reqwest_body_bounded(
 
 #[cfg(test)]
 mod tests {
+    use super::super::http1::header::HeaderValue;
     use super::*;
     use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
     use flate2::Compression;
-    use reqwest::header::HeaderValue;
 
     #[test]
     fn decodes_multi_member_gzip_zlib_and_raw_deflate() {
