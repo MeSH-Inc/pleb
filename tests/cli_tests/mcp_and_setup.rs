@@ -1923,7 +1923,7 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
         ..Default::default()
     })
     .unwrap();
-    let map = pleb::crawl::map(
+    let err = pleb::crawl::map(
         &context,
         &format!("http://{address}/docs"),
         pleb::crawl::MapOptions {
@@ -1934,9 +1934,11 @@ async fn mcp_exploration_rejects_private_and_userinfo_seeds_before_requests() {
         },
     )
     .await
-    .unwrap();
-    assert!(map.urls.is_empty());
-    assert_eq!(map.sitemaps_fetched, 0);
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("local or private host"),
+        "expected fail-closed public-only seed error, got: {err:#}"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await

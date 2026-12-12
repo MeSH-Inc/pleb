@@ -307,6 +307,31 @@ impl<'a> DiscoveryPolicy<'a> {
     }
 }
 
+fn validate_public_seed(ctx: &RuntimeContext, parsed: &Url, public_only: bool) -> Result<()> {
+    if !public_only {
+        return Ok(());
+    }
+    if ctx.is_authenticated() {
+        anyhow::bail!("public-only traversal cannot run in authenticated mode");
+    }
+    if ctx.config.proxy.is_some() {
+        anyhow::bail!("public-only traversal cannot run when an explicit proxy is configured");
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("public-only traversal requires an http:// or https:// seed URL");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("public-only traversal rejects URLs containing userinfo credentials");
+    }
+    let Some(host) = parsed.host_str() else {
+        anyhow::bail!("public-only traversal seed URL is missing a host");
+    };
+    if crate::policy::is_local_or_private_host(host) {
+        anyhow::bail!("public-only traversal refuses local or private host '{host}'");
+    }
+    Ok(())
+}
+
 fn validate_authenticated_seed(
     ctx: &RuntimeContext,
     parsed: &Url,
@@ -444,6 +469,7 @@ pub async fn crawl(
     parsed.set_fragment(None);
     let start_url = parsed.as_str();
     let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
+    validate_public_seed(ctx, &parsed, options.public_only)?;
     let max_pages = options.max_pages as usize;
     let max_attempts = options
         .max_attempts
@@ -1227,6 +1253,7 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     parsed.set_fragment(None);
     let start_url = parsed.as_str();
     let authorized_seed_origin = validate_authenticated_seed(ctx, &parsed)?;
+    validate_public_seed(ctx, &parsed, options.public_only)?;
     let limit = options.limit as usize;
     let max_attempts = options.max_attempts as usize;
 

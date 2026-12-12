@@ -23,6 +23,17 @@ pub(crate) struct RobotsRules {
 }
 
 impl RobotsRules {
+    pub(crate) fn disallow_all() -> Self {
+        Self {
+            rules: vec![RobotsRule {
+                pattern: "/".to_string(),
+                allow: false,
+            }],
+            sitemaps: Vec::new(),
+            crawl_delay: None,
+        }
+    }
+
     fn parse(body: &str, agent: &str) -> Self {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum GroupMatch {
@@ -194,15 +205,12 @@ impl RobotsCache {
         fresh_since: Option<Instant>,
     ) -> bool {
         let Some(origin) = origin_for_url(url) else {
-            return true;
+            return false;
         };
 
-        let Some(rules) = self
+        let rules = self
             .get_robots(client, &origin, public_only, fresh_since)
-            .await
-        else {
-            return true;
-        };
+            .await;
 
         rules.is_url_allowed(url)
     }
@@ -223,7 +231,7 @@ impl RobotsCache {
         public_only: bool,
     ) -> Option<Arc<RobotsRules>> {
         let origin = origin_for_url(url)?;
-        self.get_robots(client, &origin, public_only, None).await
+        Some(self.get_robots(client, &origin, public_only, None).await)
     }
 
     /// Extract the applicable `Crawl-delay` directive (in seconds) for our user agent or `*`.
@@ -234,7 +242,7 @@ impl RobotsCache {
         public_only: bool,
     ) -> Option<Duration> {
         let origin = origin_for_url(url)?;
-        let rules = self.get_robots(client, &origin, public_only, None).await?;
+        let rules = self.get_robots(client, &origin, public_only, None).await;
         rules.crawl_delay
     }
 
@@ -244,21 +252,23 @@ impl RobotsCache {
         origin: &str,
         public_only: bool,
         fresh_since: Option<Instant>,
-    ) -> Option<Arc<RobotsRules>> {
+    ) -> Arc<RobotsRules> {
         let cache_key = if public_only {
             format!("pub:{origin}")
         } else {
             origin.to_string()
         };
         if let Some(cached) = self.get_cached(&cache_key, fresh_since) {
-            return Some(cached);
+            return cached;
         }
 
-        let origin_lock = self.origin_lock(&cache_key)?;
+        let Some(origin_lock) = self.origin_lock(&cache_key) else {
+            return Arc::new(RobotsRules::disallow_all());
+        };
         let _guard = origin_lock.lock().await;
 
         if let Some(cached) = self.get_cached(&cache_key, fresh_since) {
-            return Some(cached);
+            return cached;
         }
 
         // RFC 9309 §2.5 recommends parsing at least the first 500 KiB; cap at 512 KiB
@@ -269,7 +279,7 @@ impl RobotsCache {
             public_only,
             ..Default::default()
         };
-        let resp = client
+        let Ok(resp) = client
             .get_with_request_options(
                 &robots_url,
                 client.default_timeout(),
@@ -277,17 +287,26 @@ impl RobotsCache {
                 &opts,
             )
             .await
-            .ok()?;
-        let robots_body = match resp.status {
-            200 => resp.text(),
-            404 | 410 => String::new(),
-            _ => return None,
+        else {
+            // RFC 9309 §2.3.1.4: unreachable/network/oversized failures fail closed
+            // without poisoning the 1-hour cache.
+            return Arc::new(RobotsRules::disallow_all());
+        };
+        let rules = match resp.status {
+            // RFC 9309 §2.3.1.1: 2xx responses parse robots.txt rules.
+            200..=299 => Arc::new(RobotsRules::parse(&resp.text(), AGENT_NAME)),
+            // RFC 9309 §2.3.1.4: 429 and 5xx (and unresolved non-2xx/4xx) fail closed
+            // without caching for the full TTL so recovery takes effect immediately.
+            429 | 500..=599 => return Arc::new(RobotsRules::disallow_all()),
+            // RFC 9309 §2.3.1.3: 4xx (other than 429) grants full allow.
+            400..=499 => Arc::new(RobotsRules::default()),
+            _ => return Arc::new(RobotsRules::disallow_all()),
         };
 
-        let rules = Arc::new(RobotsRules::parse(&robots_body, AGENT_NAME));
-        let mut cache = self.entries.lock().ok()?;
-        cache_robots(&mut cache, cache_key, Arc::clone(&rules), Instant::now());
-        Some(rules)
+        if let Ok(mut cache) = self.entries.lock() {
+            cache_robots(&mut cache, cache_key, Arc::clone(&rules), Instant::now());
+        }
+        rules
     }
 
     fn get_cached(&self, origin: &str, fresh_since: Option<Instant>) -> Option<Arc<RobotsRules>> {
