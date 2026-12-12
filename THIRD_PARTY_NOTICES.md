@@ -54,7 +54,7 @@ All 137 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | :--- | :--- | :--- | :--- |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | https://github.com/oyvindln/adler2 |
 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
-| `anyhow` | `1.0.102` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
+| `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `bitflags` | `2.11.0` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
 | `bytes` | `1.11.1` | `MIT` | https://github.com/tokio-rs/bytes |
@@ -73,7 +73,7 @@ All 137 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `fastrand` | `2.3.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/fastrand |
 | `find-msvc-tools` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `flate2` | `1.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs |
-| `form_urlencoded` | `1.2.2` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
+| `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `hayro-ccitt` | `0.4.0` | `Apache-2.0 OR MIT` | https://github.com/LaurenzV/hayro |
 | `hayro-cmap` | `0.1.2` | `Apache-2.0 OR MIT` | https://github.com/LaurenzV/hayro |
@@ -101,7 +101,7 @@ All 137 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `markup5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
 | `memchr` | `2.8.0` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
-| `mio` | `1.1.1` | `MIT` | https://github.com/tokio-rs/mio |
+| `mio` | `1.2.4` | `MIT` | https://github.com/tokio-rs/mio |
 | `new_debug_unreachable` | `1.0.6` | `MIT` | https://github.com/mbrubeck/rust-debug-unreachable |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | https://github.com/matklad/once_cell |
 | `openssl-probe` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/rustls/openssl-probe |
@@ -136,7 +136,7 @@ All 137 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `serde_core` | `1.0.228` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive` | `1.0.228` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive_internals` | `0.30.0` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_json` | `1.0.149` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `shlex` | `1.3.0` | `MIT OR Apache-2.0` | https://github.com/comex/rust-shlex |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | https://github.com/vorner/signal-hook |
 | `simd-adler32` | `0.3.8` | `MIT` | https://github.com/mcountryman/simd-adler32 |
@@ -154,13 +154,13 @@ All 137 direct and transitive Rust crates pinned in `Cargo.lock` are distributed
 | `thiserror` | `2.0.18` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | `2.0.18` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
 | `tinystr` | `0.8.2` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
-| `tokio` | `1.50.0` | `MIT` | https://github.com/tokio-rs/tokio |
-| `tokio-macros` | `2.6.1` | `MIT` | https://github.com/tokio-rs/tokio |
+| `tokio` | `1.54.2` | `MIT` | https://github.com/tokio-rs/tokio |
+| `tokio-macros` | `2.7.2` | `MIT` | https://github.com/tokio-rs/tokio |
 | `tokio-rustls` | `0.26.4` | `MIT OR Apache-2.0` | https://github.com/rustls/tokio-rustls |
 | `unicase` | `2.10.0` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/unicase |
 | `unicode-ident` | `1.0.24` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident |
 | `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted |
-| `url` | `2.5.8` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
+| `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `utf-8` | `0.7.6` | `MIT OR Apache-2.0` | https://github.com/SimonSapin/rust-utf8 |
 | `utf8_iter` | `1.0.4` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter |
 | `wasi` | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasi |
