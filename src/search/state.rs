@@ -567,14 +567,14 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(err) => {
-            tracing::warn!("failed to read search state {}: {}", path.display(), err);
+            crate::log::warn!("failed to read search state {}: {}", path.display(), err);
             return BTreeMap::new();
         }
     };
     match serde_json::from_str(&raw) {
         Ok(map) => map,
         Err(err) => {
-            tracing::warn!(
+            crate::log::warn!(
                 "search state {} contains corrupted JSON, starting empty: {}",
                 path.display(),
                 err

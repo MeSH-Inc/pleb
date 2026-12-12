@@ -179,7 +179,7 @@ impl PassiveAttachSession {
             RpcCallOutcome::Ok(_) => Ok(true),
             RpcCallOutcome::RpcErr(err) => {
                 if err.code != CDP_ERR_METHOD_NOT_FOUND {
-                    tracing::debug!(
+                    crate::log::debug!(
                         "passive CDP best-effort method {method} returned error ({}): {}",
                         err.code,
                         err.message

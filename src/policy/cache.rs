@@ -51,7 +51,7 @@ impl SiteCache {
             let mut entries = match read_cache_map(path) {
                 Ok(map) => map,
                 Err(CacheReadError::Corrupt(err)) => {
-                    tracing::warn!(
+                    crate::log::warn!(
                         "site cache {} contains corrupted JSON, starting empty: {}",
                         path.display(),
                         err
@@ -59,7 +59,7 @@ impl SiteCache {
                     HashMap::new()
                 }
                 Err(CacheReadError::Io(err)) => {
-                    tracing::warn!("failed to read site cache {}: {}", path.display(), err);
+                    crate::log::warn!("failed to read site cache {}: {}", path.display(), err);
                     HashMap::new()
                 }
             };
@@ -125,7 +125,7 @@ impl SiteCache {
         let lock_file = match acquire_cache_lock(path) {
             Ok(file) => file,
             Err(err) => {
-                tracing::warn!("failed to lock site cache {}: {}", path.display(), err);
+                crate::log::warn!("failed to lock site cache {}: {}", path.display(), err);
                 return;
             }
         };
@@ -133,7 +133,7 @@ impl SiteCache {
         let mut merged = match read_cache_map(path) {
             Ok(map) => map,
             Err(CacheReadError::Corrupt(err)) => {
-                tracing::warn!(
+                crate::log::warn!(
                     "site cache {} contains corrupted JSON, rebuilding: {}",
                     path.display(),
                     err
@@ -141,7 +141,7 @@ impl SiteCache {
                 HashMap::new()
             }
             Err(CacheReadError::Io(err)) => {
-                tracing::warn!(
+                crate::log::warn!(
                     "failed to read site cache {} before update, refusing to overwrite: {}",
                     path.display(),
                     err
@@ -167,7 +167,7 @@ impl SiteCache {
 
         bound_hosts(&mut merged);
         if let Err(err) = save_atomic(path, &merged) {
-            tracing::warn!("failed to save site cache {}: {}", path.display(), err);
+            crate::log::warn!("failed to save site cache {}: {}", path.display(), err);
         }
 
         if let Ok(mut guard) = self.entries.lock() {

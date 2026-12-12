@@ -349,14 +349,13 @@ fn build_crawl_failure(
 ) -> CrawlFailure {
     let failure_url = if ctx.is_authenticated() {
         let origin = sanitize_diagnostic_origin(raw_url);
-        tracing::debug!(
-            origin = %origin,
-            kind = err.kind(),
-            "authenticated exploration failure"
+        crate::log::debug!(
+            "authenticated exploration failure origin={origin} kind={}",
+            err.kind()
         );
         origin
     } else {
-        tracing::debug!("exploration failure {}: {}", raw_url, err);
+        crate::log::debug!("exploration failure {}: {}", raw_url, err);
         raw_url.to_string()
     };
     CrawlFailure {

@@ -41,7 +41,7 @@ impl SiteRules {
             Ok(data) => Some(data),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => {
-                tracing::warn!(
+                crate::log::warn!(
                     "failed to read site-rules overlay {}: {}",
                     overlay_path.display(),
                     err
@@ -86,7 +86,7 @@ fn parse_rule_map(data: &str, source: &str) -> HashMap<String, SiteRule> {
     match serde_json::from_str::<RuleFile>(data) {
         Ok(file) => file.rules,
         Err(err) => {
-            tracing::warn!("invalid {} site-rules.json ignored: {}", source, err);
+            crate::log::warn!("invalid {} site-rules.json ignored: {}", source, err);
             HashMap::new()
         }
     }

@@ -14,6 +14,7 @@ pub mod search;
 pub mod traversal;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -355,14 +356,477 @@ pub fn property_names<T: JsonSchema>() -> Vec<String> {
 pub fn parse_group<T: DeserializeOwned>(
     arguments: &Map<String, Value>,
 ) -> Result<T, ArgumentError> {
-    serde_path_to_error::deserialize(arguments).map_err(|error| {
-        let path = error.path().to_string();
-        ArgumentError::Invalid {
-            // The root of the argument object displays as ".".
-            path: if path == "." { String::new() } else { path },
-            message: error.inner().to_string(),
-        }
+    let track = PathTracker::default();
+    T::deserialize(TrackedMapDeserializer {
+        map: arguments,
+        track: &track,
     })
+    .map_err(|error| ArgumentError::Invalid {
+        path: track.take_error_path(),
+        message: error.to_string(),
+    })
+}
+
+enum PathSegment {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Default)]
+struct PathTracker {
+    stack: RefCell<Vec<PathSegment>>,
+    error_path: RefCell<Option<String>>,
+}
+
+impl PathTracker {
+    fn push_key(&self, key: &str) {
+        self.stack
+            .borrow_mut()
+            .push(PathSegment::Key(key.to_owned()));
+    }
+
+    fn push_index(&self, index: usize) {
+        self.stack.borrow_mut().push(PathSegment::Index(index));
+    }
+
+    fn pop(&self) {
+        self.stack.borrow_mut().pop();
+    }
+
+    fn capture_error(&self) {
+        let mut slot = self.error_path.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let stack = self.stack.borrow();
+        let mut rendered = String::new();
+        for segment in stack.iter() {
+            match segment {
+                PathSegment::Key(key) => {
+                    if !rendered.is_empty() {
+                        rendered.push('.');
+                    }
+                    rendered.push_str(key);
+                }
+                PathSegment::Index(index) => {
+                    use std::fmt::Write as _;
+                    let _ = write!(rendered, "[{index}]");
+                }
+            }
+        }
+        *slot = Some(rendered);
+    }
+
+    fn take_error_path(&self) -> String {
+        self.error_path.borrow_mut().take().unwrap_or_default()
+    }
+}
+
+struct TrackedMapDeserializer<'de, 't> {
+    map: &'de Map<String, Value>,
+    track: &'t PathTracker,
+}
+
+impl<'de> Deserializer<'de> for TrackedMapDeserializer<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(TrackedMapAccess {
+            iter: self.map.iter(),
+            pending: None,
+            track: self.track,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct TrackedValue<'de, 't> {
+    value: &'de Value,
+    track: &'t PathTracker,
+}
+
+impl<'de> Deserializer<'de> for TrackedValue<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeqAccess {
+                iter: items.iter().enumerate(),
+                track: self.track,
+            }),
+            Value::Object(map) => visitor.visit_map(TrackedMapAccess {
+                iter: map.iter(),
+                pending: None,
+                track: self.track,
+            }),
+            _ => self.value.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeqAccess {
+                iter: items.iter().enumerate(),
+                track: self.track,
+            }),
+            _ => self.value.deserialize_seq(visitor),
+        }
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeqAccess {
+                iter: items.iter().enumerate(),
+                track: self.track,
+            }),
+            _ => self.value.deserialize_tuple(len, visitor),
+        }
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Array(items) => visitor.visit_seq(TrackedSeqAccess {
+                iter: items.iter().enumerate(),
+                track: self.track,
+            }),
+            _ => self.value.deserialize_tuple_struct(name, len, visitor),
+        }
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Object(map) => visitor.visit_map(TrackedMapAccess {
+                iter: map.iter(),
+                pending: None,
+                track: self.track,
+            }),
+            _ => self.value.deserialize_map(visitor),
+        }
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Object(map) => visitor.visit_map(TrackedMapAccess {
+                iter: map.iter(),
+                pending: None,
+                track: self.track,
+            }),
+            Value::Array(items) => visitor.visit_seq(TrackedSeqAccess {
+                iter: items.iter().enumerate(),
+                track: self.track,
+            }),
+            _ => self.value.deserialize_struct(name, fields, visitor),
+        }
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.value {
+            Value::Object(map) if map.len() == 1 => {
+                let (variant, payload) = map.iter().next().expect("checked len == 1");
+                visitor.visit_enum(TrackedEnumAccess {
+                    variant,
+                    payload,
+                    track: self.track,
+                })
+            }
+            _ => self.value.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_bool(visitor)
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_i8(visitor)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_i16(visitor)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_i32(visitor)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_i64(visitor)
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_i128(visitor)
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_u8(visitor)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_u16(visitor)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_u32(visitor)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_u64(visitor)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_u128(visitor)
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_f32(visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_f64(visitor)
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_char(visitor)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_str(visitor)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_string(visitor)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_byte_buf(visitor)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_unit(visitor)
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_unit_struct(name, visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_identifier(visitor)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.value.deserialize_ignored_any(visitor)
+    }
+}
+
+struct TrackedMapAccess<'de, 't> {
+    iter: serde_json::map::Iter<'de>,
+    pending: Option<(&'de str, &'de Value)>,
+    track: &'t PathTracker,
+}
+
+impl<'de> de::MapAccess<'de> for TrackedMapAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((key, value)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.pending = Some((key.as_str(), value));
+        seed.deserialize(de::value::BorrowedStrDeserializer::<serde_json::Error>::new(key.as_str()))
+            .map(Some)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let (key, value) = self
+            .pending
+            .take()
+            .expect("next_value_seed called without preceding next_key_seed");
+        self.track.push_key(key);
+        let result = seed.deserialize(TrackedValue {
+            value,
+            track: self.track,
+        });
+        if result.is_err() {
+            self.track.capture_error();
+        }
+        self.track.pop();
+        result
+    }
+}
+
+struct TrackedSeqAccess<'de, 't> {
+    iter: std::iter::Enumerate<std::slice::Iter<'de, Value>>,
+    track: &'t PathTracker,
+}
+
+impl<'de> de::SeqAccess<'de> for TrackedSeqAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some((index, value)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.track.push_index(index);
+        let result = seed.deserialize(TrackedValue {
+            value,
+            track: self.track,
+        });
+        if result.is_err() {
+            self.track.capture_error();
+        }
+        self.track.pop();
+        result.map(Some)
+    }
+}
+
+struct TrackedEnumAccess<'de, 't> {
+    variant: &'de str,
+    payload: &'de Value,
+    track: &'t PathTracker,
+}
+
+impl<'de, 't> de::EnumAccess<'de> for TrackedEnumAccess<'de, 't> {
+    type Error = serde_json::Error;
+    type Variant = TrackedVariantAccess<'de, 't>;
+
+    fn variant_seed<V: de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let key = seed.deserialize(
+            de::value::BorrowedStrDeserializer::<serde_json::Error>::new(self.variant),
+        )?;
+        Ok((
+            key,
+            TrackedVariantAccess {
+                variant: self.variant,
+                payload: self.payload,
+                track: self.track,
+            },
+        ))
+    }
+}
+
+struct TrackedVariantAccess<'de, 't> {
+    variant: &'de str,
+    payload: &'de Value,
+    track: &'t PathTracker,
+}
+
+impl<'de> de::VariantAccess<'de> for TrackedVariantAccess<'de, '_> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        self.payload.deserialize_unit(de::IgnoredAny).map(|_| ())
+    }
+
+    fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        self.track.push_key(self.variant);
+        let result = seed.deserialize(TrackedValue {
+            value: self.payload,
+            track: self.track,
+        });
+        if result.is_err() {
+            self.track.capture_error();
+        }
+        self.track.pop();
+        result
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.track.push_key(self.variant);
+        let result = TrackedValue {
+            value: self.payload,
+            track: self.track,
+        }
+        .deserialize_tuple(len, visitor);
+        if result.is_err() {
+            self.track.capture_error();
+        }
+        self.track.pop();
+        result
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.track.push_key(self.variant);
+        let result = TrackedValue {
+            value: self.payload,
+            track: self.track,
+        }
+        .deserialize_struct("", fields, visitor);
+        if result.is_err() {
+            self.track.capture_error();
+        }
+        self.track.pop();
+        result
+    }
 }
 
 fn schema_generator() -> SchemaGenerator {
@@ -898,6 +1362,42 @@ mod tests {
         assert_eq!(
             catalog["properties"]["focus"]["description"],
             "Query text.\n\nSecond paragraph, shown only by `--help` and `pleb schema`."
+        );
+    }
+
+    #[test]
+    fn parse_group_tracks_nested_object_array_and_root_paths() {
+        #[derive(Debug, Deserialize)]
+        struct Nested {
+            #[allow(dead_code)]
+            required: String,
+            #[allow(dead_code)]
+            items: Vec<NestedItem>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct NestedItem {
+            #[allow(dead_code)]
+            count: SearchLimit,
+        }
+
+        let Value::Object(missing_root) = json!({"items": []}) else {
+            unreachable!()
+        };
+        let err = parse_group::<Nested>(&missing_root).unwrap_err();
+        assert!(matches!(err, ArgumentError::Invalid { ref path, .. } if path.is_empty()));
+
+        let Value::Object(bad_nested) =
+            json!({"required": "ok", "items": [{"count": 2}, {"count": 99}]})
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            parse_group::<Nested>(&bad_nested).unwrap_err(),
+            ArgumentError::Invalid {
+                path: "items[1].count".into(),
+                message: "must be between 1 and 20".into(),
+            }
         );
     }
 }

@@ -965,7 +965,7 @@ async fn search_auto(
                 });
             }
             Err(failure) => {
-                tracing::warn!(
+                crate::log::warn!(
                     "search provider {} failed ({}); trying next candidate",
                     provider.as_str(),
                     failure.message
@@ -1111,7 +1111,7 @@ async fn search_federated(
             let (slot, provider, res) = match joined {
                 Ok(tuple) => tuple,
                 Err(err) => {
-                    tracing::warn!("federated search task panicked/cancelled: {err}");
+                    crate::log::warn!("federated search task panicked/cancelled: {err}");
                     continue;
                 }
             };
@@ -1128,7 +1128,7 @@ async fn search_federated(
                     successes.push((slot, provider, results));
                 }
                 Err(failure) => {
-                    tracing::warn!(
+                    crate::log::warn!(
                         "federated search provider {} failed: {}",
                         provider.as_str(),
                         failure.message

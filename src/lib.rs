@@ -56,6 +56,7 @@ pub mod daemon;
 pub mod evidence;
 pub mod extract;
 pub mod fetch;
+pub mod log;
 pub mod mcp;
 pub mod policy;
 pub mod schema;

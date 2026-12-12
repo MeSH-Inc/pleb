@@ -560,7 +560,7 @@ pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
     let mut root_store = rustls::RootCertStore::empty();
     let cert_res = rustls_native_certs::load_native_certs();
     if !cert_res.errors.is_empty() {
-        tracing::warn!(
+        crate::log::warn!(
             "native root CA certificate loading errors: {:?}",
             cert_res.errors
         );

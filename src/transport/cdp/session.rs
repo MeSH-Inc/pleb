@@ -1737,7 +1737,7 @@ impl CdpSession {
                 if err.code == CDP_ERR_METHOD_NOT_FOUND {
                     Ok(false)
                 } else {
-                    tracing::debug!(
+                    crate::log::debug!(
                         "CDP best-effort method {method} returned error ({}): {}",
                         err.code,
                         err.message

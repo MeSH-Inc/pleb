@@ -353,12 +353,12 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                             )
                             .await
                             {
-                                tracing::debug!("daemon connection ended with error: {}", err);
+                                crate::log::debug!("daemon connection ended with error: {}", err);
                             }
                         });
                     }
                     Err(err) => {
-                        tracing::error!("daemon accept failed: {}", err);
+                        crate::log::error!("daemon accept failed: {}", err);
                         break;
                     }
                 }

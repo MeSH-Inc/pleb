@@ -1491,7 +1491,7 @@ pub(super) async fn acquire_page(
                 if is_non_fallback_render_error(&err) || !plan.allow_cronet_fallback {
                     return Err(err);
                 }
-                tracing::warn!(
+                crate::log::warn!(
                     "CDP render failed for {}: {}; falling back to network transport",
                     host,
                     err
@@ -1522,7 +1522,7 @@ pub(super) async fn acquire_page(
                 {
                     return Err(err);
                 }
-                tracing::warn!(
+                crate::log::warn!(
                     "CEF render failed for {}: {}; falling back to network transport",
                     host,
                     err
@@ -1718,16 +1718,14 @@ pub(super) async fn acquire_page(
                     {
                         retried_network = true;
                         if ctx.is_authenticated() {
-                            tracing::debug!(
-                                origin = %sanitize_diagnostic_origin(&current_url),
-                                kind = ?transport_error_kind(&primary_err),
-                                "authenticated primary transport failed; trying ephemeral HTTP/1.1 fallback"
+                            crate::log::debug!(
+                                "authenticated primary transport failed; trying ephemeral HTTP/1.1 fallback origin={} kind={:?}",
+                                sanitize_diagnostic_origin(&current_url),
+                                transport_error_kind(&primary_err),
                             );
                         } else {
-                            tracing::debug!(
-                                url = %current_url,
-                                error = %primary_err,
-                                "primary transport failed with retryable network error; trying HTTP/1.1 fallback"
+                            crate::log::debug!(
+                                "primary transport failed with retryable network error; trying HTTP/1.1 fallback url={current_url} error={primary_err}",
                             );
                         }
                         req_opts.force_http1 = true;
@@ -1773,16 +1771,14 @@ pub(super) async fn acquire_page(
                                     ));
                                 }
                                 if ctx.is_authenticated() {
-                                    tracing::debug!(
-                                        origin = %sanitize_diagnostic_origin(&current_url),
-                                        kind = ?transport_error_kind(&h1_err),
-                                        "authenticated HTTP/1.1 fallback failed"
+                                    crate::log::debug!(
+                                        "authenticated HTTP/1.1 fallback failed origin={} kind={:?}",
+                                        sanitize_diagnostic_origin(&current_url),
+                                        transport_error_kind(&h1_err),
                                     );
                                 } else {
-                                    tracing::debug!(
-                                        url = %current_url,
-                                        error = %h1_err,
-                                        "HTTP/1.1 fallback failed after primary network error"
+                                    crate::log::debug!(
+                                        "HTTP/1.1 fallback failed after primary network error url={current_url} error={h1_err}",
                                     );
                                 }
                                 if let Some(escalated) = try_network_error_browser_escalation(
@@ -2449,7 +2445,7 @@ pub(super) async fn acquire_page(
                             if is_non_fallback_render_error(&err) {
                                 return Err(err);
                             }
-                            tracing::warn!(
+                            crate::log::warn!(
                                 "JS shell detected ({}) on {} and CEF escalation failed: {}",
                                 reason,
                                 host,
@@ -2478,7 +2474,7 @@ pub(super) async fn acquire_page(
                                 if is_non_fallback_render_error(&err) {
                                     return Err(err);
                                 }
-                                tracing::warn!(
+                                crate::log::warn!(
                                     "JS shell detected ({}) on {} and CDP escalation failed: {}",
                                     reason,
                                     host,
@@ -2680,7 +2676,7 @@ async fn try_network_error_browser_escalation(
             Some(Err(err))
         }
         RendererEscalation::Unavailable(err) | RendererEscalation::RenderFailed(err) => {
-            tracing::warn!("network error and {} escalation failed: {}", backend, err);
+            crate::log::warn!("network error and {} escalation failed: {}", backend, err);
             None
         }
     }

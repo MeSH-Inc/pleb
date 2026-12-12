@@ -353,10 +353,8 @@ impl Engine {
                     if attempt == 0 && retryable && remaining_after >= Duration::from_millis(250) {
                         let safe_origin = crate::fetch::sanitize_diagnostic_origin(url);
                         let kind = super::transport_error_kind(&err);
-                        tracing::debug!(
-                            origin = %safe_origin,
-                            ?kind,
-                            "retrying transient Cronet error once"
+                        crate::log::debug!(
+                            "retrying transient Cronet error once origin={safe_origin} kind={kind:?}"
                         );
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
@@ -500,7 +498,7 @@ unsafe fn finalize_native_engine_teardown(
 ) -> bool {
     let shutdown_rc = ffi::Cronet_Engine_Shutdown(engine);
     if shutdown_rc != ffi::RESULT_SUCCESS {
-        tracing::warn!(
+        crate::log::warn!(
             "Cronet_Engine_Shutdown returned {}; keeping native handles alive to avoid UAF",
             shutdown_rc
         );

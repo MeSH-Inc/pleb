@@ -247,10 +247,10 @@ async fn fetch_single_subresource(
         Ok(resp) if resp.status < 400 => SubresourceFetchOutcome::Fetched(item, Box::new(resp)),
         Ok(resp) => {
             if ctx.is_authenticated() {
-                tracing::debug!(
-                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
-                    status = resp.status,
-                    "skipping authenticated subresource"
+                crate::log::debug!(
+                    "skipping authenticated subresource origin={} status={}",
+                    sanitize_diagnostic_origin(item.url.as_str()),
+                    resp.status,
                 );
                 if explicit {
                     return SubresourceFetchOutcome::ExplicitError(FetchError::HttpError {
@@ -259,7 +259,7 @@ async fn fetch_single_subresource(
                     });
                 }
             } else {
-                tracing::debug!(
+                crate::log::debug!(
                     "Skipping subresource {} with HTTP {}",
                     item.url,
                     resp.status
@@ -269,10 +269,10 @@ async fn fetch_single_subresource(
         }
         Err(err) => {
             if ctx.is_authenticated() {
-                tracing::debug!(
-                    origin = %sanitize_diagnostic_origin(item.url.as_str()),
-                    kind = ?transport_error_kind(&err),
-                    "skipping authenticated subresource on transport error"
+                crate::log::debug!(
+                    "skipping authenticated subresource on transport error origin={} kind={:?}",
+                    sanitize_diagnostic_origin(item.url.as_str()),
+                    transport_error_kind(&err),
                 );
                 if explicit {
                     return SubresourceFetchOutcome::ExplicitError(map_transport_error(
@@ -282,7 +282,7 @@ async fn fetch_single_subresource(
                     ));
                 }
             } else {
-                tracing::debug!("Skipping subresource {} on error: {}", item.url, err);
+                crate::log::debug!("Skipping subresource {} on error: {}", item.url, err);
             }
             SubresourceFetchOutcome::Skipped
         }
@@ -607,12 +607,12 @@ pub(super) async fn enrich_document_resources(
                     if item.explicit {
                         return Err(FetchError::Transport(err));
                     }
-                    tracing::debug!(
-                        origin = %sanitize_diagnostic_origin(item.url.as_str()),
-                        "skipping authenticated resource staging"
+                    crate::log::debug!(
+                        "skipping authenticated resource staging origin={}",
+                        sanitize_diagnostic_origin(item.url.as_str()),
                     );
                 } else {
-                    tracing::debug!("Skipping staging for {}: {}", item.url, err);
+                    crate::log::debug!("Skipping staging for {}: {}", item.url, err);
                 }
             }
         }
