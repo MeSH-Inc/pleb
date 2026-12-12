@@ -525,7 +525,7 @@ impl FontInfo {
         let to_unicode = dict
             .get::<Stream<'_>>(keys::TO_UNICODE)
             .and_then(|s| s.decoded().ok())
-            .and_then(|bytes| CMap::parse(&bytes, hayro_cmap::load_embedded));
+            .and_then(|bytes| CMap::parse(&bytes, super::pdf_cmaps::load_embedded));
 
         let mut encoding_cmap: Option<CMap> = None;
         let mut ucs2_cmap: Option<CMap> = None;
@@ -576,13 +576,13 @@ impl FontInfo {
                 } else if s == "Identity-V" {
                     encoding_cmap = Some(CMap::identity_v());
                 } else if let Some(embedded) =
-                    hayro_cmap::load_embedded(CMapName::from_bytes(enc_name.as_ref()))
+                    super::pdf_cmaps::load_embedded(CMapName::from_bytes(enc_name.as_ref()))
                 {
-                    encoding_cmap = CMap::parse(embedded, hayro_cmap::load_embedded);
+                    encoding_cmap = CMap::parse(embedded, super::pdf_cmaps::load_embedded);
                 }
             } else if let Some(enc_stream) = dict.get::<Stream<'_>>(keys::ENCODING) {
                 if let Ok(bytes) = enc_stream.decoded() {
-                    encoding_cmap = CMap::parse(&bytes, hayro_cmap::load_embedded);
+                    encoding_cmap = CMap::parse(&bytes, super::pdf_cmaps::load_embedded);
                 }
             }
         } else if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
@@ -647,8 +647,9 @@ impl FontInfo {
                             ) {
                                 let fam = CidFamily::from_registry_ordering(&reg, &ord);
                                 if let Some(ucs2_name) = fam.ucs2_cmap() {
-                                    if let Some(raw) = hayro_cmap::load_embedded(ucs2_name) {
-                                        ucs2_cmap = CMap::parse(raw, hayro_cmap::load_embedded);
+                                    if let Some(raw) = super::pdf_cmaps::load_embedded(ucs2_name) {
+                                        ucs2_cmap =
+                                            CMap::parse(raw, super::pdf_cmaps::load_embedded);
                                     }
                                 }
                             }

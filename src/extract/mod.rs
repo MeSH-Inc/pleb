@@ -9,6 +9,7 @@ pub mod markdown;
 pub mod native_markdown;
 mod openapi;
 pub mod pdf;
+mod pdf_cmaps;
 mod pdf_engine;
 pub mod resources;
 pub mod transcript;

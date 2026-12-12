@@ -569,7 +569,7 @@ impl RuntimeContext {
         let mut default_headers = reqwest::header::HeaderMap::new();
         default_headers.insert(
             reqwest::header::ACCEPT_ENCODING,
-            reqwest::header::HeaderValue::from_static("gzip, deflate, br"),
+            reqwest::header::HeaderValue::from_static("gzip, deflate"),
         );
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(crate::transport::shared_reqwest_tls_config()?)

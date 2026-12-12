@@ -1,16 +1,13 @@
-use brotli_decompressor::DecompressorWriter;
 use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use reqwest::header::{HeaderMap, CONTENT_ENCODING};
 use std::io::{self, Write};
 
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
-const BROTLI_BUFFER_SIZE: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContentEncoding {
     Gzip,
     Deflate,
-    Brotli,
 }
 
 #[derive(Debug)]
@@ -74,8 +71,6 @@ pub(crate) fn parse_content_encodings(
                     ContentEncoding::Gzip
                 } else if trimmed.eq_ignore_ascii_case("deflate") {
                     ContentEncoding::Deflate
-                } else if trimmed.eq_ignore_ascii_case("br") {
-                    ContentEncoding::Brotli
                 } else {
                     return Ok(None);
                 };
@@ -103,7 +98,6 @@ enum StreamingDecoder {
     DeflatePending { pending: Vec<u8>, limit: usize },
     Zlib(ZlibDecoder<BoundedVecWriter>),
     RawDeflate(DeflateDecoder<BoundedVecWriter>),
-    Brotli(Box<DecompressorWriter<BoundedVecWriter>>),
 }
 
 impl StreamingDecoder {
@@ -114,10 +108,6 @@ impl StreamingDecoder {
                 pending: Vec::with_capacity(2),
                 limit,
             },
-            ContentEncoding::Brotli => Self::Brotli(Box::new(DecompressorWriter::new(
-                BoundedVecWriter::new(limit),
-                BROTLI_BUFFER_SIZE,
-            ))),
         }
     }
 
@@ -152,7 +142,6 @@ impl StreamingDecoder {
             Self::Gzip(d) => d.write_all(chunk),
             Self::Zlib(d) => d.write_all(chunk),
             Self::RawDeflate(d) => d.write_all(chunk),
-            Self::Brotli(d) => d.write_all(chunk),
             Self::DeflatePending { .. } => unreachable!(),
         };
         if let Err(err) = res {
@@ -171,7 +160,6 @@ impl StreamingDecoder {
             Self::Gzip(d) => d.get_ref().exceeded,
             Self::Zlib(d) => d.get_ref().exceeded,
             Self::RawDeflate(d) => d.get_ref().exceeded,
-            Self::Brotli(d) => d.get_ref().exceeded,
             Self::DeflatePending { .. } => false,
         }
     }
@@ -246,24 +234,6 @@ impl StreamingDecoder {
                     ))),
                 }
             }
-            Self::Brotli(mut d) => {
-                if let Err(err) = d.flush() {
-                    if d.get_ref().exceeded {
-                        return Err(BodyReadError::TooLarge { limit_bytes: limit });
-                    }
-                    return Err(BodyReadError::Decode(format!(
-                        "failed to flush brotli response body: {err}"
-                    )));
-                }
-                match d.into_inner() {
-                    Ok(w) => Ok(w.buf),
-                    Err(w) if w.exceeded => Err(BodyReadError::TooLarge { limit_bytes: limit }),
-                    Err(_) => Err(BodyReadError::Decode(
-                        "failed to finalize brotli response body: truncated or corrupt stream"
-                            .into(),
-                    )),
-                }
-            }
         }
     }
 }
@@ -282,7 +252,7 @@ fn decode_single_layer(
 }
 
 /// Reads a `reqwest::Response` body while streaming bounded `Content-Encoding` decompression
-/// (`gzip`, `deflate`, `br`, and stacked combinations) directly into a `limit`-capped buffer.
+/// (`gzip`, `deflate`, and stacked combinations) directly into a `limit`-capped buffer.
 pub(crate) async fn read_reqwest_body_bounded(
     resp: &mut reqwest::Response,
     limit: usize,
@@ -341,7 +311,7 @@ mod tests {
     use reqwest::header::HeaderValue;
 
     #[test]
-    fn decodes_multi_member_gzip_zlib_raw_deflate_and_brotli() {
+    fn decodes_multi_member_gzip_zlib_and_raw_deflate() {
         // 1. Concatenated multi-member gzip
         let mut gz1 = GzEncoder::new(Vec::new(), Compression::default());
         gz1.write_all(b"hello ").unwrap();
@@ -371,22 +341,6 @@ mod tests {
             decode_single_layer(&raw_bytes, ContentEncoding::Deflate, 64).unwrap(),
             b"raw deflate payload"
         );
-
-        // 4. Valid RFC 7932 brotli stream for "hello brotli":
-        //    WBITS=16 (0), ISLAST=0 (0), MNIBBLES=4 (00), MLEN-1=11 (0x000b),
-        //    ISUNCOMPRESSED=1, zero-pad to byte boundary -> 0xb0, 0x00, 0x10,
-        //    followed by 12 raw bytes and empty final meta-block 0x03.
-        let brotli_hello: &[u8] = b"\xb0\x00\x10hello brotli\x03";
-        assert_eq!(
-            decode_single_layer(brotli_hello, ContentEncoding::Brotli, 64).unwrap(),
-            b"hello brotli"
-        );
-        let br_too_large =
-            decode_single_layer(brotli_hello, ContentEncoding::Brotli, 5).unwrap_err();
-        assert!(matches!(
-            br_too_large,
-            BodyReadError::TooLarge { limit_bytes: 5 }
-        ));
     }
 
     #[test]
@@ -413,15 +367,19 @@ mod tests {
     #[test]
     fn parses_content_encoding_headers_and_caps_stack_depth() {
         let mut headers = HeaderMap::new();
-        headers.append(CONTENT_ENCODING, HeaderValue::from_static("gzip, br"));
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static("gzip, deflate"));
         assert_eq!(
             parse_content_encodings(&headers).unwrap(),
-            Some(vec![ContentEncoding::Gzip, ContentEncoding::Brotli])
+            Some(vec![ContentEncoding::Gzip, ContentEncoding::Deflate])
         );
 
         let mut unknown = HeaderMap::new();
         unknown.append(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
         assert_eq!(parse_content_encodings(&unknown).unwrap(), None);
+
+        let mut brotli = HeaderMap::new();
+        brotli.append(CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert_eq!(parse_content_encodings(&brotli).unwrap(), None);
 
         let mut too_deep = HeaderMap::new();
         too_deep.append(
@@ -445,7 +403,7 @@ mod tests {
             Err(BodyReadError::Decode(_))
         ));
         assert!(matches!(
-            decode_single_layer(b"\xff\xff\xff\xff", ContentEncoding::Brotli, 64),
+            decode_single_layer(b"\xff\xff\xff\xff", ContentEncoding::Deflate, 64),
             Err(BodyReadError::Decode(_))
         ));
     }

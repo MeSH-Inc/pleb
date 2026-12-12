@@ -1169,7 +1169,7 @@ fn request_header_pairs(
     let accept_encoding = if include_zstd {
         "gzip, deflate, br, zstd"
     } else {
-        "gzip, deflate, br"
+        "gzip, deflate"
     };
     let mut pairs = if let Some(dest) = opts.subresource_dest {
         let (accept, sec_fetch_dest) = match dest {
@@ -1230,7 +1230,7 @@ fn chrome_header_pairs(include_zstd: bool) -> Vec<(&'static str, String)> {
     let accept_encoding = if include_zstd {
         "gzip, deflate, br, zstd"
     } else {
-        "gzip, deflate, br"
+        "gzip, deflate"
     };
     vec![
         (

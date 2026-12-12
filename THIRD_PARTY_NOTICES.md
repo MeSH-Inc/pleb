@@ -57,3 +57,7 @@ Direct and transitive Rust crates compiled into `pleb` are pinned in `Cargo.lock
 ## 5. Optional Chromium Embedded Framework (CEF)
 
 Prebuilt `pleb` archives do NOT bundle CEF binaries. Users who opt into installing the local CEF `v6-meta` renderer via `share/pleb/scripts/install-cef-mac.sh` or `share/pleb/scripts/install-cef-linux.sh` download official CEF minimal distributions (BSD 3-Clause License, https://github.com/chromiumembedded/cef) directly from Spotify's CEF CDN.
+
+## 6. Embedded PDF CJK CMaps (`data/pdf_cmaps.bin.gz`)
+
+`pleb` embeds a gzip-compressed binary snapshot of the 65 predefined Adobe CJK PDF CMap resources derived from Adobe `cmap-resources` (BSD 3-Clause License, https://github.com/adobe-type-tools/cmap-resources) via `hayro-cmap` (MIT / Apache-2.0 License, https://github.com/LaurenzV/hayro).
