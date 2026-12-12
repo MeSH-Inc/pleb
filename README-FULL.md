@@ -1024,6 +1024,22 @@ Crawl returns pages and map returns discovered URLs. Both can report document le
 
 ### Verification Commands
 
+During development, select the test target as well as the test name. This keeps Cargo from linking unrelated integration binaries after a source change.
+
+```bash
+cargo test --features cronet --lib extract::focus
+cargo test --features cronet --test arguments_tests acquisition_schema
+cargo test --features cronet --test cli_tests documentation::
+```
+
+With cargo-nextest installed, use the [verify profile](.config/nextest.toml) for a parallel pass across unit and integration tests. It runs the table scaling check alone and starts slow cases early. The explicit thread count overrides `NEXTEST_TEST_THREADS` for this run. Omit it to respect a local limit.
+
+```bash
+cargo nextest run --features cronet --profile verify --test-threads 6
+```
+
+Keep the standard Cargo checks before landing changes. The Cronet suite also runs the corpus and documentation checks. Use the standalone corpus command for the default transport build.
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --features cronet -- -D warnings

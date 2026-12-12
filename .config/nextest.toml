@@ -1,0 +1,18 @@
+# Opt-in parallel loop. Leave the standard Cargo gates and Nextest defaults alone.
+[profile.verify]
+test-threads = 6
+
+# The scaling assertion compares wall-clock samples. Run it alone before other work.
+[[profile.verify.overrides]]
+filter = 'test(=cell_alternatives_scale_through_pruning_and_rendering)'
+priority = 100
+threads-required = "num-test-threads"
+
+# Start the longest cases early so short cases can fill the remaining slots.
+[[profile.verify.overrides]]
+filter = '''
+    test(deeply_nested_html_and_pathological_markdown)
+    | test(offline_search_snippet_citations_replay)
+    | test(wave4_mcp_crawl_map_256kib)
+'''
+priority = 50
