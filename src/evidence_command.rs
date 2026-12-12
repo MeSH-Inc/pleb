@@ -349,14 +349,14 @@ fn print_units(
     id: &pleb::evidence::SnapshotId,
 ) {
     for unit in units {
+        let heading = if unit.heading_path.is_empty() {
+            unit.heading.clone()
+        } else {
+            unit.heading_path.join(" › ")
+        };
         println!(
-            "- `{}` {}",
-            unit.citation,
-            if unit.heading_path.is_empty() {
-                unit.heading.clone()
-            } else {
-                unit.heading_path.join(" › ")
-            }
+            "{}",
+            format!("- `{}` {}", unit.citation, heading).trim_end()
         );
     }
     let next = offset + units.len();
@@ -369,6 +369,10 @@ fn print_units(
 }
 
 fn print_diff(result: &DiffOutput) {
+    let label = |heading: &str| match heading.trim() {
+        "" => String::new(),
+        title => format!(" ({title})"),
+    };
     println!(
         "{}",
         match result.details {
@@ -435,16 +439,19 @@ fn print_diff(result: &DiffOutput) {
             }
             for unit in changed_units {
                 println!(
-                    "\nChanged `{}` ({}) → `{}` ({})",
-                    unit.left.citation, unit.left.heading, unit.right.citation, unit.right.heading
+                    "\nChanged `{}`{} → `{}`{}",
+                    unit.left.citation,
+                    label(&unit.left.heading),
+                    unit.right.citation,
+                    label(&unit.right.heading)
                 );
                 print_diff_body(&unit.line_diff);
             }
             for unit in added_units {
-                println!("- Added `{}` ({})", unit.citation, unit.heading);
+                println!("- Added `{}`{}", unit.citation, label(&unit.heading));
             }
             for unit in removed_units {
-                println!("- Removed `{}` ({})", unit.citation, unit.heading);
+                println!("- Removed `{}`{}", unit.citation, label(&unit.heading));
             }
             for group in ambiguous_units {
                 println!("- Ambiguous alignment `{}`", group.alignment_key);

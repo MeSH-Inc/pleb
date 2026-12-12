@@ -1222,7 +1222,7 @@ fn fuse_rrf(
         for (idx, item) in results.into_iter().enumerate() {
             let canonical = url::Url::parse(&item.url)
                 .ok()
-                .map(|u| normalize_crawl_url(&u))
+                .map(search_url_key)
                 .unwrap_or_else(|| item.url.clone());
 
             if !seen_in_provider.insert(canonical.clone()) {
@@ -1316,6 +1316,51 @@ fn fuse_rrf(
         .collect()
 }
 
+fn search_url_key(mut url: url::Url) -> String {
+    // Case is significant. A trailing slash denotes a directory named index.md.
+    if url.path().ends_with("/index.md") {
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop();
+        }
+    }
+    normalize_crawl_url(&url)
+}
+
+#[test]
+fn markdown_index_keys_and_provider_fusion() {
+    let key = |path: &str| {
+        search_url_key(url::Url::parse(&format!("https://example.org{path}")).unwrap())
+    };
+    assert_eq!(key("/"), key("/index.md"));
+    for suffix in ["index.md", "index.md?utm_source=x", "index.md#intro"] {
+        assert_eq!(key("/foo/"), key(&format!("/foo/{suffix}")));
+    }
+    for suffix in ["index.MD", "index.md/", "index.md?v=2"] {
+        assert_ne!(key("/foo/"), key(&format!("/foo/{suffix}")));
+    }
+    let item = |path: &str| SearchResult {
+        title: path.into(),
+        url: format!("https://example.org{path}"),
+        snippet: String::new(),
+        published_date: None,
+        extra_snippets: vec![],
+        alternate_urls: vec![],
+    };
+    let results = fuse_rrf(
+        vec![
+            (
+                0,
+                ConcreteProvider::Exa,
+                vec![item("/other"), item("/foo/")],
+            ),
+            (1, ConcreteProvider::Brave, vec![item("/foo/index.md")]),
+        ],
+        false,
+    );
+    assert_eq!(results.len(), 2);
+    assert!(results[0].url.contains("/foo/"));
+}
+
 /// Collapse exact canonical-URL duplicates and near-duplicate URL aliases/cross-posts
 /// (preserving higher-ranked items and recording distinct alias URLs in `alternate_urls`).
 pub fn deduplicate_search_results(
@@ -1337,7 +1382,7 @@ pub fn deduplicate_search_results(
     for item in results {
         let canonical_url = url::Url::parse(&item.url)
             .ok()
-            .map(|u| normalize_crawl_url(&u))
+            .map(search_url_key)
             .unwrap_or_else(|| item.url.clone());
         let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
         let title_tokens = significant_title_tokens(&title_core);

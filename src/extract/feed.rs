@@ -80,6 +80,7 @@ pub fn extract_feed(
     let mut rendered = String::new();
     let mut ends = Vec::new();
     let mut clipped = false;
+    let mut blocked = None;
     let mut shown = 0;
     for (i, mut part) in parts.into_iter().enumerate() {
         if super::strips_concealed_unicode(options) {
@@ -91,6 +92,9 @@ pub fn extract_feed(
         let separator = if rendered.is_empty() { "" } else { "\n\n" };
         if rendered.len() + separator.len() + part.len() > budget {
             clipped = true;
+            if part.len() > budget {
+                blocked = Some(rendered.len() + separator.len() + part.len());
+            }
             break;
         }
         rendered.push_str(separator);
@@ -101,7 +105,12 @@ pub fn extract_feed(
         });
         shown += usize::from(i >= header);
     }
-    let resume = (clipped && !rendered.is_empty()).then_some(rendered.len());
+    let resume = (clipped && blocked.is_none() && !rendered.is_empty()).then_some(rendered.len());
+    if blocked.is_some() {
+        if let Some(last) = ends.last_mut() {
+            last.next_offset = None;
+        }
+    }
     let truncated = clipped || shown < total;
     let warning = truncated.then(|| {
         if options.format == OutputFormat::Markdown
@@ -120,7 +129,11 @@ pub fn extract_feed(
                 });
             }
         }
-        format!("feed contains {total} entries; showing first {shown}")
+        let mut message = format!("feed contains {total} entries; showing first {shown}");
+        if let Some(minimum) = blocked {
+            message.push_str(&format!("; {}", oversized_part(minimum)));
+        }
+        message
     });
     // An explicit entry cap is an intentional selection. A byte cut still
     // warrants a warning, even if the user also supplied an entry cap.
@@ -131,6 +144,10 @@ pub fn extract_feed(
         doc.next_offset = resume;
     }
     Ok(doc)
+}
+
+fn oversized_part(minimum: usize) -> String {
+    format!("next feed item exceeds the byte limit. Retry this page with --max-bytes {minimum} or --scope full")
 }
 
 // The header and each entry are atomic, including embedded headings and
@@ -175,8 +192,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
         doc.section_matches = matches;
     } else if let Some(query) = &options.focus {
         budget = options.max_bytes.unwrap_or(focus::DEFAULT_FOCUS_MAX_BYTES);
-        let terms: std::collections::HashSet<_> =
-            focus::tokenize_query_terms(query).into_iter().collect();
+        let terms: std::collections::HashSet<_> = focus::scoring_terms(query).into_iter().collect();
         let phrase = focus::priority_phrase(query);
         let mut best = 0;
         for (mask, (_, part)) in masks.iter_mut().zip(&parts) {
@@ -186,9 +202,18 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
                     *mask = 1;
                 }
             });
+            if phrase.as_deref().is_some_and(|p| {
+                p.contains(' ')
+                    && p.split_whitespace().any(|word| {
+                        focus::atomic_identifier(word)
+                            && focus::phrase_span(part, Some(word)).is_some()
+                    })
+            }) {
+                *mask = 1;
+            }
             if focus::phrase_span(part, phrase.as_deref()).is_some() {
                 *mask = 2;
-            } else if phrase.as_deref().is_some_and(focus::atomic_dotted) {
+            } else if phrase.as_deref().is_some_and(focus::atomic_identifier) {
                 *mask = 0;
             }
             best = best.max(*mask);
@@ -211,6 +236,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
     }
     let mut output_ends = Vec::new();
     let mut clipped = false;
+    let mut blocked = None;
     let mut section_offset = 0;
     for ((start, part), mask) in parts.into_iter().zip(masks) {
         if mask == 0 {
@@ -228,6 +254,10 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
         }
         let sep = if doc.content.is_empty() { "" } else { "\n\n" };
         let begin = doc.content.len() + sep.len();
+        if !clipped && part.len() > budget && options.focus.is_none() && options.sections.is_empty()
+        {
+            blocked = Some(begin + part.len());
+        }
         if clipped || begin + part.len() > budget {
             clipped = true;
             focus::account_section(&mut doc.section_matches, mask, 0..0, true);
@@ -249,6 +279,12 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             begin..doc.content.len(),
             false,
         );
+    }
+    if let Some(minimum) = blocked {
+        doc.warning = Some(oversized_part(minimum));
+        if let Some(last) = output_ends.last_mut() {
+            last.next_offset = None;
+        }
     }
     doc.next_offset = output_ends
         .last()
@@ -1039,7 +1075,12 @@ mod tests {
                 r#"{"items":[{"title":"Python version TT now"}]}"#,
             ),
         ] {
-            for query in [".python-version", "TT.now"] {
+            for query in [
+                ".python-version",
+                "TT.now",
+                "python_version",
+                "PythonVersion",
+            ] {
                 let options = ExtractOptions {
                     focus: Some(query.into()),
                     ..Default::default()
@@ -1123,6 +1164,46 @@ mod tests {
 
         let xml2 = "<ééééé/>";
         assert_eq!(detect_xml_feed_root(xml2), None);
+    }
+}
+
+#[test]
+fn oversized_feed_entry_requires_larger_page() {
+    let url = Url::parse("https://example.org/feed").unwrap();
+    let body =
+        serde_json::json!({"title":"Feed","items":[{"title":"x".repeat(33000)},{"title":"Later"}]})
+            .to_string();
+    for offset in [0, 6] {
+        let page = |max| {
+            super::extract_document(
+                &body,
+                &url,
+                Some("application/feed+json"),
+                &ExtractOptions {
+                    max_bytes: Some(max),
+                    offset,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let doc = page(32768);
+        assert!(
+            doc.truncated && doc.next_offset.is_none() && !doc.content.contains("Later"),
+            "{doc:?}"
+        );
+        let warning = doc.warning.unwrap();
+        assert!(warning.contains("--scope full"));
+        let min = warning
+            .split_once("--max-bytes ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(page(min).content.contains(&"x".repeat(33000)));
     }
 }
 

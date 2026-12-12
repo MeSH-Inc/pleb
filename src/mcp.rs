@@ -2223,8 +2223,13 @@ fn format_mcp_status(budget: WireBudget<'_>, status: Value) -> Result<Value, Rpc
                 .join(",")
         })
         .unwrap_or_default();
+    let daemon = if status["daemon"]["running"] == true {
+        format!("running (pid {})", status["daemon"]["pid"])
+    } else {
+        "stopped".to_owned()
+    };
     let summary = format!(
-        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {}",
+        "Cronet enabled: {} | CEF: {} | CDP configured: {} | Search providers: {} | Daemon: {daemon}",
         status["cronet_enabled"],
         status["cef_renderer"]["status"]
             .as_str()
@@ -3434,6 +3439,24 @@ fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value {
 mod wire_tests {
     use super::*;
     use crate::extract::{ExtractionScope, SliceOrigin};
+
+    #[test]
+    fn status_summary_reports_the_structured_daemon_pid() {
+        let status = json!({"daemon":{"running":true,"pid":123}});
+        let result = format_mcp_status(
+            WireBudget {
+                id: &json!(1),
+                structured: true,
+            },
+            status,
+        )
+        .unwrap();
+        assert_eq!(result["structuredContent"]["daemon"]["pid"], 123);
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("| Daemon: running (pid 123)"));
+    }
 
     fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
         BatchItemResult::from_result(

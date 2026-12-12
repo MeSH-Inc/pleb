@@ -1880,3 +1880,26 @@ fn search_providers_extract_and_normalize_published_dates() {
     assert_eq!(deduped.len(), 1);
     assert_eq!(deduped[0].published_date.as_deref(), Some("2026-12-01"));
 }
+
+#[test]
+fn offline_search_deduplicates_markdown_index_only() {
+    let results = [
+        "foo/",
+        "foo/index.md#intro",
+        "foo/guide.md",
+        "foo/myindex.md",
+        "foo/index.md?v=2",
+    ]
+    .map(|path| SearchResult {
+        title: path.to_owned(),
+        url: format!("https://example.org/{path}"),
+        snippet: String::new(),
+        published_date: None,
+        extra_snippets: vec![],
+        alternate_urls: vec![],
+    });
+    let (kept, collapsed) = deduplicate_search_results(results.into(), 10, false);
+    assert_eq!(collapsed, 1);
+    assert_eq!(kept.len(), 4);
+    assert_eq!(kept[0].url, "https://example.org/foo/");
+}

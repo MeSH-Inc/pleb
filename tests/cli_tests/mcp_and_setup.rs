@@ -2005,6 +2005,8 @@ async fn mcp_structured_negotiation_is_session_scoped() {
                     assert!(metadata["hint"].is_string() && metadata.get("exit_code").is_none());
                 } else if name == "pleb_status" {
                     assert_eq!(text.lines().count(), 1);
+                    assert_eq!(metadata["daemon"]["running"], false);
+                    assert!(text.ends_with("| Daemon: stopped"), "{text}");
                     assert!(metadata["cronet_enabled"].is_boolean());
                 } else {
                     let (_, body) = text.split_once("\n\n").unwrap();

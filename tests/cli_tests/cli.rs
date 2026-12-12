@@ -3421,17 +3421,14 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
     );
 }
 
-#[tokio::test]
-async fn offline_four_url_batch_stdout_budget() {
+fn cached_fetch_urls(state: &TempStateDir, body: &str, mime: &str) -> Vec<String> {
     use pleb::policy::page_cache::{
         now_unix_secs, AcceptClass, PageCache, PageCacheKey, PageCacheStoreInput,
     };
     use pleb::transport::HttpCacheEvidence;
-    use std::process::Stdio;
 
-    let state = TempStateDir::new();
     let cache = PageCache::new(state.path().to_owned());
-    let body = "Example \"café\" and \\ slash.\n".repeat(1500);
+
     let urls: Vec<_> = (0..4)
         .map(|n| format!("https://example.org/sample/{n}"))
         .collect();
@@ -3448,7 +3445,7 @@ async fn offline_four_url_batch_stdout_budget() {
                     extract_base_url: None,
                     navigational_links: None,
                     status_code: 200,
-                    content_type: Some("text/plain".into()),
+                    content_type: Some(mime.into()),
                     strategy: "cronet".into(),
                     content_outcome: pleb::fetch::ContentOutcome::Complete,
                     body: body.as_bytes()
@@ -3464,6 +3461,145 @@ async fn offline_four_url_batch_stdout_budget() {
             )
             .unwrap());
     }
+    urls
+}
+
+#[test]
+fn offline_default_page_recovers_from_oversized_atomic_content() {
+    for (mime, body) in [
+        ("text/markdown", format!("```{}\ncode\n```", "x".repeat(33000))),
+        ("application/feed+json",serde_json::json!({"title":"Feed","items":[{"title":"x".repeat(33000)},{"title":"Later"}]}).to_string())
+    ] {
+        let state = TempStateDir::new();
+        let urls = cached_fetch_urls(&state,&body,mime);
+        let output = crate::pleb(state.path()).args(["fetch","--render","cronet","--no-daemon","--source","literal","--no-web-bot-auth",&urls[0]]).output().unwrap();
+        let cues = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success() && output.stdout.len()<=32768 && cues.contains("--max-bytes") && cues.contains("--scope full") && !cues.contains("Next-Offset:"),"{mime} {cues}");
+    }
+}
+
+#[test]
+fn offline_single_url_stdout_budget() {
+    let state = TempStateDir::new();
+    let body = format!(
+        "# Manual\n\n## Details\n\n{}\n\n## More\n\nEnd.",
+        "Example café.\n".repeat(8000)
+    );
+    let urls = cached_fetch_urls(&state, &body, "text/markdown");
+    let single = |flags: &[&str]| {
+        let output = crate::pleb(state.path())
+            .args([
+                "fetch",
+                "--render",
+                "cronet",
+                "--no-daemon",
+                "--source",
+                "literal",
+                "--no-web-bot-auth",
+            ])
+            .args(flags)
+            .arg(&urls[0])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{flags:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let page = single(&[]);
+    assert!(page.stdout.len() <= 32768 && page.stdout.len() > 30000);
+    let cues = String::from_utf8(page.stderr).unwrap();
+    let offset = cues
+        .lines()
+        .find_map(|l| l.strip_prefix("Next-Offset: "))
+        .unwrap();
+    assert!(
+        cues.contains("Sections (")
+            && cues.contains(&format!("--offset {offset}"))
+            && cues.contains("--scope full"),
+        "{cues}"
+    );
+    let full = String::from_utf8(single(&["--scope", "full"]).stdout).unwrap();
+    assert!(full.len() > 96 * 1024);
+    let mut start: usize = offset.parse().unwrap();
+    let mut pages = 1;
+    loop {
+        assert!(start > 0 && start < full.len() && full.is_char_boundary(start));
+        let page = single(&["--offset", &start.to_string()]);
+        let text = String::from_utf8(page.stdout).unwrap();
+        let cues = String::from_utf8(page.stderr).unwrap();
+        assert!(!text.is_empty() && text.len() <= 32768);
+        pages += 1;
+        let Some(next) = cues.lines().find_map(|l| l.strip_prefix("Next-Offset: ")) else {
+            assert_eq!(text, &full[start..]);
+            assert!(pages >= 4);
+            break;
+        };
+        assert!(text.len() > 30000);
+        let next = next.parse().unwrap();
+        assert!(next > start && next - start <= 32768);
+        start = next;
+    }
+    let mut stdin = crate::pleb(state.path())
+        .args([
+            "fetch",
+            "--render",
+            "cronet",
+            "--no-daemon",
+            "--source",
+            "literal",
+            "--no-web-bot-auth",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut stdin.stdin.take().unwrap(),
+        format!("{}\n", urls[0]).as_bytes(),
+    )
+    .unwrap();
+    let output = stdin.wait_with_output().unwrap();
+    assert!(
+        output.status.success() && output.stdout.len() <= 32768 && output.stdout.len() > 30000,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("Next-Offset:"));
+    for flags in [
+        &["--json"][..],
+        &["--jsonl"],
+        &["--scope", "full"],
+        &["--max-bytes", "65536"],
+        &["--section", "Details"],
+    ] {
+        assert!(single(flags).stdout.len() > 32768, "{flags:?}");
+    }
+    let path = state.path().join("full.md");
+    assert!(single(&["-o", path.to_str().unwrap()]).stdout.is_empty());
+    assert!(std::fs::metadata(&path).unwrap().len() > 32768);
+    assert!(single(&["--focus", "Example"]).stdout.len() <= 16000);
+    assert!(single(&["--outline"]).stdout.len() < 1024);
+    let extract = crate::pleb(state.path())
+        .arg("extract")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(extract.status.success() && extract.stdout.len() > 32768);
+}
+
+#[tokio::test]
+async fn offline_four_url_batch_stdout_budget() {
+    use std::process::Stdio;
+    let state = TempStateDir::new();
+    let body = "Example \"café\" and \\ slash.\n".repeat(1500);
+    let urls = cached_fetch_urls(&state, &body, "text/plain");
     for flags in [
         &["--scope", "full"][..],
         &["--json"],

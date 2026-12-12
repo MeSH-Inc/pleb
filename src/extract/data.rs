@@ -993,7 +993,7 @@ fn project_json(
                 .as_deref()
                 .and_then(super::focus::priority_phrase);
             let mut preferred = Vec::new();
-            let focused = arr.len() > MAX_DATA_TABLE_ROWS
+            let focused = (arr.len() > MAX_DATA_TABLE_ROWS || !focus.atomic.is_empty())
                 && options.focus.is_some()
                 && arr.len() == obj_refs.len();
             if !cols.is_empty() || focused {
@@ -1002,8 +1002,12 @@ fn project_json(
                 for (row, obj) in arr.iter().zip(&obj_refs) {
                     if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
                         if phrase.is_some()
-                            && json_hit(row, &|s| super::focus::phrase_span(s, phrase.as_deref()))
-                                .is_some()
+                            && json_hit(row, &|s| {
+                                phrase
+                                    .as_deref()
+                                    .and_then(|p| super::focus::literal_span(s, p))
+                            })
+                            .is_some()
                         {
                             preferred.push(row);
                         } else if focus.scanning() {
@@ -1098,7 +1102,9 @@ fn project_json(
                     for (i, row) in focus.hits.iter().enumerate() {
                         let hit = json_hit(row, &|s| {
                             if i < preferred_count {
-                                super::focus::phrase_span(s, phrase.as_deref())
+                                phrase
+                                    .as_deref()
+                                    .and_then(|p| super::focus::literal_span(s, p))
                             } else {
                                 focus.hit(s)
                             }
@@ -1143,6 +1149,14 @@ fn project_json(
         }
     }
 
+    // Rendered JSON previews can look like Markdown emphasis. A literal
+    // identifier must occur in a decoded key or value before preview focus.
+    if matches!(selection, super::AppliedSelection::None) && options.focus.is_some() {
+        let focus = RowFocus::<()>::new(options);
+        if !focus.atomic.is_empty() && focus.json_rank(&val).0 == 0 && !focus.matches_key(&val) {
+            selection = super::AppliedSelection::Rows { matched: false };
+        }
+    }
     let truncated = w.is_truncated() || input_too_large;
     let document =
         ExtractedDocument::plain(None, w.buf.trim_end().to_string(), truncated).with_warning(
@@ -1282,15 +1296,15 @@ impl<T> RowFocus<T> {
     fn new(options: &ExtractOptions) -> Self {
         let mut atomic = Vec::new();
         let mut terms = HashSet::new();
-        for word in options
+        let query = options
             .focus
             .as_deref()
             .unwrap_or_default()
-            .trim_matches('"')
-            .split_whitespace()
-        {
+            .trim()
+            .trim_matches('"');
+        for word in query.split_whitespace() {
             if let Some(p) =
-                super::focus::priority_phrase(word).filter(|p| super::focus::atomic_dotted(p))
+                super::focus::priority_phrase(word).filter(|p| super::focus::atomic_identifier(p))
             {
                 if !atomic.contains(&p) {
                     atomic.push(p);
@@ -1858,9 +1872,21 @@ fn project_delimited(
     let mut cell_truncated = false;
     let mut headers: Vec<String> = Vec::new();
 
+    let mut header_hit = None;
+    let header_limit = if focus.atomic.is_empty() {
+        MAX_DATA_TOP_KEYS
+    } else {
+        usize::MAX
+    };
     let Some(mut total_cols) =
-        scanner.next_record(MAX_DATA_TOP_KEYS, false, &mut scratch, |col_idx, raw| {
+        scanner.next_record(header_limit, false, &mut scratch, |col_idx, raw| {
             let trimmed = raw.trim();
+            if header_hit.is_none() && focus.atomic.iter().any(|p| unicase::eq(trimmed, p)) {
+                header_hit = Some((col_idx, trimmed.to_owned()));
+            }
+            if col_idx >= MAX_DATA_TOP_KEYS {
+                return;
+            }
             if trimmed.is_empty() {
                 headers.push(format!("col_{}", col_idx + 1));
             } else {
@@ -1883,6 +1909,7 @@ fn project_delimited(
     let mut total_rows = 0usize;
     let mut dropped_extra_cols = total_cols > MAX_DATA_TOP_KEYS;
     let mut current_row: Vec<String> = Vec::new();
+    let mut header_values = Vec::new();
     let mut matching_columns = Vec::new();
     let mut stats = Vec::<ColumnStats>::new();
     if total_cols <= MAX_DATA_TABLE_COLS {
@@ -1913,6 +1940,12 @@ fn project_delimited(
                     if let Some((a, b)) = score.observe(&focus, cell) {
                         hit = Some((idx, focused_cell(cell, a, b), cell[a..b].to_owned()));
                     }
+                }
+                if rows.len() < MAX_DATA_TABLE_ROWS
+                    && header_hit.as_ref().is_some_and(|(col, _)| idx == *col)
+                {
+                    header_values.resize(total_rows, String::new());
+                    header_values.push(truncate_chars(cell, MAX_DATA_CELL_CHARS).0);
                 }
                 if idx >= MAX_DATA_TOP_KEYS {
                     return;
@@ -1996,6 +2029,30 @@ fn project_delimited(
         wide || cell_truncated || body.len() > budget,
     );
     let matched = matches!(selection, super::AppliedSelection::Rows { matched: true });
+    // A schema hit describes the column, not a set of matching values.
+    // Project it directly so even columns beyond the schema cap are visible.
+    if !matched {
+        if let Some((_, name)) = header_hit {
+            let column = [name];
+            header_values.resize(rows.len(), String::new());
+            let values: Vec<_> = header_values.into_iter().map(|v| vec![v]).collect();
+            if is_md {
+                write_md_table(&mut w, &column, &values, total_rows);
+            } else {
+                write_text_table(&mut w, &column, &values, total_rows);
+            }
+            let truncated = w.is_truncated()
+                || input_too_large
+                || total_rows > MAX_DATA_TABLE_ROWS
+                || cell_truncated;
+            let document = ExtractedDocument::plain(None, w.buf.trim_end().to_owned(), truncated)
+                .with_warning(data_warning(format, input_too_large, false, w.truncated));
+            return ExtractedDocumentDraft {
+                selection: super::AppliedSelection::Rows { matched: true },
+                ..document.into()
+            };
+        }
+    }
     if !wide && !matched {
         for (idx, column) in stats.iter().take(total_cols).enumerate() {
             let name = headers
@@ -2563,12 +2620,82 @@ fn focused_array_preserves_decoded_winners_before_row_and_column_caps() {
 }
 
 #[test]
+fn structured_identifiers_do_not_strip_markdown_delimiters() {
+    for (format, body) in [
+        (DataFormat::Json, r#"{"key":"_TaskGroup_"}"#),
+        (DataFormat::Json, r#"[{"key":"_TaskGroup_"}]"#),
+        (DataFormat::Ndjson, "{\"key\":\"_TaskGroup_\"}\n"),
+        (DataFormat::Csv, "key,type\n_TaskGroup_,other\n"),
+    ] {
+        let doc = extract_structured_data(
+            body,
+            format,
+            &ExtractOptions {
+                focus: Some("TaskGroup".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            doc.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("no rows")),
+            "{doc:?}"
+        );
+    }
+}
+
+#[test]
+fn delimited_headers_are_a_fallback_after_value_search() {
+    for format in [DataFormat::Csv, DataFormat::Tsv] {
+        for width in [0, MAX_DATA_TOP_KEYS + 2] {
+            for count in [1, MAX_DATA_TABLE_ROWS + 5] {
+                let prefix = "x,".repeat(width);
+                let csv = format!(
+                    "{prefix}union_by_name,type\n{}{prefix}2,yyy\n",
+                    format!("{prefix}1,xxx\n").repeat(count)
+                );
+                let project = |csv: String| {
+                    let body = if format == DataFormat::Tsv {
+                        csv.replace(',', "\t")
+                    } else {
+                        csv
+                    };
+                    extract_structured_data(
+                        &body,
+                        format,
+                        &ExtractOptions {
+                            focus: Some("union_by_name".into()),
+                            ..Default::default()
+                        },
+                    )
+                };
+                let doc = project(csv.clone());
+                assert!(
+                    doc.content.contains("union_by_name")
+                        && !doc.warning.as_deref().unwrap_or("").contains("no rows"),
+                    "{doc:?}"
+                );
+                let doc = project(format!("{csv}winner,union_by_name\n"));
+                assert!(
+                    doc.content.contains("winner")
+                        && doc.content.contains("Showing 1 matching rows")
+                        && !doc.content.contains("xxx"),
+                    "{doc:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn dotted_rows_match_bounded_values_before_and_after_preview_cap() {
     for format in [DataFormat::Csv, DataFormat::Tsv, DataFormat::Ndjson] {
         for (query, noise) in [
             ("23.599", "23 599 123.599 23.599.1"),
             ("82.603", "82 603 82.6030"),
             ("TT.now", "TT now TT.now.more"),
+            ("union_by_name", "union by name"),
+            ("TaskGroup", "task group"),
             (".python-version", "python version .python-version-old"),
         ] {
             for count in [1, 502] {

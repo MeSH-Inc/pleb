@@ -151,8 +151,9 @@ impl PreSliceSections {
         Some(Self {
             content_bytes,
             heading_count: sections.len(),
-            summary: format_bounded_label_list(
-                &display_labels,
+            summary: format_label_list(
+                display_labels.iter().map(|s| ["", "", s.as_str()]),
+                sections.len(),
                 MAX_SECTIONS_CUE_LIST_BYTES,
                 "sections",
             ),
@@ -505,8 +506,8 @@ pub(super) fn focused_projection_with_source(
     is_markdown: bool,
     transcript: bool,
 ) -> Option<(String, bool)> {
-    let query_terms = tokenize_query_terms(query);
-    if query_terms.is_empty() {
+    let query_terms = scoring_terms(query);
+    if query_terms.is_empty() && !query.split_whitespace().any(atomic_identifier) {
         return None;
     }
 
@@ -611,13 +612,32 @@ pub(super) fn focused_projection_with_source(
     let definition = heading_phrase.is_some()
         || (phrase.is_none() && first_hit(&primary.heading, &index).is_some())
         || body_phrase.is_some_and(|(start, _)| start < 128);
-    let needed = if heading_phrase.is_some() {
+    let mut needed = if heading_phrase.is_some() {
         0
     } else {
-        body_phrase
-            .or_else(|| first_hit(&primary.body, &index))
-            .map_or(0, |(start, end)| end - start)
+        excerpt_hit(&primary.body, phrase.as_deref(), &index).map_or(0, |(start, end)| end - start)
     };
+    // Optional context must leave enough space for the winning block's
+    // literal hit and, when later blocks are omitted, its omission marker.
+    if needed > 0
+        && !primary.heading.is_empty()
+        && primary.body.len() + primary.heading.len() + PART_SEPARATOR.len() > max_bytes
+    {
+        let blocks = split_subblocks(
+            &primary.body,
+            if transcript {
+                TimestampMode::Captions
+            } else {
+                TimestampMode::Disabled
+            },
+        );
+        let scores = block_scores(&blocks, &query_terms, phrase.as_deref());
+        if let Some(&winner) = rank_indices(&scores).first() {
+            if winner + 1 < blocks.len() {
+                needed += TRAILING.len();
+            }
+        }
+    }
     let mut selection = FocusSelection::new(&sections, preamble, toc_budget);
     let mut overrides = HashMap::new();
 
@@ -1018,10 +1038,18 @@ impl FocusSelection {
         }
     }
 
-    fn omitted_labels(&self) -> impl Iterator<Item = &str> + Clone {
-        self.omitted
-            .iter()
-            .map(|&index| self.metadata[index].label.as_str())
+    fn omitted_labels(&self) -> impl Iterator<Item = [&str; 3]> + Clone {
+        self.omitted.iter().map(|&index| {
+            let section = &self.metadata[index];
+            match section.breadcrumb {
+                Some(p) => [
+                    self.metadata[p].label.as_str(),
+                    " > ",
+                    section.label.as_str(),
+                ],
+                None => ["", "", section.label.as_str()],
+            }
+        })
     }
 
     fn rendered_len(&self) -> usize {
@@ -1228,7 +1256,7 @@ fn heading_label_only_removes_paired_formatting() {
 
 fn format_bounded_label_list(labels: &[String], budget: usize, fallback_noun: &str) -> String {
     format_label_list(
-        labels.iter().map(String::as_str),
+        labels.iter().map(|s| ["", "", s.as_str()]),
         labels.len(),
         budget,
         fallback_noun,
@@ -1237,8 +1265,8 @@ fn format_bounded_label_list(labels: &[String], budget: usize, fallback_noun: &s
 
 const LABEL_SEPARATOR: &str = " | ";
 
-fn bounded_label_prefix(
-    labels: impl Iterator<Item = impl AsRef<str>>,
+fn bounded_label_prefix<'a>(
+    labels: impl Iterator<Item = [&'a str; 3]>,
     count: usize,
     budget: usize,
     fallback_noun: &str,
@@ -1251,9 +1279,11 @@ fn bounded_label_prefix(
         }
     };
     let mut kept_bytes = 0;
+    let mut kept = 0;
     for (index, label) in labels.enumerate() {
-        let next_bytes =
-            kept_bytes + label.as_ref().len() + usize::from(index != 0) * LABEL_SEPARATOR.len();
+        let next_bytes = kept_bytes
+            + label.iter().map(|part| part.len()).sum::<usize>()
+            + usize::from(index != 0) * LABEL_SEPARATOR.len();
         if next_bytes + suffix_bytes(count - index - 1) > budget {
             let bytes = if index == 0 {
                 count.ilog10() as usize + 2 + fallback_noun.len()
@@ -1263,12 +1293,13 @@ fn bounded_label_prefix(
             return (index, bytes);
         }
         kept_bytes = next_bytes;
+        kept += 1;
     }
-    (count, kept_bytes)
+    (kept, kept_bytes + suffix_bytes(count - kept))
 }
 
 fn format_label_list<'a>(
-    labels: impl Iterator<Item = &'a str> + Clone,
+    labels: impl Iterator<Item = [&'a str; 3]> + Clone,
     count: usize,
     budget: usize,
     fallback_noun: &str,
@@ -1277,7 +1308,13 @@ fn format_label_list<'a>(
     if kept == 0 && count != 0 {
         return format!("{count} {fallback_noun}");
     }
-    let mut summary = labels.take(kept).collect::<Vec<_>>().join(LABEL_SEPARATOR);
+    let mut summary = String::new();
+    for (i, parts) in labels.take(kept).enumerate() {
+        if i > 0 {
+            summary.push_str(LABEL_SEPARATOR);
+        }
+        summary.extend(parts);
+    }
     if kept < count {
         use std::fmt::Write;
         write!(summary, " | ... (+{} more)", count - kept).unwrap();
@@ -1353,8 +1390,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let exact = query.trim().to_lowercase();
     let phrase = priority_phrase(query);
     let exact_hit = |line: &str| {
-        if phrase.is_some() {
-            return phrase_span(line, phrase.as_deref()).is_some();
+        if let Some(p) = &phrase {
+            return literal_span(line, p).is_some();
         }
         let mut hit = false;
         for_each_term_span(line, |_, _, term| hit |= term == exact);
@@ -1374,7 +1411,7 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             prefer_declaration |= declaration;
         }
     }
-    if (!prefer_exact && phrase.as_deref().is_some_and(atomic_dotted))
+    if (!prefer_exact && phrase.as_deref().is_some_and(atomic_identifier))
         || fence.step(closing) != FenceLine::Closing
     {
         return None;
@@ -1471,7 +1508,7 @@ fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)
     hit
 }
 
-// Rank contiguous hits against one another. A single dotted identifier
+// Rank contiguous hits against one another. A single atomic identifier
 // requires a bounded match even if the individual terms scored highly.
 fn prioritize_matches(
     scores: &mut [f64],
@@ -1479,13 +1516,22 @@ fn prioritize_matches(
     matches: impl Fn(usize, &str) -> bool,
 ) {
     let Some(p) = phrase else { return };
+    if p.contains(' ') {
+        for token in p.split_whitespace().filter(|t| atomic_identifier(t)) {
+            for (i, score) in scores.iter_mut().enumerate() {
+                if matches(i, token) {
+                    *score += 1.;
+                }
+            }
+        }
+    }
     let exact: Vec<_> = scores
         .iter()
         .enumerate()
         .map(|(i, _)| matches(i, p))
         .collect();
     if !exact.iter().any(|&hit| hit) {
-        if atomic_dotted(p) {
+        if atomic_identifier(p) {
             scores.fill(0.);
         }
         return;
@@ -1501,82 +1547,161 @@ fn prioritize_matches(
     }
 }
 
-pub(super) fn atomic_dotted(phrase: &str) -> bool {
-    phrase.contains('.')
-        && phrase
-            .strip_prefix('.')
-            .unwrap_or(phrase)
-            .split('.')
-            .all(|part| {
-                part.chars().any(char::is_alphanumeric)
-                    && part
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
-            })
+pub(super) fn atomic_identifier(phrase: &str) -> bool {
+    if !phrase.contains('.') {
+        return phrase.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && (phrase.contains('_') || camel_case(phrase));
+    }
+    phrase
+        .strip_prefix('.')
+        .unwrap_or(phrase)
+        .split('.')
+        .all(|part| {
+            part.chars().any(char::is_alphanumeric)
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        })
+}
+
+fn camel_case(query: &str) -> bool {
+    query
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
 pub(crate) fn priority_phrase(query: &str) -> Option<String> {
     let q = query.trim().trim_matches('"');
     (q.len() <= 512
         && (q.contains(['-', '_', '.', ' '])
+            || atomic_identifier(q)
             || (q.chars().any(is_unsegmented_script) && q.chars().nth(1).is_some())))
-    .then(|| q.to_ascii_lowercase())
+    .then(|| q.to_owned())
 }
 
 pub(crate) fn phrase_span(text: &str, phrase: Option<&str>) -> Option<(usize, usize)> {
     let phrase = phrase?;
-    if text.len() < phrase.len() {
-        return None;
+    if !atomic_identifier(phrase) || !text.contains(['\\', '_', '*']) {
+        return literal_span(text, phrase);
     }
-    if atomic_dotted(phrase) && text.contains('\\') {
-        // Map visible Markdown positions back to the source, including escapes.
-        let mut visible = String::with_capacity(text.len());
-        let mut escapes = Vec::new();
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
-                escapes.push(visible.len());
-                visible.push(chars.next().unwrap());
-            } else {
-                visible.push(c);
+    // Record only syntax bytes removed from prose. Code spans and fences
+    // retain their literal spelling, including underscores and backslashes.
+    let mut hidden = Vec::new();
+    let mut fence = FenceTracker::default();
+    let mut base = 0;
+    for line in text.split_inclusive('\n') {
+        if fence.step(line.trim_end_matches('\n')) == FenceLine::Outside {
+            let mut open = [None; 2];
+            let mut code = 0;
+            let mut chars = line.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if c == '`' {
+                    let mut width = 1;
+                    while chars.next_if(|(_, ch)| *ch == c).is_some() {
+                        width += 1;
+                    }
+                    if code == 0 {
+                        code = width;
+                    } else if code == width {
+                        code = 0;
+                    }
+                } else if code != 0 {
+                    continue;
+                } else if c == '\\' && chars.next_if(|(_, ch)| ch.is_ascii_punctuation()).is_some()
+                {
+                    hidden.push(base + i);
+                } else if matches!(c, '_' | '*') {
+                    let mut end = i + 1;
+                    while chars.next_if(|(_, ch)| *ch == c).is_some() {
+                        end += 1;
+                    }
+                    let slot = &mut open[usize::from(c == '*')];
+                    let before = &line[..i];
+                    let after = &line[end..];
+                    if let Some((start, width)) = slot.filter(|&(_, width)| {
+                        width == end - i
+                            && !after.starts_with(char::is_alphanumeric)
+                            && !before.ends_with(char::is_whitespace)
+                    }) {
+                        hidden.extend(base + start..base + start + width);
+                        hidden.extend(base + i..base + end);
+                        *slot = None;
+                    } else if !before.ends_with(char::is_alphanumeric)
+                        && !after.starts_with(char::is_whitespace)
+                    {
+                        *slot = Some((i, end - i));
+                    }
+                }
             }
         }
-        let (a, b) = literal_span(&visible, phrase)?;
-        let offset = |i| i + escapes.partition_point(|&pos| pos < i);
-        return Some((offset(a), offset(b)));
+        base += line.len();
     }
-    literal_span(text, phrase)
+    if hidden.is_empty() {
+        return literal_span(text, phrase);
+    }
+    hidden.sort_unstable();
+    let mut visible = String::with_capacity(text.len());
+    let mut start = 0;
+    for pos in &mut hidden {
+        visible.push_str(&text[start..*pos]);
+        start = *pos + 1;
+        *pos = visible.len();
+    }
+    visible.push_str(&text[start..]);
+    let (a, b) = literal_span(&visible, phrase)?;
+    Some((
+        a + hidden.partition_point(|&i| i <= a),
+        b + hidden.partition_point(|&i| i < b),
+    ))
 }
 
 pub(super) fn literal_span(text: &str, phrase: &str) -> Option<(usize, usize)> {
-    if text.len() < phrase.len() {
-        return None;
-    }
-    if !phrase.contains('.') && phrase.chars().any(is_unsegmented_script) {
-        return text
-            .to_ascii_lowercase()
-            .find(phrase)
-            .map(|i| (i, i + phrase.len()));
-    }
+    let folded = unicase::UniCase::new(text).to_folded_case();
+    let needle = unicase::UniCase::new(phrase).to_folded_case();
+    let unsegmented = !phrase.contains('.') && phrase.chars().any(is_unsegmented_script);
     let word = |c: char| c.is_alphanumeric() || c == '_';
-    text.to_ascii_lowercase()
-        .match_indices(phrase)
-        .find_map(|(start, _)| {
-            let end = start + phrase.len();
-            let before = &text[..start];
-            let after = &text[end..];
-            let dotted_neighbor = phrase.contains('.')
-                && ((phrase.starts_with(|c: char| c.is_ascii_digit())
-                    && before.ends_with(['-', '+']))
-                    || before
-                        .strip_suffix(['.', '-'])
-                        .is_some_and(|s| s.ends_with(word))
-                    || after
-                        .strip_prefix(['.', '-'])
-                        .is_some_and(|s| s.starts_with(word)));
-            (!before.ends_with(word) && !after.starts_with(word) && !dotted_neighbor)
-                .then_some((start, end))
-        })
+    // Case folding can expand a scalar. Walk source boundaries lazily,
+    // rejecting partial matches inside an expansion.
+    let ascii = text.is_ascii();
+    let mut chars = text.chars();
+    let (mut source, mut offset) = (0, 0);
+    let mut original = |at| {
+        if ascii {
+            return Some(at);
+        }
+        while offset < at {
+            let c = chars.next()?;
+            source += c.len_utf8();
+            offset += if c.is_ascii() {
+                1
+            } else {
+                unicase::UniCase::new(c.encode_utf8(&mut [0; 4]) as &str)
+                    .to_folded_case()
+                    .len()
+            };
+        }
+        (offset == at).then_some(source)
+    };
+    folded.match_indices(&needle).find_map(|(i, _)| {
+        let start = original(i)?;
+        let end = original(i + needle.len())?;
+        if unsegmented {
+            return Some((start, end));
+        }
+        let before = &text[..start];
+        let after = &text[end..];
+        let dotted_neighbor = phrase.contains('.')
+            && ((phrase.starts_with(|c: char| c.is_ascii_digit()) && before.ends_with(['-', '+']))
+                || before
+                    .strip_suffix(['.', '-'])
+                    .is_some_and(|s| s.ends_with(word))
+                || after
+                    .strip_prefix(['.', '-'])
+                    .is_some_and(|s| s.starts_with(word)));
+        (!before.ends_with(word) && !after.starts_with(word) && !dotted_neighbor)
+            .then_some((start, end))
+    })
 }
 
 // Move only context boundaries. Preserve a contiguous source slice containing the hit.
@@ -1642,6 +1767,22 @@ pub(crate) fn snap_window(
     (start, end)
 }
 
+fn excerpt_hit(
+    text: &str,
+    phrase: Option<&str>,
+    index: &QueryTermIndex<'_>,
+) -> Option<(usize, usize)> {
+    phrase_span(text, phrase)
+        .or_else(|| {
+            phrase
+                .filter(|p| p.contains(' '))?
+                .split_whitespace()
+                .filter(|t| atomic_identifier(t))
+                .find_map(|t| phrase_span(text, Some(t)))
+        })
+        .or_else(|| first_hit(text, index))
+}
+
 fn matching_excerpt(
     block: &str,
     terms: &[String],
@@ -1650,8 +1791,7 @@ fn matching_excerpt(
     phrase: Option<&str>,
 ) -> String {
     let index = QueryTermIndex::new(terms);
-    let Some((hit, hit_end)) = phrase_span(block, phrase).or_else(|| first_hit(block, &index))
-    else {
+    let Some((hit, hit_end)) = excerpt_hit(block, phrase, &index) else {
         return truncate_for_mode(block, budget, markdown).0;
     };
     if hit_end - hit > budget {
@@ -1749,6 +1889,24 @@ fn matching_excerpt(
     truncate_for_mode(&tail[..cut], budget, markdown).0
 }
 
+const TRAILING: &str = "\n\n[...]";
+
+fn definition_excerpt(text: &str, allowance: usize) -> Option<Cow<'_, str>> {
+    if text.len() <= allowance {
+        return Some(Cow::Borrowed(text));
+    }
+    let end = text.find(". ")? + 1;
+    (end + '…'.len_utf8() <= allowance).then(|| Cow::Owned(format!("{}…", &text[..end])))
+}
+
+fn block_scores(blocks: &[String], terms: &[String], phrase: Option<&str>) -> Vec<f64> {
+    let mut scores = bm25_block_scores(blocks, terms);
+    prioritize_matches(&mut scores, phrase, |i, p| {
+        phrase_span(&blocks[i], Some(p)).is_some()
+    });
+    scores
+}
+
 fn compress_blocks(
     body: &str,
     query_terms: &[String],
@@ -1759,15 +1917,14 @@ fn compress_blocks(
     timestamps: TimestampMode,
 ) -> Option<String> {
     let mut blocks = split_subblocks(body, timestamps);
-    let mut scores = bm25_block_scores(&blocks, query_terms);
     let phrase = priority_phrase(query);
-    prioritize_matches(&mut scores, phrase.as_deref(), |i, p| {
-        phrase_span(&blocks[i], Some(p)).is_some()
-    });
+    let mut scores = block_scores(&blocks, query_terms, phrase.as_deref());
 
     // Rank the untouched blocks. Reserve the strongest match before
     // allocating space to a definition or signature at the start.
     let mut ranked = rank_indices(&scores);
+
+    let mut definition_body = None;
     if !heading.is_empty() && !blocks.is_empty() {
         let index = QueryTermIndex::new(query_terms);
         let hit = |s: &str| match phrase.as_deref() {
@@ -1781,10 +1938,24 @@ fn compress_blocks(
                 .iter()
                 .take(2)
                 .any(|s| hit(s).is_some_and(|(start, _)| start < 128));
-        if heading_hit || signature {
-            let opening = &blocks[0];
+        // Sphinx renders a <dt> as a bold signature, often after a
+        // one-paragraph introduction. Keep the following <dd> with it.
+        let dt = blocks
+            .iter()
+            .position(|block| {
+                block
+                    .strip_prefix("**")
+                    .and_then(|s| s.split_once("**"))
+                    .is_some_and(|(signature, _)| hit(signature).is_some())
+            })
+            .filter(|&i| i + 1 < blocks.len());
+        if heading_hit || signature || dt.is_some() {
+            let first = dt.filter(|&i| i < top).unwrap_or(0);
+            let opening = &blocks[first];
+            let trailing = if top + 1 < blocks.len() { TRAILING } else { "" };
+            let available = max_bytes.saturating_sub(trailing.len());
             if scores[top] > 0.
-                && blocks[top].len() > max_bytes
+                && blocks[top].len() > available
                 && !opening.starts_with("```")
                 && !opening.starts_with("~~~")
             {
@@ -1792,20 +1963,38 @@ fn compress_blocks(
                     // Keep a short signature and explanation together when
                     // they fit. Otherwise use just the opening sentence.
                     let gap = "\n\n[...]\n\n";
-                    let allowance = (max_bytes / 2)
-                        .min(256)
-                        .min(max_bytes.saturating_sub(gap.len() + end - start));
-                    let pair = signature
-                        && top >= 2
-                        && opening.len() + PART_SEPARATOR.len() + blocks[1].len() <= allowance;
-                    let length = opening.find(". ").map_or(opening.len(), |i| i + 1);
-                    if (top != 0 || end > max_bytes) && (pair || length <= allowance) {
-                        let intro = if pair {
-                            Cow::Owned(blocks[..2].join(PART_SEPARATOR))
+                    let reserved = available.saturating_sub(gap.len() + end - start);
+                    let allowance = if dt == Some(first) {
+                        reserved
+                    } else {
+                        (available / 2).min(256).min(reserved)
+                    };
+                    if (signature || dt == Some(first)) && top >= first + 2 {
+                        let sep = if top == first + 2 {
+                            PART_SEPARATOR
                         } else {
-                            Cow::Borrowed(&opening[..length])
+                            gap
                         };
-                        let sep = if top == 1 + usize::from(pair) {
+                        let room = available.saturating_sub(
+                            opening.len() + PART_SEPARATOR.len() + sep.len() + end - start,
+                        );
+                        if let Some(body) = definition_excerpt(&blocks[first + 1], room) {
+                            let intro = format!("{opening}{PART_SEPARATOR}{body}");
+                            let excerpt = matching_excerpt(
+                                &blocks[top],
+                                query_terms,
+                                available - intro.len() - sep.len(),
+                                markdown,
+                                phrase.as_deref(),
+                            );
+                            return Some(format!("{intro}{sep}{excerpt}{trailing}"));
+                        }
+                    }
+                    let length = opening.find(". ").map_or(opening.len(), |i| i + 1);
+                    if (top != 0 || end > max_bytes) && length <= allowance {
+                        let intro = &opening[..length];
+                        let intro_end = first + 1;
+                        let sep = if top == intro_end {
                             PART_SEPARATOR
                         } else {
                             gap
@@ -1813,11 +2002,11 @@ fn compress_blocks(
                         let excerpt = matching_excerpt(
                             &blocks[top],
                             query_terms,
-                            max_bytes - intro.len() - sep.len(),
+                            available - intro.len() - sep.len(),
                             markdown,
                             phrase.as_deref(),
                         );
-                        return Some(format!("{intro}{sep}{excerpt}"));
+                        return Some(format!("{intro}{sep}{excerpt}{trailing}"));
                     }
                 }
             }
@@ -1826,13 +2015,22 @@ fn compress_blocks(
             if signature && blocks.len() > 1 {
                 scores[1] = scores[1].max(1.);
             }
+            if let Some(i) = dt {
+                scores[i] = scores[i].max(1.);
+                scores[i + 1] = scores[i + 1].max(1.);
+                definition_body = Some(i + 1);
+            }
             ranked.sort_by_key(|&i| {
                 if Some(i) == winner {
                     0
-                } else if i == 0 || (signature && i == 1) {
+                } else if dt == Some(i) {
                     1
-                } else {
+                } else if definition_body == Some(i) {
                     2
+                } else if i == 0 || (signature && i == 1) {
+                    3
+                } else {
+                    4
                 }
             });
         }
@@ -1854,23 +2052,54 @@ fn compress_blocks(
         let overhead =
             bytes + usize::from(!chosen.is_empty()) * PART_SEPARATOR.len() + new_gaps * gap_bytes
                 - usize::from(old_gap) * gap_bytes;
-        if overhead + blocks[index].len() > max_bytes {
+        // Price the tail marker until the final block actually fits.
+        let trailing = if !heading.is_empty()
+            && index + 1 < blocks.len()
+            && !chosen.contains(&(blocks.len() - 1))
+        {
+            TRAILING
+        } else {
+            ""
+        };
+        let limit = max_bytes.saturating_sub(trailing.len());
+        // A long definition can still supply its first complete sentence.
+        // Never shorten the winner here, even if it is the definition itself.
+        if definition_body == Some(index)
+            && chosen.contains(&(index - 1))
+            && overhead + blocks[index].len() > limit
+        {
+            if let Some(short) = definition_excerpt(&blocks[index], limit.saturating_sub(overhead))
+            {
+                blocks[index] = short.into_owned();
+            }
+        }
+        if overhead + blocks[index].len() > limit {
             let Some(code) = markdown.then_some(query).and_then(|query| {
                 focus_code(
                     &blocks[index],
                     query,
                     query_terms,
-                    max_bytes.saturating_sub(overhead),
+                    limit.saturating_sub(overhead),
                 )
             }) else {
                 if chosen.is_empty() {
-                    return Some(matching_excerpt(
+                    let hit = excerpt_hit(
+                        &blocks[index],
+                        phrase.as_deref(),
+                        &QueryTermIndex::new(query_terms),
+                    );
+                    let keep_marker = limit > 0 && hit.is_none_or(|(a, b)| b - a <= limit);
+                    let mut excerpt = matching_excerpt(
                         &blocks[index],
                         query_terms,
-                        max_bytes,
+                        if keep_marker { limit } else { max_bytes },
                         markdown,
                         phrase.as_deref(),
-                    ));
+                    );
+                    if keep_marker {
+                        excerpt.push_str(trailing);
+                    }
+                    return Some(excerpt);
                 }
                 continue;
             };
@@ -1879,10 +2108,10 @@ fn compress_blocks(
         bytes = overhead + blocks[index].len();
         chosen.insert(index);
     }
-    (!chosen.is_empty()).then(|| join_subblocks(&blocks, &chosen))
+    (!chosen.is_empty()).then(|| join_subblocks(&blocks, &chosen, !heading.is_empty()))
 }
 
-fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>) -> String {
+fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>, mark_tail: bool) -> String {
     let mut parts: Vec<&str> = Vec::with_capacity(chosen.len() * 2);
     let mut prev: Option<usize> = None;
     for &idx in chosen {
@@ -1892,7 +2121,10 @@ fn join_subblocks(blocks: &[String], chosen: &BTreeSet<usize>) -> String {
         parts.push(blocks[idx].as_str());
         prev = Some(idx);
     }
-    parts.join("\n\n")
+    if mark_tail && prev.is_some_and(|i| i + 1 < blocks.len()) {
+        parts.push("[...]");
+    }
+    parts.join(PART_SEPARATOR)
 }
 
 fn split_sections(markdown: &str) -> (Cow<'_, str>, Vec<SectionBlock<'_>>) {
@@ -2400,6 +2632,21 @@ fn strip_inline_markdown_links(text: &str) -> String {
 }
 
 const MAX_UNSEGMENTED_TERM_CHARS: usize = 4;
+
+// In mixed queries score identifiers only through bounded literal matches.
+// BM25 also indexes components of longer identifiers in the source.
+pub(super) fn scoring_terms(query: &str) -> Vec<String> {
+    if let Some(p) = priority_phrase(query)
+        .filter(|p| p.contains(' ') && p.split_whitespace().any(atomic_identifier))
+    {
+        return p
+            .split_whitespace()
+            .filter(|word| !atomic_identifier(word))
+            .flat_map(tokenize_query_terms)
+            .collect();
+    }
+    tokenize_query_terms(query)
+}
 
 pub(crate) fn tokenize_query_terms(text: &str) -> Vec<String> {
     let mut terms = Vec::new();
@@ -3037,10 +3284,7 @@ fn window_keeps_link_when_the_label_is_the_hit() {
 #[test]
 fn fenced_phrases_win_and_modifiers_keep_doc_context() {
     for (prefix, query) in [("Figure other", "Figure 2"), ("fn other", "fn repair")] {
-        let text = format!(
-            "\x60\x60\x60rust\n{}{query}\n\x60\x60\x60",
-            format!("{prefix}\n").repeat(80)
-        );
+        let text = format!("```rust\n{}{query}\n```", format!("{prefix}\n").repeat(80));
         assert!(focus_document(&text, query, 120, true).0.contains(query));
     }
     for line in [
@@ -3432,4 +3676,161 @@ fn opening_prose_does_not_displace_later_match() {
         let text=focus_document(&doc,"Checkpointing",128,true).0;
         assert!(text.len()<=128 && text.contains("A snapshot saves state.") && text.contains("Checkpointing stores a snapshot.") && !text.contains("Unrelated"),"{text}");
     }
+}
+
+#[test]
+fn atomic_identifier_misses_and_escaped_hits() {
+    let noise = "## Overview\n\nWith cancel cause task group union by name model validate JSON";
+    for q in [
+        "union_by_name",
+        "model_validate_json",
+        "WithCancelCause",
+        "TaskGroup",
+    ] {
+        assert!(focused_projection(noise, q, 512, true).is_none(), "{q}");
+        let escaped = q.replace('_', r"\_");
+        let doc = format!("{noise}\n\n## Definition\n\nUse {escaped} here.");
+        for limit in [escaped.len(), 64, 512] {
+            let text = focus_document(&doc, q, limit, true).0;
+            assert!(
+                text.len() <= limit && text.contains(&escaped) && !text.contains("## Overview"),
+                "{text}"
+            );
+        }
+    }
+    assert!(focused_projection(noise, "TaskGroup cause", 512, true).is_some());
+}
+
+#[test]
+fn visible_atomic_identifiers_and_multi_token_queries() {
+    for q in ["TaskGroup", "union_by_name", "GitHub", "PostgreSQL"] {
+        for delim in ["_", "*", "**"] {
+            let text = format!("{delim}{q}{delim}");
+            let (a, b) = phrase_span(&text, Some(q)).unwrap();
+            assert_eq!(&text[a..b], q);
+            assert!(focused_projection(&text, q, 128, true).is_some());
+        }
+    }
+    for text in [
+        "other_TaskGroup_suffix",
+        "`_TaskGroup_`",
+        "```\n_TaskGroup_\n```",
+    ] {
+        assert!(
+            focused_projection(text, "TaskGroup", 512, true).is_none(),
+            "{text}"
+        );
+    }
+    assert_eq!(literal_span("_TaskGroup_", "TaskGroup"), None);
+    assert_eq!(phrase_span("ÉTAT_UNI", Some("état_uni")), Some((0, 9)));
+    assert_eq!(
+        phrase_span("ß Straße_id", Some("STRASSE_ID")),
+        Some((3, 13))
+    );
+    assert!(focused_projection("other_TaskGroup_suffix", "TaskGroup glob", 512, true).is_none());
+    assert!(focused_projection("_TaskGroup_", "union_by_name TaskGroup", 512, true).is_some());
+    for q in ["hive_partitioning union_by_name glob", "TaskGroup glob"] {
+        assert!(focused_projection(
+            "## CSV Loading\n\nUse the file's name or task group.",
+            q,
+            512,
+            true
+        )
+        .is_none());
+        assert!(focused_projection("## CSV Loading\n\nUse glob.", q, 512, true).is_some());
+    }
+}
+
+#[test]
+fn winning_hit_and_tail_precede_optional_heading() {
+    for limit in 16..=24 {
+        for final_hit in [false, true] {
+            let tail = "Tail. ".repeat(50);
+            let doc = if final_hit {
+                format!("## Def\n\n{tail}\n\nTaskGroup")
+            } else {
+                format!("## Def\n\nTaskGroup\n\n{tail}")
+            };
+            let text = focus_document(&doc, "TaskGroup", limit, true).0;
+            assert!(
+                text.len() <= limit && text.contains("TaskGroup"),
+                "{limit} {text}"
+            );
+            assert_eq!(text.ends_with("[...]"), !final_hit, "{limit} {text}");
+        }
+    }
+}
+
+#[test]
+fn oversized_definition_and_winner_keep_first_sentence() {
+    let doc = format!(
+        "## Def\n\n**class TaskGroup**\n\nWait for children. {}\n\n{}\n\nTail.",
+        "Details. ".repeat(80),
+        "TaskGroup winner. ".repeat(80)
+    );
+    let text = focus_document(&doc, "TaskGroup", 120, true).0;
+    assert!(
+        text.len() <= 120
+            && text.contains("**class TaskGroup**\n\nWait for children.")
+            && text.contains("TaskGroup winner.")
+            && text.ends_with("[...]"),
+        "{text}"
+    );
+}
+
+#[test]
+fn sphinx_definition_and_omitted_tail_share_the_budget() {
+    for signature in ["**class asyncio.TaskGroup**", "**asyncio.TaskGroup**()"] {
+        let pair = format!("{signature}\n\nWait for all child tasks.");
+        let doc = format!("## Task groups\n\nCreation API.\n\n{pair}\n\n{}\n\nasyncio.TaskGroup asyncio.TaskGroup winner.\n\n{}", "Middle. ".repeat(200),"End. ".repeat(200));
+        let text = focus_document(&doc, "asyncio.TaskGroup", 180, true).0;
+        assert!(
+            text.len() <= 180
+                && text.contains(&pair)
+                && text.contains("winner.")
+                && text.ends_with("[...]"),
+            "{text}"
+        );
+        let long = doc
+            .replace("Creation API.", "Creation API.\n\nMore context.")
+            .replace(
+                "child tasks.",
+                &format!("child tasks. {}", "Long explanation. ".repeat(80)),
+            );
+        let text = focus_document(&long, "asyncio.TaskGroup", 180, true).0;
+        assert!(
+            text.contains(&pair) && text.contains("winner.") && text.ends_with("[...]"),
+            "{text}"
+        );
+        for limit in 1..180 {
+            let text = focus_document(&doc, "asyncio.TaskGroup", limit, true).0;
+            assert!(text.len() <= limit, "{limit} {text}");
+        }
+    }
+}
+
+#[test]
+fn cue_counts_filtered_headings_and_collapsed_labels_show_parents() {
+    let doc = format!(
+        "# Manual\n\n## One\n\n### Options\n\n{}\n\n## Two\n\n### Options\n\n{}",
+        "a".repeat(7000),
+        "b".repeat(7000)
+    );
+    let cue = format_sections_cue(&doc, doc.len(), Surface::CliFetch).unwrap();
+    assert!(
+        cue.contains("5 headings") && cue.contains("(+1 more)"),
+        "{cue}"
+    );
+    let text = focus_document(
+        &format!("## Selected\n\nneedle\n\n{doc}"),
+        "needle",
+        2000,
+        true,
+    )
+    .0;
+    let (_, labels) = text.split_once(COLLAPSED_PREFIX).unwrap();
+    assert!(
+        labels.contains("One > Options") && labels.contains("Two > Options"),
+        "{labels}"
+    );
 }

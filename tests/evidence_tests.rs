@@ -2968,6 +2968,7 @@ fn offline_heading_only_roots_need_corroboration() {
     for (a, b) in [
         ("ACME-1.2.3", "ACME-1.2.4"),
         ("ACME-123", "ACME-456"),
+        ("Ticket 1", "Ticket 2"),
         ("Customer 123", "Customer 456"),
         ("ACME-123 3.12.16", "ACME-456 3.13.18"),
         ("Customer 3.12.16", "Customer 3.13.18"),
@@ -3162,6 +3163,9 @@ fn offline_bad_citations_never_echo_input() {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 if args[0] == "read" || bad.starts_with("cite:") {
+                    if !output.stderr.is_empty() && text.starts_with("error:") {
+                        assert!(text.contains("; hint:"), "{text}");
+                    }
                     assert!(
                         text.contains("cite:<collection>/<snapshot_id>#<locator>[@start..end]"),
                         "{text}"
@@ -3179,5 +3183,109 @@ fn offline_bad_citations_never_echo_input() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn offline_dual_h1_titles_require_an_aligned_body_root() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |title: &str, root: &str, intro: &str| {
+        let input = write_input(
+            state,
+            "dual.md",
+            format!("# {title}\n\n# {root}\n\n{intro}\n\n## Status\n\nOpen\n").as_bytes(),
+        );
+        let result = success(import_file(state, "audit", &input, &[]));
+        format!("audit/{}", string(&result, "snapshot_id"))
+    };
+    for root in [
+        "pathlib — Object-oriented filesystem paths",
+        "dataclasses — Data Classes",
+    ] {
+        let title = |version: &str| format!("{root} — Python {version} documentation");
+        let left = save(
+            &title("3.12.16"),
+            root,
+            "This module provides useful tools for Python programs.",
+        );
+        for (right_root, aligned) in [(root, true), ("Other module", false)] {
+            let right = save(
+                &title("3.13.18"),
+                right_root,
+                "This module provides useful tools for Python applications.",
+            );
+            let diff = success(evidence(state, &["diff", &left, &right]));
+            if aligned {
+                for i in 0..2 {
+                    for side in ["left", "right"] {
+                        let unit = &diff["changed_units"][i][side];
+                        assert_eq!(unit["locator"], format!("sec:{i}"), "{diff}");
+                        assert_eq!(unit["heading_path"].as_array().unwrap().len(), 1);
+                    }
+                }
+            } else {
+                assert_eq!(diff["removed_units"][0]["locator"], "sec:0", "{diff}");
+            }
+        }
+    }
+    let ticket = |id: &str| {
+        let input = write_input(
+            state,
+            "dual.md",
+            format!("# ACME-{id}\n\n# Status\n\nThis ticket is currently open.").as_bytes(),
+        );
+        let result = success(import_file(state, "audit", &input, &[]));
+        format!("audit/{}", string(&result, "snapshot_id"))
+    };
+    let diff = success(evidence(
+        state,
+        &["diff", &ticket("1.2.3"), &ticket("1.2.4")],
+    ));
+    for side in ["removed_units", "added_units"] {
+        assert_eq!(diff[side][0]["locator"], "sec:0", "{diff}");
+    }
+    for (a, b) in [
+        ("ACME-123", "ACME-456"),
+        ("ACME-1.2.3", "ACME-1.2.4"),
+        ("Ticket 1", "Ticket 2"),
+    ] {
+        let diff = success(evidence(
+            state,
+            &["diff", &save(a, "Record", ""), &save(b, "Record", "")],
+        ));
+        assert_eq!(diff["removed_units"][0]["locator"], "sec:0", "{diff}");
+        assert_eq!(diff["added_units"][0]["locator"], "sec:0", "{diff}");
+    }
+}
+
+#[test]
+fn offline_untitled_pre_import_has_no_empty_labels() {
+    let dir = TempStateDir::new();
+    let state = dir.path();
+    let save = |name: &str| {
+        let path = write_input(
+            state,
+            "bare.html",
+            format!("<pre>{name} Web Linking</pre>").as_bytes(),
+        );
+        let result = success(import_file(state, "audit", &path, &[]));
+        format!("audit/{}", string(&result, "snapshot_id"))
+    };
+    let (a, b) = (save("RFC 5988"), save("RFC 8288"));
+    for args in [vec!["outline", &a], vec!["diff", &a, &b]] {
+        let out = plain_command(state)
+            .arg("evidence")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success()
+                && text.contains("#doc")
+                && !text.contains("()")
+                && !text.contains(" \n"),
+            "{text}"
+        );
     }
 }

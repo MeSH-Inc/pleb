@@ -1005,6 +1005,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 0
             };
             if !batch_mode {
+                // Raw responses returned above. Continuations use the same page size.
+                let default_page = !json
+                    && !jsonl
+                    && output.is_none()
+                    && !metadata_only
+                    && opts.extract.scope != pleb::extract::ExtractionScope::Full
+                    && opts.extract.max_bytes.is_none()
+                    && opts.extract.focus.is_none()
+                    && opts.extract.sections.is_empty()
+                    && !opts.extract.outline;
+                if default_page {
+                    opts.extract.max_bytes = Some(BATCH_BYTES);
+                }
                 let (display_url, target) = if no_navigate {
                     (
                         expected_attach_origin
@@ -1090,6 +1103,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         }
                         if let Some(next_offset) = res.next_offset {
                             writeln!(block, "Next-Offset: {}", next_offset).unwrap();
+                            if default_page {
+                                writeln!(block, "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full.").unwrap();
+                            }
                         }
                         if res.cached {
                             writeln!(
@@ -1145,7 +1161,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 stdin_requests = Some(source);
                 count = size;
             }
-            let capped = default_budget && count.is_none_or(|n| n > 1);
+            let capped = default_budget
+                && (count.is_none_or(|n| n > 1)
+                    || (!jsonl
+                        && !metadata_only
+                        && opts.extract.focus.is_none()
+                        && opts.extract.sections.is_empty()
+                        && !opts.extract.outline));
             let share = BATCH_BYTES / count.unwrap_or(4).max(1);
             if capped {
                 opts.extract.max_bytes =
@@ -2751,10 +2773,13 @@ fn cli_error_json(err: &CliError) -> serde_json::Value {
 }
 
 fn plain_cli_error(err: &CliError) -> String {
-    format!(
-        "error: {}",
-        plain_error_message(&err.message, err.exit_code, err.block_reason)
-    )
+    let message = plain_error_message(&err.message, err.exit_code, err.block_reason);
+    if err.kind == "invalid_citation" {
+        if let Some(hint) = err.hint {
+            return format!("error: {message}; hint: {hint}");
+        }
+    }
+    format!("error: {message}")
 }
 
 fn plain_error_message(
@@ -3027,6 +3052,7 @@ mod tests {
             };
             let doc = extract(&opts);
             let first = doc.feed_ends.as_ref().unwrap()[0];
+            let second = doc.feed_ends.as_ref().unwrap()[1];
             assert!(first.end < doc.content.len());
             assert_eq!(first.next_offset, resumable.then_some(first.end));
             let mut row = batch_success(doc.content.clone());
@@ -3036,6 +3062,14 @@ mod tests {
             assert_eq!(row.next_offset, first.next_offset);
             assert_eq!(row.content.as_deref(), Some(&doc.content[..first.end]));
             opts.max_bytes = Some(first.end);
+            if opts.focus.is_none() && opts.sections.is_empty() {
+                // The header alone fits but the next entry cannot fit on a
+                // fresh page. A larger page must still resume after the header.
+                let blocked = extract(&opts);
+                assert!(blocked.truncated && blocked.next_offset.is_none());
+                assert!(blocked.warning.unwrap().contains("--max-bytes"));
+                opts.max_bytes = Some(second.end - first.end - 2);
+            }
             let clipped = extract(&opts);
             assert!(clipped.truncated);
             assert_eq!(clipped.next_offset, first.next_offset);

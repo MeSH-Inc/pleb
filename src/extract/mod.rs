@@ -1576,6 +1576,11 @@ fn project_document(
             let next_offset =
                 (trunc && delivered > 0 && resume > 0 && start + resume < working_str.len())
                     .then_some(start + resume);
+            if trunc && delivered == 0 && warning.is_none() && options.focus.is_none() {
+                warning = Some(format!(
+                    "No source bytes fit. Raise --max-bytes above {max} or use --scope full."
+                ));
+            }
             ProjectionResult {
                 content: out,
                 truncated: trunc,
@@ -2097,6 +2102,21 @@ mod document_tests {
             None
         );
     }
+}
+
+#[test]
+fn oversized_fence_opening_requires_larger_page() {
+    let body = format!("```{}\ncode\n```", "x".repeat(33000));
+    let page = apply_projection_or_slice(
+        &body,
+        &ExtractOptions {
+            max_bytes: Some(32768),
+            ..Default::default()
+        },
+    );
+    assert!(page.truncated && page.next_offset.is_none() && page.slice_origin.source_bytes == 0);
+    let warning = page.warning.unwrap();
+    assert!(warning.contains("--max-bytes") && warning.contains("--scope full"));
 }
 
 #[test]

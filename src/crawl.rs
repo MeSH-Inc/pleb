@@ -749,7 +749,9 @@ pub async fn crawl(
             .path_filter
             .as_deref()
             .filter(|_| options.max_depth > 0 && urls_discovered == 1 && leaves.leaves.is_empty())
-            .and_then(|filter| path_filter_hint(&seed_final_url, filter)),
+            .and_then(|filter| {
+                redirect_filter_hint(&parsed, &seed_final_url, filter, ctx.is_authenticated())
+            }),
         pages,
         seed_final_origin: Some(origin),
         scope: options.scope,
@@ -1606,7 +1608,7 @@ fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: 
 }
 
 fn map_hint(seed: &Url, target: &Url, filter: Option<&str>, authenticated: bool) -> Option<String> {
-    let hint = filter.and_then(|f| path_filter_hint(if authenticated { seed } else { target }, f));
+    let hint = filter.and_then(|f| redirect_filter_hint(seed, target, f, authenticated));
     if authenticated || (seed.origin() == target.origin() && seed.path() == target.path()) {
         return hint;
     }
@@ -1618,6 +1620,43 @@ fn map_hint(seed: &Url, target: &Url, filter: Option<&str>, authenticated: bool)
         Some(h) => format!("{redirected} {h}"),
         None => redirected,
     })
+}
+
+fn redirect_filter_hint(
+    seed: &Url,
+    target: &Url,
+    filter: &str,
+    authenticated: bool,
+) -> Option<String> {
+    if authenticated {
+        return path_filter_hint(seed, filter);
+    }
+    // Substitute a redirected directory only on the same origin. A landing
+    // page on another host still needs the shared-segment logic below.
+    if seed.origin() == target.origin()
+        && seed.path() != "/"
+        && seed.path().ends_with('/')
+        && target.path().ends_with('/')
+        && !filter.starts_with(target.path())
+    {
+        if let Some(rest) = filter.strip_prefix(seed.path()) {
+            let (parent, alias) = seed.path().strip_suffix('/')?.rsplit_once('/')?;
+            let (destination, version) = target.path().strip_suffix('/')?.rsplit_once('/')?;
+            if parent != destination
+                || alias == version
+                || !version
+                    .trim_start_matches('v')
+                    .starts_with(|c: char| c.is_ascii_digit())
+            {
+                return None;
+            }
+            return Some(filter_suggestion(
+                filter,
+                &format!("{}{rest}", target.path()),
+            ));
+        }
+    }
+    path_filter_hint(target, filter)
 }
 
 fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
@@ -1646,7 +1685,11 @@ fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
     if suggestion == filter {
         return None;
     }
-    Some(format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})"))
+    Some(filter_suggestion(filter, &suggestion))
+}
+
+fn filter_suggestion(filter: &str, suggestion: &str) -> String {
+    format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})")
 }
 
 #[derive(Clone, Default)]
@@ -2188,6 +2231,41 @@ mod tests {
             .contains("/uv/concepts/"));
         assert!(path_filter_hint(&url, "/uv/concepts/").is_none());
         assert!(path_filter_hint(&url, "/uv/").is_none());
+    }
+
+    #[test]
+    fn redirected_directory_replaces_the_original_prefix() {
+        let seed = Url::parse("https://example.org/docs/stable/").unwrap();
+        let target = seed.join("/docs/2.0/?secret").unwrap();
+        let filter = Some("/docs/stable/data/");
+        for path in ["/login/", "/maintenance/", "/docs/login/"] {
+            assert!(redirect_filter_hint(
+                &seed,
+                &seed.join(path).unwrap(),
+                "/docs/stable/data/",
+                false
+            )
+            .is_none());
+        }
+        assert!(redirect_filter_hint(
+            &seed.join("/en/latest/").unwrap(),
+            &seed.join("/en/v3/").unwrap(),
+            "/en/latest/data/",
+            false
+        )
+        .unwrap()
+        .contains("/en/v3/data/"));
+        let hint = map_hint(&seed, &target, filter, false).unwrap();
+        assert!(
+            hint.contains(r#"try "/docs/2.0/data/""#) && !hint.contains("secret"),
+            "{hint}"
+        );
+        assert!(map_hint(&seed, &target, filter, true).is_none());
+        assert!(
+            !map_hint(&seed, &target, Some("/docs/stablex/data/"), false)
+                .unwrap()
+                .contains("/docs/2.0/data/")
+        );
     }
 
     #[test]

@@ -894,6 +894,32 @@ fn roots_with_context<'a>(
         if !same_versioned_title() {
             return false;
         }
+        // A second H1 can be a generic record template. For attached IDs,
+        // require the title to repeat the substantive document heading.
+        if ambiguous {
+            for (title, tail) in [(ha, left_tail), (hb, right_tail)] {
+                if let Some(topic) = crate::extract::focus::heading_boundaries(tail)
+                    .next()
+                    .filter(|h| h.level == 1)
+                    .map(|h| h.label)
+                {
+                    let meaningful = topic
+                        .split_whitespace()
+                        .filter(|w| w.contains(char::is_alphanumeric))
+                        .nth(1)
+                        .is_some();
+                    let prefix = title
+                        .trim_start_matches('#')
+                        .trim_start()
+                        .strip_prefix(topic.as_ref());
+                    if !meaningful
+                        || !prefix.is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         // The unique root's normalized path already matches. Require actual
         // prose below it, not just a repeated sequence of child headings.
         let prose = |tail: &str| {
@@ -971,14 +997,38 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
     };
     let left_root = single_root(left_projection, left_units);
     let right_root = single_root(right_projection, right_units);
+    // A synthesized title may precede the actual H1. Only fold the title,
+    // keeping the body root and all its descendants on their ordinary paths.
+    let title_before_h1 = |projection: &str, units: &[PassageUnit]| {
+        let mut roots = units
+            .iter()
+            .filter(|u| u.kind == UnitKind::MarkdownSection && u.heading_path.len() == 1);
+        let (Some(title), Some(body), None) = (roots.next(), roots.next(), roots.next()) else {
+            return false;
+        };
+        title.locator == "sec:0"
+            && title.byte_start == 0
+            && body.locator == "sec:1"
+            && projection[..title.byte_end]
+                .lines()
+                .skip(1)
+                .all(|line| line.trim().is_empty())
+            && crate::extract::focus::heading_boundaries(projection)
+                .take(2)
+                .map(|h| h.level)
+                .eq([1, 1])
+    };
+    let dual = title_before_h1(left_projection, left_units)
+        && title_before_h1(right_projection, right_units);
     let mut secondary = BTreeMap::<(bool, Vec<String>), UnitPair<'_>>::new();
     let mut changes = Vec::new();
     for (group, (left_units, right_units)) in groups {
         if left_units.is_empty() || right_units.is_empty() {
             for unit in left_units {
-                if let Some(path) = secondary_path(unit, left_root) {
+                let root = left_root || (dual && unit.locator == "sec:0");
+                if let Some(path) = secondary_path(unit, root) {
                     secondary
-                        .entry((left_root && unit.heading_path.len() == 1, path))
+                        .entry((root && unit.heading_path.len() == 1, path))
                         .or_default()
                         .0
                         .push(unit);
@@ -987,9 +1037,10 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
                 }
             }
             for unit in right_units {
-                if let Some(path) = secondary_path(unit, right_root) {
+                let root = right_root || (dual && unit.locator == "sec:0");
+                if let Some(path) = secondary_path(unit, root) {
                     secondary
-                        .entry((right_root && unit.heading_path.len() == 1, path))
+                        .entry((root && unit.heading_path.len() == 1, path))
                         .or_default()
                         .1
                         .push(unit);
@@ -1040,21 +1091,27 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> 
         match (a.as_slice(), b.as_slice()) {
             ([l], [r])
                 if root
-                    && !roots_with_context(
-                        &left_projection[l.byte_start..l.byte_end],
-                        &right_projection[r.byte_start..r.byte_end],
-                        &left_projection[l.byte_end..],
-                        &right_projection[r.byte_end..],
-                        changes
+                    && ((dual
+                        && !changes
                             .iter()
-                            .filter(|(a, b)| a.heading_path.len() > 1 && b.heading_path.len() > 1)
-                            .map(|(a, b)| {
-                                (
-                                    &left_projection[a.byte_start..a.byte_end],
-                                    &right_projection[b.byte_start..b.byte_end],
-                                )
-                            }),
-                    ) =>
+                            .any(|(a, b)| a.locator == "sec:1" && b.locator == "sec:1"))
+                        || !roots_with_context(
+                            &left_projection[l.byte_start..l.byte_end],
+                            &right_projection[r.byte_start..r.byte_end],
+                            &left_projection[l.byte_end..],
+                            &right_projection[r.byte_end..],
+                            changes
+                                .iter()
+                                .filter(|(a, b)| {
+                                    dual || (a.heading_path.len() > 1 && b.heading_path.len() > 1)
+                                })
+                                .map(|(a, b)| {
+                                    (
+                                        &left_projection[a.byte_start..a.byte_end],
+                                        &right_projection[b.byte_start..b.byte_end],
+                                    )
+                                }),
+                        )) =>
             {
                 removed_units.push(left_summary(l));
                 added_units.push(right_summary(r));
