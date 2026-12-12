@@ -13,10 +13,15 @@
 set -euo pipefail
 
 MAX_GLIBC=""
+REQUIRE_NOTARIZED=0
 ARCHIVE_PATH=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --require-notarized)
+            REQUIRE_NOTARIZED=1
+            shift
+            ;;
         --max-glibc)
             if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+\.[0-9]+$ ]]; then
                 echo "Error: --max-glibc requires a MAJOR.MINOR version (for example 2.31)." >&2
@@ -34,7 +39,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: bash scripts/test-release.sh [--max-glibc <MAJOR.MINOR>] <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>"
+            echo "Usage: bash scripts/test-release.sh [--max-glibc <MAJOR.MINOR>] [--require-notarized] <path/to/pleb-v<VERSION>-<TARGET>.tar.gz>"
             exit 0
             ;;
         -*)
@@ -105,6 +110,8 @@ for required in \
     "${ROOT_NAME}/bin/pleb" \
     "${ROOT_NAME}/LICENSE" \
     "${ROOT_NAME}/THIRD_PARTY_NOTICES.md" \
+    "${ROOT_NAME}/STABILITY.md" \
+    "${ROOT_NAME}/SECURITY.md" \
     "${ROOT_NAME}/share/pleb/skills/pleb/SKILL.md" \
     "${ROOT_NAME}/share/pleb/cef/protocol.h" \
     "${ROOT_NAME}/share/pleb/cef/reveal_script.js" \
@@ -162,6 +169,14 @@ echo "[3/6] Auditing native linkage and relocation hygiene..."
 HOST_OS="$(uname -s)"
 if [[ "$HOST_OS" == "Darwin" ]]; then
     codesign --verify --strict "$PLEB_BIN"
+    if [[ "$REQUIRE_NOTARIZED" -eq 1 ]]; then
+        CODESIGN_INFO="$(codesign -dvv "$PLEB_BIN" 2>&1)"
+        if ! printf '%s\n' "$CODESIGN_INFO" | grep -q "Authority=Developer ID Application:"; then
+            echo "Error: --require-notarized set, but binary is not Developer ID signed." >&2
+            exit 1
+        fi
+        spctl --assess --type execute --verbose "$PLEB_BIN"
+    fi
     OTOOL_LIBS="$(otool -L "$PLEB_BIN" | tail -n +2 | awk '{print $1}')"
     while IFS= read -r lib; do
         [[ -z "$lib" ]] && continue

@@ -1,14 +1,22 @@
-//! Local, zero-telemetry web acquisition and search CLI (`pleb`) and Rust library
-//! developed by Memory Sync Hub LLC.
+//! Local, zero-telemetry web acquisition, extraction, search, MCP server, and
+//! verifiable local evidence CLI (`pleb`) developed by Memory Sync Hub LLC.
 //!
-//! The `pleb` CLI binary is the primary user interface; library module APIs follow
-//! `0.1.x` SemVer stability.
+//! # Binary-Only Stability Policy
 //!
-//! Default builds use the pure-Rust `reqwest` (`rustls`) transport so crates.io
-//! installs and offline packaging sandboxes compile without external native binaries.
-//! Enabling the optional `cronet` feature activates Chromium 154 Cronet
-//! TLS/HTTP2/QUIC fingerprinting when built from a repository checkout containing
-//! prebuilt Cronet libraries.
+//! **`pleb` follows binary-first Semantic Versioning.** The `1.0` compatibility
+//! contract covers the `pleb` CLI binary, exit codes, `pleb schema` Draft 2020-12
+//! contracts, `pleb mcp` server, `cite:` URI grammar, and durable `<state_dir>`
+//! formats (see `STABILITY.md` and `SECURITY.md`).
+//!
+//! This `[lib]` target exists strictly as private internal plumbing for the
+//! `pleb` binary, benchmarks, and integration test suite. All modules below are
+//! `#[doc(hidden)]`, unsupported for external Rust crate embedding, and excluded
+//! from SemVer stability guarantees.
+//!
+//! Default builds use the owned pure-Rust async HTTP/1.1 (`rustls`) transport so
+//! `crates.io` installs and offline packaging sandboxes compile without external
+//! native binaries. Enabling `--features cronet` activates Chromium Cronet
+//! TLS/HTTP2/QUIC fingerprinting when built with the prebuilt Cronet library.
 
 // Generate the public error vocabulary from the same patterns used at runtime.
 macro_rules! error_kinds {
@@ -46,20 +54,37 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+#[doc(hidden)]
 pub mod arguments;
+#[doc(hidden)]
 pub mod artifacts;
+#[doc(hidden)]
 pub mod auth;
+#[doc(hidden)]
 pub mod cli;
+#[doc(hidden)]
 pub mod context;
+#[doc(hidden)]
 pub mod crawl;
+#[doc(hidden)]
 pub mod daemon;
+#[doc(hidden)]
 pub mod evidence;
+#[doc(hidden)]
 pub mod extract;
+#[doc(hidden)]
 pub mod fetch;
+#[doc(hidden)]
 pub mod log;
+#[doc(hidden)]
 pub mod mcp;
+#[doc(hidden)]
 pub mod policy;
+#[doc(hidden)]
 pub mod schema;
+#[doc(hidden)]
 pub mod search;
+#[doc(hidden)]
 pub mod setup;
+#[doc(hidden)]
 pub mod transport;

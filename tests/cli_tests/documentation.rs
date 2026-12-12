@@ -305,3 +305,54 @@ fn documented_invocations_use_existing_options() {
         "no documented MCP tool calls were checked"
     );
 }
+
+#[test]
+fn binary_only_library_boundary_is_preserved() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for policy in ["STABILITY.md", "SECURITY.md"] {
+        assert!(
+            root.join(policy).is_file(),
+            "missing required 1.0 policy document: {policy}"
+        );
+    }
+
+    let lib_rs = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    assert!(
+        !lib_rs.contains("0.1.x"),
+        "src/lib.rs still contains stale 0.1.x SemVer claim"
+    );
+    assert!(
+        !lib_rs.contains("reqwest"),
+        "src/lib.rs still contains stale reqwest transport reference"
+    );
+    let lines: Vec<&str> = lib_rs.lines().collect();
+    let mut pub_mods = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pub mod ") {
+            pub_mods += 1;
+            let prev = idx
+                .checked_sub(1)
+                .map(|i| lines[i].trim())
+                .unwrap_or_default();
+            assert_eq!(
+                prev,
+                "#[doc(hidden)]",
+                "src/lib.rs line {} exports `{trimmed}` without #[doc(hidden)]",
+                idx + 1
+            );
+        }
+    }
+    assert!(
+        pub_mods > 0,
+        "expected internal test-plumbing modules in src/lib.rs"
+    );
+
+    let transport_mod = std::fs::read_to_string(root.join("src/transport/mod.rs")).unwrap();
+    for forbidden in ["pub mod cronet;", "pub mod cronet_ffi;", "pub mod http1;"] {
+        assert!(
+            !transport_mod.lines().any(|line| line.trim() == forbidden),
+            "src/transport/mod.rs must not publicly expose `{forbidden}`"
+        );
+    }
+}

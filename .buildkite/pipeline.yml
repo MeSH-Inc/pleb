@@ -1,0 +1,99 @@
+# Buildkite CI & Multi-Arch Release Pipeline for pleb (Tier-1: macOS arm64, Linux x86_64, Linux aarch64).
+#
+# Required Buildkite agent queues (self-hosted or hosted):
+#   - macos-arm64     : Apple Silicon macOS 13+ with Xcode CLT + Rust (1.92 + stable)
+#   - linux-x86_64    : Linux x86_64 with Podman or Docker (runs inside pinned AlmaLinux 9 container)
+#   - linux-aarch64   : Linux aarch64 with Podman or Docker (runs inside pinned AlmaLinux 9 container)
+#   - release-signing : Isolated tag-only macOS arm64 queue with Developer ID cert & notarytool keychain
+#   - release-publish : Isolated tag-only queue with Buildkite OIDC -> Sigstore cosign + gh/SBOM tools
+#
+# Security posture:
+#   - Untrusted fork PRs are gated behind an explicit maintainer approval step before touching
+#     self-hosted queues.
+#   - Signing, notarization, OIDC Sigstore cosign bundles, and release publication run ONLY on
+#     semver tags (`vX.Y.Z` / `vX.Y.Z-rc.N`), never on branches or PRs.
+
+env:
+  PLEB_NO_HOME_CEF: "1"
+  PLEB_NO_KEYCHAIN: "1"
+  PLEB_MSRV: "1.92.0"
+  PLEB_LINUX_MAX_GLIBC: "2.34"
+
+steps:
+  - block: ":shield: Approve external fork PR build"
+    if: "build.pull_request.repository.fork == true"
+
+  - group: ":rust: Multi-Arch Qualification (Default + Cronet + MSRV)"
+    key: "qualify"
+    steps:
+      - label: ":mac: Qualify macOS arm64"
+        key: "qualify-macos-arm64"
+        agents:
+          queue: "macos-arm64"
+        command: "bash .buildkite/scripts/ci-verify.sh --target aarch64-apple-darwin"
+        timeout_in_minutes: 30
+
+      - label: ":linux: Qualify Linux x86_64 (AlmaLinux 9)"
+        key: "qualify-linux-x86_64"
+        agents:
+          queue: "linux-x86_64"
+        command: "bash .buildkite/scripts/ci-verify.sh --target x86_64-unknown-linux-gnu --container"
+        timeout_in_minutes: 35
+
+      - label: ":linux: Qualify Linux aarch64 (AlmaLinux 9)"
+        key: "qualify-linux-aarch64"
+        agents:
+          queue: "linux-aarch64"
+        command: "bash .buildkite/scripts/ci-verify.sh --target aarch64-unknown-linux-gnu --container"
+        timeout_in_minutes: 35
+
+  - wait
+
+  - group: ":package: Package & Smoke-Test Release Archives"
+    key: "package-release"
+    if: "build.tag =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$/ || build.env('PLEB_BUILD_RELEASE_ARCHIVES') == '1'"
+    steps:
+      - label: ":mac: Package, Sign & Notarize macOS arm64"
+        key: "pkg-macos-arm64"
+        agents:
+          queue: "release-signing"
+        command: "bash .buildkite/scripts/release-package.sh --target aarch64-apple-darwin"
+        artifact_paths:
+          - "dist/pleb-*-aarch64-apple-darwin.tar.gz"
+          - "dist/pleb-*-aarch64-apple-darwin.tar.gz.sha256"
+        timeout_in_minutes: 40
+
+      - label: ":linux: Package & Smoke Linux x86_64 (glibc <= 2.34)"
+        key: "pkg-linux-x86_64"
+        agents:
+          queue: "linux-x86_64"
+        command: "bash .buildkite/scripts/release-package.sh --target x86_64-unknown-linux-gnu --container"
+        artifact_paths:
+          - "dist/pleb-*-x86_64-unknown-linux-gnu.tar.gz"
+          - "dist/pleb-*-x86_64-unknown-linux-gnu.tar.gz.sha256"
+        timeout_in_minutes: 40
+
+      - label: ":linux: Package & Smoke Linux aarch64 (glibc <= 2.34)"
+        key: "pkg-linux-aarch64"
+        agents:
+          queue: "linux-aarch64"
+        command: "bash .buildkite/scripts/release-package.sh --target aarch64-unknown-linux-gnu --container"
+        artifact_paths:
+          - "dist/pleb-*-aarch64-unknown-linux-gnu.tar.gz"
+          - "dist/pleb-*-aarch64-unknown-linux-gnu.tar.gz.sha256"
+        timeout_in_minutes: 40
+
+  - wait
+
+  - label: ":lock: Keyless Cosign (Buildkite OIDC), SLSA Provenance & Formula Check"
+    key: "attest-release"
+    if: "build.tag =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)?$/"
+    agents:
+      queue: "release-publish"
+    command: "bash .buildkite/scripts/release-sign-and-attest.sh"
+    artifact_paths:
+      - "dist/*.bundle"
+      - "dist/*.sbom.json"
+      - "dist/SHA256SUMS"
+      - "dist/pleb.rb"
+    timeout_in_minutes: 20

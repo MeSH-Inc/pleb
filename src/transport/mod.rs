@@ -1,11 +1,11 @@
 pub mod cdp;
 pub mod cef;
 #[cfg(feature = "cronet")]
-pub mod cronet;
+mod cronet;
 #[cfg(feature = "cronet")]
-pub mod cronet_ffi;
+mod cronet_ffi;
 pub(crate) mod encoding;
-pub mod http1;
+pub(crate) mod http1;
 pub mod reveal;
 pub mod web_bot_auth;
 

@@ -1,0 +1,80 @@
+# Security Policy & Threat Model
+
+`pleb` is a local, zero-telemetry web acquisition and evidence tool developed by **Memory Sync Hub LLC**. Because `pleb` fetches untrusted remote content, runs optional headless browser/PDF subprocesses, and manages local credentials and durable evidence, security boundaries are treated as release-blocking invariants.
+
+---
+
+## 1. Supported Versions
+
+| Version | Supported for Security Fixes |
+| :--- | :---: |
+| `1.x` (once released, latest minor) | Yes |
+| Latest `0.x` (pre-1.0 stabilization) | Yes |
+| Older `0.x` releases | No (upgrade to latest) |
+
+---
+
+## 2. Reporting a Vulnerability
+
+**Please do not report security vulnerabilities in public GitHub issues or pull requests.**
+
+Report vulnerabilities privately through **GitHub Private Vulnerability Reporting** on the repository:
+
+- https://github.com/MeSH-Inc/pleb/security/advisories/new
+
+Include, where possible:
+- Affected `pleb` version (`pleb --version`), OS/architecture, and transport profile (`pleb status --json` with any local paths or secrets redacted).
+- Minimal reproduction steps or sanitized HTML/HTTP/PDF/MCP payload.
+- Impact assessment (e.g., SSRF bypass, credential leak, sandbox escape, parser DoS/crash, evidence integrity bypass).
+
+**Response targets:**
+- Initial acknowledgment within **3 business days**.
+- Triage and remediation plan within **7 business days** for confirmed high/critical issues.
+- Coordinated disclosure with credit (if desired) once a patched release is published.
+
+---
+
+## 3. Threat Model & Trust Boundaries
+
+### 3.1 Zero Telemetry & Explicit Egress Matrix
+
+`pleb` never phones home for telemetry, analytics, or update checks. Every outbound network connection corresponds to one of the explicit modes below:
+
+| Execution Mode | Permitted Network Egress | Local Persistent State Mutated |
+| :--- | :--- | :--- |
+| `pleb extract`, `pleb schema`, `pleb evidence {init,import,read,outline,search,list,delete,diff}` (without capture) | **None (100% offline)** | Only `evidence/` for mutating evidence actions |
+| `pleb fetch` (default anonymous) | Requested URL + allowed redirects + explicit mirrors/subresources (public origins blocked from redirecting to private/loopback/IMDS IPs) | `data/`, `site-cache.json`, `page-cache/` (public-eligible only), `artifacts/` (if staged) |
+| `pleb fetch --storage-state ... --cookie-domain ...` (CLI-only authenticated) | Target URL + same-origin/pinned-domain redirects under isolated `AuthenticatedRuntime` | **None** in `<state_dir>` (writes only to explicit `0o700` `--output-dir` if staging) |
+| `pleb fetch` MCP batch (`urls`/`requests`), `pleb crawl`, `pleb map`, `pleb evidence capture` | **Public-only (`public_only: true`)**: DNS-pinned globally reachable IPv4/IPv6 only; rejects loopback, RFC 1918, CGNAT, link-local, IMDS, benchmarking, documentation, and mixed public+private DNS answers | `page-cache/` / `evidence/` only after strict `Set-Cookie` and RFC 9111 public-custody admission |
+| `pleb mcp` single `pleb_fetch` | Default allows explicit local/LAN targets (for local dev servers; public→private redirects still blocked). With `pleb mcp --public-only` *(lands in S05)*: strictly DNS-pinned public IPs only | Same as anonymous fetch; `pleb_evidence` gated per-collection by `--mcp-access none\|read-only\|read-write` |
+| `pleb search` | Configured search provider origin(s) only (origin-locked redirect policy prevents API-key leakage across origins; 4 MiB body cap) | `search-state.json` (cooldowns/pacing) |
+| Optional `--render cef` / `--render cdp` | Target URL via sandboxed CEF renderer or configured CDP endpoint (`ws://` restricted to verified loopback `peer_addr`; `wss://` rejects private targets; CDP fails closed when `--proxy` is set) | `cef-cache/` (CEF only; passive CDP `--no-navigate` performs zero mutations) |
+
+### 3.2 Credential Custody & OS Storage Posture
+
+- **macOS:** `pleb auth` encrypts `<state_dir>/credentials.enc` (`0o600`, AES-256-GCM with magic `PLEBVLT1` and AAD `pleb-vault-v1`) using a 256-bit master key created atomically in the macOS login Keychain (`service = "pleb"`, `account = "vault-key"`).
+- **Linux:** `pleb` intentionally stores credentials under `--storage auto` in a private `0o600` `<state_dir>/credentials.json` inside `0o700` `<state_dir>` (or accepts provider env vars / `PLEB_CREDENTIALS` bundles). D-Bus Secret Service is intentionally omitted in `1.0` so headless servers, SSH sessions, Docker containers, and WSL2 operate deterministically without desktop keyring prompts. Treat `<state_dir>` on Linux with the same OS-user confidentiality boundary as `~/.ssh` or `~/.aws`.
+- **No accidental secret exposure:** Credentials, `PLEB_CREDENTIALS`, `PLEB_CDP_URL` query tokens, and proxy userinfo *(hardened in S06)* are scrubbed from child environments and redacted from diagnostics, logs, error envelopes, and `pleb status`. Only explicit `pleb auth export` prints secrets.
+
+### 3.3 Untrusted Content, Prompt Injection & Subprocess Isolation
+
+- **Untrusted page text & labels:** Web content, UI-gate labels (`UI-Gated: ... | untrusted labels: ...`), and discovered WebMCP tool definitions (`untrusted_content: true`) are untrusted data. `pleb` indexes WebMCP tools read-only and never executes page-advertised tools.
+- **CEF Renderer (`v6-meta`, `sandbox-v1`):** Runs as a separate process-group-isolated Chromium renderer with native OS sandboxing verified before untrusted URL delivery, bounded wire frames, and SSRF/scheme hooks matching the Rust transport layer.
+- **PDF Extraction Worker (`--internal-pdf-extract`):** Runs in an `env_clear()` child subprocess with `RLIMIT_CPU`, bounded stdin/stdout framing, and (prior to `1.0.0-rc.1`, `S13`) a cross-OS parent RSS/CPU watchdog plus Linux `seccomp`/Landlock syscall/filesystem denial after stdin read. On macOS, isolation relies on process separation, `env_clear()`, `RLIMIT_CPU`, the parent RSS watchdog, and pure-Rust parser bounds rather than Apple's deprecated `sandbox_init`.
+- **Evidence Integrity Scope:** Evidence SHA-256 digests (`acquired_sha256`, `projected_sha256`, `record_sha256`, `unit_index_sha256`) prove local tamper-evidence and exact replay of what `pleb` captured. They do **not** provide third-party cryptographic proof (e.g., TLSNotary/signed exchanges) that a remote origin served those bytes at a given timestamp.
+
+### 3.4 Out of Scope / Non-Vulnerabilities
+
+- **Inability to bypass a site's WAF/CAPTCHA:** `pleb` intentionally refuses active CAPTCHAs and bot challenges (exit `2`) with zero evasion scripts.
+- **Same-UID local attacker:** A process already running as the same local OS user can read `<state_dir>` (`0o700`) and inspect user-owned processes.
+- **Untrusted remote CDP operator:** When connecting to a remote `wss://` CDP endpoint (`--cdp-url`), transport/sandbox isolation of the remote browser depends on that remote operator.
+
+---
+
+## 4. Verifying `1.0.0` Release Artifacts
+
+Every official `1.0.0` release archive ships with:
+1. **SHA-256 digest** (`<archive>.sha256`) verifiable via `shasum -a 256 -c` / `sha256sum -c`.
+2. **Sigstore Cosign bundle & SLSA provenance** signed keyless via Buildkite OIDC and recorded in the public Rekor transparency log (`cosign verify-blob --bundle <archive>.bundle --certificate-oidc-issuer https://agent.buildkite.com ...`).
+3. **macOS Developer ID signature & Apple notarization** on `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` (`codesign --verify --deep --strict` and `spctl --assess --type execute`).
+4. **SBOM & `THIRD_PARTY_NOTICES.md`** enumerating Rust crate dependencies, mirrored Chromium Cronet provenance, Mozilla PSL (MPL-2.0), and Adobe PDF CMaps.

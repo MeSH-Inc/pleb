@@ -1,0 +1,39 @@
+# Multi-arch (linux/amd64, linux/arm64) Linux release builder for pleb.
+# Uses AlmaLinux 9 (glibc 2.34, supported through May 2032), covering Ubuntu 22.04+,
+# Debian 12+, Amazon Linux 2023, and RHEL/Alma/Rocky 9+.
+FROM docker.io/library/almalinux:9
+
+ARG RUST_VERSION=1.99.1
+ARG MSRV_VERSION=1.92.0
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PLEB_RELEASE_RPATH=1
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        gcc \
+        gcc-c++ \
+        binutils \
+        make \
+        perl \
+        pkgconf-pkg-config \
+        python3 \
+        tar \
+        gzip \
+        bzip2 \
+        ca-certificates \
+        findutils \
+        which \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rustup component add rustfmt clippy --toolchain "${RUST_VERSION}" \
+    && rustup toolchain install "${MSRV_VERSION}" --profile minimal \
+    && rustc --version \
+    && cargo --version \
+    && ldd --version | head -n 1
+
+WORKDIR /src

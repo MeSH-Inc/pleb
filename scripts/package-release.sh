@@ -18,7 +18,8 @@ OUT_DIR="${TMPDIR:-/tmp}/pleb-dist"
 TARGET=""
 SKIP_BUILD=0
 USE_CONTAINER=0
-CONTAINER_IMAGE="docker.io/library/rust:1-bullseye"
+CONTAINER_IMAGE=""
+DEFAULT_CONTAINER_TAG="pleb-linux-release:almalinux9"
 
 usage() {
     cat <<'EOF'
@@ -28,8 +29,8 @@ Options:
   --out-dir <dir>            Output directory for .tar.gz and .sha256 (default: ${TMPDIR:-/tmp}/pleb-dist)
   --target <triple>          Target triple (default: auto-detected native host target)
   --skip-build               Package existing release binary without re-running cargo build
-  --container                Build Linux release inside Debian 11 container for GLIBC <= 2.31 compatibility
-  --container-image <image>  Container image for --container (default: docker.io/library/rust:1-bullseye)
+  --container                Build Linux release inside pinned AlmaLinux 9 container (glibc <= 2.34)
+  --container-image <image>  Override container image for --container (default: built from packaging/containers/Containerfile.linux-release)
   -h, --help                 Show this help text
 EOF
 }
@@ -168,6 +169,14 @@ if [[ "$USE_CONTAINER" -eq 1 ]]; then
         echo "Error: --container requires podman or docker on PATH." >&2
         exit 1
     fi
+    if [[ -z "$CONTAINER_IMAGE" ]]; then
+        CONTAINER_IMAGE="$DEFAULT_CONTAINER_TAG"
+        echo "Building Linux release container ${CONTAINER_IMAGE} from packaging/containers/Containerfile.linux-release..."
+        "$ENGINE" build \
+            -f "${REPO_ROOT}/packaging/containers/Containerfile.linux-release" \
+            -t "$CONTAINER_IMAGE" \
+            "$REPO_ROOT"
+    fi
     echo "Packaging ${TARGET} inside ${CONTAINER_IMAGE} via ${ENGINE}..."
     exec "$ENGINE" run --rm \
         -e CARGO_TARGET_DIR=/tmp/pleb-cargo-target \
@@ -227,7 +236,12 @@ PRE_STRIP_BYTES="$(wc -c < "$STAGED_BIN" | tr -d '[:space:]')"
 case "$(uname -s)" in
     Darwin)
         strip "$STAGED_BIN"
-        codesign --force --sign - "$STAGED_BIN"
+        if [[ -n "${PLEB_APPLE_SIGN_IDENTITY:-}" ]]; then
+            codesign --force --options runtime --timestamp \
+                --sign "$PLEB_APPLE_SIGN_IDENTITY" "$STAGED_BIN"
+        else
+            codesign --force --sign - "$STAGED_BIN"
+        fi
         ;;
     Linux)
         strip --strip-all "$STAGED_BIN"
@@ -252,6 +266,8 @@ install -m 0755 "$REPO_ROOT/scripts/install-skill.sh" "${PKG_ROOT}/share/pleb/sc
 install -m 0644 "$REPO_ROOT/skills/pleb/SKILL.md" "${PKG_ROOT}/share/pleb/skills/pleb/SKILL.md"
 install -m 0644 "$REPO_ROOT/LICENSE" "${PKG_ROOT}/LICENSE"
 install -m 0644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "${PKG_ROOT}/THIRD_PARTY_NOTICES.md"
+install -m 0644 "$REPO_ROOT/STABILITY.md" "${PKG_ROOT}/STABILITY.md"
+install -m 0644 "$REPO_ROOT/SECURITY.md" "${PKG_ROOT}/SECURITY.md"
 
 ARCHIVE_NAME="${ROOT_NAME}.tar.gz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"

@@ -24,5 +24,6 @@ Frameworks/
 *.framework/
 *.tar.bz2
 
-# Local reference checkouts
+# Local reference checkouts & CI artifact staging
 /research/
+/dist/

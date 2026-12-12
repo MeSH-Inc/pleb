@@ -604,8 +604,10 @@ pub enum SkillAction {
     /// Print the bundled pleb SKILL.md to stdout
     Print,
     /// Install the bundled pleb SKILL.md into local agent skill directories (or --dir <PATH>)
+    #[allow(rustdoc::invalid_html_tags)]
     Install {
         /// Target directory to write <DIR>/SKILL.md into instead of default agent locations
+        #[allow(rustdoc::invalid_html_tags)]
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Overwrite existing modified SKILL.md files or symlinks

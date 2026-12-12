@@ -357,7 +357,7 @@ impl EphemeralAuthHeader {
     }
 
     /// Converts the header into a sensitive `HeaderValue`.
-    pub fn to_sensitive_header_value(
+    pub(crate) fn to_sensitive_header_value(
         &self,
     ) -> Result<crate::transport::http1::header::HeaderValue, StorageStateError> {
         let mut val = crate::transport::http1::header::HeaderValue::from_str(self.0.as_str())

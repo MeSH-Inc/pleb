@@ -241,7 +241,8 @@ impl Engine {
         }
     }
 
-    pub async fn get(
+    #[cfg(test)]
+    async fn get(
         &self,
         url: &str,
         headers: &[(&str, String)],
@@ -252,7 +253,8 @@ impl Engine {
             .await
     }
 
-    pub async fn get_with_redirects(
+    #[cfg(test)]
+    async fn get_with_redirects(
         &self,
         url: &str,
         headers: &[(&str, String)],

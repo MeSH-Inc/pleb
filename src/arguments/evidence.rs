@@ -92,6 +92,7 @@ impl EvidenceImportArguments {
 #[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EvidenceReadArguments {
     /// cite:<collection>/<id>#<locator>[@start..end]
+    #[allow(rustdoc::invalid_html_tags, rustdoc::broken_intra_doc_links)]
     #[schemars(with = "CitationHandle")]
     pub citation: String,
     /// Maximum bytes returned from the cited passage.

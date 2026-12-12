@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Hermetic Buildkite qualification script for macOS arm64, Linux x86_64, and Linux aarch64.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+TARGET=""
+USE_CONTAINER=0
+CONTAINER_IMAGE="${PLEB_LINUX_BUILDER_IMAGE:-}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            TARGET="$2"
+            shift 2
+            ;;
+        --container)
+            USE_CONTAINER=1
+            shift
+            ;;
+        --container-image)
+            CONTAINER_IMAGE="$2"
+            USE_CONTAINER=1
+            shift 2
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+# Scrub ambient credentials/overrides so qualification runs hermetically.
+unset BRAVE_API_KEY TAVILY_API_KEY SERPER_API_KEY EXA_API_KEY SEARXNG_URL \
+      PLEB_CREDENTIALS PLEB_PROXY PLEB_CDP_URL PLEB_CEF_RENDERER \
+      PLEB_WEB_BOT_AUTH_JWK PLEB_WEB_BOT_AUTH_AGENT \
+      PLEB_CDP_ACCESS_CLIENT_ID PLEB_CDP_ACCESS_CLIENT_SECRET PLEB_CDP_ACCESS_HOST || true
+
+export PLEB_NO_HOME_CEF=1
+export PLEB_NO_KEYCHAIN=1
+
+if [[ "$USE_CONTAINER" -eq 1 ]]; then
+    if command -v podman >/dev/null 2>&1; then
+        ENGINE="podman"
+        MOUNT_OPT=":Z"
+    elif command -v docker >/dev/null 2>&1; then
+        ENGINE="docker"
+        MOUNT_OPT=""
+    else
+        echo "Error: --container requires podman or docker." >&2
+        exit 1
+    fi
+
+    if [[ -z "$CONTAINER_IMAGE" ]]; then
+        CONTAINER_IMAGE="pleb-linux-release:almalinux9"
+        echo "--- :docker: Building pinned AlmaLinux 9 builder (${CONTAINER_IMAGE})"
+        "$ENGINE" build \
+            -f "${REPO_ROOT}/packaging/containers/Containerfile.linux-release" \
+            -t "$CONTAINER_IMAGE" \
+            "$REPO_ROOT"
+    fi
+
+    exec "$ENGINE" run --rm \
+        -e CARGO_TARGET_DIR=/tmp/pleb-ci-target \
+        -e PLEB_MSRV="${PLEB_MSRV:-1.92.0}" \
+        -e PLEB_RUN_LIVE_CEF="${PLEB_RUN_LIVE_CEF:-0}" \
+        -v "${REPO_ROOT}:/src${MOUNT_OPT}" \
+        -w /src \
+        "$CONTAINER_IMAGE" \
+        bash /src/.buildkite/scripts/ci-verify.sh --target "$TARGET"
+fi
+
+cd "$REPO_ROOT"
+
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pleb-ci-XXXXXX")"
+chmod 700 "$WORK_TMP"
+cleanup() {
+    rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+
+export PLEB_HOME="${WORK_TMP}/home"
+mkdir -m 700 "$PLEB_HOME"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${WORK_TMP}/target}"
+
+echo "--- :info: Host and toolchain inventory (${TARGET:-native})"
+uname -a
+rustc --version
+cargo --version
+
+echo "--- :mag: Download and verify pinned Cronet archive"
+case "$(uname -s)" in
+    Darwin) bash scripts/download-cronet-macos.sh ;;
+    Linux)  bash scripts/download-cronet-linux.sh ;;
+    *)      echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+esac
+
+echo "--- :broom: Formatting, rustdoc, and clippy gates"
+cargo fmt --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features cronet --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --features cronet --locked -- -D warnings
+
+echo "--- :test_tube: Default pure-Rust HTTP/1.1 test suite"
+cargo test --locked
+
+echo "--- :test_tube: Cronet-enabled test suite + corpus ratchet"
+cargo test --features cronet --locked
+cargo test --features cronet --locked --test corpus_evaluation
+
+if [[ -n "${PLEB_MSRV:-}" ]] && command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^${PLEB_MSRV}"; then
+    echo "--- :rust: MSRV (${PLEB_MSRV}) check (default + cronet)"
+    cargo "+${PLEB_MSRV}" check --all-targets --locked
+    cargo "+${PLEB_MSRV}" check --all-targets --features cronet --locked
+fi
+
+echo "--- :white_check_mark: Qualification passed for ${TARGET:-native}"

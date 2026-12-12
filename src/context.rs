@@ -62,7 +62,11 @@ pub struct RuntimeConfig {
     pub cdp_url: Option<String>,
     pub cdp_timeout: Duration,
     pub prefer_cdp: bool,
+    /// Internal integration-test override; never enabled by CLI/MCP production code.
+    #[doc(hidden)]
     pub allow_local_page_cache_for_tests: bool,
+    /// Internal integration-test override; never enabled by CLI/MCP production code.
+    #[doc(hidden)]
     pub allow_local_mcp_batch_for_tests: bool,
 }
 
@@ -554,7 +558,7 @@ impl RuntimeContext {
     }
 
     /// Lazily build the shared search-provider client with origin-bound redirects.
-    pub fn http_client(&self) -> Result<crate::transport::http1::Http1Client> {
+    pub(crate) fn http_client(&self) -> Result<crate::transport::http1::Http1Client> {
         use crate::transport::http1::{header, Http1Client, RedirectPolicy};
         let mut guard = self
             .http_client
