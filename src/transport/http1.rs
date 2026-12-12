@@ -382,7 +382,7 @@ enum ProxyScheme {
     Socks5,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ProxyConfig {
     scheme: ProxyScheme,
     host: String,
@@ -390,6 +390,21 @@ struct ProxyConfig {
     username: Option<String>,
     password: Option<String>,
     key: String,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "has_auth",
+                &(self.username.is_some() || self.password.is_some()),
+            )
+            .field("key", &self.key)
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -2210,5 +2225,28 @@ mod tests {
         let mut secret = HeaderValue::from_str("session=abc").unwrap();
         secret.set_sensitive(true);
         assert_eq!(format!("{secret:?}"), "Sensitive([REDACTED])");
+    }
+
+    #[test]
+    fn proxy_config_debug_redacts_credentials() {
+        let cfg =
+            ProxyConfig::parse("socks5://alice_sentinel:pass_sentinel@127.0.0.1:1080").unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("alice_sentinel"),
+            "Debug leaked username: {dbg}"
+        );
+        assert!(
+            !dbg.contains("pass_sentinel"),
+            "Debug leaked password: {dbg}"
+        );
+        assert!(
+            dbg.contains("has_auth: true"),
+            "Debug missing has_auth: {dbg}"
+        );
+        assert!(
+            dbg.contains("socks5://127.0.0.1:1080"),
+            "Debug missing sanitized key: {dbg}"
+        );
     }
 }

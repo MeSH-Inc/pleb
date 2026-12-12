@@ -48,7 +48,7 @@ pub struct DaemonStatus {
     pub cef_renderers_alive: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
@@ -95,6 +95,77 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_build_id: Option<String>,
     },
+}
+
+impl std::fmt::Debug for DaemonRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ping => f.write_str("DaemonRequest::Ping"),
+            Self::Shutdown => f.write_str("DaemonRequest::Shutdown"),
+            Self::HttpGet {
+                url,
+                proxy,
+                timeout_ms,
+                max_body_bytes,
+                accept_markdown,
+                referer,
+                subresource_dest,
+                web_bot_auth,
+                disable_redirects,
+                if_none_match,
+                if_modified_since,
+                stateless_anonymous,
+                pdf_max_body_bytes,
+                expected_protocol_version,
+                expected_build_id,
+            } => {
+                let redacted_proxy = proxy
+                    .as_deref()
+                    .map(crate::context::sanitize_proxy_url_for_display);
+                f.debug_struct("DaemonRequest::HttpGet")
+                    .field("url", url)
+                    .field("proxy", &redacted_proxy)
+                    .field("timeout_ms", timeout_ms)
+                    .field("max_body_bytes", max_body_bytes)
+                    .field("accept_markdown", accept_markdown)
+                    .field("referer", referer)
+                    .field("subresource_dest", subresource_dest)
+                    .field("web_bot_auth", &web_bot_auth.as_ref().map(|_| "[REDACTED]"))
+                    .field("disable_redirects", disable_redirects)
+                    .field("if_none_match", if_none_match)
+                    .field("if_modified_since", if_modified_since)
+                    .field("stateless_anonymous", stateless_anonymous)
+                    .field("pdf_max_body_bytes", pdf_max_body_bytes)
+                    .field("expected_protocol_version", expected_protocol_version)
+                    .field("expected_build_id", expected_build_id)
+                    .finish()
+            }
+            Self::CefRender {
+                url,
+                wait_for_selector,
+                proxy,
+                timeout_ms,
+                reveal,
+                scroll_steps,
+                expected_protocol_version,
+                expected_build_id,
+            } => {
+                let redacted_proxy = proxy
+                    .as_deref()
+                    .map(crate::context::sanitize_proxy_url_for_display);
+                f.debug_struct("DaemonRequest::CefRender")
+                    .field("url", url)
+                    .field("wait_for_selector", wait_for_selector)
+                    .field("proxy", &redacted_proxy)
+                    .field("timeout_ms", timeout_ms)
+                    .field("reveal", reveal)
+                    .field("scroll_steps", scroll_steps)
+                    .field("expected_protocol_version", expected_protocol_version)
+                    .field("expected_build_id", expected_build_id)
+                    .finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

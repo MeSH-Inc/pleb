@@ -537,11 +537,7 @@ pub fn clear_search_state(state_dir: &Path) -> Result<()> {
     }
     let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
     let path = state_dir.join(STATE_FILE_NAME);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    crate::context::remove_private_state_entry(&path)
 }
 
 pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -> Result<()> {

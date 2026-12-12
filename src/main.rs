@@ -601,6 +601,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             DaemonAction::Run { .. } => {
                 #[cfg(unix)]
                 {
+                    // Narrow process creation mask before binding daemon.sock so the
+                    // socket inode is created strictly 0o600/0o700 without a race window.
+                    unsafe {
+                        libc::umask(0o077);
+                    }
                     daemon::run_daemon(
                         config.state_dir,
                         config.daemon_idle_timeout,

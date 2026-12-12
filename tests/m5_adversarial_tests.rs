@@ -539,3 +539,87 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
     assert_eq!(serper_health.last_error_status, Some(503));
     assert!(serper_health.cooldown_until_epoch_secs > 0);
 }
+
+#[test]
+fn session_clear_preserves_cef_executables_and_evidence_and_refuses_symlinks() {
+    use pleb::context::clear_state_dir;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let dir = TempStateDir::new();
+    let state = dir.path();
+
+    // Populate cleared directories/files.
+    for sub in ["data", "cef-cache", "artifacts", "page-cache"] {
+        std::fs::create_dir_all(state.join(sub)).unwrap();
+        std::fs::write(state.join(sub).join("entry"), b"transient").unwrap();
+    }
+    std::fs::write(state.join("site-cache.json"), b"{}").unwrap();
+    std::fs::write(state.join("search-state.json"), b"{}").unwrap();
+
+    // Populate preserved files, CEF executable (+x), and evidence store.
+    std::fs::write(state.join("credentials.enc"), b"vault").unwrap();
+    std::fs::write(state.join("credentials.json"), b"{}").unwrap();
+    std::fs::write(state.join("site-rules.json"), b"[]").unwrap();
+    std::fs::create_dir_all(state.join("cef")).unwrap();
+    let cef_bin = state.join("cef/pleb-renderer");
+    std::fs::write(&cef_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cef_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(state.join("evidence/audit")).unwrap();
+    std::fs::write(state.join("evidence/audit/manifest.json"), b"{}").unwrap();
+
+    clear_state_dir(state).unwrap();
+
+    // Cleared paths are removed (data recreated empty).
+    assert!(state.join("data").is_dir());
+    assert!(std::fs::read_dir(state.join("data"))
+        .unwrap()
+        .next()
+        .is_none());
+    for cleared in [
+        "cef-cache",
+        "artifacts",
+        "page-cache",
+        "site-cache.json",
+        "search-state.json",
+    ] {
+        assert!(!state.join(cleared).exists(), "{cleared} should be cleared");
+    }
+
+    // Preserved paths & executable permissions remain intact.
+    assert_eq!(
+        std::fs::read(state.join("credentials.enc")).unwrap(),
+        b"vault"
+    );
+    assert_eq!(
+        std::fs::read(state.join("credentials.json")).unwrap(),
+        b"{}"
+    );
+    assert_eq!(std::fs::read(state.join("site-rules.json")).unwrap(), b"[]");
+    assert_eq!(
+        std::fs::read(state.join("evidence/audit/manifest.json")).unwrap(),
+        b"{}"
+    );
+    let cef_meta = std::fs::metadata(&cef_bin).unwrap();
+    assert_eq!(cef_meta.mode() & 0o777, 0o755);
+
+    // Symlinked state entries are refused without touching the target directory.
+    let external = TempStateDir::new();
+    let canary = external.path().join("canary.txt");
+    std::fs::write(&canary, b"do-not-delete").unwrap();
+    symlink(external.path(), state.join("artifacts")).unwrap();
+    let err = clear_state_dir(state).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinked state entry"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&canary).unwrap(), b"do-not-delete");
+    std::fs::remove_file(state.join("artifacts")).unwrap();
+
+    symlink(external.path(), state.join("page-cache")).unwrap();
+    let err = clear_state_dir(state).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinked state entry"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&canary).unwrap(), b"do-not-delete");
+}

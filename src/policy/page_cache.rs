@@ -1172,9 +1172,7 @@ pub fn clear_page_cache(state_dir: &Path) -> Result<()> {
     write_private_file_atomic(&gen_path, format!("{next_gen}\n").as_bytes())?;
 
     let cache_dir = state_dir.join(PAGE_CACHE_DIR_NAME);
-    if cache_dir.exists() {
-        std::fs::remove_dir_all(&cache_dir)?;
-    }
+    crate::context::remove_private_state_entry(&cache_dir)?;
     Ok(())
 }
 

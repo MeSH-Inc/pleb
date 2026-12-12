@@ -1632,3 +1632,77 @@ for raw in sys.stdin:
     assert!(daemon_stop(dir.path()).await.unwrap());
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn daemon_refuses_symlinked_lock_socket_and_log_paths() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    // 1. Symlinked daemon.lock is refused before binding.
+    let lock_dir = TempStateDir::new();
+    let target = lock_dir.path().join("outside.txt");
+    std::fs::write(&target, b"keep").unwrap();
+    symlink(&target, lock_dir.path().join("daemon.lock")).unwrap();
+    let err = run_daemon(lock_dir.path().to_path_buf(), Duration::from_secs(5), false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("daemon lock file"),
+        "unexpected lock error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+    // 2. Symlinked daemon.sock is refused by both server startup and client connection.
+    let sock_dir = TempStateDir::new();
+    let decoy = sock_dir.path().join("decoy.txt");
+    std::fs::write(&decoy, b"untouched").unwrap();
+    symlink(&decoy, sock_dir.path().join("daemon.sock")).unwrap();
+    let err = run_daemon(sock_dir.path().to_path_buf(), Duration::from_secs(5), false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("non-socket daemon path"),
+        "unexpected socket error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+    assert!(daemon_ping(sock_dir.path()).await.is_none());
+
+    // 3. Symlinked daemon.log is refused by detached daemon auto-spawn.
+    let log_dir = TempStateDir::new();
+    let log_target = log_dir.path().join("protected.log");
+    std::fs::write(&log_target, b"sealed").unwrap();
+    symlink(&log_target, log_dir.path().join("daemon.log")).unwrap();
+    let client = pleb::transport::TransportClient::new_daemon(
+        log_dir.path().to_path_buf(),
+        None,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        false,
+    )
+    .with_daemon_executable(Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))));
+    let err = client.get("http://127.0.0.1:1/").await.unwrap_err();
+    assert!(
+        err.to_string().contains("daemon.log") || err.to_string().contains("daemon"),
+        "unexpected daemon.log error: {err:#}"
+    );
+    assert_eq!(std::fs::read(&log_target).unwrap(), b"sealed");
+
+    // 4. Normal daemon binds daemon.sock with 0o600 permissions and passes mutual peer_cred.
+    let ok_dir = TempStateDir::new();
+    let state_dir = ok_dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let _ = run_daemon(state_dir, Duration::from_secs(10), false).await;
+    });
+    let mut ready = false;
+    for _ in 0..80 {
+        if daemon_ping(ok_dir.path()).await.is_some() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "daemon failed to come up");
+    let sock_meta = std::fs::symlink_metadata(ok_dir.path().join("daemon.sock")).unwrap();
+    assert_eq!(sock_meta.mode() & 0o777, 0o600);
+    assert!(daemon_stop(ok_dir.path()).await.unwrap());
+    let _ = handle.await;
+}

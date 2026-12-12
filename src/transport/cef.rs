@@ -232,6 +232,51 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Validate and normalize a proxy URL before passing `--proxy-server=` to `pleb-renderer`.
+///
+/// Refuses credential-bearing, query/fragment-bearing, or unsupported proxy URLs so
+/// secrets are never exposed on process argv (`ps` / `/proc/<pid>/cmdline`).
+pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        anyhow::Error::new(CefProtocolError(
+            "CEF renderer received an invalid proxy URL".to_string(),
+        ))
+    })?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        other => {
+            return Err(anyhow::Error::new(CefProtocolError(format!(
+                "CEF renderer does not support proxy scheme '{other}'"
+            ))));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow::Error::new(CefProtocolError(
+            "CEF renderer refuses credential-bearing proxy URLs to avoid exposing secrets in process argv; use an unauthenticated local proxy forwarder or --render cronet".to_string(),
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(anyhow::Error::new(CefProtocolError(
+            "CEF renderer refuses proxy URLs containing query or fragment components".to_string(),
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(anyhow::Error::new(CefProtocolError(
+            "CEF renderer proxy URL is missing a host".to_string(),
+        )));
+    };
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Ok(match parsed.port() {
+        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
+        None => format!("{}://{formatted_host}", parsed.scheme()),
+    })
+}
+
 /// Manages a persistent `pleb-renderer` CEF child process.
 pub struct CefRenderer {
     state_dir: PathBuf,
@@ -343,6 +388,12 @@ impl CefRenderer {
     ) -> Result<CefRenderResult> {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
+        }
+        if let Some(ref proxy) = self.proxy {
+            let trimmed = proxy.trim();
+            if !trimmed.is_empty() {
+                validate_cef_proxy_arg(trimmed)?;
+            }
         }
         #[cfg(unix)]
         if self.use_daemon && self.renderer_executable.is_none() {
@@ -545,7 +596,8 @@ impl CefRenderer {
         if let Some(ref proxy) = self.proxy {
             let trimmed = proxy.trim();
             if !trimmed.is_empty() {
-                cmd.arg(format!("--proxy-server={}", trimmed));
+                let sanitized = validate_cef_proxy_arg(trimmed)?;
+                cmd.arg(format!("--proxy-server={sanitized}"));
             }
         }
 

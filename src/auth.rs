@@ -242,6 +242,17 @@ pub fn scrub_sensitive_env(cmd: &mut std::process::Command) {
     }
     cmd.env_remove(bundle::BUNDLE_ENV);
     cmd.env_remove("PLEB_CDP_URL");
+    for proxy_var in [
+        "PLEB_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(proxy_var);
+    }
 }
 
 /// Names the environment variable that currently supplies `provider` and therefore shadows any

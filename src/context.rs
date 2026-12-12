@@ -71,15 +71,35 @@ pub struct RuntimeConfig {
     pub allow_local_mcp_batch_for_tests: bool,
 }
 
+/// Redact credentials, query parameters, and fragments from a proxy URL for logs/Debug.
+pub fn sanitize_proxy_url_for_display(raw: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return "[invalid-proxy-url]".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "[invalid-proxy-url]".to_string();
+    };
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
+        None => format!("{}://{formatted_host}", parsed.scheme()),
+    }
+}
+
 impl std::fmt::Debug for RuntimeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_proxy = self.proxy.as_deref().map(sanitize_proxy_url_for_display);
         let redacted_cdp = self
             .cdp_url
             .as_deref()
             .map(crate::transport::cdp::sanitize_cdp_url_for_display);
         f.debug_struct("RuntimeConfig")
             .field("state_dir", &self.state_dir)
-            .field("proxy", &self.proxy)
+            .field("proxy", &redacted_proxy)
             .field("timeout", &self.timeout)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("cef_timeout", &self.cef_timeout)
@@ -611,29 +631,44 @@ impl RuntimeContext {
     }
 }
 
+/// Remove a state-directory file or directory without following symlinks.
+pub(crate) fn remove_private_state_entry(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to clear symlinked state entry {}", path.display());
+    }
+    #[cfg(unix)]
+    if !crate::anchored_file::owned_by_current_user(&meta) {
+        anyhow::bail!(
+            "refusing to clear state entry not owned by current user: {}",
+            path.display()
+        );
+    }
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub fn clear_state_dir(state_dir: &Path) -> Result<()> {
     ensure_private_dir(state_dir)?;
     let data_dir = state_dir.join("data");
-    if data_dir.exists() {
-        std::fs::remove_dir_all(&data_dir)?;
-    }
+    remove_private_state_entry(&data_dir)?;
     ensure_private_dir(&data_dir)?;
     let cef_cache_dir = state_dir.join("cef-cache");
-    if cef_cache_dir.exists() {
-        std::fs::remove_dir_all(&cef_cache_dir)?;
-    }
+    remove_private_state_entry(&cef_cache_dir)?;
     let artifacts_dir = state_dir.join("artifacts");
-    if artifacts_dir.exists() {
-        std::fs::remove_dir_all(&artifacts_dir)?;
-    }
+    remove_private_state_entry(&artifacts_dir)?;
     let lock_file = acquire_private_lock(&state_dir.join("site-cache.lock"))?;
 
     let cache_file = state_dir.join("site-cache.json");
-    match std::fs::remove_file(&cache_file) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    remove_private_state_entry(&cache_file)?;
     drop(lock_file);
 
     crate::policy::page_cache::clear_page_cache(state_dir)?;

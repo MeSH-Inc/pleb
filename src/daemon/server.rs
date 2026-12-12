@@ -247,8 +247,20 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         .read(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lp)
         .with_context(|| format!("failed to open daemon lock file {}", lp.display()))?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = lock_file.metadata()?;
+        let current_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != current_uid {
+            bail!("refusing to use daemon lock file {}", lp.display());
+        }
+        if meta.mode() & 0o077 != 0 {
+            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
 
     let lock_deadline = tokio::time::Instant::now() + LOCK_ACQUIRE_TIMEOUT;
     loop {
@@ -287,8 +299,27 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
         );
     }
 
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
+    match std::fs::symlink_metadata(&sock_path) {
+        Ok(meta) => {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let current_uid = unsafe { libc::geteuid() };
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to replace non-socket daemon path {}",
+                    sock_path.display()
+                );
+            }
+            if meta.uid() != current_uid {
+                bail!(
+                    "refusing to replace daemon socket owned by uid {}: {}",
+                    meta.uid(),
+                    sock_path.display()
+                );
+            }
+            std::fs::remove_file(&sock_path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
 
     let listener = UnixListener::bind(&sock_path)
@@ -393,6 +424,18 @@ async fn handle_connection(
     shutdown_tx: watch::Sender<bool>,
     verbose: bool,
 ) -> Result<()> {
+    let cred = stream
+        .peer_cred()
+        .context("failed to read daemon client peer credentials")?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid() != expected_uid {
+        bail!(
+            "refusing daemon connection from uid {} (expected {})",
+            cred.uid(),
+            expected_uid
+        );
+    }
+
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 

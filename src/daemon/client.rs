@@ -424,12 +424,25 @@ fn spawn_detached_daemon(
     let exe = resolve_daemon_executable(daemon_executable)?;
     let idle_secs = idle_timeout.as_secs().max(1).to_string();
 
+    let lp = log_path(state_dir);
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(log_path(state_dir))
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lp)
         .context("failed to open daemon.log")?;
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = log_file.metadata()?;
+        let current_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != current_uid {
+            bail!("refusing to use daemon log file {}", lp.display());
+        }
+        if meta.mode() & 0o077 != 0 {
+            log_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
 
     let mut cmd = Command::new(exe);
     crate::auth::scrub_sensitive_env(&mut cmd);
@@ -487,7 +500,36 @@ async fn try_send_once(
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let fut = async {
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let meta = std::fs::symlink_metadata(sock_path)?;
+            let expected_uid = unsafe { libc::geteuid() };
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to connect to non-socket daemon path {}",
+                    sock_path.display()
+                );
+            }
+            if meta.uid() != expected_uid {
+                bail!(
+                    "refusing to connect to daemon socket owned by uid {} (expected {})",
+                    meta.uid(),
+                    expected_uid
+                );
+            }
+        }
         let stream = UnixStream::connect(sock_path).await?;
+        let cred = stream
+            .peer_cred()
+            .context("failed to verify daemon peer credentials")?;
+        let expected_uid = unsafe { libc::geteuid() };
+        if cred.uid() != expected_uid {
+            bail!(
+                "refusing daemon response from uid {} (expected {})",
+                cred.uid(),
+                expected_uid
+            );
+        }
         let (read_half, mut write_half) = stream.into_split();
 
         let mut encoded = serde_json::to_string(req)?;

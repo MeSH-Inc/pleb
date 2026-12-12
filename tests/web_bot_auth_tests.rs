@@ -901,6 +901,20 @@ async fn daemon_and_cef_child_spawns_scrub_all_credential_envs_and_cdp_url() {
         "PLEB_CDP_URL",
         Some("wss://cdp.example/devtools/browser?token=secret"),
     ));
+    for proxy_var in [
+        "PLEB_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        env_pairs.push((
+            proxy_var,
+            Some("http://sentinel-user:sentinel-pass@proxy.example:8080"),
+        ));
+    }
     let _env = EnvGuard::new(&env_pairs);
 
     // 1. Test spawn_detached_daemon env scrubbing.
@@ -972,6 +986,20 @@ if os.path.exists(sock_path):
         !daemon_env.contains_key("PLEB_CDP_URL"),
         "daemon child inherited PLEB_CDP_URL"
     );
+    for proxy_var in [
+        "PLEB_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        assert!(
+            !daemon_env.contains_key(proxy_var),
+            "daemon child inherited {proxy_var}"
+        );
+    }
 
     // 2. Test CefRenderer::spawn_and_await_ready env scrubbing.
     let cef_dir = TempStateDir::new();
@@ -1024,6 +1052,20 @@ for raw in sys.stdin:
         !cef_env_keys.iter().any(|k| k == "PLEB_CDP_URL"),
         "CEF child inherited PLEB_CDP_URL"
     );
+    for proxy_var in [
+        "PLEB_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        assert!(
+            !cef_env_keys.iter().any(|k| k == proxy_var),
+            "CEF child inherited {proxy_var}"
+        );
+    }
 
     // Ensure WebBotAuthSigner::from_state_dir works with valid stored creds.
     let wba_dir = TempStateDir::new();
@@ -1255,4 +1297,157 @@ async fn adversarial_wba_incomplete_state_header_injection_and_multihop_bounce()
     )
     .unwrap();
     srv.abort();
+}
+
+#[tokio::test]
+async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credentialed_proxy() {
+    use pleb::context::{sanitize_proxy_url_for_display, RuntimeConfig};
+    use pleb::daemon::DaemonRequest;
+    use pleb::transport::cef::{CefRenderOptions, CefRenderer};
+    use pleb::transport::{transport_error_kind, TransportErrorKind, WebBotAuthHeaders};
+    use std::os::unix::fs::PermissionsExt;
+
+    const USER: &str = "sentinel_proxy_user_9182";
+    const PASS: &str = "sentinel_proxy_pass_7364";
+    const QUERY: &str = "sentinel_proxy_token_5544";
+    const WBA_SIG: &str = "sig1=:sentinel_wba_sig_3322:";
+    let cred_proxy = format!("http://{USER}:{PASS}@proxy.example.com:8080/path?token={QUERY}#frag");
+
+    assert_eq!(
+        sanitize_proxy_url_for_display(&cred_proxy),
+        "http://proxy.example.com:8080"
+    );
+    assert_eq!(
+        sanitize_proxy_url_for_display("not a url"),
+        "[invalid-proxy-url]"
+    );
+
+    // 1. RuntimeConfig::Debug redacts proxy credentials, query, and fragment.
+    let cfg = RuntimeConfig {
+        proxy: Some(cred_proxy.clone()),
+        cdp_url: Some(format!("wss://cdp.example.com/ws?token={QUERY}")),
+        ..RuntimeConfig::default()
+    };
+    let cfg_dbg = format!("{cfg:?}");
+    for sentinel in [USER, PASS, QUERY] {
+        assert!(
+            !cfg_dbg.contains(sentinel),
+            "RuntimeConfig::Debug leaked {sentinel}: {cfg_dbg}"
+        );
+    }
+    assert!(cfg_dbg.contains("http://proxy.example.com:8080"));
+
+    // 2. DaemonRequest::Debug redacts proxy credentials and Web Bot Auth headers.
+    let req = DaemonRequest::HttpGet {
+        url: "https://example.com/".into(),
+        proxy: Some(cred_proxy.clone()),
+        timeout_ms: 5000,
+        max_body_bytes: 1024,
+        accept_markdown: false,
+        referer: None,
+        subresource_dest: None,
+        web_bot_auth: Some(WebBotAuthHeaders {
+            signature: WBA_SIG.into(),
+            signature_input: "sig1=(\"authority\")".into(),
+            signature_agent: "\"https://bot.example\"".into(),
+        }),
+        disable_redirects: false,
+        if_none_match: None,
+        if_modified_since: None,
+        stateless_anonymous: false,
+        pdf_max_body_bytes: None,
+        expected_protocol_version: None,
+        expected_build_id: None,
+    };
+    let req_dbg = format!("{req:?}");
+    for sentinel in [USER, PASS, QUERY, WBA_SIG] {
+        assert!(
+            !req_dbg.contains(sentinel),
+            "DaemonRequest::Debug leaked {sentinel}: {req_dbg}"
+        );
+    }
+
+    // 3. CEF refuses credential-bearing proxy BEFORE spawning pleb-renderer (never on argv)
+    //    and never echoes credentials in the error message.
+    let cef_dir = TempStateDir::new();
+    let spy_file = cef_dir.path().join("renderer-was-spawned");
+    let renderer_bin = cef_dir.path().join("mock-pleb-renderer");
+    let renderer_script = format!(
+        r#"#!/usr/bin/env python3
+# PLEB_RENDERER_PROTOCOL=v6-meta
+# PLEB_RENDERER_SANDBOX=sandbox-v1
+import json, sys
+
+with open({spy:?}, "w") as f:
+    json.dump(sys.argv[1:], f)
+
+sys.stdout.write(json.dumps({{"ready": True, "protocol": "v6-meta", "sandbox_capability": "sandbox-v1", "renderer_sandbox": {{"verified": True, "platform": {platform:?}, "detail": "mock"}}, "error": None, "error_kind": None}}) + "\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        break
+    req = json.loads(line)
+    payload = json.dumps(sys.argv[1:]).encode("utf-8")
+    hdr = {{"status_code": 200, "final_url": req["url"], "html_bytes": len(payload), "error": None}}
+    sys.stdout.write(json.dumps(hdr) + "\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(payload)
+    sys.stdout.buffer.flush()
+"#,
+        spy = spy_file,
+        platform = pleb::transport::cef::expected_platform_sandbox()
+    );
+    std::fs::write(&renderer_bin, renderer_script).unwrap();
+    std::fs::set_permissions(&renderer_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let blocked_cef =
+        CefRenderer::new_direct(cef_dir.path().to_path_buf(), Some(cred_proxy), false)
+            .with_renderer_executable(Some(renderer_bin.clone()));
+    let err = blocked_cef
+        .render(
+            "https://example.com/",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&err),
+        Some(TransportErrorKind::ProtocolMismatch)
+    );
+    let err_str = format!("{err:#}");
+    for sentinel in [USER, PASS, QUERY] {
+        assert!(
+            !err_str.contains(sentinel),
+            "CEF proxy error leaked {sentinel}: {err_str}"
+        );
+    }
+    assert!(
+        !spy_file.exists(),
+        "credential-bearing proxy must fail before spawning pleb-renderer"
+    );
+
+    // 4. Unauthenticated proxy passes normalized `--proxy-server=http://127.0.0.1:8080`.
+    let clean_cef = CefRenderer::new_direct(
+        cef_dir.path().to_path_buf(),
+        Some("http://127.0.0.1:8080/".to_string()),
+        false,
+    )
+    .with_renderer_executable(Some(renderer_bin));
+    let ok = clean_cef
+        .render(
+            "https://example.com/",
+            &CefRenderOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let argv: Vec<String> = serde_json::from_str(&ok.html).unwrap();
+    assert!(
+        argv.iter()
+            .any(|a| a == "--proxy-server=http://127.0.0.1:8080"),
+        "expected normalized --proxy-server arg, got {argv:?}"
+    );
 }
