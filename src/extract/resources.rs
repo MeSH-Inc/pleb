@@ -272,6 +272,7 @@ fn walk_for_resources(
         Enter {
             node: NodeRef<'a, Node>,
             in_figure: bool,
+            in_article: bool,
             caption_idx: Option<usize>,
         },
         RestoreHeading(Option<String>),
@@ -285,12 +286,13 @@ fn walk_for_resources(
     });
     let mut stack: Vec<Step<'_>> = vec![Step::Enter {
         node: root,
+        in_article: false,
         in_figure,
         caption_idx: initial_caption_idx,
     }];
 
     while let Some(step) = stack.pop() {
-        let (node, in_figure, caption_idx) = match step {
+        let (node, in_figure, in_article, caption_idx) = match step {
             Step::RestoreHeading(saved) => {
                 ctx.current_heading = saved;
                 continue;
@@ -301,15 +303,17 @@ fn walk_for_resources(
             }
             Step::Enter {
                 node,
+                in_article,
                 in_figure,
                 caption_idx,
-            } => (node, in_figure, caption_idx),
+            } => (node, in_figure, in_article, caption_idx),
         };
 
         let Node::Element(el) = node.value() else {
             for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
+                    in_article,
                     in_figure,
                     caption_idx,
                 });
@@ -318,6 +322,7 @@ fn walk_for_resources(
         };
 
         let tag = el.name();
+        let in_article = in_article || matches!(tag, "article" | "main");
         if matches!(tag, "script" | "style" | "noscript" | "template") {
             continue;
         }
@@ -339,6 +344,7 @@ fn walk_for_resources(
             for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
+                    in_article,
                     in_figure,
                     caption_idx,
                 });
@@ -358,6 +364,7 @@ fn walk_for_resources(
             for child in node.children().rev() {
                 stack.push(Step::Enter {
                     node: child,
+                    in_article,
                     in_figure: true,
                     caption_idx: next_caption_idx,
                 });
@@ -378,7 +385,7 @@ fn walk_for_resources(
                     alt.as_deref(),
                     title.as_deref(),
                     img_el,
-                    in_figure,
+                    (in_figure, in_article),
                     current_caption,
                     ctx,
                 );
@@ -393,7 +400,7 @@ fn walk_for_resources(
                     el.attr("alt"),
                     el.attr("title"),
                     Some(el),
-                    in_figure,
+                    (in_figure, in_article),
                     current_caption,
                     ctx,
                 );
@@ -430,6 +437,7 @@ fn walk_for_resources(
         for child in node.children().rev() {
             stack.push(Step::Enter {
                 node: child,
+                in_article,
                 in_figure,
                 caption_idx,
             });
@@ -513,7 +521,7 @@ fn maybe_index_image(
     alt: Option<&str>,
     title: Option<&str>,
     el: Option<&scraper::node::Element>,
-    in_figure: bool,
+    (in_figure, in_article): (bool, bool),
     figure_caption: Option<&str>,
     ctx: &mut ResourceIndexContext<'_>,
 ) {
@@ -535,12 +543,20 @@ fn maybe_index_image(
         }
     }
 
-    let width = el
-        .and_then(|e| e.attr("width"))
-        .and_then(parse_html_dimension);
-    let height = el
-        .and_then(|e| e.attr("height"))
-        .and_then(parse_html_dimension);
+    let css = |key: &str| {
+        el?.attr("style")?
+            .split(';')
+            .filter_map(|s| s.split_once(':'))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+    };
+    let dimension = |key: &str| {
+        css(key)
+            .and_then(parse_html_dimension)
+            .or_else(|| el?.attr(key).and_then(parse_html_dimension))
+    };
+    let width = dimension("width");
+    let height = dimension("height");
 
     if width.is_some_and(|w| w < 100) || height.is_some_and(|h| h < 80) {
         return;
@@ -579,9 +595,28 @@ fn maybe_index_image(
     let is_diagram = has_technical_visual_cue(label.as_deref(), resolved_url.path())
         || (is_svg && (in_figure || large_dims));
 
+    // Article illustrations often have no alt text or intrinsic dimensions.
+    // A short, explicit label by itself remains weak evidence of salience.
+    let responsive_article_image = in_article
+        && !alt.is_some_and(|s| s.trim().is_empty())
+        && !is_svg
+        && mime_hint.is_some()
+        && el.is_some_and(|e| {
+            let wide = css("width")
+                .or_else(|| e.attr("width"))
+                .and_then(|w| w.trim().strip_suffix('%'))
+                .and_then(|n| n.parse::<f32>().ok())
+                .is_some_and(|w| w >= 50.);
+            wide || (width.is_none()
+                && height.is_none()
+                && e.attr("alt").is_none()
+                && e.attr("width").is_none()
+                && css("width").is_none())
+        });
     let (kind, salience) = if is_diagram {
         (ResourceKind::Diagram, ResourceSalience::High)
-    } else if ((in_figure || large_dims) && label.as_ref().is_some_and(|l| l.len() >= 10))
+    } else if responsive_article_image
+        || ((in_figure || large_dims) && label.as_ref().is_some_and(|l| l.len() >= 10))
         || alt_clean.as_ref().is_some_and(|a| a.len() >= 16)
     {
         (ResourceKind::Image, ResourceSalience::Medium)

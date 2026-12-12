@@ -6712,3 +6712,280 @@ fn svg_metadata_and_relative_sizes_obey_visibility() {
         );
     }
 }
+
+#[test]
+fn source_viewers_require_sequential_numbers_and_adjacent_code() {
+    let url = Url::parse("https://example.org/src").unwrap();
+    for gutter in [
+        "<pre class=line-numbers>71\n72\n73</pre>",
+        "<div class=src-line-numbers>71\n72\n73</div>",
+        "<div><span id=71>71</span><span id=72>72</span><span id=73>73</span></div>",
+        "<table><tr><td class=line-numbers>71<br>72<br>73</td><td>",
+    ] {
+        let html = format!(
+            "<main>{gutter}<pre><code>let value = 1;</code></pre></td></tr></table></main>"
+        );
+        let doc = extract_document(&html, &url, Some("text/html"), &Default::default()).unwrap();
+        assert!(
+            doc.content.contains("let value") && !doc.content.contains("71"),
+            "{}",
+            doc.content
+        );
+    }
+    let body="<main><ol><li>11</li><li>12</li><li>13</li></ol><pre>Example</pre><div data-nosnippet>31 34 35</div><pre>Other example</pre><table><tr><td>21</td><td>22</td></tr><tr><td>23</td><td>24</td></tr></table></main>";
+    let doc = extract_document(body, &url, Some("text/html"), &Default::default()).unwrap();
+    for number in ["11", "12", "13", "21", "22", "23", "24", "31", "34", "35"] {
+        assert!(doc.content.contains(number));
+    }
+}
+
+#[test]
+fn tab_labels_follow_radio_ids_without_reordering_forms() {
+    let html = r#"<main><div class="tabbed-set"><input type=radio id=a><input type=radio id=b>
+    <label for=b>Second</label><label for=a>First</label>
+    <div class=tabbed-content><div class=tabbed-block><p>Alpha</p></div><div class=tabbed-block><p>Beta</p></div></div></div>
+    <div><input type=radio id=x><label for=x>Manual</label><input type=radio id=y><label for=y>Automatic</label></div></main>"#;
+    let doc = extract_document(
+        html,
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut rest = doc.content.as_str();
+    for word in ["First", "Alpha", "Second", "Beta", "Manual", "Automatic"] {
+        rest = rest
+            .split_once(word)
+            .unwrap_or_else(|| panic!("{}", doc.content))
+            .1;
+    }
+}
+
+#[test]
+fn article_images_and_heading_dedup_keep_distinct_editorial_content() {
+    let url = Url::parse("https://example.org/").unwrap();
+    let body = r#"<title>Interfaces - Journal</title><article><h1>Interfaces</h1>
+    <p>Introductory notes</p><h1>Interfaces revisited</h1>
+    <img src="overview.png"><img src="layers.png" style="width:100%">
+    <img src="tiny.png" style="width:12px"><img class="avatar" src="face.png">
+    <img src="signal.gif" width="1" height="1"><img class=icon src="nav.png"></article>"#;
+    let doc = extract_document(body, &url, Some("text/html"), &Default::default()).unwrap();
+    assert_eq!(
+        doc.content
+            .lines()
+            .filter(|l| l.starts_with("# "))
+            .collect::<Vec<_>>(),
+        ["# Interfaces", "# Interfaces revisited"]
+    );
+    assert_eq!(
+        doc.resources
+            .iter()
+            .map(|r| r.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://example.org/overview.png",
+            "https://example.org/layers.png"
+        ]
+    );
+}
+
+#[test]
+fn plan_cells_use_semantics_only_in_valid_grids() {
+    let body = r#"<main><span class=sr-only>Hidden 25</span><span aria-hidden=true>30</span>
+    <svg data-icon=check></svg><div data-grid>
+    <div data-grid-cell>Storage</div>
+    <div data-grid-cell data-plan=free><svg data-icon=minus></svg></div>
+    <div data-grid-cell data-plan=paid><svg width=16 data-slot=product-icon><path/></svg></div>
+    <div aria-hidden=true data-grid-guides></div></div>
+    <div data-grid><div data-grid-cell data-plan=free><svg data-icon=check></svg></div></div></main>"#;
+    let doc = extract_document(
+        body,
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(
+        doc.content.contains("Storage: free=—, paid=[icon]"),
+        "{}",
+        doc.content
+    );
+    assert_eq!(doc.content.matches('✓').count(), 0);
+    assert!(!doc.content.contains("Hidden 25"));
+}
+
+fn e2_render(body: &str, scope: ExtractionScope) -> String {
+    extract_document(
+        body,
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &ExtractOptions {
+            scope,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .content
+}
+
+fn e2_clean(body: &str) -> String {
+    e2_render(body, ExtractionScope::Clean)
+}
+
+#[test]
+fn e2_unknown_icons() {
+    let mut grid = String::from("<main><div data-grid>");
+    for (i, icon) in [
+        "<svg width=16 data-slot=warning-icon></svg>",
+        "<svg width=16 data-slot=x-icon><path/></svg>",
+        "<svg aria-label='Check availability'></svg>",
+        "<button><svg width=16 data-slot=x-icon></svg></button>",
+        "",
+    ]
+    .iter()
+    .enumerate()
+    {
+        grid+=&format!("<div data-grid-cell>Row{i}</div><div data-grid-cell data-plan=free>{icon}</div><div data-grid-cell data-plan=pro>Unlimited</div>");
+    }
+    let text = e2_clean(&(grid + "</div></main>"));
+    assert!(
+        text.contains("Check availability")
+            && !text.contains(['✓', '—'])
+            && text.matches("free=[icon]").count() == 2
+            && text.matches("free=[unknown]").count() == 2,
+        "{text}"
+    );
+}
+
+#[test]
+fn e2_distinct_heading() {
+    let text = e2_clean("<title>Rust — Home</title><main><h1>Rust Memory Model</h1><h1>Rust</h1><p>Intro</p></main>");
+    assert!(text.contains("# Rust Memory Model"), "{text}");
+    let small=e2_clean("<title>Rust — Home</title><main><h1 class=small>Rust Memory Model</h1><h1>Rust</h1><p>Intro</p></main>");
+    assert!(small.contains("# Rust Memory Model"), "{small}");
+}
+
+#[test]
+fn e2_headered_values() {
+    let text = e2_clean("<table><tr><th>Values</th><th>Type</th></tr><tr><td data-nosnippet>1 2 3</td><td><code>int</code></td></tr></table>");
+    assert!(text.contains("| 1 2 3 |"), "{text}");
+}
+
+#[test]
+fn e2_code_sample() {
+    let text = e2_clean("<main><pre class=line-numbers><code>1\n2\n3</code></pre><pre><code>int</code></pre></main>");
+    assert!(text.contains("1\n2\n3"), "{text}");
+}
+
+#[test]
+fn e2_inline_numbers() {
+    assert!(
+        e2_clean("<main><div data-nosnippet>1 2 3</div><pre><code>int</code></pre></main>")
+            .contains("1 2 3")
+    );
+}
+
+#[test]
+fn e2_economics() {
+    let text = e2_clean("<article><h1>Economics</h1><section class=market-share><h2>Market share</h2><p>Compare <a href=/a>Europe</a> with <a href=/b>Asia</a>.</p></section><section class=interest-rate><h2>Interest rates</h2><p>Annual rates</p><button>Chart</button></section><section class=social-share><h3>Study</h3><p>Results</p><button>Share</button></section></article>");
+    assert!(
+        text.contains("Europe") && text.contains("Annual rates") && text.contains("Results"),
+        "{text}"
+    );
+}
+
+#[test]
+fn e2_sources() {
+    let text = e2_clean("<article><h1>Research</h1><table><tr><td>Sources</td><td><a href=/1>A</a> | <a href=/2>B</a> | <a href=/3>C</a> | <a href=/4>D</a> | <a href=/5>E</a></td></tr></table></article>");
+    assert!(text.contains("Sources") && text.contains("/5"), "{text}");
+}
+
+fn check_counter(markup: &str) {
+    for scope in [ExtractionScope::Clean, ExtractionScope::Full] {
+        let text = e2_render(&format!("<main><p>From ${markup} today</p></main>"), scope);
+        assert!(text.contains("$10") && !text.contains("$1010"), "{text}");
+    }
+}
+
+#[test]
+fn e2_comment_counter() {
+    check_counter("<span class=sr-only>10</span> <!-- clone --> <span aria-hidden=true>10</span>")
+}
+
+#[test]
+fn e2_previous_counter() {
+    check_counter("<span aria-hidden=true>10</span><span class=sr-only>10</span><span aria-hidden=true>USD</span>")
+}
+
+#[test]
+fn e2_interactive_clone() {
+    for value in ["More", "10"] {
+        let text = e2_render(&format!("<main><span class=sr-only>{value}</span><a aria-hidden=true href=/more>{value}</a></main>"),ExtractionScope::Full);
+        assert!(text.contains("/more"), "{text}");
+    }
+}
+
+fn tab_sample(ids: &str, extra: &str) -> String {
+    e2_clean(&format!("<main><div class=tabbed-set><input type=radio id=a><input type=radio id={ids}><div class=tabbed-labels><label for=a>aLabel</label>{extra}<label for=b>bLabel</label></div><div class=tabbed-content><div class=tabbed-block>Alpha</div><div class=tabbed-block>Beta</div></div></div></main>"))
+}
+
+#[test]
+fn e2_duplicate_tabs() {
+    for text in [
+        tab_sample("a", ""),
+        tab_sample("b", "<label for=a>Another</label>"),
+    ] {
+        assert!(
+            text.find("bLabel").unwrap() < text.find("Alpha").unwrap(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn e2_inline_tabs() {
+    let text = tab_sample("b", "");
+    assert_eq!(
+        text.split_whitespace().collect::<Vec<_>>(),
+        ["aLabel", "Alpha", "bLabel", "Beta"],
+        "{text}"
+    );
+}
+
+#[test]
+fn e2_decorative_images() {
+    let doc = extract_document(
+        "<main><img src=tiny.png style='width:100%;width:12px'><img src=dot.gif alt='' width=100%></main>",
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    ).unwrap();
+    assert!(doc.resources.is_empty(), "{:?}", doc.resources);
+}
+
+#[test]
+fn e2_adjacent_citations() {
+    let text = e2_clean("<main><p>(<a href=a>1</a><a href=b>2</a>)</p></main>");
+    assert_eq!(
+        text,
+        "([1](https://example.org/a)[2](https://example.org/b))"
+    );
+}
+
+#[test]
+fn e2_deep_widgets() {
+    let body = format!(
+        "<main>{}Preserved<img src=plot.png>{}</main>",
+        "<div class=share><div class=social-share>".repeat(1200),
+        "</div>".repeat(2400)
+    );
+    let doc = extract_document(
+        &body,
+        &Url::parse("https://example.org/").unwrap(),
+        Some("text/html"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(doc.content.contains("Preserved"));
+    assert_eq!(doc.resources.len(), 1);
+}

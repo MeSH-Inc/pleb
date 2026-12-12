@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use super::markdown::{FenceLine, FenceTracker};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub(super) struct OutlineNode {
 
 pub(super) struct ReadOnlyPdf {
     pdf: Pdf,
+    running: OnceCell<HashSet<MarginKey>>,
     font_cache: RefCell<HashMap<ObjectIdentifier, Arc<FontInfo>>>,
 }
 
@@ -45,6 +47,7 @@ impl ReadOnlyPdf {
         match Pdf::new_with_password(Arc::new(bytes), REJECT_ENCRYPTED_PASSWORD) {
             Ok(pdf) => Ok(Self {
                 pdf,
+                running: OnceCell::new(),
                 font_cache: RefCell::new(HashMap::new()),
             }),
             Err(LoadPdfError::Decryption(_)) => Err(PdfOpenError::Encrypted),
@@ -103,19 +106,63 @@ impl ReadOnlyPdf {
         (!title.is_empty() && !title.eq_ignore_ascii_case("untitled")).then_some(title)
     }
 
+    // Count each margin line once per inspected page. Keep only keys, not
+    // whole decoded pages, and respect the worker's page budget.
+    pub(super) fn learn_margins(&self, limit: usize) -> &HashSet<MarginKey> {
+        self.running.get_or_init(|| self.running_lines(limit))
+    }
+
+    fn running_lines(&self, limit: usize) -> HashSet<MarginKey> {
+        let mut counts = HashMap::new();
+        if limit.min(self.page_count()) >= 3 {
+            let mut cache = self.font_cache.borrow_mut();
+            for (i, page) in self.pdf.pages().iter().take(limit).enumerate() {
+                let mut ex = PageTextExtractor::new(page, &mut cache);
+                if let Some(stream) = page.page_stream() {
+                    ex.run_stream(stream, page.resources(), 0);
+                }
+                let keys = margin_lines(&ex.spans, page.render_dimensions().1, i).into_keys();
+                for key in keys {
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .filter_map(|(k, n)| (n >= 3).then_some(k))
+            .collect()
+    }
+
     pub(super) fn extract_page(
         &self,
         page_idx: usize,
         markdown: bool,
     ) -> Result<(String, Option<String>), ()> {
         let page = self.pdf.pages().get(page_idx).ok_or(())?;
+        let running = self.learn_margins(self.page_count());
         let mut font_cache = self.font_cache.borrow_mut();
         let mut extractor = PageTextExtractor::new(page, &mut font_cache);
         if let Some(stream) = page.page_stream() {
             extractor.run_stream(stream, page.resources(), 0);
         }
-        let (page_w, _) = page.render_dimensions();
+        let (page_w, height) = page.render_dimensions();
+        if !running.is_empty() {
+            for (key, indices) in margin_lines(&extractor.spans, height, page_idx) {
+                if running.contains(&key) {
+                    for idx in indices {
+                        extractor.spans[idx].text.clear();
+                    }
+                }
+            }
+        }
         let (mut text, title) = format_spans(extractor.spans, page_w, markdown, page_idx == 0);
+        let mut fence = FenceTracker::default();
+        if markdown && (!extractor.figure_spans.is_empty() || !extractor.vertical_spans.is_empty())
+        {
+            for line in text.lines() {
+                fence.step(line);
+            }
+        }
         // Keep rotated labels outside the prose layout and heading hierarchy.
         for spans in [extractor.figure_spans, extractor.vertical_spans] {
             let mut labels = group_region_into_lines(spans);
@@ -123,6 +170,12 @@ impl ReadOnlyPdf {
             for label in labels {
                 if !text.is_empty() {
                     text.push_str("\n\n");
+                }
+                if markdown
+                    && fence.step(&label.text) == FenceLine::Outside
+                    && label.text.starts_with('#')
+                {
+                    text.push('\\');
                 }
                 text.push_str(&label.text);
             }
@@ -479,6 +532,41 @@ impl FontInfo {
         let mut base_encoding = BaseEncoding::WinAnsi;
         let mut encoding_diffs = HashMap::new();
         let mut is_two_byte = is_type0;
+        // Type 1 Computer Modern has built-in TeX math encodings. Seed the
+        // fallback only; explicit Differences and ToUnicode still win.
+        if subtype.as_ref().is_some_and(|n| n.as_str() == "Type1")
+            && dict.get::<Name<'_>>(keys::ENCODING).is_none()
+            && dict
+                .get::<Dict<'_>>(keys::ENCODING)
+                .and_then(|d| d.get::<Name<'_>>(keys::BASE_ENCODING))
+                .is_none()
+        {
+            let family = base_font
+                .rsplit('+')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(|c: char| c.is_ascii_digit());
+            let ranges: &[(u8, &str)] = match family {
+                "cmmi" => &[
+                    (0, "ΓΔΘΛΞΠΣΥΦΨΩαβγδεζηθικλμνξπρστυφχψωϵϑϖϱςϕ"),
+                    (40, "↼↽⇀⇁↩↪▷◁"),
+                    (58, ".,<⁄>⋆∂"),
+                    (91, "♭♮♯⌣⌢ℓ"),
+                    (123, "ıȷ℘"),
+                ],
+                "cmsy" => &[
+                    (
+                        0,
+                        "−·×∗÷⋄±∓⊕⊖⊗⊘⊙○∘∙≍≡⊆⊇≤≥≼≽∼≈⊂⊃≪≫≺≻←→↑↓↔↗↘≃⇐⇒⇑⇓⇔↖↙∝′∞∈∋△▽̸↦∀∃¬∅ℜℑ⊤⊥ℵ",
+                    ),
+                    (91, "∪∩⊎∧∨⊢⊣⌊⌋⌈⌉{}⟨⟩|∥↕⇕∖≀√∐∇∫⊔⊓⊑⊒§†‡¶♣♦♥♠"),
+                ],
+                _ => &[],
+            };
+            for &(start, glyphs) in ranges {
+                encoding_diffs.extend((start..).zip(glyphs.chars().map(|c| c.to_string())));
+            }
+        }
 
         if is_type0 {
             if let Some(enc_name) = dict.get::<Name<'_>>(keys::ENCODING) {
@@ -1262,6 +1350,79 @@ struct Span {
     text: String,
 }
 
+type MarginKey = (i32, String);
+fn margin_lines(spans: &[Span], height: f32, page: usize) -> HashMap<MarginKey, Vec<usize>> {
+    let mut bands: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        if (s.y < height * 0.09 || s.y > height * 0.91) && !s.text.trim().is_empty() {
+            bands.entry((s.y / 3.).round() as i32).or_default().push(i);
+        }
+    }
+    let mut lines = HashMap::new();
+    if bands.is_empty() {
+        return lines;
+    }
+    let body = median_font_size(
+        spans
+            .iter()
+            .filter(|s| s.y >= height * 0.09 && s.y <= height * 0.91),
+    );
+    for (band, mut ids) in bands {
+        ids.sort_by(|a, b| spans[*a].x0.total_cmp(&spans[*b].x0));
+        // Keep aligned table cells intact. A detached folio is the only
+        // permissible second column. Never wildcard a chapter number.
+        let mut fields = vec![String::new()];
+        let mut end = None;
+        for &i in &ids {
+            let span = &spans[i];
+            if let Some(x) = end {
+                let gap = span.x0 - x;
+                if gap > span.font_size * 1.5 {
+                    fields.push(String::new());
+                } else if gap > span.font_size * 0.15 {
+                    fields.last_mut().unwrap().push(' ');
+                }
+            }
+            fields.last_mut().unwrap().push_str(&span.text);
+            end = Some(span.x1);
+        }
+        let folio = fields
+            .iter()
+            .position(|f| f.trim().parse::<usize>().ok() == Some(page + 1));
+        let header = spans[ids[0]].y > height * 0.91;
+        if fields.len() > 2 || (fields.len() == 2 && (header || folio.is_none())) {
+            continue;
+        }
+        // A bibliography or dense figure can reduce the page median.
+        // Detached bottom folios still identify the running footer there.
+        if (folio.is_none() || header)
+            && ids
+                .iter()
+                .any(|&i| spans[i].font_size > body + 0.1 || spans[i].is_bold)
+        {
+            continue;
+        }
+        if let Some(index) = folio {
+            fields[index] = "{page}".into();
+        }
+        let text = fields
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        // A standalone folio can sit higher on the title page.
+        let band = if text == "{page}" && spans[ids[0]].y < height * 0.09 {
+            0
+        } else {
+            band
+        };
+        if text.len() <= 256 {
+            lines.insert((band, text), ids);
+        }
+    }
+    lines
+}
+
 struct PageTextExtractor<'a> {
     state: GraphicsState,
     state_stack: Vec<GraphicsState>,
@@ -1616,8 +1777,9 @@ fn format_spans(
             }
         }
     }
+    let mut fence = FenceTracker::default();
     for range in ranges {
-        let formatted = format_region_lines(&lines[range], body_font_size, markdown);
+        let formatted = format_region_lines(&lines[range], body_font_size, markdown, &mut fence);
         if !formatted.is_empty() {
             blocks.push(formatted);
         }
@@ -1626,8 +1788,11 @@ fn format_spans(
 }
 
 fn compute_median_font_size(spans: &[Span]) -> f32 {
+    median_font_size(spans.iter())
+}
+
+fn median_font_size<'a>(spans: impl Iterator<Item = &'a Span>) -> f32 {
     let mut sizes: Vec<(f32, usize)> = spans
-        .iter()
         .map(|s| (s.font_size, s.text.trim().chars().count().max(1)))
         .collect();
     sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1701,32 +1866,46 @@ fn xy_cut_partition(
     if depth == 0 {
         let mut spans = spans;
         spans.sort_by(|a, b| b.y.total_cmp(&a.y));
-        let Some(center) = baseline_gutter(&spans, body_size, page_width) else {
-            xy_cut_partition(spans, body_size, page_width, depth + 1, out);
-            return;
-        };
-        let radius = body_size * 0.5;
-        let mut band = Vec::new();
-        let mut spanning = false;
-        let mut rows = spans.into_iter().peekable();
-        while let Some(first) = rows.next() {
-            let y = first.y;
-            let start = band.len();
-            band.push(first);
-            while let Some(next) = rows.next_if(|s| y - s.y <= body_size * 0.45) {
-                band.push(next);
+        // Compare neighbouring regions independently so a dense figure
+        // cannot outvote the prose below it. Blank space alone is not a cut.
+        let mut cuts = Vec::new();
+        let mut offset = 0;
+        let mut previous = None;
+        for group in spans.chunk_by(|a, b| a.y - b.y <= body_size * 3.0) {
+            // Check for a shared uninterrupted gutter across the gap. Each
+            // group participates in at most two comparisons.
+            if let Some(start) = previous {
+                let shared =
+                    column_gutter(&spans[start..offset + group.len()], body_size, page_width)
+                        .is_some_and(|mid| {
+                            let right_start = |rows: &[Span]| {
+                                rows.iter()
+                                    .filter(|s| s.x0 >= mid)
+                                    .map(|s| s.x0)
+                                    .fold(f32::INFINITY, f32::min)
+                            };
+                            (right_start(&spans[start..offset]) - right_start(group)).abs()
+                                <= body_size * 2.
+                        });
+                if !shared {
+                    cuts.push(offset);
+                }
             }
-            let crosses = band[start..]
-                .iter()
-                .any(|s| s.x0 < center + radius && s.x1 > center - radius);
-            if start > 0 && spanning != crosses {
-                let row = band.split_off(start);
-                xy_cut_partition(band, body_size, page_width, depth + 1, out);
-                band = row;
-            }
-            spanning = crosses;
+            previous = Some(offset);
+            offset += group.len();
         }
-        xy_cut_partition(band, body_size, page_width, depth + 1, out);
+        let mut rest = spans.into_iter();
+        let mut start = 0;
+        for end in cuts {
+            partition_band(
+                rest.by_ref().take(end - start).collect(),
+                body_size,
+                page_width,
+                out,
+            );
+            start = end;
+        }
+        partition_band(rest.collect(), body_size, page_width, out);
         return;
     }
     if let Some(split_x) = find_vertical_column_gutter(&spans, body_size, page_width) {
@@ -1738,7 +1917,36 @@ fn xy_cut_partition(
     }
 }
 
-fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
+fn partition_band(spans: Vec<Span>, body_size: f32, page_width: f32, out: &mut Vec<Vec<Span>>) {
+    let Some(center) = baseline_gutter(&spans, body_size, page_width) else {
+        xy_cut_partition(spans, body_size, page_width, 1, out);
+        return;
+    };
+    let radius = body_size * 0.5;
+    let mut band = Vec::new();
+    let mut spanning = false;
+    let mut rows = spans.into_iter().peekable();
+    while let Some(first) = rows.next() {
+        let y = first.y;
+        let start = band.len();
+        band.push(first);
+        while let Some(next) = rows.next_if(|s| y - s.y <= body_size * 0.45) {
+            band.push(next);
+        }
+        let crosses = band[start..]
+            .iter()
+            .any(|s| s.x0 < center + radius && s.x1 > center - radius);
+        if start > 0 && spanning != crosses {
+            let row = band.split_off(start);
+            xy_cut_partition(band, body_size, page_width, 1, out);
+            band = row;
+        }
+        spanning = crosses;
+    }
+    xy_cut_partition(band, body_size, page_width, 1, out);
+}
+
+fn column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
     let min_gutter = (body_size * 1.15).max(10.0);
     let mut intervals: Vec<(f32, f32)> =
         spans.iter().map(|s| (s.x0, s.x1.max(s.x0 + 1.0))).collect();
@@ -1769,7 +1977,11 @@ fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) 
         }
         end = end.max(hi);
     }
-    let (_, mid) = best?;
+    best.map(|(_, mid)| mid)
+}
+
+fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) -> Option<f32> {
+    let mid = column_gutter(spans, body_size, page_width)?;
     let (left, right): (Vec<_>, Vec<_>) = spans.iter().partition(|s| s.x1 <= mid);
     let extent = |side: &[&Span]| {
         side.iter()
@@ -1780,7 +1992,7 @@ fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) 
     let (l0, l1) = extent(&left);
     let (r0, r1) = extent(&right);
     // Baselines are already in descending order. Repeated pairs of long,
-    // uniformly aligned cells with matching right edges suggest a spec table.
+    // aligned labels suggest a spec table even if descriptions vary in length.
     let uniform_cells = |side: &[&Span]| {
         side.iter().all(|s| {
             (s.x0 - side[0].x0).abs() < body_size
@@ -1790,7 +2002,8 @@ fn find_vertical_column_gutter(spans: &[Span], body_size: f32, page_width: f32) 
     };
     let tabular = left.len() == right.len()
         && uniform_cells(&left)
-        && uniform_cells(&right)
+        && right.iter().all(|s| (s.x0 - right[0].x0).abs() < body_size)
+        && left.windows(2).all(|w| w[0].y - w[1].y <= body_size * 3.)
         && left
             .iter()
             .zip(&right)
@@ -1918,7 +2131,12 @@ fn retain_aligned_columns(lines: &mut [TextLine]) {
     }
 }
 
-fn format_region_lines(lines: &[TextLine], body_size: f32, markdown: bool) -> String {
+fn format_region_lines(
+    lines: &[TextLine],
+    body_size: f32,
+    markdown: bool,
+    fence: &mut FenceTracker,
+) -> String {
     if lines.is_empty() {
         return String::new();
     }
@@ -1929,7 +2147,8 @@ fn format_region_lines(lines: &[TextLine], body_size: f32, markdown: bool) -> St
 
     for (idx, line) in lines.iter().enumerate() {
         let wrapped_prose = is_part_of_wrapped_block(lines, idx);
-        let heading_level = if markdown && !wrapped_prose {
+        let outside = markdown && fence.step(&line.text) == FenceLine::Outside;
+        let heading_level = if outside && !wrapped_prose {
             classify_heading_level(line, body_size)
         } else {
             None
@@ -1953,6 +2172,9 @@ fn format_region_lines(lines: &[TextLine], body_size: f32, markdown: bool) -> St
             out.push_str(&line.text);
             prev_was_heading = true;
         } else {
+            if outside && line.text.starts_with('#') {
+                out.push('\\');
+            }
             out.push_str(&line.text);
             prev_was_heading = false;
         }
@@ -1977,7 +2199,13 @@ fn is_part_of_wrapped_block(lines: &[TextLine], idx: usize) -> bool {
 
 fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
     let trimmed = line.text.trim();
-    if trimmed.is_empty() || trimmed.len() > 100 || trimmed.ends_with([',', ';', '.']) {
+    if line.y < 48.
+        || trimmed.is_empty()
+        || trimmed.len() > 100
+        || trimmed.starts_with('#')
+        || trimmed.ends_with([',', ';', '.', '-'])
+        || trimmed.contains(['≤', '≥', '∑', '∈', '∫'])
+    {
         return None;
     }
     if line.column_starts.len() >= 3
@@ -1988,7 +2216,7 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
             .count()
             < 2
         || trimmed.contains('=')
-        || (trimmed.contains(['+', '×', '−', '÷', '^', '∑', '≤', '≥'])
+        || (trimmed.contains(['+', '×', '−', '÷', '^'])
             && !trimmed
                 .split(|c: char| !c.is_alphabetic())
                 .any(|word| word.chars().count() > 1))
@@ -2010,6 +2238,140 @@ fn classify_heading_level(line: &TextLine, body_size: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn e2_pdf_fences() {
+        let stream="BT /F1 10 Tf 60 700 Td (```sh) Tj 0 -14 Td (## comment) Tj 0 -14 Td (```) Tj 0 -14 Td (# outside) Tj ET\n";
+        let text = paper(stream, None).extract_page(0, true).unwrap().0;
+        assert!(
+            text.contains("\n## comment") && text.contains("\\# outside"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn e2_math_encoding() {
+        let stream =
+            "BT /M 10 Tf 60 700 Td (a;b:c) Tj /S 10 Tf <28292A2B2C2D2E2F5B5C5D5E5F> Tj ET\n";
+        let objects=[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /M 5 0 R /S 6 0 R >> >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /CMMI10 /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [99 /a] >> >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /CMMI10 >>".into()];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        assert_eq!(pdf.extract_page(0, false).unwrap().0, "a;b:a↼↽⇀⇁↩↪▷◁♭♮♯⌣⌢");
+    }
+
+    fn margin_paper(n: usize, make: impl Fn(usize) -> String) -> ReadOnlyPdf {
+        let kids = (1..=n)
+            .map(|i| format!("{} 0 R", 2 * i + 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ];
+        for i in 1..=n {
+            objects.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",3+2*i));
+            let stream = make(i);
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{stream}endstream",
+                stream.len()
+            ));
+        }
+        ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap()
+    }
+
+    #[test]
+    fn e2_chapters_and_columns() {
+        let pdf = margin_paper(3, |i| {
+            format!("BT /F1 10 Tf 60 750 Td (Chapter {i}) Tj 0 -20 Td (Product) Tj 250 0 Td (Price) Tj ET BT /F1 10 Tf 60 700 Td (Item {i}) Tj 250 0 Td (USD {i}) Tj ET BT /F1 10 Tf 60 49 Td (Published in the Proceedings of OSDI 2012) Tj 460 0 Td ({i}) Tj ET\n")
+        });
+        for i in 1..=3 {
+            let text = pdf.extract_page(i - 1, true).unwrap().0;
+            assert!(
+                text.contains(&format!("Chapter {i}"))
+                    && text.contains("Product")
+                    && text.contains("Price")
+                    && !text.contains("OSDI"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn e2_recurring_title() {
+        let pdf = margin_paper(3, |_| {
+            "BT /F1 18 Tf 60 750 Td (Research report) Tj /F1 10 Tf 0 -100 Td (The body of this long report on technology and hardware.) Tj ET\n".into()
+        });
+        assert_eq!(
+            pdf.extract_page(0, true).unwrap().1.as_deref(),
+            Some("Research report")
+        );
+    }
+
+    #[test]
+    fn e2_late_footer() {
+        let pdf = margin_paper(11, |i| {
+            let footer = if i >= 9 {
+                "BT /F1 10 Tf 60 45 Td (Recurring footer) Tj ET"
+            } else {
+                ""
+            };
+            let digits = i
+                .to_string()
+                .chars()
+                .map(|c| format!("({c}) Tj "))
+                .collect::<String>();
+            format!(
+                "BT /F1 10 Tf 60 650 Td (Body) Tj ET {footer} BT /F1 10 Tf 300 25 Td {digits}ET\n"
+            )
+        });
+        for i in 8..11 {
+            assert_eq!(pdf.extract_page(i, false).unwrap().0, "Body");
+        }
+    }
+
+    #[test]
+    fn e2_continuous_columns() {
+        let mut stream = String::new();
+        for i in 0..8 {
+            let y = 700 - i * 14 - if i >= 4 { 45 } else { 0 };
+            let extra = if i % 2 == 0 { " in detail" } else { "" };
+            stream+=&format!("BT /F1 10 Tf 40 {y} Td (L{i} This paragraph explains logs{extra}.) Tj 280 0 Td (R{i} This paragraph covers recovery{extra}.) Tj ET\n");
+        }
+        let text = paper(&stream, None).extract_page(0, false).unwrap().0;
+        let labels = text
+            .split_whitespace()
+            .filter(|s| s.len() == 2 && s.starts_with(['L', 'R']))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "R0", "R1", "R2", "R3", "R4", "R5",
+                "R6", "R7"
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn e2_variable_specs() {
+        let mut stream = String::new();
+        for i in 0..6 {
+            let extra = if i == 2 { " with accessories" } else { "" };
+            stream+=&format!("BT /F1 10 Tf 40 {} Td (L{i} Product name and material description) Tj 280 0 Td (R{i} Specification for the standard model{extra}) Tj ET\n",700-i*14);
+        }
+        let text = paper(&stream, None).extract_page(0, false).unwrap().0;
+        for i in 0..5 {
+            assert!(
+                text.find(&format!("R{i}")).unwrap() < text.find(&format!("L{}", i + 1)).unwrap(),
+                "{text}"
+            );
+        }
+    }
     #[test]
     fn xy_cut_separates_spanning_rows_before_reading_each_column() {
         let mut stream=String::from("BT /F1 18 Tf 180 740 Td (Understanding distributed systems) Tj ET\nBT /F1 10 Tf 260 722 Td (Author and coauthor) Tj ET\n");
@@ -2157,6 +2519,76 @@ mod tests {
             format!("<< /Title {} >>", title.unwrap_or("()")),
         ];
         ReadOnlyPdf::from_bytes(assemble_pdf(&objects, title.map(|_| "/Info 6 0 R"))).unwrap()
+    }
+
+    #[test]
+    fn type1_tex_math_only_changes_builtin_math_fonts() {
+        let stream="BT /M 10 Tf 60 700 Td (earliest;latest:\\017) Tj /S 10 Tf (\\024\\025\\002) Tj /R 10 Tf (;:) Tj /D 10 Tf (;) Tj ET\n";
+        let objects=[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /M 5 0 R /S 6 0 R /R 7 0 R /D 8 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+CMMI10 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /CMSY9 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /CMMI9 /Encoding << /Differences [59 /period] >> >>".into()
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        assert_eq!(
+            pdf.extract_page(0, true).unwrap().0,
+            "earliest,latest.ε≤≥×;:."
+        );
+    }
+
+    #[test]
+    fn running_margins_require_distinct_pages_and_matching_positions() {
+        let pdf = margin_paper(4, |i| {
+            let footer = if i == 4 { "Unique note" } else { "Journal" };
+            format!("BT /F1 9 Tf 60 755 Td (Running header) Tj ET\nBT /F1 10 Tf 60 500 Td (Running header) Tj ET\nBT /F1 10 Tf 60 40 Td ({footer}) Tj 420 0 Td ({i}) Tj ET\n")
+        });
+        for i in 0..4 {
+            let text = pdf.extract_page(i, true).unwrap().0;
+            assert_eq!(text.matches("Running header").count(), 1);
+            assert!(!text.contains("Journal"));
+            assert_eq!(text.contains("Unique note"), i == 3);
+        }
+    }
+
+    #[test]
+    fn literal_hashes_and_math_are_body_text() {
+        let stream=format!("BT /F1 16 Tf 72 30 Td (Unique footer) Tj ET\nBT /F1 16 Tf 72 700 Td (# fragments # directories) Tj ET\nBT /F1 18 Tf 72 650 Td (x = y + z) Tj ET\nBT /F1 16 Tf 72 600 Td (Real heading) Tj ET\nBT /F1 10 Tf 72 560 Td ({}) Tj ET\n","ordinary prose ".repeat(8));
+        let pdf = paper(&stream, None);
+        let (text, title) = pdf.extract_page(0, true).unwrap();
+        assert!(text.starts_with("\\# fragments # directories"));
+        assert!(text.ends_with("Unique footer"));
+        assert_eq!(title.as_deref(), Some("Real heading"));
+        assert_eq!(text.lines().filter(|l| l.starts_with('#')).count(), 1);
+        assert!(pdf
+            .extract_page(0, false)
+            .unwrap()
+            .0
+            .starts_with("# fragments"));
+    }
+
+    #[test]
+    fn dense_upper_table_does_not_vote_on_staggered_lower_columns() {
+        let mut stream = String::new();
+        for i in 0..10 {
+            stream += &format!(
+                "BT /F1 9 Tf 60 {} Td (Cell {i}) Tj 310 0 Td (Value {i}) Tj ET\n",
+                700 - i * 12
+            );
+        }
+        for i in 0..6 {
+            stream+=&format!("BT /F1 10 Tf 60 {} Td (Left {i} text of the article about engineering) Tj ET\nBT /F1 10 Tf 310 {} Td (Right {i} text of the article about engineering) Tj ET\n",540-i*13,535-i*13);
+        }
+        let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+        assert!(text.find("Value 0").unwrap() < text.find("Cell 1").unwrap());
+        assert!(
+            text.find("Left 5").unwrap() < text.find("Right 0").unwrap(),
+            "{text}"
+        );
     }
 
     #[test]

@@ -589,6 +589,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
     let mut failed_pages = 0usize;
     let mut page_starts = Vec::new();
 
+    doc.learn_margins(pages_to_inspect);
     for page_idx in 0..pages_to_inspect {
         let (mut page_text, heading) = match doc.extract_page(page_idx, is_md) {
             Ok(text) => text,

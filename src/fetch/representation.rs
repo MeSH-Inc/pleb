@@ -496,6 +496,11 @@ pub(super) fn network_recipe(
     strategy: &str,
     content_type: Option<&str>,
 ) -> ProjectionRecipe {
+    if strategy == "markdown_negotiated" && !extract::has_positive_html_prefix(body, content_type) {
+        return ProjectionRecipe::NegotiatedMarkdown {
+            base_url: Some(final_url.to_string()),
+        };
+    }
     if strategy == "markdown_mirror" && !extract::has_positive_html_prefix(body, content_type) {
         return ProjectionRecipe::MarkdownMirror {
             html_final_url: final_url.to_string(),
@@ -575,6 +580,35 @@ mod tests {
         index_projection, CollectionName, CommitSnapshot, EvidenceStore, McpAccess, OriginKind,
         UnitKind, DEFAULT_MAX_TOTAL_BYTES,
     };
+
+    #[tokio::test]
+    async fn negotiated_and_mirrored_markdown_share_json_ld_cleanup() {
+        let url = url::Url::parse("https://example.org/pricing").unwrap();
+        let body = br#"# Plans
+
+Use `<script type="application/ld+json">inline</script>`.
+
+```html
+<script type="application/ld+json">sample</script>
+```
+
+<script
+ type="application/ld+json">{"name":"metadata"}</script>
+"#;
+        let options = CanonicalExtractOptions::canonical().to_extract_options();
+        for strategy in ["markdown_negotiated", "markdown_mirror"] {
+            let recipe = network_recipe(body, &url, None, strategy, Some("text/plain"));
+            let doc =
+                project_representation_offline(None, body, &recipe, Some("text/plain"), &options)
+                    .await
+                    .unwrap()
+                    .document;
+            assert!(
+                doc.content.contains("inline</script>") && doc.content.contains("sample</script>")
+            );
+            assert!(!doc.content.contains("metadata"), "{}", doc.content);
+        }
+    }
 
     #[test]
     fn public_hop_admission_uses_privacy_and_completeness_without_freshness() {

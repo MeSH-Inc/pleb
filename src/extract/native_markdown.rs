@@ -129,6 +129,7 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
     let mut offset = 0;
     let mut copied = 0;
     let mut candidate = None;
+    let mut inline = None;
     for line in md.split_inclusive('\n') {
         let inside = blocks.in_raw_html();
         let block = line.trim_end_matches(['\r', '\n']);
@@ -141,16 +142,46 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
                 let ordered = marker
                     .strip_suffix(['.', ')'])
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-                !inside
+                (!inside || candidate.is_some())
                     && (matches!(*marker, "-" | "*" | "+") || ordered)
                     && (body.trim_start().starts_with("~~~")
                         || body.trim_start().starts_with("```"))
             })
             .map_or(block, |(_, body)| body.trim_start());
-        let raw = matches!(blocks.step(block), MarkdownLine::RawHtml);
+        let boundary = block.trim_start_matches([' ', '>', '\t']);
+        if candidate.is_some() && (boundary.starts_with("```") || boundary.starts_with("~~~")) {
+            candidate = None;
+            blocks = MarkdownBlocks::default();
+        }
+        let kind = blocks.step(block);
+        let raw = matches!(kind, MarkdownLine::RawHtml);
+        let was_inline = inline.is_some();
+        if block.trim().is_empty() {
+            inline = None;
+        } else if was_inline || matches!(kind, MarkdownLine::Text) {
+            let bytes = block.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && inline.is_none() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] != b'`' {
+                    i += 1;
+                    continue;
+                }
+                let run = count_byte_run(bytes, i, b'`');
+                i += run;
+                if inline == Some(run) {
+                    inline = None;
+                } else if inline.is_none() {
+                    inline = Some(run);
+                }
+            }
+        }
         let start = offset;
         offset += line.len();
-        if !raw {
+        if !raw || was_inline {
             continue;
         }
         let mut rest = line;
@@ -164,10 +195,14 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
             {
                 continue;
             }
-            let Some(end) = tag.bytes().take(2048).position(|b| b == b'>') else {
+            // Negotiated documents can wrap the type attribute onto a
+            // continuation line. Inspect only a bounded opening tag and
+            // still let MarkdownBlocks consume every original line.
+            let opening = &md[start + line.len() - tag.len()..];
+            let Some(end) = opening.bytes().take(2048).position(|b| b == b'>') else {
                 continue;
             };
-            let fragment = scraper::Html::parse_fragment(&tag[..=end]);
+            let fragment = scraper::Html::parse_fragment(&opening[..=end]);
             if !fragment.root_element().child_elements().any(|e| {
                 e.value().name() == "script"
                     && e.value()
@@ -177,7 +212,7 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
                 continue;
             }
             candidate = Some(start);
-            rest = &tag[end + 1..];
+            rest = tag.get(end + 1..).unwrap_or_default();
         }
         if let Some(begin) = candidate {
             if find_ascii_ci(rest.as_bytes(), b"<script").is_some() {
@@ -1476,5 +1511,19 @@ fn strip_inline_markdown_slice(
         let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+    }
+}
+
+#[test]
+fn e2_inline_json_example() {
+    let md = "Example `begin\n<script\n type=\"application/ld+json\">sample</script>\nend`";
+    assert_eq!(strip_json_ld(md), md);
+}
+#[test]
+fn e2_unclosed_json_example() {
+    for boundary in ["```html", "~~~", "<script>"] {
+        let md =
+            format!("<script type='application/ld+json'>\nKeep prose\n{boundary}\n</script>\n```");
+        assert_eq!(strip_json_ld(&md), md);
     }
 }

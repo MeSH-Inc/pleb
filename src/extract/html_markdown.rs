@@ -519,11 +519,33 @@ fn handle_element<'a>(
     if el.attr("data-grid").is_some() && el.attr("role").is_none() {
         if let Some(rows) = labelled_grid_rows(node) {
             for row in rows {
+                // Empty plan slots on a group label aren't boolean values.
+                if row[1..].iter().all(|cell| {
+                    cell.children()
+                        .all(|n| matches!(n.value(), Node::Text(t) if t.trim().is_empty()))
+                }) {
+                    let feature =
+                        render_children(row[0].children(), in_interactive, hooks, opts, seen_hrefs);
+                    push_block_output(
+                        frames,
+                        &format!("\n\n{}\n\n", normalize_table_cell(&feature)),
+                    );
+                    continue;
+                }
                 let mut cells = row.into_iter().map(|cell| {
                     let value =
                         render_children(cell.children(), in_interactive, hooks, opts, seen_hrefs);
                     let value = normalize_table_cell(&value);
                     match cell.value().as_element().and_then(super::dom::grid_column) {
+                        Some(label)
+                            if value.is_empty()
+                                && cell
+                                    .value()
+                                    .as_element()
+                                    .is_some_and(|e| e.attr("data-plan").is_some()) =>
+                        {
+                            format!("{label}=[unknown]")
+                        }
                         Some(label) => format!("{label}={value}"),
                         None => value,
                     }
@@ -668,6 +690,13 @@ fn handle_element<'a>(
         return;
     }
 
+    if tag == "a"
+        && el.attr("href").is_some()
+        && matches!(node.prev_sibling().map(|p|p.value()),Some(Node::Element(e)) if e.name()=="a" && e.attr("href").is_some())
+        && super::dom::separate_action_links(node)
+    {
+        push_inline_output(frames, " ");
+    }
     if tag == "span"
         && matches!(node.parent().map(|p| p.value()), Some(Node::Element(p)) if p.name() == "figcaption")
         && matches!(node.prev_sibling().map(|p| p.value()), Some(Node::Element(p)) if p.name() == "span")
@@ -1134,6 +1163,9 @@ fn labelled_grid_rows(node: NodeRef<'_, Node>) -> Option<Vec<Vec<NodeRef<'_, Nod
         let Some(el) = cell.value().as_element() else {
             continue;
         };
+        if el.attr("aria-hidden") == Some("true") && el.attr("data-grid-cell").is_none() {
+            continue;
+        }
         el.attr("data-grid-cell")?;
         if !is_short_grid_cell(cell) {
             return None;
@@ -1163,8 +1195,15 @@ fn labelled_grid_rows(node: NodeRef<'_, Node>) -> Option<Vec<Vec<NodeRef<'_, Nod
             rows.push(vec![cell]);
         }
     }
-    (rows.len() >= 2 && columns.len() >= 2 && rows.iter().all(|row| row.len() == columns.len() + 1))
-        .then_some(rows)
+    let plan_row = rows.first().is_some_and(|row| {
+        row.iter()
+            .skip(1)
+            .all(|n| matches!(n.value(),Node::Element(e) if e.attr("data-plan").is_some()))
+    });
+    ((rows.len() >= 2 || plan_row)
+        && columns.len() >= 2
+        && rows.iter().all(|row| row.len() == columns.len() + 1))
+    .then_some(rows)
 }
 
 fn is_short_grid_cell(cell: NodeRef<'_, Node>) -> bool {

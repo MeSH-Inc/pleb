@@ -715,6 +715,7 @@ fn extract_document_parsed_inner(
             doc.into_plain_text_with_gates(options.scope, options.reveal, Some(&effective_base))
         }
         OutputFormat::Markdown => {
+            let masthead = doc.opening_masthead();
             let (md, resources, ui_gates) = doc.into_markdown_with_gates(
                 options.scope,
                 options.reveal,
@@ -722,7 +723,24 @@ fn extract_document_parsed_inner(
                 options.include_images,
                 options.include_links,
             );
-            let trimmed_md = md.trim();
+            let mut trimmed_md = md.trim();
+            // A linked masthead can precede the actual article title.
+            if let Some((first, tail)) = trimmed_md.split_once('\n') {
+                let rest = tail.trim_start();
+                if first.starts_with("# ")
+                    && rest.starts_with("# ")
+                    && title
+                        .as_deref()
+                        .is_some_and(|t| starts_with_title_heading(rest, t))
+                    && (first == rest.lines().next().unwrap_or_default()
+                        || masthead.as_deref().is_some_and(|m| {
+                            first.strip_prefix("# ") == Some(m)
+                                || first.starts_with(&format!("# [{m}]("))
+                        }))
+                {
+                    trimmed_md = rest;
+                }
+            }
             let raw_content = match &title {
                 Some(t) if !starts_with_title_heading(trimmed_md, t) => {
                     if trimmed_md.is_empty() {

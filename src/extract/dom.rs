@@ -72,9 +72,6 @@ const BOILERPLATE_ATTR_PATTERNS: &[&str] = &[
     "ad-link-bar",
     "left-sidebar",
     "right-sidebar",
-    "social-buttons",
-    "social-share",
-    "share-buttons",
     "sidebar-toc",
 ];
 
@@ -195,6 +192,29 @@ impl ParsedHtml {
             doc,
             text_metrics_cache: OnceLock::new(),
         }
+    }
+
+    pub(super) fn opening_masthead(&self) -> Option<String> {
+        let heading = self
+            .doc
+            .root_element()
+            .descendants()
+            .find(|n| n.value().as_element().is_some_and(|e| e.name() == "h1"))?;
+        let el = heading.value().as_element()?;
+        let next = heading.next_siblings().find(|n| n.value().is_element())?;
+        let article_kicker = has_class_token(el, "small")
+            && heading
+                .parent()
+                .and_then(|p| p.value().as_element())
+                .is_some_and(|p| p.name() == "article" || has_class_token(p, "article"));
+        if next.value().as_element()?.name() != "h1"
+            || !(article_kicker
+                || has_class_token(el, "masthead")
+                || has_class_token(el, "site-title"))
+        {
+            return None;
+        }
+        collapsed_node_text(heading)
     }
 
     pub fn title(&self) -> Option<String> {
@@ -1312,6 +1332,7 @@ fn walk_node_metrics(
 struct PruneAncestors {
     cell: Option<NodeId>,
     in_layout: bool,
+    in_headered_table: bool,
     in_foreign_object: bool,
     in_pre: bool,
     in_heading: bool,
@@ -1540,6 +1561,29 @@ fn orphan_navigation(node: NodeRef<'_, Node>) -> bool {
     true
 }
 
+pub(super) fn separate_action_links(node: NodeRef<'_, Node>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if in_action_bar(node)
+        || parent.value().as_element().is_some_and(|e| {
+            matches!(e.name(), "nav" | "header" | "th") || e.attr("role") == Some("navigation")
+        })
+    {
+        return true;
+    }
+    // A link-only action row can end with a labelled count. Bare numbers
+    // in an inline citation do not establish an action row.
+    parent.value().as_element().is_some_and(|e| e.name() == "p")
+        && parent.first_child() == node.prev_sibling()
+        && node.next_sibling().is_none()
+        && collapsed_node_text(node).is_some_and(|s| {
+            s.split_once(' ').is_some_and(|(n, label)| {
+                n.parse::<u32>().is_ok() && label.chars().any(char::is_alphabetic)
+            })
+        })
+}
+
 fn in_action_bar(node: NodeRef<'_, Node>) -> bool {
     node.ancestors()
         .filter_map(|n| n.value().as_element())
@@ -1586,6 +1630,263 @@ fn is_layout_action(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> boo
     })
 }
 
+fn source_gutter(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+    if !matches!(el.name(), "div" | "pre" | "td" | "span") {
+        return false;
+    }
+    let numbered_span = node
+        .children()
+        .find_map(|n| n.value().as_element())
+        .is_some_and(|e| {
+            e.name() == "span" && e.attr("id").is_some_and(|id| id.parse::<u32>().is_ok())
+        });
+    if !(numbered_span
+        || el.attr("data-nosnippet").is_some()
+        || has_gutter_marker(el)
+        || has_class_token(el, "line-numbers")
+        || has_class_token(el, "src-line-numbers"))
+    {
+        return false;
+    }
+    let mut previous = None;
+    let mut count = 0;
+    for n in node.descendants().skip(1) {
+        match n.value() {
+            Node::Element(e) if !matches!(e.name(), "span" | "a" | "br" | "pre") => return false,
+            Node::Text(t) => {
+                for word in t.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    let Ok(number) = word.parse::<u32>() else {
+                        return false;
+                    };
+                    if previous.is_some_and(|p: u32| p.checked_add(1) != Some(number)) {
+                        return false;
+                    }
+                    previous = Some(number);
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if count < 3 {
+        return false;
+    }
+    let Some(source) = node.next_siblings().find(|n| n.value().is_element()) else {
+        return false;
+    };
+    match source.value().as_element().map(|e| e.name()) {
+        Some("pre" | "code") => true,
+        Some("td" | "div") => source.children().any(|c| {
+            c.value()
+                .as_element()
+                .is_some_and(|e| matches!(e.name(), "pre" | "code"))
+        }),
+        _ => false,
+    }
+}
+
+// Move labels before rendering, so code fences and nested panels follow the
+// ordinary renderer. Incomplete or ambiguous tab sets retain their source order.
+fn tab_pairs(set: NodeRef<'_, Node>) -> Vec<(NodeId, NodeId)> {
+    let mut radios = Vec::new();
+    let mut ids = HashSet::new();
+    let mut labels = HashMap::new();
+    let mut panels = Vec::new();
+    for n in set.children() {
+        let Some(e) = n.value().as_element() else {
+            continue;
+        };
+        if e.name() == "input" && e.attr("type") == Some("radio") {
+            let Some(id) = e.attr("id") else {
+                return vec![];
+            };
+            if !ids.insert(id) {
+                return vec![];
+            }
+            radios.push(id);
+        } else if has_class_token(e, "tabbed-content") {
+            panels.extend(
+                n.children()
+                    .filter(|p| {
+                        p.value()
+                            .as_element()
+                            .is_some_and(|e| has_class_token(e, "tabbed-block"))
+                    })
+                    .map(|p| p.id()),
+            );
+        } else if e.name() == "label" || has_class_token(e, "tabbed-labels") {
+            for label in std::iter::once(n).chain(n.children()) {
+                if let Node::Element(l) = label.value() {
+                    if l.name() == "label" {
+                        if let Some(id) = l.attr("for") {
+                            if labels.insert(id, label.id()).is_some() {
+                                return vec![];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if radios.len() < 2 || radios.len() != panels.len() || labels.len() != panels.len() {
+        return vec![];
+    }
+    radios
+        .into_iter()
+        .zip(panels)
+        .map(|(id, p)| Some((labels.remove(id)?, p)))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
+fn counter_pair(node: NodeRef<'_, Node>) -> Option<NodeId> {
+    let significant = |n: &NodeRef<'_, Node>| {
+        !matches!(n.value(), Node::Comment(_))
+            && !matches!(n.value(),Node::Text(t) if t.trim().is_empty())
+    };
+    let digits = |root: NodeRef<'_, Node>| {
+        let mut value = String::new();
+        for (i, n) in root.descendants().enumerate() {
+            if i >= 128 {
+                return None;
+            }
+            match n.value() {
+                Node::Element(e)
+                    if matches!(
+                        e.name(),
+                        "a" | "button" | "input" | "select" | "textarea" | "summary" | "label"
+                    ) || e.attr("tabindex").is_some()
+                        || e.attr("role").is_some_and(|r| {
+                            matches!(r, "button" | "link" | "checkbox" | "switch")
+                        }) =>
+                {
+                    return None
+                }
+                Node::Text(t) => {
+                    if value.len() + t.len() > 64 {
+                        return None;
+                    }
+                    value.extend(t.chars().filter(|c| !c.is_whitespace()));
+                }
+                _ => {}
+            }
+        }
+        (value.bytes().any(|b| b.is_ascii_digit())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_digit() || "$£€¥₹.,+-%−".contains(c)))
+        .then_some(value)
+    };
+    let value = digits(node)?;
+    [
+        node.next_siblings().find(significant),
+        node.prev_siblings().find(significant),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|n| {
+        matches!(n.value(),Node::Element(e) if e.attr("aria-hidden")==Some("true"))
+            && digits(*n).as_ref() == Some(&value)
+    })
+    .map(|n| n.id())
+}
+
+fn editorial_widget(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+    if !matches!(el.name(), "div" | "section" | "ul" | "form" | "aside") {
+        return false;
+    }
+    let marker = match (el.attr("class"), el.attr("aria-label")) {
+        (Some(c), Some(a)) => format!("{c} {a}").to_ascii_lowercase(),
+        (Some(m), None) | (None, Some(m)) => m.to_ascii_lowercase(),
+        _ => return false,
+    };
+    let tokens = marker.split([' ', '-', '_']).collect::<Vec<_>>();
+    let has = |t| tokens.contains(&t);
+    let rating =
+        marker.contains("ratingwidget") || (has("rating") && (has("star") || has("article")));
+    let promo = (has("related") && has("nocontent") && has("cards"))
+        || (el.attr("data-nosnippet").is_some() && (has("notice") || has("cta")))
+        || (has("related") && has("sponsorship"))
+        || (has("sponsor") && (has("promo") || has("widget")));
+    let subscribe = has("newsletter") && (has("widget") || has("subscribe") || has("signup"));
+    let social = (has("article") && has("actions"))
+        || (has("share") && has("buttons"))
+        || (has("social") && (has("links") || has("buttons") || has("share")));
+    if !(rating || promo || subscribe || social) {
+        return false;
+    }
+    // Bound both structural and text work even for deeply nested empty widgets.
+    let (mut links, mut control, mut bytes, mut heading, mut prose) = (0, false, 0, false, false);
+    for (i, n) in node.descendants().enumerate() {
+        if i >= 128 {
+            return false;
+        }
+        match n.value() {
+            Node::Text(t) => {
+                bytes += t.len();
+                if bytes >= 600 {
+                    return false;
+                }
+            }
+            Node::Element(e) => match e.name() {
+                "article" | "main" | "pre" | "table" | "h1" => return false,
+                "h2" | "h3" => heading = true,
+                "p" => prose = true,
+                "a" => links += 1,
+                "input" | "button" | "select" | "textarea" => control = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    !(heading && prose)
+        && (((subscribe || rating) && control)
+            || (promo && links > 0)
+            || (social && (links >= 2 || control)))
+}
+
+fn navigation_table(node: NodeRef<'_, Node>) -> bool {
+    let top = node.prev_siblings().all(|n| !n.value().is_element())
+        && node
+            .parent()
+            .and_then(|p| p.value().as_element())
+            .is_some_and(|e| matches!(e.name(), "main" | "body" | "header" | "nav" | "td"));
+    if !top {
+        return false;
+    }
+    let mut account_link = false;
+    let (mut rows, mut links, mut pipes) = (0, 0, 0);
+    for n in node.descendants().skip(1) {
+        match n.value() {
+            Node::Element(e) => match e.name() {
+                "table" | "th" | "caption" | "pre" | "code" => return false,
+                "tr" => {
+                    rows += 1;
+                    if rows > 1 {
+                        return false;
+                    }
+                }
+                "a" if e.attr("href").is_some() => {
+                    links += 1;
+                    account_link |= n.children().any(|c| {
+                        c.value().as_text().is_some_and(|t| {
+                            eq_any_ci(
+                                t.trim(),
+                                &["login", "log in", "sign in", "logout", "log out"],
+                            )
+                        })
+                    });
+                }
+                _ => {}
+            },
+            Node::Text(t) if t.trim() == "|" => pipes += 1,
+            Node::Text(t) if t.trim().len() > 40 => return false,
+            _ => {}
+        }
+    }
+    account_link && rows == 1 && links >= 5 && pipes >= 3
+}
+
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
@@ -1597,6 +1898,7 @@ fn prune_dom(
     let mut to_detach: Vec<NodeId> = Vec::new();
     let mut orphan_candidates = HashSet::new();
     let mut landmarks = HashMap::new();
+    let mut tabs = Vec::new();
 
     if let Some(root) = doc.tree.get(doc.root_element().id()) {
         let collapsed_ids = if clean_or_article {
@@ -1632,6 +1934,23 @@ fn prune_dom(
             let tag = el.name();
             let id = node.id();
 
+            if has_class_token(el, "tabbed-set") {
+                tabs.extend(tab_pairs(node));
+            }
+            let counter = el
+                .attr("class")
+                .filter(|s| has_sr_only_class(s))
+                .and_then(|_| counter_pair(node));
+            if let Some(id) = counter {
+                to_detach.push(id);
+            }
+            if (!ctx.in_headered_table && source_gutter(node, el))
+                || (clean_or_article
+                    && ((tag == "table" && navigation_table(node)) || editorial_widget(node, el)))
+            {
+                to_detach.push(id);
+                continue;
+            }
             super::html_markdown::register_cells(node, el, &mut hints.cells);
             let cell = if hints.cells.contains(&id) {
                 if !cell_has_visible_text(node) {
@@ -1697,6 +2016,7 @@ fn prune_dom(
                     let has_sr = el.attr("class").is_some_and(has_sr_only_class);
                     // Consume the empty slot once, in document order.
                     if has_sr
+                        && counter.is_none()
                         && !cell.is_some_and(|id| {
                             hints.empty_cells.contains(&id)
                                 && collapsed_node_text(node).is_some_and(|s| s.len() <= 64)
@@ -1840,18 +2160,19 @@ fn prune_dom(
                 }
             }
 
+            let headered = tag == "table"
+                && node.descendants().any(|d| {
+                    d.value()
+                        .as_element()
+                        .is_some_and(|e| matches!(e.name(), "th" | "thead" | "caption"))
+                });
             let child_ctx = PruneAncestors {
                 cell,
                 in_foreign_object: ctx.in_foreign_object
                     || tag.eq_ignore_ascii_case("foreignObject"),
+                in_headered_table: ctx.in_headered_table || headered,
                 in_layout: if clean_or_article && tag == "table" {
-                    is_nested_layout_table(node)
-                        || (ctx.in_layout
-                            && !node.descendants().any(|n| {
-                                n.value()
-                                    .as_element()
-                                    .is_some_and(|e| matches!(e.name(), "th" | "thead" | "caption"))
-                            }))
+                    is_nested_layout_table(node) || (ctx.in_layout && !headered)
                 } else {
                     ctx.in_layout
                 },
@@ -1868,6 +2189,12 @@ fn prune_dom(
         }
     }
 
+    for (label, panel) in tabs {
+        if let Some(mut panel) = doc.tree.get_mut(panel) {
+            panel.prepend(Node::Text(scraper::node::Text { text: " ".into() }));
+            panel.prepend_id(label);
+        }
+    }
     detach_nodes(doc, to_detach);
     let orphans = orphan_candidates
         .into_iter()
@@ -3451,12 +3778,28 @@ pub(super) fn extract_cell_svg_label(
     }
 
     let label = extract_svg_label(node, el)
+        .or_else(|| el.attr("title").and_then(collapse_non_empty))
         .or_else(|| {
             el.attr("data-icon")
                 .or_else(|| el.attr("data-glyph"))
+                .or_else(|| el.attr("data-state"))
                 .and_then(collapse_non_empty)
         })
         .unwrap_or_else(|| "[icon]".into());
+    if cell.value().as_element()?.attr("data-grid-cell").is_some() {
+        let semantic = if label == "[icon]" {
+            el.attr("class").unwrap_or("")
+        } else {
+            &label
+        };
+        match semantic.trim().to_ascii_lowercase().as_str() {
+            "minus" | "cross" | "icon-minus" | "icon-cross" | "unavailable" | "excluded" | "no"
+            | "not included" | "not available" => return Some("—".into()),
+            "check" | "checkmark" | "icon-check" | "check-icon" | "included" | "yes"
+            | "available" | "tick" => return Some("✓".into()),
+            _ => {}
+        }
+    }
     if label.chars().count() > 48 {
         return None;
     }
@@ -3555,6 +3898,12 @@ pub(super) fn try_extract_code_gutter_table(
 
     for (idx, tds) in rows.iter().enumerate() {
         let (col0, col1) = (tds[0], tds[1]);
+        if col0
+            .descendants()
+            .any(|n| matches!(n.value(),Node::Element(e) if e.name()=="code"))
+        {
+            return None;
+        }
         if matches!(col0.value(), Node::Element(el) if has_gutter_marker(el)) {
             explicit_gutter = true;
         }
@@ -3566,7 +3915,7 @@ pub(super) fn try_extract_code_gutter_table(
         }
     }
 
-    if !explicit_gutter && !(sequential_ints && all_code_cells) {
+    if !(all_code_cells && (explicit_gutter || sequential_ints)) {
         return None;
     }
 
