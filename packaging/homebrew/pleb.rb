@@ -1,7 +1,7 @@
 # Homebrew tap formula for pleb (https://github.com/MeSH-Inc/pleb).
 # Installs prebuilt Chromium 154 Cronet binary archives on macOS arm64 and Linux x86_64
-# without requiring a Rust toolchain; falls back to pure-Rust reqwest source builds on
-# platforms without a prebuilt archive (or --HEAD).
+# without requiring a Rust toolchain; falls back to owned pure-Rust HTTP/1.1 (rustls)
+# source builds on platforms without a prebuilt archive (or --HEAD).
 class Pleb < Formula
   desc "Local, zero-telemetry web acquisition and search CLI for AI agents"
   homepage "https://github.com/MeSH-Inc/pleb"
@@ -70,7 +70,7 @@ class Pleb < Formula
     transport = if prebuilt_cronet?
       "This formula installs prebuilt pleb with Chromium 154 Cronet TLS/HTTP2/QUIC support."
     else
-      "This formula built pleb from source with the pure-Rust reqwest (rustls) transport."
+      "This formula built pleb from source with the owned pure-Rust HTTP/1.1 (rustls) transport."
     end
     cef_script = if OS.mac? && Hardware::CPU.arm?
       "install-cef-mac.sh"

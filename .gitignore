@@ -27,3 +27,7 @@ Frameworks/
 # Local reference checkouts & CI artifact staging
 /research/
 /dist/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/target/
+/fuzz/Cargo.lock

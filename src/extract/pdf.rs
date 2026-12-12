@@ -609,6 +609,7 @@ fn apply_worker_post_stdin_sandbox() -> Result<()> {
         const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 
         // Generic Linux syscalls shared across x86_64 and aarch64 (plus universal 435/437 ABI numbers).
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut denied: Vec<u32> = vec![
             libc::SYS_openat as u32,
             437, // openat2
