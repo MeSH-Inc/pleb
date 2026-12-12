@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use ego_tree::{NodeId, NodeRef};
-use scraper::Node;
+use super::html_tree::{Element, Node, NodeId, NodeRef};
 use url::Url;
 
 use super::dom::{
@@ -37,10 +36,10 @@ struct PrunedHooks<'a> {
     captions: &'a std::cell::RefCell<HashMap<NodeId, Option<String>>>,
 }
 
-/// Render a pruned `ego_tree` DOM subtree directly into Markdown in one pass,
+/// Render a pruned `HtmlTree` DOM subtree directly into Markdown in one pass,
 /// without serializing to intermediate HTML or re-parsing.
 pub(crate) fn render_pruned_dom_to_markdown(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
     hints: &super::dom::RenderHints,
     opts: MarkdownRenderOptions<'_>,
@@ -110,7 +109,7 @@ impl Frame {
 
 enum Step<'a> {
     Enter {
-        node: NodeRef<'a, Node>,
+        node: NodeRef<'a>,
         in_interactive: bool,
         in_math_only: bool,
         ordered_li_prefix: Option<String>,
@@ -125,7 +124,7 @@ enum Step<'a> {
 }
 
 fn render_subtree(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     in_interactive: bool,
     in_math_only: bool,
     hooks: PrunedHooks<'_>,
@@ -142,7 +141,7 @@ fn render_subtree(
 }
 
 fn render_children<'a>(
-    children: impl DoubleEndedIterator<Item = NodeRef<'a, Node>>,
+    children: impl DoubleEndedIterator<Item = NodeRef<'a>>,
     in_interactive: bool,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
@@ -277,7 +276,7 @@ fn render_steps<'a>(
 }
 
 fn handle_math_only_node<'a>(
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     in_interactive: bool,
     frames: &mut [Frame],
     work: &mut Vec<Step<'a>>,
@@ -325,8 +324,8 @@ fn handle_math_only_node<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_element<'a>(
-    node: NodeRef<'a, Node>,
-    el: &scraper::node::Element,
+    node: NodeRef<'a>,
+    el: &Element,
     in_interactive: bool,
     ordered_li_prefix: Option<String>,
     hooks: PrunedHooks<'_>,
@@ -790,8 +789,8 @@ fn enter_streaming_block<'a>(frames: &mut [Frame], work: &mut Vec<Step<'a>>) {
 }
 
 fn push_frame_and_children<'a>(
-    node: NodeRef<'a, Node>,
-    el: &scraper::node::Element,
+    node: NodeRef<'a>,
+    el: &Element,
     frame: Frame,
     child_interactive: bool,
     hooks: PrunedHooks<'_>,
@@ -804,8 +803,8 @@ fn push_frame_and_children<'a>(
 }
 
 fn push_ordered_children<'a>(
-    node: NodeRef<'a, Node>,
-    el: &scraper::node::Element,
+    node: NodeRef<'a>,
+    el: &Element,
     child_interactive: bool,
     _hooks: PrunedHooks<'_>,
     work: &mut Vec<Step<'a>>,
@@ -1096,7 +1095,7 @@ fn format_anchor_frame(
 }
 
 fn render_unwrapped_layout_table(
-    node: NodeRef<'_, Node>,
+    node: NodeRef<'_>,
     in_interactive: bool,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,
@@ -1153,7 +1152,7 @@ fn render_unwrapped_layout_table(
 
 // Flat CSS matrices have one unlabelled feature followed by the same
 // explicit, ordered column names in every row. Validate before rendering.
-fn labelled_grid_rows(node: NodeRef<'_, Node>) -> Option<Vec<Vec<NodeRef<'_, Node>>>> {
+fn labelled_grid_rows(node: NodeRef<'_>) -> Option<Vec<Vec<NodeRef<'_>>>> {
     let mut rows: Vec<Vec<_>> = Vec::new();
     let mut columns = Vec::new();
     for cell in node.children() {
@@ -1206,7 +1205,7 @@ fn labelled_grid_rows(node: NodeRef<'_, Node>) -> Option<Vec<Vec<NodeRef<'_, Nod
     .then_some(rows)
 }
 
-fn is_short_grid_cell(cell: NodeRef<'_, Node>) -> bool {
+fn is_short_grid_cell(cell: NodeRef<'_>) -> bool {
     !cell
         .descendants()
         .filter_map(|n| n.value().as_element())
@@ -1223,7 +1222,7 @@ fn is_short_grid_cell(cell: NodeRef<'_, Node>) -> bool {
 }
 
 struct RawCell<'a> {
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     is_th: bool,
     is_scope_row: bool,
     colspan: usize,
@@ -1236,24 +1235,20 @@ struct RawRow<'a> {
 
 struct TableRows<'a> {
     rows: Vec<RawRow<'a>>,
-    caption_node: Option<NodeRef<'a, Node>>,
+    caption_node: Option<NodeRef<'a>>,
     has_any_th: bool,
     has_any_thead: bool,
     has_spans: bool,
 }
 
-fn direct_text(node: NodeRef<'_, Node>) -> bool {
+fn direct_text(node: NodeRef<'_>) -> bool {
     node.children()
         .any(|n| matches!(n.value(),Node::Text(t) if !t.trim().is_empty()))
 }
 
 // Flatten only structural wrappers. Unexpected text, nested grids, and
 // non-cell controls must fall back to ordinary rendering without data loss.
-fn table_children(
-    parent: NodeRef<'_, Node>,
-    aria: bool,
-    cells: bool,
-) -> Option<Vec<NodeRef<'_, Node>>> {
+fn table_children(parent: NodeRef<'_>, aria: bool, cells: bool) -> Option<Vec<NodeRef<'_>>> {
     if !aria {
         return Some(parent.children().collect());
     }
@@ -1297,8 +1292,8 @@ fn table_children(
     Some(result)
 }
 
-fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
-    let mut caption_node: Option<NodeRef<'a, Node>> = None;
+fn table_rows<'a>(table: NodeRef<'a>) -> Option<TableRows<'a>> {
+    let mut caption_node: Option<NodeRef<'a>> = None;
     let mut rows: Vec<RawRow<'a>> = Vec::new();
     let mut has_any_th = false;
     let mut has_any_thead = false;
@@ -1309,7 +1304,7 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
         return None;
     }
     let mut invalid_row = false;
-    let mut push_tr = |tr: NodeRef<'a, Node>, from_thead: bool| {
+    let mut push_tr = |tr: NodeRef<'a>, from_thead: bool| {
         if aria
             && tr
                 .value()
@@ -1480,11 +1475,7 @@ fn table_rows<'a>(table: NodeRef<'a, Node>) -> Option<TableRows<'a>> {
     })
 }
 
-pub(super) fn register_cells(
-    node: NodeRef<'_, Node>,
-    el: &scraper::node::Element,
-    cells: &mut HashSet<NodeId>,
-) {
+pub(super) fn register_cells(node: NodeRef<'_>, el: &Element, cells: &mut HashSet<NodeId>) {
     if el.name() == "table" || matches!(el.attr("role"), Some("grid" | "treegrid" | "table")) {
         if let Some(table) = table_rows(node) {
             cells.extend(
@@ -1502,7 +1493,7 @@ pub(super) fn register_cells(
 }
 
 fn render_markdown_table<'a>(
-    table: NodeRef<'a, Node>,
+    table: NodeRef<'a>,
     in_interactive: bool,
     hooks: PrunedHooks<'_>,
     opts: MarkdownRenderOptions<'_>,

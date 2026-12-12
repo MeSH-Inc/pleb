@@ -1790,7 +1790,7 @@ impl CdpSession {
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
-                        if scraper::Selector::parse(selector).is_err() {
+                        if !super::selector::is_valid_css_selector(selector) {
                             return Err(cdp_err(
                                 TransportErrorKind::InvalidSelector,
                                 format!("invalid CSS selector {selector:?}: {}", err.message),

@@ -1,8 +1,7 @@
+use crate::extract::html_tree::{has_ancestor_class, Html};
 use anyhow::Result;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
-use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::context::{RuntimeContext, SearchRedirectError};
@@ -1058,28 +1057,27 @@ pub(crate) fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-static DDG_RESULT_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".result__body, .web-result__body").unwrap());
-static DDG_TITLE_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".result__a, .result__title a").unwrap());
-static DDG_SNIPPET_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse(".result__snippet").unwrap());
-
 pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
     let doc = Html::parse_document(html);
 
     let mut results = Vec::new();
 
-    for element in doc.select(&DDG_RESULT_SEL) {
+    for (element, _) in doc
+        .elements()
+        .filter(|(_, el)| el.has_class("result__body") || el.has_class("web-result__body"))
+    {
         if results.len() >= max {
             break;
         }
 
-        let Some(title_el) = element.select(&DDG_TITLE_SEL).next() else {
+        let Some((title_node, title_el)) = element.elements().find(|&(n, el)| {
+            el.has_class("result__a")
+                || (el.name() == "a" && has_ancestor_class(n, "result__title"))
+        }) else {
             continue;
         };
-        let title = collapse_whitespace(&title_el.text().collect::<String>());
-        let raw_href = title_el.value().attr("href").unwrap_or("").trim();
+        let title = collapse_whitespace(&title_node.text().collect::<String>());
+        let raw_href = title_el.attr("href").unwrap_or("").trim();
         let url = clean_ddg_url(raw_href);
 
         if title.is_empty() || url.is_empty() || is_internal_ddg_url(&url) {
@@ -1087,9 +1085,9 @@ pub fn parse_ddg_html(html: &str, max: usize) -> Result<Vec<SearchResult>> {
         }
 
         let snippet = element
-            .select(&DDG_SNIPPET_SEL)
-            .next()
-            .map(|el| collapse_whitespace(&el.text().collect::<String>()))
+            .elements()
+            .find(|(_, el)| el.has_class("result__snippet"))
+            .map(|(node, _)| collapse_whitespace(&node.text().collect::<String>()))
             .unwrap_or_default();
 
         results.push(SearchResult {

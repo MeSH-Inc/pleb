@@ -640,7 +640,7 @@ impl PassiveAttachSession {
                         }
                     }
                     RpcCallOutcome::RpcErr(err) if err.code == CDP_ERR_SERVER_ERROR => {
-                        // Syntax was pre-validated by scraper::Selector::parse; retry on stale node.
+                        // Syntax was pre-validated by selector::is_valid_css_selector; retry on stale node.
                     }
                     RpcCallOutcome::RpcErr(err) => {
                         return Err(rpc_failure_err(

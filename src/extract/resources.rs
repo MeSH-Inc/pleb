@@ -1,9 +1,8 @@
-use ego_tree::NodeRef;
-use scraper::{Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::LazyLock;
 use url::Url;
+
+use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeRef};
 
 use super::dom::{
     collapse_inline_whitespace, collapse_non_empty, collapsed_node_text, has_class_token,
@@ -143,14 +142,9 @@ const TECHNICAL_VISUAL_EXACT_TOKENS: &[&str] = &[
     "graphviz",
 ];
 
-static HEAD_META_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("head meta[name][content]").unwrap());
-static HEAD_LINK_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("head link[rel][type][href]").unwrap());
-
 pub(crate) fn index_resources_in_subtree(
     doc: &Html,
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     base_url: &Url,
 ) -> Vec<ResourceDescriptor> {
     let mut ctx = ResourceIndexContext {
@@ -162,8 +156,15 @@ pub(crate) fn index_resources_in_subtree(
     walk_for_resources(root, false, None, &mut ctx);
     ctx.current_heading = None;
     index_head_citation_pdf(doc, &mut ctx);
-    for link in doc.select(&HEAD_LINK_SEL) {
-        let el = link.value();
+    for (link, el) in doc.elements() {
+        if el.name() != "link"
+            || el.attr("rel").is_none()
+            || el.attr("type").is_none()
+            || el.attr("href").is_none()
+            || !has_ancestor_tag(link, "head")
+        {
+            continue;
+        }
         if !el.attr("rel").is_some_and(|rel| {
             rel.split_ascii_whitespace()
                 .any(|token| token.eq_ignore_ascii_case("alternate"))
@@ -196,13 +197,13 @@ pub(crate) fn index_resources_in_subtree(
 
 fn index_head_citation_pdf(doc: &Html, ctx: &mut ResourceIndexContext<'_>) {
     let (mut pdf_url, mut citation_title) = (None, None);
-    for el in doc.select(&HEAD_META_SEL) {
+    for (node, el) in doc.elements() {
+        if el.name() != "meta" || !has_ancestor_tag(node, "head") {
+            continue;
+        }
         let (Some(name), Some(content)) = (
-            el.value().attr("name").map(str::trim),
-            el.value()
-                .attr("content")
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
+            el.attr("name").map(str::trim),
+            el.attr("content").map(str::trim).filter(|s| !s.is_empty()),
         ) else {
             continue;
         };
@@ -263,14 +264,14 @@ impl ResourceIndexContext<'_> {
 }
 
 fn walk_for_resources(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     in_figure: bool,
     figure_caption: Option<&str>,
     ctx: &mut ResourceIndexContext<'_>,
 ) {
     enum Step<'a> {
         Enter {
-            node: NodeRef<'a, Node>,
+            node: NodeRef<'a>,
             in_figure: bool,
             in_article: bool,
             caption_idx: Option<usize>,
@@ -445,8 +446,8 @@ fn walk_for_resources(
     }
 }
 
-fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
-    let mut stack: Vec<NodeRef<'_, Node>> = root.children().rev().collect();
+fn first_article_heading(root: NodeRef<'_>) -> Option<String> {
+    let mut stack: Vec<NodeRef<'_>> = root.children().rev().collect();
     while let Some(child) = stack.pop() {
         if let Node::Element(el) = child.value() {
             let tag = el.name();
@@ -476,10 +477,7 @@ fn first_article_heading(root: NodeRef<'_, Node>) -> Option<String> {
     None
 }
 
-pub(super) fn embedded_svg_src<'a>(
-    el: &'a scraper::node::Element,
-    base_url: &Url,
-) -> Option<&'a str> {
+pub(super) fn embedded_svg_src<'a>(el: &'a Element, base_url: &Url) -> Option<&'a str> {
     let src = el.attr(if el.name() == "object" { "data" } else { "src" })?;
     let src = src.trim();
     if src.is_empty() || src.starts_with('#') {
@@ -506,10 +504,7 @@ pub(super) fn embedded_svg_src<'a>(
     Some(src)
 }
 
-pub(super) fn embedded_svg_label(
-    el: &scraper::node::Element,
-    caption: Option<&str>,
-) -> Option<String> {
+pub(super) fn embedded_svg_label(el: &Element, caption: Option<&str>) -> Option<String> {
     caption
         .map(str::to_owned)
         .or_else(|| el.attr("aria-label").and_then(collapse_non_empty))
@@ -520,7 +515,7 @@ fn maybe_index_image(
     raw_src: &str,
     alt: Option<&str>,
     title: Option<&str>,
-    el: Option<&scraper::node::Element>,
+    el: Option<&Element>,
     (in_figure, in_article): (bool, bool),
     figure_caption: Option<&str>,
     ctx: &mut ResourceIndexContext<'_>,
@@ -639,7 +634,7 @@ fn maybe_index_image(
     );
 }
 
-fn maybe_index_track(el: &scraper::node::Element, ctx: &mut ResourceIndexContext<'_>) {
+fn maybe_index_track(el: &Element, ctx: &mut ResourceIndexContext<'_>) {
     let Some(raw_src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
@@ -683,11 +678,7 @@ fn maybe_index_track(el: &scraper::node::Element, ctx: &mut ResourceIndexContext
     );
 }
 
-fn maybe_index_anchor(
-    node: NodeRef<'_, Node>,
-    el: &scraper::node::Element,
-    ctx: &mut ResourceIndexContext<'_>,
-) {
+fn maybe_index_anchor(node: NodeRef<'_>, el: &Element, ctx: &mut ResourceIndexContext<'_>) {
     let Some(raw_href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
@@ -866,7 +857,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn has_image_noise_class(el: &scraper::node::Element) -> bool {
+fn has_image_noise_class(el: &Element) -> bool {
     let check = |val: &str| {
         val.split_whitespace().any(|raw| {
             let tok = raw.to_ascii_lowercase();
@@ -942,7 +933,7 @@ pub(crate) fn infer_image_mime(path: &str) -> Option<String> {
     Some(mime.to_string())
 }
 
-pub(super) fn find_figcaption_text(figure: NodeRef<'_, Node>) -> Option<String> {
+pub(super) fn find_figcaption_text(figure: NodeRef<'_>) -> Option<String> {
     for desc in figure.descendants() {
         if let Node::Element(el) = desc.value() {
             if el.name() == "figcaption" {

@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use ego_tree::{NodeId, NodeRef};
-use scraper::{Html, Node};
+use super::html_tree::{Element, Html, Node, NodeId, NodeRef};
 use serde::{Deserialize, Serialize};
 
 use super::dom::{
@@ -1364,7 +1363,7 @@ fn hidden_ancestors_all_rescued(
 }
 
 fn analyze_tree<'a>(
-    root: NodeRef<'a, Node>,
+    root: NodeRef<'a>,
     root_ctx: WalkContext,
     state: &mut AnalyzerState<'a>,
 ) -> (NodeMetrics, usize, usize) {
@@ -1393,7 +1392,7 @@ fn analyze_tree<'a>(
 
     enum Step<'a> {
         Enter {
-            node: NodeRef<'a, Node>,
+            node: NodeRef<'a>,
             ctx: WalkContext,
             parent_acc_idx: usize,
         },
@@ -1925,10 +1924,7 @@ fn resolve_tab_panel(
     Some(candidate_id)
 }
 
-fn disclosure_neighbors(
-    ctrl_node: NodeRef<'_, Node>,
-    state: &AnalyzerState<'_>,
-) -> Option<Vec<NodeId>> {
+fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Option<Vec<NodeId>> {
     // Ignore one presentational wrapper whose only content is the button.
     let parent = ctrl_node.parent()?;
     let el = parent.value().as_element()?;
@@ -1973,7 +1969,7 @@ fn disclosure_neighbors(
 }
 
 fn resolve_disclosure_targets(
-    ctrl_node: NodeRef<'_, Node>,
+    ctrl_node: NodeRef<'_>,
     ctrl_meta: &NodeAnalysis,
     baseline_root_id: NodeId,
     doc_has_landmark: bool,
@@ -2038,7 +2034,7 @@ fn resolve_disclosure_targets(
     Some(targets)
 }
 
-fn extract_heading_inside(node: NodeRef<'_, Node>, max_bytes: usize) -> Option<String> {
+fn extract_heading_inside(node: NodeRef<'_>, max_bytes: usize) -> Option<String> {
     for desc in node.descendants() {
         if let Some(el) = desc.value().as_element() {
             if is_heading_tag(el.name()) {
@@ -2051,7 +2047,7 @@ fn extract_heading_inside(node: NodeRef<'_, Node>, max_bytes: usize) -> Option<S
     None
 }
 
-fn has_class_token(el: &scraper::node::Element, token: &str) -> bool {
+fn has_class_token(el: &Element, token: &str) -> bool {
     el.attr("class").is_some_and(|classes| {
         classes
             .split_whitespace()
@@ -2059,11 +2055,11 @@ fn has_class_token(el: &scraper::node::Element, token: &str) -> bool {
     })
 }
 
-fn has_bootstrap_tablist_class(el: &scraper::node::Element) -> bool {
+fn has_bootstrap_tablist_class(el: &Element) -> bool {
     has_class_token(el, "nav-tabs") || has_class_token(el, "nav-pills")
 }
 
-fn is_bootstrap_tab_trigger(el: &scraper::node::Element) -> bool {
+fn is_bootstrap_tab_trigger(el: &Element) -> bool {
     if !matches!(el.name(), "a" | "button") {
         return false;
     }
@@ -2075,7 +2071,7 @@ fn is_bootstrap_tab_trigger(el: &scraper::node::Element) -> bool {
     })
 }
 
-fn bootstrap_tab_target_id(el: &scraper::node::Element) -> Option<&str> {
+fn bootstrap_tab_target_id(el: &Element) -> Option<&str> {
     if !is_bootstrap_tab_trigger(el) {
         return None;
     }

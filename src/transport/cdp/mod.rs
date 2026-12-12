@@ -1,5 +1,6 @@
 mod attach;
 mod connect;
+mod selector;
 mod session;
 #[doc(hidden)]
 pub mod ws;
@@ -153,12 +154,12 @@ impl CdpRenderer {
         let target_url = validate_target_url(url, &cdp_url, &effective_opts)?;
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
-            scraper::Selector::parse(selector).map_err(|_| {
-                cdp_err(
+            if !selector::is_valid_css_selector(selector) {
+                return Err(cdp_err(
                     TransportErrorKind::InvalidSelector,
                     format!("invalid CSS selector for --wait-for-selector: {selector}"),
-                )
-            })?;
+                ));
+            }
         }
 
         if timeout.is_zero() {
@@ -224,12 +225,12 @@ impl CdpRenderer {
         };
 
         if let Some(selector) = options.wait_for_selector.as_deref() {
-            scraper::Selector::parse(selector).map_err(|_| {
-                cdp_err(
+            if !selector::is_valid_css_selector(selector) {
+                return Err(cdp_err(
                     TransportErrorKind::InvalidSelector,
                     format!("invalid CSS selector for --wait-for-selector: {selector}"),
-                )
-            })?;
+                ));
+            }
         }
 
         if timeout.is_zero() {

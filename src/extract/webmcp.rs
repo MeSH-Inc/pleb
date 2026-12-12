@@ -1,15 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 
-use ego_tree::{NodeId, NodeRef};
-use scraper::{node::Element, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::dom::{
     collapse_inline_whitespace, collect_raw_text, is_element_hidden_or_inert, is_hidden_or_inert,
-    WEBMCP_FORM_SEL,
 };
+use super::html_tree::{Element, Html, Node, NodeId, NodeRef};
 use super::resources::escape_table_cell;
 use super::{floor_char_boundary, longest_backtick_run};
 
@@ -26,8 +23,6 @@ const MAX_PARAM_DESCRIPTION_BYTES: usize = 512;
 const MAX_LABEL_DESCRIPTION_BYTES: usize = 256;
 const MAX_ENUM_ITEM_BYTES: usize = 256;
 const MAX_CUE_TOOL_NAMES: usize = 8;
-
-static LABEL_FOR_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("label[for]").unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,24 +287,25 @@ pub(crate) fn extract_declarative_tools(
     let mut seen_names = HashSet::new();
     let mut tools = Vec::new();
 
-    for form_el_ref in doc.select(&WEBMCP_FORM_SEL) {
-        if tools.len() >= MAX_WEBMCP_TOOLS {
-            break;
-        }
-        let form_node = *form_el_ref;
-        if is_hidden_or_inert(form_node) {
+    for (form_node, form_el) in doc.elements() {
+        if form_el.name() != "form" {
             continue;
         }
-        let form_el = form_el_ref.value();
         let Some(raw_name) = form_el.attr("toolname") else {
             continue;
         };
-        if !is_valid_tool_name(raw_name) {
-            continue;
-        }
         let Some(raw_desc) = form_el.attr("tooldescription") else {
             continue;
         };
+        if tools.len() >= MAX_WEBMCP_TOOLS {
+            break;
+        }
+        if is_hidden_or_inert(form_node) {
+            continue;
+        }
+        if !is_valid_tool_name(raw_name) {
+            continue;
+        }
 
         let title = form_el
             .attr("tooltitle")
@@ -347,14 +343,16 @@ pub(crate) fn extract_declarative_tools(
 
 fn index_visible_labels(doc: &Html) -> HashMap<&str, String> {
     let mut map = HashMap::new();
-    for label_ref in doc.select(&LABEL_FOR_SEL) {
-        let label_node = *label_ref;
+    for (label_node, label_el) in doc.elements() {
+        if label_el.name() != "label" {
+            continue;
+        }
+        let Some(for_id) = label_el.attr("for").filter(|id| !id.is_empty()) else {
+            continue;
+        };
         if is_hidden_or_inert(label_node) {
             continue;
         }
-        let Some(for_id) = label_ref.value().attr("for").filter(|id| !id.is_empty()) else {
-            continue;
-        };
         if map.contains_key(for_id) {
             continue;
         }
@@ -368,7 +366,7 @@ fn index_visible_labels(doc: &Html) -> HashMap<&str, String> {
     map
 }
 
-fn collect_visible_text(node: NodeRef<'_, Node>, out: &mut String) {
+fn collect_visible_text(node: NodeRef<'_>, out: &mut String) {
     match node.value() {
         Node::Text(t) => out.push_str(t),
         Node::Element(_) if is_hidden_or_inert(node) => {}
@@ -380,7 +378,7 @@ fn collect_visible_text(node: NodeRef<'_, Node>, out: &mut String) {
     }
 }
 
-fn is_control_disabled(control: NodeRef<'_, Node>, el: &Element, form_id: NodeId) -> bool {
+fn is_control_disabled(control: NodeRef<'_>, el: &Element, form_id: NodeId) -> bool {
     if el.attr("disabled").is_some() {
         return true;
     }
@@ -395,7 +393,7 @@ fn is_control_disabled(control: NodeRef<'_, Node>, el: &Element, form_id: NodeId
         })
 }
 
-fn is_option_disabled(option: NodeRef<'_, Node>, el: &Element, select_id: NodeId) -> bool {
+fn is_option_disabled(option: NodeRef<'_>, el: &Element, select_id: NodeId) -> bool {
     if el.attr("disabled").is_some() || is_hidden_or_inert_within(option, select_id) {
         return true;
     }
@@ -410,7 +408,7 @@ fn is_option_disabled(option: NodeRef<'_, Node>, el: &Element, select_id: NodeId
         })
 }
 
-fn is_hidden_or_inert_within(node: NodeRef<'_, Node>, ancestor_stop_id: NodeId) -> bool {
+fn is_hidden_or_inert_within(node: NodeRef<'_>, ancestor_stop_id: NodeId) -> bool {
     std::iter::once(node)
         .chain(
             node.ancestors()
@@ -459,7 +457,7 @@ fn push_unique_string(vec: &mut Vec<String>, val: String) {
 }
 
 fn synthesize_form_schema(
-    form_node: NodeRef<'_, Node>,
+    form_node: NodeRef<'_>,
     label_map: &HashMap<&str, String>,
 ) -> serde_json::Value {
     let form_id = form_node.id();

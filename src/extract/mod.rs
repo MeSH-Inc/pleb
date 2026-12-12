@@ -5,6 +5,7 @@ pub mod dom;
 pub mod feed;
 pub mod focus;
 mod html_markdown;
+pub mod html_tree;
 pub mod markdown;
 pub mod native_markdown;
 mod openapi;
@@ -781,7 +782,7 @@ fn extract_document_parsed_inner(
 }
 
 fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocument> {
-    let doc = scraper::Html::parse_document(body);
+    let doc = html_tree::Html::parse_document(body);
     let root = doc.tree.get(dom::body_or_root_id(&doc))?;
     let svg = root.children().find(|child| child.value().is_element())?;
     let el = svg.value().as_element()?;

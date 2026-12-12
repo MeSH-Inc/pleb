@@ -202,12 +202,14 @@ fn strip_json_ld(md: &str) -> Cow<'_, str> {
             let Some(end) = opening.bytes().take(2048).position(|b| b == b'>') else {
                 continue;
             };
-            let fragment = scraper::Html::parse_fragment(&opening[..=end]);
+            let fragment = super::html_tree::Html::parse_fragment(&opening[..=end]);
             if !fragment.root_element().child_elements().any(|e| {
-                e.value().name() == "script"
-                    && e.value()
-                        .attr("type")
-                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
+                e.value().as_element().is_some_and(|el| {
+                    el.name() == "script"
+                        && el
+                            .attr("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"))
+                })
             }) {
                 continue;
             }

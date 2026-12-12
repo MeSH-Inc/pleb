@@ -1,10 +1,10 @@
-use ego_tree::{NodeId, NodeRef};
-use scraper::{Html, Node, Selector};
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 use url::Url;
 
 use crate::contains_ascii_ci;
+
+use super::html_tree::{has_ancestor_tag, Element, Html, Node, NodeId, NodeRef, Text};
 
 use super::resources::{
     index_resources_in_subtree, is_prunable_avatar_or_camo_badge_src, ResourceDescriptor,
@@ -85,26 +85,10 @@ const CODE_GUTTER_CLASSES: &[&str] = &[
     "rouge-table",
 ];
 
-static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("head title").unwrap());
-static META_CONTENT_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("meta[content]").unwrap());
-static SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("script").unwrap());
-static BASE_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("base[href]").unwrap());
-static META_REFRESH_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("meta[http-equiv][content]").unwrap());
-static HEAD_LINK_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("head link[rel][href]").unwrap());
-static BODY_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
-static ARTICLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article").unwrap());
-static MAIN_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("main, [role=\"main\"]").unwrap());
-static BLOCK_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("section, div").unwrap());
-static A_HREF_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
-pub(crate) static WEBMCP_FORM_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("form[toolname][tooldescription]").unwrap());
-static FORM_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("form").unwrap());
-static HIDDEN_INPUT_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("input[type=\"hidden\"][name]").unwrap());
+#[inline]
+fn is_main_landmark(el: &Element) -> bool {
+    el.name() == "main" || el.attr("role") == Some("main")
+}
 
 /// Unified structural visibility classification shared across pruning, disclosure rescue,
 /// UI-gate indexing, and WebMCP discovery.
@@ -140,7 +124,7 @@ pub struct DocumentMetadata {
     pub is_paid_content: bool,
 }
 
-/// HTML document parsed once via `scraper` (`atomic` tendrils) for metrics,
+/// HTML document parsed once via `html5ever` into a compact arena for metrics,
 /// link discovery, and pruned extraction.
 pub struct ParsedHtml {
     doc: Html,
@@ -166,9 +150,11 @@ pub enum LinkPriority {
     Chrome,
 }
 
-fn link_priority(element: scraper::ElementRef<'_>) -> LinkPriority {
-    for ancestor in element.ancestors().filter_map(scraper::ElementRef::wrap) {
-        let tag = ancestor.value();
+fn link_priority(element: NodeRef<'_>) -> LinkPriority {
+    for ancestor in element.ancestors() {
+        let Some(tag) = ancestor.value().as_element() else {
+            continue;
+        };
         if matches!(tag.name(), "nav" | "header" | "footer") {
             return LinkPriority::Chrome;
         }
@@ -218,8 +204,11 @@ impl ParsedHtml {
     }
 
     pub fn title(&self) -> Option<String> {
-        let title_el = self.doc.select(&TITLE_SEL).next()?;
-        collapsed_node_text(*title_el)
+        let (title_el, _) = self
+            .doc
+            .elements()
+            .find(|&(node, el)| el.name() == "title" && has_ancestor_tag(node, "head"))?;
+        collapsed_node_text(title_el)
     }
 
     /// Extract document provenance (`author`, normalized `published_date`) and structured
@@ -230,8 +219,10 @@ impl ParsedHtml {
         let mut meta_date_primary: Option<String> = None;
         let mut meta_date_secondary: Option<String> = None;
 
-        for el in self.doc.select(&META_CONTENT_SEL) {
-            let val = el.value();
+        for (_, val) in self.doc.elements() {
+            if val.name() != "meta" {
+                continue;
+            }
             let Some(raw_content) = val.attr("content").map(str::trim).filter(|s| !s.is_empty())
             else {
                 continue;
@@ -297,8 +288,11 @@ impl ParsedHtml {
         let mut is_paid_content = false;
 
         let mut scanned_scripts = 0usize;
-        for script in self.doc.select(&SCRIPT_SEL) {
-            let is_ld = script.value().attr("type").is_some_and(|ty| {
+        for (script, script_el) in self.doc.elements() {
+            if script_el.name() != "script" {
+                continue;
+            }
+            let is_ld = script_el.attr("type").is_some_and(|ty| {
                 let t = ty.trim();
                 t.eq_ignore_ascii_case("application/ld+json")
                     || strip_prefix_ci(t, "application/ld+json;").is_some()
@@ -362,9 +356,8 @@ impl ParsedHtml {
 
     pub fn base_href(&self) -> Option<String> {
         self.doc
-            .select(&BASE_HREF_SEL)
-            .next()
-            .and_then(|el| el.value().attr("href"))
+            .elements()
+            .find_map(|(_, el)| (el.name() == "base").then(|| el.attr("href")).flatten())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -376,23 +369,21 @@ impl ParsedHtml {
 
     pub(crate) fn markdown_advertisement(&self, page_url: &Url, allow_self: bool) -> Option<Url> {
         let base = self.effective_base_url(page_url);
-        for el in self.doc.select(&HEAD_LINK_SEL) {
-            let Some(rel) = el.value().attr("rel") else {
+        for (node, el) in self.doc.elements() {
+            if el.name() != "link" || !has_ancestor_tag(node, "head") {
+                continue;
+            }
+            let Some(rel) = el.attr("rel") else {
                 continue;
             };
             if !rel
                 .split_whitespace()
                 .any(|tok| tok.eq_ignore_ascii_case("alternate"))
-                || !crate::policy::is_markdown_content_type(el.value().attr("type"))
+                || !crate::policy::is_markdown_content_type(el.attr("type"))
             {
                 continue;
             }
-            let Some(href) = el
-                .value()
-                .attr("href")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
             let Ok(mut resolved) = base.join(href) else {
@@ -424,14 +415,17 @@ impl ParsedHtml {
             return None;
         }
         let base = self.effective_base_url(page_url);
-        for el in self.doc.select(&META_REFRESH_SEL) {
-            let Some(equiv) = el.value().attr("http-equiv") else {
+        for (_, el) in self.doc.elements() {
+            if el.name() != "meta" {
+                continue;
+            }
+            let Some(equiv) = el.attr("http-equiv") else {
                 continue;
             };
             if !equiv.trim().eq_ignore_ascii_case("refresh") {
                 continue;
             }
-            let Some(content) = el.value().attr("content") else {
+            let Some(content) = el.attr("content") else {
                 continue;
             };
             let Some(raw_target) = parse_meta_refresh_target(content) else {
@@ -501,11 +495,17 @@ impl ParsedHtml {
     pub(crate) fn visible_main_text(&self) -> Option<String> {
         let landmark = self
             .doc
-            .select(&MAIN_SEL)
-            .chain(self.doc.select(&ARTICLE_SEL))
-            .find(|node| !is_hidden_or_inert(**node))?;
+            .elements()
+            .filter(|&(_, el)| is_main_landmark(el))
+            .chain(
+                self.doc
+                    .elements()
+                    .filter(|&(_, el)| el.name() == "article"),
+            )
+            .find(|&(node, _)| !is_hidden_or_inert(node))?
+            .0;
         let mut text = String::new();
-        walk_bounded_visible_text(*landmark, 4096, &mut text, |el| {
+        walk_bounded_visible_text(landmark, 4096, &mut text, |el| {
             matches!(el.name(), "nav" | "footer" | "aside" | "form" | "button")
                 || matches!(el.attr("role"), Some("navigation" | "search" | "banner"))
         });
@@ -529,9 +529,12 @@ impl ParsedHtml {
             "challenge_solution",
             "challenge_token",
         ];
-        for form in self.doc.select(&FORM_SEL) {
-            let form_hidden = form.value().attr("hidden").is_some()
-                || form.value().attr("style").is_some_and(|style| {
+        for (form, form_el) in self.doc.elements() {
+            if form_el.name() != "form" {
+                continue;
+            }
+            let form_hidden = form_el.attr("hidden").is_some()
+                || form_el.attr("style").is_some_and(|style| {
                     style.split(';').any(|decl| {
                         decl.split_once(':').is_some_and(|(prop, val)| {
                             prop.trim().eq_ignore_ascii_case("display")
@@ -544,8 +547,15 @@ impl ParsedHtml {
                 });
             let mut hidden_input_count = 0usize;
             let mut has_solution_input = false;
-            for input in form.select(&HIDDEN_INPUT_SEL) {
-                let Some(name) = input.value().attr("name").map(str::trim) else {
+            for (_, input_el) in form.elements() {
+                if input_el.name() != "input"
+                    || !input_el
+                        .attr("type")
+                        .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"))
+                {
+                    continue;
+                }
+                let Some(name) = input_el.attr("name").map(str::trim) else {
                     continue;
                 };
                 if name.is_empty() {
@@ -613,8 +623,11 @@ impl ParsedHtml {
         let mut links: Vec<(Url, Option<String>, LinkPriority)> = Vec::new();
         let mut seen = HashMap::<String, usize>::new();
 
-        for element in self.doc.select(&A_HREF_SEL) {
-            let Some(href) = element.value().attr("href") else {
+        for (element, el) in self.doc.elements() {
+            if el.name() != "a" {
+                continue;
+            }
+            let Some(href) = el.attr("href") else {
                 continue;
             };
             let trimmed = href.trim();
@@ -635,15 +648,10 @@ impl ParsedHtml {
                         let raw_label = element.text().collect::<String>();
                         let label = super::normalize_navigation_title(&raw_label)
                             .or_else(|| {
-                                element
-                                    .value()
-                                    .attr("title")
-                                    .and_then(super::normalize_navigation_title)
+                                el.attr("title").and_then(super::normalize_navigation_title)
                             })
                             .or_else(|| {
-                                element
-                                    .value()
-                                    .attr("aria-label")
+                                el.attr("aria-label")
                                     .and_then(super::normalize_navigation_title)
                             });
                         links.push((resolved, label, priority));
@@ -711,12 +719,7 @@ impl ParsedHtml {
         reveal: RevealPolicy,
         format: OutputFormat,
         resources_base: Option<&Url>,
-        render: impl FnOnce(
-            NodeRef<'_, Node>,
-            &HashMap<NodeId, RescuedPanelMeta>,
-            &RenderHints,
-            &mut String,
-        ),
+        render: impl FnOnce(NodeRef<'_>, &HashMap<NodeId, RescuedPanelMeta>, &RenderHints, &mut String),
     ) -> (String, Vec<ResourceDescriptor>, Vec<UiGateDescriptor>) {
         let (plan, root_id, hints, surviving_rescued) =
             Self::prune_with_gates(&mut self.doc, mode, reveal, format);
@@ -974,7 +977,10 @@ fn is_ancestor_or_eq(doc: &Html, maybe_ancestor: NodeId, node_id: NodeId) -> boo
 /// streamed content hidden in `<div hidden id="S:...">` templates lands in its real document slot.
 fn resolve_react_streaming_ssr(doc: &mut Html) {
     let mut ops = Vec::new();
-    for script in doc.select(&SCRIPT_SEL) {
+    for (script, el) in doc.elements() {
+        if el.name() != "script" {
+            continue;
+        }
         if ops.len() >= MAX_REACT_STREAM_OPS {
             break;
         }
@@ -1092,7 +1098,7 @@ fn resolve_react_streaming_ssr(doc: &mut Html) {
     }
 }
 
-fn is_spa_root(el: &scraper::node::Element) -> bool {
+fn is_spa_root(el: &Element) -> bool {
     if el.name() == "app-root"
         || el.attr("data-reactroot").is_some()
         || el.attr("data-sveltekit-preload-data").is_some()
@@ -1102,7 +1108,7 @@ fn is_spa_root(el: &scraper::node::Element) -> bool {
     matches!(el.attr("id"), Some("root" | "app" | "__next" | "__nuxt"))
 }
 
-pub(crate) fn is_landmark_element(el: &scraper::node::Element) -> bool {
+pub(crate) fn is_landmark_element(el: &Element) -> bool {
     matches!(el.name(), "main" | "article")
         || el
             .attr("role")
@@ -1118,13 +1124,12 @@ pub(crate) fn is_heading_tag(tag: &str) -> bool {
 }
 
 pub(crate) fn body_or_root_id(doc: &Html) -> NodeId {
-    doc.select(&BODY_SEL)
-        .next()
-        .map(|el| el.id())
+    doc.elements()
+        .find_map(|(node, el)| (el.name() == "body").then_some(node.id()))
         .unwrap_or_else(|| doc.root_element().id())
 }
 
-pub(crate) fn is_math_container(el: &scraper::node::Element) -> bool {
+pub(crate) fn is_math_container(el: &Element) -> bool {
     el.name() == "math"
         || el.attr("class").is_some_and(|c| {
             c.split_whitespace()
@@ -1132,13 +1137,14 @@ pub(crate) fn is_math_container(el: &scraper::node::Element) -> bool {
         })
 }
 
-pub(crate) fn has_h1_descendant(node: NodeRef<'_, Node>) -> bool {
+pub(crate) fn has_h1_descendant(node: NodeRef<'_>) -> bool {
     node.descendants()
         .any(|d| matches!(d.value(), Node::Element(e) if e.name() == "h1"))
 }
 
 pub(crate) fn doc_has_content_landmark(doc: &Html) -> bool {
-    doc.select(&MAIN_SEL).next().is_some() || doc.select(&ARTICLE_SEL).next().is_some()
+    doc.elements()
+        .any(|(_, el)| is_main_landmark(el) || el.name() == "article")
 }
 
 fn collect_doc_metrics(
@@ -1153,7 +1159,7 @@ fn collect_doc_metrics(
     (map, visits)
 }
 
-pub(crate) fn is_protected_container(el: &scraper::node::Element) -> bool {
+pub(crate) fn is_protected_container(el: &Element) -> bool {
     is_landmark_element(el) || el.name() == "table"
 }
 
@@ -1180,7 +1186,7 @@ impl NodeMetrics {
 }
 
 fn walk_node_metrics(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     in_link: bool,
     in_code: bool,
     in_hidden: bool,
@@ -1190,7 +1196,7 @@ fn walk_node_metrics(
 ) -> NodeMetrics {
     enum Step<'a> {
         Enter {
-            node: NodeRef<'a, Node>,
+            node: NodeRef<'a>,
             in_link: bool,
             in_code: bool,
             in_hidden: bool,
@@ -1342,7 +1348,7 @@ struct PruneAncestors {
     in_form: bool,
 }
 
-fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a, Node>) -> HashSet<&'a str> {
+fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
     let mut doc_has_landmark = false;
     let mut candidates: Vec<(&'a str, bool)> = Vec::new();
     let mut stack = vec![(root, false)];
@@ -1379,7 +1385,7 @@ fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a, Node>) -> HashSet<&'a str> 
     collapsed_ids
 }
 
-fn is_aria_boilerplate_element(el: &scraper::node::Element, tag: &str) -> bool {
+fn is_aria_boilerplate_element(el: &Element, tag: &str) -> bool {
     matches!(
         el.attr("role"),
         Some(
@@ -1397,7 +1403,7 @@ fn is_aria_boilerplate_element(el: &scraper::node::Element, tag: &str) -> bool {
         || (tag == "dialog" && el.attr("open").is_none())
 }
 
-fn is_prunable_img(el: &scraper::node::Element, in_button: bool, in_figure: bool) -> bool {
+fn is_prunable_img(el: &Element, in_button: bool, in_figure: bool) -> bool {
     let has_max_dim = |limit: u32| {
         ["width", "height"].iter().any(|a| {
             el.attr(a)
@@ -1436,10 +1442,7 @@ fn is_prunable_img(el: &scraper::node::Element, in_button: bool, in_figure: bool
                 .is_some_and(|a| ends_with_ascii_ci(a.trim(), " avatar")))
 }
 
-fn is_chrome_header(
-    node: NodeRef<'_, Node>,
-    landmarks: &mut HashMap<NodeId, Option<bool>>,
-) -> bool {
+fn is_chrome_header(node: NodeRef<'_>, landmarks: &mut HashMap<NodeId, Option<bool>>) -> bool {
     // A hero can contain navigation alongside the article's only headline and byline.
     let Some(parent) = node.parent() else {
         return false;
@@ -1478,7 +1481,7 @@ fn is_chrome_header(
     links >= 3 && prose < 120
 }
 
-fn is_control_form(node: NodeRef<'_, Node>, in_landmark: bool) -> bool {
+fn is_control_form(node: NodeRef<'_>, in_landmark: bool) -> bool {
     if node
         .descendants()
         .any(|n| n.value().as_element().is_some_and(is_landmark_element))
@@ -1517,14 +1520,14 @@ fn is_control_form(node: NodeRef<'_, Node>, in_landmark: bool) -> bool {
     search_or_picker || !in_landmark || !article_control
 }
 
-pub(super) fn grid_column(el: &scraper::node::Element) -> Option<&str> {
+pub(super) fn grid_column(el: &Element) -> Option<&str> {
     ["data-column", "data-plan", "aria-colindex"]
         .into_iter()
         .find_map(|key| el.attr(key))
         .map(str::trim)
 }
 
-pub(super) fn is_table_cell(el: &scraper::node::Element) -> bool {
+pub(super) fn is_table_cell(el: &Element) -> bool {
     matches!(el.name(), "th" | "td")
         || (el.attr("data-grid-cell").is_some() && grid_column(el).is_some())
         || matches!(
@@ -1540,7 +1543,7 @@ pub(super) struct RenderHints {
     empty_cells: HashSet<NodeId>,
 }
 
-fn orphan_navigation(node: NodeRef<'_, Node>) -> bool {
+fn orphan_navigation(node: NodeRef<'_>) -> bool {
     let mut stack: Vec<_> = node.children().collect();
     while let Some(child) = stack.pop() {
         match child.value() {
@@ -1561,7 +1564,7 @@ fn orphan_navigation(node: NodeRef<'_, Node>) -> bool {
     true
 }
 
-pub(super) fn separate_action_links(node: NodeRef<'_, Node>) -> bool {
+pub(super) fn separate_action_links(node: NodeRef<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
@@ -1584,7 +1587,7 @@ pub(super) fn separate_action_links(node: NodeRef<'_, Node>) -> bool {
         })
 }
 
-fn in_action_bar(node: NodeRef<'_, Node>) -> bool {
+fn in_action_bar(node: NodeRef<'_>) -> bool {
     node.ancestors()
         .filter_map(|n| n.value().as_element())
         .take_while(|el| el.name() != "table")
@@ -1603,7 +1606,7 @@ fn in_action_bar(node: NodeRef<'_, Node>) -> bool {
         })
 }
 
-fn is_layout_action(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+fn is_layout_action(node: NodeRef<'_>, el: &Element) -> bool {
     let Some((path, _)) = el.attr("href").and_then(|h| h.split_once('?')) else {
         return false;
     };
@@ -1630,7 +1633,7 @@ fn is_layout_action(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> boo
     })
 }
 
-fn source_gutter(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+fn source_gutter(node: NodeRef<'_>, el: &Element) -> bool {
     if !matches!(el.name(), "div" | "pre" | "td" | "span") {
         return false;
     }
@@ -1687,7 +1690,7 @@ fn source_gutter(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
 
 // Move labels before rendering, so code fences and nested panels follow the
 // ordinary renderer. Incomplete or ambiguous tab sets retain their source order.
-fn tab_pairs(set: NodeRef<'_, Node>) -> Vec<(NodeId, NodeId)> {
+fn tab_pairs(set: NodeRef<'_>) -> Vec<(NodeId, NodeId)> {
     let mut radios = Vec::new();
     let mut ids = HashSet::new();
     let mut labels = HashMap::new();
@@ -1739,12 +1742,12 @@ fn tab_pairs(set: NodeRef<'_, Node>) -> Vec<(NodeId, NodeId)> {
         .unwrap_or_default()
 }
 
-fn counter_pair(node: NodeRef<'_, Node>) -> Option<NodeId> {
-    let significant = |n: &NodeRef<'_, Node>| {
+fn counter_pair(node: NodeRef<'_>) -> Option<NodeId> {
+    let significant = |n: &NodeRef<'_>| {
         !matches!(n.value(), Node::Comment(_))
             && !matches!(n.value(),Node::Text(t) if t.trim().is_empty())
     };
-    let digits = |root: NodeRef<'_, Node>| {
+    let digits = |root: NodeRef<'_>| {
         let mut value = String::new();
         for (i, n) in root.descendants().enumerate() {
             if i >= 128 {
@@ -1791,7 +1794,7 @@ fn counter_pair(node: NodeRef<'_, Node>) -> Option<NodeId> {
     .map(|n| n.id())
 }
 
-fn editorial_widget(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+fn editorial_widget(node: NodeRef<'_>, el: &Element) -> bool {
     if !matches!(el.name(), "div" | "section" | "ul" | "form" | "aside") {
         return false;
     }
@@ -1845,7 +1848,7 @@ fn editorial_widget(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> boo
             || (social && (links >= 2 || control)))
 }
 
-fn navigation_table(node: NodeRef<'_, Node>) -> bool {
+fn navigation_table(node: NodeRef<'_>) -> bool {
     let top = node.prev_siblings().all(|n| !n.value().is_element())
         && node
             .parent()
@@ -2191,7 +2194,7 @@ fn prune_dom(
 
     for (label, panel) in tabs {
         if let Some(mut panel) = doc.tree.get_mut(panel) {
-            panel.prepend(Node::Text(scraper::node::Text { text: " ".into() }));
+            panel.prepend(Node::Text(Text { text: " ".into() }));
             panel.prepend_id(label);
         }
     }
@@ -2241,7 +2244,7 @@ fn detach_nodes(doc: &mut Html, ids: Vec<NodeId>) {
 }
 
 fn collect_link_density_prune_ids(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
@@ -2349,7 +2352,7 @@ const RECIRCULATION_ATTR_PATTERNS: &[&str] = &[
     "article-recommendations",
 ];
 
-fn is_ad_wrapper_element(el: &scraper::node::Element) -> bool {
+fn is_ad_wrapper_element(el: &Element) -> bool {
     const AD_DATA_ATTRS: &[&str] = &[
         "data-ad-wrapper",
         "data-ad-slot",
@@ -2398,7 +2401,7 @@ fn decode_cf_email_hex(raw_hex: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-pub(super) fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDecoded> {
+pub(super) fn extract_cf_email(el: &Element) -> Option<CfEmailDecoded> {
     let raw_hex = if let Some(cf) = el.attr("data-cfemail") {
         cf
     } else if el.name() == "a" {
@@ -2418,7 +2421,7 @@ pub(super) fn extract_cf_email(el: &scraper::node::Element) -> Option<CfEmailDec
     }
 }
 
-pub(super) fn is_cf_email_placeholder(node: NodeRef<'_, Node>) -> bool {
+pub(super) fn is_cf_email_placeholder(node: NodeRef<'_>) -> bool {
     let Some(text) = collapsed_node_text(node) else {
         return true;
     };
@@ -2451,7 +2454,7 @@ fn is_recirculation_heading_text(raw: &str) -> bool {
     ) || (lower.starts_with("more from ") && lower.len() <= 40)
 }
 
-fn leading_recirculation_heading(node: NodeRef<'_, Node>) -> bool {
+fn leading_recirculation_heading(node: NodeRef<'_>) -> bool {
     for desc in node.descendants().skip(1) {
         match desc.value() {
             Node::Text(t) => {
@@ -2472,7 +2475,7 @@ fn leading_recirculation_heading(node: NodeRef<'_, Node>) -> bool {
     false
 }
 
-fn count_recirculation_cards(node: NodeRef<'_, Node>) -> (usize, usize) {
+fn count_recirculation_cards(node: NodeRef<'_>) -> (usize, usize) {
     let mut article_cards = 0usize;
     let mut linked_headings = 0usize;
     for desc in node.descendants().skip(1) {
@@ -2493,7 +2496,7 @@ fn count_recirculation_cards(node: NodeRef<'_, Node>) -> (usize, usize) {
 }
 
 fn collect_article_recirculation_prune_ids(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     metrics: &HashMap<NodeId, NodeMetrics>,
     out: &mut Vec<NodeId>,
 ) {
@@ -2534,11 +2537,11 @@ fn collect_article_recirculation_prune_ids(
     }
 }
 
-pub(crate) fn classify_element_visibility(el: &scraper::node::Element) -> ElementVisibility {
+pub(crate) fn classify_element_visibility(el: &Element) -> ElementVisibility {
     element_visibility(el, false)
 }
 
-fn element_visibility(el: &scraper::node::Element, inherit_font: bool) -> ElementVisibility {
+fn element_visibility(el: &Element, inherit_font: bool) -> ElementVisibility {
     if is_inert_tag(el.name()) || (el.name() == "dialog" && el.attr("open").is_none()) {
         return ElementVisibility::HardExcluded;
     }
@@ -2567,11 +2570,11 @@ fn element_visibility(el: &scraper::node::Element, inherit_font: bool) -> Elemen
     ElementVisibility::Visible
 }
 
-pub(crate) fn is_element_hidden_or_inert(el: &scraper::node::Element) -> bool {
+pub(crate) fn is_element_hidden_or_inert(el: &Element) -> bool {
     classify_element_visibility(el) != ElementVisibility::Visible
 }
 
-pub(crate) fn is_hidden_or_inert(node: NodeRef<'_, Node>) -> bool {
+pub(crate) fn is_hidden_or_inert(node: NodeRef<'_>) -> bool {
     std::iter::once(node)
         .chain(node.ancestors())
         .any(|n| matches!(n.value(), Node::Element(el) if is_element_hidden_or_inert(el)))
@@ -2673,10 +2676,7 @@ fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
 
 /// Extract sanitized visible text within `node` up to `max_bytes`, skipping all non-visible
 /// subtrees and halting traversal as soon as `max_bytes` is reached.
-pub(crate) fn extract_bounded_visible_text(
-    node: NodeRef<'_, Node>,
-    max_bytes: usize,
-) -> Option<String> {
+pub(crate) fn extract_bounded_visible_text(node: NodeRef<'_>, max_bytes: usize) -> Option<String> {
     let mut out = String::with_capacity(max_bytes.min(128));
     walk_bounded_visible_text(node, max_bytes, &mut out, |_| false);
     let trimmed = out.trim();
@@ -2684,10 +2684,10 @@ pub(crate) fn extract_bounded_visible_text(
 }
 
 fn walk_bounded_visible_text(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     max_bytes: usize,
     out: &mut String,
-    skip: impl Fn(&scraper::node::Element) -> bool,
+    skip: impl Fn(&Element) -> bool,
 ) {
     let mut pending_space = false;
     let mut stack = vec![root];
@@ -2746,17 +2746,17 @@ pub(crate) fn collapse_non_empty(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn node_raw_text(node: NodeRef<'_, Node>) -> String {
+fn node_raw_text(node: NodeRef<'_>) -> String {
     let mut raw = String::new();
     collect_raw_text(node, &mut raw);
     raw
 }
 
-pub(crate) fn collapsed_node_text(node: NodeRef<'_, Node>) -> Option<String> {
+pub(crate) fn collapsed_node_text(node: NodeRef<'_>) -> Option<String> {
     collapse_non_empty(&node_raw_text(node))
 }
 
-fn is_skip_text(node: NodeRef<'_, Node>) -> bool {
+fn is_skip_text(node: NodeRef<'_>) -> bool {
     collapsed_node_text(node)
         .is_some_and(|t| t.len() <= 48 && t.to_ascii_lowercase().starts_with("skip to "))
 }
@@ -2780,7 +2780,7 @@ fn is_copy_page_action_label(label: &str) -> bool {
     )
 }
 
-fn is_copy_page_action_button(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+fn is_copy_page_action_button(node: NodeRef<'_>, el: &Element) -> bool {
     if el
         .attr("type")
         .is_some_and(|t| t.eq_ignore_ascii_case("submit"))
@@ -2795,7 +2795,7 @@ fn is_copy_page_action_button(node: NodeRef<'_, Node>, el: &scraper::node::Eleme
 
     let mut parts: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
-    let mut stack: Vec<NodeRef<'_, Node>> = node.children().rev().collect();
+    let mut stack: Vec<NodeRef<'_>> = node.children().rev().collect();
     while let Some(cur) = stack.pop() {
         match cur.value() {
             Node::Text(t) => {
@@ -2844,7 +2844,7 @@ fn is_copy_page_action_button(node: NodeRef<'_, Node>, el: &scraper::node::Eleme
     saw_specific
 }
 
-fn is_skip_fragment_link(node: NodeRef<'_, Node>) -> bool {
+fn is_skip_fragment_link(node: NodeRef<'_>) -> bool {
     let Node::Element(el) = node.value() else {
         return false;
     };
@@ -2853,7 +2853,7 @@ fn is_skip_fragment_link(node: NodeRef<'_, Node>) -> bool {
         && is_skip_text(node)
 }
 
-fn container_only_skip_links(node: NodeRef<'_, Node>) -> bool {
+fn container_only_skip_links(node: NodeRef<'_>) -> bool {
     let mut saw_skip = false;
     for desc in node.descendants() {
         match desc.value() {
@@ -2878,7 +2878,7 @@ fn container_only_skip_links(node: NodeRef<'_, Node>) -> bool {
     saw_skip
 }
 
-fn standalone_skip_link_detach_target(anchor: NodeRef<'_, Node>) -> Option<NodeId> {
+fn standalone_skip_link_detach_target(anchor: NodeRef<'_>) -> Option<NodeId> {
     if !is_skip_fragment_link(anchor) {
         return None;
     }
@@ -2924,7 +2924,7 @@ fn standalone_skip_link_detach_target(anchor: NodeRef<'_, Node>) -> Option<NodeI
     Some(anchor.id())
 }
 
-fn is_heading_permalink_anchor(node: NodeRef<'_, Node>) -> bool {
+fn is_heading_permalink_anchor(node: NodeRef<'_>) -> bool {
     let Node::Element(el) = node.value() else {
         return false;
     };
@@ -2971,7 +2971,7 @@ fn is_heading_permalink_anchor(node: NodeRef<'_, Node>) -> bool {
     (has_permalink_class || inside_heading) && matches!(cleaned.as_str(), "" | "#" | "§")
 }
 
-pub(crate) fn contains_heading_or_landmark(node: NodeRef<'_, Node>) -> bool {
+pub(crate) fn contains_heading_or_landmark(node: NodeRef<'_>) -> bool {
     node.descendants().any(
         |d| matches!(d.value(), Node::Element(e) if e.name() == "h1" || is_landmark_element(e)),
     )
@@ -3067,8 +3067,9 @@ pub(crate) fn select_root_id(
     };
 
     let articles: Vec<(NodeId, usize)> = doc
-        .select(&ARTICLE_SEL)
-        .map(|el| (el.id(), node_text_len(el.id())))
+        .elements()
+        .filter(|&(_, el)| el.name() == "article")
+        .map(|(node, _)| (node.id(), node_text_len(node.id())))
         .filter(|(_, len)| *len >= 100)
         .collect();
 
@@ -3084,16 +3085,19 @@ pub(crate) fn select_root_id(
         }
     }
 
-    if let Some(main_el) = doc
-        .select(&MAIN_SEL)
-        .find(|el| node_text_len(el.id()) >= 100)
+    if let Some((main_node, _)) = doc
+        .elements()
+        .find(|&(node, el)| is_main_landmark(el) && node_text_len(node.id()) >= 100)
     {
-        return main_el.id();
+        return main_node.id();
     }
 
     let mut best: Option<(NodeId, usize)> = None;
-    for el in doc.select(&BLOCK_SEL) {
-        let Some(m) = metrics.get(&el.id()) else {
+    for (node, el) in doc.elements() {
+        if !matches!(el.name(), "section" | "div") {
+            continue;
+        }
+        let Some(m) = metrics.get(&node.id()) else {
             continue;
         };
         let text_len = m.prose_bytes + m.code_bytes;
@@ -3102,7 +3106,7 @@ pub(crate) fn select_root_id(
         }
         let score = text_len.saturating_sub(m.link_text_bytes);
         if score >= 150 && best.is_none_or(|(_, b)| score > b) {
-            best = Some((el.id(), score));
+            best = Some((node.id(), score));
         }
     }
     if let Some((id, _)) = best {
@@ -3113,9 +3117,9 @@ pub(crate) fn select_root_id(
 }
 
 fn summary_heading_reordered_children<'a>(
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     tag: &str,
-) -> Option<Vec<NodeRef<'a, Node>>> {
+) -> Option<Vec<NodeRef<'a>>> {
     let in_summary_header = tag == "summary"
         || (matches!(tag, "section" | "div" | "header")
             && node
@@ -3176,9 +3180,9 @@ fn summary_heading_reordered_children<'a>(
 }
 
 pub(super) fn for_each_ordered_child<'a>(
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     tag: &str,
-    mut f: impl FnMut(NodeRef<'a, Node>),
+    mut f: impl FnMut(NodeRef<'a>),
 ) {
     if let Some(ordered) = summary_heading_reordered_children(node, tag) {
         for child in ordered {
@@ -3192,9 +3196,9 @@ pub(super) fn for_each_ordered_child<'a>(
 }
 
 pub(super) fn for_each_ordered_child_rev<'a>(
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     tag: &str,
-    mut f: impl FnMut(NodeRef<'a, Node>),
+    mut f: impl FnMut(NodeRef<'a>),
 ) {
     if let Some(ordered) = summary_heading_reordered_children(node, tag) {
         for child in ordered.into_iter().rev() {
@@ -3207,10 +3211,7 @@ pub(super) fn for_each_ordered_child_rev<'a>(
     }
 }
 
-pub(super) fn should_emit_rescued_heading(
-    node: NodeRef<'_, Node>,
-    meta: &RescuedPanelMeta,
-) -> bool {
+pub(super) fn should_emit_rescued_heading(node: NodeRef<'_>, meta: &RescuedPanelMeta) -> bool {
     if meta.was_hidden {
         return true;
     }
@@ -3232,12 +3233,9 @@ pub(super) fn should_emit_rescued_heading(
 const MAX_HTML_SERIALIZE_DEPTH: usize = 96;
 
 /// Minimal iterative HTML serializer for browser-revealed panel fragments after `prune_dom`.
-fn serialize_sanitized_html_fragment(root: NodeRef<'_, Node>, out: &mut String) {
+fn serialize_sanitized_html_fragment(root: NodeRef<'_>, out: &mut String) {
     enum Step<'a> {
-        Enter {
-            node: NodeRef<'a, Node>,
-            depth: usize,
-        },
+        Enter { node: NodeRef<'a>, depth: usize },
         Close(&'a str),
     }
 
@@ -3357,7 +3355,7 @@ fn valid_img_url(raw: &str) -> Option<String> {
     (!trimmed.is_empty() && !is_data_uri(trimmed)).then(|| trimmed.to_string())
 }
 
-pub(crate) fn resolve_img_src(el: &scraper::node::Element) -> Option<String> {
+pub(crate) fn resolve_img_src(el: &Element) -> Option<String> {
     ["data-src", "data-lazy-src", "data-original"]
         .into_iter()
         .find_map(|attr| el.attr(attr).and_then(valid_img_url))
@@ -3370,7 +3368,7 @@ pub(crate) fn resolve_img_src(el: &scraper::node::Element) -> Option<String> {
 }
 
 pub(crate) fn resolve_picture_image(
-    picture: NodeRef<'_, Node>,
+    picture: NodeRef<'_>,
 ) -> Option<(String, Option<String>, Option<String>)> {
     let mut best_source: Option<String> = None;
     let mut img_src: Option<String> = None;
@@ -3476,7 +3474,7 @@ fn parse_srcset_descriptor(desc: &str) -> Option<f64> {
     None
 }
 
-pub(super) fn find_tex_annotation(node: NodeRef<'_, Node>) -> Option<String> {
+pub(super) fn find_tex_annotation(node: NodeRef<'_>) -> Option<String> {
     for desc in node.descendants() {
         if let Node::Element(el) = desc.value() {
             if el.name() == "annotation"
@@ -3495,7 +3493,7 @@ pub(super) fn find_tex_annotation(node: NodeRef<'_, Node>) -> Option<String> {
     None
 }
 
-pub(super) fn is_display_math(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> bool {
+pub(super) fn is_display_math(node: NodeRef<'_>, el: &Element) -> bool {
     if el
         .attr("display")
         .is_some_and(|d| d.eq_ignore_ascii_case("block"))
@@ -3545,14 +3543,14 @@ pub(crate) fn parse_html_dimension(raw: &str) -> Option<u32> {
     Some(val.round() as u32)
 }
 
-pub(super) fn is_svg_chrome_ancestor(el: &scraper::node::Element) -> bool {
+pub(super) fn is_svg_chrome_ancestor(el: &Element) -> bool {
     matches!(el.name(), "a" | "button" | "nav" | "header" | "footer")
         || el
             .attr("role")
             .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
 }
 
-pub(super) fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
+pub(super) fn is_css_breadcrumb_container(el: &Element) -> bool {
     el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
             tok.eq_ignore_ascii_case("breadcrumb") || tok.eq_ignore_ascii_case("breadcrumbs")
@@ -3562,7 +3560,7 @@ pub(super) fn is_css_breadcrumb_container(el: &scraper::node::Element) -> bool {
         .is_some_and(|label| crate::contains_ascii_ci(label.as_bytes(), b"breadcrumb"))
 }
 
-fn has_svg_icon_class(el: &scraper::node::Element) -> bool {
+fn has_svg_icon_class(el: &Element) -> bool {
     el.attr("class").is_some_and(|cls| {
         cls.split_whitespace().any(|tok| {
             eq_any_ci(tok, &["icon", "octicon", "lucide", "feather"])
@@ -3574,10 +3572,7 @@ fn has_svg_icon_class(el: &scraper::node::Element) -> bool {
     })
 }
 
-pub(super) fn extract_svg_diagram_summary(
-    node: NodeRef<'_, Node>,
-    el: &scraper::node::Element,
-) -> Option<String> {
+pub(super) fn extract_svg_diagram_summary(node: NodeRef<'_>, el: &Element) -> Option<String> {
     if el
         .attr("role")
         .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
@@ -3617,10 +3612,7 @@ pub(super) fn extract_svg_diagram_summary(
     }
 }
 
-pub(super) fn collect_svg_text_segments(
-    svg_node: NodeRef<'_, Node>,
-    standalone: bool,
-) -> Vec<String> {
+pub(super) fn collect_svg_text_segments(svg_node: NodeRef<'_>, standalone: bool) -> Vec<String> {
     const MAX_SEGMENTS: usize = 32;
     let mut segments = Vec::new();
     let mut seen = HashSet::new();
@@ -3665,7 +3657,7 @@ fn is_svg_non_content_tag(tag: &str) -> bool {
     is_inert_tag(tag) || eq_any_ci(tag, &["defs", "symbol", "clipPath", "mask"])
 }
 
-fn collect_svg_visible_text(node: NodeRef<'_, Node>, out: &mut String) {
+fn collect_svg_visible_text(node: NodeRef<'_>, out: &mut String) {
     // Draw.io uses a zero-font alignment box and resets the inherited size
     // on a child. Other visibility exclusions still hide the entire subtree.
     let mut stack = vec![(node, false)];
@@ -3716,7 +3708,7 @@ fn is_ignored_svg_segment(seg: &str) -> bool {
     char_count > 80 || (char_count == 1 && !seg.chars().next().unwrap().is_alphanumeric())
 }
 
-fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Option<String> {
+fn extract_svg_label(node: NodeRef<'_>, el: &Element) -> Option<String> {
     el.attr("aria-label")
         .and_then(collapse_non_empty)
         .or_else(|| {
@@ -3730,8 +3722,8 @@ fn extract_svg_label(node: NodeRef<'_, Node>, el: &scraper::node::Element) -> Op
 }
 
 pub(super) fn extract_cell_svg_label(
-    node: NodeRef<'_, Node>,
-    el: &scraper::node::Element,
+    node: NodeRef<'_>,
+    el: &Element,
     hints: &RenderHints,
 ) -> Option<String> {
     if el
@@ -3829,7 +3821,7 @@ pub(super) fn extract_cell_svg_label(
     Some(label)
 }
 
-fn cell_has_visible_text(node: NodeRef<'_, Node>) -> bool {
+fn cell_has_visible_text(node: NodeRef<'_>) -> bool {
     let mut stack = vec![node];
     while let Some(n) = stack.pop() {
         match n.value() {
@@ -3852,7 +3844,7 @@ fn cell_has_visible_text(node: NodeRef<'_, Node>) -> bool {
     false
 }
 
-pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>, hints: &RenderHints) -> bool {
+pub(super) fn subtree_has_table_content(node: NodeRef<'_>, hints: &RenderHints) -> bool {
     match node.value() {
         Node::Text(text) => text
             .chars()
@@ -3876,7 +3868,7 @@ pub(super) fn subtree_has_table_content(node: NodeRef<'_, Node>, hints: &RenderH
 }
 
 pub(super) fn try_extract_code_gutter_table(
-    table: NodeRef<'_, Node>,
+    table: NodeRef<'_>,
 ) -> Option<(Option<String>, String)> {
     // Never unwrap tables that contain <thead> or <th> headers.
     if table
@@ -3938,9 +3930,9 @@ pub(super) fn try_extract_code_gutter_table(
 }
 
 fn collect_tbody_rows<'a>(
-    node: NodeRef<'a, Node>,
+    node: NodeRef<'a>,
     strict: bool,
-    rows: &mut Vec<Vec<NodeRef<'a, Node>>>,
+    rows: &mut Vec<Vec<NodeRef<'a>>>,
 ) -> Option<()> {
     for child in node.children() {
         let Node::Element(el) = child.value() else {
@@ -3969,7 +3961,7 @@ fn collect_tbody_rows<'a>(
     Some(())
 }
 
-fn has_gutter_marker(el: &scraper::node::Element) -> bool {
+fn has_gutter_marker(el: &Element) -> bool {
     el.attr("data-line-number").is_some()
         || el.attr("class").is_some_and(|cls| {
             cls.split_whitespace()
@@ -3977,14 +3969,14 @@ fn has_gutter_marker(el: &scraper::node::Element) -> bool {
         })
 }
 
-fn subtree_has_code_tag(node: NodeRef<'_, Node>) -> bool {
+fn subtree_has_code_tag(node: NodeRef<'_>) -> bool {
     node.descendants()
         .any(|d| matches!(d.value(), Node::Element(el) if matches!(el.name(), "pre" | "code")))
 }
 
 pub(super) fn find_code_lang<'a>(
-    container: NodeRef<'a, Node>,
-    inner: impl Iterator<Item = NodeRef<'a, Node>>,
+    container: NodeRef<'a>,
+    inner: impl Iterator<Item = NodeRef<'a>>,
 ) -> Option<String> {
     inner
         .chain(std::iter::once(container))
@@ -3996,7 +3988,7 @@ pub(super) fn find_code_lang<'a>(
 }
 
 pub(super) fn try_extract_equation_layout_table(
-    table: NodeRef<'_, Node>,
+    table: NodeRef<'_>,
 ) -> Option<Vec<(String, Option<String>)>> {
     if table.descendants().skip(1).any(|d| {
         matches!(
@@ -4062,7 +4054,7 @@ pub(super) fn try_extract_equation_layout_table(
     (!equations.is_empty()).then_some(equations)
 }
 
-pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
+pub(super) fn is_nested_layout_table(table: NodeRef<'_>) -> bool {
     if is_hn_comment_layout_table(table) {
         return true;
     }
@@ -4076,7 +4068,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
         if matches!(tag, "thead" | "caption" | "tfoot") {
             return false;
         }
-        let rows: Box<dyn Iterator<Item = NodeRef<'_, Node>>> = match tag {
+        let rows: Box<dyn Iterator<Item = NodeRef<'_>>> = match tag {
             "tbody" => Box::new(section.children()),
             "tr" => Box::new(std::iter::once(section)),
             _ => continue,
@@ -4115,7 +4107,7 @@ pub(super) fn is_nested_layout_table(table: NodeRef<'_, Node>) -> bool {
                 .any(|a| matches!(a.value(),Node::Element(e) if e.name()=="table")))
 }
 
-pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> usize {
+pub(super) fn parse_table_span_attr(el: &Element, attr: &str) -> usize {
     el.attr(attr)
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
@@ -4123,7 +4115,7 @@ pub(super) fn parse_table_span_attr(el: &scraper::node::Element, attr: &str) -> 
         .unwrap_or(1)
 }
 
-fn collect_td_math_cell(node: NodeRef<'_, Node>, out: &mut Vec<String>) -> bool {
+fn collect_td_math_cell(node: NodeRef<'_>, out: &mut Vec<String>) -> bool {
     match node.value() {
         Node::Text(text) => text
             .chars()
@@ -4151,7 +4143,7 @@ fn collect_td_math_cell(node: NodeRef<'_, Node>, out: &mut Vec<String>) -> bool 
     }
 }
 
-fn has_eqno_marker(td: NodeRef<'_, Node>) -> bool {
+fn has_eqno_marker(td: NodeRef<'_>) -> bool {
     td.descendants().any(|d| {
         matches!(
             d.value(),
@@ -4198,7 +4190,7 @@ fn normalize_lang_token(raw: &str) -> Option<String> {
     Some(cleaned.to_ascii_lowercase())
 }
 
-fn extract_lang_from_element(el: &scraper::node::Element) -> Option<String> {
+fn extract_lang_from_element(el: &Element) -> Option<String> {
     for key in ["data-lang", "data-language", "data-code-language"] {
         if let Some(lang) = el
             .attr(key)
@@ -4233,7 +4225,7 @@ fn extract_lang_from_element(el: &scraper::node::Element) -> Option<String> {
     None
 }
 
-pub(crate) fn collect_raw_text(root: NodeRef<'_, Node>, out: &mut String) {
+pub(crate) fn collect_raw_text(root: NodeRef<'_>, out: &mut String) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.value() {
@@ -4248,7 +4240,7 @@ pub(crate) fn collect_raw_text(root: NodeRef<'_, Node>, out: &mut String) {
     }
 }
 
-fn is_pre_line_wrapper(el: &scraper::node::Element) -> bool {
+fn is_pre_line_wrapper(el: &Element) -> bool {
     let tag = el.name();
     if matches!(tag, "div" | "p" | "li" | "tr") {
         return true;
@@ -4264,22 +4256,19 @@ fn is_pre_line_wrapper(el: &scraper::node::Element) -> bool {
         })
 }
 
-pub(super) fn collect_pre_code_text(node: NodeRef<'_, Node>, out: &mut String) {
+pub(super) fn collect_pre_code_text(node: NodeRef<'_>, out: &mut String) {
     let mut pending_newline = false;
     collect_pre_code_inner(node, out, &mut pending_newline, false);
 }
 
 fn collect_pre_code_inner(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     out: &mut String,
     pending_newline: &mut bool,
     in_line: bool,
 ) {
     enum Step<'a> {
-        Enter {
-            node: NodeRef<'a, Node>,
-            in_line: bool,
-        },
+        Enter { node: NodeRef<'a>, in_line: bool },
         EndLine(usize),
     }
 
@@ -4351,7 +4340,7 @@ fn collect_pre_code_inner(
 }
 
 fn collect_plain_text(
-    root: NodeRef<'_, Node>,
+    root: NodeRef<'_>,
     in_interactive: bool,
     in_math_only: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
@@ -4360,7 +4349,7 @@ fn collect_plain_text(
 ) {
     enum Step<'a> {
         Enter {
-            node: NodeRef<'a, Node>,
+            node: NodeRef<'a>,
             in_interactive: bool,
             in_math_only: bool,
         },
@@ -4691,14 +4680,12 @@ fn parse_meta_refresh_target(content: &str) -> Option<&str> {
     (!unquoted.is_empty()).then_some(unquoted)
 }
 
-pub(super) fn has_class_token(el: &scraper::node::Element, target: &str) -> bool {
+pub(super) fn has_class_token(el: &Element, target: &str) -> bool {
     el.attr("class")
         .is_some_and(|c| c.split_whitespace().any(|t| t.eq_ignore_ascii_case(target)))
 }
 
-pub(super) fn find_ltx_note_parts(
-    node: NodeRef<'_, Node>,
-) -> Option<(Option<String>, NodeRef<'_, Node>)> {
+pub(super) fn find_ltx_note_parts(node: NodeRef<'_>) -> Option<(Option<String>, NodeRef<'_>)> {
     let content = node.descendants().skip(1).find(
         |d| matches!(d.value(), Node::Element(e) if has_class_token(e, "ltx_note_content")),
     )?;
@@ -4711,7 +4698,7 @@ pub(super) fn find_ltx_note_parts(
 }
 
 fn emit_ltx_note_plain(
-    node: NodeRef<'_, Node>,
+    node: NodeRef<'_>,
     in_interactive: bool,
     rescued: &HashMap<NodeId, RescuedPanelMeta>,
     hints: &RenderHints,
@@ -4745,7 +4732,7 @@ fn emit_ltx_note_plain(
     true
 }
 
-pub(super) fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
+pub(super) fn article_reply_depth(el: &Element) -> Option<u8> {
     if el.name() != "article" {
         return None;
     }
@@ -4754,7 +4741,7 @@ pub(super) fn article_reply_depth(el: &scraper::node::Element) -> Option<u8> {
         .filter(|&d| (1..=16).contains(&d))
 }
 
-pub(super) fn hn_comment_depth(tr_node: NodeRef<'_, Node>) -> Option<u8> {
+pub(super) fn hn_comment_depth(tr_node: NodeRef<'_>) -> Option<u8> {
     let Node::Element(tr_el) = tr_node.value() else {
         return None;
     };
@@ -4777,7 +4764,7 @@ pub(super) fn hn_comment_depth(tr_node: NodeRef<'_, Node>) -> Option<u8> {
     None
 }
 
-fn is_hn_comment_layout_table(table: NodeRef<'_, Node>) -> bool {
+fn is_hn_comment_layout_table(table: NodeRef<'_>) -> bool {
     if let Node::Element(el) = table.value() {
         if has_class_token(el, "comment-tree") {
             return true;
@@ -4792,7 +4779,7 @@ fn is_hn_comment_layout_table(table: NodeRef<'_, Node>) -> bool {
         if matches!(tag, "thead" | "caption" | "tfoot") {
             return false;
         }
-        let rows: Box<dyn Iterator<Item = NodeRef<'_, Node>>> = match tag {
+        let rows: Box<dyn Iterator<Item = NodeRef<'_>>> = match tag {
             "tbody" => Box::new(section.children()),
             "tr" => Box::new(std::iter::once(section)),
             _ => continue,
