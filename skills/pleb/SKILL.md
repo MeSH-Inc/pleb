@@ -77,6 +77,8 @@ Genuine `pleb` installations report `"version"`, `"cef_renderer": { "expected_pr
 
 ---
 
+For standalone SVG files, `pleb extract diagram.svg` returns embedded labels and omits vector paths. Use `pleb extract diagram.svg --scope full` for XML. For a remote file, `pleb fetch --raw https://example.org/diagram.svg` returns the original bytes.
+
 ## Decision Tree 2 — Selective Resource Enrichment
 
 `pleb fetch` indexes high-salience page resources (`diagram`, `image`, `transcript`, `document`, `dataset`, `schema`) during its single `O(N)` DOM pass with zero extra network requests, rescues inline `<svg>` `<text>` labels directly into Markdown (`[Diagram: <label> — ...]`), and during rendered CEF/CDP captures passively indexes same-origin `GET` `2xx` JSON `XHR`/`Fetch` responses into `ResourceKind::Dataset` (`"Network XHR"`, up to `12` per page).
@@ -164,6 +166,8 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Use `ple
 
 ## Exit Codes and JSON Contracts
 
+Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
+
 Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `1`. This flag conflicts with batch mode, `--stage`, and `--raw`.
 
 MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
@@ -194,7 +198,7 @@ Key `--json` / `--jsonl` outputs:
 - **`BatchItemResult`**: untagged on `ok` (`true` -> `FetchOutput` fields with `content?`; `false` -> `{ url, ok, error, kind, block_reason?, exit_code }`). Check `omitted: true` first. Compact JSONL omissions carry a zero-based input `index` and, for errors, `kind`. The fields `ok`, `truncated` and `url` appear when space permits.
 - **`StagedAssetOutput`**: `{ url, final_url, status_code, content_type, byte_count, staged_path, timing_ms }`.
 - **`SearchResponse`**: `{ provider, providers_used?, results: [{ title, url, snippet, published_date?, extra_snippets?, alternate_urls? }], timing_ms?, paced_ms?, collapsed_duplicates?, fallback_from? }`.
-- **Error envelope on `stderr` (`--json` / `--jsonl`)**: `{"error":"...","kind":"...","block_reason":"...","exit_code":N}` (`block_reason` included on blocks/challenges: `cloudflare_challenge`, `bot_challenge`, `edge_waf_block`, `origin_forbidden`, `login_wall`, `cookie_wall`, `rate_limited`; `kind`: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_disallowed`, `blocked`, `challenge`, `http_error`, `unsupported_content_type`, `cef_unavailable`, `cdp_unavailable`, `timeout`, `response_too_large`, `transport`, `search_error`, `auth_error`, `crawl_error`, `map_error`, `daemon_error`, `session_error`, `status_error`, `skill_error`, `mcp_error`, `setup_error`, `hook_error`, `io_error`).
+- **Error envelope on `stderr` (`--json` / `--jsonl`)**: `{"error":"...","kind":"...","hint":"...","block_reason":"...","exit_code":N}` (`block_reason` included on blocks/challenges: `cloudflare_challenge`, `bot_challenge`, `edge_waf_block`, `origin_forbidden`, `login_wall`, `cookie_wall`, `rate_limited`; `kind`: `invalid_input`, `invalid_url`, `digest_mismatch`, `robots_disallowed`, `blocked`, `challenge`, `http_error`, `unsupported_content_type`, `cef_unavailable`, `cdp_unavailable`, `timeout`, `response_too_large`, `transport`, `search_error`, `auth_error`, `crawl_error`, `map_error`, `daemon_error`, `session_error`, `status_error`, `skill_error`, `mcp_error`, `setup_error`, `hook_error`, `io_error`).
 
 ---
 

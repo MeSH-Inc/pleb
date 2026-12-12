@@ -14,7 +14,7 @@ use crate::policy::ToolPolicy;
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct TextArguments {
-    /// Extraction scope.
+    /// Scope.
     #[arg(long, value_enum, default_value_t)]
     pub scope: ExtractionScope,
     /// Panels to reveal.
@@ -23,13 +23,13 @@ pub struct TextArguments {
     /// matching panels already present in the DOM.
     #[arg(long, value_enum, default_value_t)]
     pub reveal: RevealPolicy,
-    /// WebMCP manifest.
+    /// WebMCP.
     #[arg(long, value_enum, default_value_t)]
     pub tools: ToolPolicy,
-    /// Drop Markdown images.
+    /// Drop images.
     #[arg(long)]
     pub no_images: bool,
-    /// Unwrap Markdown links.
+    /// Unwrap links.
     #[arg(long)]
     pub no_links: bool,
 }
@@ -47,7 +47,7 @@ pub struct SelectionArguments {
         long_help = "Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes)."
     )]
     pub focus: Option<NonblankString>,
-    /// Sections by heading.
+    /// Headings.
     ///
     /// Each selector includes its subsections; several selectors return their union and
     /// exclude `offset`.
@@ -63,7 +63,7 @@ pub struct SelectionArguments {
     /// Lists each heading with the size of its subtree instead of the body.
     #[arg(long)]
     pub outline: bool,
-    /// Byte budget.
+    /// Byte cap.
     ///
     /// MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP
     /// batch items default to 12000 bytes and share at most 120000 bytes.
@@ -76,7 +76,7 @@ pub struct SelectionArguments {
     #[arg(long = "resource-kind", value_name = "KIND", value_enum)]
     #[schemars(length(max = RESOURCE_KIND_COUNT))]
     pub resource_kinds: Vec<ResourceKind>,
-    /// Omit the body.
+    /// Omit body.
     #[arg(long)]
     pub metadata_only: bool,
 }
@@ -111,6 +111,7 @@ impl SelectionArguments {
         offset: u64,
     ) -> ExtractOptions {
         ExtractOptions {
+            raw_available: false,
             format,
             scope: text.scope,
             reveal: text.reveal,

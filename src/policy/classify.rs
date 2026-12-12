@@ -216,6 +216,27 @@ fn classify_body(
         return ResponseClassification::Blocked { status, reason };
     }
 
+    if matches!(status, 200 | 429)
+        && final_url
+            .or(requested_url)
+            .and_then(|u| url::Url::parse(u).ok())
+            .is_some_and(|u| {
+                u.path() == "/sorry/index"
+                    && u.host_str()
+                        .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+            })
+    {
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("unusual traffic")
+            || (lower.contains("<form")
+                && (lower.contains("g-recaptcha") || lower.contains("captcha-form")))
+        {
+            return ResponseClassification::Challenge {
+                status,
+                reason: "Unusual traffic verification interstitial".into(),
+            };
+        }
+    }
     if status == 429 {
         return ResponseClassification::RateLimited {
             status,
@@ -554,6 +575,36 @@ fn detect_js_shell_with_parsed_lower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorry_interstitial_precedes_rate_limit() {
+        let classify = |status, url, body| {
+            classify_response_with_headers(
+                status,
+                true,
+                None,
+                Some(url),
+                body,
+                &DiagnosticHeaders::default(),
+                &mut None,
+            )
+        };
+        let sorry = "https://www.google.com/sorry/index?continue=redacted";
+        for status in [200, 429] {
+            for body in ["<html>Our systems have detected unusual traffic from your computer network.</html>", "<form id='captcha-form'></form>"] {
+                let ResponseClassification::Challenge { reason, .. }=classify(status,sorry,body) else {panic!("expected a challenge")};
+                let err=crate::fetch::FetchError::Challenge{url:sorry.into(),status,reason};
+                assert_eq!(err.exit_code(),2);
+                assert_eq!(err.block_reason(),Some(BlockReason::BotChallenge));
+            }
+        }
+        for url in [sorry, "https://api.example.org/quota"] {
+            assert!(matches!(
+                classify(429, url, "Too many requests"),
+                ResponseClassification::RateLimited { .. }
+            ));
+        }
+    }
 
     #[test]
     fn large_bundle_human_challenge_classifies_while_long_article_stays_ok() {

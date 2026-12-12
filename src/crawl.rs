@@ -1520,14 +1520,18 @@ pub async fn map(ctx: &RuntimeContext, start_url: &str, options: MapOptions) -> 
     } else {
         TraversalStopReason::FrontierExhausted
     };
-    let path_filter_hint = options
-        .path_filter
-        .as_deref()
-        .filter(|_| discovered.is_empty())
-        .and_then(|filter| path_filter_hint(&seed_base_url, filter));
+    let path_filter_hint = map_hint(
+        &parsed,
+        &seed_base_url,
+        options
+            .path_filter
+            .as_deref()
+            .filter(|_| discovered.is_empty()),
+        ctx.is_authenticated(),
+    );
     if from_sitemap == 0 && stop_reason != TraversalStopReason::FrontierExhausted {
         for url in discovered.iter().filter_map(|u| Url::parse(u).ok()) {
-            record_prefix(&mut prefixes, &url);
+            record_prefix(&mut prefixes, &url, policy.path_filter);
         }
     }
     Ok(MapResult {
@@ -1606,19 +1610,61 @@ fn replace_discovered_url(discovered: &mut [String], target: &str, replacement: 
     }
 }
 
+fn map_hint(seed: &Url, target: &Url, filter: Option<&str>, authenticated: bool) -> Option<String> {
+    let hint = filter.and_then(|f| path_filter_hint(if authenticated { seed } else { target }, f));
+    if authenticated || (seed.origin() == target.origin() && seed.path() == target.path()) {
+        return hint;
+    }
+    let redirected = format!(
+        "Seed redirected to {}.",
+        fetch::diagnostic_path(target.as_str())
+    );
+    Some(match hint {
+        Some(h) => format!("{redirected} {h}"),
+        None => redirected,
+    })
+}
+
 fn path_filter_hint(seed: &Url, filter: &str) -> Option<String> {
     let dir = seed.join(".").ok()?;
     let path = dir.path();
     if path == "/" || path.starts_with(filter) || filter.starts_with(path) {
         return None;
     }
-    let suggestion = format!("{path}{}", filter.trim_start_matches('/'));
+    let suffix = filter.trim_start_matches('/');
+    // Replace a landing-page suffix at the longest shared segment sequence.
+    let mut base = path;
+    let mut best = 0;
+    for (i, _) in path.match_indices('/') {
+        let start = i + 1;
+        let overlap = path[start..]
+            .split('/')
+            .zip(suffix.split('/'))
+            .take_while(|(a, b)| !a.is_empty() && a == b)
+            .count();
+        if overlap > best {
+            base = &path[..start];
+            best = overlap;
+        }
+    }
+    let suggestion = format!("{base}{suffix}");
+    if suggestion == filter {
+        return None;
+    }
     Some(format!("0 URLs matched --path-filter {filter:?} (paths are matched from origin root; try {suggestion:?})"))
 }
 
-fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url) {
+fn record_prefix(prefixes: &mut HashMap<String, usize>, url: &Url, filter: Option<&str>) {
     let path = url.path();
-    let prefix = path[1..].find('/').map_or("/", |end| &path[..end + 2]);
+    let depth = filter
+        .unwrap_or_default()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .count();
+    let prefix = path
+        .match_indices('/')
+        .nth(depth + 1)
+        .map_or_else(|| if depth == 0 { "/" } else { path }, |(i, _)| &path[..=i]);
     *prefixes.entry(prefix.to_owned()).or_default() += 1;
 }
 
@@ -1643,17 +1689,17 @@ impl MapResult {
         self.sitemap_cue_with_prefixes(true)
     }
     pub(crate) fn sitemap_cue_with_prefixes(&self, include: bool) -> Option<String> {
-        if let Some(hint) = &self.path_filter_hint {
-            return Some(hint.clone());
-        }
-        let mut cue = String::new();
+        let mut cue = self.path_filter_hint.clone().unwrap_or_default();
         let qualifier = if self.sitemap_incomplete {
             "at least "
         } else {
             ""
         };
         if let Some(total) = self.sitemap_total_matching {
-            cue = format!("Showing first {} of {qualifier}{total} matching sitemap URLs. Narrow with --path-filter or raise --limit.", self.from_sitemap);
+            if !cue.is_empty() {
+                cue.push(' ');
+            }
+            cue += &format!("Showing first {} of {qualifier}{total} matching sitemap URLs. Narrow with --path-filter or raise --limit.", self.from_sitemap);
         }
         if include && !self.prefix_counts.is_empty() {
             let counts = self
@@ -1733,10 +1779,10 @@ impl SitemapDiscovery {
         self.page_urls.len() < limit && (self.page_urls.is_empty() || self.incomplete)
     }
 
-    fn record_page(&mut self, url: Url, norm: String, limit: usize) {
+    fn record_page(&mut self, url: Url, norm: String, limit: usize, filter: Option<&str>) {
         // Count through the current XML, even after filling the output.
         if self.matches.insert(norm) {
-            record_prefix(&mut self.prefixes, &url);
+            record_prefix(&mut self.prefixes, &url, filter);
             if self.page_urls.len() < limit {
                 self.page_urls.push(url.into());
             }
@@ -1869,7 +1915,7 @@ async fn fetch_sitemap(
                         }
                         CandidateKind::Page(norm) => {
                             if !listed_urls.contains(&norm) {
-                                result.record_page(parsed_url, norm, limit);
+                                result.record_page(parsed_url, norm, limit, policy.path_filter);
                             }
                         }
                     }
@@ -2119,6 +2165,27 @@ mod tests {
     }
 
     #[test]
+    fn redirected_filter_uses_shared_path_once() {
+        let seed = Url::parse("https://docs.example.org/latest/").unwrap();
+        let target =
+            Url::parse("https://example.org/docs/validation/latest/get-started/?secret#hidden")
+                .unwrap();
+        let hint = map_hint(&seed, &target, Some("/latest/concepts/"), false).unwrap();
+        assert!(hint.contains("https://example.org/docs/validation/latest/get-started/"));
+        assert!(hint.contains("/docs/validation/latest/concepts/"));
+        assert!(!hint.contains("get-started/latest") && !hint.contains("secret"));
+        assert!(map_hint(&seed, &target, None, true).is_none());
+    }
+
+    #[test]
+    fn filtered_prefixes_go_one_level_deeper() {
+        let mut counts = HashMap::new();
+        let url = Url::parse("https://example.org/docs/latest/api/start").unwrap();
+        record_prefix(&mut counts, &url, Some("/docs/latest/"));
+        assert_eq!(counts["/docs/latest/api/"], 1);
+    }
+
+    #[test]
     fn cross_parent_promotion_and_eviction_at_capacity() {
         use LinkPriority::*;
         let mut wave = PendingWave::default();
@@ -2207,7 +2274,7 @@ mod tests {
         for n in (0..250).chain(0..5) {
             let url = Url::parse(&format!("https://example.org/docs/{n}")).unwrap();
             let norm = normalize_crawl_url(&url);
-            discovery.record_page(url, norm, 100);
+            discovery.record_page(url, norm, 100, None);
         }
         assert_eq!(discovery.page_urls.len(), 100);
         assert_eq!(discovery.matches.len(), 250);

@@ -35,6 +35,8 @@ async fn spawn_cli_test_server() -> String {
                         "text/html; charset=utf-8",
                         b"<html><head><title>CLI Test</title></head><body><main><p>Hello CLI.</p></main></body></html>",
                     ),
+                    "/robots.txt" => ("200 OK","text/plain",b"User-agent: *\nDisallow: /denied\n"),
+                    "/drawing.svg" => ("200 OK","image/svg+xml",b"<svg><text>Diagram label</text></svg>"),
                     "/js-shell" => (
                         "200 OK",
                         "text/html; charset=utf-8",
@@ -284,6 +286,69 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
         .args(["daemon", "stop"])
         .output()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn localhost_batch_robots_redacts_sensitive_urls_and_fetch_svg_keeps_raw() {
+    let base = spawn_cli_test_server().await;
+    let state = TempStateDir::new();
+    let fetch = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "fetch",
+                "--no-daemon",
+                "--render",
+                "cronet",
+                "--robots",
+                "respect",
+            ]);
+        cmd
+    };
+    for jsonl in [false, true] {
+        let mut cmd = fetch();
+        if jsonl {
+            cmd.arg("--jsonl");
+        }
+        let output = cmd
+            .args([
+                format!("{base}/denied/SECRET?access_token=SECRET#private"),
+                format!("{base}/denied/public"),
+            ])
+            .output()
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(if jsonl {
+            &output.stdout
+        } else {
+            &output.stderr
+        });
+        assert!(
+            report.contains("/denied/public") && report.contains("robots.txt"),
+            "{report}"
+        );
+        for forbidden in ["SECRET", "access_token", "private"] {
+            assert!(!report.contains(forbidden), "{report}");
+        }
+        if jsonl {
+            let rows: Vec<serde_json::Value> = report
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(rows
+                .iter()
+                .any(|row| row["url"] == base && row["kind"] == "robots_disallowed"));
+        }
+    }
+    let output = fetch()
+        .arg(format!("{base}/drawing.svg"))
+        .output()
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--scope full or --raw"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3564,10 +3629,13 @@ async fn offline_four_url_batch_stdout_budget() {
                 assert_eq!(row["truncated"], true);
                 let n = row["content"].as_str().unwrap().len();
                 assert!(n > 4000 && n <= 12000);
+                let offset = row["next_offset"].as_u64().unwrap() as usize;
+                assert!(offset > 0 && body.is_char_boundary(offset) && offset <= n);
                 assert_eq!(row["content_bytes"], n);
             }
         } else {
             assert_eq!(text.matches("Truncated: true").count(), 4);
+            assert_eq!(text.matches("Next-Offset: ").count(), 4);
         }
     }
 }

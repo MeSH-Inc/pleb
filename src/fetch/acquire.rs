@@ -1945,6 +1945,7 @@ pub(super) async fn acquire_page(
                 continue;
             }
             if status == 429 && !retried_429 {
+                reject_probe_challenge(&resp)?;
                 if let Some(secs) = parse_retry_after_secs(diagnostics.retry_after.as_deref()) {
                     if secs <= 5 {
                         let wait = if secs == 0 {
@@ -2075,6 +2076,23 @@ pub(super) async fn acquire_page(
             if status == 200 && is_html && hop < MAX_META_REFRESH_HOPS {
                 let body = extract::decode_text_bytes_cow(&raw_body, content_type.as_deref());
                 if extract::dom::may_contain_meta_refresh(&body) {
+                    if let ResponseClassification::Challenge { status, reason } =
+                        classify_response_with_headers(
+                            status,
+                            true,
+                            Some(url_str),
+                            Some(&final_url),
+                            &body,
+                            &diagnostics,
+                            &mut parsed_html,
+                        )
+                    {
+                        return Err(FetchError::Challenge {
+                            url: final_url,
+                            status,
+                            reason,
+                        });
+                    }
                     let page_url = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
                     let refresh_target = match parsed_html
                         .get_or_insert_with(|| ParsedHtml::parse(&body))

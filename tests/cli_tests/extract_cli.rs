@@ -645,3 +645,20 @@ fn extract_repeatable_section_and_resource_kind_flags() {
         assert_eq!(error["kind"], "invalid_input");
     }
 }
+
+#[test]
+fn standalone_svg_offers_only_supported_extract_flags() {
+    let dir = TempStateDir::new();
+    let file = dir.path().join("drawing.svg");
+    fs::write(&file, "<svg><text>Diagram label</text></svg>").unwrap();
+    let out = pleb(dir.path().to_str().unwrap())
+        .arg("extract")
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--scope full"));
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("--raw"));
+    }
+}

@@ -172,6 +172,8 @@ impl RevealPolicy {
 
 #[derive(Debug, Clone)]
 pub struct ExtractOptions {
+    /// The fetch CLI can also return the original bytes.
+    pub raw_available: bool,
     pub format: OutputFormat,
     pub scope: ExtractionScope,
     pub reveal: RevealPolicy,
@@ -191,6 +193,7 @@ pub struct ExtractOptions {
 impl Default for ExtractOptions {
     fn default() -> Self {
         Self {
+            raw_available: false,
             format: OutputFormat::Markdown,
             scope: ExtractionScope::Clean,
             reveal: RevealPolicy::None,
@@ -300,6 +303,13 @@ impl SectionMatch {
     }
 }
 
+/// End in rendered bytes and corresponding restart position in --offset coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct FeedBoundary {
+    pub end: usize,
+    pub next_offset: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub title: Option<String>,
@@ -309,7 +319,7 @@ pub struct ExtractedDocument {
     pub truncated: bool,
     pub next_offset: Option<usize>,
     /// Complete rendered feed part boundaries, for subsequent wire cuts.
-    pub feed_ends: Option<Vec<usize>>,
+    pub feed_ends: Option<Vec<crate::extract::FeedBoundary>>,
     /// Captions can have untimed continuation lines between timestamp anchors.
     pub transcript: bool,
     pub slice_origin: SliceOrigin,
@@ -806,12 +816,17 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
     let title =
         child_text("title").or_else(|| el.attr("aria-label").and_then(dom::collapse_non_empty));
     let description = child_text("desc").filter(|d| Some(d) != title.as_ref());
+    let hint = if options.raw_available {
+        "--scope full or --raw"
+    } else {
+        "--scope full"
+    };
     // Standalone diagrams can have just one label. Only inline SVGs need
     // the icon and minimum-label heuristics.
     let mut labels = dom::collect_svg_text_segments(svg, true);
     labels.retain(|s| Some(s) != title.as_ref() && Some(s) != description.as_ref());
     let content = if title.is_none() && description.is_none() && labels.is_empty() {
-        "[SVG graphic: no embedded text labels; pass --scope full for XML]".to_owned()
+        format!("[SVG graphic: no embedded text labels; pass {hint} for XML]")
     } else {
         let heading = title.as_deref().unwrap_or("SVG Diagram");
         let mut parts = vec![if options.format == OutputFormat::Markdown {
@@ -823,7 +838,7 @@ fn standalone_svg(body: &str, options: &ExtractOptions) -> Option<ExtractedDocum
         if !labels.is_empty() {
             parts.push(labels.join(", "));
         }
-        parts.push("Vector paths omitted; pass --scope full or --raw for raw SVG XML".to_owned());
+        parts.push(format!("Vector paths omitted; pass {hint} for raw SVG XML"));
         parts.join("\n\n")
     };
     Some(ExtractedDocument::plain(title, content, false))
@@ -1821,6 +1836,7 @@ mod document_tests {
             if scope == ExtractionScope::Full {
                 assert_eq!(doc.content, svg);
             } else {
+                assert!(!doc.content.contains("--raw"));
                 assert_eq!(doc.title.as_deref(), Some("Architecture"));
                 assert!(
                     doc.content
@@ -1831,6 +1847,14 @@ mod document_tests {
                 assert!(!doc.content.contains("Unused"));
                 assert!(!doc.content.contains("<path"));
             }
+        }
+        let fetch_options = ExtractOptions {
+            raw_available: true,
+            ..Default::default()
+        };
+        for input in [svg, "<svg><path d='M0 0'/></svg>"] {
+            let doc = extract_document(input, &url, Some("image/svg+xml"), &fetch_options).unwrap();
+            assert!(doc.content.contains("--scope full or --raw"));
         }
         let label = "Long chart label ".repeat(7);
         let mime = crate::fetch::infer_offline_content_type(None, url.path());

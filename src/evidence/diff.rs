@@ -242,7 +242,7 @@ pub(crate) async fn diff_evidence_with_access(
     let left = left.project(pdf_worker_executable).await?;
     let right = right.project(pdf_worker_executable).await?;
 
-    let mut budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
+    let budget = max_bytes.unwrap_or(DEFAULT_DIFF_BYTES);
     let projected_text_changed = left.comparison().0 != right.comparison().0;
     let (left_citation, right_citation, passage_changed, details) = if literal {
         let (left_slice, left_citation) = resolve_slice(&left, &left_handle)?;
@@ -279,7 +279,7 @@ pub(crate) async fn diff_evidence_with_access(
                 "doc",
             ),
             projected_text_changed,
-            align_snapshots(&left, &right, &mut budget),
+            align_snapshots(&left, &right, budget),
         )
     };
     Ok(DiffOutput {
@@ -729,10 +729,10 @@ fn secondary_path(unit: &PassageUnit, single_root: bool) -> Option<Vec<String>> 
                     .collect::<Vec<_>>()
                     .join(" ")
                     .to_lowercase();
-                if words.len() >= 4
+                if (words.len() >= 4 || words == "pg")
                     && !matches!(
                         words.as_str(),
-                        "chapter" | "section" | "part" | "version" | "rfc"
+                        "chapter" | "section" | "part" | "version" | "rfc" | "issue"
                     )
                 {
                     return Some(words);
@@ -751,6 +751,35 @@ fn related_roots(a: &str, b: &str) -> bool {
     }
     let (ha, ba) = split(a);
     let (hb, bb) = split(b);
+    if ha.eq_ignore_ascii_case(hb) {
+        return true;
+    }
+    // Record numbers identify distinct documents even with shared boilerplate.
+    let record = |heading: &str| {
+        heading.split(|c: char| !c.is_alphabetic()).any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "ticket"
+                    | "issue"
+                    | "pr"
+                    | "case"
+                    | "bug"
+                    | "order"
+                    | "record"
+                    | "invoice"
+                    | "request"
+                    | "incident"
+                    | "rfc"
+                    | "id"
+                    | "task"
+                    | "claim"
+                    | "report"
+            )
+        })
+    };
+    if record(ha) || record(hb) {
+        return false;
+    }
     let version = |heading: &str| {
         heading.split_whitespace().any(|token| {
             let token = token.trim_matches(['(', ')', ',']);
@@ -761,12 +790,28 @@ fn related_roots(a: &str, b: &str) -> bool {
                     .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         })
     };
-    ha.eq_ignore_ascii_case(hb)
-        || (version(ha) && version(hb))
-        || (!ba.trim().is_empty() && ba.trim() == bb.trim())
+    // Compare a bounded sample of ordered word pairs. A shared footer or
+    // isolated product name is weak evidence for a renumbered document.
+    let pairs = |body: &str| {
+        let words: Vec<_> = body[..body.floor_char_boundary(8192)]
+            .split_whitespace()
+            .take(256)
+            .map(str::to_lowercase)
+            .collect();
+        words
+            .windows(2)
+            .map(|w| (w[0].clone(), w[1].clone()))
+            .collect::<HashSet<_>>()
+    };
+    let similar = || {
+        let (a, b) = (pairs(ba), pairs(bb));
+        let shared = a.intersection(&b).count();
+        shared >= 3 && shared * 2 >= a.len().max(b.len())
+    };
+    (version(ha) && version(hb)) || (!ba.trim().is_empty() && ba.trim() == bb.trim()) || similar()
 }
 
-fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize) -> DiffDetails {
+fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: usize) -> DiffDetails {
     let mut groups = BTreeMap::<&str, UnitPair<'_>>::new();
     let (left_projection, left_units) = left.comparison();
     let (right_projection, right_units) = right.comparison();
@@ -902,26 +947,29 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
         !same
     });
     let mut work = MAX_DIFF_WORK;
-    let mut remaining = changes.len();
-    for (a, b) in changes {
-        // Unused shares spill forward. Avoid dividing tiny budgets into
-        // fragments too short to contain even a hunk header.
-        let share = (*budget / remaining).max(64).min(*budget);
-        remaining -= 1;
-        let rendered = render_line_diff(
-            &left_projection[a.byte_start..a.byte_end],
-            &right_projection[b.byte_start..b.byte_end],
-            share,
-            &mut work,
-        );
-        *budget -= rendered.text.len();
+    // Render once under the snapshot-wide work cap. The two partitions
+    // bound the aggregate input, independent of the number of changed units.
+    let mut diffs: Vec<_> = changes
+        .iter()
+        .map(|(a, b)| {
+            render_line_diff(
+                &left_projection[a.byte_start..a.byte_end],
+                &right_projection[b.byte_start..b.byte_end],
+                usize::MAX,
+                &mut work,
+            )
+        })
+        .collect();
+    allocate_windows(&mut diffs, budget);
+    for ((a, b), rendered) in changes.into_iter().zip(diffs) {
+        let skipped = rendered.limit == Some(DiffLimit::OutputBytes);
         changed_units.push(ChangedUnit {
             alignment_key: b.alignment_key.clone(),
             left: left_summary(a),
             right: right_summary(b),
             line_diff_truncated: rendered.truncated(),
             line_diff_skipped: rendered.limit,
-            line_diff_total_bytes: rendered.total,
+            line_diff_total_bytes: if skipped { None } else { rendered.total },
             line_diff_window_bytes: rendered.total.unwrap_or_default(),
             line_diff: rendered.text,
         });
@@ -932,6 +980,63 @@ fn align_snapshots(left: &DiffSnapshot, right: &DiffSnapshot, budget: &mut usize
         removed_units,
         ambiguous_units,
         unchanged_unit_count,
+    }
+}
+
+// Satisfy small demands first, then split the remainder evenly. When
+// even headers cannot fit, give a document-order prefix usable windows.
+fn allocate_windows(diffs: &mut [LineDiff], mut budget: usize) {
+    let mut active: Vec<_> = diffs.iter_mut().filter(|d| !d.text.is_empty()).collect();
+    if active.iter().map(|d| d.text.len()).sum::<usize>() <= budget {
+        return;
+    }
+    let header = active
+        .iter()
+        .filter_map(|d| d.text.find('\n'))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let count = active.len().min((budget / header).max(1));
+    for diff in &mut active[count..] {
+        diff.text = String::new();
+        diff.limit = Some(DiffLimit::OutputBytes);
+    }
+    active.truncate(count);
+    active.sort_by_key(|d| d.text.len());
+    // Find the common water level before rounding any window to lines.
+    let mut pending = active.as_mut_slice();
+    while !pending.is_empty() && pending[0].text.len() <= budget / pending.len() {
+        budget -= pending[0].text.len();
+        pending = &mut pending[1..];
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let level = budget / pending.len();
+    let remainder = budget % pending.len();
+    let mut spare = 0;
+    let mut ends = Vec::with_capacity(pending.len());
+    for (i, diff) in pending.iter_mut().enumerate() {
+        let share = level + usize::from(i < remainder);
+        // Only pass on bytes that cannot fit another whole line.
+        let cap = (share + spare).min(diff.text.len());
+        let end = diff.text.as_bytes()[..cap]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |n| n + 1);
+        ends.push(end);
+        spare = spare + share - end;
+    }
+    // Later rounding can release enough for earlier lines. Spend that
+    // remainder in stable demand order before discarding any text.
+    for (diff, end) in pending.iter_mut().zip(ends) {
+        let cap = (end + spare).min(diff.text.len());
+        let extra = diff.text.as_bytes()[end..cap]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |n| n + 1);
+        diff.text.truncate(end + extra);
+        spare -= extra;
     }
 }
 
@@ -1099,6 +1204,9 @@ fn render_line_diff(left: &str, right: &str, mut budget: usize, work: &mut usize
             }
         }
     }
+    if diff.len() < total {
+        diff.truncate(diff.rfind('\n').map_or(0, |i| i + 1));
+    }
     LineDiff {
         text: diff,
         total: Some(total),
@@ -1130,7 +1238,7 @@ fn legacy_numbered_link_paths_align_without_changing_archived_keys() {
 fn diff_counts_normalized_bytes_even_when_budget_splits_unicode() {
     let header = "@@ -1,1 +1,1 @@\n";
     let diff = render_line_diff("a\n", "猫\n", header.len() + 5, &mut { MAX_DIFF_WORK });
-    assert_eq!(diff.text, format!("{header}-a\n+"));
+    assert_eq!(diff.text, format!("{header}-a\n"));
     assert!(diff.truncated());
     assert_eq!(diff.total, Some(header.len() + "-a\n+猫\n".len()));
 }
@@ -1196,6 +1304,73 @@ fn versioned_root_keys_preserve_product_identity() {
     };
     assert_eq!(key("Python 3.12"), key("Python 3.13"));
     assert_eq!(key("PostgreSQL 15"), key("PostgreSQL 17"));
+    assert_eq!(key("PG 15"), key("PG 17"));
     assert_ne!(key("RFC 7234"), key("RFC 9111"));
     assert_ne!(key("Python 3.12"), key("PostgreSQL 15"));
+}
+
+#[test]
+fn rounded_windows_reuse_spare_bytes() {
+    let mut diffs = [42, 402].map(|width| {
+        let text = format!(
+            "{}\n{}\n{}",
+            "a".repeat(15),
+            "b".repeat(7),
+            format!("{}\n", "c".repeat(width - 1)).repeat(2)
+        );
+        LineDiff {
+            total: Some(text.len()),
+            text,
+            limit: None,
+        }
+    });
+    assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 828]);
+    allocate_windows(&mut diffs, 140);
+    assert_eq!(diffs.each_ref().map(|d| d.text.len()), [108, 24]);
+}
+
+#[test]
+fn recommended_window_fits_every_computed_diff() {
+    let run = |budget| {
+        let mut work = MAX_DIFF_WORK;
+        let mut diffs: Vec<_> = [20000, 2, 3, 5, 50]
+            .map(|n| render_line_diff(&"a".repeat(n), &"b".repeat(n), usize::MAX, &mut work))
+            .into();
+        allocate_windows(&mut diffs, budget);
+        diffs
+    };
+    for budget in [128, 16000] {
+        let diffs = run(budget);
+        assert!(diffs.iter().any(LineDiff::truncated));
+        assert!(diffs
+            .iter()
+            .all(|d| d.text.is_empty() || d.text.ends_with('\n')));
+        let recommended = diffs.iter().map(|d| d.total.unwrap()).sum();
+        assert!(run(recommended).iter().all(|d| !d.truncated()));
+    }
+}
+
+#[test]
+fn similar_root_bodies_corroborate_bare_versions() {
+    for family in [
+        "Support Ticket",
+        "Issue",
+        "PR",
+        "Case",
+        "Bug",
+        "Order",
+        "Pull Request",
+    ] {
+        let root = |id, suffix| {
+            format!("# {family} {id}\n\nPlease contact the support team for assistance. {suffix}.")
+        };
+        assert!(!related_roots(&root(123, "Alpha"), &root(987, "Beta")));
+        assert!(!related_roots(&root(123, "Alpha"), &root(987, "Alpha")));
+    }
+    assert!(related_roots("# Python 3.12\nAlpha", "# Python 3.13\nBeta"));
+    assert!(related_roots(
+        "# PostgreSQL 15\nWrite ahead logging protects all data on disk.",
+        "# PostgreSQL 17\nWrite ahead logging protects all data on disks."
+    ));
+    assert!(!related_roots("# Issue 123\nalpha", "# Issue 987\nbeta"));
 }

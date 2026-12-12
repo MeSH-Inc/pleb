@@ -554,7 +554,7 @@ pub fn plan_tool_call(
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
 }
 
-/// Fetch URL or public batch.
+/// Fetch URL(s).
 ///
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]
@@ -565,7 +565,7 @@ pub struct FetchToolArguments {
     pub fetch: FetchArguments,
 }
 
-/// Extract text or PDFs offline.
+/// Extract offline.
 ///
 /// Pass exactly one of `content` or `artifact_path`.
 #[derive(JsonSchema)]
@@ -576,7 +576,7 @@ pub struct ExtractToolArguments {
     pub extract: ExtractArguments,
 }
 
-/// Search the web.
+/// Web search.
 #[derive(JsonSchema)]
 pub struct SearchToolArguments {
     #[schemars(flatten)]
@@ -611,7 +611,7 @@ pub enum EvidenceActionKind {
     Delete,
 }
 
-/// Capture and cite evidence.
+/// Manage evidence.
 ///
 /// Collections grant MCP read or write access. Capture acquires a fresh public
 /// representation, while all other actions operate on local snapshots.
@@ -619,7 +619,7 @@ pub enum EvidenceActionKind {
 pub struct EvidenceToolArguments {
     /// Action.
     action: EvidenceActionKind,
-    /// Requires CLI --mcp-access.
+    /// Needs --mcp-access.
     collection: Option<CollectionName>,
     /// URL.
     url: Option<HttpUrl>,
@@ -644,7 +644,7 @@ pub struct EvidenceToolArguments {
     ///
     /// Left diff operand; both operands must be citations or both must be collection/snapshot IDs.
     left: Option<DiffReference>,
-    /// Same form as left.
+    /// Like left.
     ///
     /// Right diff operand; both operands must be citations or both must be collection/snapshot IDs.
     right: Option<DiffReference>,
@@ -1472,7 +1472,7 @@ fn format_mcp_batch_output(
             unreachable!()
         };
         *item = BatchItemResult::Failure(BatchItemFailure {
-            url: std::mem::take(&mut success.url),
+            url: fetch::failure_url(&success.url),
             ok: false,
             kind: "wire_limit".into(),
             exit_code: 1,
@@ -2940,18 +2940,17 @@ fn evidence_summary(budget: WireBudget<'_>, metadata: &Value, original: &[(&str,
                 .max(metadata["total_matches"].as_u64().unwrap_or_default() as usize);
             writeln!(text, "{total} matches").unwrap();
             for (i, hit) in rows("matches").iter().take(20).enumerate() {
-                let citation = hit["snippet_citation"]
+                let citation = hit["citation"]
                     .as_str()
-                    .unwrap_or_else(|| field(hit, "citation"));
-                let parent = field(hit, "citation");
-                let parent = if !parent.is_empty() && parent != citation {
-                    format!(" (parent {parent})")
-                } else {
-                    String::new()
-                };
+                    .unwrap_or_else(|| field(hit, "snippet_citation"));
+                let snippet = hit["snippet_citation"]
+                    .as_str()
+                    .filter(|s| *s != citation)
+                    .map(|s| format!(" (snippet {s})"))
+                    .unwrap_or_default();
                 writeln!(
                     text,
-                    "[{}] {citation}{parent} ({:.160}) — {:.512}",
+                    "[{}] {citation}{snippet} ({:.160}) — {:.512}",
                     i + 1,
                     field(hit, "heading"),
                     field(hit, "snippet")
@@ -3051,6 +3050,17 @@ fn evidence_summary(budget: WireBudget<'_>, metadata: &Value, original: &[(&str,
                 field(metadata, "right_citation")
             )
             .unwrap();
+            if metadata["line_diff_skipped"] == "edit_work"
+                || rows("changed_units")
+                    .iter()
+                    .any(|u| u["line_diff_skipped"] == "edit_work")
+            {
+                writeln!(
+                    text,
+                    "Comparison work limit reached. Diff two smaller citation ranges."
+                )
+                .unwrap();
+            }
             if let Some(diff) = metadata["line_diff"].as_str() {
                 truncated = metadata["line_diff_truncated"] == true || diff.len() > LIMIT;
                 writeln!(
@@ -3385,20 +3395,7 @@ fn tool_success(text: String, structured: Option<Value>) -> Value {
 fn tool_error(structured: bool, mut payload: Value) -> Value {
     if structured {
         payload.as_object_mut().unwrap().remove("exit_code");
-        let hint = match payload["kind"].as_str().unwrap_or_default() {
-            "challenge" | "blocked" => {
-                "Do not retry through pleb. Use an authorized alternative source."
-            }
-            "unsupported_content_type" | "extract_error" => {
-                "Check the input MIME type and supply supported text."
-            }
-            "not_found" | "invalid_citation" => {
-                "List the collection and check the snapshot or citation."
-            }
-            "timeout" | "network" | "transport" => "Check connectivity and retry later.",
-            "robots_disallowed" => "Choose a source that permits access.",
-            _ => "Check the tool arguments and access permissions.",
-        };
+        let hint = crate::fetch::recovery_hint(payload["kind"].as_str().unwrap_or_default());
         payload["hint"] = json!(hint);
         let text = format!(
             "{}: {} {hint}",
@@ -3980,7 +3977,7 @@ mod wire_tests {
             ),
             (
                 json!({"action":"search","matches":[{"citation":"cite:c/id#sec:1","snippet_citation":"cite:c/id#sec:1@2..4"}]}),
-                "cite:c/id#sec:1@2..4 (parent cite:c/id#sec:1)",
+                "cite:c/id#sec:1 (snippet cite:c/id#sec:1@2..4)",
             ),
             (json!({"action":"diff","line_diff":"+ added"}), "+ added"),
             (

@@ -96,17 +96,14 @@ pub fn try_run_sync(
                     println!("No matching passages in `{}`.", result.collection);
                 }
                 for hit in &result.matches {
-                    let citation = hit
+                    let citation = &hit.citation;
+                    let snippet = hit
                         .snippet_citation
                         .as_ref()
-                        .map_or_else(|| hit.citation.clone(), ToString::to_string);
-                    let parent = if citation != hit.citation {
-                        format!(" (parent `{}`)", hit.citation)
-                    } else {
-                        String::new()
-                    };
+                        .map(|s| format!(" (snippet `{s}`)"))
+                        .unwrap_or_default();
                     println!(
-                        "- `{citation}`{parent} ({:.6}) [{} | {}]\n\n  {}\n",
+                        "- `{citation}`{snippet} ({:.6}) [{} | {}]\n\n  {}\n",
                         hit.score,
                         hit.url.as_deref().unwrap_or("local import"),
                         if hit.heading.is_empty() {
@@ -293,7 +290,15 @@ fn print_units(
     id: &pleb::evidence::SnapshotId,
 ) {
     for unit in units {
-        println!("- `{}` {}", unit.citation, unit.heading);
+        println!(
+            "- `{}` {}",
+            unit.citation,
+            if unit.heading_path.is_empty() {
+                unit.heading.clone()
+            } else {
+                unit.heading_path.join(" › ")
+            }
+        );
     }
     let next = offset + units.len();
     if next < total {
@@ -406,7 +411,10 @@ fn print_line_diff(
             use pleb::evidence::diff::DiffLimit;
             let reason = match skipped {
                 Some(DiffLimit::Lines) => "comparison line limit",
-                Some(DiffLimit::EditWork) => "comparison work limit",
+                Some(DiffLimit::EditWork) => {
+                    println!("\n> Comparison work limit (edit_work) reached. Run pleb evidence diff on two smaller citation ranges.");
+                    return;
+                }
                 Some(DiffLimit::OutputBytes) => "shared output byte limit",
                 None => "comparison limit",
             };

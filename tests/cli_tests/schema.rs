@@ -180,6 +180,7 @@ fn invalid_operation() -> Value {
         assert!(output.stdout.is_empty());
         error = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input");
+        assert!(error["hint"].is_string());
         assert_eq!(error["exit_code"], 1);
         let schema = &catalog["errors"]["cli_error_envelope"];
         assert!(schema_accepts(schema, schema, &error));
@@ -1137,7 +1138,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert!(bytes < 9050, "tools/list response grew to {bytes} bytes");
+                assert_eq!(bytes, 9152, "tools/list wire bytes including LF");
             }
 
             eprintln!(
@@ -1165,17 +1166,17 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             .find(|tool| tool["name"] == operation["tool"])
             .unwrap();
         assert!(tool.get("outputSchema").is_none(), "{name}");
-        if name == "status" {
-            assert_eq!(tool["annotations"], json!({"readOnlyHint":true}));
-        }
         assert_eq!(
-            tool.as_object().unwrap().len(),
-            3 + usize::from(name == "status"),
-            "{name}"
+            tool["annotations"],
+            json!({
+                "readOnlyHint": !matches!(name,"fetch"|"evidence"), "idempotentHint": !matches!(name,"fetch"|"evidence"),
+                "destructiveHint": matches!(name,"fetch"|"evidence"), "openWorldHint": !matches!(name,"status"|"extract")
+            })
         );
+        assert_eq!(tool.as_object().unwrap().len(), 4);
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
-            assert!(bytes <= 1170, "evidence descriptor grew to {bytes} bytes");
+            assert!(bytes <= 1270, "evidence descriptor grew to {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             assert_eq!(properties.len(), 15);
             assert!(properties["action"]["enum"].is_array());

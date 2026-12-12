@@ -598,7 +598,13 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             String::from_utf8_lossy(&plain.stderr)
         );
         let text = String::from_utf8(plain.stdout).unwrap();
-        assert!(text.starts_with(&format!("- `{citation}` (")), "{text}");
+        assert!(
+            text.starts_with(&format!(
+                "- `{}` (snippet `{citation}`)",
+                string(hit, "citation")
+            )),
+            "{text}"
+        );
         assert_eq!(
             text.split_once("\n\n  ").unwrap().1,
             format!("{}\n\n", snippet.replace('\n', "\n  "))
@@ -651,8 +657,11 @@ async fn offline_search_snippet_citations_replay_through_cli_and_mcp() {
             if protocol == "2025-06-18" {
                 let text = string(&result["content"][0], "text");
                 assert!(
-                    text.contains(string(hit, "snippet_citation"))
-                        && text.contains(string(hit, "snippet"))
+                    text.contains(&format!(
+                        "[1] {} (snippet {})",
+                        string(hit, "citation"),
+                        string(hit, "snippet_citation")
+                    )) && text.contains(string(hit, "snippet"))
                 );
             }
             let read = send_rpc(
@@ -2508,6 +2517,45 @@ async fn localhost_capture_redacts_redirect_secrets_headers_and_meta_refresh_cre
     let origin = Origin::start().await;
     let collection: pleb::evidence::CollectionName = "audit".parse().unwrap();
 
+    origin.serve(
+        "/robots.txt",
+        Response {
+            status: "200 OK",
+            content_type: "text/plain",
+            headers: "",
+            body: b"User-agent: *\nDisallow: /download/\n".to_vec(),
+        },
+    );
+    origin.serve(
+        "/signed-denied",
+        Response {
+            status: "302 Found",
+            content_type: "text/plain",
+            headers:
+                "Location: /download/SECRET?token=SIGNED\r\nCache-Control: public, max-age=60\r\n",
+            body: Vec::new(),
+        },
+    );
+    let denied = capture_public_snapshot(
+        &context,
+        &collection,
+        &origin.url("/signed-denied"),
+        None,
+        None,
+        McpAccess::None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.kind(), "robots_disallowed");
+    let msg = denied.to_string();
+    assert!(
+        msg.contains(&origin.base)
+            && !msg.contains("/download")
+            && !msg.contains("SECRET")
+            && !msg.contains("SIGNED"),
+        "{msg}"
+    );
+
     // 1. Clean redirect to a signed URL that challenges on 403 must redact query/path
     //    while preserving origin, HTTP status, typed challenge kind, and exit code 2.
     origin.serve(
@@ -2767,6 +2815,7 @@ fn offline_outline_continues_plain_preview_and_aligns_versioned_roots() {
             .count(),
         50
     );
+    assert!(preview.contains("Python 3.12 › Topic 0"));
     assert!(preview.contains("11 more units (run pleb evidence outline audit/"));
     let reference = preview
         .split("pleb evidence outline ")
@@ -2837,6 +2886,25 @@ fn offline_diff_shares_hunks_and_preserves_uncomputed_units() {
             .sum::<usize>()
             <= 256
     );
+    let recommended = units
+        .iter()
+        .map(|u| u["line_diff_window_bytes"].as_u64().unwrap())
+        .sum::<u64>();
+    let full = success(evidence(
+        state,
+        &[
+            "diff",
+            &left,
+            &right,
+            "--max-bytes",
+            &recommended.to_string(),
+        ],
+    ));
+    assert!(full["changed_units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| u["line_diff_truncated"] == false));
     assert_eq!(units[99]["line_diff_skipped"], "output_bytes");
     assert_eq!(units[99]["line_diff_truncated"], true);
     assert!(units[99]["line_diff_total_bytes"].is_null());

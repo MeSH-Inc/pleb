@@ -6,8 +6,8 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{Id, JoinSet};
 
 use super::{
-    fetch_document, parse_http_url, resolve_target_url, sanitize_diagnostic_origin, ContentOutcome,
-    FetchError, FetchOptions, FetchOutput,
+    failure_url, fetch_document, parse_http_url, resolve_target_url, sanitize_diagnostic_origin,
+    ContentOutcome, FetchError, FetchOptions, FetchOutput,
 };
 use crate::context::RuntimeContext;
 use crate::policy::BlockReason;
@@ -37,7 +37,7 @@ pub struct BatchItemSuccess {
     pub next_offset: Option<usize>,
     #[serde(skip)]
     /// Complete rendered feed part boundaries, for subsequent wire cuts.
-    pub feed_ends: Option<Vec<usize>>,
+    pub feed_ends: Option<Vec<crate::extract::FeedBoundary>>,
     #[serde(skip)]
     pub slice_origin: crate::extract::SliceOrigin,
     pub timing_ms: u64,
@@ -63,16 +63,12 @@ impl BatchItemSuccess {
             return;
         };
         if let Some(ends) = &self.feed_ends {
-            let end = ends
-                .iter()
-                .copied()
-                .take_while(|&n| n <= limit)
-                .last()
-                .unwrap_or(0);
+            let boundary = ends.iter().rev().find(|b| b.end <= limit);
+            let end = boundary.map_or(0, |b| b.end);
             self.content = Some(text[..end].to_owned());
             self.content_bytes = end;
             self.truncated = true;
-            self.next_offset = None;
+            self.next_offset = boundary.and_then(|b| b.next_offset);
             for section in &mut self.sections {
                 section.retain_prefix(end);
             }
@@ -96,7 +92,14 @@ impl BatchItemSuccess {
         }
         self.content_bytes = cut.content.len();
         self.content = Some(cut.content);
-        self.next_offset = None;
+        // Ignore a reopened fence and synthetic closing/truncation markers.
+        let origin = self.slice_origin;
+        let progress = cut
+            .next_offset
+            .unwrap_or(cut.slice_origin.source_bytes)
+            .saturating_sub(origin.prefix_bytes)
+            .min(origin.source_bytes);
+        self.next_offset = (progress > 0).then(|| origin.start_offset + progress);
         self.truncated = true;
     }
 }
@@ -154,14 +157,22 @@ impl BatchItemResult {
                 tools: out.tools,
                 ui_gates: out.ui_gates,
             })),
-            Err(err) => Self::Failure(BatchItemFailure {
-                url: url.to_string(),
-                ok: false,
-                error: err.to_string(),
-                kind: err.kind().to_string(),
-                block_reason: err.block_reason(),
-                exit_code: err.exit_code().clamp(1, 255) as u8,
-            }),
+            Err(err) => {
+                let safe = failure_url(url);
+                let err = if safe != url {
+                    super::sanitize_public_capture_error(err)
+                } else {
+                    err
+                };
+                Self::Failure(BatchItemFailure {
+                    url: safe,
+                    ok: false,
+                    error: err.to_string(),
+                    kind: err.kind().to_string(),
+                    block_reason: err.block_reason(),
+                    exit_code: err.exit_code().clamp(1, 255) as u8,
+                })
+            }
         }
     }
 }
@@ -478,7 +489,7 @@ async fn run_batch(
                     host_sems.remove(&host);
                 }
                 let item = item.unwrap_or_else(|| BatchItemResult::Failure(BatchItemFailure {
-                    url: (*url).clone(),
+                    url: failure_url(&url),
                     ok: false,
                     error: "batch worker task failed unexpectedly".to_string(),
                     kind: "runtime_error".to_string(),

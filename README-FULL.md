@@ -702,27 +702,27 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
 | `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
-| `--format` | `format` | `markdown`, `html`, `text`, `axtree` | `markdown` | Output format. `axtree` returns the accessibility tree and requires CDP. |
-| `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Resource policy. |
-| `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |
+| `--format` | `format` | `markdown`, `html`, `text`, `axtree` | `markdown` | Format. `axtree` returns the accessibility tree and requires CDP. |
+| `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
+| `--offset` | `offset` | integer | `0` | Resume byte. |
 | `--no-navigate` | `no_navigate` | boolean | — | Read the CDP tab in place. Never navigates or mutates the page. Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected origin. |
-| `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
+| `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
-| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP manifest. |
-| `--no-images` | `no_images` | boolean | — | Drop Markdown images. |
-| `--no-links` | `no_links` | boolean | — | Unwrap Markdown links. |
+| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
+| `--no-images` | `no_images` | boolean | — | Drop images. |
+| `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | BM25 query. Projects long Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
-| `--section` | `sections` | list of string, at most `16` | — | Sections by heading. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
-| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte budget. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
+| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
-| `--metadata-only` | `metadata_only` | boolean | — | Omit the body. |
+| `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 | `--render` | `render` | `auto`, `cef`, `cdp`, `cronet` | `auto` | Transport. |
-| `--source` | `source` | `auto`, `negotiate`, `literal` | `auto` | Source selection. `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation. |
+| `--source` | `source` | `auto`, `negotiate`, `literal` | `auto` | Source. `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation. |
 | `--robots` | `robots` | `respect`, `ignore` | `ignore` | robots.txt policy. |
 | `--no-cache` | `no_cache` | boolean | — | Skip the page cache. |
 | `--expect-sha256` | `expected_sha256` | 64 hex digits | — | Expected SHA-256. A different digest of the acquired representation fails with `digest_mismatch`. |
-| `--stage-resources` | `stage_resources` | list of string | — | Resources to stage. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
+| `--stage-resources` | `stage_resources` | list of string | — | Stage assets. Copy IDs from the page's resource manifest or cue; small text resources are inlined. |
 | `--scroll` | `scroll` | integer `0..=20` | `0` | Scroll steps. |
 | `--wait-for-selector` | `wait_for_selector` | string | — | CSS selector to await. |
 <!-- /pleb:reference -->
@@ -777,17 +777,17 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--offset` | `offset` | integer | `0` | Start byte from `Next-Offset`. |
 | `--url` | `url` | HTTP(S) URL | — | Base URL; never fetched. Resolves relative links and supplies the base href fallback and metadata; relative links stay unexpanded without it. |
 | `--content-type` | `content_type` | string | — | Input MIME type. Inferred from the file or URL extension when omitted; defaults to `text/html`. |
-| `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Extraction scope. |
+| `--scope` | `scope` | `clean`, `article`, `full` | `clean` | Scope. |
 | `--reveal` | `reveal` | `none`, `tabs`, `disclosures`, `all` | `none` | Panels to reveal. Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM. `none`: Keep hidden and collapsed panels pruned. `tabs`: In-landmark `[role="tabpanel"]` tabs. `disclosures`: Collapsed disclosures with explicit targets or an unambiguous hidden sibling. `all`: Tabs and disclosures. |
-| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP manifest. |
-| `--no-images` | `no_images` | boolean | — | Drop Markdown images. |
-| `--no-links` | `no_links` | boolean | — | Unwrap Markdown links. |
+| `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
+| `--no-images` | `no_images` | boolean | — | Drop images. |
+| `--no-links` | `no_links` | boolean | — | Unwrap links. |
 | `--focus` | `focus` | string | — | BM25 query. Projects long Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
-| `--section` | `sections` | list of string, at most `16` | — | Sections by heading. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
-| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte budget. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
+| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
-| `--metadata-only` | `metadata_only` | boolean | — | Omit the body. |
+| `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 <!-- /pleb:reference -->
 
 `--reveal` performs static rescue only. Network flags such as `--max-response-bytes` are unknown to `pleb extract`. `--metadata-only` requires `--json`, and `-o` writes atomically only after success. Unsupported binary inputs and corrupt or encrypted PDFs exit `5` (`unsupported_content_type`); valid UTF-16 BOM or UTF-16 HTML and valid PDFs are accepted.
@@ -883,7 +883,9 @@ pleb skill install          # Write bundled SKILL.md into local agent skill dire
 
 For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes. When `focus` is set and `max_bytes` is omitted, the default is `16000` bytes. Use `offset` with the returned `Next-Offset` to continue.
 
-The complete `tools/list` JSON-RPC response line stays under 9,216 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`.
+Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
+
+The complete `tools/list` JSON-RPC response line stays under 9,216 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`. All seven tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
 MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 

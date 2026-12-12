@@ -4,7 +4,7 @@ use url::Url;
 use super::dom::ParsedHtml;
 use super::markdown::{compact_markdown, format_destination};
 use super::url::{resolve_and_clean_url, ResolvedUrl};
-use super::{ExtractOptions, ExtractedDocument, ExtractionScope, OutputFormat};
+use super::{ExtractOptions, ExtractedDocument, ExtractionScope, FeedBoundary, OutputFormat};
 
 const MAX_FEED_ITEMS: usize = 50;
 const MAX_FEED_EXCERPT_BYTES: usize = 360;
@@ -95,9 +95,13 @@ pub fn extract_feed(
         }
         rendered.push_str(separator);
         rendered.push_str(&part);
-        ends.push(rendered.len());
+        ends.push(FeedBoundary {
+            end: rendered.len(),
+            next_offset: Some(rendered.len()),
+        });
         shown += usize::from(i >= header);
     }
+    let resume = (clipped && !rendered.is_empty()).then_some(rendered.len());
     let truncated = clipped || shown < total;
     let warning = truncated.then(|| {
         if options.format == OutputFormat::Markdown
@@ -110,7 +114,10 @@ pub fn extract_feed(
             let note = format!("{separator}_Showing {shown} of {total} entries._");
             if rendered.len() + note.len() <= budget {
                 rendered.push_str(&note);
-                ends.push(rendered.len());
+                ends.push(FeedBoundary {
+                    end: rendered.len(),
+                    next_offset: resume,
+                });
             }
         }
         format!("feed contains {total} entries; showing first {shown}")
@@ -118,6 +125,7 @@ pub fn extract_feed(
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
     if !options.outline {
         doc.feed_ends = Some(ends);
+        doc.next_offset = resume;
     }
     Ok(doc)
 }
@@ -135,7 +143,8 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
     let mut start = 0;
     let parts: Vec<_> = ends
         .iter()
-        .map(|&end| {
+        .map(|boundary| {
+            let end = boundary.end;
             let part = (start, &source[start..end]);
             start = end + 2;
             part
@@ -157,7 +166,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
         }
         masks.fill(0);
         for (h, mask) in headings.iter().zip(membership) {
-            let idx = ends.partition_point(|&end| end <= h.start);
+            let idx = ends.partition_point(|boundary| boundary.end <= h.start);
             masks[idx] |= mask;
         }
         doc.section_matches = matches;
@@ -183,7 +192,10 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             if options.condense_focus_misses {
                 doc.truncated = false;
                 super::apply_document_projection(doc, super::focus_stub(budget));
-                doc.feed_ends = Some(vec![doc.content.len()]);
+                doc.feed_ends = Some(vec![FeedBoundary {
+                    end: doc.content.len(),
+                    next_offset: None,
+                }]);
                 return;
             }
             doc.warning = Some("focus query matched no entries, showing feed prefix".into());
@@ -196,15 +208,18 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
     let mut clipped = false;
     let mut section_offset = 0;
     for ((start, part), mask) in parts.into_iter().zip(masks) {
-        if mask == 0 || (options.sections.is_empty() && start < options.offset) {
+        if mask == 0 {
             continue;
         }
-        if !options.sections.is_empty() {
-            let offset = section_offset;
+        let offset = if options.sections.is_empty() {
+            start
+        } else {
+            let relative = section_offset;
             section_offset += part.len() + 2;
-            if offset < options.offset {
-                continue;
-            }
+            relative
+        };
+        if offset < options.offset {
+            continue;
         }
         let sep = if doc.content.is_empty() { "" } else { "\n\n" };
         let begin = doc.content.len() + sep.len();
@@ -218,7 +233,11 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
         }
         doc.content.push_str(sep);
         doc.content.push_str(part);
-        output_ends.push(doc.content.len());
+        output_ends.push(FeedBoundary {
+            end: doc.content.len(),
+            next_offset: (options.focus.is_none() && options.sections.len() <= 1)
+                .then_some(offset + part.len()),
+        });
         focus::account_section(
             &mut doc.section_matches,
             mask,
@@ -226,6 +245,10 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             false,
         );
     }
+    doc.next_offset = output_ends
+        .last()
+        .filter(|_| clipped)
+        .and_then(|b| b.next_offset);
     doc.truncated |= clipped;
     doc.slice_origin.source_bytes = doc.content.len();
     doc.feed_ends = Some(output_ends);

@@ -108,7 +108,7 @@ pub enum FetchError {
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
 
-    #[error("blocked by robots.txt on {host}: {url}")]
+    #[error("blocked by robots.txt on {host}: {}", robots_diagnostic(.url))]
     RobotsDisallowed { host: String, url: String },
 
     #[error("HTTP {status} blocked ({reason}) fetching {url}: {detail}")]
@@ -448,7 +448,7 @@ pub struct FetchOutput {
     pub next_offset: Option<usize>,
     #[serde(skip)]
     /// Complete rendered feed part boundaries, for subsequent wire cuts.
-    pub feed_ends: Option<Vec<usize>>,
+    pub feed_ends: Option<Vec<crate::extract::FeedBoundary>>,
     #[serde(skip)]
     pub slice_origin: crate::extract::SliceOrigin,
     #[serde(skip)]
@@ -776,6 +776,55 @@ pub enum FetchTarget {
     },
 }
 
+pub fn recovery_hint(kind: &str) -> &'static str {
+    match kind {
+        "challenge" | "blocked" => {
+            "Do not retry through pleb. Use an authorized alternative source."
+        }
+        "unsupported_content_type" | "extract_error" => {
+            "Check the input MIME type and supply supported text."
+        }
+        "not_found" | "invalid_citation" => {
+            "List the collection and check the snapshot or citation."
+        }
+        "timeout" | "network" | "transport" => "Check connectivity and retry later.",
+        "robots_disallowed" => "Choose a source that permits access.",
+        _ => "Check the tool arguments and access permissions.",
+    }
+}
+
+fn sensitive_url(url: &url::Url) -> bool {
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || crate::policy::page_cache::credential_query(url)
+        || url.query_pairs().any(|(key, _)| {
+            key.eq_ignore_ascii_case("sig") || key.eq_ignore_ascii_case("signature")
+        })
+}
+
+pub(crate) fn failure_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(url) if sensitive_url(&url) => sanitize_capture_origin(raw),
+        Err(_) if raw.contains(['?', '#', '@']) => "redacted-origin".into(),
+        _ => raw.into(),
+    }
+}
+
+fn robots_diagnostic(raw: &str) -> String {
+    diagnostic_path(&failure_url(raw))
+}
+
+pub(crate) fn diagnostic_path(raw: &str) -> String {
+    let origin = sanitize_capture_origin(raw);
+    match url::Url::parse(raw) {
+        Ok(url) if origin != "redacted-origin" && raw != origin => {
+            format!("{origin}{}", url.path())
+        }
+        _ => origin,
+    }
+}
+
 /// Returns only the normalized `scheme://host[:port]` origin for allowlisted
 /// authenticated diagnostics (stripping paths, queries, fragments, userinfo).
 pub fn sanitize_diagnostic_origin(raw: &str) -> String {
@@ -893,7 +942,7 @@ pub(crate) fn sanitize_public_capture_error(err: FetchError) -> FetchError {
         }
         FetchError::RobotsDisallowed { host, url } => FetchError::RobotsDisallowed {
             host,
-            url: sanitize_capture_origin(&url),
+            url: robots_diagnostic(&url),
         },
         FetchError::Blocked {
             url,
@@ -1995,6 +2044,47 @@ mod tests {
     use crate::extract::{ResourceDescriptor, ResourceSalience};
     use crate::policy::{RawSourceCandidate, RawSourceKind};
     use crate::transport::TransportError;
+
+    #[test]
+    fn robots_reports_public_path_but_only_authenticated_origin() {
+        let err = FetchError::RobotsDisallowed {
+            host: "example.org".into(),
+            url: "https://example.org/blocked/doc?lang=en".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "blocked by robots.txt on example.org: https://example.org/blocked/doc"
+        );
+        for raw in [
+            "https://user:secret@example.org/blocked/doc",
+            "https://example.org/blocked/doc?token=hidden",
+            "https://example.org/blocked/doc#private",
+            "https://example.org/blocked/doc?sig=signed",
+        ] {
+            assert_eq!(robots_diagnostic(raw), "https://example.org");
+        }
+        assert!(!sanitize_authenticated_error(err)
+            .to_string()
+            .contains("/blocked"));
+    }
+
+    #[test]
+    fn batch_failure_redacts_credentials_in_both_fields() {
+        for suffix in ["?access_token=SECRET", "#private", "?token=SECRET#private"] {
+            let url = format!("https://example.org/denied/SECRET{suffix}");
+            let err = FetchError::RobotsDisallowed {
+                host: "example.org".into(),
+                url: url.clone(),
+            };
+            let row = BatchItemResult::from_result(&url, Err(err), false);
+            let json = serde_json::to_value(row).unwrap();
+            assert_eq!(json["url"], "https://example.org");
+            assert_eq!(
+                json["error"],
+                "blocked by robots.txt on example.org: https://example.org"
+            );
+        }
+    }
 
     #[test]
     fn static_reveal_only_escalates_network_blocks() {

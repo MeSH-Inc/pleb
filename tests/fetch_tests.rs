@@ -123,6 +123,69 @@ fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn localhost_google_challenge_precedes_meta_refresh() {
+    // A loopback HTTP proxy preserves the Google host without external DNS.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(AtomicUsize::new(0));
+    let hits = requests.clone();
+    let follows = targets.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = proxy.accept().await {
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let body = if request
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .contains("/sorry/index")
+            {
+                hits.fetch_add(1, Ordering::SeqCst);
+                r#"<html><head><meta http-equiv="refresh" content="0; url=/destination"></head><body>unusual traffic</body></html>"#
+            } else {
+                follows.fetch_add(1, Ordering::SeqCst);
+                "destination"
+            };
+            let _ = socket
+                .write_all(&http_response("200 OK", "text/html", body.as_bytes()))
+                .await;
+        }
+    });
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().into(),
+        proxy: Some(format!("http://{addr}")),
+        no_web_bot_auth: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = fetch_document(
+        &ctx,
+        "http://www.google.com/sorry/index",
+        &FetchOptions {
+            source: SourceMode::Literal,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    server.abort();
+    assert!(
+        matches!(err, FetchError::Challenge { status: 200, .. }),
+        "{err}"
+    );
+    assert_eq!(
+        err.block_reason(),
+        Some(pleb::policy::BlockReason::BotChallenge)
+    );
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(targets.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn fetch_pipeline_end_to_end_against_local_server() {
     let base = spawn_mock_server().await;
     let state_dir = TempStateDir::new();

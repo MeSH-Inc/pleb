@@ -808,6 +808,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } = arguments
                 .validate(&validation)
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+            opts.extract.raw_available = true;
             opts.extract.max_entries = max_entries.map(|n| n.as_usize());
             opts.referer = referer;
             let respect_robots = opts.respect_robots;
@@ -1129,6 +1130,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
             let (format, scope) = (opts.extract.format, opts.extract.scope);
+            let source = opts.source;
             let batch_opts = BatchFetchOptions {
                 fetch: opts,
                 concurrency,
@@ -1210,6 +1212,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     match item {
                         BatchItemResult::Success(s) => {
                             if !quiet {
+                                if let Some(cue) = markdown_source_cue(source, &s.strategy) {
+                                    eprintln!("{cue}");
+                                }
                                 if let Some(ref warning) = s.warning {
                                     let warn_url = if batch_is_authenticated {
                                         fetch::sanitize_diagnostic_origin(&s.url)
@@ -1260,7 +1265,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             if capped && page.len() > budget {
                                 let mut short = s.clone();
                                 let framing = page.len().saturating_sub(s.content_bytes)
-                                    + " | Truncated: true".len();
+                                    + " | Truncated: true | Next-Offset: ".len()
+                                    + usize::MAX.to_string().len();
                                 short.limit_content(
                                     budget.saturating_sub(framing),
                                     format == OutputFormat::Markdown,
@@ -2668,6 +2674,7 @@ fn emit_cli_error(err: &CliError, json: bool) {
             "error": err.message,
             "kind": err.kind,
             "exit_code": err.exit_code,
+            "hint": fetch::recovery_hint(err.kind),
         });
         if let Some(reason) = err.block_reason {
             payload["block_reason"] = serde_json::json!(reason);
@@ -2710,6 +2717,12 @@ fn staged_asset_cue(res: &fetch::StagedAssetOutput, authenticated: bool) -> Stri
     )
 }
 
+fn markdown_source_cue(source: pleb::policy::SourceMode, strategy: &str) -> Option<String> {
+    (source == pleb::policy::SourceMode::Auto
+        && matches!(strategy, "markdown_mirror" | "markdown_negotiated"))
+    .then(|| format!("Using {strategy}. Pass --source literal for live HTML and UI gates."))
+}
+
 fn fetch_stderr_cues(
     res: &fetch::FetchOutput,
     options: &FetchOptions,
@@ -2717,6 +2730,7 @@ fn fetch_stderr_cues(
 ) -> Vec<String> {
     let mut cues = Vec::new();
     let surface = Surface::CliFetch;
+    cues.extend(markdown_source_cue(options.source, &res.strategy));
     if !authenticated {
         cues.extend(res.title.as_ref().map(|title| format!("Title: {title}")));
         cues.extend(pleb::extract::format_provenance_line(
@@ -2765,9 +2779,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_jsonl_charges_escaped_content_and_metadata() {
-        let content = "\\\"\n猫\0".repeat(3000);
-        let row = BatchItemResult::Success(Box::new(fetch::BatchItemSuccess {
+    fn only_automatic_markdown_needs_a_literal_source_cue() {
+        use pleb::policy::SourceMode;
+        for strategy in ["markdown_mirror", "markdown_negotiated"] {
+            assert!(markdown_source_cue(SourceMode::Auto, strategy)
+                .unwrap()
+                .contains("--source literal"));
+            assert!(markdown_source_cue(SourceMode::Negotiate, strategy).is_none());
+        }
+        assert!(markdown_source_cue(SourceMode::Auto, "cronet").is_none());
+    }
+
+    fn batch_success(content: String) -> fetch::BatchItemSuccess {
+        fetch::BatchItemSuccess {
             url: "https://example.org/".into(),
             final_url: "https://example.org/".into(),
             representation_url: None,
@@ -2785,7 +2809,11 @@ mod tests {
             truncated: false,
             next_offset: None,
             feed_ends: None,
-            slice_origin: Default::default(),
+            slice_origin: pleb::extract::SliceOrigin {
+                start_offset: 100,
+                prefix_bytes: 0,
+                source_bytes: content.len(),
+            },
             timing_ms: 0,
             content_bytes: content.len(),
             warning: None,
@@ -2794,11 +2822,28 @@ mod tests {
             sections: vec![],
             tools: vec![],
             ui_gates: vec![],
-        }));
+        }
+    }
+
+    #[test]
+    fn batch_jsonl_charges_escaped_content_and_metadata() {
+        let row = BatchItemResult::Success(Box::new(batch_success("\\\"\n猫\0".repeat(3000))));
         let record = bounded_jsonl(0, &row, BATCH_BYTES / 4, true).unwrap();
         assert!(4 * record.len() <= BATCH_BYTES);
         let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
         assert_eq!(value["truncated"], true);
+        let end = value["next_offset"].as_u64().unwrap() as usize - 100;
+        let source = "\\\"\n猫\0".repeat(3000);
+        let shown = value["content"]
+            .as_str()
+            .unwrap()
+            .strip_suffix("\n\n[... truncated]")
+            .unwrap();
+        assert!(!shown.is_empty() && source.starts_with(shown));
+        assert_eq!(
+            end,
+            shown.len() + usize::from(source[shown.len()..].starts_with('\n'))
+        );
         assert_eq!(
             value["content_bytes"],
             value["content"].as_str().unwrap().len()
@@ -2809,11 +2854,58 @@ mod tests {
         let first = "## First\n\ncomplete";
         let content = format!("{first}\n\n## Second\n\n{}", "\"".repeat(600));
         feed.content_bytes = content.len();
-        feed.feed_ends = Some(vec![first.len(), content.len()]);
+        feed.feed_ends = Some(
+            [first.len(), content.len()]
+                .map(|end| pleb::extract::FeedBoundary {
+                    end,
+                    next_offset: Some(100 + end),
+                })
+                .into(),
+        );
         feed.content = Some(content);
         let bytes = bounded_jsonl(1, &BatchItemResult::Success(feed), 1024, true).unwrap();
         let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["content"], first);
+        assert_eq!(result["next_offset"], 100 + first.len());
+    }
+
+    #[test]
+    fn feed_wire_cuts_resume_in_projection_coordinates() {
+        use pleb::extract::{extract_document, ExtractOptions};
+        let input = r#"{"version":"https://jsonfeed.org/version/1","title":"News","items":[{"title":"Item one","content_text":"needle first"},{"title":"Other","content_text":"skip"},{"title":"Item two","content_text":"needle last"}]}"#;
+        let url = "https://example.org/feed.json".parse().unwrap();
+        for (focus, selectors, resumable) in [
+            (None, vec![], true),
+            (None, vec!["Item"], true),
+            (Some("needle"), vec![], false),
+            (None, vec!["Item one", "Item two"], false),
+        ] {
+            let mut opts = ExtractOptions {
+                focus: focus.map(String::from),
+                sections: selectors.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            let extract = |opts: &ExtractOptions| {
+                extract_document(input, &url, Some("application/feed+json"), opts).unwrap()
+            };
+            let doc = extract(&opts);
+            let first = doc.feed_ends.as_ref().unwrap()[0];
+            assert!(first.end < doc.content.len());
+            assert_eq!(first.next_offset, resumable.then_some(first.end));
+            let mut row = batch_success(doc.content.clone());
+            row.feed_ends = doc.feed_ends;
+            row.slice_origin = doc.slice_origin;
+            row.limit_content(first.end, true);
+            assert_eq!(row.next_offset, first.next_offset);
+            assert_eq!(row.content.as_deref(), Some(&doc.content[..first.end]));
+            opts.max_bytes = Some(first.end);
+            assert_eq!(extract(&opts).next_offset, first.next_offset);
+            if let Some(offset) = first.next_offset {
+                opts.max_bytes = None;
+                opts.offset = offset;
+                assert_eq!(extract(&opts).content, doc.content[first.end + 2..]);
+            }
+        }
     }
 
     #[test]

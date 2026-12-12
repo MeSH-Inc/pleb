@@ -213,12 +213,6 @@ pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
             let schema = typed_input(operation);
             let mut input = compact_tool_input(schema.clone());
             match operation {
-                SchemaOperation::Fetch => {
-                    for (name, property) in schema["properties"].as_object().unwrap() {
-                        input["properties"][name]["description"] =
-                            json!(description_summary(property));
-                    }
-                }
                 SchemaOperation::Extract => {
                     // The byte cap has no equivalent JSON Schema length constraint.
                     input["properties"]["content"]["description"] =
@@ -234,6 +228,11 @@ pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
                 _ => {}
             }
             let hints: &[&str] = match operation {
+                SchemaOperation::Fetch => &[
+                    "url", "format", "scope", "render", "source", "resources", "stage_resources",
+                    "focus", "sections", "offset", "max_bytes", "no_images", "no_links",
+                    "metadata_only", "tools",
+                ],
                 SchemaOperation::Evidence => {
                     &["action", "collection", "citation", "query", "left", "right"]
                 }
@@ -250,9 +249,14 @@ pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
                 "description": description_summary(schema),
                 "inputSchema": input,
             });
-            if operation == SchemaOperation::Status {
-                tool["annotations"] = json!({"readOnlyHint":true});
-            }
+            // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
+            let writes = matches!(operation, SchemaOperation::Fetch | SchemaOperation::Evidence);
+            tool["annotations"] = json!({
+                "readOnlyHint": !writes,
+                "destructiveHint": writes,
+                "idempotentHint": !writes,
+                "openWorldHint": !matches!(operation, SchemaOperation::Status | SchemaOperation::Extract),
+            });
             tool
         })
     })
@@ -300,7 +304,7 @@ fn typed_input(operation: SchemaOperation) -> &'static Value {
             Map => catalog_input_schema::<MapToolArguments>(),
             Evidence => catalog_input_schema::<EvidenceToolArguments>(),
             Status => json!({
-                "description": "Report runtime and credential status.",
+                "description": "Runtime status.",
                 "type": "object",
                 "properties": {}
             }),
@@ -757,7 +761,7 @@ fn output_definitions() -> Value {
         "BatchItemSuccess": object(batch_success_required, batch_success_optional),
         "BatchItemFailure": object(batch_failure_required, error_optional.clone()),
 
-        "ErrorEnvelope": object(error_required.clone(), error_optional.clone()),
+        "ErrorEnvelope": object(error_required.clone(), json!({"block_reason":reference("BlockReason"),"hint":string})),
         "BlockReason": {
             "enum": ["cloudflare_challenge", "bot_challenge", "edge_waf_block", "origin_forbidden",
                 "login_wall", "cookie_wall", "rate_limited"]

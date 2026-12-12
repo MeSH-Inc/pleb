@@ -18,15 +18,15 @@ use crate::policy::{RenderMode, ResourcePolicy, RobotsPolicy, SourceMode};
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct FetchDocumentArguments {
-    /// Output format.
+    /// Format.
     ///
     /// `axtree` returns the accessibility tree and requires CDP.
     #[arg(long, value_enum, default_value_t)]
     pub format: OutputFormat,
-    /// Resource policy.
+    /// Assets.
     #[arg(long, value_enum, default_value_t)]
     pub resources: ResourcePolicy,
-    /// Start byte from `Next-Offset`.
+    /// Resume byte.
     #[arg(long, default_value_t)]
     pub offset: ByteOffset,
     /// Read the CDP tab in place.
@@ -45,7 +45,7 @@ pub struct AcquisitionArguments {
     /// Transport.
     #[arg(long, value_enum, default_value_t)]
     pub render: RenderMode,
-    /// Source selection.
+    /// Source.
     ///
     /// `negotiate` requests structured sources; `literal` disables host rewrites, forge
     /// raw-source rewrites and negotiation.
@@ -66,7 +66,7 @@ pub struct AcquisitionArguments {
         value_name = "SHA256"
     )]
     pub expected_sha256: Option<Sha256Digest>,
-    /// Resources to stage.
+    /// Stage assets.
     ///
     /// Copy IDs from the page's resource manifest or cue; small text resources are inlined.
     #[arg(long, value_delimiter = ',', value_name = "ID")]
