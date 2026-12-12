@@ -106,7 +106,7 @@ Methodology notes:
   ```bash
   brew install MeSH-Inc/tap/pleb
   ```
-- **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` and Sigstore Cosign `.bundle`) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (and Cosign bundle), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
+- **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz`, `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`, or `pleb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz` (plus `.sha256` / `SHA256SUMS` and SPDX 2.3 SBOM) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum (see [SECURITY.md](SECURITY.md)), and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
 From `crates.io` (pure-Rust `http1` with `rustls` TLS fallback):
 

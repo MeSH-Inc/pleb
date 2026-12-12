@@ -75,7 +75,7 @@ Include, where possible:
 ## 4. Verifying `1.0.0` Release Artifacts
 
 Every official `1.0.0` release archive ships with:
-1. **SHA-256 digest** (`<archive>.sha256`) verifiable via `shasum -a 256 -c` / `sha256sum -c`.
-2. **Sigstore Cosign bundle & SLSA provenance** signed keyless via Buildkite OIDC and recorded in the public Rekor transparency log (`cosign verify-blob --bundle <archive>.bundle --certificate-oidc-issuer https://agent.buildkite.com ...`).
-3. **macOS Developer ID signature & Apple notarization** on `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` (`codesign --verify --deep --strict` and `spctl --assess --type execute`).
-4. **SBOM & `THIRD_PARTY_NOTICES.md`** enumerating Rust crate dependencies, mirrored Chromium Cronet provenance, Mozilla PSL (MPL-2.0), and Adobe PDF CMaps.
+1. **SHA-256 digest** (`<archive>.sha256` and combined `SHA256SUMS`) verifiable via `shasum -a 256 -c` / `sha256sum -c`.
+2. **macOS Developer ID signature, Hardened Runtime & Apple notarization** on `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` (`codesign --verify --deep --strict` and `codesign -dvv` confirming `Developer ID Application: Memory Sync Hub LLC`, Hardened Runtime `0x10000`, and an Apple notarization ticket recorded by CDHash via `xcrun notarytool`).
+3. **SPDX 2.3 SBOM & `THIRD_PARTY_NOTICES.md`** (`pleb-v<VERSION>.sbom.json`) enumerating all pinned Rust crate dependencies, mirrored Chromium Cronet provenance, Mozilla PSL (MPL-2.0), and Adobe PDF CMaps.
+4. **Sigstore Cosign bundles (`.bundle`, when Buildkite OIDC publishing is active):** `.buildkite/scripts/release-sign-and-attest.sh` generates keyless Sigstore Cosign bundles via Buildkite OIDC (`cosign verify-blob --bundle <archive>.bundle --certificate-oidc-issuer https://agent.buildkite.com ...`) on releases built by the Buildkite `release-publish` queue.

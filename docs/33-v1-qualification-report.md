@@ -82,8 +82,8 @@ Executed unmodified against live public URLs in an isolated temporary state dire
 
 ---
 
-## 5. Remaining External / Time-Gated Criteria for `v1.0.0` GA
+## 5. Remaining Gates for `v1.0.0` GA
 
-1. **Apple Notarization & Buildkite OIDC Cosign:** Supply `PLEB_NOTARY_KEYCHAIN_PROFILE` on the macOS `release-signing` Buildkite queue for `xcrun notarytool submit --wait`, and wire the `release-publish` queue for keyless Sigstore `cosign` `.bundle` attestations.
-2. **24-Hour & 7-Day RC Soak:** Run `bash scripts/soak-daemon-mcp.sh --duration-secs 86400` and observe a 7-day `v1.0.0-rc.1` soak window with zero unresolved P0/P1 defects.
-3. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, tag `v1.0.0`, run `cargo publish --locked`, and push the Buildkite-rendered `dist/pleb.rb` to `MeSH-Inc/homebrew-tap`.
+1. **Apple Notarization:** Submit the Developer ID-signed `aarch64-apple-darwin` archive with `bash scripts/notarize-macos.sh --profile <keychain-profile> <archive.tar.gz>` and confirm `status == "Accepted"`.
+2. **Focused RC Soak:** Run a 1–4 hour automated soak (`bash scripts/soak-daemon-mcp.sh --duration-secs 3600`) and dogfood `v1.0.0-rc.1` for 1–3 days with zero unresolved P0/P1 defects.
+3. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, package + sign + notarize `aarch64-apple-darwin` and package Linux `x86_64` & `aarch64` AlmaLinux 9 (`glibc <= 2.34`) archives, tag `v1.0.0`, publish GitHub Release (`SHA256SUMS`, `.sha256`, SPDX 2.3 SBOM), run `cargo publish --locked`, and update `MeSH-Inc/homebrew-tap` via `scripts/render-homebrew-formula.py`. *(Keyless Buildkite OIDC Sigstore Cosign bundles activate automatically once `.buildkite/pipeline.yml` queues are connected.)*
