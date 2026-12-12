@@ -3779,7 +3779,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         .await
         .expect("HTTP/1.1 fallback should recover after repeated primary resets");
     assert_eq!(recovered.status_code, 200);
-    assert_eq!(recovered.strategy, "reqwest");
+    assert_eq!(recovered.strategy, "http1");
     assert!(recovered.escalated);
     assert!(recovered
         .content

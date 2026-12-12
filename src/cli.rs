@@ -380,7 +380,7 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArguments,
     },
-    /// Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+    /// Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,

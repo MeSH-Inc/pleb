@@ -355,4 +355,23 @@ fn binary_only_library_boundary_is_preserved() {
             "src/transport/mod.rs must not publicly expose `{forbidden}`"
         );
     }
+
+    // S09 standing gate: zero stale `reqwest` references in primary docs or transport code.
+    for doc in [
+        "README.md",
+        "README-FULL.md",
+        "llms.txt",
+        "llms-full.txt",
+        "skills/pleb/SKILL.md",
+        "src/transport/mod.rs",
+        "src/transport/encoding.rs",
+        "src/context.rs",
+        "src/main.rs",
+    ] {
+        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        assert!(
+            !text.to_ascii_lowercase().contains("reqwest"),
+            "{doc} still contains stale reqwest reference"
+        );
+    }
 }

@@ -531,7 +531,7 @@ impl HttpResponse {
 enum TransportBackend {
     #[cfg(feature = "cronet")]
     Cronet { engine: cronet::Engine },
-    Reqwest {
+    Http1 {
         client: http1::Http1Client,
         cookie_jar: Option<Arc<std::sync::Mutex<SessionCookieJar>>>,
     },
@@ -545,7 +545,7 @@ enum TransportBackend {
     },
 }
 
-/// Network transport client backed by Cronet/reqwest directly or the warm daemon.
+/// Network transport client backed by Cronet/HTTP/1.1 directly or the warm daemon.
 pub struct TransportClient {
     backend: TransportBackend,
     default_timeout: Duration,
@@ -590,7 +590,7 @@ pub(crate) fn shared_native_root_store() -> Result<Arc<rustls::RootCertStore>> {
 }
 
 /// Process-wide cached `rustls::ClientConfig` for HTTP/1.1 clients.
-pub(crate) fn shared_reqwest_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     if let Some(cfg) = TLS_CONFIG.get() {
         return Ok(Arc::clone(cfg));
@@ -628,8 +628,8 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
-fn build_reqwest_client(proxy: Option<&str>, _http1_only: bool) -> Result<http1::Http1Client> {
-    let mut builder = http1::Http1Client::builder(shared_reqwest_tls_config()?)
+fn build_http1_client(proxy: Option<&str>) -> Result<http1::Http1Client> {
+    let mut builder = http1::Http1Client::builder(shared_http1_tls_config()?)
         .user_agent(chrome_user_agent())
         .redirect_policy(http1::RedirectPolicy::None);
 
@@ -645,7 +645,7 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_reqwest_client(None, true)?;
+    let client = build_http1_client(None)?;
     let _ = CLIENT.set(client.clone());
     Ok(CLIENT.get().cloned().unwrap_or(client))
 }
@@ -658,10 +658,10 @@ impl TransportClient {
     pub fn new_direct(storage_path: &Path, proxy: Option<&str>, timeout: Duration) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         // Cronet's prebuilt library ignores experimental "proxy_rules" and would silently
-        // fail open to direct egress. Route explicit --proxy traffic to reqwest so proxy
-        // routing is enforced and fails closed when the proxy is unreachable.
+        // fail open to direct egress. Route explicit --proxy traffic to the owned HTTP/1.1
+        // client so proxy routing is enforced and fails closed when the proxy is unreachable.
         if has_explicit_proxy {
-            return Self::new_reqwest(proxy, timeout, false, true);
+            return Self::new_http1_inner(proxy, timeout, true);
         }
         #[cfg(feature = "cronet")]
         {
@@ -675,23 +675,23 @@ impl TransportClient {
         #[cfg(not(feature = "cronet"))]
         {
             let _ = storage_path;
-            Self::new_reqwest(proxy, timeout, false, true)
+            Self::new_http1_inner(proxy, timeout, true)
         }
     }
 
-    /// Build a direct HTTP/1.1-only `reqwest` client used as a bounded fallback when
+    /// Build a direct owned HTTP/1.1 client used as a bounded fallback when
     /// primary HTTP/2 or QUIC connections reset across retries.
     pub fn new_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        Self::new_reqwest(proxy, timeout, true, true)
+        Self::new_http1_inner(proxy, timeout, true)
     }
 
     /// Build an invocation-owned ephemeral direct transport (`HTTP_CACHE_MODE_DISABLED`
-    /// Cronet engine without `storage_path`, or cookieless single-hop `reqwest`)
+    /// Cronet engine without `storage_path`, or cookieless single-hop HTTP/1.1 client)
     /// for authenticated sessions.
     pub fn new_ephemeral_direct(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
         if has_explicit_proxy {
-            return Self::new_ephemeral_reqwest(proxy, timeout, false);
+            return Self::new_ephemeral_http1(proxy, timeout);
         }
         #[cfg(feature = "cronet")]
         {
@@ -704,32 +704,17 @@ impl TransportClient {
         }
         #[cfg(not(feature = "cronet"))]
         {
-            Self::new_ephemeral_reqwest(proxy, timeout, false)
+            Self::new_ephemeral_http1(proxy, timeout)
         }
     }
 
-    /// Build an invocation-owned cookieless, no-redirect HTTP/1.1 `reqwest` client
+    /// Build an invocation-owned cookieless, single-hop HTTP/1.1 client
     /// for authenticated sessions.
     pub fn new_ephemeral_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        Self::new_ephemeral_reqwest(proxy, timeout, true)
-    }
-
-    /// Build a separate anonymous cookieless `reqwest` client (with standard
-    /// safe redirect policy) for `robots.txt` lookups under authenticated mode.
-    pub fn new_anonymous_cookieless(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        Self::new_reqwest(proxy, timeout, false, false)
-    }
-
-    /// Build an invocation-owned cookieless, single-hop `reqwest` client.
-    pub fn new_ephemeral_reqwest(
-        proxy: Option<&str>,
-        timeout: Duration,
-        http1_only: bool,
-    ) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
-        let client = build_reqwest_client(proxy, http1_only)?;
+        let client = build_http1_client(proxy)?;
         Ok(Self {
-            backend: TransportBackend::Reqwest {
+            backend: TransportBackend::Http1 {
                 client,
                 cookie_jar: None,
             },
@@ -738,19 +723,20 @@ impl TransportClient {
         })
     }
 
-    fn new_reqwest(
-        proxy: Option<&str>,
-        timeout: Duration,
-        http1_only: bool,
-        cookie_store: bool,
-    ) -> Result<Self> {
+    /// Build a separate anonymous cookieless HTTP/1.1 client (with standard
+    /// safe redirect policy) for `robots.txt` lookups under authenticated mode.
+    pub fn new_anonymous_cookieless(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        Self::new_http1_inner(proxy, timeout, false)
+    }
+
+    fn new_http1_inner(proxy: Option<&str>, timeout: Duration, cookie_store: bool) -> Result<Self> {
         let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
-        let client = build_reqwest_client(proxy, http1_only)?;
+        let client = build_http1_client(proxy)?;
         let cookie_jar =
             cookie_store.then(|| Arc::new(std::sync::Mutex::new(SessionCookieJar::default())));
 
         Ok(Self {
-            backend: TransportBackend::Reqwest { client, cookie_jar },
+            backend: TransportBackend::Http1 { client, cookie_jar },
             default_timeout: timeout,
             has_explicit_proxy,
         })
@@ -801,13 +787,13 @@ impl TransportClient {
         match self.backend {
             #[cfg(feature = "cronet")]
             TransportBackend::Cronet { .. } => "cronet",
-            TransportBackend::Reqwest { .. } => "reqwest",
+            TransportBackend::Http1 { .. } => "http1",
             #[cfg(unix)]
             TransportBackend::Daemon { .. } => {
                 if cfg!(feature = "cronet") {
                     "cronet"
                 } else {
-                    "reqwest"
+                    "http1"
                 }
             }
         }
@@ -847,7 +833,7 @@ impl TransportClient {
                     "public-only fetch is unsupported when an explicit proxy is configured",
                 )));
             }
-            let headers = request_headers_reqwest(url, opts)?;
+            let headers = request_headers_http1(url, opts)?;
             let disable_redirects = opts.disable_redirects
                 || opts.web_bot_auth.is_some()
                 || opts.if_none_match.is_some()
@@ -925,12 +911,12 @@ impl TransportClient {
                     body: resp.body,
                 })
             }
-            TransportBackend::Reqwest { client, cookie_jar } => {
-                let headers = request_headers_reqwest(url, opts)?;
+            TransportBackend::Http1 { client, cookie_jar } => {
+                let headers = request_headers_http1(url, opts)?;
                 if opts.stateless_anonymous {
                     let stateless_no_redirects =
                         opts.disable_redirects || opts.web_bot_auth.is_some();
-                    execute_reqwest_hops(
+                    execute_http1_hops(
                         client,
                         None,
                         url,
@@ -945,7 +931,7 @@ impl TransportClient {
                     let no_redirects = opts.disable_redirects
                         || opts.web_bot_auth.is_some()
                         || has_conditional_validators;
-                    execute_reqwest_hops(
+                    execute_http1_hops(
                         client,
                         cookie_jar.as_deref(),
                         url,
@@ -1024,15 +1010,15 @@ impl TransportClient {
                     body: resp.body,
                 })
             }
-            TransportBackend::Reqwest { client, cookie_jar } => {
-                let mut headers = request_headers_reqwest(url, opts)?;
+            TransportBackend::Http1 { client, cookie_jar } => {
+                let mut headers = request_headers_http1(url, opts)?;
                 if let Some(auth) = auth_header {
                     let val = auth.to_sensitive_header_value().map_err(|e| {
                         TransportError::new(TransportErrorKind::Network, e.to_string())
                     })?;
                     headers.insert(http1::header::COOKIE, val);
                 }
-                execute_reqwest_get(
+                execute_http1_get(
                     client,
                     url,
                     headers,
@@ -1264,7 +1250,7 @@ struct ResponseHeaderPolicy {
     require_public_capture_headers: bool,
 }
 
-async fn execute_reqwest_get(
+async fn execute_http1_get(
     client: &http1::Http1Client,
     url: &str,
     headers: http1::header::HeaderMap,
@@ -1281,7 +1267,7 @@ async fn execute_reqwest_get(
     if let Some(addrs) = pinned_addrs {
         req = req.pinned_addrs(addrs);
     }
-    let mut resp = req.send().await.map_err(map_reqwest_send_error)?;
+    let mut resp = req.send().await.map_err(map_http1_send_error)?;
     let final_url = resp.url().to_string();
     let status = resp.status().as_u16();
     let content_type = resp
@@ -1354,20 +1340,23 @@ async fn execute_reqwest_get(
     }
     let effective_limit =
         effective_response_body_limit(limits, content_type.as_deref(), &final_url);
-    let body = encoding::read_reqwest_body_bounded(&mut resp, effective_limit)
+    let body = encoding::read_http1_body_bounded(&mut resp, effective_limit)
         .await
         .map_err(|error| match refusal {
             Some(refusal) => {
                 PublicCaptureDisallowedError::new(refusal, content_type.as_deref()).into()
             }
             None => match error {
-                encoding::BodyReadError::Transport(err) => map_reqwest_send_error(err),
+                encoding::BodyReadError::Transport(err) => map_http1_send_error(err),
                 encoding::BodyReadError::TooLarge { limit_bytes } => {
                     anyhow::Error::new(ResponseTooLargeError { limit_bytes })
                 }
                 encoding::BodyReadError::Decode(msg) => {
                     anyhow::Error::new(TransportError::new(TransportErrorKind::Network, msg))
                 }
+                encoding::BodyReadError::UnsupportedEncoding(msg) => anyhow::Error::new(
+                    TransportError::new(TransportErrorKind::ProtocolMismatch, msg),
+                ),
             },
         })?;
     Ok(HttpResponse {
@@ -1403,7 +1392,7 @@ struct SessionCookie {
     order: u64,
 }
 
-/// Bounded in-memory RFC 6265 cookie jar for unauthenticated `reqwest` sessions.
+/// Bounded in-memory RFC 6265 cookie jar for unauthenticated HTTP/1.1 sessions.
 #[derive(Debug, Default)]
 struct SessionCookieJar {
     cookies: Vec<SessionCookie>,
@@ -1656,7 +1645,7 @@ impl SessionCookieJar {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_reqwest_hops(
+async fn execute_http1_hops(
     no_redirect_client: &http1::Http1Client,
     cookie_jar: Option<&std::sync::Mutex<SessionCookieJar>>,
     url: &str,
@@ -1697,7 +1686,7 @@ async fn execute_reqwest_hops(
                 }
             }
         }
-        let mut resp = execute_reqwest_get(
+        let mut resp = execute_http1_get(
             no_redirect_client,
             &current_url,
             hop_headers,
@@ -1784,7 +1773,7 @@ async fn execute_reqwest_hops(
 
 /// Strictly public-only outbound GET (used for MCP public batch fetches).
 /// Rejects local/private hostnames, userinfo, and any DNS answer pointing to a
-/// non-public IP address, binding the single-hop `reqwest::Client` to the
+/// non-public IP address, binding the single-hop `Http1Client` to the
 /// verified public socket addresses via `resolve_to_addrs`.
 async fn execute_public_only_get(
     url: &str,
@@ -1878,7 +1867,7 @@ async fn execute_public_only_get(
 
         let pinned_client = shared_pinned_http1_client()?;
 
-        let mut resp = execute_reqwest_get(
+        let mut resp = execute_http1_get(
             &pinned_client,
             &current_url,
             headers.clone(),
@@ -1937,7 +1926,7 @@ async fn execute_public_only_get(
     unreachable!("public-only redirect loop exits within 10 hops")
 }
 
-fn request_headers_reqwest(
+fn request_headers_http1(
     url: &str,
     opts: &RequestHeaderOptions,
 ) -> Result<http1::header::HeaderMap> {
@@ -1952,7 +1941,7 @@ fn request_headers_reqwest(
     Ok(headers)
 }
 
-fn map_reqwest_send_error(err: http1::Http1Error) -> anyhow::Error {
+fn map_http1_send_error(err: http1::Http1Error) -> anyhow::Error {
     if err.is_timeout() {
         return anyhow::Error::new(TransportError::new(
             TransportErrorKind::Timeout,
@@ -2003,7 +1992,7 @@ mod tests {
 
     #[cfg(not(feature = "cronet"))]
     #[tokio::test]
-    async fn reqwest_blocks_ssrf_redirects_and_allows_same_host_redirects() {
+    async fn http1_blocks_ssrf_redirects_and_allows_same_host_redirects() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -2038,7 +2027,7 @@ mod tests {
         });
 
         let client = TransportClient::new_direct(Path::new("/tmp"), None, Duration::from_secs(5))
-            .expect("reqwest client should build");
+            .expect("http1 client should build");
         let ok = client
             .get(&format!("http://{addr}/redir-ok"))
             .await
@@ -2153,7 +2142,7 @@ mod tests {
 
     #[cfg(not(feature = "cronet"))]
     #[tokio::test]
-    async fn reqwest_persists_session_cookie_across_redirect_to_avoid_403() {
+    async fn http1_persists_session_cookie_across_redirect_to_avoid_403() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -2191,7 +2180,7 @@ mod tests {
         });
 
         let client = TransportClient::new_direct(Path::new("/tmp"), None, Duration::from_secs(5))
-            .expect("reqwest client should build");
+            .expect("http1 client should build");
         let resp = client
             .get(&format!("http://{addr}/start"))
             .await
@@ -2251,7 +2240,7 @@ mod tests {
 
         let h1 = TransportClient::new_http1(None, Duration::from_secs(5))
             .expect("http1 fallback client should build");
-        assert_eq!(h1.transport_name(), "reqwest");
+        assert_eq!(h1.transport_name(), "http1");
 
         let ok = h1.get(&format!("http://{addr}/h1")).await.unwrap();
         assert_eq!(ok.status, 200);

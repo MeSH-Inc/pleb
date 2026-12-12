@@ -16,6 +16,7 @@ pub(crate) enum BodyReadError {
     Transport(Http1Error),
     TooLarge { limit_bytes: usize },
     Decode(String),
+    UnsupportedEncoding(String),
 }
 
 struct BoundedVecWriter {
@@ -52,15 +53,18 @@ impl Write for BoundedVecWriter {
 
 /// Parses `Content-Encoding` headers into the ordered list of applied encodings.
 ///
-/// Returns `Ok(None)` when no decoding should be applied (no header, `identity` only, or any
-/// unrecognized encoding token so unknown encodings pass through unmodified).
+/// Returns `Ok(None)` when no decoding is required (absent header or `identity` only),
+/// and `Err(BodyReadError::UnsupportedEncoding(_))` for unknown or non-ASCII encodings so
+/// raw compressed bytes are never passed unmodified to downstream extractors.
 pub(crate) fn parse_content_encodings(
     headers: &HeaderMap,
 ) -> Result<Option<Vec<ContentEncoding>>, BodyReadError> {
     let mut encodings = Vec::new();
     for value in headers.get_all(CONTENT_ENCODING) {
         let Ok(raw) = value.to_str() else {
-            return Ok(None);
+            return Err(BodyReadError::UnsupportedEncoding(
+                "invalid non-ASCII Content-Encoding header".to_string(),
+            ));
         };
         for token in raw.split(',') {
             let trimmed = token.trim();
@@ -73,7 +77,9 @@ pub(crate) fn parse_content_encodings(
                 } else if trimmed.eq_ignore_ascii_case("deflate") {
                     ContentEncoding::Deflate
                 } else {
-                    return Ok(None);
+                    return Err(BodyReadError::UnsupportedEncoding(format!(
+                    "unsupported Content-Encoding '{trimmed}' (supported: gzip, deflate, identity)"
+                )));
                 };
             encodings.push(enc);
             if encodings.len() > MAX_CONTENT_ENCODING_LAYERS {
@@ -254,10 +260,13 @@ fn decode_single_layer(
 
 /// Reads an `Http1Response` body while streaming bounded `Content-Encoding` decompression
 /// (`gzip`, `deflate`, and stacked combinations) directly into a `limit`-capped buffer.
-pub(crate) async fn read_reqwest_body_bounded(
+pub(crate) async fn read_http1_body_bounded(
     resp: &mut Http1Response,
     limit: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
+    if matches!(resp.status().as_u16(), 204 | 304) {
+        return Ok(Vec::new());
+    }
     let encodings = parse_content_encodings(resp.headers())?;
 
     let Some(mut layers) = encodings else {
@@ -376,11 +385,17 @@ mod tests {
 
         let mut unknown = HeaderMap::new();
         unknown.append(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-        assert_eq!(parse_content_encodings(&unknown).unwrap(), None);
+        assert!(matches!(
+            parse_content_encodings(&unknown),
+            Err(BodyReadError::UnsupportedEncoding(_))
+        ));
 
         let mut brotli = HeaderMap::new();
         brotli.append(CONTENT_ENCODING, HeaderValue::from_static("br"));
-        assert_eq!(parse_content_encodings(&brotli).unwrap(), None);
+        assert!(matches!(
+            parse_content_encodings(&brotli),
+            Err(BodyReadError::UnsupportedEncoding(_))
+        ));
 
         let mut too_deep = HeaderMap::new();
         too_deep.append(

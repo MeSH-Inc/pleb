@@ -138,9 +138,9 @@ pub fn build_log_filter(
         return TargetLogFilter::parse(auth_spec).expect("static auth log spec");
     }
     let default_spec = if verbose {
-        "warn,pleb=debug,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+        "warn,pleb=debug,rustls=warn"
     } else {
-        "warn,reqwest=warn,hyper=warn,hyper_util=warn,h2=warn,rustls=warn"
+        "warn,rustls=warn"
     };
     rust_log
         .filter(|val| !val.trim().is_empty())
@@ -234,7 +234,7 @@ mod tests {
         assert!(env_custom.allows("pleb::crawl::sitemap", Level::Debug));
         assert!(env_custom.allows("pleb::fetch", Level::Info));
         assert!(!env_custom.allows("pleb::fetch", Level::Debug));
-        assert!(env_custom.allows("reqwest::connect", Level::Warn));
-        assert!(!env_custom.allows("reqwest::connect", Level::Info));
+        assert!(env_custom.allows("rustls::conn", Level::Warn));
+        assert!(!env_custom.allows("rustls::conn", Level::Info));
     }
 }

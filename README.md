@@ -14,7 +14,7 @@ bash "$(brew --prefix pleb)/share/pleb/scripts/install-cef-mac.sh"
 ./scripts/download-cronet-macos.sh   # or ./scripts/download-cronet-linux.sh
 cargo install --path . --features cronet --locked
 
-# Or install from crates.io (pure-Rust reqwest/rustls with session cookies; no Chrome TLS)
+# Or install from crates.io (pure-Rust http1/rustls with session cookies; no Chrome TLS)
 cargo install pleb
 
 # Optional CEF v6-meta renderer from a source checkout for automatic 403/SPA escalation

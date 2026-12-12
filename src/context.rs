@@ -392,7 +392,7 @@ impl RuntimeContext {
     }
 
     /// Name of the primary transport that `client()` uses without triggering
-    /// lazy Cronet/reqwest initialization.
+    /// lazy Cronet/HTTP/1.1 initialization.
     pub fn primary_transport_name(&self) -> &'static str {
         if let Ok(guard) = self.client.try_lock() {
             if let Some(ref client) = *guard {
@@ -407,13 +407,13 @@ impl RuntimeContext {
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty());
             if (!self.config.use_daemon || self.is_authenticated()) && has_explicit_proxy {
-                return "reqwest";
+                return "http1";
             }
             "cronet"
         }
         #[cfg(not(feature = "cronet"))]
         {
-            "reqwest"
+            "http1"
         }
     }
 
@@ -595,7 +595,7 @@ impl RuntimeContext {
             header::ACCEPT_ENCODING,
             header::HeaderValue::from_static("gzip, deflate"),
         );
-        let mut builder = Http1Client::builder(crate::transport::shared_reqwest_tls_config()?)
+        let mut builder = Http1Client::builder(crate::transport::shared_http1_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
             .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })

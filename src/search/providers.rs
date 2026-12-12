@@ -84,7 +84,7 @@ pub(crate) async fn execute_provider_request(
         {
             return Err(oversized());
         }
-        let body = crate::transport::encoding::read_reqwest_body_bounded(
+        let body = crate::transport::encoding::read_http1_body_bounded(
             &mut resp,
             MAX_SEARCH_RESPONSE_BYTES,
         )
@@ -100,11 +100,14 @@ pub(crate) async fn execute_provider_request(
                     err.without_url()
                 ),
             ),
-            crate::transport::encoding::BodyReadError::Decode(msg) => ProviderFailure::new(
-                Some(status_code),
-                60,
-                format!("{} search body read failed: {msg}", provider.as_str()),
-            ),
+            crate::transport::encoding::BodyReadError::Decode(msg)
+            | crate::transport::encoding::BodyReadError::UnsupportedEncoding(msg) => {
+                ProviderFailure::new(
+                    Some(status_code),
+                    60,
+                    format!("{} search body read failed: {msg}", provider.as_str()),
+                )
+            }
         })?;
         return Ok(String::from_utf8(body)
             .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()));

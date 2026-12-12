@@ -12,7 +12,7 @@ Commands:
   auth      Manage stored search, agent identity, and CDP Access credentials
   crawl     Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
   map       Discover URLs on a website via sitemap.xml and bounded HTML traversal
-  daemon    Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+  daemon    Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
   skill     Print or install the canonical version-locked pleb agent skill
@@ -840,7 +840,7 @@ Global Options:
           Emit JSON output on stdout and JSON error envelopes on stderr
 
 === pleb daemon --help ===
-Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
 
 Usage: pleb daemon [OPTIONS] <COMMAND>
 
@@ -1177,7 +1177,7 @@ Commands:
   auth      Manage stored search, agent identity, and CDP Access credentials
   crawl     Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
   map       Discover URLs on a website via sitemap.xml and bounded HTML traversal
-  daemon    Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+  daemon    Manage persistent unified transport daemon (Cronet/HTTP/1.1 + CEF)
   session   Manage local browser/network session state
   status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
   skill     Print or install the canonical version-locked pleb agent skill

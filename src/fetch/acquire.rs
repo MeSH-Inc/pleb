@@ -1604,7 +1604,7 @@ pub(super) async fn acquire_page(
         }
     };
     let mut network_strategy = if public_only {
-        "reqwest"
+        "http1"
     } else {
         client.transport_name()
     };

@@ -303,10 +303,23 @@ fn read_cache_map(path: &Path) -> Result<HashMap<String, SiteCacheEntry>, CacheR
         }
         let parsed: VersionedSiteCache =
             serde_json::from_value(value).map_err(CacheReadError::Corrupt)?;
-        return Ok(parsed.entries);
+        return Ok(normalize_legacy_strategies(parsed.entries));
     }
     // Legacy v0.10.0 unversioned host-strategy map.
-    serde_json::from_value(value).map_err(CacheReadError::Corrupt)
+    let entries: HashMap<String, SiteCacheEntry> =
+        serde_json::from_value(value).map_err(CacheReadError::Corrupt)?;
+    Ok(normalize_legacy_strategies(entries))
+}
+
+fn normalize_legacy_strategies(
+    mut entries: HashMap<String, SiteCacheEntry>,
+) -> HashMap<String, SiteCacheEntry> {
+    for entry in entries.values_mut() {
+        if entry.strategy == "reqwest" {
+            entry.strategy = "http1".to_string();
+        }
+    }
+    entries
 }
 
 fn acquire_cache_lock(cache_path: &Path) -> std::io::Result<std::fs::File> {
@@ -358,7 +371,7 @@ mod tests {
                 (
                     format!("site-{index:03}.example"),
                     SiteCacheEntry {
-                        strategy: "reqwest".into(),
+                        strategy: "http1".into(),
                         cef_required_for: None,
                         avg_time_ms: 1,
                         successes: 1,
@@ -370,8 +383,8 @@ mod tests {
         save_atomic(&path, &entries).unwrap();
 
         let cache = SiteCache::load(path.clone());
-        cache.record_at("new.example", "reqwest", 1, 4);
-        cache.record_at("newer.example", "reqwest", 1, 5);
+        cache.record_at("new.example", "http1", 1, 4);
+        cache.record_at("newer.example", "http1", 1, 5);
         let guard = cache.entries.lock().unwrap();
         let mem = guard.as_ref().unwrap();
         let persisted = read_cache_map(&path).ok().unwrap();

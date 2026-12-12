@@ -77,7 +77,7 @@ Methodology notes:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **License & telemetry** | MIT; zero telemetry, local-only | AGPL-3.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Permissive; local CLI |
 | **Runtime & dependencies** | Single Rust binary (plus optional CEF bundle) | Cloud API, `firecrawl-local` binary, or Docker Compose (Redis, PostgreSQL, browser) | Hosted `r.jina.ai`/`s.jina.ai` (`20 RPM` no-key / paid tokens) or stateless/S3 Docker image | Python + async Playwright Chromium or Crawl4AI Cloud | POSIX CLI tools |
-| **Network & JS stack** | Cronet (`Chromium 154`) or `reqwest` (`rustls`) + optional warm CEF `v6-meta` daemon | Hosted unblocking/actions or Playwright/Fire-engine | Hosted headless browser fleet | Playwright Chromium browser pool | `libcurl` HTTP, no JS execution |
+| **Network & JS stack** | Cronet (`Chromium 154`) or owned `http1` (`rustls`) + optional warm CEF `v6-meta` daemon | Hosted unblocking/actions or Playwright/Fire-engine | Hosted headless browser fleet | Playwright Chromium browser pool | `libcurl` HTTP, no JS execution |
 | **Challenge policy** | Fail fast (exit `2`), no CAPTCHA bypass | Cloud tier provides managed unblocking | Tiered rate limits (paid keys do not bypass access controls) | Community stealth / proxy hooks | Raw `403` HTML response |
 | **Structured source bypass** | GitHub/GitLab/Gist raw, RFC 8288/`<link>` Markdown mirrors, RSS/Atom/JSON, VTT/SRT, YouTube captions | HTML/PDF scraping and LLM `/extract` schemas | HTML, PDF, MS Office, and VLM image captioning | `PruningContentFilterLXML`, BM25/LLM filters | Generic HTML stripping only |
 | **Search & credential store** | Built-in `pleb search` (6 providers + RRF) & `pleb auth` (`env` / Keychain / `0o600` file) | Separate `/search` endpoint in Cloud/v2 API | Separate `s.jina.ai` search (`10,000` fixed tokens per API search) | Search in Crawl4AI Cloud | None |
@@ -102,13 +102,13 @@ Methodology notes:
 
 **Recommended (prebuilt Chromium 154 Cronet, no Rust toolchain required):**
 
-- **Homebrew** (macOS Apple Silicon `arm64` and Linux `x86_64` install prebuilt Cronet archives directly; unsupported platforms fall back to building pure-Rust `reqwest` from source):
+- **Homebrew** (macOS Apple Silicon `arm64`, Linux `x86_64`, and Linux `aarch64` install prebuilt Cronet archives directly; unsupported platforms fall back to building pure-Rust `http1` from source):
   ```bash
   brew install MeSH-Inc/tap/pleb
   ```
 - **GitHub Releases**: Download `pleb-v<VERSION>-aarch64-apple-darwin.tar.gz` or `pleb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz` (plus `.sha256`) from [GitHub Releases](https://github.com/MeSH-Inc/pleb/releases), verify the checksum, and extract `bin/pleb` (keeping `bin/libcronet.so` beside `bin/pleb` on Linux so `$ORIGIN` resolves it without `LD_LIBRARY_PATH`).
 
-From `crates.io` (pure-Rust `reqwest` with `rustls` TLS fallback):
+From `crates.io` (pure-Rust `http1` with `rustls` TLS fallback):
 
 ```bash
 cargo install pleb
@@ -130,7 +130,7 @@ cargo install --path . --features cronet --locked
 
 Linux `--features cronet` binaries link dynamically against `libcronet.so` with `-Wl,-rpath,$ORIGIN` and the checkout `lib/linux_<arch>` directory. If you relocate an installed binary and delete the source checkout, copy `lib/linux_<arch>/libcronet.so` next to the binary so `$ORIGIN` resolves it for both `pleb` and its env-scrubbed PDF worker subprocess (do not rely on `LD_LIBRARY_PATH`).
 
-Without Cronet (`reqwest` with `rustls` TLS fallback):
+Without Cronet (`http1` with `rustls` TLS fallback):
 
 ```bash
 cargo build --release
@@ -169,7 +169,7 @@ bash scripts/install-skill.sh                 # source-checkout symlink helper
 # Homebrew tap (MeSH-Inc/tap)
 brew upgrade pleb
 
-# crates.io (pure-Rust reqwest/rustls)
+# crates.io (pure-Rust http1/rustls)
 cargo install pleb --locked
 
 # Repository checkout with Chromium 154 Cronet
@@ -189,13 +189,13 @@ pleb status
 pleb status --json
 ```
 
-Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 6` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `reqwest` (`rustls`) builds.
+Healthy local installations report `"version"`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }` (when CEF is installed), daemon status (`protocol_version: 6` while running, `null` when stopped), active state directory, and configured search providers. `"cronet_enabled"` is `true` for `--features cronet` builds and `false` for pure-Rust `http1` (`rustls`) builds.
 
 ---
 
 ## Distribution and Packaging
 
-`Cargo.toml` sets pure-Rust `reqwest` (`rustls`) as the default feature set so `cargo install pleb` and offline package-manager sandboxes (such as Homebrew) build cleanly without external prebuilt binary downloads:
+`Cargo.toml` sets pure-Rust `http1` (`rustls`) as the default feature set so `cargo install pleb` and offline package-manager sandboxes (such as Homebrew) build cleanly without external prebuilt binary downloads:
 
 - **Cargo / `crates.io` (`pleb`)**: `Cargo.toml` excludes `research/` and `.gitignore` / `Cargo.toml` keep prebuilt `lib/*/libcronet.*` static/shared libraries out of published `.crate` tarballs while packaging all sources (`src/`, `cef/`, `data/`, `scripts/`, `skills/pleb/SKILL.md`, `packaging/`, and `README*`). Build with Cronet TLS from a repository checkout using `./scripts/download-cronet-macos.sh` or `./scripts/download-cronet-linux.sh` followed by `cargo install --path . --features cronet --locked`.
 - **Prebuilt Cronet release archives**: Build a relocatable `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` archive on macOS with `bash scripts/package-release.sh --out-dir /tmp/pleb-dist` or on Linux with `bash scripts/package-release.sh --container --out-dir /tmp/pleb-dist` (sets `PLEB_RELEASE_RPATH=1` so Linux release binaries embed only `-Wl,-rpath,$ORIGIN` beside `bin/libcronet.so`, bundles `LICENSE`, `THIRD_PARTY_NOTICES.md`, `share/pleb/cef/`, `share/pleb/scripts/`, and `share/pleb/skills/pleb/SKILL.md`), and verify the extracted artifact outside the checkout with `bash scripts/test-release.sh /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on macOS or `bash scripts/test-release.sh --max-glibc 2.31 /tmp/pleb-dist/pleb-v<VERSION>-<TARGET>.tar.gz` on Linux.
@@ -219,7 +219,7 @@ CLI / Library Call
   │
   ├─► Transport Layer (src/transport/ & src/daemon/)
   │     • Unix-socket daemon (daemon.sock, protocol 6) or --no-daemon in-process
-  │     • Primary HTTP: Cronet (Chromium 154) or reqwest fallback
+  │     • Primary HTTP: Cronet (Chromium 154) or http1 fallback
   │     • Classify response -> auto-escalate blocks / JS shells to CEF v6-meta
   │     • Follow advertised Markdown mirrors / optional <path>.md negotiation
   │
@@ -257,7 +257,7 @@ CLI / Library Call
 | `data/site-rules.json` | Bundled structural host rewrite and mandatory CEF overrides |
 | `examples/corpus_benchmark.rs` | Offline corpus byte/token reduction and warm release extraction benchmark |
 | `llms.txt`, `llms-full.txt` | Machine-readable LLM discovery index and single-file technical reference |
-| `packaging/homebrew/pleb.rb` | Homebrew tap formula template (`reqwest` default build + setup caveats) |
+| `packaging/homebrew/pleb.rb` | Homebrew tap formula template (prebuilt Cronet + `http1` source fallback + setup caveats) |
 | `scripts/` | Cronet downloaders, CEF build/install scripts, release packager/smoke harness (`package-release.sh`, `test-release.sh`), and agent skill symlink installer |
 | `skills/pleb/SKILL.md` | Canonical version-locked skill embedded in `pleb skill print` |
 | `docs/` | Milestone architecture specifications (`01` through `17`) |
@@ -267,11 +267,11 @@ CLI / Library Call
 
 ## Transport and Rendering
 
-### Primary HTTP Transport (Cronet and `reqwest`)
+### Primary HTTP Transport (Cronet and `http1`)
 
-When compiled with `--features cronet`, `pleb` links a prebuilt static/shared Chromium `154.0.8037.49` Cronet library (`darwin_arm64`, `linux_amd64`, or `linux_arm64`) to produce browser-identical TLS, HTTP/2, and QUIC fingerprints, paired with matching Chrome `154` `User-Agent`, greased `Sec-Ch-Ua`, `Accept-Encoding` (`gzip, deflate, br, zstd`), and navigation/subresource `Sec-Fetch-*` headers. Without `--features cronet`, `pleb` falls back to `reqwest` (`rustls` with an enabled session cookie jar `cookie_store` for first-party redirect cookies) and includes a rebuild hint in `pleb status` and block diagnostics when non-Chrome TLS fingerprints encounter `403`s.
+When compiled with `--features cronet`, `pleb` links a prebuilt static/shared Chromium `154.0.8037.49` Cronet library (`darwin_arm64`, `linux_amd64`, or `linux_arm64`) to produce browser-identical TLS, HTTP/2, and QUIC fingerprints, paired with matching Chrome `154` `User-Agent`, greased `Sec-Ch-Ua`, `Accept-Encoding` (`gzip, deflate, br, zstd`), and navigation/subresource `Sec-Fetch-*` headers. Without `--features cronet`, `pleb` falls back to its owned pure-Rust `http1` client (`rustls` with a bounded RFC 6265 session cookie jar for first-party redirect cookies) and includes a rebuild hint in `pleb status` and block diagnostics when non-Chrome TLS fingerprints encounter `403`s.
 
-Both Cronet (`on_redirect_received`) and `reqwest` (`redirect::Policy`) enforce redirect-time SSRF protection: `3xx` hops must remain on `http`/`https`, public origins cannot pivot to loopback, RFC 1918, link-local/IMDS, or `.local`/`.internal` targets, and local origins are restricted to same-host hops. Disallowed redirects cancel immediately with a typed `redirect_blocked` transport error.
+Both Cronet (`on_redirect_received`) and `http1` enforce redirect-time SSRF protection: `3xx` hops must remain on `http`/`https`, public origins cannot pivot to loopback, RFC 1918, link-local/IMDS, or `.local`/`.internal` targets, and local origins are restricted to same-host hops. Disallowed redirects cancel immediately with a typed `redirect_blocked` transport error.
 
 Transport responses also capture bounded, control-byte-sanitized diagnostic headers (`Server`, `CF-Mitigated`, `CF-Ray`, `Retry-After`, `WWW-Authenticate`, `x-amzn-waf-action`, `x-datadome`, `x-sucuri-id`, `x-iinfo`) into `DiagnosticHeaders` so origin vs. edge WAF vs. active bot-challenge responses are cleanly distinguishable across both direct and `daemon.sock` IPC paths.
 
@@ -290,8 +290,8 @@ When installed at `<state_dir>/cef/pleb-renderer.app` (macOS arm64) or `<state_d
 In `--render auto` mode (default):
 
 1. `pleb` checks bundled and local `site-rules.json` (by default `x.com`/`twitter.com` route to CEF waiting for `article`, and custom overlays can configure `rewrite_host` rules), then consults `<state_dir>/site-cache.json`.
-2. Unless a rule or cached strategy selects CEF first, `pleb` fetches via Cronet/`reqwest` and classifies the response:
-   - Retryable network resets (`TransportErrorKind::Network` with `retryable=true`, such as HTTP/2 protocol errors or transient drops after Cronet's internal retry) perform a bounded 1x HTTP/1.1 (`reqwest`) fallback within remaining timeout (`escalated: true`) and escalate to CEF/CDP if available when both network paths drop or `reqwest` hits a TLS-fingerprinted `403`/`503`.
+2. Unless a rule or cached strategy selects CEF first, `pleb` fetches via Cronet/`http1` and classifies the response:
+   - Retryable network resets (`TransportErrorKind::Network` with `retryable=true`, such as HTTP/2 protocol errors or transient drops after Cronet's internal retry) perform a bounded 1x HTTP/1.1 (`http1`) fallback within remaining timeout (`escalated: true`) and escalate to CEF/CDP if available when both network paths drop or `http1` hits a TLS-fingerprinted `403`/`503`.
    - `406 Not Acceptable` when sending `Accept: text/markdown` -> automatically retries once with standard HTML `Accept` headers.
    - `429 Too Many Requests` with integer `Retry-After <= 5s` -> performs one bounded retry within remaining timeout; persistent `429`s classify as `Blocked` (`block_reason: "rate_limited"`, exit code `2`).
    - `403`/`503` without an active bot challenge -> `Blocked` (`block_reason: "login_wall"` when `403` redirected to an authentication path, `"edge_waf_block"`, or `"origin_forbidden"`, escalating to CEF/CDP if available).

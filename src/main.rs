@@ -723,7 +723,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     if cfg!(feature = "cronet") {
                         "enabled"
                     } else {
-                        "disabled (reqwest fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
+                        "disabled (http1 fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
                     }
                 );
                 match probe {
@@ -2287,7 +2287,7 @@ fn print_setup_report(report: &setup::SetupReport, cef_probe: &RendererProbe) {
         if cfg!(feature = "cronet") {
             "enabled (Chromium 154)"
         } else {
-            "disabled (reqwest fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
+            "disabled (http1 fallback — build with --features cronet for Chrome TLS/HTTP2/QUIC)"
         }
     );
     match cef_probe {
@@ -3238,7 +3238,7 @@ mod tests {
             published_date: Some("2025-01-02".into()),
             content_bytes: content.len(),
             content,
-            strategy: "reqwest".into(),
+            strategy: "http1".into(),
             content_outcome: fetch::ContentOutcome::Complete,
             acquired_sha256: "0".repeat(64),
             escalated: false,

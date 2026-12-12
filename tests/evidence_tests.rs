@@ -3367,7 +3367,7 @@ fn offline_v0_10_0_frozen_fixture_replays_byte_identical_and_verifies() {
     assert_eq!(read["provenance"]["strategy"], "reqwest");
     assert_eq!(
         read["content"],
-        "## Guarantees\n\nCitations replay byte-identically across upgrades.\n"
+        "## Guarantees\n\nCitations replay byte-identically across upgrades."
     );
 
     let search = success(evidence(state, &["search", "legacy", "byte-identically"]));

@@ -1235,7 +1235,8 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     let dir = TempStateDir::new();
     let cache_path = dir.path().join("site-cache.json");
 
-    // 1. Legacy v0.10.0 unversioned site-cache.json loads seamlessly and upgrades to schema_version 1 on write.
+    // 1. Legacy v0.10.0 unversioned site-cache.json loads seamlessly, normalizes legacy
+    //    "reqwest" -> "http1", and upgrades to schema_version 1 on write.
     let legacy_json = r#"{
         "https://legacy.example/abc": {
             "strategy": "reqwest",
@@ -1250,7 +1251,7 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
         cache
             .get_at("https://legacy.example/abc", 1_000_060)
             .map(|e| e.strategy),
-        Some("reqwest".to_string())
+        Some("http1".to_string())
     );
     cache.record_at("https://fresh.example/def", "cronet", 25, 1_000_100);
     let upgraded: serde_json::Value =
@@ -1258,7 +1259,7 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     assert_eq!(upgraded["schema_version"], 1);
     assert_eq!(
         upgraded["entries"]["https://legacy.example/abc"]["strategy"],
-        "reqwest"
+        "http1"
     );
     assert_eq!(
         upgraded["entries"]["https://fresh.example/def"]["strategy"],

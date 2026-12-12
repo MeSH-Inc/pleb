@@ -362,7 +362,7 @@ async fn authenticated_staging_requires_explicit_output_dir_and_never_touches_st
 }
 
 #[tokio::test]
-async fn ephemeral_reqwest_and_http1_clients_never_replay_ambient_cookies() {
+async fn ephemeral_http1_clients_never_replay_ambient_cookies() {
     let (port, _log) = spawn_auth_test_server().await;
     let opts = RequestHeaderOptions {
         disable_redirects: true,
@@ -370,7 +370,7 @@ async fn ephemeral_reqwest_and_http1_clients_never_replay_ambient_cookies() {
     };
 
     for client in [
-        TransportClient::new_ephemeral_reqwest(None, Duration::from_secs(5), false).unwrap(),
+        TransportClient::new_ephemeral_direct(None, Duration::from_secs(5)).unwrap(),
         TransportClient::new_ephemeral_http1(None, Duration::from_secs(5)).unwrap(),
     ] {
         let r1 = client

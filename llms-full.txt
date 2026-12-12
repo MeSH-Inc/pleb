@@ -12,13 +12,13 @@ pleb status --json
 pleb skill print
 ```
 
-Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, `"page_cache": { "entries", "bytes" }`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use `reqwest` (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 6` while running (`null` when stopped).
+Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_renderer": { "status": "ready", "expected_protocol": "v6-meta" }`, `"cdp_renderer"`, `"agent_identity"`, `"page_cache": { "entries", "bytes" }`, and `"state_dir": "<home>/.pleb"`. Standard builds without `--features cronet` report `"cronet_enabled": false` and use the owned pure-Rust `http1` client (`rustls` with a session cookie jar enabled, surfacing a rebuild hint in `status` and block diagnostics when non-Chrome TLS fingerprints trigger `403`s). The transport daemon (`daemon.sock`) starts lazily on demand and reports `"protocol_version": 6` while running (`null` when stopped).
 
 ## Behavioral Boundaries
 
 - **Zero telemetry**: All upstream telemetry pings and remote `site-rules.json` fetches from `wickproject/wick` are removed. Bundled rules live in [data/site-rules.json](data/site-rules.json) with an optional local overlay at `<state_dir>/site-rules.json`.
 - **Fail fast on bot challenges**: `pleb` never solves CAPTCHAs, clicks challenge widgets, or runs anti-bot evasion scripts. Active challenges return exit code `2` (`kind: "challenge"`) immediately without duplicate CEF or CDP retries.
-- **Redirect & CDP SSRF protection**: Cronet, `reqwest`, and CDP (`Fetch.enable` + navigation events) validate URLs against non-HTTP(S) schemes, self-SSRF, and private/loopback/IMDS/`.local`/`.internal` targets (`redirect_blocked` transport error). Plaintext `ws://` CDP is restricted to loopback hosts with post-connect `peer_addr().ip().is_loopback()` verification, and CDP refuses `--proxy` bypasses. Local Docker/`wrangler` Kitesurf runs page JS in `workerd`, which is not a hardened sandbox — target Cloudflare Workers Dynamic Workers (or an OS-sandboxed browser) for untrusted public sites.
+- **Redirect & CDP SSRF protection**: Cronet, `http1`, and CDP (`Fetch.enable` + navigation events) validate URLs against non-HTTP(S) schemes, self-SSRF, and private/loopback/IMDS/`.local`/`.internal` targets (`redirect_blocked` transport error). Plaintext `ws://` CDP is restricted to loopback hosts with post-connect `peer_addr().ip().is_loopback()` verification, and CDP refuses `--proxy` bypasses. Local Docker/`wrangler` Kitesurf runs page JS in `workerd`, which is not a hardened sandbox — target Cloudflare Workers Dynamic Workers (or an OS-sandboxed browser) for untrusted public sites.
 - **Private local state (`0o700` / `0o600`) & strictly read-only WebMCP**: Credentials resolve `environment -> <state_dir>/credentials.enc (AES-256-GCM vault wrapped by one macOS Keychain vault-key under service "pleb"; 0 Keychain calls when absent) -> <state_dir>/credentials.json`, never accept secrets as positional CLI args, zeroize in memory, scrub credential env vars and `PLEB_CDP_URL` from `daemon.sock` and CEF child processes, and never appear in JSON or `-v` logs. Discovered WebMCP tools are read-only (`untrusted_content: true`) and never executed automatically.
 
 ## Installation Modes
@@ -29,7 +29,7 @@ Healthy Cronet + CEF installations report `"cronet_enabled": true`, `"cef_render
    pleb setup
    ```
    Or download `pleb-v<VERSION>-<TARGET>.tar.gz` + `.sha256` from GitHub Releases (Linux archives colocate `bin/libcronet.so` beside `bin/pleb` with `RUNPATH=$ORIGIN` and a `GLIBC_2.30` floor).
-2. **Quick source install from `crates.io` (pure-Rust `reqwest`/`rustls` default, works anywhere without a repo checkout):**
+2. **Quick source install from `crates.io` (pure-Rust `http1`/`rustls` default, works anywhere without a repo checkout):**
    ```bash
    cargo install pleb
    pleb skill install
@@ -74,7 +74,7 @@ Notes:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **License & telemetry** | MIT; zero telemetry, local-only | AGPL-3.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Apache-2.0 OSS / Cloud API | Permissive; local |
 | **Runtime footprint** | Single Rust binary (plus optional CEF) | `firecrawl-local` binary, Cloud API, or Docker Compose (Redis, PostgreSQL, browser) | Hosted `r.jina.ai`/`s.jina.ai` or self-hosted stateless/S3 container | Python runtime + Playwright Chromium | Ubiquitous lightweight CLI |
-| **Network & browser stack** | Cronet (`Chromium 154`) or `reqwest` + optional CEF `v6-meta` daemon | Hosted unblocking/actions or self-hosted Playwright/Fire-engine | Hosted headless browser (no-key 20 RPM / free & paid token tiers) | Async Playwright Chromium pool | Default HTTP client (`libcurl`), no JS |
+| **Network & browser stack** | Cronet (`Chromium 154`) or `http1` + optional CEF `v6-meta` daemon | Hosted unblocking/actions or self-hosted Playwright/Fire-engine | Hosted headless browser (no-key 20 RPM / free & paid token tiers) | Async Playwright Chromium pool | Default HTTP client (`libcurl`), no JS |
 | **Bot challenge handling** | Fail fast (exit `2`), no CAPTCHA bypass | Cloud tier offers managed unblocking | Respects tier limits; paid tiers increase RPM, not access bypass | Community stealth / proxy hooks | Raw `403` HTML response |
 | **Structured source bypass** | GitHub/GitLab/Gist raw, RFC 8288/`<link>` Markdown mirrors, RSS/Atom/JSON, VTT/SRT, YouTube captions | HTML/PDF scraping and structured `/extract` schemas | HTML, PDF, MS Office, and VLM image captioning | HTML fit-Markdown, BM25/LLM filters | Raw HTML only |
 | **Search + credentials** | Built-in `pleb search` (6 providers + RRF) and `pleb auth` | Separate `/search` endpoint in Cloud/v2 API | Separate `s.jina.ai` search (`10,000` fixed tokens/search on API) | Search integration in Crawl4AI Cloud | None |
