@@ -454,10 +454,10 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_input"));
 
-    // 2. --render cef rejected upfront -> exit 1.
+    // 2. --render cef rejected upfront -> exit 6.
     let out = base_cmd()
         .args([
             "fetch",
@@ -471,9 +471,9 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
 
-    // 3. --storage-state - + stdin URLs ('-') rejected -> exit 1.
+    // 3. --storage-state - + stdin URLs ('-') rejected -> exit 6.
     let out = base_cmd()
         .args([
             "fetch",
@@ -485,9 +485,9 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
 
-    // 4. --stage without --output-dir rejected upfront -> exit 1.
+    // 4. --stage without --output-dir rejected upfront -> exit 6.
     let out = base_cmd()
         .args([
             "fetch",
@@ -500,9 +500,9 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
 
-    // 5. Mixed out-of-pin batch rejected upfront at preflight -> exit 1, zero stdout.
+    // 5. Mixed out-of-pin batch rejected upfront at preflight -> exit 6, zero stdout.
     let out = base_cmd()
         .args([
             "fetch",
@@ -516,7 +516,7 @@ async fn cli_storage_state_preflight_stdin_pipe_private_output_and_crawl() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("outside --cookie-domain"));
 

@@ -62,6 +62,7 @@ pub struct RuntimeConfig {
     pub cdp_url: Option<String>,
     pub cdp_timeout: Duration,
     pub prefer_cdp: bool,
+    pub mcp_public_only: bool,
     /// Internal integration-test override; never enabled by CLI/MCP production code.
     #[doc(hidden)]
     pub allow_local_page_cache_for_tests: bool,
@@ -92,6 +93,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("cdp_url", &redacted_cdp)
             .field("cdp_timeout", &self.cdp_timeout)
             .field("prefer_cdp", &self.prefer_cdp)
+            .field("mcp_public_only", &self.mcp_public_only)
             .field(
                 "allow_local_page_cache_for_tests",
                 &self.allow_local_page_cache_for_tests,
@@ -139,6 +141,7 @@ impl Default for RuntimeConfig {
             cdp_url: None,
             cdp_timeout: Duration::from_secs(60),
             prefer_cdp: false,
+            mcp_public_only: false,
             allow_local_page_cache_for_tests: false,
             allow_local_mcp_batch_for_tests: false,
         }

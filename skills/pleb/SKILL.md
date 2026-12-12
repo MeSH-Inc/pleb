@@ -18,7 +18,7 @@ Register `pleb mcp` (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `ple
 ```bash
 pleb setup [--target all|claude|codex] [--scope user|local|project] [--hooks redirect|fallback|none] [--skip-skill] [--remove] [--dry-run]
 pleb hook claude-webfetch --mode <redirect|fallback>
-pleb mcp
+pleb mcp [--public-only]
 pleb status --json
 ```
 
@@ -125,7 +125,7 @@ For standalone SVG files, `pleb extract diagram.svg` returns embedded labels and
   ```bash
   pleb search --urls-only -n 5 "<query>" | pleb fetch - --jsonl --concurrency 4
   ```
-  Batch mode (`2+` URLs or `-` stdin) enforces a per-host `Semaphore(2)` cap; `--json` emits an ordered array, `--jsonl` flushes each completion while space remains, including on open stdin. Exhaustion warns on stderr and suppresses further rows. Use `--max-bytes` for long streams. The `--metadata-only` flag omits `content` while keeping `resources`, `tools`, and optional `warning`.
+  Batch mode (`2+` URLs or `-` stdin) enforces a per-host `Semaphore(2)` cap; `--json` emits an ordered array, `--jsonl` flushes each completion as one JSONL record per input line, including on open stdin. When the default 32 KiB stdout budget is exhausted, `--jsonl` warns once on stderr and emits a compact `{"index":N,"omitted":true,...}` stub for every remaining input so 1-to-1 line correspondence is preserved. Use `--max-bytes` or `--scope full` for larger streams. The `--metadata-only` flag omits `content` while keeping `resources`, `tools`, and optional `warning`.
 - **Flags reference:**
   - **Network flags** (after the subcommand name on `fetch`, `search`, `crawl`, `map`, `mcp`, `daemon run` and `status`; unknown elsewhere): `--proxy <URL>`, `--timeout <SECS>`, `--cef-timeout <SECS>`, `--cdp-url <URL>`, `--cdp-timeout <SECS>`, `--prefer-cdp`, `--no-web-bot-auth`, `--max-response-bytes <BYTES>`, `--no-daemon`, `--daemon-idle-timeout <SECS>`.
   - **Global flags** (before or after any subcommand): `--state-dir <DIR>`, `-q`/`--quiet`, `-v`/`--verbose`, `--json`.
@@ -174,13 +174,13 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Use `ple
 
 Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
 
-Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `1`. This flag conflicts with batch mode, `--stage`, and `--raw`.
+Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `8`. This flag conflicts with batch mode, `--stage`, and `--raw`.
 
-MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Start `pleb mcp --public-only` (or set `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host egress on single-URL `pleb_fetch` and reject passive `no_navigate` CDP attach. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `8`.
 
 Run `pleb schema [operation]` offline to get standalone Draft 2020-12 schemas for MCP inputs, CLI JSON and JSONL outputs, and typed errors. Omit the operation for the full catalog.
 
@@ -189,11 +189,14 @@ Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `inva
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success (check `warning` if JS shell was unrendered) |
-| `1` | Invalid flags/input, unavailable/mismatched CEF or CDP renderer, response-size overflow, transport failure, or heterogeneous all-failed batch |
+| `1` | Generic operational, I/O, storage, or heterogeneous all-failed batch error |
 | `2` | Origin block (`403`/`429`/`503`), anti-bot challenge, login/cookie wall, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error |
 | `4` | Partial batch failure (mixed success and failure) |
 | `5` | Unsupported binary content type in non-raw mode (re-run with `--stage` or `--raw --output <path>`) |
+| `6` | Usage, invalid flags/input, invalid URL, or invalid citation |
+| `7` | Timeout or retryable network/transport failure |
+| `8` | Integrity or digest mismatch, response/input size or budget limit exceeded, or unavailable/mismatched CEF or CDP renderer |
 | `130` | Interactive TTY credential prompt interrupted (`SIGINT`/`SIGTERM`) |
 
 Key `--json` / `--jsonl` outputs:

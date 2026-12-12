@@ -424,6 +424,7 @@ impl TransportError {
 pub(crate) struct ChallengeTransportError {
     pub(crate) url: String,
     pub(crate) status: u16,
+    pub(crate) block_reason: crate::policy::BlockReason,
     pub(crate) reason: String,
 }
 
@@ -1332,13 +1333,14 @@ async fn execute_reqwest_get(
             cache_evidence.cache_evidence_complete = false;
         }
     }
-    if let Some(reason) =
+    if let Some(challenge) =
         crate::policy::classify::classify_definitive_challenge_headers(status, &diagnostics)
     {
         return Err(ChallengeTransportError {
             url: final_url,
             status,
-            reason: reason.to_string(),
+            block_reason: challenge.block_reason(),
+            reason: challenge.to_string(),
         }
         .into());
     }

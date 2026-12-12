@@ -352,11 +352,11 @@ pleb evidence init shared-audit --mcp-access read-write
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"read","citation":"cite:shared-audit/ev_0123456789abcdef#doc","verify_blob":true}}}
 ```
 
-Use the citation from the capture receipt in the read call. Run `pleb schema evidence` offline for MCP inputs, CLI outputs, negotiated `structuredContent`, and typed errors. With MCP `2025-06-18`, the cited body is in `content[0].text` and metadata is in `structuredContent`. Wire-trimmed literal diffs report `omitted_line_diff_bytes`.
+Use the citation from the capture receipt in the read call. Run `pleb schema evidence` offline for MCP inputs, CLI outputs, negotiated `structuredContent`, and typed errors. With MCP `2025-11-25` or `2025-06-18`, the cited body is in `content[0].text` and metadata is in `structuredContent`. Wire-trimmed literal diffs report `omitted_line_diff_bytes`.
 
 ## Environment Variables
 
-Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`, `no`, or `off` to disable. Flag-backed variables (`PLEB_NO_DAEMON`, `PLEB_NO_WEB_BOT_AUTH`, `PLEB_PREFER_CDP`) reject any other value.
+Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`, `no`, or `off` to disable. Flag-backed variables (`PLEB_NO_DAEMON`, `PLEB_NO_WEB_BOT_AUTH`, `PLEB_PREFER_CDP`, `PLEB_MCP_PUBLIC_ONLY`) reject any other value.
 
 | Variable | Effect |
 | :--- | :--- |
@@ -377,17 +377,18 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef`. |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit `pleb` executable path spawned for `daemon.sock`. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code `settings.json` path edited by `pleb setup --hooks`. |
-| `RUST_LOG` | Overrides `tracing` filter on `stderr`. |
+| `PLEB_MCP_PUBLIC_ONLY` | Default for `pleb mcp --public-only` (enforces DNS-pinned public-only egress on single-URL `pleb_fetch`). |
+| `RUST_LOG` | Overrides default log filter on `stderr`. |
 
 ## Exit Codes and JSON Schemas
 
-Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `1`. This flag conflicts with batch mode, `--stage`, and `--raw`.
+Repeat `--section <SELECTOR>` on `pleb fetch` or `pleb extract` to return the deduplicated union of matching Markdown sections in document order. Multiple selectors forbid a nonzero `--offset`. JSON output includes `sections` with each selector's match status, delivered byte count, truncation flag, and optional warning. Repeat `--resource-kind <KIND>` to filter indexed resources before manifest generation or enrichment while preserving their stable IDs. On a single fetch, `--expect-sha256 <SHA256>` requires 64 hex digits and checks the acquired bytes before extraction or enrichment. A mismatch returns `digest_mismatch` with exit code `8`. This flag conflicts with batch mode, `--stage`, and `--raw`.
 
-MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce DNS-pinned public-only egress on single-URL `pleb_fetch`. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `8`.
 
 This `tools/call` request fetches two public pages, each with its own selection:
 
@@ -406,11 +407,14 @@ This `tools/call` request fetches two public pages, each with its own selection:
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success (check `warning` / `Warning:` if a JS shell could not be rendered) |
-| `1` | Invalid flags/input, missing/mismatched CEF or CDP renderer, size overflow, transport failure, or heterogeneous all-failed batch |
+| `1` | General/internal runtime error (I/O, storage, auth/keychain, search/crawl runtime error, or heterogeneous all-failed batch) |
 | `2` | Origin block (`403`/`429`/`503`, login/cookie wall), active bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404`) |
 | `4` | Partial batch failure (mixed success and failure) |
 | `5` | Unsupported binary payload in non-raw mode (use `--stage` or `--raw -o <path>`) |
+| `6` | Invalid CLI flags, usage/input, URL, or malformed `cite:` syntax |
+| `7` | Timeout or retryable network/transport error |
+| `8` | Integrity/digest mismatch, response/collection size limit exceeded, or required CEF/CDP renderer unavailable |
 | `130` | Interrupted interactive TTY secret prompt (`SIGINT`/`SIGTERM`) |
 
 **JSON error envelope on `stderr` (`--json` or `--jsonl`):**

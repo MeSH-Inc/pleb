@@ -253,7 +253,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
         .output()
         .await
         .unwrap();
-    assert_eq!(positional.status.code(), Some(1));
+    assert_eq!(positional.status.code(), Some(6));
 
     // 2. `pleb status --json --verbose` and `pleb auth status --json --verbose` must never leak
     //    configured secrets, prefixes, or SEARXNG_URL on stdout or stderr.
@@ -327,7 +327,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
         .await
         .unwrap();
     let out = child.wait_with_output().await.unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("998877"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("998877"));
 }

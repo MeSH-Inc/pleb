@@ -447,6 +447,7 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
             Err(FetchError::Challenge {
                 url: target.url.into(),
                 status: 403,
+                block_reason: BlockReason::BotChallenge,
                 reason: "challenge".into(),
             }),
             CanaryOutcome::ChallengeClassified,

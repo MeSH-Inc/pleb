@@ -61,7 +61,7 @@ pub fn contract_catalog(operation: SchemaOperation) -> Value {
             (
                 "mcp_tool_error",
                 json!({
-                    "description": "Structured error for MCP 2025-06-18.",
+                    "description": "Structured error for MCP 2025-06-18 and newer.",
                     "$ref": "#/$defs/McpToolError"
                 }),
             ),
@@ -534,7 +534,6 @@ fn object(required: Value, optional: Value) -> Value {
         "type": "object",
         "properties": properties,
         "required": names,
-        "additionalProperties": false,
     })
 }
 
@@ -754,9 +753,11 @@ fn output_definitions() -> Value {
         })),
         "McpMap": object(mcp_map_required, mcp_map_optional),
     });
+    let mut fetch_metadata_output = object(fetch_required, fetch_optional.clone());
+    fetch_metadata_output["not"] = json!({"required": ["content"]});
     let mut definitions = json!({
-        "FetchOutput": object(fetch_body_required, fetch_optional.clone()),
-        "FetchMetadataOutput": object(fetch_required, fetch_optional),
+        "FetchOutput": object(fetch_body_required, fetch_optional),
+        "FetchMetadataOutput": fetch_metadata_output,
         "BatchItemResult": {"oneOf": [reference("BatchItemSuccess"), reference("BatchItemFailure")]},
         "BatchItemSuccess": object(batch_success_required, batch_success_optional),
         "BatchItemFailure": object(batch_failure_required, error_optional.clone()),
@@ -959,7 +960,6 @@ fn evidence_output_definitions() -> Map<String, Value> {
         "McpEvidenceList": mcp_list,
         "McpEvidenceDelete": mcp_delete,
     });
-    close_evidence_objects(&mut definitions);
     definitions.as_object_mut().map(std::mem::take).unwrap()
 }
 
@@ -1011,17 +1011,4 @@ fn evidence_alternatives(
         };
         evidence_action_output(alternative.clone(), action, omission)
     }).collect::<Vec<_>>()})
-}
-
-fn close_evidence_objects(schema: &mut Value) {
-    match schema {
-        Value::Object(object) => {
-            object.values_mut().for_each(close_evidence_objects);
-            if object.get("type").is_some_and(|kind| kind == "object") {
-                object.insert("additionalProperties".into(), json!(false));
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(close_evidence_objects),
-        _ => {}
-    }
 }

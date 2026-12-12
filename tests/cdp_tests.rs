@@ -2203,8 +2203,8 @@ async fn passive_attach_classification_site_cache_isolation_and_cli_envelopes() 
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected exit 1 for {bad_args:?}, stderr={}",
+            Some(6),
+            "expected exit 6 for {bad_args:?}, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

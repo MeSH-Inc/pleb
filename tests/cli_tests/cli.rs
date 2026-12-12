@@ -137,7 +137,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
             .output()
             .await
             .unwrap();
-        assert_eq!(rejected.status.code(), Some(1), "{flag} {spelling}");
+        assert_eq!(rejected.status.code(), Some(6), "{flag} {spelling}");
         let error: serde_json::Value = serde_json::from_slice(&rejected.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input", "{flag} {spelling}");
     }
@@ -262,7 +262,7 @@ async fn cli_supports_value_enums_output_file_and_uniform_json_errors() {
         .output()
         .await
         .unwrap();
-    assert_eq!(fail_raw_json.status.code(), Some(1));
+    assert_eq!(fail_raw_json.status.code(), Some(6));
     let err_raw_json: serde_json::Value = serde_json::from_slice(&fail_raw_json.stderr).unwrap();
     assert_eq!(err_raw_json["kind"], "invalid_input");
 
@@ -353,7 +353,6 @@ async fn localhost_batch_robots_redacts_sensitive_urls_and_fetch_svg_keeps_raw()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
-    use std::process::Stdio;
     use tokio::io::AsyncWriteExt as _;
 
     let base = spawn_cli_test_server().await;
@@ -438,9 +437,9 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args(["--json", "fetch", "--render", "cronet", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     child
@@ -460,9 +459,9 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args(["--json", "fetch", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     empty_child
@@ -473,7 +472,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .await
         .unwrap();
     let empty_out = empty_child.wait_with_output().await.unwrap();
-    assert_eq!(empty_out.status.code(), Some(1));
+    assert_eq!(empty_out.status.code(), Some(6));
     let empty_err: serde_json::Value = serde_json::from_slice(&empty_out.stderr).unwrap();
     assert_eq!(empty_err["kind"], "invalid_input");
 
@@ -508,7 +507,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
         .unwrap();
     assert_eq!(hetero_fail.status.code(), Some(1));
 
-    // 7. Flag conflicts return exit 1.
+    // 7. Flag conflicts return exit 6.
     for args in [
         vec![
             "fetch",
@@ -534,7 +533,7 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
             .output()
             .await
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {args:?}");
+        assert_eq!(out.status.code(), Some(6), "expected exit 6 for {args:?}");
     }
 
     let _ = Command::new(pleb_bin)
@@ -546,8 +545,6 @@ async fn cli_batch_fetch_modes_stdin_and_flag_conflicts() {
 }
 
 fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
-    use std::process::Stdio;
-
     let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
     command
         .env("PLEB_NO_HOME_CEF", "1")
@@ -564,9 +561,9 @@ fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
             "16",
             "-",
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command
 }
@@ -704,13 +701,13 @@ async fn wave14_cli_jsonl_stdin_validates_empty_and_bounded_input_offline() {
             stdout.read_line(&mut line).await.unwrap();
             let item: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(item["url"], "second-invalid-url");
-            assert_eq!(child.wait().await.unwrap().code(), Some(1));
+            assert_eq!(child.wait().await.unwrap().code(), Some(6));
         }
     }
-    for (input, kind) in [
-        (b"# comment\r\n   ".to_vec(), "invalid_input"),
-        (vec![b'x'; 16 * 1024 + 1], "io_error"),
-        (vec![0xff, b'\n'], "io_error"),
+    for (input, kind, expected_code) in [
+        (b"# comment\r\n   ".to_vec(), "invalid_input", 6),
+        (vec![b'x'; 16 * 1024 + 1], "io_error", 1),
+        (vec![0xff, b'\n'], "io_error", 1),
     ] {
         let mut child = wave14_batch_stdin_command(&state).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
@@ -722,7 +719,7 @@ async fn wave14_cli_jsonl_stdin_validates_empty_and_bounded_input_offline() {
             .await
             .expect("oversize and malformed lines must fail without stdin EOF")
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], kind);
@@ -789,7 +786,7 @@ async fn wave14_cli_authenticated_jsonl_checks_every_origin_before_fetching() {
         .await
         .expect("preflight must finish without contacting the origin")
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["kind"], "invalid_input");
@@ -1360,7 +1357,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
         .unwrap();
     assert_eq!(stage_fake.status.code(), Some(1));
 
-    // 4. Flag conflicts and usage errors fail consistently with exit code 1 (both plain and --json/--jsonl).
+    // 4. Flag conflicts and usage errors fail consistently with exit code 6 (both plain and --json/--jsonl).
     for (args, expected_code) in [
         (
             vec![
@@ -1370,7 +1367,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
                 "/tmp/unused.png",
                 &format!("{base}/diagram.png"),
             ],
-            1,
+            6,
         ),
         (
             vec![
@@ -1380,7 +1377,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
                 "--json",
                 &format!("{base}/diagram.png"),
             ],
-            1,
+            6,
         ),
         (
             vec![
@@ -1389,7 +1386,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
                 "--jsonl",
                 &format!("{base}/diagram.png"),
             ],
-            1,
+            6,
         ),
         (
             vec![
@@ -1398,7 +1395,7 @@ async fn cli_direct_stage_rejects_disguised_html_conflicts_and_clears_artifacts(
                 &format!("{base}/diagram.png"),
                 &format!("{base}/file.pdf"),
             ],
-            1,
+            6,
         ),
     ] {
         let out = Command::new(pleb_bin)
@@ -1518,7 +1515,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         .output()
         .await
         .unwrap();
-    assert_eq!(non_tty.status.code(), Some(1));
+    assert_eq!(non_tty.status.code(), Some(6));
     let non_tty_err: serde_json::Value = serde_json::from_slice(&non_tty.stderr).unwrap();
     assert_eq!(non_tty_err["kind"], "invalid_input");
     assert!(non_tty_err["error"].as_str().unwrap().contains("--stdin"));
@@ -1561,7 +1558,7 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
             .await
             .unwrap();
         let out = child.wait_with_output().await.unwrap();
-        assert_eq!(out.status.code(), Some(1), "case {label} should exit 1");
+        assert_eq!(out.status.code(), Some(6), "case {label} should exit 6");
         let err_json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(err_json["kind"], "invalid_input", "case {label}");
         if !needle.is_empty() {
@@ -1635,9 +1632,9 @@ async fn cli_auth_subcommands_help_and_zero_secret_leakage() {
         .args(["--state-dir"])
         .arg(&state_dir)
         .args(["auth", "set", "brave", "--stdin", "--storage", "file"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     set_child
@@ -1734,9 +1731,9 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
 
     let mut store = pleb(&host_state)
         .args(["auth", "set", "brave", "--stdin", "--storage", "file"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     store
@@ -1806,7 +1803,7 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
         .output()
         .await
         .unwrap();
-    assert_eq!(setup.status.code(), Some(1));
+    assert_eq!(setup.status.code(), Some(6));
     let setup_error: serde_json::Value = serde_json::from_slice(&setup.stderr).unwrap();
     assert_eq!(setup_error["kind"], "invalid_input");
     assert!(setup_error["error"].as_str().unwrap().contains("--stdin"));
@@ -1927,8 +1924,8 @@ async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected exit 1 for {args:?}, got {:?} ({})",
+            Some(6),
+            "expected exit 6 for {args:?}, got {:?} ({})",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1962,7 +1959,7 @@ async fn boolean_env_flags_accept_documented_numeric_values() {
         assert_eq!(json["cdp_renderer"]["prefer_cdp"], enabled, "{value}");
     }
     let out = status("bogus").await.unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid value 'bogus'"));
 }
 
@@ -2122,7 +2119,7 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
         .output()
         .await
         .unwrap();
-    assert_eq!(bad_flag.status.code(), Some(1));
+    assert_eq!(bad_flag.status.code(), Some(6));
     assert!(bad_flag.stdout.is_empty());
     assert!(!bad_flag.stderr.is_empty());
 
@@ -2335,8 +2332,8 @@ async fn cli_contract_hardening_exit_codes_js_shell_warning_crawl_seed_and_keych
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected conflict exit 1 for {bad_args:?}"
+            Some(6),
+            "expected conflict exit 6 for {bad_args:?}"
         );
     }
 
@@ -2860,8 +2857,8 @@ async fn cli_section_offset_pagination_and_conflict_validation() {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected exit 1 for {bad_args:?}, stderr={}",
+            Some(6),
+            "expected exit 6 for {bad_args:?}, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
@@ -3063,8 +3060,8 @@ async fn cli_rejects_invalid_reveal_and_scroll_flag_combinations() {
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected exit 1 for {bad_args:?}, stderr={}",
+            Some(6),
+            "expected exit 6 for {bad_args:?}, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
@@ -3273,7 +3270,7 @@ async fn cli_outline_sections_cue_and_search_telemetry_header() {
             .output()
             .await
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {bad:?}");
+        assert_eq!(out.status.code(), Some(6), "expected exit 6 for {bad:?}");
     }
 
     // 4. `pleb search` emits stderr telemetry header, deduplicates alias URLs, and respects `-q`.
@@ -3335,7 +3332,7 @@ async fn wave14_cli_digest_preflight_rejects_bad_hex_and_incompatible_modes() {
             .output()
             .await
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         let value: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(value["kind"], "invalid_input", "{value}");
         assert!(output.stdout.is_empty());
@@ -3369,7 +3366,7 @@ async fn wave14_cli_digest_mismatch_leaves_output_file_untouched() {
         .output()
         .await
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(8));
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["kind"], "digest_mismatch", "{error}");
     assert_eq!(fs::read_to_string(output_path).unwrap(), "keep this");
@@ -3395,7 +3392,7 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
         &["--json", "--no-daemon", "fetch", "https://example.com/"][..],
     ] {
         let output = pleb(arguments).output().await.unwrap();
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(output.status.code(), Some(6), "{arguments:?}");
         let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input", "{arguments:?}");
     }
@@ -3413,7 +3410,7 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
     .output()
     .await
     .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(6));
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(
         error["error"],
@@ -3774,4 +3771,82 @@ async fn offline_four_url_batch_stdout_budget() {
             assert_eq!(text.matches("Next-Offset: ").count(), 4);
         }
     }
+}
+
+#[tokio::test]
+async fn jsonl_default_budget_overflow_emits_compact_omitted_record_for_every_input() {
+    let state = TempStateDir::new();
+    let count = 900usize;
+    let stdin_payload: String = (0..count)
+        .map(|i| format!("not-a-valid-url-{i}\n"))
+        .collect();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .arg("--state-dir")
+        .arg(state.path())
+        .args(["fetch", "-", "--no-daemon", "--jsonl", "--concurrency", "8"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_payload.as_bytes())
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    // Homogeneous all-invalid_url batch preserves exit 6.
+    assert_eq!(output.status.code(), Some(6));
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count,
+        "every accepted input must produce exactly one JSONL line"
+    );
+
+    let mut seen = vec![false; count];
+    let mut omitted_count = 0usize;
+    let mut post_budget_stubs = 0usize;
+    let catalog = pleb::schema::contract_catalog(pleb::schema::SchemaOperation::Fetch);
+    let item_schema = &catalog["outputs"]["cli_jsonl_item"];
+    for line in &lines {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(
+            crate::common::schema_accepts(item_schema, item_schema, &row),
+            "JSONL line failed schema: {row}"
+        );
+        let idx = row["index"].as_u64().unwrap() as usize;
+        assert!(!seen[idx], "duplicate JSONL index {idx}");
+        seen[idx] = true;
+        if row.get("omitted") == Some(&serde_json::json!(true)) {
+            omitted_count += 1;
+            assert_eq!(row["kind"], "invalid_url");
+            if let Some(ok) = row.get("ok") {
+                assert_eq!(ok, false);
+                assert_eq!(row["truncated"], true);
+                post_budget_stubs += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|&x| x), "missing JSONL index");
+    assert!(
+        omitted_count > 0 && post_budget_stubs > 0,
+        "expected budget overflow to emit compact omitted stubs (omitted={omitted_count}, post_budget={post_budget_stubs})"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("32 KiB JSONL content budget reached")
+            .count(),
+        1,
+        "expected exactly one stderr budget warning, got: {stderr}"
+    );
 }

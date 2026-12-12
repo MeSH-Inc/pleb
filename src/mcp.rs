@@ -48,12 +48,12 @@ pub const MAX_MCP_BATCH_URLS: usize = 10;
 /// Bytes of inline `pleb_extract` `content`.
 pub const MAX_MCP_INLINE_EXTRACT_BYTES: usize = 1_572_864;
 pub const MAX_MCP_DOCUMENT_OUTPUT_BYTES: usize = 256 * 1024;
-const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const MAX_MCP_SINGLE_STRUCTURED_BYTES: usize = 64 * 1024;
-const DEFAULT_PROTOCOL: &str = "2025-06-18";
+const DEFAULT_PROTOCOL: &str = "2025-11-25";
 
 fn emits_structured_content(negotiated: Option<&str>) -> bool {
-    negotiated == Some("2025-06-18")
+    matches!(negotiated, Some("2025-11-25" | "2025-06-18"))
 }
 
 enum McpLine {
@@ -1045,12 +1045,33 @@ async fn call_fetch(
     opts.extract.max_bytes =
         document_max_bytes(opts.extract.max_bytes, opts.extract.focus.is_some());
 
-    let target = if passive_attach {
-        fetch::FetchTarget::AttachCdp {
-            expected_origin: url,
+    let (target, opts) = if ctx.config.mcp_public_only {
+        if passive_attach {
+            return Err(RpcError::invalid_params(
+                "no_navigate passive CDP attach is disallowed under pleb mcp --public-only",
+            ));
         }
+        let public = PublicFetchRequest::new(
+            ctx,
+            url.as_deref().expect("validated above"),
+            opts,
+            metadata_only,
+        )?;
+        let target_url = public.url().to_string();
+        let public_opts = public.options().clone();
+        (fetch::FetchTarget::Navigate(target_url), public_opts)
+    } else if passive_attach {
+        (
+            fetch::FetchTarget::AttachCdp {
+                expected_origin: url,
+            },
+            opts,
+        )
     } else {
-        fetch::FetchTarget::Navigate(url.expect("validated above"))
+        (
+            fetch::FetchTarget::Navigate(url.expect("validated above")),
+            opts,
+        )
     };
 
     match fetch::fetch_target(ctx, target, &opts).await {

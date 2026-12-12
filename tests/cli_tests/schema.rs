@@ -1,5 +1,6 @@
 use crate::common::{
-    initialize_params, initialize_request, schema_accepts, send_rpc, TempStateDir,
+    initialize_params, initialize_request, schema_accepts, schema_accepts_strict, send_rpc,
+    TempStateDir,
 };
 use crate::pleb;
 
@@ -176,12 +177,12 @@ fn invalid_operation() -> Value {
         vec!["--state-dir", UNWRITABLE, "--timeout=5", "schema", "bad"],
     ] {
         let output = pleb(UNWRITABLE).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         assert!(output.stdout.is_empty());
         error = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input");
         assert!(error["hint"].is_string());
-        assert_eq!(error["exit_code"], 1);
+        assert_eq!(error["exit_code"], 6);
         let schema = &catalog["errors"]["cli_error_envelope"];
         assert!(schema_accepts(schema, schema, &error));
     }
@@ -252,10 +253,14 @@ fn check_entry(label: &str, schema: &Value, valid: &[Value], invalid: &[Value]) 
             schema_accepts(schema, schema, instance),
             "{label} rejected {instance}"
         );
+        assert!(
+            schema_accepts_strict(schema, schema, instance),
+            "{label} strict-rejected {instance}"
+        );
     }
     for instance in invalid {
         assert!(
-            !schema_accepts(schema, schema, instance),
+            !schema_accepts_strict(schema, schema, instance),
             "{label} accepted {instance}"
         );
     }
@@ -652,7 +657,7 @@ fn out_of_range_counts_are_rejected_on_both_surfaces() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{command_line:?}");
+        assert_eq!(output.status.code(), Some(6), "{command_line:?}");
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input", "{command_line:?}");
         assert!(
@@ -2105,4 +2110,160 @@ fn public_evidence_capture_cli_json_matches_its_schema() {
             .unwrap(),
     );
     check_evidence_output(&evidence_schema(), "cli_capture_json", &output);
+}
+
+#[test]
+fn output_schemas_are_additive_open_while_inputs_stay_strict() {
+    let catalog = schema_catalog();
+    let operations = &catalog["operations"];
+
+    // 1. All 7 MCP inputs remain strictly closed (`additionalProperties: false`).
+    for op in OPERATIONS {
+        let input = &operations[op]["mcp_input"];
+        assert_eq!(
+            input["additionalProperties"], false,
+            "{op} mcp_input must forbid unknown keys"
+        );
+        let probe = json!({"unknown_future_flag": true});
+        assert!(
+            !schema_accepts(input, input, &probe),
+            "{op} mcp_input unexpectedly accepted unknown key"
+        );
+    }
+
+    // 2. Output objects accept additive future 1.x fields under Draft 2020-12
+    //    `schema_accepts`, while `schema_accepts_strict` still flags undocumented keys.
+    let fetch_schema = &operations["fetch"]["outputs"]["cli_json"];
+    let mut fetch_payload = json!({
+        "url": URL,
+        "final_url": FINAL_URL,
+        "status_code": 200,
+        "content_type": "text/markdown",
+        "title": "Manual",
+        "content": "# Manual\n",
+        "strategy": "cronet",
+        "content_outcome": "complete",
+        "acquired_sha256": "0".repeat(64),
+        "escalated": false,
+        "content_bytes": 9,
+        "truncated": false,
+        "timing_ms": 1,
+        "future_1_x_field": "additive-ok"
+    });
+    assert!(
+        schema_accepts(fetch_schema, fetch_schema, &fetch_payload),
+        "FetchOutput must accept additive 1.x fields"
+    );
+    assert!(
+        !schema_accepts_strict(fetch_schema, fetch_schema, &fetch_payload),
+        "strict drift check must still catch undocumented FetchOutput keys"
+    );
+
+    // 3. FetchMetadataOutput stays additive-open for future fields while explicitly
+    //    forbidding `content`.
+    let metadata_schema = &operations["fetch"]["outputs"]["cli_metadata_json"];
+    assert!(
+        !schema_accepts(metadata_schema, metadata_schema, &fetch_payload),
+        "FetchMetadataOutput must reject payloads carrying `content`"
+    );
+    fetch_payload.as_object_mut().unwrap().remove("content");
+    assert!(
+        schema_accepts(metadata_schema, metadata_schema, &fetch_payload),
+        "FetchMetadataOutput must accept additive 1.x metadata fields"
+    );
+
+    // 4. ErrorEnvelope accepts additive 1.x fields under `schema_accepts`.
+    let error_schema = &catalog["errors"]["cli_error_envelope"];
+    let error_payload = json!({
+        "error": "usage error",
+        "kind": "invalid_input",
+        "exit_code": 6,
+        "future_detail": "ok"
+    });
+    assert!(schema_accepts(error_schema, error_schema, &error_payload));
+    assert!(!schema_accepts_strict(
+        error_schema,
+        error_schema,
+        &error_payload
+    ));
+}
+
+#[test]
+fn contract_golden_snapshots_are_current() {
+    use clap::CommandFactory;
+
+    let update = std::env::var_os("PLEB_UPDATE_GOLDENS").is_some_and(|v| v == "1");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let golden_dir = root.join("tests/golden");
+
+    // 1. Canonical `pleb schema all` contract snapshot (version normalized).
+    let mut catalog = schema_catalog();
+    catalog["pleb_version"] = json!("<PLEB_VERSION>");
+    let schema_golden = format!("{}\n", serde_json::to_string_pretty(&catalog).unwrap());
+
+    // 2. Canonical MCP `tools/list` wire definition snapshot.
+    let state = TempStateDir::new();
+    let mcp_responses = mcp_exchange(
+        state.path(),
+        [
+            (1, "initialize", initialize_params("2025-11-25")),
+            (2, "tools/list", json!({})),
+        ],
+    );
+    let tools_golden = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&mcp_responses[1]["result"]["tools"]).unwrap()
+    );
+
+    // 3. Deterministic CLI `--help` snapshot for root and every top-level subcommand.
+    let mut cmd = pleb::cli::Cli::command()
+        .term_width(100)
+        .max_term_width(100);
+    cmd.build();
+    let version = env!("CARGO_PKG_VERSION");
+    let normalize = |raw: String| raw.replace(version, "<PLEB_VERSION>");
+    let mut help_sections = vec![format!(
+        "=== pleb --help ===\n{}",
+        normalize(cmd.render_long_help().to_string())
+    )];
+    let sub_names: Vec<String> = cmd
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set())
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    for name in sub_names {
+        let mut sub = cmd
+            .find_subcommand_mut(&name)
+            .expect("subcommand exists")
+            .clone()
+            .term_width(100)
+            .max_term_width(100);
+        help_sections.push(format!(
+            "=== pleb {name} --help ===\n{}",
+            normalize(sub.render_long_help().to_string())
+        ));
+    }
+    let help_golden = format!("{}\n", help_sections.join("\n"));
+
+    let mut stale = Vec::new();
+    for (filename, expected) in [
+        ("schema_all.json", schema_golden),
+        ("mcp_tools_list.json", tools_golden),
+        ("cli_help.txt", help_golden),
+    ] {
+        let path = golden_dir.join(filename);
+        let committed = std::fs::read_to_string(&path).ok();
+        if committed.as_deref() != Some(expected.as_str()) {
+            if update {
+                std::fs::create_dir_all(&golden_dir).unwrap();
+                std::fs::write(&path, expected).unwrap();
+            } else {
+                stale.push(filename);
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale contract golden snapshots: {stale:?}; run PLEB_UPDATE_GOLDENS=1 cargo test --features cronet --test cli_tests contract_golden_snapshots_are_current"
+    );
 }

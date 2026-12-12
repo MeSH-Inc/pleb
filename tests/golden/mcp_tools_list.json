@@ -1,0 +1,688 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Fetch URL(s).",
+    "inputSchema": {
+      "properties": {
+        "expected_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": "string"
+        },
+        "focus": {
+          "description": "BM25 query.",
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "format": {
+          "default": "markdown",
+          "description": "Format.",
+          "enum": [
+            "markdown",
+            "html",
+            "text",
+            "axtree"
+          ],
+          "type": "string"
+        },
+        "max_bytes": {
+          "description": "Byte cap.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "metadata_only": {
+          "description": "Omit body.",
+          "type": "boolean"
+        },
+        "no_cache": {
+          "type": "boolean"
+        },
+        "no_images": {
+          "description": "Drop images.",
+          "type": "boolean"
+        },
+        "no_links": {
+          "description": "Unwrap links.",
+          "type": "boolean"
+        },
+        "no_navigate": {
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Resume byte.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outline": {
+          "type": "boolean"
+        },
+        "render": {
+          "default": "auto",
+          "description": "Transport.",
+          "enum": [
+            "auto",
+            "cef",
+            "cdp",
+            "cronet"
+          ],
+          "type": "string"
+        },
+        "requests": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_sha256": {
+                "maxLength": 64,
+                "minLength": 64,
+                "pattern": "^[0-9a-fA-F]{64}$",
+                "type": "string"
+              },
+              "focus": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "max_bytes": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "metadata_only": {
+                "type": "boolean"
+              },
+              "outline": {
+                "type": "boolean"
+              },
+              "resource_kinds": {
+                "items": {
+                  "enum": [
+                    "diagram",
+                    "image",
+                    "transcript",
+                    "document",
+                    "dataset",
+                    "schema"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              "sections": {
+                "items": {
+                  "pattern": "\\S",
+                  "type": "string"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              "url": {
+                "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "type": "array"
+        },
+        "resource_kinds": {
+          "items": {
+            "enum": [
+              "diagram",
+              "image",
+              "transcript",
+              "document",
+              "dataset",
+              "schema"
+            ],
+            "type": "string"
+          },
+          "maxItems": 6,
+          "type": "array"
+        },
+        "resources": {
+          "default": "none",
+          "description": "Assets.",
+          "enum": [
+            "none",
+            "manifest",
+            "transcripts",
+            "diagrams",
+            "all"
+          ],
+          "type": "string"
+        },
+        "reveal": {
+          "default": "none",
+          "enum": [
+            "none",
+            "tabs",
+            "disclosures",
+            "all"
+          ],
+          "type": "string"
+        },
+        "robots": {
+          "default": "ignore",
+          "enum": [
+            "respect",
+            "ignore"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "default": "clean",
+          "description": "Scope.",
+          "enum": [
+            "clean",
+            "article",
+            "full"
+          ],
+          "type": "string"
+        },
+        "scroll": {
+          "default": 0,
+          "maximum": 20,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sections": {
+          "description": "Headings.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "source": {
+          "default": "auto",
+          "description": "Source.",
+          "enum": [
+            "auto",
+            "negotiate",
+            "literal"
+          ],
+          "type": "string"
+        },
+        "stage_resources": {
+          "description": "Stage assets.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tools": {
+          "default": "none",
+          "description": "WebMCP.",
+          "enum": [
+            "none",
+            "manifest"
+          ],
+          "type": "string"
+        },
+        "url": {
+          "description": "HTTP(S) URL.",
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+          "type": "string"
+        },
+        "urls": {
+          "items": {
+            "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "type": "array"
+        },
+        "wait_for_selector": {
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "pleb_fetch"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Web search.",
+    "inputSchema": {
+      "properties": {
+        "extra_snippets": {
+          "type": "boolean"
+        },
+        "freshness": {
+          "enum": [
+            "day",
+            "week",
+            "month",
+            "year"
+          ],
+          "type": "string"
+        },
+        "limit": {
+          "default": 8,
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "mode": {
+          "default": "auto",
+          "description": "Routing intent.",
+          "enum": [
+            "auto",
+            "exact",
+            "semantic"
+          ],
+          "type": "string"
+        },
+        "provider": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "brave",
+            "tavily",
+            "serper",
+            "exa",
+            "searxng",
+            "duckduckgo",
+            "federated"
+          ],
+          "type": "string"
+        },
+        "query": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "site": {
+          "description": "Domain filter.",
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "urls_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "pleb_search"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Crawl same-origin pages.",
+    "inputSchema": {
+      "properties": {
+        "depth": {
+          "default": 2,
+          "maximum": 5,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "focus": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "include_leaves": {
+          "type": "boolean"
+        },
+        "max_attempts": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_pages": {
+          "default": 10,
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "no_cache": {
+          "type": "boolean"
+        },
+        "path_filter": {
+          "description": "Path prefix.",
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "robots": {
+          "default": "respect",
+          "enum": [
+            "respect",
+            "ignore"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "default": "clean",
+          "enum": [
+            "clean",
+            "article",
+            "full"
+          ],
+          "type": "string"
+        },
+        "url": {
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "name": "pleb_crawl"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "Map site URLs.",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "default": 100,
+          "maximum": 5000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_attempts": {
+          "default": 20,
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "no_cache": {
+          "type": "boolean"
+        },
+        "no_sitemap": {
+          "type": "boolean"
+        },
+        "path_filter": {
+          "description": "Path prefix.",
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "robots": {
+          "default": "respect",
+          "enum": [
+            "respect",
+            "ignore"
+          ],
+          "type": "string"
+        },
+        "url": {
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "name": "pleb_map"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Extract offline.",
+    "inputSchema": {
+      "properties": {
+        "artifact_path": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "content": {
+          "description": "Inline text, at most 1.5 MiB.",
+          "type": "string"
+        },
+        "content_type": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "focus": {
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "format": {
+          "default": "markdown",
+          "enum": [
+            "markdown",
+            "html",
+            "text"
+          ],
+          "type": "string"
+        },
+        "max_bytes": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "metadata_only": {
+          "type": "boolean"
+        },
+        "no_images": {
+          "type": "boolean"
+        },
+        "no_links": {
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outline": {
+          "type": "boolean"
+        },
+        "resource_kinds": {
+          "items": {
+            "enum": [
+              "diagram",
+              "image",
+              "transcript",
+              "document",
+              "dataset",
+              "schema"
+            ],
+            "type": "string"
+          },
+          "maxItems": 6,
+          "type": "array"
+        },
+        "resources": {
+          "default": "none",
+          "enum": [
+            "none",
+            "manifest"
+          ],
+          "type": "string"
+        },
+        "reveal": {
+          "default": "none",
+          "enum": [
+            "none",
+            "tabs",
+            "disclosures",
+            "all"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "default": "clean",
+          "enum": [
+            "clean",
+            "article",
+            "full"
+          ],
+          "type": "string"
+        },
+        "sections": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "tools": {
+          "default": "none",
+          "enum": [
+            "none",
+            "manifest"
+          ],
+          "type": "string"
+        },
+        "url": {
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "pleb_extract"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Manage evidence.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "description": "Action.",
+          "enum": [
+            "capture",
+            "outline",
+            "read",
+            "search",
+            "diff",
+            "list",
+            "delete"
+          ],
+          "type": "string"
+        },
+        "citation": {
+          "description": "cite:col/id#locator[@start..end]",
+          "type": "string"
+        },
+        "collection": {
+          "description": "Needs --mcp-access.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "type": "string"
+        },
+        "expected_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": "string"
+        },
+        "left": {
+          "description": "cite: or col/id.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 8,
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_bytes": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_collection_bytes": {
+          "maximum": 1073741824,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Local passages.",
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "reextract": {
+          "type": "boolean"
+        },
+        "right": {
+          "description": "Like left.",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "pattern": "^ev_[0-9a-f]{16}$",
+          "type": "string"
+        },
+        "url": {
+          "pattern": "^\\s*[Hh][Tt][Tt][Pp][Ss]?:\\s*\\S",
+          "type": "string"
+        },
+        "verify_blob": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "pleb_evidence"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Runtime status.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "pleb_status"
+  }
+]

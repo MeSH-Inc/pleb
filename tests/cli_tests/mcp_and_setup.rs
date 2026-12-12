@@ -1958,11 +1958,12 @@ async fn mcp_structured_negotiation_is_session_scoped() {
     );
 
     for (requested, expected) in [
+        (Some("2025-11-25"), Some("2025-11-25")),
         (Some("2025-06-18"), Some("2025-06-18")),
         (None, None),
         (Some("2025-03-26"), Some("2025-03-26")),
         (Some("2024-11-05"), Some("2024-11-05")),
-        (Some("unsupported"), Some("2025-06-18")),
+        (Some("unsupported"), Some("2025-11-25")),
     ] {
         let (mut writer, server_in) = tokio::io::duplex(4096);
         let (server_out, client_in) = tokio::io::duplex(4096);
@@ -1998,7 +1999,10 @@ async fn mcp_structured_negotiation_is_session_scoped() {
             let result = &response["result"];
             assert_eq!(result["isError"], error, "{response}");
             let metadata = result.get("structuredContent");
-            assert_eq!(metadata.is_some(), expected == Some("2025-06-18"));
+            assert_eq!(
+                metadata.is_some(),
+                matches!(expected, Some("2025-11-25" | "2025-06-18"))
+            );
             if let Some(metadata) = metadata {
                 let text = result["content"][0]["text"].as_str().unwrap();
                 if error {
@@ -2426,4 +2430,109 @@ async fn localhost_evidence_mcp_captures_diffs_and_deletes_read_write_snapshots(
         assert_eq!(output["remaining_snapshots"], remaining);
     }
     session.close().await;
+}
+
+#[tokio::test]
+async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::mcp::serve_io;
+    use std::sync::Arc;
+    use tokio::io::BufReader;
+
+    let state = TempStateDir::new();
+
+    // 1. CLI preflight rejects `--public-only` combined with `--proxy` with exit 6.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_NO_HOME_CEF", "1")
+        .env("PLEB_NO_KEYCHAIN", "1")
+        .args([
+            "--json",
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "mcp",
+            "--public-only",
+            "--proxy",
+            "http://127.0.0.1:8080",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(6));
+    let conflict_err: Value = serde_json::from_slice(&conflict.stderr).unwrap();
+    assert_eq!(conflict_err["kind"], "invalid_input");
+
+    // 2. Under `mcp_public_only: true`, single-URL `pleb_fetch` rejects loopback targets
+    //    and passive loopback CDP `no_navigate` attachment.
+    let ctx = Arc::new(
+        RuntimeContext::new(RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            use_daemon: false,
+            mcp_public_only: true,
+            cdp_url: Some("ws://127.0.0.1:9222/devtools/page/test".into()),
+            ..RuntimeConfig::default()
+        })
+        .unwrap(),
+    );
+    let (mut writer, server_in) = tokio::io::duplex(8192);
+    let (server_out, client_in) = tokio::io::duplex(8192);
+    let server = tokio::spawn(serve_io(ctx, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_in);
+
+    let init = send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(1, "2025-11-25"),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+
+    let local_fetch = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": { "url": "http://127.0.0.1:9/private" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(local_fetch["error"]["code"], -32602, "{local_fetch}");
+    assert!(
+        local_fetch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("local or private host"),
+        "{local_fetch}"
+    );
+
+    let passive_attach = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": { "render": "cdp", "no_navigate": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(passive_attach["error"]["code"], -32602, "{passive_attach}");
+    assert!(
+        passive_attach["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--public-only"),
+        "{passive_attach}"
+    );
+
+    drop(writer);
+    server.await.unwrap().unwrap();
 }

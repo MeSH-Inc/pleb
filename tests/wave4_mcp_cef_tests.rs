@@ -447,7 +447,7 @@ async fn wave14_mcp_heterogeneous_requests_preflight_and_mixed_results() {
         "{result}"
     );
     assert!(
-        items[3].contains("kind=digest_mismatch, exit_code=1"),
+        items[3].contains("kind=digest_mismatch, exit_code=8"),
         "{result}"
     );
     assert!(

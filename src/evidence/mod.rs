@@ -137,7 +137,12 @@ impl EvidenceError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Fetch(error) => error.exit_code(),
-            _ => 1,
+            Self::InvalidInput(_) | Self::InvalidCitation(_) => 6,
+            Self::IntegrityMismatch(_) | Self::BudgetExceeded(_) => 8,
+            Self::NotFound(_)
+            | Self::IncompleteDocument(_)
+            | Self::AccessDenied(_)
+            | Self::Storage(_) => 1,
         }
     }
 }

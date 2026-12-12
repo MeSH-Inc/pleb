@@ -302,6 +302,9 @@ fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool)
             (Some(url), Some(status)) => ChallengeTransportError {
                 url: url.clone(),
                 status,
+                block_reason: hdr
+                    .block_reason
+                    .unwrap_or(crate::policy::BlockReason::BotChallenge),
                 reason: msg,
             }
             .into(),
@@ -525,6 +528,7 @@ mod challenge_tests {
         let challenge = ChallengeTransportError {
             url: "https://example.com/redirect-target".into(),
             status: 202,
+            block_reason: crate::policy::BlockReason::BotChallenge,
             reason: "AWS WAF challenge (x-amzn-waf-action)".into(),
         };
         let frame = serde_json::to_vec(&DaemonResponseHeader::challenge(&challenge)).unwrap();

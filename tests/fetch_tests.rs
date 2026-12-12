@@ -378,7 +378,7 @@ async fn fetch_enforces_max_response_bytes() {
         ),
         "unexpected document error: {err_doc:?}"
     );
-    assert_eq!(err_doc.exit_code(), 1);
+    assert_eq!(err_doc.exit_code(), 8);
     assert_eq!(err_doc.kind(), "response_too_large");
 
     let err_raw = fetch_raw(&ctx, &format!("{base}/page"), false)
@@ -3795,7 +3795,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
         .await
         .unwrap_err();
     assert!(matches!(drop_err, FetchError::Transport(_)));
-    assert_eq!(drop_err.exit_code(), 1);
+    assert_eq!(drop_err.exit_code(), 7);
     assert_eq!(
         drop_always_hits.load(Ordering::SeqCst),
         primary_attempts + 1
@@ -3815,7 +3815,7 @@ async fn network_error_http1_fallback_and_browser_escalation_guards() {
             matches!(akamai_cronet_err, FetchError::Transport(_)),
             "expected primary Cronet Transport error, got: {akamai_cronet_err:?}"
         );
-        assert_eq!(akamai_cronet_err.exit_code(), 1);
+        assert_eq!(akamai_cronet_err.exit_code(), 7);
     } else {
         assert!(matches!(
             akamai_cronet_err,
@@ -5365,7 +5365,7 @@ async fn wave14_digest_guards_enrichment_cache_mirror_and_pdf_worker() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), "digest_mismatch");
-    assert_eq!(error.exit_code(), 1);
+    assert_eq!(error.exit_code(), 8);
     assert!(
         matches!(error, FetchError::DigestMismatch { expected, actual } if expected == wrong && actual == digest)
     );

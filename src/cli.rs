@@ -308,7 +308,7 @@ impl Command {
             | Self::Search { network, .. }
             | Self::Crawl { network, .. }
             | Self::Map { network, .. }
-            | Self::Mcp { network }
+            | Self::Mcp { network, .. }
             | Self::Status { network }
             | Self::Daemon {
                 action: DaemonAction::Run { network },
@@ -404,6 +404,9 @@ pub enum Command {
     Mcp {
         #[command(flatten)]
         network: NetworkArguments,
+        /// Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
+        #[arg(long, env = "PLEB_MCP_PUBLIC_ONLY", value_parser = parse_flag_argument)]
+        public_only: bool,
     },
     /// Register `pleb mcp` and bundled skill with Claude Code and Codex
     Setup {

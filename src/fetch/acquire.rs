@@ -11,15 +11,15 @@ use super::{
 use crate::auth::storage_state::{CanonicalOrigin, RequestPurpose};
 use crate::context::RuntimeContext;
 use crate::extract::{self, ParsedHtml};
-use crate::policy::classify::classify_rendered_html;
+use crate::policy::classify::{classify_rendered_html, detect_interstitial_challenge_typed};
 use crate::policy::page_cache::{
     now_unix_secs, AcceptClass, CachedPageEntry, PublicCaptureRefusal, Refresh304Outcome,
 };
 use crate::policy::{
-    classify_response_with_headers, detect_interstitial_challenge, is_markdown_content_type,
-    is_mirror_acceptable_content_type, parse_markdown_link_header, parse_retry_after_secs,
-    plan_strategy, BlockReason, EscalationBackend, PageCacheKey, PrimaryTransport,
-    RawSourceCandidate, RawSourceKind, RenderMode, ResponseClassification, SiteCache, SourceMode,
+    classify_response_with_headers, is_markdown_content_type, is_mirror_acceptable_content_type,
+    parse_markdown_link_header, parse_retry_after_secs, plan_strategy, BlockReason,
+    EscalationBackend, PageCacheKey, PrimaryTransport, RawSourceCandidate, RawSourceKind,
+    RenderMode, ResponseClassification, SiteCache, SourceMode,
 };
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderResult, CdpRenderer};
 use crate::transport::cef::{CefRenderOptions, CefRenderResult, CefRenderer};
@@ -184,20 +184,25 @@ pub(super) async fn check_capture_robots(
 pub(super) fn reject_probe_challenge(
     response: &crate::transport::HttpResponse,
 ) -> Result<(), FetchError> {
-    if let Some(reason) = crate::policy::classify::classify_definitive_challenge_headers(
+    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
         response.status,
         &response.diagnostics,
     ) {
         return Err(FetchError::Challenge {
             url: response.final_url.clone(),
             status: response.status,
-            reason: reason.to_string(),
+            block_reason: challenge.block_reason(),
+            reason: challenge.to_string(),
         });
     }
     let html = response.is_html()
         || extract::has_positive_html_prefix(&response.body, response.content_type.as_deref());
     if html || matches!(response.status, 403 | 429 | 503) {
-        if let ResponseClassification::Challenge { status, reason } = classify_response_with_headers(
+        if let ResponseClassification::Challenge {
+            status,
+            block_reason,
+            reason,
+        } = classify_response_with_headers(
             response.status,
             html,
             None,
@@ -209,6 +214,7 @@ pub(super) fn reject_probe_challenge(
             return Err(FetchError::Challenge {
                 url: response.final_url.clone(),
                 status,
+                block_reason,
                 reason,
             });
         }
@@ -2068,20 +2074,23 @@ pub(super) async fn acquire_page(
             if status == 200 && is_html && hop < MAX_META_REFRESH_HOPS {
                 let body = extract::decode_text_bytes_cow(&raw_body, content_type.as_deref());
                 if extract::dom::may_contain_meta_refresh(&body) {
-                    if let ResponseClassification::Challenge { status, reason } =
-                        classify_response_with_headers(
-                            status,
-                            true,
-                            Some(url_str),
-                            Some(&final_url),
-                            &body,
-                            &diagnostics,
-                            &mut parsed_html,
-                        )
-                    {
+                    if let ResponseClassification::Challenge {
+                        status,
+                        block_reason,
+                        reason,
+                    } = classify_response_with_headers(
+                        status,
+                        true,
+                        Some(url_str),
+                        Some(&final_url),
+                        &body,
+                        &diagnostics,
+                        &mut parsed_html,
+                    ) {
                         return Err(FetchError::Challenge {
                             url: final_url,
                             status,
+                            block_reason,
                             reason,
                         });
                     }
@@ -2681,9 +2690,14 @@ pub(super) async fn acquire_page(
                 detail: format_block_detail(&base, &diagnostics),
             })
         }
-        ResponseClassification::Challenge { status, reason } => Err(FetchError::Challenge {
+        ResponseClassification::Challenge {
+            status,
+            block_reason,
+            reason,
+        } => Err(FetchError::Challenge {
             url: final_url,
             status,
+            block_reason,
             reason,
         }),
         ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
@@ -2893,8 +2907,8 @@ async fn acquire_via_cdp(
         .render(url, &opts, ctx.config.cdp_timeout)
         .await
         .map_err(|err| map_cdp_error(url, err, max_bytes))?;
-    if let Some(reason) = detect_interstitial_challenge(&res.html) {
-        return Err(challenge_error_from_cdp(res, reason));
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
+        return Err(challenge_error_from_cdp(res, block_reason, reason));
     }
     classify_cdp_result(ctx, site_key, url, start, res, escalated)
 }
@@ -3012,9 +3026,14 @@ fn classify_rendered_result(
                 &empty_headers,
             ),
         }),
-        ResponseClassification::Challenge { status, reason } => Err(FetchError::Challenge {
+        ResponseClassification::Challenge {
+            status,
+            block_reason,
+            reason,
+        } => Err(FetchError::Challenge {
             url: final_url,
             status,
+            block_reason,
             reason,
         }),
         ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
@@ -3041,10 +3060,11 @@ pub(super) fn classify_cdp_attach_result(
     expected_origin: Option<&str>,
     res: CdpRenderResult,
 ) -> std::result::Result<AcquiredPage, FetchError> {
-    if let Some(reason) = detect_interstitial_challenge(&res.html) {
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&res.html) {
         return Err(FetchError::Challenge {
             url: res.final_url,
             status: 0,
+            block_reason,
             reason,
         });
     }
@@ -3125,9 +3145,14 @@ pub(super) fn classify_cdp_attach_result(
                 &empty_headers,
             ),
         }),
-        ResponseClassification::Challenge { reason, .. } => Err(FetchError::Challenge {
+        ResponseClassification::Challenge {
+            block_reason,
+            reason,
+            ..
+        } => Err(FetchError::Challenge {
             url: res.final_url,
             status: 0,
+            block_reason,
             reason,
         }),
         ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
@@ -3166,7 +3191,11 @@ fn classify_cdp_result(
     )
 }
 
-fn challenge_error_from_cdp(result: CdpRenderResult, reason: String) -> FetchError {
+fn challenge_error_from_cdp(
+    result: CdpRenderResult,
+    block_reason: BlockReason,
+    reason: String,
+) -> FetchError {
     let status = if result.status_code != 0 {
         result.status_code
     } else {
@@ -3175,6 +3204,7 @@ fn challenge_error_from_cdp(result: CdpRenderResult, reason: String) -> FetchErr
     FetchError::Challenge {
         url: result.final_url,
         status,
+        block_reason,
         reason,
     }
 }
@@ -3238,8 +3268,8 @@ async fn render_cef_checked(
     let first_attempt = cef.render(url, &opts, timeout).await;
     let result = match first_attempt {
         Ok(first) => {
-            if let Some(reason) = detect_interstitial_challenge(&first.html) {
-                return Err(challenge_error_from_cef(first, reason));
+            if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&first.html) {
+                return Err(challenge_error_from_cef(first, block_reason, reason));
             }
             if is_acceptable_cef_render(&first) {
                 first
@@ -3269,14 +3299,18 @@ async fn render_cef_checked(
         }
     };
 
-    if let Some(reason) = detect_interstitial_challenge(&result.html) {
-        return Err(challenge_error_from_cef(result, reason));
+    if let Some((block_reason, reason)) = detect_interstitial_challenge_typed(&result.html) {
+        return Err(challenge_error_from_cef(result, block_reason, reason));
     }
 
     Ok(result)
 }
 
-fn challenge_error_from_cef(result: CefRenderResult, reason: String) -> FetchError {
+fn challenge_error_from_cef(
+    result: CefRenderResult,
+    block_reason: BlockReason,
+    reason: String,
+) -> FetchError {
     let status = if result.status_code != 0 {
         result.status_code
     } else {
@@ -3285,6 +3319,7 @@ fn challenge_error_from_cef(result: CefRenderResult, reason: String) -> FetchErr
     FetchError::Challenge {
         url: result.final_url,
         status,
+        block_reason,
         reason,
     }
 }
@@ -3341,6 +3376,7 @@ pub(super) fn map_transport_error(
         return FetchError::Challenge {
             url: challenge.url.clone(),
             status: challenge.status,
+            block_reason: challenge.block_reason,
             reason: challenge.reason.clone(),
         };
     }
@@ -3880,6 +3916,7 @@ mod evidence_tests {
             let error: anyhow::Error = ChallengeTransportError {
                 url: "https://example.com/README.md".into(),
                 status,
+                block_reason: reason.block_reason(),
                 reason: reason.to_string(),
             }
             .into();

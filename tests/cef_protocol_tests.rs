@@ -1555,7 +1555,7 @@ if data:
     .await
     .unwrap_err();
     assert!(matches!(fetch_err, FetchError::CefUnavailable(_)));
-    assert_eq!(fetch_err.exit_code(), 1);
+    assert_eq!(fetch_err.exit_code(), 8);
     assert_eq!(fs::read_to_string(&launch_log).unwrap(), "launch\nlaunch\n");
     assert!(!stdin_log.exists());
 

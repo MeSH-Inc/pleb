@@ -135,6 +135,8 @@ pub struct DaemonResponseHeader {
     #[serde(default)]
     pub error_kind: Option<TransportErrorKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<crate::policy::BlockReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cef_startup_failure: Option<CefStartupFailureKind>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub error_retryable: bool,
@@ -151,6 +153,7 @@ impl DaemonResponseHeader {
         );
         header.status_code = Some(error.status);
         header.final_url = Some(error.url.clone());
+        header.block_reason = Some(error.block_reason);
         header
     }
 
@@ -174,6 +177,7 @@ impl DaemonResponseHeader {
             meta_bytes: 0,
             error: None,
             error_kind: None,
+            block_reason: None,
             cef_startup_failure: None,
             error_retryable: false,
             limit_bytes: None,

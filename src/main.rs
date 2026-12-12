@@ -52,7 +52,7 @@ impl CliError {
             kind: "invalid_input",
             hint: None,
             block_reason: None,
-            exit_code: 1,
+            exit_code: 6,
         }
     }
 
@@ -85,6 +85,16 @@ impl CliError {
             hint: None,
             block_reason: None,
             exit_code: 1,
+        }
+    }
+
+    fn response_too_large(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: "response_too_large",
+            hint: None,
+            block_reason: None,
+            exit_code: 8,
         }
     }
 }
@@ -205,7 +215,7 @@ fn main() -> ExitCode {
                 } else {
                     let _ = err.print();
                 }
-                return ExitCode::from(1);
+                return ExitCode::from(6);
             }
             let _ = err.print();
             return ExitCode::SUCCESS;
@@ -284,14 +294,18 @@ fn main() -> ExitCode {
 
 fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeConfig {
     let state_dir = global.state_dir.clone().unwrap_or_else(default_state_dir);
-    match command.network() {
+    let mut config = match command.network() {
         Some(network) => network.runtime_config(state_dir, global.verbose),
         None => RuntimeConfig {
             state_dir,
             verbose: global.verbose,
             ..RuntimeConfig::default()
         },
+    };
+    if let Command::Mcp { public_only, .. } = command {
+        config.mcp_public_only = *public_only;
     }
+    config
 }
 
 /// Dispatches purely synchronous CLI commands directly on the main thread without spawning
@@ -771,7 +785,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Skill { .. } | Command::Setup { .. } | Command::Hook { .. } => {
             unreachable!("sync commands are dispatched before runtime startup")
         }
-        Command::Mcp { .. } => {
+        Command::Mcp { public_only, .. } => {
+            if public_only && config.proxy.is_some() {
+                return Err(CliError::invalid_input(
+                    "--public-only cannot be combined with --proxy",
+                ));
+            }
             let ctx = Arc::new(
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?,
             );
@@ -1196,7 +1215,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 };
                 let mut remaining = BATCH_BYTES;
                 let mut emitted = 0usize;
-                let mut exhausted = false;
+                let mut warned_budget = false;
                 let completed = |index, item: &BatchItemResult, outstanding: usize| {
                     if !capped {
                         return write_batch_jsonl(&mut stdout, item);
@@ -1204,31 +1223,39 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     // Reserve a worst-case compact record for queued and in-flight
                     // requests, and at least the first 128 arrivals on open pipes.
                     const FRAME: usize = 64;
-                    if exhausted {
-                        return Ok(());
-                    }
-                    let limit = if count.is_none() {
-                        let reserve = outstanding
-                            .max(127usize.saturating_sub(emitted))
-                            .min(remaining.saturating_sub(FRAME) / FRAME);
-                        let spare = remaining.saturating_sub((reserve + 1) * FRAME);
-                        FRAME + spare / (outstanding + 1).max(4)
+                    let record = if remaining > 0 {
+                        let limit = if count.is_none() {
+                            let reserve = outstanding
+                                .max(127usize.saturating_sub(emitted))
+                                .min(remaining.saturating_sub(FRAME) / FRAME);
+                            let spare = remaining.saturating_sub((reserve + 1) * FRAME);
+                            FRAME + spare / (outstanding + 1).max(4)
+                        } else {
+                            share.max(FRAME)
+                        };
+                        bounded_jsonl(
+                            index,
+                            item,
+                            limit.min(remaining),
+                            format == OutputFormat::Markdown,
+                        )?
                     } else {
-                        share.max(FRAME)
+                        Vec::new()
                     };
-                    let record = bounded_jsonl(
-                        index,
-                        item,
-                        limit.min(remaining),
-                        format == OutputFormat::Markdown,
-                    )?;
-                    if record.is_empty() {
-                        exhausted = true;
-                        eprintln!("warning: 32 KiB JSONL budget exhausted after {emitted} records. Remaining results suppressed. Pass --max-bytes for per-URL limits.");
-                        return Ok(());
-                    }
+                    let record = if record.is_empty() {
+                        remaining = 0;
+                        if !warned_budget {
+                            warned_budget = true;
+                            eprintln!(
+                                "warning: 32 KiB JSONL content budget reached after {emitted} records; emitting compact omitted stubs for remaining items. Pass --max-bytes for per-URL limits."
+                            );
+                        }
+                        jsonl_omission_record(index, item)?
+                    } else {
+                        remaining = remaining.saturating_sub(record.len());
+                        record
+                    };
                     emitted += 1;
-                    remaining -= record.len();
                     stdout.write_all(&record)?;
                     stdout.flush()
                 };
@@ -1419,10 +1446,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             };
             if raw_bytes.len() > max_input_bytes {
-                return Err(CliError::runtime(
-                    "response_too_large",
-                    format!("input exceeded {max_input_bytes} byte limit"),
-                ));
+                return Err(CliError::response_too_large(format!(
+                    "input exceeded {max_input_bytes} byte limit"
+                )));
             }
 
             let input_ext = input
@@ -2717,6 +2743,28 @@ fn bounded_jsonl(
     if bytes.len() > limit {
         bytes.clear();
     }
+    Ok(bytes)
+}
+
+fn jsonl_omission_record(index: usize, item: &BatchItemResult) -> std::io::Result<Vec<u8>> {
+    let (url, kind) = match item {
+        BatchItemResult::Success(s) => (&s.url, None),
+        BatchItemResult::Failure(f) => (&f.url, Some(&f.kind)),
+    };
+    let mut omission = serde_json::json!({
+        "index": index,
+        "omitted": true,
+        "ok": kind.is_none(),
+        "truncated": true,
+    });
+    if let Some(kind) = kind {
+        omission["kind"] = serde_json::json!(kind);
+    }
+    if url.len() <= 2048 {
+        omission["url"] = serde_json::json!(url);
+    }
+    let mut bytes = serde_json::to_vec(&omission)?;
+    bytes.push(b'\n');
     Ok(bytes)
 }
 

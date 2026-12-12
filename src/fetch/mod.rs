@@ -124,6 +124,7 @@ pub enum FetchError {
     Challenge {
         url: String,
         status: u16,
+        block_reason: BlockReason,
         reason: String,
     },
 
@@ -160,14 +161,17 @@ impl FetchError {
             Self::RobotsDisallowed { .. } | Self::Blocked { .. } | Self::Challenge { .. } => 2,
             Self::HttpError { .. } => 3,
             Self::UnsupportedContentType { .. } => 5,
-            Self::InvalidInput(_)
-            | Self::DigestMismatch { .. }
-            | Self::InvalidUrl(_)
-            | Self::CefUnavailable(_)
-            | Self::CdpUnavailable(_)
-            | Self::Timeout { .. }
+            Self::InvalidInput(_) | Self::InvalidUrl(_) => 6,
+            Self::Timeout { .. } => 7,
+            Self::DigestMismatch { .. }
             | Self::ResponseTooLarge { .. }
-            | Self::Transport(_) => 1,
+            | Self::CefUnavailable(_)
+            | Self::CdpUnavailable(_) => 8,
+            Self::Transport(err) => match transport_error_kind(err) {
+                Some(TransportErrorKind::Timeout | TransportErrorKind::Network) => 7,
+                Some(TransportErrorKind::ResponseTooLarge) => 8,
+                _ => 1,
+            },
         }
     }
 
@@ -190,13 +194,7 @@ impl FetchError {
     pub fn block_reason(&self) -> Option<BlockReason> {
         match self {
             Self::Blocked { reason, .. } => Some(*reason),
-            Self::Challenge { reason, .. } => {
-                if crate::contains_ascii_ci(reason.as_bytes(), b"cloudflare") {
-                    Some(BlockReason::CloudflareChallenge)
-                } else {
-                    Some(BlockReason::BotChallenge)
-                }
-            }
+            Self::Challenge { block_reason, .. } => Some(*block_reason),
             _ => None,
         }
     }
@@ -863,10 +861,12 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
         FetchError::Challenge {
             url,
             status,
+            block_reason,
             reason,
         } => FetchError::Challenge {
             url: sanitize_diagnostic_origin(&url),
             status,
+            block_reason,
             reason,
         },
         FetchError::HttpError { url, status } => FetchError::HttpError {
@@ -899,20 +899,26 @@ pub fn sanitize_authenticated_error(err: FetchError) -> FetchError {
             limit_bytes,
         },
         FetchError::Transport(e) => {
-            let kind = match transport_error_kind(&e) {
-                Some(TransportErrorKind::Timeout) => "timeout",
-                Some(TransportErrorKind::LoadError) => "load_error",
-                Some(TransportErrorKind::InvalidSelector) => "invalid_selector",
-                Some(TransportErrorKind::ResponseTooLarge) => "response_too_large",
-                Some(TransportErrorKind::Canceled) => "canceled",
-                Some(TransportErrorKind::ProtocolMismatch) => "protocol_mismatch",
-                Some(TransportErrorKind::RedirectBlocked) => "redirect_blocked",
-                Some(TransportErrorKind::PublicCaptureDisallowed) => "public_capture_disallowed",
-                Some(TransportErrorKind::ChallengeBlocked) => "challenge",
-                Some(TransportErrorKind::Network) => "network",
-                None => "transport",
-            };
-            FetchError::Transport(anyhow::anyhow!("authenticated transport error ({kind})"))
+            if let Some(kind) = transport_error_kind(&e) {
+                let label = match kind {
+                    TransportErrorKind::Timeout => "timeout",
+                    TransportErrorKind::LoadError => "load_error",
+                    TransportErrorKind::InvalidSelector => "invalid_selector",
+                    TransportErrorKind::ResponseTooLarge => "response_too_large",
+                    TransportErrorKind::Canceled => "canceled",
+                    TransportErrorKind::ProtocolMismatch => "protocol_mismatch",
+                    TransportErrorKind::RedirectBlocked => "redirect_blocked",
+                    TransportErrorKind::PublicCaptureDisallowed => "public_capture_disallowed",
+                    TransportErrorKind::ChallengeBlocked => "challenge",
+                    TransportErrorKind::Network => "network",
+                };
+                FetchError::Transport(anyhow::Error::new(crate::transport::TransportError::new(
+                    kind,
+                    format!("authenticated transport error ({label})"),
+                )))
+            } else {
+                FetchError::Transport(anyhow::anyhow!("authenticated transport error (transport)"))
+            }
         }
     }
 }
@@ -959,10 +965,12 @@ pub(crate) fn sanitize_public_capture_error(err: FetchError) -> FetchError {
         FetchError::Challenge {
             url,
             status,
+            block_reason,
             reason,
         } => FetchError::Challenge {
             url: sanitize_capture_origin(&url),
             status,
+            block_reason,
             reason,
         },
         FetchError::HttpError { url, status } => FetchError::HttpError {
@@ -2110,6 +2118,7 @@ mod tests {
         assert!(!static_reveal_can_escalate(&FetchError::Challenge {
             status: 503,
             url: String::new(),
+            block_reason: BlockReason::BotChallenge,
             reason: String::new()
         }));
         assert!(!static_reveal_can_escalate(&FetchError::RobotsDisallowed {
@@ -2131,6 +2140,7 @@ mod tests {
         let error = anyhow::Error::new(ChallengeTransportError {
             url: challenged_url.into(),
             status: 403,
+            block_reason: reason.block_reason(),
             reason: reason.to_string(),
         });
         assert_eq!(
@@ -2194,7 +2204,25 @@ mod tests {
         );
         assert!(matches!(cdp_mismatch, FetchError::CdpUnavailable(_)));
         assert_eq!(cdp_mismatch.kind(), "cdp_unavailable");
-        assert_eq!(cdp_mismatch.exit_code(), 1);
+        assert_eq!(cdp_mismatch.exit_code(), 8);
+
+        let typed_cf = FetchError::Challenge {
+            url: "https://example.com".into(),
+            status: 403,
+            block_reason: BlockReason::CloudflareChallenge,
+            reason: "generic interstitial label".into(),
+        };
+        assert_eq!(
+            typed_cf.block_reason(),
+            Some(BlockReason::CloudflareChallenge)
+        );
+        let typed_bot = FetchError::Challenge {
+            url: "https://example.com".into(),
+            status: 403,
+            block_reason: BlockReason::BotChallenge,
+            reason: "mentions cloudflare in prose only".into(),
+        };
+        assert_eq!(typed_bot.block_reason(), Some(BlockReason::BotChallenge));
 
         let invalid_selector_err = anyhow::Error::new(TransportError::new(
             TransportErrorKind::InvalidSelector,

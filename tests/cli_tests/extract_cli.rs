@@ -293,7 +293,7 @@ fn extract_manifests_paginate_and_atomic_output_preserves_existing_file_on_error
         TABBED_HTML.as_bytes(),
         unwritable_home,
     );
-    assert_eq!(meta_no_json.status.code(), Some(1));
+    assert_eq!(meta_no_json.status.code(), Some(6));
 
     let meta_with_output = run_with_stdin(
         &[
@@ -446,8 +446,8 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
         let out = run_with_stdin(&args, TABBED_HTML.as_bytes(), unwritable_home);
         assert_eq!(
             out.status.code(),
-            Some(1),
-            "expected exit 1 for {args:?}, stderr={}",
+            Some(6),
+            "expected exit 6 for {args:?}, stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
         let err_json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -483,7 +483,7 @@ fn extract_flag_rejections_input_limits_binary_guard_and_utf16_success() {
         html_bytes,
         unwritable_home,
     );
-    assert_eq!(over.status.code(), Some(1));
+    assert_eq!(over.status.code(), Some(8));
     let over_json: serde_json::Value = serde_json::from_slice(&over.stderr).unwrap();
     assert_eq!(over_json["kind"], "response_too_large");
 
@@ -640,7 +640,7 @@ fn extract_repeatable_section_and_resource_kind_flags() {
         let mut args = vec!["--json", "extract", "-"];
         args.extend(arguments);
         let output = run_with_stdin(&args, TABBED_HTML.as_bytes(), home);
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["kind"], "invalid_input");
     }
@@ -700,7 +700,7 @@ fn plain_manifest_omits_body_and_raw_rejects_projection() {
         .args(["fetch", "--raw", "--max-bytes", "20", "https://example.org"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(6));
     let message = String::from_utf8(out.stderr).unwrap();
     assert!(message.contains("--raw") && message.contains("--max-bytes"));
     let out = pleb(dir.path())

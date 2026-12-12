@@ -772,14 +772,22 @@ fn classify_response_with_headers_distinguishes_waf_challenges_cookie_walls_and_
     let mut parsed = None;
     assert!(matches!(
         classify_response_with_headers(403, true, None, None, "Access denied", &cf_challenge, &mut parsed),
-        ResponseClassification::Challenge { status: 403, ref reason } if reason.contains("cf-mitigated")
+        ResponseClassification::Challenge {
+            status: 403,
+            block_reason: BlockReason::CloudflareChallenge,
+            ref reason,
+        } if reason.contains("cf-mitigated")
     ));
 
     let mut aws_challenge = DiagnosticHeaders::default();
     aws_challenge.capture_header("x-amzn-waf-action", "captcha");
     assert!(matches!(
         classify_response_with_headers(403, true, None, None, "Blocked", &aws_challenge, &mut parsed),
-        ResponseClassification::Challenge { status: 403, ref reason } if reason.contains("x-amzn-waf-action")
+        ResponseClassification::Challenge {
+            status: 403,
+            block_reason: BlockReason::BotChallenge,
+            ref reason,
+        } if reason.contains("x-amzn-waf-action")
     ));
 
     let mut cf_edge = DiagnosticHeaders::default();

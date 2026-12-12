@@ -632,7 +632,7 @@ pleb evidence init shared-audit --mcp-access read-write
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pleb_evidence","arguments":{"action":"read","citation":"cite:shared-audit/ev_0123456789abcdef#doc","verify_blob":true}}}
 ```
 
-Use the citation from the capture receipt in the read call. Run `pleb schema evidence` offline for MCP inputs, CLI outputs, negotiated `structuredContent`, and typed errors. With MCP `2025-06-18`, the cited body is in `content[0].text` and metadata is in `structuredContent`. Wire-trimmed literal diffs report `omitted_line_diff_bytes`.
+Use the citation from the capture receipt in the read call. Run `pleb schema evidence` offline for MCP inputs, CLI outputs, negotiated `structuredContent`, and typed errors. With MCP `2025-11-25` or `2025-06-18`, the cited body is in `content[0].text` and metadata is in `structuredContent`. Wire-trimmed literal diffs report `omitted_line_diff_bytes`.
 
 ## Command Reference
 
@@ -889,11 +889,11 @@ Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown
 
 The complete `tools/list` JSON-RPC response line stays under 9,216 bytes, including the terminating newline and a request ID of up to 1,024 serialized bytes. The catalog includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`. All seven tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
-MCP sessions that negotiate version `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
+MCP sessions that negotiate version `2025-11-25` or `2025-06-18` receive `structuredContent` on successful tool calls and tool errors. Errors include a recovery `hint` and omit `exit_code`. Status text summarizes the structured report in one line. Document bodies remain in `content[0].text`. Pass `pleb mcp --public-only` (or `PLEB_MCP_PUBLIC_ONLY=1`) to enforce public-host validation on single-URL `pleb_fetch` calls and reject passive `no_navigate` CDP attach as well as explicit `--proxy`. Batch fetch, crawl, map, search, and status have a 256 KiB JSON-RPC line budget. Single-document fetch and extract cap structured metadata at 64 KiB. Use `pleb schema [operation]` for the standalone `mcp_structured` validation schemas.
 
 MCP `pleb_fetch` and `pleb_extract` accept `sections` (an array of 1–16 nonblank Markdown heading selectors) and `resource_kinds` (an array of 1–6 values from `diagram`, `image`, `transcript`, `document`, `dataset`, and `schema`). Multiple selectors return their union in document order and cannot be combined with a nonzero `offset`, `focus`, or `outline`.
 
-Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `1`.
+Public `pleb_fetch` batches accept either homogeneous `urls` or heterogeneous `requests`, each with 1–10 items. A `requests` item requires `url` and permits only `sections`, `outline`, `focus`, `max_bytes`, `metadata_only`, `expected_sha256`, and `resource_kinds`. Put those overrides inside each item and omit top-level `url`, `urls`, `no_navigate`, and `offset` when using `requests`. Each item's `max_bytes` defaults to `12000` content bytes and is capped at `120000` bytes divided by the item count. Both batch forms validate every item before fetching and use network-only acquisition with `resources: "none"` or `"manifest"`. Forced CEF/CDP rendering, selector waits, scroll, explicit proxies, accessibility-tree output, and asset staging are unavailable in public batches; `reveal` rescues only panels already in the DOM. Pass `expected_sha256` as 64 hex digits on a single fetch or inside a `requests` item. A mismatch returns `digest_mismatch` with exit code `8`.
 
 This `tools/call` request fetches two public pages, each with its own selection:
 
@@ -913,7 +913,7 @@ This `tools/call` request fetches two public pages, each with its own selection:
 
 ### Environment Variables
 
-Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`, `no`, or `off` to disable. Flag-backed variables (`PLEB_NO_DAEMON`, `PLEB_NO_WEB_BOT_AUTH`, `PLEB_PREFER_CDP`) reject any other value.
+Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`, `no`, or `off` to disable. Flag-backed variables (`PLEB_NO_DAEMON`, `PLEB_NO_WEB_BOT_AUTH`, `PLEB_PREFER_CDP`, `PLEB_MCP_PUBLIC_ONLY`) reject any other value.
 
 | Variable | Effect |
 | :--- | :--- |
@@ -934,7 +934,8 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |
 | `PLEB_DAEMON_EXECUTABLE` | Explicit path to the `pleb` executable spawned when auto-starting the background daemon. |
 | `PLEB_CLAUDE_SETTINGS` | Optional override for Claude Code's `settings.json` path edited by `pleb setup --hooks`. |
-| `RUST_LOG` | Overrides default `tracing` filter on `stderr`. |
+| `PLEB_MCP_PUBLIC_ONLY` | Enables `pleb mcp --public-only` (restricts single-URL `pleb_fetch` to public hosts and disables passive `no_navigate` CDP attach). |
+| `RUST_LOG` | Overrides default diagnostic log filter on `stderr`. |
 
 ### State Directory Layout (`<state_dir>`, mode `0o700`)
 
@@ -959,11 +960,14 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Invalid or conflicting CLI flags/input, unavailable/mismatched CEF or CDP renderer, response-size overflow, digest mismatch, network/transport failure, or heterogeneous all-failed batch |
+| `1` | Generic operational, I/O, storage, or heterogeneous all-failed batch error |
 | `2` | Blocked by origin (`403`/`429`/`503`, login/cookie wall), active anti-bot challenge, or `robots.txt` disallow (see `block_reason`) |
 | `3` | Origin HTTP `4xx`/`5xx` error (including low-prose soft-`404` HTML pages) |
 | `4` | Partial batch failure (some URLs succeeded and some failed) |
 | `5` | Unsupported binary content type in non-raw mode (re-run with `--stage` or `--raw --output <path>`) |
+| `6` | Usage, invalid or conflicting CLI flags/input, invalid URL, or invalid citation |
+| `7` | Timeout or retryable network/transport failure |
+| `8` | Integrity or digest mismatch (`--expect-sha256` / evidence blob), response/input size or budget limit exceeded, or unavailable/mismatched CEF or CDP renderer |
 | `130` | Interactive TTY credential prompt interrupted (`SIGINT`/`SIGTERM`) |
 
 When `--json` or `--jsonl` is passed, CLI errors are emitted on `stderr` as a single JSON object:
@@ -980,7 +984,7 @@ Evidence-specific error kinds are `budget_exceeded`, `integrity_mismatch`, `inva
 
 ## JSON Output Schemas
 
-`pleb schema [operation]` prints the contract catalog without initializing runtime state. Use `all` (the default), `fetch`, `extract`, `search`, `crawl`, `map`, `evidence`, or `status`. Each MCP input, output, and error entry is a standalone Draft 2020-12 JSON Schema. When `isError` is true, validate `structuredContent` for MCP `2025-06-18`. For older sessions, decode the JSON in `content[0].text` first.
+`pleb schema [operation]` prints the contract catalog without initializing runtime state. Use `all` (the default), `fetch`, `extract`, `search`, `crawl`, `map`, `evidence`, or `status`. Each MCP input, output, and error entry is a standalone Draft 2020-12 JSON Schema: input schemas reject unknown keys (`additionalProperties: false`), while output schemas stay additive-open for minor-version fields (with `FetchMetadataOutput` explicitly disallowing `content`). When `isError` is true, validate `structuredContent` for MCP `2025-11-25` or `2025-06-18`. For older sessions, decode the JSON in `content[0].text` first.
 
 For example, run `pleb schema fetch` for the single-fetch, metadata, batch, and staged-asset contracts. In document results, sizes and continuation offsets are in bytes, and `timing_ms` is in milliseconds.
 

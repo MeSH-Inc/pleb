@@ -189,17 +189,17 @@ fn read_only_operations_leave_missing_state_untouched() {
     );
     error(
         evidence(&missing, &["init", "audit", "--max-snapshots", "1"]),
-        1,
+        6,
         "invalid_input",
     );
     error(
         evidence(&missing, &["init", "audit", "--mcp-access", "read-only"]),
-        1,
+        6,
         "invalid_input",
     );
     error(
         evidence(&missing, &["init", "large", "--max-bytes", "1073741825"]),
-        1,
+        6,
         "invalid_input",
     );
     let before = files(&missing);
@@ -230,7 +230,7 @@ fn offline_import_admission_and_exposure() {
     let before_budget_failure = files(&state.join("evidence"));
     error(
         import_file(state, "too-small", &html, &["--max-collection-bytes", "1"]),
-        1,
+        8,
         "budget_exceeded",
     );
     assert_eq!(files(&state.join("evidence")), before_budget_failure);
@@ -258,7 +258,7 @@ fn offline_import_admission_and_exposure() {
     for url in ["file:///tmp/guide.html", "https://user:secret@example.org/"] {
         error(
             import_file(state, "imports", &html, &["--url", url]),
-            1,
+            6,
             "invalid_input",
         );
     }
@@ -307,12 +307,12 @@ A regular Markdown document on stdin.
         .set_len(16 * 1024 * 1024 + 1)
         .unwrap();
     for (input, code, kind) in [
-        (link.as_path(), 1, "invalid_input"),
-        (state, 1, "invalid_input"),
-        (empty.as_path(), 1, "invalid_input"),
+        (link.as_path(), 6, "invalid_input"),
+        (state, 6, "invalid_input"),
+        (empty.as_path(), 6, "invalid_input"),
         (binary.as_path(), 5, "unsupported_content_type"),
         (shell.as_path(), 1, "incomplete_document"),
-        (oversized.as_path(), 1, "response_too_large"),
+        (oversized.as_path(), 8, "response_too_large"),
     ] {
         let before = files(&state.join("evidence"));
         error(import_file(state, "rejected", input, &[]), code, kind);
@@ -362,7 +362,7 @@ A regular Markdown document on stdin.
                 &html,
                 &["--max-collection-bytes", "123", "--allow-mcp-exposure"],
             ),
-            1,
+            6,
             "invalid_input",
         );
         let receipt = success(import_file(
@@ -410,7 +410,7 @@ fn offline_search_read_budgets_and_blob_lifetime() {
     for query in ["", "   ", "?!", "-:"] {
         error(
             evidence(state, &["search", "audit", query]),
-            1,
+            6,
             "invalid_input",
         );
     }
@@ -469,14 +469,14 @@ fn offline_search_read_budgets_and_blob_lifetime() {
     );
     error(
         evidence(state, &["read", &handle, "--offset", "100"]),
-        1,
+        6,
         "invalid_input",
     );
 
     let before = files(&state.join("evidence"));
     error(
         import_file(state, "audit", &input, &[]),
-        1,
+        8,
         "budget_exceeded",
     );
     assert_eq!(files(&state.join("evidence")), before);
@@ -735,7 +735,7 @@ fn offline_diff_aligns_shifted_headings_and_bounds_utf8_output() {
     assert_ne!(latest["left_citation"], latest["right_citation"]);
     let mixed = error(
         evidence(state, &["diff", &old_slice, &whole_right]),
-        1,
+        6,
         "invalid_input",
     );
     assert!(string(&mixed, "hint").contains("two cite:"));
@@ -1009,7 +1009,7 @@ fn offline_reextracted_diff_resolves_renumbered_headings_and_shifted_archived_sp
     let current = format!("cite:{right_ref}#sec:1");
     error(
         evidence(state, &["diff", &hidden, &current, "--reextract"]),
-        1,
+        6,
         "invalid_citation",
     );
     let passage = success(evidence(
@@ -1941,7 +1941,7 @@ fn offline_evidence_read_reports_invalid_citation_in_json() {
             state.path(),
             &["read", "cite:audit/ev_0123456789abcdef#doc@2..1"],
         ),
-        1,
+        6,
         "invalid_citation",
     );
     let hint = string(&invalid, "hint");
@@ -1955,7 +1955,7 @@ fn offline_evidence_read_reports_invalid_citation_in_json() {
     let url = "https://user:secret@example.org/path?token=private#fragment";
     let invalid = error(
         evidence(state.path(), &["read", url]),
-        1,
+        6,
         "invalid_citation",
     );
     for secret in ["user:", "secret", "token=", "private", "fragment"] {
@@ -1971,7 +1971,7 @@ fn offline_evidence_diff_reports_invalid_citation_for_either_operand() {
     for (left, right) in [(invalid, valid), (valid, invalid)] {
         error(
             evidence(state.path(), &["diff", left, right]),
-            1,
+            6,
             "invalid_citation",
         );
     }
@@ -2039,7 +2039,7 @@ fn offline_import_rejects_directory_suffixes_on_regular_files() {
         let input = format!("{}{suffix}", path.display());
         error(
             import_file(state.path(), "audit", Path::new(&input), &[]),
-            1,
+            6,
             "invalid_input",
         );
     }
@@ -2061,7 +2061,7 @@ fn offline_import_refuses_symlinked_parent_and_late_binary_bytes() {
             .arg(parent_alias.join(path.file_name().unwrap()))
             .output()
             .unwrap(),
-        1,
+        6,
         "invalid_input",
     );
 
@@ -2125,7 +2125,7 @@ async fn localhost_fresh_capture_validates_privacy_and_budget_before_writing() {
                 .await
                 .unwrap_err();
         assert_eq!(result.kind(), "invalid_input", "{result}");
-        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.exit_code(), 6);
         assert_refusal(result.to_string(), message);
         assert!(!state.join("evidence").exists());
         let requests = origin.requests.lock().unwrap();
@@ -2365,7 +2365,7 @@ async fn capture_rejects_authentication_proxy_and_private_cli_inputs() {
         ],
         vec!["capture", "audit", "https://user:password@example.org/"],
     ] {
-        error(evidence(state, &args), 1, "invalid_input");
+        error(evidence(state, &args), 6, "invalid_input");
     }
     assert!(!state.join("evidence").exists());
 }
@@ -2389,7 +2389,7 @@ fn offline_import_recovers_orphans_only_after_verifying_membership() {
     fs::write(&blob, b"Corrupted bytes").unwrap();
     error(
         import_file(state, "audit", &input, &[]),
-        1,
+        8,
         "integrity_mismatch",
     );
     assert!(orphan.is_file());
@@ -2797,7 +2797,7 @@ async fn evidence_capture_runs_with_live_daemon_and_skips_cronet_data_dir() {
     // Capture must not trip over the live daemon's state_dir lock and must reach URL validation.
     error(
         evidence(state, &["capture", "demo", "http://127.0.0.1:9/"]),
-        1,
+        6,
         "invalid_input",
     );
     assert!(
@@ -2946,7 +2946,7 @@ fn offline_diff_shares_hunks_and_preserves_uncomputed_units() {
     assert_eq!(result["removed_units"][0]["heading"], "Issue 123");
     assert_eq!(result["added_units"][0]["heading"], "Issue 987");
 
-    let bad = error(evidence(state, &["outline", "bad"]), 1, "invalid_input");
+    let bad = error(evidence(state, &["outline", "bad"]), 6, "invalid_input");
     assert!(string(&bad, "error").contains("outline expects collection/snapshot_id"));
     assert!(!string(&bad, "error").contains("diff operand"));
 }
@@ -3156,7 +3156,7 @@ fn offline_bad_citations_never_echo_input() {
                     .unwrap(),
                 evidence(state.path(), args),
             ] {
-                assert_eq!(output.status.code(), Some(1));
+                assert_eq!(output.status.code(), Some(6));
                 let text = format!(
                     "{}{}",
                     String::from_utf8_lossy(&output.stdout),

@@ -1,0 +1,1187 @@
+=== pleb --help ===
+Local browser-grade web fetch (CLI + MCP) that resolves agent 403 blocks and empty shells
+
+Usage: pleb [OPTIONS] <COMMAND>
+
+Commands:
+  schema    Print the offline JSON Schema contract catalog
+  evidence  Manage local evidence snapshots and replay citations
+  fetch     Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+  extract   Extract clean Markdown, text, or HTML offline from stdin or a local file
+  search    Search the web and print results
+  auth      Manage stored search, agent identity, and CDP Access credentials
+  crawl     Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
+  map       Discover URLs on a website via sitemap.xml and bounded HTML traversal
+  daemon    Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+  session   Manage local browser/network session state
+  status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
+  skill     Print or install the canonical version-locked pleb agent skill
+  mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
+  setup     Register `pleb mcp` and bundled skill with Claude Code and Codex
+  hook      Run harness hook adapters invoked by Claude Code
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb schema --help ===
+Print the offline JSON Schema contract catalog
+
+Usage: pleb schema [OPTIONS] [OPERATION]
+
+Arguments:
+  [OPERATION]
+          [default: all]
+          [possible values: all, fetch, extract, search, crawl, map, status, evidence]
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb evidence --help ===
+Manage local evidence snapshots and replay citations
+
+Usage: pleb evidence [OPTIONS] <COMMAND>
+
+Commands:
+  init     Initialize a collection with explicit custody and budget settings
+  capture  Capture a fresh public representation
+  import   Import a local file or stdin
+  outline  List stored passage handles offline
+  read     Replay and verify an exact citation
+  search   Search the passages in a collection
+  diff     Compare citations or align snapshots
+  list     List collections or their snapshots
+  delete   Delete a snapshot or collection
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb fetch --help ===
+Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+
+Usage: pleb fetch [OPTIONS] [URLS]...
+
+Arguments:
+  [URLS]...
+          HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an optional expected origin
+
+Options:
+      --referer <REFERER>
+          Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers
+
+      --raw
+          Write the raw response bytes, without extraction, to stdout or `--output`
+
+      --stage
+          Stage one fetched asset into `<state_dir>/artifacts/` and print its local path
+
+      --max-entries <N>
+          Maximum feed entries (default 50). Byte limits keep whole entries
+
+  -o, --output <OUTPUT>
+          Write output to this file instead of stdout, only after success
+
+      --concurrency <CONCURRENCY>
+          Concurrent requests in batch mode
+          
+          [default: 4]
+
+      --jsonl
+          Stream one JSON object per completed URL in batch mode
+
+      --storage-state <PATH|->
+          Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`
+
+      --cookie-domain <HOST>
+          Bare DNS hostname that pins cookie eligibility for `--storage-state`
+
+      --output-dir <DIR>
+          Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`
+
+      --format <FORMAT>
+          Format.
+          
+          `axtree` returns the accessibility tree and requires CDP.
+          
+          [default: markdown]
+          [possible values: markdown, html, text, axtree]
+
+      --resources <RESOURCES>
+          Assets
+          
+          [default: none]
+          [possible values: none, manifest, transcripts, diagrams, all]
+
+      --offset <OFFSET>
+          Resume byte
+          
+          [default: 0]
+
+      --no-navigate
+          Read the CDP tab in place.
+          
+          Never navigates or mutates the page. Requires `render` `cdp` and a `ws://<loopback>/devtools/page/<id>` endpoint; a given URL only asserts the expected origin.
+
+      --scope <SCOPE>
+          Scope
+          
+          [default: clean]
+          [possible values: clean, article, full]
+
+      --reveal <REVEAL>
+          Panels to reveal.
+          
+          Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM.
+
+          Possible values:
+          - none:        Keep hidden and collapsed panels pruned
+          - tabs:        In-landmark `[role="tabpanel"]` tabs
+          - disclosures: Collapsed disclosures with explicit targets or an unambiguous hidden sibling
+          - all:         Tabs and disclosures
+          
+          [default: none]
+
+      --tools <TOOLS>
+          WebMCP
+          
+          [default: none]
+          [possible values: none, manifest]
+
+      --no-images
+          Drop images
+
+      --no-links
+          Unwrap links
+
+      --focus <FOCUS>
+          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes).
+
+      --section <SELECTOR>
+          Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
+
+      --outline
+          Heading outline only.
+          
+          Lists each heading with the size of its subtree instead of the body.
+
+      --max-bytes <MAX_BYTES>
+          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
+
+      --resource-kind <KIND>
+          Resource kinds to keep
+          
+          [possible values: diagram, image, transcript, document, dataset, schema]
+
+      --metadata-only
+          Omit body
+
+      --render <RENDER>
+          Transport
+          
+          [default: auto]
+          [possible values: auto, cef, cdp, cronet]
+
+      --source <SOURCE>
+          Source.
+          
+          `negotiate` requests structured sources; `literal` disables host rewrites, forge raw-source rewrites and negotiation.
+          
+          [default: auto]
+          [possible values: auto, negotiate, literal]
+
+      --robots <ROBOTS>
+          robots.txt policy
+          
+          [default: ignore]
+          [possible values: respect, ignore]
+
+      --no-cache
+          Skip the page cache
+
+      --expect-sha256 <SHA256>
+          Expected SHA-256.
+          
+          A different digest of the acquired representation fails with `digest_mismatch`.
+
+      --stage-resources <ID>
+          Stage assets.
+          
+          Copy IDs from the page's resource manifest or cue; small text resources are inlined.
+
+      --scroll <SCROLL>
+          Scroll steps
+          
+          [default: 0]
+
+      --wait-for-selector <SELECTOR>
+          CSS selector to await
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb extract --help ===
+Extract clean Markdown, text, or HTML offline from stdin or a local file
+
+Usage: pleb extract [OPTIONS] [INPUT]
+
+Arguments:
+  [INPUT]
+          Input file path, or `-` to read stdin
+
+Options:
+      --max-entries <N>
+          Maximum feed entries (default 50). Byte limits keep whole entries
+
+  -o, --output <OUTPUT>
+          Write output to this file instead of stdout, only after success
+
+      --max-input-bytes <MAX_INPUT_BYTES>
+          Maximum raw input bytes to read before rejecting the input
+          
+          [default: 16777216]
+
+      --format <FORMAT>
+          Delivered format
+          
+          [default: markdown]
+          [possible values: markdown, html, text]
+
+      --resources <RESOURCES>
+          Resource listing
+          
+          [default: none]
+          [possible values: none, manifest]
+
+      --offset <OFFSET>
+          Start byte from `Next-Offset`
+          
+          [default: 0]
+
+      --url <URL>
+          Base URL; never fetched.
+          
+          Resolves relative links and supplies the base href fallback and metadata; relative links stay unexpanded without it.
+
+      --content-type <CONTENT_TYPE>
+          Input MIME type.
+          
+          Inferred from the file or URL extension when omitted; defaults to `text/html`.
+
+      --scope <SCOPE>
+          Scope
+          
+          [default: clean]
+          [possible values: clean, article, full]
+
+      --reveal <REVEAL>
+          Panels to reveal.
+          
+          Browser renders click matching controls before capture; every path then rescues matching panels already present in the DOM.
+
+          Possible values:
+          - none:        Keep hidden and collapsed panels pruned
+          - tabs:        In-landmark `[role="tabpanel"]` tabs
+          - disclosures: Collapsed disclosures with explicit targets or an unambiguous hidden sibling
+          - all:         Tabs and disclosures
+          
+          [default: none]
+
+      --tools <TOOLS>
+          WebMCP
+          
+          [default: none]
+          [possible values: none, manifest]
+
+      --no-images
+          Drop images
+
+      --no-links
+          Unwrap links
+
+      --focus <FOCUS>
+          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes).
+
+      --section <SELECTOR>
+          Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
+
+      --outline
+          Heading outline only.
+          
+          Lists each heading with the size of its subtree instead of the body.
+
+      --max-bytes <MAX_BYTES>
+          Limit output bytes per URL. Plain single-URL fetch defaults to 32 KiB on stdout without a projection. Continue with --offset or disable this default with --scope full. Multi-URL plain and JSONL batches default to 32 KiB total on stdout.
+
+      --resource-kind <KIND>
+          Resource kinds to keep
+          
+          [possible values: diagram, image, transcript, document, dataset, schema]
+
+      --metadata-only
+          Omit body
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb search --help ===
+Search the web and print results
+
+Usage: pleb search [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>
+          Search query
+
+Options:
+  -n, --limit <LIMIT>
+          Result count
+          
+          [default: 8]
+
+      --provider <PROVIDER>
+          Search provider
+          
+          [default: auto]
+          [possible values: auto, brave, tavily, serper, exa, searxng, duckduckgo, federated]
+
+      --mode <MODE>
+          Routing intent
+          
+          [default: auto]
+          [possible values: auto, exact, semantic]
+
+      --freshness <FRESHNESS>
+          Recency filter. With --provider auto the filter follows the usual provider order, including the DuckDuckGo fallback. Use --provider to pin a source.
+          
+          [possible values: day, week, month, year]
+
+      --site <SITE>
+          Domain filter.
+          
+          Prepends `site:<domain>` to the query.
+
+      --urls-only
+          Bare URLs only
+
+      --extra-snippets
+          Extra snippets.
+          
+          Requested from providers that support them.
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb auth --help ===
+Manage stored search, agent identity, and CDP Access credentials
+
+Usage: pleb auth [OPTIONS] <COMMAND>
+
+Commands:
+  set                Store a search, Web Bot Auth, or CDP Access credential (hidden TTY prompt, or read from --stdin)
+  remove             Remove a stored search, Web Bot Auth, or CDP Access credential
+  setup              Interactively store and verify search provider keys, one provider at a time
+  export             Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
+  status             Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
+  init-web-bot-auth  Generate an Ed25519 Web Bot Auth keypair and print its public directory JSON
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb crawl --help ===
+Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
+
+Usage: pleb crawl [OPTIONS] <URL>
+
+Arguments:
+  <URL>
+          Seed URL
+
+Options:
+  -d, --depth <DEPTH>
+          Link depth
+          
+          [default: 2]
+
+  -n, --max-pages <MAX_PAGES>
+          Page count
+          
+          [default: 10]
+
+      --scope <SCOPE>
+          Extraction scope
+          
+          [default: clean]
+          [possible values: clean, article, full]
+
+      --path-filter <PATH_FILTER>
+          Path prefix
+
+      --focus <FOCUS>
+          BM25 query per page
+
+      --max-attempts <MAX_ATTEMPTS>
+          Page attempts.
+          
+          Counts the seed, failures and skips; defaults to the larger of twice `max_pages` and `max_pages` plus 4.
+
+      --max-output-bytes <MAX_OUTPUT_BYTES>
+          Total body bytes
+
+      --no-cache
+          Skip the page cache
+
+      --include-leaves
+          Fetch document leaves.
+          
+          Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried.
+
+      --robots <ROBOTS>
+          robots.txt policy.
+          
+          `respect` also honors the crawl delay.
+          
+          [default: respect]
+          [possible values: respect, ignore]
+
+      --storage-state <PATH|->
+          Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`
+
+      --cookie-domain <HOST>
+          Bare DNS hostname that pins cookie eligibility for `--storage-state`
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb map --help ===
+Discover URLs on a website via sitemap.xml and bounded HTML traversal
+
+Usage: pleb map [OPTIONS] <URL>
+
+Arguments:
+  <URL>
+          Seed URL
+
+Options:
+  -n, --limit <LIMIT>
+          URL count
+          
+          [default: 100]
+
+      --no-sitemap
+          Skip sitemap.xml
+
+      --path-filter <PATH_FILTER>
+          Path prefix
+
+      --max-attempts <MAX_ATTEMPTS>
+          Page attempts
+          
+          [default: 20]
+
+      --no-cache
+          Skip the page cache
+
+      --robots <ROBOTS>
+          robots.txt policy
+          
+          [default: respect]
+          [possible values: respect, ignore]
+
+  -h, --help
+          Print help
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb daemon --help ===
+Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+
+Usage: pleb daemon [OPTIONS] <COMMAND>
+
+Commands:
+  run     Run the unified transport daemon (auto-started on demand)
+  status  Show unified transport daemon status
+  stop    Stop the running unified transport daemon
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb session --help ===
+Manage local browser/network session state
+
+Usage: pleb session [OPTIONS] <COMMAND>
+
+Commands:
+  clear  Stop daemon and clear caches, artifacts, and site/search state (preserves credentials and site-rules.json)
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb status --help ===
+Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
+
+Usage: pleb status [OPTIONS]
+
+Options:
+  -h, --help
+          Print help
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb skill --help ===
+Print or install the canonical version-locked pleb agent skill
+
+Usage: pleb skill [OPTIONS] <COMMAND>
+
+Commands:
+  print    Print the bundled pleb SKILL.md to stdout
+  install  Install the bundled pleb SKILL.md into local agent skill directories (or --dir <PATH>)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb mcp --help ===
+Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
+
+Usage: pleb mcp [OPTIONS]
+
+Options:
+  -h, --help
+          Print help
+
+Network Options:
+      --proxy <PROXY>
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          
+          [env: PLEB_PROXY=]
+
+      --timeout <TIMEOUT>
+          Network request timeout in seconds
+          
+          [default: 30]
+
+      --max-response-bytes <MAX_RESPONSE_BYTES>
+          Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output
+
+      --cef-timeout <CEF_TIMEOUT>
+          CEF render timeout in seconds
+          
+          [default: 60]
+
+      --no-web-bot-auth
+          Disable RFC 9421 Web Bot Auth request signing
+          
+          [env: PLEB_NO_WEB_BOT_AUTH=]
+
+      --cdp-url <CDP_URL>
+          WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`
+          
+          [env: PLEB_CDP_URL=]
+
+      --cdp-timeout <CDP_TIMEOUT>
+          CDP render timeout in seconds
+          
+          [env: PLEB_CDP_TIMEOUT=]
+          [default: 60]
+
+      --prefer-cdp
+          Prefer CDP over local CEF during `--render auto` escalation
+          
+          [env: PLEB_PREFER_CDP=]
+
+      --no-daemon
+          Run transport in-process instead of through the background daemon
+          
+          [env: PLEB_NO_DAEMON=]
+
+      --daemon-idle-timeout <DAEMON_IDLE_TIMEOUT>
+          Idle timeout in seconds of the auto-started background daemon
+          
+          [env: PLEB_DAEMON_IDLE_SECONDS=]
+          [default: 300]
+
+      --public-only
+          Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
+          
+          [env: PLEB_MCP_PUBLIC_ONLY=]
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb setup --help ===
+Register `pleb mcp` and bundled skill with Claude Code and Codex
+
+Usage: pleb setup [OPTIONS]
+
+Options:
+      --target <TARGET>
+          Target agent harness to configure
+          
+          [default: all]
+          [possible values: all, claude, codex]
+
+      --scope <SCOPE>
+          Claude Code MCP scope (user, local, or project)
+          
+          [default: user]
+          [possible values: user, local, project]
+
+      --hooks [<HOOKS>]
+          Claude Code WebFetch hook mode (redirect, fallback, or none)
+          
+          [default: redirect]
+          [possible values: fallback, redirect, none]
+
+      --skip-skill
+          Skip installing or updating the bundled SKILL.md
+
+      --force
+          Overwrite locally modified SKILL.md files or symlinks during setup
+
+      --remove
+          Unregister `pleb` from the target harness(es)
+
+      --dry-run
+          Print planned registration commands without modifying harness configs
+
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb hook --help ===
+Run harness hook adapters invoked by Claude Code
+
+Usage: pleb hook [OPTIONS] <COMMAND>
+
+Commands:
+  claude-webfetch  Claude Code WebFetch hook adapter (PreToolUse redirect or PostToolUseFailure fallback)
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+Global Options:
+      --state-dir <STATE_DIR>
+          Directory for local cache and session state; defaults to `~/.pleb`
+          
+          [env: PLEB_HOME=]
+
+  -v, --verbose
+          Enable verbose diagnostic logging to stderr
+
+  -q, --quiet
+          Suppress non-error status lines on stderr
+
+      --json
+          Emit JSON output on stdout and JSON error envelopes on stderr
+
+=== pleb help --help ===
+Print this message or the help of the given subcommand(s)
+
+Usage: pleb help [COMMAND]
+
+Commands:
+  schema    Print the offline JSON Schema contract catalog
+  evidence  Manage local evidence snapshots and replay citations
+  fetch     Fetch one or more URLs (or '-' to read newline-separated URLs from stdin)
+  extract   Extract clean Markdown, text, or HTML offline from stdin or a local file
+  search    Search the web and print results
+  auth      Manage stored search, agent identity, and CDP Access credentials
+  crawl     Crawl a website starting from a URL (per-page content capped at 10 KiB; plain output at 100 KiB)
+  map       Discover URLs on a website via sitemap.xml and bounded HTML traversal
+  daemon    Manage persistent unified transport daemon (Cronet/reqwest + CEF)
+  session   Manage local browser/network session state
+  status    Show binary, Cronet, CEF, CDP, agent identity, and search configuration status
+  skill     Print or install the canonical version-locked pleb agent skill
+  mcp       Run a local stdio MCP server exposing pleb_fetch, pleb_extract, pleb_search, pleb_crawl, pleb_map, pleb_evidence, and pleb_status
+  setup     Register `pleb mcp` and bundled skill with Claude Code and Codex
+  hook      Run harness hook adapters invoked by Claude Code
+  help      Print this message or the help of the given subcommand(s)
+

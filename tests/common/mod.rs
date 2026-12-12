@@ -206,10 +206,22 @@ fn build_pdf_with_options(
 // Evaluates the Draft 2020-12 keywords used by the catalog. Object expectations
 // are ignored for non-objects unless a type assertion also applies.
 pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
+    schema_accepts_inner(root, schema, value, false)
+}
+
+/// Same as [`schema_accepts`], while also rejecting undocumented object keys not
+/// declared in `properties` (unless `additionalProperties` explicitly permits them).
+/// Keeps emitted-key drift checks strict even though 1.x output schemas are additive-open.
+pub fn schema_accepts_strict(root: &Value, schema: &Value, value: &Value) -> bool {
+    schema_accepts_inner(root, schema, value, true)
+}
+
+fn schema_accepts_inner(root: &Value, schema: &Value, value: &Value, strict_keys: bool) -> bool {
     if let Some(result) = schema.as_bool() {
         return result;
     }
-    let check = |subschema: &Value| schema_accepts(root, subschema, value);
+    let check = |subschema: &Value| schema_accepts_inner(root, subschema, value, strict_keys);
+    let check_predicate = |subschema: &Value| schema_accepts_inner(root, subschema, value, false);
     if let Some(reference) = schema["$ref"].as_str() {
         let path = reference.strip_prefix('#').unwrap();
         if !check(root.pointer(path).expect("reference must resolve")) {
@@ -250,9 +262,11 @@ pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
         || schema["allOf"]
             .as_array()
             .is_some_and(|cases| !cases.iter().all(check))
-        || schema.get("not").is_some_and(check)
-        || (schema.get("if").is_some_and(check)
-            && schema.get("then").is_some_and(|then| !check(then)))
+        || schema.get("not").is_some_and(check_predicate)
+        || (schema.get("if").is_some_and(check_predicate)
+            && schema
+                .get("then")
+                .is_some_and(|then| !check_predicate(then)))
     {
         return false;
     }
@@ -264,14 +278,19 @@ pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
         }) {
             return false;
         }
+        let enforce_strict = strict_keys
+            && schema.get("type").and_then(Value::as_str) == Some("object")
+            && schema.get("properties").is_some_and(Value::is_object);
         for (key, field) in map {
             if let Some(property) = schema["properties"]
                 .get(key)
                 .or_else(|| schema.get("additionalProperties"))
             {
-                if !schema_accepts(root, property, field) {
+                if !schema_accepts_inner(root, property, field, strict_keys) {
                     return false;
                 }
+            } else if enforce_strict {
+                return false;
             }
         }
     }
@@ -281,9 +300,11 @@ pub fn schema_accepts(root: &Value, schema: &Value, value: &Value) -> bool {
     };
     if let Some(items) = value.as_array() {
         if !within(items.len() as f64, "minItems", "maxItems")
-            || schema
-                .get("items")
-                .is_some_and(|item| !items.iter().all(|value| schema_accepts(root, item, value)))
+            || schema.get("items").is_some_and(|item| {
+                !items
+                    .iter()
+                    .all(|value| schema_accepts_inner(root, item, value, strict_keys))
+            })
         {
             return false;
         }
