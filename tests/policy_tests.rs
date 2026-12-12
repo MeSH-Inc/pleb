@@ -20,12 +20,14 @@ fn strategy_router_precedence() {
         ..Default::default()
     };
     let cef_cached = SiteCacheEntry {
+        cef_required_for: None,
         strategy: "cef".to_string(),
         avg_time_ms: 1500,
         successes: 2,
         updated_at_epoch_secs: 100,
     };
     let timeout_cached = SiteCacheEntry {
+        cef_required_for: None,
         strategy: "cef_timeout".to_string(),
         avg_time_ms: 30_000,
         successes: 1,
@@ -126,6 +128,7 @@ fn strategy_router_precedence() {
 
     // Cached "cdp" strategy selects Cdp primary when available, else Cronet.
     let cdp_cached = SiteCacheEntry {
+        cef_required_for: None,
         strategy: "cdp".to_string(),
         avg_time_ms: 420,
         successes: 1,

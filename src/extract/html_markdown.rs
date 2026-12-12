@@ -1651,8 +1651,361 @@ fn single_table(node: NodeRef<'_>) -> Option<NodeRef<'_>> {
     (children.next().is_none() && first.value().as_element()?.name() == "table").then_some(first)
 }
 
+#[derive(PartialEq)]
+enum GridRun<'a> {
+    Text(&'a str),
+    Link(&'a str, String),
+    EndItem,
+    IconButton,
+    Vector(&'a str),
+    Attribute(&'a str, &'a str),
+}
+
+// Compare complete runs, including link destinations, in reading order.
+// Never discard a mobile control, named anchor or rescued panel.
+fn grid_runs<'a>(node: NodeRef<'a>, rescued: &HashSet<NodeId>) -> Option<Vec<GridRun<'a>>> {
+    comparison_runs(node, rescued, false)
+}
+
+fn comparison_runs<'a>(
+    node: NodeRef<'a>,
+    rescued: &HashSet<NodeId>,
+    projection: bool,
+) -> Option<Vec<GridRun<'a>>> {
+    let mut runs = Vec::new();
+    let inline = |n: NodeRef<'_>| {
+        n.value()
+            .as_element()
+            .is_some_and(|e| matches!(e.name(), "span" | "strong" | "em" | "b" | "a"))
+    };
+    let mut stack = vec![(node, false)];
+    while let Some((n, exit)) = stack.pop() {
+        let block = n.value().as_element().is_some_and(|e| {
+            matches!(e.name(), "div" | "section" | "p" | "li" | "ul")
+                || super::dom::is_heading_tag(e.name())
+        });
+        if block && !runs.is_empty() && !matches!(runs.last(), Some(GridRun::EndItem)) {
+            runs.push(GridRun::EndItem);
+        }
+        if exit {
+            continue;
+        }
+        if block {
+            stack.push((n, true));
+        }
+        stack.extend(n.children().rev().map(|c| (c, false)));
+        if rescued.contains(&n.id()) {
+            return None;
+        }
+        match n.value() {
+            Node::Text(t) if !t.trim().is_empty() => runs.push(GridRun::Text(t)),
+            Node::Text(_)
+                if n.prev_sibling().is_some_and(inline) && n.next_sibling().is_some_and(inline) =>
+            {
+                runs.push(GridRun::Text(" "))
+            }
+            Node::Element(e)
+                if matches!(e.name(), "svg" | "rect" | "path")
+                    && e.attrs().all(|(k, _)| {
+                        matches!(
+                            k,
+                            "class"
+                                | "x"
+                                | "y"
+                                | "width"
+                                | "height"
+                                | "fill"
+                                | "xmlns"
+                                | "viewBox"
+                                | "stroke"
+                                | "stroke-width"
+                                | "d"
+                        )
+                    }) =>
+            {
+                // Compare vector markup verbatim, without assigning meaning to icons.
+                runs.push(GridRun::Vector(e.name()));
+                runs.extend(e.attrs().map(|(k, v)| GridRun::Attribute(k, v)));
+            }
+            Node::Element(e) => {
+                // Only a corresponding, unlabelled SVG-only button may repeat
+                // in a projected key. Keep named or stateful actions intact.
+                if projection
+                    && e.name() == "button"
+                    && e.attr("type") == Some("button")
+                    && e.attr("data-state") == Some("closed")
+                    && e.attrs()
+                        .all(|(k, _)| matches!(k, "class" | "type" | "data-state"))
+                    && n.child_elements().count() == 1
+                    && n.child_elements().next()?.value().as_element()?.name() == "svg"
+                    && !direct_text(n)
+                {
+                    runs.push(GridRun::IconButton);
+                    continue;
+                }
+                if super::dom::is_element_hidden_or_inert(e)
+                    || !matches!(
+                        e.name(),
+                        "div"
+                            | "section"
+                            | "p"
+                            | "span"
+                            | "strong"
+                            | "em"
+                            | "b"
+                            | "ul"
+                            | "li"
+                            | "a"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                    )
+                    || e.attrs()
+                        .any(|(k, _)| !matches!(k, "class" | "style" | "href" | "target" | "rel"))
+                {
+                    return None;
+                }
+                if e.name() == "a" {
+                    runs.push(GridRun::Link(
+                        e.attr("href")?,
+                        collapsed_node_text(n).unwrap_or_default(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(runs)
+}
+
+fn grid_clone(wide: NodeRef<'_>, narrow: NodeRef<'_>, rescued: &HashSet<NodeId>) -> bool {
+    let Some(mobile) = grid_runs(narrow, rescued).filter(|v| v.len() >= 2) else {
+        return false;
+    };
+    let Some(desktop) = grid_runs(wide, rescued) else {
+        return false;
+    };
+    if desktop.starts_with(&mobile)
+        && mobile
+            .iter()
+            .filter(|run| matches!(run, GridRun::Text(_)))
+            .count()
+            >= 2
+    {
+        return true;
+    }
+    // A desktop grid may be row-major (names, descriptions, links)
+    // while the mobile cards are column-major. Require every column to
+    // agree, with no skipped or reordered values within a card.
+    let mut wrapper = narrow;
+    while let Some(child) = wrapper.child_elements().next() {
+        if wrapper.child_elements().nth(1).is_some() {
+            break;
+        }
+        wrapper = child;
+    }
+    let cards: Vec<_> = wrapper
+        .child_elements()
+        .filter_map(|n| grid_runs(n, rescued))
+        .collect();
+    if cards.len() < 2
+        || cards.iter().any(|c| c.len() < 2)
+        || !cards.iter().flatten().eq(mobile.iter())
+    {
+        return false;
+    }
+    let mut offsets = vec![0; cards.len()];
+    let mut remaining = mobile.len();
+    for (i, cell) in wide
+        .child_elements()
+        .filter_map(|n| grid_runs(n, rescued))
+        .filter(|c| !c.is_empty())
+        .enumerate()
+    {
+        let col = i % cards.len();
+        if !cards[col][offsets[col]..].starts_with(&cell) {
+            return false;
+        }
+        offsets[col] += cell.len();
+        remaining -= cell.len();
+        if col + 1 == cards.len() && remaining == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Compare each named section of a mobile two-cell projection with the
+// corresponding desktop grid. Keep selectors and interactive rows in place.
+fn projected_grid_rows(
+    wide: NodeRef<'_>,
+    narrow: NodeRef<'_>,
+    rescued: &HashSet<NodeId>,
+    selected_plans: &mut HashMap<NodeId, String>,
+) -> Vec<NodeId> {
+    let section = |n: NodeRef<'_>| {
+        let first = n.child_elements().next()?;
+        let (heading, _) = first
+            .elements()
+            .find(|(_, e)| super::dom::is_heading_tag(e.name()))?;
+        collapsed_node_text(heading)
+    };
+    // A single-select defaults to its first option. Never infer the plan
+    // from values, which may be identical for several tiers.
+    let mut selectors = narrow.elements().filter(|(_, e)| e.name() == "select");
+    let Some((select, el)) = selectors.next() else {
+        return Vec::new();
+    };
+    if selectors.next().is_some() || el.attr("multiple").is_some() {
+        return Vec::new();
+    }
+    let options: Vec<_> = select
+        .elements()
+        .filter(|(_, e)| e.name() == "option")
+        .collect();
+    let mut selected = options.iter().filter(|(_, e)| e.attr("selected").is_some());
+    let Some(&(option, _)) = selected
+        .next()
+        .or_else(|| options.iter().find(|(_, e)| e.attr("disabled").is_none()))
+    else {
+        return Vec::new();
+    };
+    if selected.next().is_some()
+        || super::dom::is_element_hidden_or_inert(el)
+        || option.child_elements().next().is_some()
+    {
+        return Vec::new();
+    }
+    let Some(plan) =
+        super::dom::extract_bounded_visible_text(option, 256).filter(|p| p.len() < 256)
+    else {
+        return Vec::new();
+    };
+    // Clean extraction removes the picker. Preserve its selected label when
+    // the mobile section and its limits have to remain in the document.
+    if wide
+        .child_elements()
+        .any(|n| section(n).is_some() && n.child_elements().count() >= 3)
+    {
+        selected_plans.insert(select.id(), plan.clone());
+    }
+    let span = |n: NodeRef<'_>| {
+        n.value()
+            .as_element()?
+            .classes()
+            .find_map(|c| c.strip_prefix("col-span-")?.parse::<usize>().ok())
+    };
+    let mut headings = wide
+        .child_elements()
+        .take_while(|n| {
+            section(*n).is_none() || n.child_elements().all(|c| c.child_elements().count() <= 1)
+        })
+        .filter_map(|n| {
+            let cells: Vec<_> = n.child_elements().collect();
+            let mut indices = cells
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| collapsed_node_text(**c).as_ref() == Some(&plan));
+            let (index, _) = indices.next()?;
+            let total_span = cells
+                .iter()
+                .try_fold(0usize, |sum, cell| sum.checked_add(span(*cell)?));
+            Some((index, cells.len(), indices.next().is_some(), total_span))
+        });
+    let Some((index, count, false, total_span)) = headings.next() else {
+        return Vec::new();
+    };
+    if headings.next().is_some() || count < 2 {
+        return Vec::new();
+    }
+    let mut sections = HashMap::new();
+    for block in wide.child_elements() {
+        if let Some(label) = section(block) {
+            let rows: Vec<_> = block.child_elements().skip(1).collect();
+
+            let width = rows
+                .iter()
+                .map(|row| row.child_elements().count())
+                .max()
+                .unwrap_or_default();
+            // Header rows sometimes include a leading feature-name cell.
+            if width < 3 || (width != count && width != count + 1) {
+                continue;
+            }
+            let col = index + width - count;
+            if col == 0 {
+                continue;
+            }
+            let projected = rows
+                .iter()
+                .map(|row| {
+                    let cells: Vec<_> = row.child_elements().collect();
+                    let value = if cells.len() == width {
+                        cells[col]
+                    } else if cells.len() == 2
+                        && width == count + 1
+                        && total_span.is_some()
+                        && span(cells[1]) == total_span
+                    {
+                        cells[1]
+                    } else {
+                        return None;
+                    };
+                    let key = comparison_runs(cells[0], rescued, true)?;
+                    let value = grid_runs(value, rescued)?;
+                    (!key.is_empty() && !value.is_empty()).then_some((key, value))
+                })
+                .collect::<Option<Vec<_>>>();
+            let header = block
+                .child_elements()
+                .next()
+                .and_then(|n| grid_runs(n, rescued));
+            sections
+                .entry(label)
+                .and_modify(|slot| *slot = None)
+                .or_insert(header.zip(projected));
+        }
+    }
+    let mut clones = Vec::new();
+    for block in narrow
+        .child_elements()
+        .flat_map(|n| std::iter::once(n).chain(n.child_elements()))
+    {
+        let Some((header, desktop)) =
+            section(block).and_then(|label| sections.get(&label)?.as_ref())
+        else {
+            continue;
+        };
+        let mut children = block.child_elements();
+        if desktop.len() < 2
+            || children.next().and_then(|n| grid_runs(n, rescued)).as_ref() != Some(header)
+            || direct_text(block)
+            || comparison_runs(block, rescued, true).is_none()
+        {
+            continue;
+        }
+        let mobile: Vec<_> = children.collect();
+        if mobile.len() == desktop.len()
+            && mobile.iter().zip(desktop).all(|(row, (key, value))| {
+                let cells: Vec<_> = row.child_elements().collect();
+                cells.len() == 2
+                    && !direct_text(*row)
+                    && comparison_runs(cells[0], rescued, true).as_ref() == Some(key)
+                    && grid_runs(cells[1], rescued).as_ref() == Some(value)
+            })
+        {
+            clones.push(block.id())
+        }
+    }
+    clones
+}
+
 pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued: &HashSet<NodeId>) {
     let mut clones = Vec::new();
+    let mut selected_plans = HashMap::new();
     for (mobile, el) in doc.elements() {
         if !el.classes().any(|c| c.ends_with(":hidden"))
             || rescued.contains(&mobile.id())
@@ -1681,6 +2034,17 @@ pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued:
                 continue;
             };
             let d = desktop.value().as_element().unwrap();
+            if matches!(el.name(), "div" | "section") && matches!(d.name(), "div" | "section") {
+                if grid_clone(desktop, mobile, rescued) {
+                    clones.push((mobile.id(), Vec::new()));
+                    break;
+                }
+                clones.extend(
+                    projected_grid_rows(desktop, mobile, rescued, &mut selected_plans)
+                        .into_iter()
+                        .map(|id| (id, Vec::new())),
+                );
+            }
             if matches!(el.name(), "div" | "p" | "span")
                 && d.name() == el.name()
                 && el.attrs().all(|(key, _)| key == "class")
@@ -1721,6 +2085,14 @@ pub(super) fn dedup_responsive_tables(doc: &mut super::html_tree::Html, rescued:
                 }
             }
         }
+    }
+    for (id, plan) in selected_plans {
+        doc.tree
+            .get_mut(id)
+            .unwrap()
+            .insert_before(Node::Text(super::html_tree::Text {
+                text: format!(" {plan} "),
+            }));
     }
     for (id, moves) in clones {
         for edit in moves {
@@ -2106,7 +2478,7 @@ fn render_markdown_table<'a>(
                 out.push_str("**\n\n");
             } else {
                 out.push_str(cap_trimmed);
-                out.push('\n');
+                out.push_str(if opts.full { "\n" } else { "\n\n" });
             }
         }
     }
@@ -2146,7 +2518,10 @@ fn render_markdown_table<'a>(
             first += 1;
         }
     }
-    if opts.full && (has_any_th || has_any_thead) && !row0_col_header {
+    // GFM requires a header even for pure data. Keep the first record in the body.
+    if (opts.full && (has_any_th || has_any_thead) && !row0_col_header)
+        || (!opts.full && rows.get(first).is_some_and(|row| !row.column_header()))
+    {
         push_row(&mut out, &[]);
         push_sep(&mut out);
     }

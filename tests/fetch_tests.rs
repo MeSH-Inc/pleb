@@ -1213,6 +1213,7 @@ for raw in sys.stdin:
         &url,
         &FetchOptions {
             render,
+            source: SourceMode::Literal,
             ..Default::default()
         },
     )
@@ -1237,6 +1238,11 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 fn challenge_renderer_context(state_dir: &TempStateDir) -> RuntimeContext {
+    mock_renderer_context(state_dir, false)
+}
+#[cfg(unix)]
+fn mock_renderer_context(state_dir: &TempStateDir, success: bool) -> RuntimeContext {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
     use std::os::unix::fs::PermissionsExt;
     let cef_dir = state_dir.path().join("cef");
     std::fs::create_dir_all(&cef_dir).unwrap();
@@ -1256,12 +1262,15 @@ for raw in sys.stdin:
         break
     req = json.loads(line)
     html = b"<html><head><title>Just a moment...</title></head><body><div id='cf-challenge-running'>Checking your browser before accessing</div></body></html>"
-    hdr = {{"status_code": 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}
+    if {success}:
+        html = b"<main><h1>Rendered</h1><p>Complete browser content for this page.</p></main>"
+    hdr = {{"status_code": 200 if {success} else 403, "final_url": req["url"], "html_bytes": len(html), "error": None, "error_kind": None}}
     sys.stdout.write(json.dumps(hdr) + "\n")
     sys.stdout.flush()
     sys.stdout.buffer.write(html)
     sys.stdout.buffer.flush()
 "#,
+        success = usize::from(success),
         marker = state_dir.path().join("spawned"),
         platform = pleb::transport::cef::expected_platform_sandbox()
     );
@@ -4913,6 +4922,11 @@ async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize
                         let control=if route=="/controls" {"max-age=120"} else {"no-cache"};
                         format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: {control}\r\nETag: \"digest-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
                     }
+                    "/learn" if total.load(Ordering::SeqCst)==1 => http_response("200 OK","text/html",br#"<div id="root"></div><noscript>Please enable JavaScript</noscript>"#),
+                    "/alternate" | "/learn" => {
+                        let body=r#"<link rel="alternate" type="text/markdown" href="/mirror.md"><main>Literal pricing details</main>"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: public, max-age=120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+                    }
                     "/document" | "/stale" | "/with-mirror" => {
                         let extra = match route.split('?').next().unwrap() {
                             "/stale" => "Cache-Control: no-cache\r\nETag: \"digest-v1\"\r\n",
@@ -4935,6 +4949,139 @@ async fn spawn_projection_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize
         }
     });
     (base, total, assets, conditional)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn organic_cef_learning_respects_discovery_evidence_on_miss() {
+    use pleb::policy::{
+        page_cache::{now_unix_secs, AcceptClass},
+        PageCacheKey, PageCacheLookup, SiteCache,
+    };
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    for source in [SourceMode::Literal, SourceMode::Auto] {
+        let state = TempStateDir::new();
+        let renderer = mock_renderer_context(&state, true);
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            allow_local_page_cache_for_tests: true,
+            use_daemon: false,
+            ..renderer.config.clone()
+        })
+        .unwrap();
+        let (base, requests, ..) = spawn_projection_server().await;
+        let url = format!("{base}/learn");
+        let parsed = url.parse().unwrap();
+        let key = SiteCache::key(&parsed);
+        let html = PageCacheKey::build(&parsed, AcceptClass::Html).key_hex();
+        let first = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                source,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.strategy, "cef");
+        let hint = ctx.site_cache.get(&key).unwrap();
+        assert_eq!(hint.strategy, "cef");
+        let required = source == SourceMode::Auto;
+        assert_eq!(hint.cef_required_for.as_ref(), required.then_some(&html));
+        assert!(matches!(
+            ctx.page_cache.lookup(&html, now_unix_secs()),
+            PageCacheLookup::Miss
+        ));
+        if required {
+            assert_eq!(
+                fetch_document(&ctx, &url, &FetchOptions::default())
+                    .await
+                    .unwrap()
+                    .strategy,
+                "cef"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+        let page = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                no_cache: required,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.strategy, "markdown_mirror");
+        assert!(page.content.contains("accepted mirror"));
+        let after = ctx.site_cache.get(&key).unwrap();
+        assert_eq!(
+            after.strategy,
+            if required {
+                "cef"
+            } else {
+                ctx.primary_transport_name()
+            }
+        );
+        assert_eq!(after.cef_required_for, hint.cef_required_for);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_rediscovers_html_alternate_after_literal_and_learned_cef() {
+    std::env::set_var("PLEB_NO_HOME_CEF", "1");
+    let (base, ..) = spawn_projection_server().await;
+    let url = format!("{base}/alternate");
+    let state = TempStateDir::new();
+    let renderer = challenge_renderer_context(&state);
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        allow_local_page_cache_for_tests: true,
+        use_daemon: false,
+        ..renderer.config.clone()
+    })
+    .unwrap();
+    assert!(ctx.cef.is_available());
+    let key = pleb::policy::SiteCache::key(&url.parse().unwrap());
+    for (offset, no_cache) in [(0, false), (10, false), (0, true)] {
+        let literal = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                source: SourceMode::Literal,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(literal.content.contains("Literal pricing"));
+        ctx.site_cache.record(&key, "cef", 1);
+        let page = fetch_document(
+            &ctx,
+            &url,
+            &FetchOptions {
+                extract: ExtractOptions {
+                    offset,
+                    ..Default::default()
+                },
+                no_cache,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.strategy, "markdown_mirror");
+        assert!(page.content.contains("accepted mirror"));
+        assert_eq!(
+            ctx.site_cache.get(&key).unwrap().strategy,
+            if no_cache {
+                "cef"
+            } else {
+                ctx.primary_transport_name()
+            }
+        );
+        assert!(!state.path().join("spawned").exists());
+    }
 }
 
 fn projection_context(state: &TempStateDir) -> RuntimeContext {

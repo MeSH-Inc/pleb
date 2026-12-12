@@ -1,0 +1,4 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/data","content_type":"text/html","variants":[{"name":"clean","expected_substrings":["| --- | --- |\n| Basic | 10 |\n| Plus | 20 |","| --- | --- |\n| Extra | 30 |"]},{"name":"article","scope":"article","expected_substrings":["|||\n| --- | --- |\n| Basic | 10 |\n| Plus | 20 |","|||\n| --- | --- |\n| Extra | 30 |"],"expected_structure":{"minimum_tables":2}},{"name":"full","scope":"full","expected_substrings":["| Basic | 10 |\n| Plus | 20 |"],"forbidden_substrings":["| --- | --- |\n| Basic |"]}]} -->
+<article><h1>Rates</h1>
+<table><tbody><tr><td>Basic</td><td>10</td></tr><tr><td>Plus</td><td>20</td></tr></tbody></table>
+<table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td>Extra</td><td>30</td></tr></tbody></table></article>

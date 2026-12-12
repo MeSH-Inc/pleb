@@ -4,10 +4,10 @@ use super::html_tree::{Element, Html, Node, NodeId, NodeRef};
 use serde::{Deserialize, Serialize};
 
 use super::dom::{
-    classify_element_visibility, contains_heading_or_landmark, doc_has_content_landmark,
-    extract_bounded_visible_text, has_boilerplate_pattern_attr, has_h1_descendant, is_heading_tag,
-    is_inert_tag, is_landmark_element, is_protected_container, parse_html_dimension,
-    select_root_id, ElementVisibility, NodeMetrics, RescuedPanelKind, RescuedPanelMeta,
+    classify_element_visibility, doc_has_content_landmark, extract_bounded_visible_text,
+    has_boilerplate_pattern_attr, has_h1_descendant, is_heading_tag, is_inert_tag,
+    is_landmark_element, is_protected_container, parse_html_dimension, select_root_id,
+    ElementVisibility, NodeMetrics, PanelStyle, RescuedPanelKind, RescuedPanelMeta,
 };
 use super::{floor_char_boundary, ExtractionScope, OutputFormat, RevealPolicy};
 
@@ -444,6 +444,8 @@ enum PendingGateItem {
 }
 
 struct NodeAnalysis {
+    panel_style: PanelStyle,
+    heading_or_landmark: bool,
     enter: u32,
     exit: u32,
     visibility: ElementVisibility,
@@ -925,11 +927,9 @@ pub(crate) fn plan_disclosures_and_gates(
                     let hidden_or_collapsed = pm.visibility
                         == ElementVisibility::StructuralDisclosureHidden
                         || pm.nearest_hidden_ancestor.is_some()
-                        || (!doc_has_landmark
-                            && doc
-                                .tree
-                                .get(*pid)
-                                .is_some_and(|n| !contains_heading_or_landmark(n)));
+                        || pm.panel_style == PanelStyle::Collapsed
+                        || (pm.panel_style == PanelStyle::Clipped && reserved.contains(pid))
+                        || (!doc_has_landmark && !pm.heading_or_landmark);
                     !pm.ancestor_hard_excluded
                         && pm.visibility != ElementVisibility::HardExcluded
                         && chain_ok
@@ -1412,6 +1412,7 @@ fn analyze_tree<'a>(
     state: &mut AnalyzerState<'a>,
 ) -> (NodeMetrics, usize, usize) {
     struct AccFrame {
+        heading_or_landmark: bool,
         metrics: NodeMetrics,
         vis_bytes: usize,
         struct_bytes: usize,
@@ -1419,6 +1420,7 @@ fn analyze_tree<'a>(
     }
 
     struct ExitElement {
+        panel_style: PanelStyle,
         node_id: NodeId,
         acc_idx: usize,
         parent_acc_idx: usize,
@@ -1444,6 +1446,7 @@ fn analyze_tree<'a>(
     }
 
     let mut accs = vec![AccFrame {
+        heading_or_landmark: false,
         metrics: NodeMetrics::default(),
         vis_bytes: 0,
         struct_bytes: 0,
@@ -1477,6 +1480,8 @@ fn analyze_tree<'a>(
                     frame.node_id,
                     NodeAnalysis {
                         enter: frame.enter,
+                        panel_style: frame.panel_style,
+                        heading_or_landmark: acc.heading_or_landmark,
                         exit,
                         visibility: frame.visibility,
                         has_boilerplate_attr: frame.has_bp_attr,
@@ -1494,6 +1499,7 @@ fn analyze_tree<'a>(
                 if parent.propagate_metrics {
                     parent.metrics.accumulate(acc.metrics);
                 }
+                parent.heading_or_landmark |= acc.heading_or_landmark;
                 parent.vis_bytes += acc.vis_bytes;
                 parent.struct_bytes += acc.struct_bytes;
             }
@@ -1818,12 +1824,14 @@ fn analyze_tree<'a>(
                     };
                     let acc_idx = accs.len();
                     accs.push(AccFrame {
+                        heading_or_landmark: is_heading_tag(tag) || is_landmark_element(el),
                         metrics: init_metrics,
                         vis_bytes: 0,
                         struct_bytes: 0,
                         propagate_metrics: child_in_visible,
                     });
                     stack.push(Step::Exit(ExitElement {
+                        panel_style: super::dom::panel_style(el),
                         node_id: node.id(),
                         acc_idx,
                         parent_acc_idx,
@@ -2005,9 +2013,11 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
         ctrl_node
     };
     let wrapper = anchor.parent()?.value().as_element()?;
+    let content_root = matches!(wrapper.name(), "main" | "article");
     if ctrl_node.value().as_element()?.name() != "button"
-        || !matches!(wrapper.name(), "div" | "section" | "li" | "span")
-        || is_landmark_element(wrapper)
+        || (!content_root
+            && (!matches!(wrapper.name(), "div" | "section" | "li" | "span")
+                || is_landmark_element(wrapper)))
     {
         return None;
     }
@@ -2021,13 +2031,19 @@ fn disclosure_neighbors(ctrl_node: NodeRef<'_>, state: &AnalyzerState<'_>) -> Op
             .into_iter()
             .flatten()
             .filter(|s| {
-                s.value()
-                    .as_element()
-                    .is_some_and(|e| e.attr("hidden").is_some() || e.attr("inert").is_some())
-                    && state
-                        .nodes
-                        .get(&s.id())
-                        .is_some_and(|m| m.structural_text_bytes >= 32)
+                let Some(el) = s.value().as_element() else {
+                    return false;
+                };
+                let Some(meta) = state.nodes.get(&s.id()) else {
+                    return false;
+                };
+                if el.attr("hidden").is_some() || el.attr("inert").is_some() {
+                    !content_root && meta.structural_text_bytes >= 32
+                } else {
+                    meta.panel_style == PanelStyle::Collapsed
+                        && meta.structural_text_bytes > 0
+                        && !(el.name() == "section" && meta.heading_or_landmark)
+                }
             })
             .map(|s| s.id())
             .collect(),
@@ -2334,5 +2350,53 @@ fn switches_do_not_require_browser_reveal_or_hide_panel_actions() {
             cue.contains("switch") && cue.contains(&format!("--reveal {action}")),
             "{cue}"
         );
+    }
+}
+
+#[test]
+fn css_disclosures_require_a_live_unambiguous_neighbor() {
+    use crate::extract::{ExtractOptions, ParsedHtml};
+    for reveal in [RevealPolicy::Disclosures, RevealPolicy::All] {
+        let opts = ExtractOptions {
+            reveal,
+            ..Default::default()
+        };
+        let satisfies = |panel: &str| {
+            ParsedHtml::parse(&format!(
+                "<main><div><button aria-expanded=false>Details</button>{panel}</div></main>"
+            ))
+            .satisfies_reveal(&opts)
+        };
+        for attr in [
+            "style='height: 0px'",
+            "style='max-height: 0'",
+            "class='h-0'",
+            "class='max-h-0'",
+            "style='height:0; overflow:hidden'",
+            "class='grid-rows-[0fr]'",
+        ] {
+            assert!(
+                satisfies(&format!("<div {attr}>Monthly pricing</div>")),
+                "{attr}"
+            );
+            assert!(!satisfies(&format!("<div {attr}>  </div>")));
+        }
+        for panel in [
+            "<section class=overflow-hidden><h2>Unrelated news</h2>News</section>",
+            "<div style='height:0'><span hidden>later</span></div>",
+            "<div hidden class=overflow-hidden>later</div>",
+            "<div inert class=overflow-hidden>later</div>",
+            "<div style='overflow:hidden'>Visible</div>",
+            "<div style='height:0;height:auto;overflow:hidden'>Visible</div>",
+        ] {
+            assert!(!satisfies(panel), "{panel}");
+        }
+        assert!(!ParsedHtml::parse("<main><div><div class=h-0></div><button aria-expanded=false>Details</button><section class=overflow-hidden><h2>Unrelated news</h2></section></div></main>").satisfies_reveal(&opts));
+        assert!(ParsedHtml::parse("<main><button aria-expanded=false aria-controls=drawer>Details</button><div id=drawer class=overflow-hidden>Pricing details</div></main>").satisfies_reveal(&opts));
+        assert!(!satisfies(""));
+        assert!(!satisfies("<div style='height:10px'>Visible content</div>"));
+        assert!(!satisfies(
+            "<div style='height:0;opacity:0'>Cloaked content</div>"
+        ));
     }
 }

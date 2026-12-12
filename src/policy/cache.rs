@@ -14,6 +14,10 @@ const DISK_REFRESH_INTERVAL_SECS: u64 = 3600;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteCacheEntry {
     pub strategy: String,
+    /// Digest of the exact HTML request that required CEF after a negative
+    /// Markdown discovery check. Older hints carry no such evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cef_required_for: Option<String>,
     pub avg_time_ms: u64,
     pub successes: u32,
     pub updated_at_epoch_secs: u64,
@@ -102,6 +106,21 @@ impl SiteCache {
     }
 
     pub fn record_at(&self, host: &str, strategy: &str, time_ms: u64, now_secs: u64) {
+        self.record_strategy(host, strategy, time_ms, now_secs, None);
+    }
+
+    pub(crate) fn record_cef(&self, host: &str, time_ms: u64, checked: Option<&str>) {
+        self.record_strategy(host, "cef", time_ms, now_epoch_secs(), checked);
+    }
+
+    fn record_strategy(
+        &self,
+        host: &str,
+        strategy: &str,
+        time_ms: u64,
+        now_secs: u64,
+        checked: Option<&str>,
+    ) {
         let Some(ref path) = self.path else {
             return;
         };
@@ -111,6 +130,7 @@ impl SiteCache {
             if let Some(entries) = guard.as_mut() {
                 if let Some(existing) = entries.get_mut(host) {
                     if existing.strategy == strategy
+                        && existing.cef_required_for.as_deref() == checked
                         && now_secs.saturating_sub(existing.updated_at_epoch_secs)
                             < DISK_REFRESH_INTERVAL_SECS
                     {
@@ -155,6 +175,7 @@ impl SiteCache {
             .entry(host.to_string())
             .or_insert_with(|| SiteCacheEntry {
                 strategy: strategy.to_string(),
+                cef_required_for: None,
                 avg_time_ms: time_ms,
                 successes: 0,
                 updated_at_epoch_secs: now_secs,
@@ -164,6 +185,7 @@ impl SiteCache {
         entry.avg_time_ms = (entry.avg_time_ms * 3 + time_ms) / 4;
         entry.updated_at_epoch_secs = now_secs;
         entry.strategy = strategy.to_string();
+        entry.cef_required_for = checked.map(str::to_owned);
 
         bound_hosts(&mut merged);
         if let Err(err) = save_atomic(path, &merged) {
@@ -271,6 +293,7 @@ mod tests {
                     format!("site-{index:03}.example"),
                     SiteCacheEntry {
                         strategy: "reqwest".into(),
+                        cef_required_for: None,
                         avg_time_ms: 1,
                         successes: 1,
                         updated_at_epoch_secs: if index == 1 { 2 } else { 3 },

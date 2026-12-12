@@ -814,3 +814,40 @@ fn offline_nested_pdf_section_retains_only_its_page_label_and_body() {
     );
     assert!(!md.contains("Unrelated"), "{md}");
 }
+
+#[test]
+fn offline_pdf_ligatures_are_searchable_and_filename_titles_fall_back() {
+    let state = common::TempStateDir::new();
+    let stream = concat!(
+        "BT /F1 20 Tf 60 740 Td (The Google File System) Tj ET\n",
+        "BT /F1 10 Tf 60 690 Td (The system oZers a consistent interface for reading and writing files.) Tj ET\n"
+    );
+    let pdf = assemble_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [90 /uniFB00] >> >>".into(),
+        "<< /Title (paper.dvi) >>".into()
+    ], Some("/Info 6 0 R"));
+    let input = state.path().join("paper.pdf");
+    std::fs::write(&input, pdf).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", state.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .args(["extract", "--focus", "offers"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let cues = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        text.contains("system offers a consistent interface"),
+        "{text}"
+    );
+    assert!(
+        cues.contains("Title: The Google File System") && !cues.contains("Warning:"),
+        "{cues}"
+    );
+}

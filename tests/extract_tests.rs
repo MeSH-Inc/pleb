@@ -7329,3 +7329,100 @@ fn responsive_plan_projection_requires_every_value_and_preserves_controls() {
         assert_eq!(md.matches("Read").count(), count, "{md}");
     }
 }
+
+#[test]
+fn responsive_grids_require_corresponding_items_and_preserve_mobile_actions() {
+    for bp in ["sm", "md", "lg"] {
+        let render = |body: &str| {
+            e2_clean(&format!("<main><div class='hidden {bp}:block'><h2>Plan</h2><p>Basic</p></div><div class='{bp}:hidden'><h3>Plan</h3>{body}</div></main>"))
+        };
+        assert_eq!(render("<p>Basic</p>").matches("Plan").count(), 1);
+        for extra in [
+            "<p>Premium</p>",
+            "<a href='/only'>Basic</a>",
+            "<p>Basic</p><button>Manage</button>",
+            "<p>Basic</p><input>",
+            "<p>Basic</p><span role='button'>Manage</span>",
+        ] {
+            let md = render(extra);
+            assert_eq!(md.matches("Plan").count(), 2, "{extra}: {md}");
+        }
+        assert!(render("<a href='/only'>Basic</a>").contains("/only"));
+    }
+    let grid = "<main><div class='hidden lg:grid'><div>A</div><div>B</div><div>Red</div><div>Blue</div></div><div class='lg:hidden'><div><h3>A</h3><p>Red</p></div><div><h3>B</h3><p>Blue</p></div></div></main>";
+    assert_eq!(e2_clean(grid).matches("Red").count(), 1);
+    assert_eq!(
+        e2_clean(&grid.replace(
+            "<div>Red</div><div>Blue</div>",
+            "<div>Blue</div><div>Red</div>"
+        ))
+        .matches("Red")
+        .count(),
+        2
+    );
+}
+
+#[test]
+fn grid_projection_requires_one_consistent_column_and_preserves_the_selector() {
+    let wide = "<div class='hidden lg:grid'><div><div>Basic</div><div>Pro</div></div><div><h3>Limits</h3><div><div>Hours</div><div>10</div><div>20</div></div><div><div>Storage</div><div>2 GB</div><div>5 GB</div></div></div></div>";
+    let mobile = "<div class='lg:hidden'><button>Pick plan</button><select><option>Basic</option></select><div><h3>Limits</h3><div><div>Hours</div><div>10</div></div><div><div>Storage</div><div>2 GB</div></div></div></div>";
+    for (narrow, expected) in [
+        (mobile.to_string(), 1),
+        (mobile.replace("Basic", "Enterprise"), 2),
+        (mobile.replace("Hours", "<button>Hours</button>"), 2),
+        (mobile.replace("2 GB", "5 GB"), 2),
+        (mobile.replace("Hours", "Unique hours"), 2),
+        (mobile.replace("Storage", "<a href='/more'>Storage</a>"), 2),
+    ] {
+        let md = e2_clean(&format!("<main>{wide}{narrow}</main>"));
+        assert_eq!(md.matches("Limits").count(), expected, "{md}");
+        assert!(md.contains("Pick plan"), "{md}");
+        if narrow.contains("Enterprise") {
+            assert!(md.contains("Enterprise"), "{md}");
+        }
+    }
+    for desktop in [
+        wide.replace("Pro", "Basic"),
+        wide.replace("<div>Hours</div>", "<div><button>Hours</button></div>"),
+    ] {
+        let md = e2_clean(&format!("<main>{desktop}{mobile}</main>"));
+        assert_eq!(md.matches("Storage").count(), 2, "{md}");
+    }
+}
+
+#[test]
+fn grid_item_and_anchor_boundaries_survive() {
+    let render = |wide: &str, narrow: &str| {
+        e2_clean(&format!("<main><div class='hidden lg:grid'>{wide}</div><div class='lg:hidden'>{narrow}</div></main>"))
+    };
+    let md = render(
+        "<div><a href='/only'></a>Upgrade</div><p>Basic</p>",
+        "<a href='/only'>Upgrade</a><p>Basic</p>",
+    );
+    assert!(md.contains("[Upgrade](") && md.contains("/only)"), "{md}");
+    let md = render("<p>1</p><p>0</p><p>GB</p>", "<p>1<span>0</span> GB</p>");
+    assert!(md.contains("10 GB"), "{md}");
+    let md = render(
+        "<p><span>1</span> <span>0</span></p><p>GB</p>",
+        "<p><span>1</span><span>0</span></p><p>GB</p>",
+    );
+    assert!(md.contains("10"), "{md}");
+}
+#[test]
+fn caption_and_dash_records_are_gfm_data() {
+    for scope in [ExtractionScope::Clean, ExtractionScope::Article] {
+        for other in ["", "<tr><td>Next</td><td>2</td></tr>"] {
+            let md=e2_render(&format!("<article><table><caption>Rates</caption><tr><td>-</td><td>-</td></tr>{other}</table></article>"),scope);
+            assert!(
+                md.contains("Rates\n\n|||\n| --- | --- |\n| - | - |"),
+                "{md}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_only_drawer_never_emits_an_empty_disclosure() {
+    let md=render_reveal("<main><div><button aria-expanded=false>Details</button><div style='height:0'><span hidden>later</span></div></div></main>",ExtractionScope::Clean,pleb::extract::RevealPolicy::All);
+    assert!(!md.contains("Disclosure:") && !md.contains("later"), "{md}");
+}

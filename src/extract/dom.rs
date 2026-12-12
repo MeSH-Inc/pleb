@@ -766,9 +766,14 @@ impl ParsedHtml {
             .keys()
             .copied()
             .filter(|id| {
-                doc.tree
-                    .get(*id)
-                    .is_some_and(|n| n.id() == root_id || n.ancestors().any(|a| a.id() == root_id))
+                doc.tree.get(*id).is_some_and(|n| {
+                    (n.id() == root_id || n.ancestors().any(|a| a.id() == root_id))
+                        && n.text().any(|text| {
+                            text.chars().any(|c| {
+                                !c.is_whitespace() && !super::webmcp::is_stripped_control(c)
+                            })
+                        })
+                })
             })
             .collect();
         plan.rescued_panels
@@ -2099,6 +2104,7 @@ fn prune_dom(
     let clean_or_article = matches!(mode, ExtractionScope::Clean | ExtractionScope::Article);
     let mut to_detach: Vec<NodeId> = Vec::new();
     let mut orphan_candidates = HashSet::new();
+    let mut selectors = Vec::new();
     let mut landmarks = HashMap::new();
     let mut tabs = Vec::new();
 
@@ -2182,19 +2188,24 @@ fn prune_dom(
             }
 
             if clean_or_article {
+                // Plan selectors identify projected columns before clean-mode removal.
+                if tag == "select" {
+                    selectors.push(id);
+                    continue;
+                }
                 let is_root_tag = matches!(tag, "html" | "body");
-                let mut detach_self = matches!(
-                    tag,
-                    "nav" | "footer" | "select" | "option" | "optgroup" | "datalist"
-                ) || (tag == "form"
-                    && is_control_form(node, ctx.in_landmark))
-                    || (tag == "form"
-                        && el.attr("toolname").is_some()
-                        && el.attr("tooldescription").is_some())
-                    || (!is_root_tag && el.attr("inert").is_some() && !rescued_ids.contains(&id))
-                    || (tag == "header"
-                        && (!has_h1_descendant(node)
-                            || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
+                let mut detach_self =
+                    matches!(tag, "nav" | "footer" | "option" | "optgroup" | "datalist")
+                        || (tag == "form" && is_control_form(node, ctx.in_landmark))
+                        || (tag == "form"
+                            && el.attr("toolname").is_some()
+                            && el.attr("tooldescription").is_some())
+                        || (!is_root_tag
+                            && el.attr("inert").is_some()
+                            && !rescued_ids.contains(&id))
+                        || (tag == "header"
+                            && (!has_h1_descendant(node)
+                                || (!ctx.in_landmark && is_chrome_header(node, &mut landmarks))));
 
                 let mut mark_math_only = false;
                 let is_rescued = !detach_self && rescued_ids.contains(&id);
@@ -2414,6 +2425,7 @@ fn prune_dom(
     }
 
     super::html_markdown::dedup_responsive_tables(doc, rescued_ids);
+    detach_nodes(doc, selectors);
 
     // Single-pass O(N) metrics for landmark-protected link-density pruning & root selection.
     let (mut metrics, _) = collect_doc_metrics(doc, None);
@@ -2918,6 +2930,67 @@ pub(super) fn css_priority(value: &str) -> (&str, bool) {
     (value, false)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanelStyle {
+    Ordinary,
+    Clipped,
+    Collapsed,
+}
+
+// Overflow clipping alone needs an explicit owner. A zero-height accordion
+// may also be associated with its only adjacent disclosure button.
+pub(super) fn panel_style(el: &Element) -> PanelStyle {
+    if !matches!(el.name(), "div" | "section" | "ul" | "ol" | "p" | "span") {
+        return PanelStyle::Ordinary;
+    }
+    let mut zero = [false; 2];
+    let mut clipped = false;
+    for class in el.classes() {
+        match class {
+            "grid-rows-[0fr]" => return PanelStyle::Collapsed,
+            "h-0" => zero[0] = true,
+            "max-h-0" => zero[1] = true,
+            "overflow-hidden" | "overflow-y-hidden" => clipped = true,
+            _ => {}
+        }
+    }
+    let style = el.attr("style").unwrap_or_default();
+    if zero_height(style, zero) {
+        return PanelStyle::Collapsed;
+    }
+    for (prop, value) in style.split(';').filter_map(|d| d.split_once(':')) {
+        if eq_any_ci(prop.trim(), &["overflow", "overflow-y"]) {
+            clipped = css_priority(value).0.eq_ignore_ascii_case("hidden");
+        }
+    }
+    if clipped {
+        PanelStyle::Clipped
+    } else {
+        PanelStyle::Ordinary
+    }
+}
+
+fn zero_height(style: &str, mut zero: [bool; 2]) -> bool {
+    let mut important = [false; 2];
+    for decl in style.split(';') {
+        let Some((prop, raw)) = decl.split_once(':') else {
+            continue;
+        };
+        let Some(i) = ["height", "max-height"]
+            .iter()
+            .position(|p| prop.trim().eq_ignore_ascii_case(p))
+        else {
+            continue;
+        };
+        let (value, priority) = css_priority(raw);
+        if priority || !important[i] {
+            important[i] = priority;
+            zero[i] = parse_css_zero(value)
+        }
+    }
+    zero[0] || zero[1]
+}
+
 fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
     let (mut overflow_hidden, mut zero_box, mut positioned, mut offscreen) =
         (false, false, false, false);
@@ -2962,8 +3035,8 @@ fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
         }
         overflow_hidden |= eq_any_ci(prop, &["overflow", "overflow-x", "overflow-y"])
             && val.eq_ignore_ascii_case("hidden");
-        zero_box |=
-            eq_any_ci(prop, &["width", "height", "max-width", "max-height"]) && parse_css_zero(val);
+        zero_box |= eq_any_ci(prop, &["width", "max-width"]) && parse_css_zero(val);
+
         positioned |=
             prop.eq_ignore_ascii_case("position") && eq_any_ci(val, &["absolute", "fixed"]);
         offscreen |= eq_any_ci(prop, &["left", "top"]) && is_offscreen_px(val);
@@ -2971,7 +3044,7 @@ fn style_visibility(style: &str, inherit_font: bool) -> ElementVisibility {
 
     if (overflow_hidden && zero_box) || (positioned && offscreen) {
         ElementVisibility::HardExcluded
-    } else if saw_structural {
+    } else if saw_structural || (overflow_hidden && zero_height(style, [false; 2])) {
         ElementVisibility::StructuralDisclosureHidden
     } else {
         ElementVisibility::Visible

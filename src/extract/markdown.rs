@@ -457,10 +457,17 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
             None
         };
 
-        for row in kept_rows.drain(..) {
+        for (index, row) in kept_rows.drain(..).enumerate() {
+            // Use compact empty GFM cells for a synthetic HTML header.
+            let blank_header =
+                preserve_rows && !full && index == 0 && keep_row0_for_sep && row.all_empty;
             let mut line = String::from("|");
             for (idx, cell) in row.cells.iter().enumerate() {
                 if keep_cols.as_ref().is_some_and(|mask| !mask[idx]) {
+                    continue;
+                }
+                if blank_header {
+                    line.push('|');
                     continue;
                 }
                 line.push(' ');
@@ -544,7 +551,7 @@ fn compact_rows(md: &str, preserve_rows: bool, full: bool) -> String {
 
         let deduped = dedup_adjacent_empty_alt_images(trimmed_end);
         let expect_separator = pending_table.len() == 1;
-        if let Some(table_row) = compact_table_row(&deduped, expect_separator) {
+        if let Some(table_row) = compact_table_row(&deduped, expect_separator, preserve_rows) {
             pending_table.push(table_row);
             continue;
         }
@@ -656,7 +663,11 @@ fn dedup_adjacent_empty_alt_images(line: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn compact_table_row(line: &str, expect_separator: bool) -> Option<CompactTableRow> {
+fn compact_table_row(
+    line: &str,
+    expect_separator: bool,
+    generated: bool,
+) -> Option<CompactTableRow> {
     let trimmed = line.trim();
     if !(trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2) {
         return None;
@@ -669,12 +680,16 @@ fn compact_table_row(line: &str, expect_separator: bool) -> Option<CompactTableR
         return None;
     }
 
-    let is_sep = raw_cells.iter().all(|c| is_separator_cell(c))
-        || (raw_cells
-            .iter()
-            .all(|c| c.trim().is_empty() || is_separator_cell(c))
-            && ((expect_separator && raw_cells.iter().any(|c| is_separator_cell(c)))
-                || raw_cells.iter().any(|c| is_multi_dash_separator_cell(c))));
+    let is_sep = if generated {
+        expect_separator && raw_cells.iter().all(|c| c.trim() == "---")
+    } else {
+        raw_cells.iter().all(|c| is_separator_cell(c))
+            || (raw_cells
+                .iter()
+                .all(|c| c.trim().is_empty() || is_separator_cell(c))
+                && ((expect_separator && raw_cells.iter().any(|c| is_separator_cell(c)))
+                    || raw_cells.iter().any(|c| is_multi_dash_separator_cell(c))))
+    };
     let all_empty = raw_cells.iter().all(|c| c.trim().is_empty());
     let cells = raw_cells
         .into_iter()

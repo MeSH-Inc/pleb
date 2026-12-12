@@ -34,6 +34,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 flate2 = "1.0"
 hayro-cmap = { version = "0.1", default-features = false }
 hayro-syntax = { version = "0.7", default-features = false, features = ["std", "unsafe"] }
+hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
 html5ever = "0.39"
 idna = "1"
 ring = "0.17"

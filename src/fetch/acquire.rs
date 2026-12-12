@@ -1256,9 +1256,7 @@ async fn try_fetch_markdown_mirror(
     client: &TransportClient,
     requested: &url::Url,
     final_url: &str,
-    link_header: Option<&str>,
-    html_body: &str,
-    parsed_html: &mut Option<ParsedHtml>,
+    advertised: Option<url::Url>,
     already_negotiated: bool,
     source_mode: SourceMode,
     respect_robots: bool,
@@ -1270,16 +1268,6 @@ async fn try_fetch_markdown_mirror(
 ) -> Result<Option<MarkdownMirror>, FetchError> {
     let mut final_url_parsed = url::Url::parse(final_url).unwrap_or_else(|_| requested.clone());
     final_url_parsed.set_fragment(None);
-
-    let advertised = link_header
-        .and_then(|h| parse_markdown_link_header(h, &final_url_parsed))
-        .or_else(|| {
-            let doc = parsed_html.get_or_insert_with(|| ParsedHtml::parse(html_body));
-            doc.markdown_advertisement(
-                &final_url_parsed,
-                !already_negotiated && source_mode == SourceMode::Auto,
-            )
-        });
 
     if let Some(mut mirror_url) = advertised {
         mirror_url.set_fragment(None);
@@ -1375,16 +1363,13 @@ pub(super) async fn acquire_page(
         || (source_mode == SourceMode::Auto && rule.is_some_and(|r| r.accept_markdown));
     let cache_eligible = !evidence_capture
         && page_cache_phase_a_eligible(ctx, parsed, render_mode, no_cache, capture_axtree)?;
+    let html_key = PageCacheKey::build(parsed, AcceptClass::Html).key_hex();
     let cache_key = cache_eligible.then(|| {
-        PageCacheKey::build(
-            parsed,
-            if effective_accept_markdown {
-                AcceptClass::MarkdownNegotiate
-            } else {
-                AcceptClass::Html
-            },
-        )
-        .key_hex()
+        if effective_accept_markdown {
+            PageCacheKey::build(parsed, AcceptClass::MarkdownNegotiate).key_hex()
+        } else {
+            html_key.clone()
+        }
     });
     let lookup = cache_key
         .as_ref()
@@ -1403,12 +1388,19 @@ pub(super) async fn acquire_page(
     // A learned browser preference must not preempt a fresh representation
     // for the effective Accept class. Explicit render rules still take priority.
     let fresh = matches!(&lookup, Some((crate::policy::PageCacheLookup::Fresh(entry), _, _)) if compatible(entry));
-    let cached = ctx.site_cache.get(&site_key).filter(|hint| {
+    let learned = ctx.site_cache.get(&site_key);
+    let preserve_browser = no_cache
+        && learned
+            .as_ref()
+            .is_some_and(|h| matches!(h.strategy.as_str(), "cef" | "cdp"));
+    let cached = learned.filter(|hint| {
         !fresh
             && hint.applies_to_source(
                 source_mode,
                 effective_accept_markdown,
+                no_cache,
                 lookup.as_ref().map(|(entry, _, _)| entry),
+                &html_key,
             )
     });
     let cef_available = !evidence_capture && !public_only && ctx.cef.is_available();
@@ -1510,7 +1502,7 @@ pub(super) async fn acquire_page(
         )
         .await
         {
-            Ok(cef_res) => return classify_cef_result(ctx, None, url_str, start, cef_res, false),
+            Ok(cef_res) => return classify_cef_result(ctx, url_str, start, cef_res, false),
             Err(err) => {
                 let timing_ms = start.elapsed().as_millis() as u64;
                 if matches!(err, FetchError::Timeout { .. }) {
@@ -2013,7 +2005,7 @@ pub(super) async fn acquire_page(
                         }
                         _ => None,
                     };
-                    if !evidence_capture && !static_probe {
+                    if !evidence_capture && !static_probe && !preserve_browser {
                         ctx.site_cache.record(
                             &site_key,
                             network_strategy,
@@ -2202,6 +2194,29 @@ pub(super) async fn acquire_page(
         &mut parsed_html,
     );
 
+    // Only an organic shell/block with a checked, absent alternate can
+    // suppress future discovery. A transport failure has no HTML evidence.
+    let required_for = if source_mode == SourceMode::Auto
+        && is_html
+        && plan.escalation == EscalationBackend::Cef
+        && matches!(
+            classification,
+            ResponseClassification::JavaScriptShell { .. } | ResponseClassification::Blocked { .. }
+        ) {
+        let base = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+        let advertised = link_header
+            .as_deref()
+            .and_then(|h| parse_markdown_link_header(h, &base))
+            .or_else(|| {
+                parsed_html
+                    .get_or_insert_with(|| ParsedHtml::parse(&body))
+                    .markdown_advertisement(&base, true)
+            });
+        advertised.is_none().then_some(html_key.as_str())
+    } else {
+        None
+    };
+
     let record_network_page = |body: Vec<u8>,
                                fresh_digest: Option<String>,
                                final_url: String,
@@ -2268,7 +2283,7 @@ pub(super) async fn acquire_page(
                 );
             }
         }
-        if !evidence_capture && !static_probe {
+        if !evidence_capture && !static_probe && !preserve_browser {
             ctx.site_cache.record(
                 &site_key,
                 network_strategy,
@@ -2319,18 +2334,31 @@ pub(super) async fn acquire_page(
                 );
             }
 
+            let mut fallback = None;
             if source_mode != SourceMode::Literal && status == 200 && is_html {
+                let already_negotiated = effective_accept_markdown
+                    || retried_406
+                    || is_markdown_content_type(content_type.as_deref());
+                let base = url::Url::parse(&final_url).unwrap_or_else(|_| parsed.clone());
+                let advertised = link_header
+                    .as_deref()
+                    .and_then(|h| parse_markdown_link_header(h, &base))
+                    .or_else(|| {
+                        parsed_html
+                            .get_or_insert_with(|| ParsedHtml::parse(&body))
+                            .markdown_advertisement(
+                                &base,
+                                !already_negotiated && source_mode == SourceMode::Auto,
+                            )
+                    });
+                let had_advertisement = advertised.is_some();
                 if let Some(mirror) = try_fetch_markdown_mirror(
                     ctx,
                     client,
                     parsed,
                     &final_url,
-                    link_header.as_deref(),
-                    &body,
-                    &mut parsed_html,
-                    effective_accept_markdown
-                        || retried_406
-                        || is_markdown_content_type(content_type.as_deref()),
+                    advertised,
+                    already_negotiated,
                     source_mode,
                     respect_robots,
                     max_bytes,
@@ -2435,6 +2463,14 @@ pub(super) async fn acquire_page(
                     }
                     return Ok(page);
                 }
+                // A transient miss on an advertised representation must not
+                // turn fallback HTML into a fresh negative discovery result.
+                if had_advertisement {
+                    fallback = Some(HttpCacheEvidence {
+                        markdown_discovery_checked: false,
+                        ..cache_evidence.clone()
+                    });
+                }
             }
 
             record_network_page(
@@ -2447,15 +2483,22 @@ pub(super) async fn acquire_page(
                 parsed_html,
                 None,
                 Vec::new(),
-                &cache_evidence,
+                fallback.as_ref().unwrap_or(&cache_evidence),
             )
         }
         ResponseClassification::JavaScriptShell { reason } => {
             let mut escalation_failure: Option<(&'static str, String)> = None;
             match plan.escalation {
                 EscalationBackend::Cef => {
-                    match try_cef_escalation(ctx, &site_key, start, &final_url, effective_selector)
-                        .await
+                    match try_cef_escalation(
+                        ctx,
+                        &site_key,
+                        start,
+                        &final_url,
+                        effective_selector,
+                        required_for,
+                    )
+                    .await
                     {
                         RendererEscalation::Completed(res) => return *res,
                         RendererEscalation::Unavailable(err) => return Err(err),
@@ -2568,8 +2611,15 @@ pub(super) async fn acquire_page(
             };
             match plan.escalation {
                 EscalationBackend::Cef => {
-                    match try_cef_escalation(ctx, &site_key, start, &final_url, effective_selector)
-                        .await
+                    match try_cef_escalation(
+                        ctx,
+                        &site_key,
+                        start,
+                        &final_url,
+                        effective_selector,
+                        required_for,
+                    )
+                    .await
                     {
                         RendererEscalation::Completed(res) => return *res,
                         RendererEscalation::Unavailable(err) => return Err(err),
@@ -2663,7 +2713,7 @@ async fn try_network_error_browser_escalation(
     let (backend, outcome) = match escalation {
         EscalationBackend::Cef => (
             "CEF",
-            try_cef_escalation(ctx, site_key, start, url, wait_for_selector).await,
+            try_cef_escalation(ctx, site_key, start, url, wait_for_selector, None).await,
         ),
         EscalationBackend::Cdp => {
             let cdp = cdp_renderer?;
@@ -2706,6 +2756,7 @@ async fn try_cef_escalation(
     start: Instant,
     url: &str,
     wait_for_selector: Option<&str>,
+    required_for: Option<&str>,
 ) -> RendererEscalation {
     match render_cef_checked(
         &ctx.cef,
@@ -2718,10 +2769,19 @@ async fn try_cef_escalation(
     .await
     {
         Ok(cef_res) => {
-            let record_key = wait_for_selector.is_none().then_some(site_key);
-            RendererEscalation::Completed(Box::new(classify_cef_result(
-                ctx, record_key, url, start, cef_res, true,
-            )))
+            let result = classify_cef_result(ctx, url, start, cef_res, true);
+            if wait_for_selector.is_none()
+                && result
+                    .as_ref()
+                    .is_ok_and(|page| page.content_outcome == ContentOutcome::Complete)
+            {
+                ctx.site_cache.record_cef(
+                    site_key,
+                    start.elapsed().as_millis() as u64,
+                    required_for,
+                );
+            }
+            RendererEscalation::Completed(Box::new(result))
         }
         Err(err @ FetchError::CefUnavailable(_)) => RendererEscalation::Unavailable(err),
         Err(err) => RendererEscalation::RenderFailed(err),
@@ -3138,7 +3198,6 @@ fn is_non_fallback_render_error(err: &FetchError) -> bool {
 
 fn classify_cef_result(
     ctx: &RuntimeContext,
-    site_key: Option<&str>,
     requested_url: &str,
     start: Instant,
     res: CefRenderResult,
@@ -3146,7 +3205,7 @@ fn classify_cef_result(
 ) -> std::result::Result<AcquiredPage, FetchError> {
     classify_rendered_result(
         ctx,
-        site_key,
+        None,
         requested_url,
         start,
         "cef",
@@ -3591,6 +3650,65 @@ mod evidence_tests {
             };
             assert!(!html_covers_markdown(&html, &md, 123));
         }
+    }
+
+    #[test]
+    fn learned_cef_yields_to_auto_discovery_on_literal_hits_and_cache_bypass() {
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        let state = crate::evidence::tests::StateDirectory::new();
+        let ctx = RuntimeContext::new(crate::context::RuntimeConfig {
+            state_dir: state.path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let url = url::Url::parse("https://example.org/plans").unwrap();
+        let site = SiteCache::key(&url);
+        ctx.site_cache.record(&site, "cef", 1);
+        let hint = ctx.site_cache.get(&site).unwrap();
+        let key = PageCacheKey::build(&url, AcceptClass::Html).key_hex();
+        let html =
+            br#"<link rel="alternate" type="text/markdown" href="/plans.md"><main>Plans</main>"#;
+        let now = now_unix_secs();
+        assert!(ctx
+            .page_cache
+            .store(
+                ctx.page_cache.current_generation(),
+                None,
+                &key,
+                &crate::policy::PageCacheStoreInput {
+                    request_url: url.to_string(),
+                    final_url: url.to_string(),
+                    extract_base_url: None,
+                    navigational_links: None,
+                    status_code: 200,
+                    content_type: Some("text/html".into()),
+                    strategy: "cronet".into(),
+                    content_outcome: ContentOutcome::Complete,
+                    body: html
+                },
+                &HttpCacheEvidence {
+                    anonymous_cache_request: true,
+                    cache_evidence_complete: true,
+                    cache_control: vec!["public, max-age=60".into()],
+                    ..Default::default()
+                },
+                now
+            )
+            .unwrap());
+        let hit = ctx.page_cache.lookup(&key, now);
+        assert!(matches!(hit, crate::policy::PageCacheLookup::Fresh(_)));
+        assert!(!hint.applies_to_source(SourceMode::Auto, false, false, Some(&hit), &key));
+        assert!(!hint.applies_to_source(SourceMode::Auto, false, true, None, &key));
+        assert!(hint.applies_to_source(SourceMode::Literal, false, false, Some(&hit), &key));
+        for lookup in [None, Some(&crate::policy::PageCacheLookup::Miss)] {
+            assert!(!hint.applies_to_source(SourceMode::Auto, false, false, lookup, &key));
+        }
+        ctx.site_cache.record_cef(&site, 1, Some(&key));
+        let required = ctx.site_cache.get(&site).unwrap();
+        assert!(required.applies_to_source(SourceMode::Auto, false, false, None, &key));
+        assert!(!required.applies_to_source(SourceMode::Auto, false, false, None, "other"));
+        assert!(!required.applies_to_source(SourceMode::Auto, false, true, None, &key));
+        assert!(!required.applies_to_source(SourceMode::Auto, false, false, Some(&hit), &key));
     }
 
     #[test]

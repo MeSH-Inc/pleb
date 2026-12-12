@@ -99,11 +99,20 @@ impl ReadOnlyPdf {
         if bytes.len() > 4096 {
             return None;
         }
-        let title = decode_pdf_text_string(bytes)
+        let title = expand_ligatures(decode_pdf_text_string(bytes))
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        (!title.is_empty() && !title.eq_ignore_ascii_case("untitled")).then_some(title)
+        let lower = title.to_ascii_lowercase();
+        let filename = lower.rsplit_once('.').is_some_and(|(stem, ext)| {
+            stem.ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | ']' | '_' | '-'))
+                && matches!(ext, "dvi" | "tex" | "ps" | "eps" | "pdf" | "doc" | "docx")
+        });
+        (!title.is_empty()
+            && lower != "untitled"
+            && !filename
+            && !lower.starts_with("microsoft word -"))
+        .then_some(title)
     }
 
     // Count each margin line once per inspected page. Keep only keys, not
@@ -424,6 +433,23 @@ fn extract_dest_page_id(obj: Option<Object<'_>>) -> Option<ObjectIdentifier> {
             .and_then(|arr| first_array_page_ref(&arr)),
         _ => None,
     }
+}
+
+// Restrict compatibility expansion to Latin presentation forms. Applying
+// NFKC to the entire run would also flatten mathematical superscripts.
+pub(super) fn expand_ligatures(text: String) -> String {
+    if !text.contains(|c| ('ﬀ'..='ﬆ').contains(&c)) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'ﬀ'..='ﬆ' => out
+                .push_str(["ff", "fi", "fl", "ffi", "ffl", "st", "st"][c as usize - 'ﬀ' as usize]),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Decode a PDF text string (UTF-16BE with BOM, UTF-8 with BOM, or PDFDocEncoding).
@@ -1543,7 +1569,7 @@ impl<'a> PageTextExtractor<'a> {
                 y,
                 font_size: eff_size,
                 is_bold,
-                text,
+                text: expand_ligatures(text),
             });
         }
 
@@ -1785,6 +1811,7 @@ fn attach_overbar(prior: &[Span], base: &mut Span, left: f32, right: f32, y: f32
 }
 
 struct TextLine {
+    x1: f32,
     column_starts: Vec<f32>,
     y: f32,
     font_size: f32,
@@ -1840,12 +1867,30 @@ fn bind_exponents(spans: &mut [Span]) {
             let power = &spans[end];
             let size = base.font_size;
             let gap = power.x0 - base.x1;
+            // TeX often switches fonts between the raised minus and digits.
+            let split_sign = matches!(power.text.as_str(), "-" | "−")
+                && spans.get(end + 1).is_some_and(|digits| {
+                    gap.abs() <= size * 0.08
+                        && (0.25..=0.65).contains(&((digits.y - base.y) / size))
+                        && (0.5..=0.85).contains(&(digits.font_size / size))
+                        && (digits.y - power.y).abs() <= size * 0.08
+                        && (digits.font_size - power.font_size).abs() <= size * 0.1
+                        && (digits.x0 - power.x1).abs() <= size * 0.08
+                        && !digits.text.is_empty()
+                        && digits.text.bytes().all(|b| b.is_ascii_digit())
+                });
             if (0.5..=0.85).contains(&(power.font_size / size))
                 && (0.2..=0.65).contains(&((power.y - base.y) / size))
                 && (-0.08..=0.17).contains(&(gap / size))
-                && mathematical_base(&line, &power.text)
+                && (mathematical_base(&line, &power.text)
+                    || (split_sign
+                        && mathematical_base(&line, &format!("-{}", spans[end + 1].text))))
             {
-                candidates.push(end);
+                candidates.push((end, split_sign));
+                if split_sign {
+                    line.push_str(&power.text);
+                    end += 1;
+                }
             } else if (power.y - spans[start].y).abs() > spans[start].font_size * 0.45
                 || power.x0 < base.x0
             {
@@ -1853,18 +1898,24 @@ fn bind_exponents(spans: &mut [Span]) {
             } else if gap > (power.font_size * 0.16).max(1.2) {
                 line.push(' ');
             }
-            line.push_str(&power.text);
+            line.push_str(&spans[end].text);
             end += 1;
         }
         if fence.step(&line) == FenceLine::Outside {
-            for &i in &candidates {
+            for &(i, split_sign) in &candidates {
                 let (prior, rest) = spans.split_at_mut(i);
                 let base = &mut prior[i - 1];
-                let power = &mut rest[0];
                 base.text.push('^');
-                base.text.push_str(&power.text);
-                base.x1 = power.x1;
-                power.text.clear();
+                for power in &mut rest[..=usize::from(split_sign)] {
+                    if let Some(digits) = power.text.strip_prefix('−') {
+                        base.text.push('-');
+                        base.text.push_str(digits);
+                    } else {
+                        base.text.push_str(&power.text);
+                    }
+                    base.x1 = power.x1;
+                    power.text.clear();
+                }
             }
         }
         start = end;
@@ -1905,7 +1956,7 @@ fn format_spans(
     let mut regions: Vec<Vec<Span>> = Vec::new();
     xy_cut_partition(spans, body_font_size, page_width, 0, &mut regions);
 
-    let mut blocks: Vec<String> = Vec::new();
+    let mut blocks = String::new();
     let mut title = None;
     let mut largest = 0.0;
     // A horizontal XY cut can fall between adjacent rows of a sparse table.
@@ -1966,13 +2017,36 @@ fn format_spans(
         }
     }
     for range in ranges {
+        let start = range.start;
+        let in_fence = fence.closing_fence().is_some();
         let formatted =
             format_region_lines(&lines[range], body_font_size, markdown, &mut fence, &words);
-        if !formatted.is_empty() {
-            blocks.push(formatted);
+        if formatted.is_empty() {
+            continue;
         }
+        if !blocks.is_empty() {
+            let prev = &lines[start - 1];
+            let next = &lines[start];
+            // A forward column cut resets the baseline upward. Only bridge
+            // prose runs on both sides, never a heading, table or fence.
+            if !in_fence
+                && next.y - prev.y > body_font_size * 4.0
+                && next.column_starts[0] - prev.column_starts[0] > page_width * 0.2
+                && filled_continuation(&lines, start, true)
+                && prev.text.len() >= 32
+                && next.text.len() >= 32
+                && blocks.ends_with('-')
+                && formatted.starts_with(char::is_lowercase)
+                && wrap_separator(prev, next, &words, true) == Some("")
+            {
+                blocks.pop();
+            } else {
+                blocks.push_str("\n\n");
+            }
+        }
+        blocks.push_str(&formatted);
     }
-    (blocks.join("\n\n"), title)
+    (blocks, title)
 }
 
 fn compute_median_font_size(spans: &[Span]) -> f32 {
@@ -2408,6 +2482,7 @@ fn group_region_into_lines(mut spans: Vec<Span>) -> Vec<TextLine> {
         let clean = text.trim().to_string();
         if !clean.is_empty() {
             lines.push(TextLine {
+                x1: prev_x1.unwrap_or_default(),
                 column_starts,
                 y,
                 font_size: max_fs.max(1.0),
@@ -2451,12 +2526,15 @@ fn wrap_separator(
     previous: &TextLine,
     next: &TextLine,
     words: &HashSet<String>,
+    column_cut: bool,
 ) -> Option<&'static str> {
     let prefix = previous.text.strip_suffix(['-', '\u{ad}'])?;
     if previous.column_starts.len() != 1
         || next.column_starts.len() != 1
-        || (previous.font_size - next.font_size).abs() > 0.6
-        || (previous.column_starts[0] - next.column_starts[0]).abs() > previous.font_size * 1.6
+        || (previous.font_size - next.font_size).abs()
+            > previous.font_size.max(next.font_size) * 0.11
+        || (!column_cut
+            && (previous.column_starts[0] - next.column_starts[0]).abs() > previous.font_size * 1.6)
     {
         return None;
     }
@@ -2483,6 +2561,9 @@ fn wrap_separator(
     {
         return Some("-");
     }
+    if left.eq_ignore_ascii_case("end-to") && right.eq_ignore_ascii_case("end") {
+        return Some("-");
+    }
     if !left.ends_with(char::is_alphabetic) || !right.starts_with(char::is_lowercase) {
         return None;
     }
@@ -2497,11 +2578,31 @@ fn wrap_separator(
         return Some("-");
     }
     let compound = format!("{left}-{right}").to_ascii_lowercase();
-    if (words.contains(left) && words.contains(right))
+    // An indefinite article is weak evidence for a standalone left stem.
+    let independent_stems = left != "an" && words.contains(left) && words.contains(right);
+    if matches!(
+        compound.as_str(),
+        "re-duce" | "re-duces" | "re-duced" | "re-ducing" | "mapre-duce"
+    ) {
+        return Some("");
+    }
+    if left.eq_ignore_ascii_case("non")
+        || independent_stems
         || words.contains(compound.as_str())
         || matches!(
             compound.as_str(),
-            "read-only"
+            "re-execution"
+                | "re-shard"
+                | "in-memory"
+                | "web-based"
+                | "on-demand"
+                | "per-request"
+                | "end-to"
+                | "low-latency"
+                | "high-throughput"
+                | "re-sign"
+                | "re-creation"
+                | "read-only"
                 | "write-only"
                 | "read-write"
                 | "two-phase"
@@ -2513,18 +2614,44 @@ fn wrap_separator(
                 | "well-known"
                 | "lock-free"
                 | "open-source"
+                | "key-value"
         )
     {
         return Some("-");
     }
     let joined = format!("{left}{right}");
-    if words.contains(&joined)
+    // English hyphenation patterns corroborate the *exact* break. Pattern
+    // matches alone are insufficient (e.g. custom-word), so require a short
+    // syllable, a bound suffix or an inflected closed compound as well.
+    let lower = joined.to_ascii_lowercase();
+    let boundary = lower.len() <= 64
+        && lower.bytes().all(|b| b.is_ascii_lowercase())
+        && hypher::hyphenate(&lower, hypher::Lang::English)
+            .scan(0, |offset, part| {
+                *offset += part.len();
+                Some(*offset)
+            })
+            .any(|offset| offset == left.len());
+    let suffix = right.strip_suffix('s').unwrap_or(right);
+    let derived = right.starts_with("aliz")
+        || right.starts_with("alis")
         || matches!(
-            joined
-                .strip_suffix('s')
-                .unwrap_or(&joined)
-                .to_ascii_lowercase()
-                .as_str(),
+            suffix,
+            "ture" | "cation" | "ization" | "isation" | "ted" | "ting" | "sion"
+        );
+    let syllabic = boundary
+        && (derived
+            || (left.starts_with(char::is_lowercase)
+                && (left.len() <= 2
+                    || (left.len() == 3 && !left.ends_with(['w', 'y']))
+                    || (left.len() == 4
+                        && right.ends_with('s')
+                        && suffix.len() >= 4
+                        && !words.contains(suffix)))));
+    if words.contains(&joined)
+        || syllabic
+        || matches!(
+            lower.strip_suffix('s').unwrap_or(&lower),
             "therefore"
                 | "terabyte"
                 | "gigabyte"
@@ -2578,6 +2705,46 @@ fn wrap_separator(
     }
 }
 
+// Crossing a layout break needs independent evidence on both sides.
+// Compare measured line edges, not character counts (proportional fonts).
+fn filled_continuation(lines: &[TextLine], i: usize, column: bool) -> bool {
+    if i < 2 || i + 1 >= lines.len() {
+        return false;
+    }
+    let [before, left, right, after] = &lines[i - 2..=i + 1] else {
+        return false;
+    };
+    let size = left.font_size;
+    let aligned =
+        |a: &TextLine, b: &TextLine| (a.column_starts[0] - b.column_starts[0]).abs() <= size * 0.45;
+    let width = |line: &TextLine| line.x1 - line.column_starts[0];
+    let leading = |a: &TextLine, b: &TextLine| a.y - b.y;
+    // A bullet at the foot of a column starts at the list margin. Its
+    // continuation aligns with the indented body, not with the marker.
+    let hanging = column
+        && left.text.starts_with("• ")
+        && i >= 3
+        && (0.5..=2.).contains(&((before.column_starts[0] - left.column_starts[0]) / size))
+        && aligned(&lines[i - 3], before)
+        && (lines[i - 3].x1 - left.x1).abs() < size * 1.5
+        && (width(&lines[i - 3]) - width(right)).abs() < size * 1.5
+        && aligned(right, after)
+        && (0.8..=1.6).contains(&(leading(right, after) / size));
+    [before, left, right, after].iter().all(|l| {
+        l.column_starts.len() == 1 && (l.font_size - size).abs() < size * 0.11 && !l.is_bold
+    }) && (hanging
+        || (aligned(before, left)
+            && aligned(right, after)
+            && width(left) > size * 15.
+            && (width(before) - width(left)).abs() < size * 1.5
+            && (width(right) - width(left)).abs() < size * 1.5
+            && (leading(before, left) - leading(right, after)).abs() < size * 0.25
+            && (0.8..=2.).contains(&(leading(before, left) / size))
+            && (column
+                || (aligned(left, right)
+                    && (leading(left, right) - leading(before, left)).abs() < size * 0.25))))
+}
+
 fn format_region_lines(
     lines: &[TextLine],
     body_size: f32,
@@ -2606,10 +2773,19 @@ fn format_region_lines(
         if let Some(py) = prev_y {
             let dy = (py - line.y).abs();
             let para_gap = (prev_fs.max(line.font_size) * 1.45).max(14.0);
-            if heading_level.is_some() || prev_was_heading || dy > para_gap {
+            if prose
+                && !prev_was_heading
+                && heading_level.is_none()
+                && dy > para_gap
+                && dy <= prev_fs * 2.0
+                && filled_continuation(lines, idx, false)
+                && wrap_separator(&lines[idx - 1], line, words, false) == Some("")
+            {
+                out.pop();
+            } else if heading_level.is_some() || prev_was_heading || dy > para_gap {
                 out.push_str("\n\n");
             } else if prose {
-                if let Some(separator) = wrap_separator(&lines[idx - 1], line, words) {
+                if let Some(separator) = wrap_separator(&lines[idx - 1], line, words, false) {
                     out.pop();
                     out.push_str(separator);
                 } else {
@@ -2811,6 +2987,9 @@ mod tests {
     fn numeric_superscripts_require_adjacent_raised_smaller_digits() {
         for (base, size, rise, gap, power, expected) in [
             ("10", 7, 4, 0, "10", "10^10"),
+            ("10", 7, 4, 0, "-9", "10^-9"),
+            ("10", 7, 4, 0, "-) Tj (6", "10^-6"),
+            ("10", 7, 0, 0, "-6", "10-6"),
             ("2", 7, 5, 0, "32", "2^32"),
             ("word", 7, 4, 0, "1", "word1"),
             ("sentence.", 7, 4, 0, "1", "sentence.1"),
@@ -2839,18 +3018,60 @@ mod tests {
             "Page 3",
             "Version 2",
         ] {
-            for power in ["1", "3"] {
+            for power in ["1", "3", "-6"] {
                 let stream =
-                    format!("BT /F1 10 Tf 60 700 Td ({base}) Tj /F1 7 Tf 4 Ts ({power}) Tj ET");
+                    format!("BT /F1 10 Tf 60 700 Td ({base}) Tj /F1 7 Tf 4 Ts ({power}) Tj 0 Ts /F1 10 Tf ( remains literal) Tj ET");
                 let text = paper(&stream, None).extract_page(0, true).unwrap().0;
-                assert_eq!(text, format!("{}{power}", base.replace(") Tj (", "")));
+                assert_eq!(
+                    text,
+                    format!("{}{power} remains literal", base.replace(") Tj (", ""))
+                );
             }
         }
         let stream = "BT /F1 10 Tf 60 700 Td (`) Tj (``) Tj 0 -12 Td (10) Tj /F1 7 Tf 4 Ts (2) Tj 0 Ts /F1 10 Tf 0 -12 Td (```) Tj ET";
+        let negative = stream.replace("(2) Tj", "(-) Tj (6) Tj");
+        assert!(paper(&negative, None)
+            .extract_page(0, true)
+            .unwrap()
+            .0
+            .contains("10-6"));
         let text = paper(stream, None).extract_page(0, true).unwrap().0;
         assert!(
             text.starts_with("```\n102\n") && text.ends_with("```"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn english_wrap_patterns_require_prose_and_respect_compounds() {
+        let lines="an example with other words. work-\nloads an-\nother un-\nlike Person-\nalized al-\nlows pa-\nrameters infrastruc-\nture communi-\ncation uncommit-\nted con-\nfigurations con-\ntains key-\nvalue re-\nsign re-\ncreation Client-\nserver\n```\nwork-\nloads\n```";
+        let stream = format!(
+            "BT /F1 10 Tf 60 700 Td ({}) Tj ET\n",
+            lines.replace('\n', ") Tj 0 -12 Td (")
+        );
+        let text = paper(&stream, None).extract_page(0, true).unwrap().0;
+        assert_eq!(text,"an example with other words. workloads another unlike Personalized allows parameters infrastructure communication uncommitted configurations contains key-value re-sign re-creation Client-server\n```\nwork-\nloads\n```");
+        let stream = "BT /F1 10 Tf 60 700 Td (The measured la-) Tj 0 -18 Td (tency was low.) Tj ET";
+        assert_eq!(
+            paper(stream, None).extract_page(0, true).unwrap().0,
+            "The measured la-\n\ntency was low."
+        );
+    }
+
+    #[test]
+    fn presentation_forms_expand_before_layout_and_superscript_binding() {
+        let content="BT /F1 10 Tf 60 700 Td (oAers diAerent eDcient Ble C E F G) Tj 0 -12 Td (10) Tj /F1 7 Tf 4 Ts (H) Tj (9) Tj ET\nBT /F1 10 Tf 60 650 Td (10) Tj /F1 8 Tf 2 Ts [-200 (-) -200 (9)] TJ 0 Ts /F1 10 Tf ( = 1) Tj ET\nBT /F1 10 Tf 60 638 Td (10) Tj /F1 8 Tf 2 Ts [-200 (H) -200 (9)] TJ 0 Ts /F1 10 Tf ( = 1) Tj ET\n";
+        let objects=[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}endstream",content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /uniFB00 /uniFB01 /uniFB02 /uniFB03 /uniFB04 /uniFB05 /uniFB06 /minus] >> >>".into()
+        ];
+        let pdf = ReadOnlyPdf::from_bytes(assemble_pdf(&objects, None)).unwrap();
+        assert_eq!(
+            pdf.extract_page(0, true).unwrap().0,
+            "offers different efficient file fl ffl st st\n10^-9\n\n10 - 9 = 1\n10 − 9 = 1"
         );
     }
 
@@ -2866,6 +3087,7 @@ mod tests {
                 "A custom-\nword here\n```\ncustomword\n```",
                 "custom-word here",
             ),
+            ("in-\nmemory web-\nbased on-\ndemand per-\nrequest real-\ntime end-\nto-end end-to-\nend low-\nlatency high-\nthroughput re-\nduce","in-memory web-based on-demand per-request real-time end-to-end end-to-end low-latency high-throughput reduce"),
             ("Resign and re-\nsign here", "re-sign"),
             ("Recreation and re-\ncreation here", "re-creation"),
             ("Subtract 123 -\n4 here", "123 - 4"),
@@ -3034,6 +3256,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn independent_columns_and_paragraphs_preserve_hard_breaks() {
+        let mut spans = Vec::new();
+        for row in 0..8 {
+            for (x0, text, width) in [
+                if row == 7 {
+                    (60., "The final sentence ends in control on-", 165.)
+                } else {
+                    (
+                        60.,
+                        "This is a full line of text about the first subject.",
+                        220.,
+                    )
+                },
+                if row == 0 {
+                    (340., "demand is increasing in a separate market.", 210.)
+                } else {
+                    (340., "Another paragraph about the second topic.", 210.)
+                },
+            ] {
+                spans.push(Span {
+                    x0,
+                    x1: x0 + width,
+                    y: 700. - row as f32 * 14.,
+                    font_size: 10.,
+                    is_bold: false,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        let (text, _) = format_spans(spans, 612., false, true);
+        assert!(
+            text.contains("control on-\n\ndemand is increasing"),
+            "{text}"
+        );
+        let stream="BT /F1 10 Tf 60 700 Td (This paragraph finishes in control on-) Tj 0 -18 Td (demand is increasing elsewhere.) Tj ET";
+        assert!(paper(stream, None)
+            .extract_page(0, true)
+            .unwrap()
+            .0
+            .contains("on-\n\ndemand"));
+    }
     #[test]
     fn e2_continuous_columns() {
         let mut stream = String::new();
@@ -3303,6 +3567,23 @@ mod tests {
         for (info, expected) in [
             (None, "Title on Page Second Line"),
             (Some("()"), "Title on Page Second Line"),
+            (Some("(How to create a .PDF)"), "How to create a .PDF"),
+            (Some("(paper.dvi)"), "Title on Page Second Line"),
+            (Some("(report.TEX)"), "Title on Page Second Line"),
+            (Some("(report.ps)"), "Title on Page Second Line"),
+            (Some("(report.eps)"), "Title on Page Second Line"),
+            (Some("(report.pdf)"), "Title on Page Second Line"),
+            (Some("(report.doc)"), "Title on Page Second Line"),
+            (Some("(report.docx)"), "Title on Page Second Line"),
+            (
+                Some("(Microsoft Word - draft)"),
+                "Title on Page Second Line",
+            ),
+            (Some("(Node.js Guide)"), "Node.js Guide"),
+            (
+                Some("(SQLite 3.22.0 Release Notes)"),
+                "SQLite 3.22.0 Release Notes",
+            ),
             (Some("<FEFF00430061006600E9>"), "Café"),
         ] {
             let pdf = paper(content, info);

@@ -494,7 +494,7 @@ fn sanitize_outline_title(raw: &str) -> String {
     let mut out = String::new();
     let mut char_count = 0usize;
     let mut last_space = false;
-    for ch in raw.chars() {
+    for ch in super::pdf_engine::expand_ligatures(raw.to_owned()).chars() {
         if char_count >= 120 {
             out.push('…');
             break;
@@ -702,6 +702,13 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
 mod tests {
     use super::*;
 
+    #[test]
+    fn outline_ligatures_count_toward_limit() {
+        assert_eq!(
+            sanitize_outline_title(&"ﬃ".repeat(41)),
+            format!("{}…", "ffi".repeat(40))
+        );
+    }
     #[test]
     fn demote_pdf_page_headings_shifts_headings_under_page_h2_and_skips_fences() {
         let input = "# Title\n\n## Intro\n\n```md\n# Inside fence\n```\n\n##### Deep\n";

@@ -1,0 +1,7 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://example.org/pricing","content_type":"text/html","expected_markdown_alternate":"https://example.org/pricing.md","variants":[{"name":"clean","expected_ui_gates":[{"kind":"disclosure","presence":"in_dom","in_dom_labels":["Expand rates"]}],"expected_substrings":["## Basic","Storage included"],"forbidden_substrings":["### Basic"]},{"name":"disclosures","reveal":"disclosures","expected_ui_gate_count":0,"expected_substrings":["Additional storage costs five credits per month."],"forbidden_substrings":["### Basic"]},{"name":"all","reveal":"all","expected_ui_gate_count":0,"expected_substrings":["Additional storage costs five credits per month."],"forbidden_substrings":["### Basic"]}]} -->
+<link rel="alternate" type="text/markdown" href="/pricing.md">
+<main><h1>Plans</h1>
+<div class="hidden lg:grid"><div><h2>Basic</h2><p>Storage included</p></div><div><h2>Plus</h2><p>Extra capacity</p></div></div>
+<div class="lg:hidden"><h3>Basic</h3><div>Storage included</div></div>
+<div><div class="overflow-hidden" style="height:0px"><p>Additional storage costs five credits per month.</p></div>
+<div><button aria-expanded="false">Expand rates</button></div></div></main>
