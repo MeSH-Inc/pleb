@@ -12,9 +12,9 @@ Previously, invalid inputs, timeouts, digest mismatches, and unavailable rendere
 | :---: | :--- | :---: |
 | `0` | Success | `0` |
 | `1` | Generic / uncategorized runtime error | `1` |
-| `2` | Bot challenge, WAF block, login/cookie wall, or rate limit (`block_reason` included) | `2` |
+| `2` | Bot challenge, WAF block, login/cookie wall, rate limit (`block_reason` included), or `robots.txt` disallowed | `2` |
 | `3` | Upstream HTTP `4xx`/`5xx` error | `3` |
-| `4` | Disallowed by `robots.txt` | `4` |
+| `4` | Partial batch failure (some URLs succeeded and some failed) | `4` |
 | `5` | Unsupported or encrypted content type | `5` |
 | `6` | **Invalid input**: invalid CLI flag/argument, malformed URL, invalid `cite:` handle | `1` |
 | `7` | **Retryable transport/timeout**: request timeout or transient transport failure | `1` |

@@ -5,7 +5,7 @@
 ## Install and Harness Setup
 
 ```bash
-# Homebrew — prebuilt Chromium 154 Cronet binary on macOS arm64 & Linux x86_64 (no Rust required)
+# Homebrew — prebuilt Chromium 154 Cronet binary on macOS arm64, Linux x86_64 & Linux aarch64 (no Rust required)
 brew install MeSH-Inc/tap/pleb
 # Optional CEF renderer on Apple Silicon with Homebrew
 bash "$(brew --prefix pleb)/share/pleb/scripts/install-cef-mac.sh"

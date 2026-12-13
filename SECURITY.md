@@ -8,7 +8,7 @@
 
 | Version | Supported for Security Fixes |
 | :--- | :---: |
-| `1.x` (once released, latest minor) | Yes |
+| `1.x` (and `1.0.0-rc.*` release candidates) | Yes |
 | Latest `0.x` (pre-1.0 stabilization) | Yes |
 | Older `0.x` releases | No (upgrade to latest) |
 

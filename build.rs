@@ -79,7 +79,7 @@ fn ensure_cronet_lib(manifest_dir: &str, rel_path: &str, script: &str) {
         "Building with --features cronet requires prebuilt Cronet at {}. \
          Prebuilt Cronet libraries are not bundled in crates.io tarballs. \
          Install without --features cronet (`cargo install pleb`) for the default \
-         reqwest/rustls transport, or clone https://github.com/MeSH-Inc/pleb \
+         http1/rustls transport, or clone https://github.com/MeSH-Inc/pleb \
          and run `{script}` before building with `--features cronet`.",
         lib_path.display()
     );

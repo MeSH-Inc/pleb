@@ -2,7 +2,7 @@
 
 This document defines the **`1.0.0` compatibility contract**, SemVer policy, platform support tiers, and deprecation rules for `pleb` (Memory Sync Hub LLC).
 
-> **Pre-1.0 status note:** `pleb` is currently in its `0.x → 1.0.0` stabilization program (see `docs/29-v1-foundation.md`). Items explicitly marked *(lands before `1.0.0-rc.1`)* are committed target contracts being frozen ahead of the first release candidate.
+> **Release candidate status:** `pleb` is currently in its `1.0.0` release-candidate stabilization soak (see `docs/29-v1-foundation.md` and `docs/33-v1-qualification-report.md`). All `1.0.0` contracts below are frozen.
 
 ---
 
@@ -48,9 +48,9 @@ Across every `1.x` release, the following invariants are permanent:
 
 ---
 
-## 3. Target Contracts Finalized Before `1.0.0-rc.1`
+## 3. Contracts Frozen for `1.0.0`
 
-The following contract adjustments land during Phase 1–3 before freezing `1.0.0-rc.1`:
+The following contract adjustments landed ahead of the `1.0.0` release candidates:
 
 - **Split Exit Codes *(S04)*:** `0` success · `1` general/internal runtime error · `2` blocked / active challenge / `robots.txt` disallowed · `3` HTTP 4xx/5xx error · `4` partial batch success · `5` unsupported content/binary/encrypted PDF · `6` invalid CLI usage/input/arguments · `7` timeout / retryable transport error · `8` integrity/digest mismatch, response size limit exceeded, or required renderer (`cef`/`cdp`) unavailable · `130` interrupted (SIGINT).
 - **Streaming JSONL Guarantee *(S04)*:** Default-budget `pleb fetch --jsonl` always emits **one JSONL record per accepted input** (bounding content under the 32 KiB default budget and emitting compact `{"index":N,"omitted":true,"ok":...,"url":...}` records for overflow items rather than suppressing records).
@@ -86,4 +86,4 @@ The following contract adjustments land during Phase 1–3 before freezing `1.0.
   - Disposable caches (`page-cache/`, `site-cache.json`) safely invalidate on schema mismatch.
   - Running `daemon.sock` processes restart automatically on next invocation via compile-time `PLEB_BUILD_ID` mismatch.
   - Optional local CEF renderers report protocol/sandbox status via `pleb status --json` and rebuild cleanly via `install-cef-*.sh --force` when needed.
-  - Breaking pre-1.0 contract adjustments (split exit codes `6`/`7`/`8` and `"reqwest"` → `"http1"` strategy rename) will be explicitly enumerated in the `0.x → 1.0` migration guide published with `v1.0.0-rc.1`.
+  - Breaking pre-1.0 contract adjustments (split exit codes `6`/`7`/`8` and `"reqwest"` → `"http1"` strategy rename) are explicitly enumerated in the `0.x → 1.0` migration guide ([docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md)).

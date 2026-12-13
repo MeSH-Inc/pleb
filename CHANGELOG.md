@@ -4,6 +4,18 @@ All notable changes to `pleb` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as specified in [STABILITY.md](STABILITY.md).
 
+## [1.0.0-rc.2] — 2026-12-12
+
+Second `1.0.0` release candidate and first `1.0.0` pre-release published to both `crates.io` and GitHub Releases. Incorporates all post-`rc.1` qualification and documentation fixes so the GitHub tag, Tier-1 archives, and `crates.io` tarball match byte-for-byte.
+
+### Fixed
+
+- **Linux `aarch64` build hygiene**: Eliminated the `unused_mut` warning in the Linux `aarch64` PDF `seccomp-BPF` filter (`src/extract/pdf.rs`) and ensured `.buildkite/scripts/ci-verify.sh` unsets `PLEB_RELEASE_RPATH` inside container test runs so `cargo test` resolves checkout `libcronet.so`.
+- **Release packaging & notarization tooling**: Added `scripts/notarize-macos.sh`, verified Apple Developer ID notarization tickets via `xcrun notarytool` in `scripts/test-release.sh` (`--require-notarized`), and added `diffutils` + a Python fallback for `cmp` in AlmaLinux 9 container release smoke tests.
+- **Documentation & package hygiene**: Corrected exit code `2` (`robots.txt` disallowed) vs. `4` (partial batch failure) in `CHANGELOG.md` and `docs/32-migration-0x-to-1.0.md`, updated `STABILITY.md`, `SECURITY.md`, `README.md`, and `build.rs` (`http1/rustls`), scrubbed local `file://` links from `docs/18-security-boundaries-citation-integrity-and-retrieval-scaling.md`, ignored local `docs/devlog.html`, and enabled GitHub Private Vulnerability Reporting on `MeSH-Inc/pleb`.
+
+---
+
 ## [1.0.0-rc.1] — 2026-12-12
 
 First `1.0.0` release candidate. See [docs/32-migration-0x-to-1.0.md](docs/32-migration-0x-to-1.0.md) for a complete upgrade walkthrough from `0.x` and [docs/33-v1-qualification-report.md](docs/33-v1-qualification-report.md) for qualification evidence.
@@ -11,7 +23,7 @@ First `1.0.0` release candidate. See [docs/32-migration-0x-to-1.0.md](docs/32-mi
 ### Breaking Changes
 
 - **Binary-only `1.0` SemVer boundary (`S01`)**: `pleb`'s `[lib]` target modules are marked `#[doc(hidden)]` and excluded from SemVer guarantees; stability covers the `pleb` CLI binary, exit codes, Draft 2020-12 `pleb schema` contracts, `pleb mcp` JSON-RPC tools, `cite:` URI grammar, and durable `<state_dir>` formats.
-- **Split CLI exit codes (`S04`)**: Non-`200` / error exit codes now distinguish invalid inputs (`6`: invalid URL, CLI argument, or citation), retryable network/timeout errors (`7`), and integrity/limit/unavailable-renderer errors (`8`: digest mismatch, response too large, evidence tamper/unsupported schema, CEF/CDP unavailable) from generic runtime errors (`1`), challenges/blocks (`2`), HTTP status errors (`3`), `robots.txt` denials (`4`), and unsupported content types (`5`).
+- **Split CLI exit codes (`S04`)**: Non-`200` / error exit codes now distinguish invalid inputs (`6`: invalid URL, CLI argument, or citation), retryable network/timeout errors (`7`), and integrity/limit/unavailable-renderer errors (`8`: digest mismatch, response too large, evidence tamper/unsupported schema, CEF/CDP unavailable) from generic runtime errors (`1`), challenges/blocks/`robots.txt` denials (`2`), HTTP status errors (`3`), partial batch failures (`4`), and unsupported content types (`5`).
 - **Completed `"reqwest"` → `"http1"` strategy rename (`S09`)**: Built-in fallback transport strategies, status output, and documentation now report `"http1"` instead of `"reqwest"` (legacy `"reqwest"` entries in `site-cache.json` normalize seamlessly on read).
 - **Strict RFC 9309 `robots.txt` failure handling (`S10`)**: HTTP `429`, `5xx`, network errors, timeouts, and oversized `robots.txt` responses now fail closed (disallowed) without poisoning the 1-hour cache; `4xx` (other than `429`) continues to allow per RFC 9309. `pleb map --public-only` now rejects private/local seeds before sitemap discovery.
 - **Refusal of credentialed proxy URLs in CEF (`S06`)**: Passing a proxy containing `user:pass@` credentials to `--render cef` now fails closed before launching `pleb-renderer` so proxy secrets never appear on process `argv`.

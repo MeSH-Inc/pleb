@@ -132,7 +132,7 @@ Milestone 18 addresses the high- and medium-severity security, durability, evide
 - Update `src/evidence/search.rs` to use the exact `(byte_start, byte_end)` spans for BM25 matching and `snippet_citation` dense-window selection, verifying byte-exact replay through `CitationHandle::resolve_range`.
 
 #### E. Documentation Parity Fix (`README-FULL.md`)
-- Update [README-FULL.md:343](file:///Users/fluffypro/apps/pleb/README-FULL.md#L343) so it agrees with [README-FULL.md:704](file:///Users/fluffypro/apps/pleb/README-FULL.md#L704) and `src/fetch/mod.rs:1668` (`--raw` skips both raw-source rewrites/negotiation **and** host rewrites).
+- Update [README-FULL.md:343](../README-FULL.md#L343) so it agrees with [README-FULL.md:704](../README-FULL.md#L704) and `src/fetch/mod.rs:1668` (`--raw` skips both raw-source rewrites/negotiation **and** host rewrites).
 
 ---
 

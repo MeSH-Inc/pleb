@@ -25,6 +25,7 @@ Frameworks/
 *.tar.bz2
 
 # Local reference checkouts & CI artifact staging
+/docs/devlog.html
 /research/
 /dist/
 /fuzz/corpus/
