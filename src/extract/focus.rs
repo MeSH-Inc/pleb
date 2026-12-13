@@ -1389,6 +1389,13 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
     let capacity = budget.checked_sub(closing.len())?;
     let exact = query.trim().to_lowercase();
     let phrase = priority_phrase(query);
+    let atomic_terms: Vec<&str> = phrase
+        .as_deref()
+        .filter(|p| p.contains(' '))
+        .into_iter()
+        .flat_map(|p| p.split_whitespace())
+        .filter(|word| atomic_identifier(word))
+        .collect();
     let exact_hit = |line: &str| {
         if let Some(p) = &phrase {
             return literal_span(line, p).is_some();
@@ -1397,7 +1404,13 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         for_each_term_span(line, |_, _, term| hit |= term == exact);
         hit
     };
+    let atomic_hit = |line: &str| {
+        atomic_terms
+            .iter()
+            .any(|term| literal_span(line, term).is_some())
+    };
     let mut prefer_exact = false;
+    let mut prefer_atomic = false;
     let mut prefer_declaration = false;
     let mut line_count = 0;
     for line in lines.clone() {
@@ -1406,9 +1419,20 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
             return None;
         }
         let declaration = is_declaration(line);
-        if (!prefer_exact || (declaration && !prefer_declaration)) && exact_hit(line) {
-            prefer_exact = true;
-            prefer_declaration |= declaration;
+        if exact_hit(line) {
+            if !prefer_exact {
+                prefer_exact = true;
+                prefer_declaration = declaration;
+            } else {
+                prefer_declaration |= declaration;
+            }
+        } else if !prefer_exact && atomic_hit(line) {
+            if !prefer_atomic {
+                prefer_atomic = true;
+                prefer_declaration = declaration;
+            } else {
+                prefer_declaration |= declaration;
+            }
         }
     }
     if (!prefer_exact && phrase.as_deref().is_some_and(atomic_identifier))
@@ -1432,6 +1456,8 @@ fn focus_code(body: &str, query: &str, terms: &[String], budget: usize) -> Optio
         };
         let hit = if prefer_exact {
             exact_hit(line)
+        } else if prefer_atomic {
+            atomic_hit(line)
         } else {
             first_hit(line, &index).is_some()
         };
@@ -1822,7 +1848,7 @@ fn matching_excerpt(
                 let left = block.ceil_char_boundary(hit.saturating_sub(before).max(line_start));
                 let right = hit_end + floor_char_boundary(tail, extra - (hit - left));
                 let excerpt = format!("{opening}{}\n{cue}{delimiter}", &block[left..right]);
-                if first_hit(&excerpt[opening.len()..], &index).is_some()
+                if excerpt_hit(&excerpt[opening.len()..], phrase, &index).is_some()
                     && open_fence_at(&excerpt, excerpt.len()).is_none()
                 {
                     return excerpt;
@@ -1869,7 +1895,7 @@ fn matching_excerpt(
                 }
             }
         }
-        if first_hit(&excerpt, &index).is_some() {
+        if excerpt_hit(&excerpt, phrase, &index).is_some() {
             if mark && excerpt.len() + 6 <= budget {
                 let excerpt = if end < block.len() {
                     excerpt.strip_suffix("\n-").unwrap_or(&excerpt).trim_end()
@@ -3832,5 +3858,52 @@ fn cue_counts_filtered_headings_and_collapsed_labels_show_parents() {
     assert!(
         labels.contains("One > Options") && labels.contains("Two > Options"),
         "{labels}"
+    );
+}
+
+#[test]
+fn multi_identifier_focus_preserves_code_windows_and_excerpt_context() {
+    let filler = "// filler comment line for padding beyond focus budget\n".repeat(25);
+    let source = format!(
+        "# stretch.h\n\n```c\n{filler}void presetDefault(int nChannels) {{\n    configure(nChannels, 5760);\n}}\nvoid presetCheaper(int nChannels) {{\n    configure(nChannels, 4800);\n}}\n{filler}```\n"
+    );
+    let (focused, truncated) = focus_document(&source, "presetDefault presetCheaper", 1600, true);
+    assert!(
+        truncated
+            && focused.contains("void presetDefault(int nChannels)")
+            && focused.contains("configure(nChannels, 5760);")
+            && focused.contains("void presetCheaper(int nChannels)")
+            && focused.contains("configure(nChannels, 4800);")
+            && open_fence_at(&focused, focused.len()).is_none(),
+        "{focused}"
+    );
+
+    // Tight budget falling back to matching_excerpt keeps full matching line, not just bare identifier.
+    let (tight, _) = focus_document(&source, "presetDefault presetCheaper", 95, true);
+    assert!(
+        tight.len() <= 95
+            && tight.contains("void presetDefault(")
+            && open_fence_at(&tight, tight.len()).is_none(),
+        "{tight}"
+    );
+
+    // Prose multi-identifier excerpt preserves leading context rather than chopping at the hit.
+    let prose = format!(
+        "## API\n\n{} Call presetDefault(2) before presetCheaper(2) for low latency. {}",
+        "Background prose sentence. ".repeat(15),
+        "Trailing prose sentence. ".repeat(15)
+    );
+    let (prose_excerpt, _) = focus_document(&prose, "presetDefault presetCheaper", 160, true);
+    assert!(
+        prose_excerpt.len() <= 160
+            && prose_excerpt.contains("Call presetDefault(2) before presetCheaper(2)"),
+        "{prose_excerpt}"
+    );
+
+    // Inverse false-positive check: substring-embedded identifiers must not match.
+    let embedded = format!("# noise.h\n\n```c\n{filler}int other_presetDefault_suffix = 1;\n```\n");
+    assert!(
+        focused_projection(&embedded, "presetDefault presetCheaper", 900, true).is_none(),
+        "compound identifier must not match bounded multi-identifier query"
     );
 }

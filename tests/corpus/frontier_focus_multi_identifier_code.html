@@ -1,0 +1,73 @@
+<!-- pleb-fixture: {"tier":"ratchet","url":"https://docs.example.com/headers/stretch","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"stretch.h","variants":[{"name":"focus_multi_camel","format":"markdown","scope":"clean","focus":"presetDefault presetCheaper","max_bytes":1800,"require_balanced_fences":true,"expected_substrings":["void presetDefault(int nChannels","sampleRate * 0.12","void presetCheaper(int nChannels","sampleRate * 0.10"],"forbidden_substrings":["void trailingNoiseHelper("],"minimum_output_bytes":300,"maximum_output_bytes":1800},{"name":"focus_mixed_identifier_and_word","format":"markdown","scope":"clean","focus":"presetDefault latency","max_bytes":1800,"require_balanced_fences":true,"expected_substrings":["void presetDefault(int nChannels","sampleRate * 0.12"],"forbidden_substrings":["void trailingNoiseHelper("],"minimum_output_bytes":250,"maximum_output_bytes":1800}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>stretch.h</title></head>
+<body>
+<main>
+<h1>stretch.h</h1>
+<pre><code class="language-c">struct StretchConfig {
+    int channels;
+    int blockSamples;
+    int intervalSamples;
+};
+
+// Preamble padding lines to push declarations beyond the focus byte budget.
+// Line 01: initialization notes for overlap-add windowing and state reset.
+// Line 02: initialization notes for overlap-add windowing and state reset.
+// Line 03: initialization notes for overlap-add windowing and state reset.
+// Line 04: initialization notes for overlap-add windowing and state reset.
+// Line 05: initialization notes for overlap-add windowing and state reset.
+// Line 06: initialization notes for overlap-add windowing and state reset.
+// Line 07: initialization notes for overlap-add windowing and state reset.
+// Line 08: initialization notes for overlap-add windowing and state reset.
+// Line 09: initialization notes for overlap-add windowing and state reset.
+// Line 10: initialization notes for overlap-add windowing and state reset.
+// Line 11: initialization notes for overlap-add windowing and state reset.
+// Line 12: initialization notes for overlap-add windowing and state reset.
+// Line 13: initialization notes for overlap-add windowing and state reset.
+// Line 14: initialization notes for overlap-add windowing and state reset.
+// Line 15: initialization notes for overlap-add windowing and state reset.
+// Line 16: initialization notes for overlap-add windowing and state reset.
+// Line 17: initialization notes for overlap-add windowing and state reset.
+// Line 18: initialization notes for overlap-add windowing and state reset.
+// Line 19: initialization notes for overlap-add windowing and state reset.
+// Line 20: initialization notes for overlap-add windowing and state reset.
+
+/// Configures the default latency profile.
+void presetDefault(int nChannels, float sampleRate) {
+    configure(nChannels, (int)(sampleRate * 0.12), (int)(sampleRate * 0.03));
+}
+
+/// Configures the cheaper CPU profile.
+void presetCheaper(int nChannels, float sampleRate) {
+    configure(nChannels, (int)(sampleRate * 0.10), (int)(sampleRate * 0.04));
+}
+
+// Trailing filler comments to push the block well past the focus byte budget.
+// Tail 01: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 02: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 03: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 04: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 05: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 06: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 07: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 08: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 09: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 10: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 11: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 12: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 13: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 14: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 15: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 16: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 17: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 18: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 19: unrelated implementation notes for buffer flushing and phase wrap.
+// Tail 20: unrelated implementation notes for buffer flushing and phase wrap.
+void trailingNoiseHelper(void) {
+    return;
+}
+</code></pre>
+</main>
+</body>
+</html>
