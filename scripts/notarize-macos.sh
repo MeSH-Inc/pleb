@@ -67,7 +67,7 @@ fi
 
 echo "[1/3] Verifying Developer ID + Hardened Runtime signature..."
 codesign --verify --deep --strict --verbose=2 "$PLEB_BIN"
-SIGN_INFO="$(codesign -dvv "$PLEB_BIN" 2>&1)"
+SIGN_INFO="$(codesign -dvvv "$PLEB_BIN" 2>&1)"
 printf '%s\n' "$SIGN_INFO" | grep -q "Authority=Developer ID Application:" || {
     echo "Error: binary is not signed with a Developer ID Application certificate." >&2
     exit 1

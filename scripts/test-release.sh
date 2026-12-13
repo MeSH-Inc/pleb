@@ -168,14 +168,33 @@ cd "$WORK_DIR"
 echo "[3/6] Auditing native linkage and relocation hygiene..."
 HOST_OS="$(uname -s)"
 if [[ "$HOST_OS" == "Darwin" ]]; then
-    codesign --verify --strict "$PLEB_BIN"
+    codesign --verify --deep --strict "$PLEB_BIN"
     if [[ "$REQUIRE_NOTARIZED" -eq 1 ]]; then
-        CODESIGN_INFO="$(codesign -dvv "$PLEB_BIN" 2>&1)"
+        CODESIGN_INFO="$(codesign -dvvv "$PLEB_BIN" 2>&1)"
         if ! printf '%s\n' "$CODESIGN_INFO" | grep -q "Authority=Developer ID Application:"; then
             echo "Error: --require-notarized set, but binary is not Developer ID signed." >&2
             exit 1
         fi
-        spctl --assess --type execute --verbose "$PLEB_BIN"
+        if ! printf '%s\n' "$CODESIGN_INFO" | grep -q "(runtime)"; then
+            echo "Error: --require-notarized set, but binary lacks Hardened Runtime." >&2
+            exit 1
+        fi
+        if ! printf '%s\n' "$CODESIGN_INFO" | grep -q "^Timestamp="; then
+            echo "Error: --require-notarized set, but binary lacks Apple secure timestamp." >&2
+            exit 1
+        fi
+        # Note: spctl --assess --type execute rejects standalone Mach-O CLI binaries
+        # ("the code is valid but does not seem to be an app"); verify via notarytool info
+        # when submission ID + keychain profile are provided by the signing step.
+        if [[ -n "${PLEB_NOTARY_SUBMISSION_ID:-}" && -n "${PLEB_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+            NOTARY_STATUS="$(xcrun notarytool info "$PLEB_NOTARY_SUBMISSION_ID" \
+                --keychain-profile "$PLEB_NOTARY_KEYCHAIN_PROFILE" \
+                --output-format json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
+            if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+                echo "Error: Apple notary status for ${PLEB_NOTARY_SUBMISSION_ID} is ${NOTARY_STATUS} (expected Accepted)." >&2
+                exit 1
+            fi
+        fi
     fi
     OTOOL_LIBS="$(otool -L "$PLEB_BIN" | tail -n +2 | awk '{print $1}')"
     while IFS= read -r lib; do

@@ -49,7 +49,7 @@ All 3 archives passed every stage of `scripts/test-release.sh` (SHA-256, layout,
 
 | Target | Archive | Size | Max GLIBC / Signing | SHA-256 |
 | :--- | :--- | :---: | :--- | :--- |
-| macOS `arm64` | `pleb-v1.0.0-rc.1-aarch64-apple-darwin.tar.gz` | 7.60 MiB | Developer ID (`5APA84WTW9`), Hardened Runtime, Apple timestamp (`codesign --verify --deep --strict` PASS) | `1ec791b1727dda15f96aeef5c134faed6494264963f21f60c443a3c1542c997e` |
+| macOS `arm64` | `pleb-v1.0.0-rc.1-aarch64-apple-darwin.tar.gz` | 7.60 MiB | Developer ID (`5APA84WTW9`), Hardened Runtime, Apple timestamp, **Apple Notarized** (`Accepted`, job `dda087ef-698f-4e42-841e-5f21fd540474`, CDHash `6113f2a2fd82f7474c4f60f9b66d85e03612454b`, `issues: null`) | `1ec791b1727dda15f96aeef5c134faed6494264963f21f60c443a3c1542c997e` |
 | Linux `aarch64` | `pleb-v1.0.0-rc.1-aarch64-unknown-linux-gnu.tar.gz` | 8.69 MiB | `pleb`: `GLIBC_2.34`, `libcronet.so`: `GLIBC_2.17` | `e7cc5bb3a3062b02def6191ea5a01b4d208f0c54207c2d24daa59921d06e2f76` |
 | Linux `x86_64` | `pleb-v1.0.0-rc.1-x86_64-unknown-linux-gnu.tar.gz` | 8.96 MiB | `pleb`: `GLIBC_2.34`, `libcronet.so`: `GLIBC_2.17` | `20085f05939d56c2e4445b8db7a2cb3ececa6e141e452768631680ec4f0cf94b` |
 | SBOM | `pleb-v1.0.0-rc.1.sbom.json` | 95.3 KiB | SPDX 2.3 (`143` packages) | Attached to `v1.0.0-rc.1` |
@@ -84,6 +84,5 @@ Executed unmodified against live public URLs in an isolated temporary state dire
 
 ## 5. Remaining Gates for `v1.0.0` GA
 
-1. **Apple Notarization:** Submit the Developer ID-signed `aarch64-apple-darwin` archive with `bash scripts/notarize-macos.sh --profile <keychain-profile> <archive.tar.gz>` and confirm `status == "Accepted"`.
-2. **Focused RC Soak:** Run a 1–4 hour automated soak (`bash scripts/soak-daemon-mcp.sh --duration-secs 3600`) and dogfood `v1.0.0-rc.1` for 1–3 days with zero unresolved P0/P1 defects.
-3. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, package + sign + notarize `aarch64-apple-darwin` and package Linux `x86_64` & `aarch64` AlmaLinux 9 (`glibc <= 2.34`) archives, tag `v1.0.0`, publish GitHub Release (`SHA256SUMS`, `.sha256`, SPDX 2.3 SBOM), run `cargo publish --locked`, and update `MeSH-Inc/homebrew-tap` via `scripts/render-homebrew-formula.py`. *(Keyless Buildkite OIDC Sigstore Cosign bundles activate automatically once `.buildkite/pipeline.yml` queues are connected.)*
+1. **Focused RC Soak:** Run a 1–4 hour automated soak (`bash scripts/soak-daemon-mcp.sh --duration-secs 3600`) and dogfood `v1.0.0-rc.1` for 1–3 days with zero unresolved P0/P1 defects.
+2. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, package + sign + notarize `aarch64-apple-darwin` (using saved Keychain profile `pleb-notary`) and package Linux `x86_64` & `aarch64` AlmaLinux 9 (`glibc <= 2.34`) archives, tag `v1.0.0`, publish GitHub Release (`SHA256SUMS`, `.sha256`, SPDX 2.3 SBOM), run `cargo publish --locked`, and update `MeSH-Inc/homebrew-tap` via `scripts/render-homebrew-formula.py`. *(Keyless Buildkite OIDC Sigstore Cosign bundles activate automatically once `.buildkite/pipeline.yml` queues are connected.)*

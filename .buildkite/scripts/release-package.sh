@@ -64,9 +64,13 @@ if [[ "$(uname -s)" == "Darwin" && -n "${PLEB_APPLE_SIGN_IDENTITY:-}" ]]; then
     tar -C "$STAGE_UNPACK" -xzf "$ARCHIVE"
     PLEB_BIN="$(find "$STAGE_UNPACK" -maxdepth 3 -path '*/bin/pleb' | head -n 1)"
     ditto -c -k --keepParent "$PLEB_BIN" "$NOTARY_ZIP"
-    xcrun notarytool submit "$NOTARY_ZIP" \
+    NOTARY_JSON="$(xcrun notarytool submit "$NOTARY_ZIP" \
         --keychain-profile "$PLEB_NOTARY_KEYCHAIN_PROFILE" \
-        --wait
+        --wait \
+        --output-format json)"
+    printf '%s\n' "$NOTARY_JSON"
+    PLEB_NOTARY_SUBMISSION_ID="$(printf '%s' "$NOTARY_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="Accepted", d; print(d["id"])')"
+    export PLEB_NOTARY_SUBMISSION_ID
     rm -rf "$STAGE_UNPACK" "$NOTARY_ZIP"
 fi
 
