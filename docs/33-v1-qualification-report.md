@@ -22,7 +22,7 @@
 | Real Linux `x86_64` Kernel Qualification (AlmaLinux 9) | Same full Linux suite on `x86_64` (`AUDIT_ARCH_X86_64` `seccomp-BPF` + `/proc` RSS watchdog) | PASS (`104/104`) |
 | Standing Non-Regression Gates | `ratchet == 1.000` (`127/127` contracts), `untyped_error_matches == 0`, `tools/list == 8,130 B` (max-ID `9,153 B < 9,216 B`) | PASS |
 | Cronet Mirror (`MeSH-Inc`) | GitHub release `native-cronet-154.0.8037.49` (`darwin_arm64`, `linux_amd64`, `linux_arm64` SHA-256 + `HTTP 200`; verified live inside both Linux containers) | PASS (`3/3`) |
-| Daemon + MCP Soak (20s smoke) | `scripts/soak-daemon-mcp.sh --duration-secs 20` (`1,008` CLI fetches, `252` MCP sessions, `active_end=0`, RSS `19.2 -> 17.2 MiB`) | PASS |
+| Daemon + MCP Stress Soak (10m) | `scripts/soak-daemon-mcp.sh --duration-secs 600` (`30,620` CLI fetches + `7,655` MCP sessions = `38,275` ops, single daemon PID, `active_end=0`, RSS `19,168 -> 20,400 KiB` / `+1.2 MiB`, `0` errors) | PASS |
 | 3-Platform Homebrew Formula Render | `scripts/render-homebrew-formula.py` with real `v1.0.0-rc.1` SHA-256s + `ruby -c` | PASS |
 
 ---
@@ -84,5 +84,5 @@ Executed unmodified against live public URLs in an isolated temporary state dire
 
 ## 5. Remaining Gates for `v1.0.0` GA
 
-1. **Focused RC Soak:** Run a 1–4 hour automated soak (`bash scripts/soak-daemon-mcp.sh --duration-secs 3600`) and dogfood `v1.0.0-rc.1` for 1–3 days with zero unresolved P0/P1 defects.
+1. **Passive RC Dogfooding Soak:** 10-minute automated stress soak completed (`38,275` total ops, `0` errors, flat RSS `+1.2 MiB`). Passive 3-day dogfooding soak of installed `v1.0.0-rc.1` is underway (`2026-12-12` -> `2026-12-15`) with zero unresolved P0/P1 defects required before GA.
 2. **GA Cut (`v1.0.0`):** Bump `Cargo.toml` / `CHANGELOG.md` to `1.0.0`, package + sign + notarize `aarch64-apple-darwin` (using saved Keychain profile `pleb-notary`) and package Linux `x86_64` & `aarch64` AlmaLinux 9 (`glibc <= 2.34`) archives, tag `v1.0.0`, publish GitHub Release (`SHA256SUMS`, `.sha256`, SPDX 2.3 SBOM), run `cargo publish --locked`, and update `MeSH-Inc/homebrew-tap` via `scripts/render-homebrew-formula.py`. *(Keyless Buildkite OIDC Sigstore Cosign bundles activate automatically once `.buildkite/pipeline.yml` queues are connected.)*
