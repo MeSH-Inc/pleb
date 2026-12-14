@@ -1,0 +1,373 @@
+{
+  "baseline": {
+    "matched": {
+      "verified": 20,
+      "tasks": 20,
+      "tokens": 45724,
+      "guide_tokens": 20072,
+      "verified_per_10k": 4.374,
+      "tokens_by_task": {
+        "A1": 918,
+        "A2": 476,
+        "B1": 1816,
+        "B2": 303,
+        "C1": 174,
+        "C2": 924,
+        "D1": 1144,
+        "D2": 787,
+        "E1": 1466,
+        "E2": 1586,
+        "F1": 856,
+        "F2": 813,
+        "G1": 57,
+        "G2": 1294,
+        "H1": 2811,
+        "H2": 1407,
+        "H3": 3666,
+        "H4": 3068,
+        "I1": 1560,
+        "I2": 526
+      },
+      "recovered": 7,
+      "events": 8,
+      "calls": 44,
+      "mechanical": {
+        "cli_workers": 3,
+        "mcp_workers": 1,
+        "total_non_help_calls": 38,
+        "total_cli_non_help_calls": 36,
+        "total_mcp_non_help_calls": 2,
+        "total_syntax_errors": 0,
+        "first_try_valid_rate": 1.0,
+        "d1_mechanical_score_of_15": 15.0,
+        "total_friction_calls": 1,
+        "friction_ratio": 0.0263,
+        "d2_mechanical_score_of_20": 20.0,
+        "total_context_blowups": 0,
+        "total_challenge_retries": 0,
+        "total_daemon_errors": 0,
+        "median_worker_p50_ms": 60.5,
+        "max_worker_p95_ms": 1207.0
+      },
+      "cache_hits": 9,
+      "repeat_reads": 13,
+      "median_verified_bytes": 8666.375,
+      "surface_gaps": {
+        "control_cli": 0.0,
+        "control_mcp": 0.0
+      },
+      "dimensions": [
+        15.0,
+        20.0,
+        15.0,
+        15.0,
+        12.19,
+        9.33,
+        10.0
+      ],
+      "sei": 96.52,
+      "non_guide_tokens": 25652,
+      "verified_per_10k_without_guides": 7.797,
+      "verified_ids": [
+        "A1",
+        "A2",
+        "B1",
+        "B2",
+        "C1",
+        "C2",
+        "D1",
+        "D2",
+        "E1",
+        "E2",
+        "F1",
+        "F2",
+        "G1",
+        "G2",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "I1",
+        "I2"
+      ],
+      "events_per_task": {
+        "B2": [
+          true
+        ],
+        "D1": [
+          true
+        ],
+        "D2": [
+          false,
+          true
+        ],
+        "E1": [
+          true
+        ],
+        "G1": [
+          true
+        ],
+        "H2": [
+          true
+        ],
+        "I1": [
+          true
+        ]
+      }
+    },
+    "build_id": "a74c8e8bf5d66e36",
+    "offline": {
+      "absent_cli": {
+        "tasks": 6,
+        "passed": 0,
+        "tokens": 12857
+      },
+      "absent_mcp": {
+        "tasks": 6,
+        "passed": 0,
+        "tokens": 12584
+      },
+      "original": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 15287
+      },
+      "outline_then_sections": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 11316
+      },
+      "present_cli": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 12902
+      },
+      "present_mcp": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 12632
+      },
+      "question": {
+        "tasks": 9,
+        "passed": 7,
+        "tokens": 19078
+      }
+    },
+    "revision": "b72386d",
+    "tokenizer": "o200k_base",
+    "token_scope": "stdout and stderr before shell filtering"
+  },
+  "candidate": {
+    "matched": {
+      "verified": 20,
+      "tasks": 20,
+      "tokens": 53439,
+      "guide_tokens": 2472,
+      "verified_per_10k": 3.743,
+      "tokens_by_task": {
+        "A1": 994,
+        "A2": 3199,
+        "B1": 1088,
+        "B2": 540,
+        "C1": 174,
+        "C2": 837,
+        "D1": 1335,
+        "D2": 977,
+        "E1": 1255,
+        "E2": 2245,
+        "F1": 1112,
+        "F2": 763,
+        "G1": 57,
+        "G2": 2842,
+        "H1": 2600,
+        "H2": 1110,
+        "H3": 2907,
+        "H4": 3074,
+        "I1": 23221,
+        "I2": 637
+      },
+      "recovered": 8,
+      "events": 9,
+      "calls": 49,
+      "mechanical": {
+        "cli_workers": 3,
+        "mcp_workers": 1,
+        "total_non_help_calls": 40,
+        "total_cli_non_help_calls": 38,
+        "total_mcp_non_help_calls": 2,
+        "total_syntax_errors": 0,
+        "first_try_valid_rate": 1.0,
+        "d1_mechanical_score_of_15": 15.0,
+        "total_friction_calls": 3,
+        "friction_ratio": 0.075,
+        "d2_mechanical_score_of_20": 18.33,
+        "total_context_blowups": 1,
+        "total_challenge_retries": 0,
+        "total_daemon_errors": 0,
+        "median_worker_p50_ms": 30.0,
+        "max_worker_p95_ms": 667.0
+      },
+      "cache_hits": 9,
+      "repeat_reads": 14,
+      "median_verified_bytes": 5183.625,
+      "surface_gaps": {
+        "control_cli": 0.0,
+        "control_mcp": 0.0
+      },
+      "dimensions": [
+        15.0,
+        18.33,
+        11.25,
+        15.0,
+        12.71,
+        9.02,
+        10.0
+      ],
+      "sei": 91.31,
+      "non_guide_tokens": 50967,
+      "verified_per_10k_without_guides": 3.924,
+      "verified_ids": [
+        "A1",
+        "A2",
+        "B1",
+        "B2",
+        "C1",
+        "C2",
+        "D1",
+        "D2",
+        "E1",
+        "E2",
+        "F1",
+        "F2",
+        "G1",
+        "G2",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "I1",
+        "I2"
+      ],
+      "events_per_task": {
+        "A2": [
+          false
+        ],
+        "B2": [
+          true
+        ],
+        "D1": [
+          true
+        ],
+        "D2": [
+          true
+        ],
+        "E2": [
+          true
+        ],
+        "G1": [
+          true
+        ],
+        "G2": [
+          true
+        ],
+        "H2": [
+          true
+        ],
+        "I1": [
+          true
+        ]
+      }
+    },
+    "holdout": {
+      "verified": 4,
+      "tasks": 4,
+      "tokens": 28846,
+      "guide_tokens": 1236,
+      "verified_per_10k": 1.387,
+      "tokens_by_task": {
+        "J1": 3594,
+        "J2": 731,
+        "J3": 22418,
+        "J4": 867
+      },
+      "recovered": 1,
+      "events": 2,
+      "calls": 9,
+      "mechanical": {
+        "cli_workers": 1,
+        "mcp_workers": 0,
+        "total_non_help_calls": 8,
+        "total_cli_non_help_calls": 8,
+        "total_mcp_non_help_calls": 0,
+        "total_syntax_errors": 0,
+        "first_try_valid_rate": 1.0,
+        "d1_mechanical_score_of_15": 15.0,
+        "total_friction_calls": 1,
+        "friction_ratio": 0.125,
+        "d2_mechanical_score_of_20": 15.0,
+        "total_context_blowups": 1,
+        "total_challenge_retries": 0,
+        "total_daemon_errors": 0,
+        "median_worker_p50_ms": 47.0,
+        "max_worker_p95_ms": 591.0
+      },
+      "cache_hits": 2,
+      "repeat_reads": 2,
+      "non_guide_tokens": 27610,
+      "verified_per_10k_without_guides": 1.449,
+      "verified_ids": [
+        "J1",
+        "J2",
+        "J3",
+        "J4"
+      ],
+      "events_per_task": {
+        "J1": [
+          false,
+          true
+        ]
+      }
+    },
+    "build_id": "03440b30f2b227ec",
+    "offline": {
+      "absent_cli": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 13121
+      },
+      "absent_mcp": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 13052
+      },
+      "original": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 15347
+      },
+      "outline_then_sections": {
+        "tasks": 9,
+        "passed": 9,
+        "tokens": 11739
+      },
+      "present_cli": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 12944
+      },
+      "present_mcp": {
+        "tasks": 6,
+        "passed": 6,
+        "tokens": 12674
+      },
+      "question": {
+        "tasks": 9,
+        "passed": 7,
+        "tokens": 19138
+      }
+    },
+    "revision": "4938753",
+    "tokenizer": "o200k_base",
+    "token_scope": "stdout and stderr before shell filtering"
+  }
+}
