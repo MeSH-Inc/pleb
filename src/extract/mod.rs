@@ -609,7 +609,8 @@ fn find_esc_sequence_end(bytes: &[u8], esc_idx: usize) -> usize {
                 next
             }
         }
-        0x30..=0x7E => next + 1,
+        b'7' | b'8' | b'=' | b'>' | b'D' | b'E' | b'H' | b'M' | b'N' | b'O' | b'c' | b'\\'
+        | b'~' | b'}' | b'|' | b'n' | b'o' => next + 1,
         _ => next,
     }
 }
@@ -619,6 +620,7 @@ fn strip_escapes_and_controls_impl(
     strip_concealed: bool,
     single_line: bool,
     normalize_cr: bool,
+    bare_control_to_space: bool,
 ) -> std::borrow::Cow<'_, str> {
     let needs_work = input.chars().any(|c| {
         is_disallowed_terminal_control(c)
@@ -636,7 +638,11 @@ fn strip_escapes_and_controls_impl(
     while i < bytes.len() {
         let b = bytes[i];
         if b == 0x1B {
-            i = find_esc_sequence_end(bytes, i);
+            let end = find_esc_sequence_end(bytes, i);
+            if bare_control_to_space && end == i + 1 {
+                out.push(' ');
+            }
+            i = end;
             continue;
         }
         if b < 0x80 {
@@ -665,6 +671,8 @@ fn strip_escapes_and_controls_impl(
             }
             if b >= 0x20 && b != 0x7F {
                 out.push(b as char);
+            } else if bare_control_to_space {
+                out.push(' ');
             }
             i += 1;
             continue;
@@ -681,15 +689,39 @@ fn strip_escapes_and_controls_impl(
                 i += ch_len;
             }
             0x9B => {
-                i = find_csi_end(bytes, i + ch_len).unwrap_or(i + ch_len);
+                if let Some(end) = find_csi_end(bytes, i + ch_len) {
+                    i = end;
+                } else {
+                    if bare_control_to_space {
+                        out.push(' ');
+                    }
+                    i += ch_len;
+                }
             }
             0x9D => {
-                i = find_string_sequence_end(bytes, i + ch_len, true).unwrap_or(i + ch_len);
+                if let Some(end) = find_string_sequence_end(bytes, i + ch_len, true) {
+                    i = end;
+                } else {
+                    if bare_control_to_space {
+                        out.push(' ');
+                    }
+                    i += ch_len;
+                }
             }
             0x90 | 0x98 | 0x9E | 0x9F => {
-                i = find_string_sequence_end(bytes, i + ch_len, false).unwrap_or(i + ch_len);
+                if let Some(end) = find_string_sequence_end(bytes, i + ch_len, false) {
+                    i = end;
+                } else {
+                    if bare_control_to_space {
+                        out.push(' ');
+                    }
+                    i += ch_len;
+                }
             }
             0x80..=0x9F => {
+                if bare_control_to_space {
+                    out.push(' ');
+                }
                 i += ch_len;
             }
             _ => {
@@ -708,22 +740,26 @@ fn strip_escapes_and_controls_impl(
 /// control characters in place, mapping NEL (`U+0085`) to `\n`.
 pub fn strip_terminal_escapes_and_controls(s: &mut String) {
     if let std::borrow::Cow::Owned(cleaned) =
-        strip_escapes_and_controls_impl(s, false, false, false)
+        strip_escapes_and_controls_impl(s, false, false, false, false)
     {
         *s = cleaned;
     }
 }
 
+pub(super) fn strip_terminal_escapes_and_controls_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    strip_escapes_and_controls_impl(s, false, false, false, false)
+}
+
 /// Neutralize terminal escape sequences, C0/DEL/C1 controls, and lone `\r`
 /// overwrites for multi-line terminal output while leaving plain text untouched.
 pub fn sanitize_terminal_text(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, false, true)
+    strip_escapes_and_controls_impl(s, false, false, true, false)
 }
 
 /// Neutralize terminal escape sequences and all control characters (including
 /// `\r`, `\n`, `\t`) for single-line stderr cues and diagnostic lines.
 pub fn sanitize_terminal_line(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, true, false)
+    strip_escapes_and_controls_impl(s, false, true, false, false)
 }
 
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
@@ -735,14 +771,33 @@ fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
 }
 
 fn strip_concealed_unicode(s: &mut String) {
-    if let std::borrow::Cow::Owned(cleaned) = strip_escapes_and_controls_impl(s, true, false, false)
+    if let std::borrow::Cow::Owned(cleaned) =
+        strip_escapes_and_controls_impl(s, true, false, false, false)
     {
         *s = cleaned;
     }
 }
 
 pub(super) fn strip_concealed_unicode_cow(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, true, false, false)
+    strip_escapes_and_controls_impl(s, true, false, false, false)
+}
+
+fn sanitize_title_field(title: &mut Option<String>) {
+    let Some(raw) = title.as_deref() else {
+        return;
+    };
+    let cleaned = strip_escapes_and_controls_impl(raw, true, false, false, true);
+    let needs_collapse =
+        matches!(cleaned, std::borrow::Cow::Owned(_)) || raw.chars().any(char::is_control);
+    if !needs_collapse {
+        return;
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        *title = None;
+    } else {
+        *title = Some(collapsed);
+    }
 }
 
 pub fn extract_document_parsed(
@@ -917,15 +972,7 @@ fn extract_document_parsed_inner(
     let strip_concealed = strips_concealed_unicode(options);
     let mut title = doc.title();
     if strip_concealed {
-        if let Some(t) = &mut title {
-            strip_concealed_unicode(t);
-            let trimmed = t.trim();
-            if trimmed.is_empty() {
-                title = None;
-            } else if trimmed.len() != t.len() {
-                *t = trimmed.to_owned();
-            }
-        }
+        sanitize_title_field(&mut title);
     }
     let meta = doc.document_metadata();
     let effective_base = doc.effective_base_url(page_url);
@@ -943,15 +990,7 @@ fn extract_document_parsed_inner(
         OutputFormat::Markdown => {
             let mut masthead = doc.opening_masthead();
             if strip_concealed {
-                if let Some(m) = &mut masthead {
-                    strip_concealed_unicode(m);
-                    let trimmed = m.trim();
-                    if trimmed.is_empty() {
-                        masthead = None;
-                    } else if trimmed.len() != m.len() {
-                        *m = trimmed.to_owned();
-                    }
-                }
+                sanitize_title_field(&mut masthead);
             }
             let (md, resources, ui_gates) = doc.into_markdown_with_gates(
                 options.scope,
@@ -1465,9 +1504,7 @@ fn finalize_document(
 fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOptions) {
     if strips_concealed_unicode(options) {
         strip_concealed_unicode(&mut doc.content);
-        if let Some(title) = &mut doc.title {
-            strip_concealed_unicode(title);
-        }
+        sanitize_title_field(&mut doc.title);
         if let Some(author) = &mut doc.author {
             strip_concealed_unicode(author);
             if author.trim().is_empty() {
@@ -2435,13 +2472,14 @@ fn terminal_escape_and_control_sanitization_covers_csi_osc_c1_unterminated_and_n
     assert_eq!(s, "red bel st end green c1osc\nnext\tkeep\r\n[31m literal");
 
     // Unterminated CSI/OSC introducers strip only the introducer and preserve following prose.
+    // Non-VT100 2-byte pairs like `\x1bW` drop only ESC and never eat `'W'`.
     let mut unterminated = String::from(
-        "\x1b]52;c;unterminated prose\n\x1b[31;1\nstill here\n\u{009D}c1 prose\n\u{009B}31\nafter c1\x1b",
+        "\x1b]52;c;unterminated prose\n\x1b[31;1\nstill here\n\u{009D}c1 prose\n\u{009B}31\nafter c1\n8288\x1bWeb\x1bcreset\x1b",
     );
     strip_terminal_escapes_and_controls(&mut unterminated);
     assert_eq!(
         unterminated,
-        "52;c;unterminated prose\n31;1\nstill here\nc1 prose\n31\nafter c1"
+        "52;c;unterminated prose\n31;1\nstill here\nc1 prose\n31\nafter c1\n8288Webreset"
     );
 
     // 2. sanitize_terminal_text: maps lone `\r` -> `\n`, normalizes `\r\n` -> `\n`, maps NEL -> `\n`, preserves literal `[31m`.
@@ -2575,11 +2613,37 @@ fn sanitize_extracted_document_cleans_warning_field() {
     assert_eq!(doc.warning.as_deref(), Some("alert clean"));
 
     let only_controls: ExtractedDocumentDraft =
-        ExtractedDocument::plain(None, "Body".into(), false)
+        ExtractedDocument::plain(Some("\x1b".into()), "Body".into(), false)
             .with_warning(Some("\x1b]52;c;ZGF0YQ==\x07\u{E0041}".into()))
             .into();
     let cleaned = only_controls.finalize(&ExtractOptions::default(), false, false);
+    assert!(cleaned.title.is_none(), "{:?}", cleaned.title);
     assert!(cleaned.warning.is_none(), "{:?}", cleaned.warning);
+
+    // Title sanitization strips complete ESC/C1 sequences with zero space and maps bare controls to spaces.
+    let url = ::url::Url::parse("https://example.org/rfc").unwrap();
+    let bare_esc_doc = extract_document(
+        "<title>RFC\n8288&#27;Web Linking</title><pre>Specification</pre>",
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        bare_esc_doc.title.as_deref(),
+        Some("RFC 8288 Web Linking"),
+        "{:?}",
+        bare_esc_doc.title
+    );
+
+    let csi_title_doc = extract_document(
+        "<head><title>Alert: &#27;[31mred&#27;[0m</title></head><body><p>Body</p></body>",
+        &url,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(csi_title_doc.title.as_deref(), Some("Alert: red"));
 }
 
 #[test]
@@ -2634,7 +2698,8 @@ fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_
         }
     }
 
-    // 2. OpenAPI 3.0.3 with embedded CSI/OSC in title, summary, schema names, and unresolved $ref path.
+    // 2. OpenAPI 3.0.3 with embedded CSI/OSC/C1 in title, summary, description, schema names,
+    // unresolved $ref path, plus literal `[31m` without ESC.
     let api_url = ::url::Url::parse("https://api.example.org/openapi.json").unwrap();
     let spec = serde_json::json!({
         "openapi": "3.0.3",
@@ -2646,9 +2711,9 @@ fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_
             "/widgets": {
                 "get": {
                     "operationId": "listWidgets",
-                    "summary": "\u{001b}]52;c;ZGF0YQ==\u{0007}List all widgets",
+                    "summary": "\u{001b}]52;c;ZGF0YQ==\u{0007}List all widgets literal [31m",
                     "responses": {
-                        "200": { "description": "\u{009b}32mOK\u{009b}0m" }
+                        "200": { "description": "\u{009b}32mOK\u{009b}0m \u{009d}0;spoof\u{009c}done" }
                     }
                 }
             },
@@ -2669,45 +2734,98 @@ fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_
     })
     .to_string();
 
-    let draft = extract_document_bytes_draft(
-        spec.as_bytes(),
-        &api_url,
-        Some("application/json"),
-        &ExtractOptions::default(),
-    )
-    .unwrap();
-    let spans = draft.open_api_spans.clone();
-    assert!(!spans.is_empty(), "expected OpenAPI projection unit spans");
-    let doc = draft.finalize(&ExtractOptions::default(), false, false);
-    assert!(
-        !doc.content.contains('\x1b')
-            && !doc.content.contains('\x07')
-            && !doc.content.contains('\u{009B}'),
-        "{:?}",
-        doc.content
-    );
-    if let Some(warning) = doc.warning.as_deref() {
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let opts = ExtractOptions {
+            format,
+            ..Default::default()
+        };
+        let draft = extract_document_bytes_draft(
+            spec.as_bytes(),
+            &api_url,
+            Some("application/json"),
+            &opts,
+        )
+        .unwrap();
+        let spans = draft.open_api_spans.clone();
+        if format == OutputFormat::Markdown {
+            assert!(!spans.is_empty(), "expected OpenAPI projection unit spans");
+        }
+        let doc = draft.finalize(&opts, false, false);
         assert!(
-            !warning.contains('\x1b') && !warning.contains("[31m"),
-            "{warning:?}"
+            !doc.content.contains('\x1b')
+                && !doc.content.contains('\x07')
+                && !doc.content.contains('\u{009B}')
+                && !doc.content.contains('\u{009D}')
+                && !doc.content.contains("52;c;ZGF0YQ==")
+                && !doc.content.contains("spoof")
+                && !doc.content.contains("32m")
+                && !doc.content.contains("[33m")
+                && !doc.content.contains("[0m")
+                && !doc.content.contains("[31mWidget")
+                && !doc.content.contains("[31mref"),
+            "{format:?}: {:?}",
+            doc.content
         );
+        assert!(
+            doc.content.contains("Widget API")
+                && doc.content.contains("List all widgets literal [31m")
+                && doc.content.contains("OK done"),
+            "{format:?}: {:?}",
+            doc.content
+        );
+        if let Some(warning) = doc.warning.as_deref() {
+            assert!(
+                !warning.contains('\x1b') && !warning.contains("[31m"),
+                "{warning:?}"
+            );
+        }
+        for span in &spans {
+            assert!(
+                span.byte_start <= doc.content.len()
+                    && doc.content.is_char_boundary(span.byte_start),
+                "invalid span offset {} for len {}",
+                span.byte_start,
+                doc.content.len()
+            );
+            assert!(
+                !span.heading.contains('\x1b')
+                    && !span.heading.contains("[31m")
+                    && !span.alignment_key.contains('\x1b')
+                    && !span.alignment_key.contains("[31m"),
+                "unsanitized span metadata: {:?}",
+                span
+            );
+            let slice = &doc.content[span.byte_start..];
+            assert!(!slice.is_empty(), "empty slice at span {:?}", span);
+        }
     }
-    for span in &spans {
+
+    // 3. Structured data (JSON/CSV) strips terminal escapes cleanly in Markdown and Text while keeping literal `[31m`.
+    let csv_url = ::url::Url::parse("https://api.example.org/items.csv").unwrap();
+    let csv_body = "name,note\n\x1b[31mAlpha\x1b[0m,\x1b]52;c;ZGF0YQ==\x07ok literal [31m\n\u{009B}32mBeta\u{009B}0m,\u{009D}0;spoof\u{009C}clean\n";
+    for format in [OutputFormat::Markdown, OutputFormat::Text] {
+        let doc = extract_document(
+            csv_body,
+            &csv_url,
+            Some("text/csv"),
+            &ExtractOptions {
+                format,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(
-            span.byte_start <= doc.content.len() && doc.content.is_char_boundary(span.byte_start),
-            "invalid span offset {} for len {}",
-            span.byte_start,
-            doc.content.len()
+            !doc.content.contains('\x1b')
+                && !doc.content.contains("52;c;ZGF0YQ==")
+                && !doc.content.contains("spoof")
+                && !doc.content.contains("32m")
+                && !doc.content.contains("[31mAlpha")
+                && doc.content.contains("Alpha")
+                && doc.content.contains("ok literal [31m")
+                && doc.content.contains("Beta")
+                && doc.content.contains("clean"),
+            "{format:?}: {:?}",
+            doc.content
         );
-        assert!(
-            !span.heading.contains('\x1b')
-                && !span.heading.contains("[31m")
-                && !span.alignment_key.contains('\x1b')
-                && !span.alignment_key.contains("[31m"),
-            "unsanitized span metadata: {:?}",
-            span
-        );
-        let slice = &doc.content[span.byte_start..];
-        assert!(!slice.is_empty(), "empty slice at span {:?}", span);
     }
 }

@@ -238,6 +238,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
 }
 
 pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
+    let raw = super::strip_terminal_escapes_and_controls_cow(raw);
+    let raw = raw.as_ref();
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
     let mut count = 0usize;
     let mut last_space = false;
@@ -280,6 +282,8 @@ pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn escape_text_cell(raw: &str, max_chars: usize) -> (String, bool) {
+    let raw = super::strip_terminal_escapes_and_controls_cow(raw);
+    let raw = raw.as_ref();
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 8));
     let mut count = 0usize;
     let mut last_space = false;

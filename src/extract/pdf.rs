@@ -782,10 +782,11 @@ fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
 }
 
 fn sanitize_outline_title(raw: &str) -> String {
+    let stripped = super::strip_terminal_escapes_and_controls_cow(raw);
     let mut out = String::new();
     let mut char_count = 0usize;
     let mut last_space = false;
-    for ch in super::pdf_engine::expand_ligatures(raw.to_owned()).chars() {
+    for ch in super::pdf_engine::expand_ligatures(stripped.into_owned()).chars() {
         if char_count >= 120 {
             out.push('…');
             break;
@@ -998,6 +999,16 @@ mod tests {
         assert_eq!(
             sanitize_outline_title(&"ﬃ".repeat(41)),
             format!("{}…", "ffi".repeat(40))
+        );
+    }
+
+    #[test]
+    fn outline_title_strips_terminal_escapes_before_control_normalization() {
+        assert_eq!(
+            sanitize_outline_title(
+                "\x1b[31mChapter 1\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{009B}32mIntro\u{009B}0m \u{009D}0;spoof\u{009C}Literal [31m"
+            ),
+            "Chapter 1 Intro Literal [31m"
         );
     }
     #[test]
