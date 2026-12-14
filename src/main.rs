@@ -1242,6 +1242,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     truncated: doc.truncated,
                     next_offset: doc.next_offset,
                     timing_ms,
+                    focus_outcome: doc.focus_outcome,
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
                     sections: &doc.section_matches,
@@ -1551,6 +1552,7 @@ mod tests {
             timing_ms: 0,
             content_bytes: content.len(),
             warning: None,
+            focus_outcome: None,
             content: Some(content),
             resources: vec![],
             sections: vec![],
@@ -1770,6 +1772,7 @@ mod tests {
             pre_slice_sections: None,
             timing_ms: 0,
             warning: None,
+            focus_outcome: None,
             resources: vec![ResourceDescriptor {
                 identifier: "r_deadbeef".into(),
                 kind: ResourceKind::Diagram,

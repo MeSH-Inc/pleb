@@ -7,6 +7,7 @@ pleb (Cargo crate `pleb`, binary `pleb`, by Memory Sync Hub LLC) is a solo-owned
 - Work directly on linear `main` (`git rebase`, zero merge commits). Temporary worker worktree branches (`swarm/*`) must fast-forward onto `main` and be deleted upon wave completion.
 - After pushing code changes on `main`, keep the local `pleb` installation synchronized:
   - Rust changes: `cargo install --path . --features cronet --locked` (compile-time `PLEB_BUILD_ID` automatically restarts any running `daemon.sock` process on the next invocation).
+  - Bundled skill changes: after reinstalling the binary, run `pleb skill install` and report any modified copies left untouched.
   - `cef/` changes: `pleb daemon stop || true && bash scripts/install-cef-mac.sh --force` (or `install-cef-linux.sh --force` on Linux).
 
 ## Hermetic Build and Test Rules

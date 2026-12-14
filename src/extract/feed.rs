@@ -219,6 +219,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             best = best.max(*mask);
         }
         if best == 0 {
+            doc.focus_outcome = Some(super::FocusOutcome::NoMatch);
             if options.condense_focus_misses {
                 doc.truncated = false;
                 super::apply_document_projection(doc, super::focus_stub(budget));

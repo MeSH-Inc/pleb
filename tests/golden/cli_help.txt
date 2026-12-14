@@ -207,13 +207,13 @@ Options:
           Unwrap links
 
       --focus <FOCUS>
-          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes).
+          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Heading outline only.
+          Inspect before sections.
           
           Lists each heading with the size of its subtree instead of the body.
 
@@ -418,13 +418,13 @@ Options:
           Unwrap links
 
       --focus <FOCUS>
-          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes).
+          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
 
       --outline
-          Heading outline only.
+          Inspect before sections.
           
           Lists each heading with the size of its subtree instead of the body.
 

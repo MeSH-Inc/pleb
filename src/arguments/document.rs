@@ -38,16 +38,16 @@ pub struct TextArguments {
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SelectionArguments {
-    /// BM25 query.
+    /// Known term.
     ///
     /// Projects Markdown or text onto the sections relevant to the query, within
     /// `max_bytes` or a 16,000-byte budget.
     #[arg(
         long,
-        long_help = "Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes)."
+        long_help = "Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
     )]
     pub focus: Option<NonblankString>,
-    /// Headings.
+    /// Heading or #index.
     ///
     /// Each selector includes its subsections; several selectors return their union and
     /// exclude `offset`.
@@ -58,7 +58,7 @@ pub struct SelectionArguments {
     )]
     #[schemars(length(max = MAX_SECTION_SELECTORS))]
     pub sections: Vec<NonblankString>,
-    /// Heading outline only.
+    /// Inspect before sections.
     ///
     /// Lists each heading with the size of its subtree instead of the body.
     #[arg(long)]

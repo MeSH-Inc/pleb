@@ -44,6 +44,8 @@ pub struct BatchItemSuccess {
     pub content_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +152,7 @@ impl BatchItemResult {
                 slice_origin: out.slice_origin,
                 timing_ms: out.timing_ms,
                 content_bytes: out.content_bytes,
+                focus_outcome: out.focus_outcome,
                 warning: out.warning,
                 content: (!metadata_only).then_some(out.content),
                 resources: out.resources,

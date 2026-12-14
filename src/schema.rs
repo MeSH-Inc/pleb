@@ -580,6 +580,7 @@ fn output_definitions() -> Value {
     });
     let error_optional = json!({"block_reason": reference("BlockReason")});
 
+    let focus_outcome = json!({"enum": ["ranked", "missing_literal", "no_match"]});
     let discovery = json!({
         "author": string,
         "published_date": string,
@@ -591,6 +592,7 @@ fn output_definitions() -> Value {
         "tools": nonempty_array(reference("WebMcpToolDescriptor")),
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
+        "focus_outcome": focus_outcome,
     });
     let fetch_required = json!({
         "url": string, "final_url": string, "status_code": status_code,
@@ -670,6 +672,7 @@ fn output_definitions() -> Value {
         "author": string, "published_date": string,
         "sections": extract_optional["sections"],
         "next_offset": positive_count, "warning": string,
+        "focus_outcome": focus_outcome,
         "omitted_resources": positive_count, "omitted_tools": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
     });
@@ -825,6 +828,7 @@ fn output_definitions() -> Value {
         }), json!({
             "requested_url": string, "representation_url": string, "alias_urls": nonempty_strings,
             "content_type": string, "cached": cached, "next_offset": count, "warning": string,
+            "focus_outcome": focus_outcome,
         })),
         "CrawlFailure": object(json!({"url": string, "depth": count, "error": string, "kind": string}), json!({})),
         "DiscoveredDocumentLeaf": object(json!({

@@ -848,9 +848,10 @@ impl Outline {
             self.title_bytes += 2;
             if self.entries_bytes < MAX_OPENAPI_OUTPUT_BYTES {
                 let entry = format!(
-                    "  - ## {} ({})",
+                    "  - ## {} ({}) [#{}]",
                     self.section,
-                    focus::format_byte_size(self.section_bytes)
+                    focus::format_byte_size(self.section_bytes),
+                    self.entries.len() + 2
                 );
                 self.entries_bytes += entry.len() + 1;
                 self.entries.push(entry);
@@ -864,7 +865,7 @@ impl Outline {
     fn write(mut self, writer: &mut BoundedWriter) {
         self.finish_section();
         writer.push_complete_line(&format!(
-            "- # {} ({})",
+            "- # {} ({}) [#1]",
             self.title,
             focus::format_byte_size(self.title_bytes)
         ));

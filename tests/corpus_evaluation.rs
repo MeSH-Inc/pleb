@@ -51,6 +51,9 @@ struct VariantSpec {
     reveal: Option<String>,
     section: Option<String>,
     focus: Option<String>,
+    expected_warning: Option<String>,
+    #[serde(default)]
+    outline: bool,
     #[serde(default = "default_true")]
     include_images: bool,
     #[serde(default = "default_true")]
@@ -492,6 +495,7 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             include_links: v.include_links,
             max_bytes: v.max_bytes,
             focus: v.focus.clone(),
+            outline: v.outline,
             sections: v.section.clone().into_iter().collect(),
             ..Default::default()
         };
@@ -528,6 +532,14 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             )
             .expect("extract_document_parsed")
         };
+        if let Some(warning) = &v.expected_warning {
+            if !doc.warning.as_deref().is_some_and(|w| w.contains(warning)) {
+                out.failures.push(format!(
+                    "{}: expected warning {warning:?}, got {:?}",
+                    v.name, doc.warning
+                ));
+            }
+        }
         let want_title = v.expected_title.as_deref().or(if v.exact_passthrough {
             None
         } else {

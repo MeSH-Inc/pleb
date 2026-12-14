@@ -67,13 +67,28 @@ pub fn extract_outline(markdown: &str) -> OutlineResult {
     }
 
     let min_level = entries.iter().map(|(_, lvl, _)| *lvl).min().unwrap_or(1);
+    // Literal headings win over index selectors. Pad colliding numbers so
+    // the printed selector still selects this exact subtree.
+    let numeric: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|(_, _, label)| {
+            label
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then_some(label.as_str())
+        })
+        .collect();
     let mut lines = Vec::with_capacity(entries.len());
-    for (idx, level, label) in entries {
-        let subtree_bytes = section_subtree_bytes(&sections, idx);
+    for (idx, level, label) in &entries {
+        let mut selector = format!("#{}", idx + 1);
+        while numeric.contains(&selector[1..]) {
+            selector.insert(1, '0');
+        }
+        let subtree_bytes = section_subtree_bytes(&sections, *idx);
         let indent = "  ".repeat(usize::from(level.saturating_sub(min_level)));
-        let hashes = "#".repeat(usize::from(level));
+        let hashes = "#".repeat(usize::from(*level));
         lines.push(format!(
-            "{indent}- {hashes} {label} ({})",
+            "{indent}- {hashes} {label} ({}) [{selector}]",
             format_byte_size(subtree_bytes)
         ));
     }
@@ -1571,6 +1586,76 @@ fn prioritize_matches(
             *score = 0.;
         }
     }
+}
+
+/// Only explicit literals warrant a warning. Never infer absence from the
+/// source, or count a collapsed heading or hidden link destination as evidence.
+pub(super) fn annotate(
+    doc: &mut super::ExtractedDocument,
+    options: &super::ExtractOptions,
+    authenticated: bool,
+) {
+    use super::FocusOutcome;
+    let Some(query) = options.focus.as_deref() else {
+        return;
+    };
+    if doc.focus_outcome == Some(FocusOutcome::NoMatch) {
+        return;
+    }
+    doc.focus_outcome = Some(FocusOutcome::Ranked);
+    let mut literals: Vec<String> = Vec::new();
+    for (i, part) in query.split('"').enumerate() {
+        let quoted = i % 2 == 1;
+        let mut check = |word: &str| {
+            if !word.is_empty()
+                && word.len() <= 128
+                && !word.contains(char::is_control)
+                && literals.len() < 8
+                && !literals.iter().any(|s| s == word)
+            {
+                literals.push(word.to_owned());
+            }
+        };
+        if quoted {
+            check(part.trim());
+        } else {
+            for word in part.split_whitespace() {
+                let token = word
+                    .trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
+                    .trim_end_matches('.');
+                if atomic_identifier(token)
+                    || token
+                        .strip_prefix('v')
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    check(token);
+                }
+            }
+        }
+    }
+    if literals.is_empty() {
+        return;
+    }
+    let excerpt = doc
+        .content
+        .split_once(COLLAPSED_PREFIX)
+        .map_or(doc.content.as_str(), |(before, _)| before);
+    let visible = strip_inline_markdown_links(excerpt);
+    literals.retain(|word| phrase_span(&visible, Some(word)).is_none());
+    if literals.is_empty() {
+        return;
+    }
+    doc.focus_outcome = Some(FocusOutcome::MissingLiteral);
+    let missing = if authenticated {
+        String::new()
+    } else {
+        format!(": {:?}", literals)
+    };
+    let warning = format!("focus literal missing from excerpt{missing}. Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).");
+    doc.warning = Some(match doc.warning.take() {
+        Some(prev) => format!("{prev}; {warning}"),
+        None => warning,
+    });
 }
 
 pub(super) fn atomic_identifier(phrase: &str) -> bool {
@@ -3906,4 +3991,33 @@ fn multi_identifier_focus_preserves_code_windows_and_excerpt_context() {
         focused_projection(&embedded, "presetDefault presetCheaper", 900, true).is_none(),
         "compound identifier must not match bounded multi-identifier query"
     );
+}
+
+#[test]
+fn outline_indices_round_trip_duplicates_and_literal_numeric_titles() {
+    let md = "# Guide\n\n## Errors\n\nFirst\n\n## Errors\n\nSecond\n\n## 3\n\nLiteral";
+    let outline = extract_outline(md);
+    assert!(outline.content.contains("[#03]"), "{}", outline.content);
+    let select = |selector| extract_section_with_redaction(md, selector, false, false).content;
+    assert!(select("#3").contains("Literal"));
+    let second = select("#03");
+    assert!(second.contains("Second") && !second.contains("First"));
+}
+
+#[test]
+fn collapsed_headings_are_not_literal_evidence() {
+    let mut doc = super::ExtractedDocument::plain(
+        None,
+        format!("Sample\n\n{COLLAPSED_PREFIX}secret_key{COLLAPSED_SUFFIX}"),
+        false,
+    );
+    annotate(
+        &mut doc,
+        &super::ExtractOptions {
+            focus: Some("Sample secret_key".into()),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
 }

@@ -6,7 +6,7 @@
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Fetch URL(s).",
+    "description": "Fetch URLs. Use focus or outline then sections.",
     "inputSchema": {
       "properties": {
         "expected_sha256": {
@@ -16,7 +16,7 @@
           "type": "string"
         },
         "focus": {
-          "description": "BM25 query.",
+          "description": "Known term.",
           "pattern": "\\S",
           "type": "string"
         },
@@ -197,7 +197,7 @@
           "type": "integer"
         },
         "sections": {
-          "description": "Headings.",
+          "description": "Heading or #index.",
           "items": {
             "pattern": "\\S",
             "type": "string"

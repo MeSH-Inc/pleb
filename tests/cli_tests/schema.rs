@@ -434,6 +434,7 @@ fn fetch_output() -> FetchOutput {
         pre_slice_sections: None,
         timing_ms: 1,
         warning: None,
+        focus_outcome: None,
         resources: vec![],
         sections: vec![
             pleb::extract::SectionMatch {
@@ -895,6 +896,7 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
             slice_origin: Default::default(),
             acquired_sha256: output.acquired_sha256,
             warning: None,
+            focus_outcome: None,
         }],
         scope: ExtractionScope::Clean,
         failed_pages: vec![failed_page.clone()],
@@ -1147,7 +1149,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert_eq!(bytes, 9165, "tools/list wire bytes including LF");
+                assert_eq!(bytes, 9208, "tools/list wire bytes including LF");
             }
 
             eprintln!(

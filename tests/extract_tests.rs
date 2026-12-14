@@ -4946,7 +4946,9 @@ fn openapi_outline_matches_markdown_outline_and_bounds_large_heading_sets() {
         Some("JSON projection truncated to bounded output limits")
     );
     assert!(doc.next_offset.is_none());
-    assert!(doc.content.lines().all(|line| line.ends_with(')')));
+    for (idx, line) in doc.content.lines().enumerate() {
+        assert!(line.ends_with(&format!(") [#{}]", idx + 1)), "{line}");
+    }
 }
 
 #[test]

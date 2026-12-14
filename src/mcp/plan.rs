@@ -121,7 +121,7 @@ pub fn plan_tool_call(
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
 }
 
-/// Fetch URL(s).
+/// Fetch URLs. Use focus or outline then sections.
 ///
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]

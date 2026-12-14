@@ -430,6 +430,13 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -5325,7 +5332,7 @@
           },
           "focus": {
             "default": null,
-            "description": "BM25 query.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -5375,7 +5382,7 @@
           },
           "outline": {
             "default": false,
-            "description": "Heading outline only.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "resource_kinds": {
@@ -5442,7 +5449,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Headings.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -5504,6 +5511,13 @@
                 },
                 "content_type": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -5810,6 +5824,13 @@
                 },
                 "content_type": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "next_offset": {
                   "minimum": 1,
@@ -6636,7 +6657,7 @@
             }
           }
         ],
-        "description": "Fetch URL(s).\n\nPass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.",
+        "description": "Fetch URLs. Use focus or outline then sections.\n\nPass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.",
         "oneOf": [
           {
             "allOf": [
@@ -7273,7 +7294,7 @@
           },
           "focus": {
             "default": null,
-            "description": "BM25 query.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -7334,7 +7355,7 @@
           },
           "outline": {
             "default": false,
-            "description": "Heading outline only.\n\nLists each heading with the size of its subtree instead of the body.",
+            "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
             "type": "boolean"
           },
           "render": {
@@ -7661,7 +7682,7 @@
                 },
                 "focus": {
                   "default": null,
-                  "description": "BM25 query.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+                  "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -7685,7 +7706,7 @@
                 },
                 "outline": {
                   "default": false,
-                  "description": "Heading outline only.\n\nLists each heading with the size of its subtree instead of the body.",
+                  "description": "Inspect before sections.\n\nLists each heading with the size of its subtree instead of the body.",
                   "type": "boolean"
                 },
                 "resource_kinds": {
@@ -7707,7 +7728,7 @@
                 },
                 "sections": {
                   "default": [],
-                  "description": "Headings.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+                  "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
                   "items": {
                     "minLength": 1,
                     "pattern": "\\S",
@@ -7815,7 +7836,7 @@
           },
           "sections": {
             "default": [],
-            "description": "Headings.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
+            "description": "Heading or #index.\n\nEach selector includes its subsections; several selectors return their union and\nexclude `offset`.",
             "items": {
               "minLength": 1,
               "pattern": "\\S",
@@ -8012,6 +8033,13 @@
                 },
                 "final_url": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -8378,6 +8406,13 @@
                 },
                 "final_url": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -8798,6 +8833,13 @@
                 "final_url": {
                   "type": "string"
                 },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
                 "next_offset": {
                   "minimum": 0,
                   "type": "integer"
@@ -9194,6 +9236,13 @@
                 },
                 "final_url": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "next_offset": {
                   "minimum": 0,
@@ -9596,6 +9645,13 @@
                 "final_url": {
                   "type": "string"
                 },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
+                },
                 "next_offset": {
                   "minimum": 1,
                   "type": "integer"
@@ -9861,6 +9917,13 @@
                 },
                 "final_url": {
                   "type": "string"
+                },
+                "focus_outcome": {
+                  "enum": [
+                    "ranked",
+                    "missing_literal",
+                    "no_match"
+                  ]
                 },
                 "index": {
                   "minimum": 0,

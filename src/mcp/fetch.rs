@@ -422,6 +422,7 @@ pub(super) fn preflight_mcp_batch<'a>(
                     timing_ms: 0,
                     content_bytes: 0,
                     warning: None,
+                    focus_outcome: None,
                     content: None,
                     resources: Vec::new(),
                     sections: Vec::new(),
@@ -502,6 +503,7 @@ pub(super) fn fit_mcp_batch_output(
                 set_optional(&mut metadata, "author", item.author.as_ref());
                 set_optional(&mut metadata, "published_date", item.published_date.as_ref());
                 set_optional(&mut metadata, "warning", item.warning.as_ref());
+set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                 metadata
             }
             BatchItemResult::Failure(item) => {
@@ -774,6 +776,7 @@ pub(super) async fn call_extract(
         set_optional(&mut metadata, "author", doc.author.as_ref());
         set_optional(&mut metadata, "published_date", doc.published_date.as_ref());
         set_optional(&mut metadata, "warning", doc.warning.as_ref());
+        set_optional(&mut metadata, "focus_outcome", doc.focus_outcome);
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
         }

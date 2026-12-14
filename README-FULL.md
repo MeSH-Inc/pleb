@@ -447,6 +447,12 @@ Resources: 1 diagram (r_a1b2c3d4) — pass --resources manifest or --stage-resou
 
 ### Extraction Modes and Context Controls
 
+For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
+
+`content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
+
+The literal check is a heuristic. It considers up to eight distinct anchors of up to 128 bytes, matches case-insensitively, and ignores collapsed section labels and Markdown link targets. Later output limits may shorten the excerpt. A miss alone cannot establish absence from the source. Authenticated warnings omit the query. Use a freshly inspected outline if the digest changes.
+
 | Control | Behavior |
 | :--- | :--- |
 | `--scope clean` *(default)* | Prunes page chrome, hidden nodes, and non-landmark link clusters across `<body>` while preserving full page structure (docs, forums, indexes, feeds, and transcripts). In every non-HTML output format, `clean` and `article` also remove invisible Unicode tag characters (`U+E0000`–`U+E007F`) and bidirectional overrides/isolates from every content type, including Markdown, plain text, feeds, transcripts, and raw source files. |
@@ -734,9 +740,9 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | BM25 query. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
-| `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
+| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
@@ -807,9 +813,9 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | BM25 query. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
-| `--section` | `sections` | list of string, at most `16` | — | Headings. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
-| `--outline` | `outline` | boolean | — | Heading outline only. Lists each heading with the size of its subtree instead of the body. |
+| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
+| `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
 | `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |

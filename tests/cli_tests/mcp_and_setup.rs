@@ -2656,3 +2656,90 @@ async fn mcp_public_only_blocks_local_single_fetch_and_passive_attach() {
     drop(writer);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn focus_recovery_hints_lead_to_executable_pinned_reads() {
+    let url = format!("{}/large", spawn_mcp_test_origin().await);
+    let state = TempStateDir::new();
+    let mut session =
+        EvidenceSession::start(EvidenceSession::context(&state, true), "2025-11-25").await;
+    let fetch = |args: Value| {
+        json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+        "params":{"name":"pleb_fetch","arguments":args}})
+    };
+    let miss = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &fetch(json!({"url":url,"focus":"missing_symbol","max_bytes":512})),
+    )
+    .await;
+    let metadata = &miss["result"]["structuredContent"];
+    assert_eq!(metadata["focus_outcome"], "no_match", "{miss}");
+    let warning = metadata["warning"].as_str().unwrap();
+    assert!(warning.contains("remove --focus") && warning.contains("outline=true"));
+    let offset = metadata["next_offset"].as_u64().unwrap();
+    let digest = metadata["acquired_sha256"].as_str().unwrap();
+    for (option, expected) in [
+        (json!({"offset":offset}), "Paragraph"),
+        (json!({"outline":true}), "[#1]"),
+        (json!({"sections":["#1"]}), "Paragraph 0"),
+    ] {
+        let mut args = json!({"url":url,"expected_sha256":digest,"max_bytes":512});
+        args.as_object_mut()
+            .unwrap()
+            .extend(option.as_object().unwrap().clone());
+        let reply = send_rpc(&mut session.writer, &mut session.reader, &fetch(args)).await;
+        let result = &reply["result"];
+        assert_eq!(result["isError"], false, "{reply}");
+        assert_eq!(result["structuredContent"]["acquired_sha256"], digest);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{result}"
+        );
+        assert!(result["structuredContent"].get("focus_outcome").is_none());
+    }
+    session.close().await;
+}
+
+#[tokio::test]
+async fn cli_focus_miss_can_resume_without_focus() {
+    let url = format!("{}/large", spawn_mcp_test_origin().await);
+    let state = TempStateDir::new();
+    let fetch = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
+        command
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .arg("--state-dir")
+            .arg(state.path())
+            .args(["fetch", "--no-daemon", "--json", "--max-bytes", "512", &url])
+            .args(args);
+        command
+    };
+    let miss = fetch(&["--focus", "missing_symbol"])
+        .output()
+        .await
+        .unwrap();
+    assert!(miss.status.success(), "{miss:?}");
+    let meta: Value = serde_json::from_slice(&miss.stdout).unwrap();
+    assert_eq!(meta["focus_outcome"], "no_match");
+    assert!(meta["warning"].as_str().unwrap().contains("remove --focus"));
+    let offset = meta["next_offset"].as_u64().unwrap().to_string();
+    let next = fetch(&[
+        "--offset",
+        &offset,
+        "--expect-sha256",
+        meta["acquired_sha256"].as_str().unwrap(),
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert!(next.status.success(), "{next:?}");
+    let resumed: Value = serde_json::from_slice(&next.stdout).unwrap();
+    assert_ne!(resumed["content"], meta["content"]);
+    assert!(resumed["content"].as_str().unwrap().contains("Paragraph"));
+    assert!(resumed.get("focus_outcome").is_none());
+}

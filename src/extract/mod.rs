@@ -310,8 +310,18 @@ pub struct FeedBoundary {
     pub next_offset: Option<usize>,
 }
 
+/// A ranking signal for the selected excerpt, independent of source completeness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusOutcome {
+    Ranked,
+    MissingLiteral,
+    NoMatch,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
+    pub focus_outcome: Option<FocusOutcome>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_date: Option<String>,
@@ -1058,6 +1068,7 @@ fn finalize_document(
     if doc.feed_ends.is_some() {
         feed::project(doc, options, redact_authenticated_misses);
         if doc.feed_ends.is_some() {
+            focus::annotate(doc, options, redact_authenticated_misses);
             return;
         }
     }
@@ -1099,12 +1110,16 @@ fn finalize_document(
         _ => None,
     };
     let is_outline = matches!(selection, AppliedSelection::Outline);
-    let project = |content: &str| {
+    if matches!(selection, AppliedSelection::Rows { matched: false }) {
+        doc.focus_outcome = Some(FocusOutcome::NoMatch);
+    }
+    let mut project = |content: &str| {
         project_document(
             content,
             options,
             redact_authenticated_misses,
             doc.transcript,
+            &mut doc.focus_outcome,
         )
     };
     let projection = match selection {
@@ -1197,6 +1212,7 @@ fn finalize_document(
     } else if !is_outline {
         doc.slice_origin.source_bytes = doc.content.len();
     }
+    focus::annotate(doc, options, redact_authenticated_misses);
     if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
         let bytes = if matched {
             doc.slice_origin.source_bytes
@@ -1432,7 +1448,7 @@ pub(crate) fn apply_projection_or_slice(
     content: &str,
     options: &ExtractOptions,
 ) -> ProjectionResult {
-    project_document(content, options, false, false)
+    project_document(content, options, false, false, &mut None)
 }
 
 fn project_document(
@@ -1440,6 +1456,7 @@ fn project_document(
     options: &ExtractOptions,
     authenticated: bool,
     transcript: bool,
+    outcome: &mut Option<FocusOutcome>,
 ) -> ProjectionResult {
     let mut max_bytes = options.max_bytes;
     let mut warning = None;
@@ -1461,6 +1478,7 @@ fn project_document(
                     warning: None,
                 };
             }
+            *outcome = Some(FocusOutcome::NoMatch);
             if options.condense_focus_misses {
                 return focus_stub(budget);
             }
@@ -1469,7 +1487,7 @@ fn project_document(
             } else {
                 format!(" {query:?}")
             };
-            warning = Some(format!("focus query{label} matched no sections; showing document prefix — pass --outline to inspect headings"));
+            warning = Some(format!("focus query{label} matched no sections; showing document prefix — remove --focus (MCP focus) before --outline (outline=true) or --offset (offset)"));
         }
     }
 
@@ -2137,4 +2155,42 @@ fn authenticated_focus_miss_redacts_final_warning_and_repairs_fence() {
             .to_string()
             .contains("secretIdentifier"));
     }
+}
+
+#[test]
+fn focus_literals_check_only_excerpt_and_redact_private_queries() {
+    let check = |query: &str, private| {
+        let draft: ExtractedDocumentDraft = ExtractedDocument::plain(
+            None,
+            r"# Pool migration
+
+Use connect\_pool with v2.50 and [the guide](https://docs.test/secretIdentifier)."
+                .into(),
+            false,
+        )
+        .into();
+        draft.finish(
+            &ExtractOptions {
+                focus: Some(query.to_owned()),
+                ..Default::default()
+            },
+            false,
+            false,
+            private,
+        )
+    };
+    let hit = check(r#"pool migration connect_pool v2.50 "the guide""#, false);
+    assert_eq!(
+        hit.focus_outcome,
+        Some(FocusOutcome::Ranked),
+        "{:?}",
+        hit.warning
+    );
+    assert!(hit.warning.is_none());
+    let miss = check("pool migration secretIdentifier", true);
+    assert_eq!(miss.focus_outcome, Some(FocusOutcome::MissingLiteral));
+    assert!(!miss.warning.unwrap().contains("secretIdentifier"));
+    let miss = check("missing_symbol", false);
+    assert_eq!(miss.focus_outcome, Some(FocusOutcome::NoMatch));
+    assert!(miss.warning.unwrap().contains("remove --focus"));
 }

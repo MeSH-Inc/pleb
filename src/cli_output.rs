@@ -99,6 +99,8 @@ pub(crate) struct ExtractOutput<'a> {
     pub(crate) timing_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) warning: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) focus_outcome: Option<pleb::extract::FocusOutcome>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]

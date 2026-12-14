@@ -455,6 +455,8 @@ pub struct FetchOutput {
     pub timing_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -508,6 +510,7 @@ impl FetchOutput {
             slice_origin: document.slice_origin,
             pre_slice_sections: document.pre_slice_sections,
             timing_ms: start.elapsed().as_millis() as u64,
+            focus_outcome: document.focus_outcome,
             warning: document.warning,
             resources: document.resources,
             sections: document.section_matches,
@@ -543,6 +546,8 @@ pub struct FetchMetadataOutput<'a> {
     content_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warning: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    focus_outcome: Option<crate::extract::FocusOutcome>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     resources: &'a [extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -573,6 +578,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             next_offset: res.next_offset,
             timing_ms: res.timing_ms,
             content_bytes: res.content_bytes,
+            focus_outcome: res.focus_outcome,
             warning: res.warning.as_deref(),
             resources: &res.resources,
             sections: &res.sections,

@@ -259,6 +259,7 @@ pub fn run_claude_webfetch_hook(
         })
         .filter(|s| !s.trim().is_empty());
 
+    let guidance = "Use focus for a known term. Otherwise start with outline=true, max_bytes=2000, then request sections (CLI --outline --max-bytes 2000, then --section).";
     match mode {
         HookMode::Fallback => {
             let msg = match sanitized_url {
@@ -270,7 +271,7 @@ pub fn run_claude_webfetch_hook(
             let payload = json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUseFailure",
-                    "additionalContext": msg,
+                    "additionalContext": format!("{msg} {guidance}"),
                 }
             });
             writeln!(stdout, "{payload}")?;
@@ -284,7 +285,7 @@ pub fn run_claude_webfetch_hook(
                 ),
                 None => "Use `mcp__pleb__pleb_fetch` (load via ToolSearch if needed) or `pleb fetch <url>` instead of built-in WebFetch.".to_string(),
             };
-            writeln!(stderr, "{msg}")?;
+            writeln!(stderr, "{msg} {guidance}")?;
             stderr.flush()?;
             Ok(2)
         }
