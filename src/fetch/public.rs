@@ -326,6 +326,11 @@ mod tests {
             ..directory.config()
         })
         .unwrap();
+        let env_proxy = RuntimeContext::new(RuntimeConfig {
+            proxy: crate::transport::ProxyPolicy::from_env_vars(None, None, None),
+            ..directory.config()
+        })
+        .unwrap();
         let pin = CookieDomainPin::parse("example.com").unwrap();
         let jar = PinnedCookieJar::from_json_bytes(
             br#"{"cookies":[{"name":"session","value":"test","domain":"example.com","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"}]}"#,
@@ -336,6 +341,7 @@ mod tests {
 
         for (ctx, expected) in [
             (proxy, PublicRequestError::ExplicitProxy),
+            (env_proxy, PublicRequestError::ExplicitProxy),
             (authenticated, PublicRequestError::AuthenticatedRuntime),
         ] {
             for error in [

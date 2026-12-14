@@ -43,7 +43,7 @@ impl CliError {
     }
 
     pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str =
-        "Session cookies expired or rejected; refresh --storage-state.";
+        "Session cookies expired or rejected; refresh --storage-state or --cookie-header.";
 
     pub(crate) fn from_fetch(err: FetchError) -> Self {
         Self::from_fetch_with_auth(err, false)
@@ -730,9 +730,50 @@ pub(crate) fn markdown_source_cue(
     source: pleb::policy::SourceMode,
     strategy: &str,
 ) -> Option<String> {
-    (source == pleb::policy::SourceMode::Auto
-        && matches!(strategy, "markdown_mirror" | "markdown_negotiated"))
-    .then(|| format!("Using {strategy}. Pass --source literal for live HTML and UI gates."))
+    if source != pleb::policy::SourceMode::Auto {
+        return None;
+    }
+    match strategy {
+        "markdown_mirror" | "markdown_negotiated" => Some(format!(
+            "Using {strategy}. Pass --source literal for live HTML and UI gates."
+        )),
+        "feed_rewrite" => {
+            Some("Using feed_rewrite. Pass --source literal for live HTML.".to_string())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn find_result_cue(find: &pleb::extract::FindResult) -> String {
+    if find.total_matches == 0 {
+        if find.certified_absent {
+            if find.checked_scope.is_empty() {
+                "Find: 0 matches (certified absent across complete document)".to_string()
+            } else {
+                format!(
+                    "Find: 0 matches (certified absent across complete {} document)",
+                    find.checked_scope
+                )
+            }
+        } else {
+            "Find: 0 matches (incomplete document; absence not certified)".to_string()
+        }
+    } else {
+        let noun = if find.total_matches == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        match (find.expanded, find.complete) {
+            (true, true) => format!("Find: {} {noun} (expanded)", find.total_matches),
+            (false, true) => format!("Find: {} {noun}", find.total_matches),
+            (true, false) => format!(
+                "Find: {} {noun} (expanded; incomplete document)",
+                find.total_matches
+            ),
+            (false, false) => format!("Find: {} {noun} (incomplete document)", find.total_matches),
+        }
+    }
 }
 
 pub(crate) fn fetch_stderr_cues(
@@ -744,6 +785,9 @@ pub(crate) fn fetch_stderr_cues(
     let mut cues = Vec::new();
     let surface = Surface::CliFetch;
     cues.extend(markdown_source_cue(options.source, &res.strategy));
+    if let Some(ref find) = res.find_result {
+        cues.push(find_result_cue(find));
+    }
     if res.feed_ends.is_some() {
         cues.extend(feed_cue(
             res.content_bytes,
@@ -868,13 +912,14 @@ mod tests {
         assert_eq!(auth.block_reason, Some(BlockReason::LoginWall));
         assert_eq!(
             cli_error_json(&auth)["hint"],
-            "Session cookies expired or rejected; refresh --storage-state."
+            "Session cookies expired or rejected; refresh --storage-state or --cookie-header."
         );
         assert_eq!(cli_error_json(&auth)["block_reason"], "login_wall");
         let plain = plain_cli_error(&auth);
         assert!(plain.contains("[block_reason: login_wall; do not retry via pleb]"));
-        assert!(plain
-            .ends_with("; hint: Session cookies expired or rejected; refresh --storage-state."));
+        assert!(plain.ends_with(
+            "; hint: Session cookies expired or rejected; refresh --storage-state or --cookie-header."
+        ));
 
         // Non-LoginWall authenticated blocks keep default recovery hint without session-expired text.
         let waf = CliError::from_fetch_with_auth(
@@ -892,5 +937,90 @@ mod tests {
             fetch::recovery_hint("blocked")
         );
         assert!(!plain_cli_error(&waf).contains("refresh --storage-state"));
+    }
+
+    #[test]
+    fn find_result_cue_summarizes_absence_matches_and_sanitizes_on_tty() {
+        use pleb::extract::FindResult;
+
+        let absent_clean = FindResult {
+            digest: Some("abc".into()),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: true,
+            total_matches: 0,
+            expanded: false,
+            matches: Vec::new(),
+        };
+        assert_eq!(
+            find_result_cue(&absent_clean),
+            "Find: 0 matches (certified absent across complete clean document)"
+        );
+
+        let absent_incomplete = FindResult {
+            digest: Some("abc".into()),
+            checked_scope: "clean".into(),
+            complete: false,
+            certified_absent: false,
+            total_matches: 0,
+            expanded: false,
+            matches: Vec::new(),
+        };
+        assert_eq!(
+            find_result_cue(&absent_incomplete),
+            "Find: 0 matches (incomplete document; absence not certified)"
+        );
+
+        let one_expanded = FindResult {
+            digest: Some("abc".into()),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: false,
+            total_matches: 1,
+            expanded: true,
+            matches: Vec::new(),
+        };
+        assert_eq!(find_result_cue(&one_expanded), "Find: 1 match (expanded)");
+
+        let five_matches = FindResult {
+            digest: Some("abc".into()),
+            checked_scope: "clean".into(),
+            complete: true,
+            certified_absent: false,
+            total_matches: 5,
+            expanded: false,
+            matches: Vec::new(),
+        };
+        assert_eq!(find_result_cue(&five_matches), "Find: 5 matches");
+
+        let incomplete_match = FindResult {
+            digest: Some("abc".into()),
+            checked_scope: "clean".into(),
+            complete: false,
+            certified_absent: false,
+            total_matches: 2,
+            expanded: false,
+            matches: Vec::new(),
+        };
+        assert_eq!(
+            find_result_cue(&incomplete_match),
+            "Find: 2 matches (incomplete document)"
+        );
+
+        let poisoned = FindResult {
+            digest: None,
+            checked_scope: "clean\x1b[31m\r\nspoof".into(),
+            complete: true,
+            certified_absent: true,
+            total_matches: 0,
+            expanded: false,
+            matches: Vec::new(),
+        };
+        let poisoned_cue = find_result_cue(&poisoned);
+        let tty_line = format_terminal_stderr_line(&poisoned_cue, true);
+        assert_eq!(
+            tty_line,
+            "Find: 0 matches (certified absent across complete cleanspoof document)"
+        );
     }
 }

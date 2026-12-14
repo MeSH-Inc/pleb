@@ -23,15 +23,85 @@ pub struct FeedRewriteCandidate {
     pub feed_url: Url,
 }
 
+const REDDIT_EXCLUDED_ROOT_SEGMENTS: &[&str] = &[
+    "login", "register", "prefs", "settings", "message", "chat", "api", "media", "gallery", "poll",
+    "s",
+];
+
+fn ends_with_feed_or_json_ext(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    lower.ends_with(".rss") || lower.ends_with(".json")
+}
+
 /// Resolve deterministic feed rewrites (e.g. anonymous Reddit `.rss`) kept
 /// strictly separate from forge raw-source rewrites so `pleb evidence capture`
 /// is never silently redirected to a feed.
-pub fn resolve_feed_rewrite(_url: &Url) -> Option<FeedRewriteCandidate> {
-    None
+pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com"
+    ) {
+        return None;
+    }
+
+    let trimmed_path = url.path().trim_end_matches('/');
+    if ends_with_feed_or_json_ext(trimmed_path) {
+        return None;
+    }
+
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if let Some(&first) = segments.first() {
+        let first_lower = first.to_ascii_lowercase();
+        if REDDIT_EXCLUDED_ROOT_SEGMENTS.contains(&first_lower.as_str()) {
+            return None;
+        }
+    }
+    if segments
+        .last()
+        .is_some_and(|s| ends_with_feed_or_json_ext(s))
+    {
+        return None;
+    }
+
+    let normalized_path = match segments.as_slice() {
+        [] => String::new(),
+        ["search"] => "search".to_string(),
+        ["r", sub] => format!("r/{sub}"),
+        ["r", sub, sort]
+            if matches!(
+                sort.to_ascii_lowercase().as_str(),
+                "new" | "top" | "hot" | "rising"
+            ) =>
+        {
+            format!("r/{sub}/{}", sort.to_ascii_lowercase())
+        }
+        ["comments", id] => format!("comments/{id}"),
+        ["comments", id, slug] => format!("comments/{id}/{slug}"),
+        ["comments", id, slug, cid] => format!("comments/{id}/{slug}/{cid}"),
+        ["r", sub, "comments", id] => format!("r/{sub}/comments/{id}"),
+        ["r", sub, "comments", id, slug] => format!("r/{sub}/comments/{id}/{slug}"),
+        ["r", sub, "comments", id, slug, cid] => format!("r/{sub}/comments/{id}/{slug}/{cid}"),
+        ["u", name] => format!("u/{name}"),
+        ["user", name] => format!("user/{name}"),
+        _ => return None,
+    };
+
+    let mut feed_url = Url::parse(&format!("https://www.reddit.com/{normalized_path}.rss")).ok()?;
+    if let Some(query) = url.query().filter(|q| !q.is_empty()) {
+        feed_url.set_query(Some(query));
+    }
+    Some(FeedRewriteCandidate { feed_url })
 }
 
 /// Resolve deterministic raw-source URLs for supported code forges
-/// (GitHub blobs, GitLab blobs, and GitHub Gists).
+/// (GitHub blobs, GitLab blobs, GitHub Gists, and Codeberg/Forgejo files).
 pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -96,6 +166,28 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
                 raw_url,
                 filename: gist_id.to_string(),
                 kind: RawSourceKind::Code { language: None },
+            })
+        }
+        "codeberg.org" | "www.codeberg.org" => {
+            if url.path().ends_with('/')
+                || segments.len() < 6
+                || segments[2] != "src"
+                || !matches!(segments[3], "branch" | "tag" | "commit")
+            {
+                return None;
+            }
+            let filename = (*segments.last()?).to_string();
+            let kind = classify_filename(&filename)?;
+            let ref_and_path = segments[3..].join("/");
+            let raw_url = Url::parse(&format!(
+                "https://codeberg.org/{}/{}/raw/{}",
+                segments[0], segments[1], ref_and_path
+            ))
+            .ok()?;
+            Some(RawSourceCandidate {
+                raw_url,
+                filename,
+                kind,
             })
         }
         _ => None,
@@ -844,5 +936,169 @@ mod tests {
             &local_origin,
             &Url::parse("file:///etc/passwd").unwrap()
         ));
+    }
+
+    #[test]
+    fn resolves_codeberg_forgejo_raw_sources_and_rejects_binaries_and_non_src() {
+        let cb_md = Url::parse("https://codeberg.org/forgejo/forgejo/src/branch/forgejo/README.md")
+            .unwrap();
+        let cand_md = resolve_raw_source_candidate(&cb_md).unwrap();
+        assert_eq!(
+            cand_md.raw_url.as_str(),
+            "https://codeberg.org/forgejo/forgejo/raw/branch/forgejo/README.md"
+        );
+        assert_eq!(cand_md.filename, "README.md");
+        assert_eq!(cand_md.kind, RawSourceKind::Markdown);
+
+        let cb_tag =
+            Url::parse("https://www.codeberg.org/org/repo/src/tag/v1.2.3/src/main.rs").unwrap();
+        let cand_tag = resolve_raw_source_candidate(&cb_tag).unwrap();
+        assert_eq!(
+            cand_tag.raw_url.as_str(),
+            "https://codeberg.org/org/repo/raw/tag/v1.2.3/src/main.rs"
+        );
+        assert_eq!(
+            cand_tag.kind,
+            RawSourceKind::Code {
+                language: Some("rust")
+            }
+        );
+
+        let cb_commit =
+            Url::parse("https://codeberg.org/org/repo/src/commit/deadbeef/data/items.json")
+                .unwrap();
+        let cand_commit = resolve_raw_source_candidate(&cb_commit).unwrap();
+        assert_eq!(
+            cand_commit.raw_url.as_str(),
+            "https://codeberg.org/org/repo/raw/commit/deadbeef/data/items.json"
+        );
+        assert_eq!(
+            cand_commit.kind,
+            RawSourceKind::StructuredData(DataFormat::Json)
+        );
+
+        for rejected in [
+            "https://codeberg.org/org/repo/src/branch/main/assets/logo.png",
+            "https://codeberg.org/org/repo/src/branch/main",
+            "https://codeberg.org/org/repo/src/branch/main/docs/",
+            "https://codeberg.org/org/repo/src/other/main/README.md",
+            "https://codeberg.org/org/repo/raw/branch/main/README.md",
+            "https://codeberg.org/org/repo/issues/12",
+        ] {
+            assert!(
+                resolve_raw_source_candidate(&Url::parse(rejected).unwrap()).is_none(),
+                "expected no Codeberg raw candidate for {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_anonymous_reddit_feed_rewrites_and_skips_excluded_paths() {
+        let cases = [
+            ("https://reddit.com/", "https://www.reddit.com/.rss"),
+            ("https://www.reddit.com", "https://www.reddit.com/.rss"),
+            (
+                "https://old.reddit.com/r/rust/",
+                "https://www.reddit.com/r/rust.rss",
+            ),
+            (
+                "https://new.reddit.com/r/rust/top/?t=week",
+                "https://www.reddit.com/r/rust/top.rss?t=week",
+            ),
+            (
+                "https://np.reddit.com/r/rust/hot",
+                "https://www.reddit.com/r/rust/hot.rss",
+            ),
+            (
+                "https://www.reddit.com/r/rust/new",
+                "https://www.reddit.com/r/rust/new.rss",
+            ),
+            (
+                "https://www.reddit.com/r/rust/rising?limit=10",
+                "https://www.reddit.com/r/rust/rising.rss?limit=10",
+            ),
+            (
+                "https://www.reddit.com/comments/1abcde",
+                "https://www.reddit.com/comments/1abcde.rss",
+            ),
+            (
+                "https://www.reddit.com/comments/1abcde/post_title/",
+                "https://www.reddit.com/comments/1abcde/post_title.rss",
+            ),
+            (
+                "https://www.reddit.com/comments/1abcde/post_title/xyz987",
+                "https://www.reddit.com/comments/1abcde/post_title/xyz987.rss",
+            ),
+            (
+                "https://www.reddit.com/r/rust/comments/1abcde/",
+                "https://www.reddit.com/r/rust/comments/1abcde.rss",
+            ),
+            (
+                "https://www.reddit.com/r/rust/comments/1abcde/release_1.80/?sort=top#c1",
+                "https://www.reddit.com/r/rust/comments/1abcde/release_1.80.rss?sort=top",
+            ),
+            (
+                "https://www.reddit.com/r/rust/comments/1abcde/release_1.80/fgh123/",
+                "https://www.reddit.com/r/rust/comments/1abcde/release_1.80/fgh123.rss",
+            ),
+            (
+                "https://www.reddit.com/u/rustacean",
+                "https://www.reddit.com/u/rustacean.rss",
+            ),
+            (
+                "https://old.reddit.com/user/rustacean/",
+                "https://www.reddit.com/user/rustacean.rss",
+            ),
+            (
+                "https://www.reddit.com/search?q=async+rust&sort=top&t=year",
+                "https://www.reddit.com/search.rss?q=async+rust&sort=top&t=year",
+            ),
+        ];
+        for (input, expected) in cases {
+            let url = Url::parse(input).unwrap();
+            let got = resolve_feed_rewrite(&url)
+                .unwrap_or_else(|| panic!("expected rewrite for {input}"));
+            assert_eq!(got.feed_url.as_str(), expected, "input={input}");
+            // Must remain strictly separate from forge raw-source rewrites.
+            assert!(resolve_raw_source_candidate(&url).is_none());
+        }
+
+        let excluded = [
+            "https://www.reddit.com/.rss",
+            "https://www.reddit.com/.json",
+            "https://www.reddit.com/r/rust.rss",
+            "https://www.reddit.com/r/rust.json",
+            "https://www.reddit.com/r/rust/top.RSS",
+            "https://www.reddit.com/r/rust/comments/1abcde/.json",
+            "https://www.reddit.com/search.rss?q=rust",
+            "https://www.reddit.com/login",
+            "https://www.reddit.com/register",
+            "https://www.reddit.com/prefs",
+            "https://www.reddit.com/settings/account",
+            "https://www.reddit.com/message/inbox",
+            "https://www.reddit.com/chat",
+            "https://www.reddit.com/api/v1/me",
+            "https://www.reddit.com/media?url=https://example.com",
+            "https://www.reddit.com/gallery/1abcde",
+            "https://www.reddit.com/poll/1abcde",
+            "https://www.reddit.com/s/AbCdEfGh",
+            "https://www.reddit.com/r/rust/s/AbCdEfGh",
+            "https://www.reddit.com/r/rust/wiki/index",
+            "https://www.reddit.com/r/rust/about",
+            "https://www.reddit.com/r/rust/comments/1abcde/slug/cid/extra",
+            "https://i.redd.it/photo.png",
+            "https://redd.it/1abcde",
+            "https://oauth.reddit.com/r/rust",
+            "https://user:pass@www.reddit.com/r/rust",
+            "https://www.reddit.com:8443/r/rust",
+            "https://example.com/r/rust",
+        ];
+        for input in excluded {
+            let url = Url::parse(input).unwrap();
+            assert!(
+                resolve_feed_rewrite(&url).is_none(),
+                "expected no feed rewrite for {input}"
+            );
+        }
     }
 }

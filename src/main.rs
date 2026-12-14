@@ -9,7 +9,7 @@ use auth_command::{
 };
 use cli_output::{
     batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, emit_cli_error,
-    eprint_terminal_block, eprintln_terminal_line, feed_cue, fetch_stderr_cues,
+    eprint_terminal_block, eprintln_terminal_line, feed_cue, fetch_stderr_cues, find_result_cue,
     format_terminal_stderr_line, jsonl_omission_record, markdown_source_cue, plain_error_message,
     plain_manifest, preflight_authenticated_context, print_cdp_status, print_daemon_status,
     print_json, println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin,
@@ -620,12 +620,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let format = opts.extract.format;
                 if render == RenderMode::Cef {
                     return Err(CliError::invalid_input(
-                        "--storage-state cannot be combined with --render cef",
+                        "--storage-state / --cookie-header cannot be combined with --render cef",
                     ));
                 }
                 if render == RenderMode::Cdp && (raw || stage) {
                     return Err(CliError::invalid_input(
-                        "--storage-state cannot combine --render cdp with --raw or --stage",
+                        "--storage-state / --cookie-header cannot combine --render cdp with --raw or --stage",
                     ));
                 }
                 let requires_cdp = opts.scroll_steps > 0
@@ -634,7 +634,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     || format == OutputFormat::Axtree;
                 if requires_cdp && render != RenderMode::Cdp {
                     return Err(CliError::invalid_input(
-                        "with --storage-state, browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp",
+                        "with --storage-state or --cookie-header, browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp",
                     ));
                 }
                 if render == RenderMode::Cdp {
@@ -895,6 +895,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     || (!jsonl
                         && !metadata_only
                         && opts.extract.focus.is_none()
+                        && opts.extract.find.is_none()
                         && opts.extract.sections.is_empty()
                         && !opts.extract.outline));
             let share = BATCH_BYTES / count.unwrap_or(4).max(1);
@@ -1027,6 +1028,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                 };
                                 if let Some(cue) = markdown_source_cue(source, &s.strategy) {
                                     eprintln_terminal_line(&format!("[{target}] {cue}"));
+                                }
+                                if let Some(ref find) = s.find_result {
+                                    eprintln_terminal_line(&format!(
+                                        "[{target}] {}",
+                                        find_result_cue(find)
+                                    ));
                                 }
                                 if s.feed_ends.is_some() {
                                     if let Some(cue) =
@@ -1280,6 +1287,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
                         push_line(&format!("Title: {title}"));
                     }
+                    if let Some(ref find) = doc.find_result {
+                        push_line(&find_result_cue(find));
+                    }
                     if let Some(provenance) = pleb::extract::format_provenance_line(
                         doc.published_date.as_deref(),
                         doc.author.as_deref(),
@@ -1531,6 +1541,12 @@ mod tests {
                 .contains("--source literal"));
             assert!(markdown_source_cue(SourceMode::Negotiate, strategy).is_none());
         }
+        assert_eq!(
+            markdown_source_cue(SourceMode::Auto, "feed_rewrite").as_deref(),
+            Some("Using feed_rewrite. Pass --source literal for live HTML.")
+        );
+        assert!(markdown_source_cue(SourceMode::Literal, "feed_rewrite").is_none());
+        assert!(markdown_source_cue(SourceMode::Negotiate, "feed_rewrite").is_none());
         assert!(markdown_source_cue(SourceMode::Auto, "cronet").is_none());
     }
 

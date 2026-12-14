@@ -1776,16 +1776,36 @@ async fn execute_http1_hops(
         };
         let safe = origin_url
             .as_ref()
-            .is_some_and(|origin| crate::policy::is_safe_redirect_url(origin, &target));
+            .is_some_and(|origin| crate::policy::is_safe_redirect_url(origin, &target))
+            && current_parsed
+                .as_ref()
+                .is_some_and(|cur| crate::policy::is_safe_redirect_url(cur, &target));
         if !safe {
             return Err(anyhow::Error::new(TransportError::new(
                 TransportErrorKind::RedirectBlocked,
                 format!("blocked unsafe redirect to {target}"),
             )));
         }
-        // Never carry old representation validators across a redirect hop.
+        let has_auth_or_public = opts.public_only
+            || opts.web_bot_auth.is_some()
+            || headers.contains_key(http1::header::AUTHORIZATION)
+            || headers.contains_key(http1::header::COOKIE);
+        if has_auth_or_public {
+            let prev_proxied = current_parsed
+                .as_ref()
+                .is_some_and(|cur| no_redirect_client.is_proxied_for_url(cur));
+            let next_proxied = no_redirect_client.is_proxied_for_url(&target);
+            if prev_proxied != next_proxied {
+                return Err(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    "blocked redirect crossing proxy/direct boundary",
+                )));
+            }
+        }
+        // Never carry old representation validators or stale proxy credentials across a redirect hop.
         headers.remove(http1::header::IF_NONE_MATCH);
         headers.remove(http1::header::IF_MODIFIED_SINCE);
+        headers.remove(http1::header::PROXY_AUTHORIZATION);
         if current_parsed
             .as_ref()
             .is_some_and(|prev| prev.origin() != target.origin())
@@ -2421,5 +2441,150 @@ mod tests {
             jar.cookie_header_for(&https_url, now + 1.0).as_deref(),
             Some("shared=1")
         );
+    }
+
+    #[tokio::test]
+    async fn execute_http1_hops_evaluates_env_proxy_per_hop_and_blocks_auth_boundary_crossings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let direct_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let hits = Arc::clone(&direct_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    assert!(
+                        !req.lines()
+                            .any(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:")),
+                        "direct server received Proxy-Authorization: {req}"
+                    );
+                    let resp = if path == "/to-proxied" {
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:65432/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhop-direct"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let direct_port = direct_addr.port();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_auth = req.lines().any(|l| {
+                        l.to_ascii_lowercase()
+                            .starts_with("proxy-authorization: basic ")
+                    });
+                    assert!(has_auth, "proxy hop missing Proxy-Authorization: {req}");
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{direct_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let policy = ProxyPolicy::from_env_vars(
+            Some(&format!("http://user:pass@{proxy_addr}")),
+            None,
+            Some(&format!("127.0.0.1:{}", direct_addr.port())),
+        );
+
+        // 1. Unauthenticated redirect from proxied -> NO_PROXY direct succeeds cleanly without leaking Proxy-Authorization.
+        let client =
+            TransportClient::new_http1_with_policy(policy.clone(), Duration::from_secs(5)).unwrap();
+        let ok = client
+            .get("http://127.0.0.1:65432/start")
+            .await
+            .expect("unauthenticated proxy->direct redirect should succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"hop-direct");
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. public_only fails closed on Env proxy policy.
+        let pub_err = client
+            .get_with_request_options(
+                "https://example.com/",
+                Duration::from_secs(5),
+                64 * 1024,
+                &RequestHeaderOptions {
+                    public_only: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&pub_err),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+
+        // 3. Authenticated (Authorization header) proxy->direct AND direct->proxy redirects fail closed with RedirectBlocked.
+        let raw_h1 = build_http1_client(&policy).unwrap();
+        let mut auth_headers = http1::header::HeaderMap::new();
+        auth_headers.insert(
+            http1::header::AUTHORIZATION,
+            http1::header::HeaderValue::from_static("Bearer secret"),
+        );
+        let p2d = execute_http1_hops(
+            &raw_h1,
+            None,
+            "http://127.0.0.1:65432/start",
+            auth_headers.clone(),
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&p2d),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+        // Direct target must NOT have been contacted after proxy->direct refusal.
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let d2p = execute_http1_hops(
+            &raw_h1,
+            None,
+            &format!("http://{direct_addr}/to-proxied"),
+            auth_headers,
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&d2p),
+            Some(TransportErrorKind::RedirectBlocked)
+        );
+
+        proxy_srv.abort();
+        direct_srv.abort();
     }
 }

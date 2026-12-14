@@ -26,13 +26,13 @@ pub use resources::{
 
 use acquire::{
     acquire_page, classify_cdp_attach_result, map_cdp_error, map_transport_error,
-    resolve_and_check_robots, try_fetch_raw_source,
+    resolve_and_check_robots, try_fetch_feed_rewrite, try_fetch_raw_source,
 };
 use resources::{enrich_document_resources, infer_subresource_dest};
 
 use crate::policy::{
-    compute_safe_referer, resolve_raw_source_candidate, BlockReason, RenderMode, ResourcePolicy,
-    SourceMode, ToolPolicy,
+    compute_safe_referer, resolve_feed_rewrite, resolve_raw_source_candidate, BlockReason,
+    RenderMode, ResourcePolicy, SourceMode, ToolPolicy,
 };
 use crate::transport::cdp::{CdpRenderOptions, CdpRenderer};
 pub(crate) use crate::transport::reveal::MAX_SCROLL_STEPS;
@@ -1212,7 +1212,8 @@ pub async fn fetch_target(
         } => {
             if ctx.is_authenticated() {
                 return Err(FetchError::CdpUnavailable(
-                    "--no-navigate cannot be combined with --storage-state".to_string(),
+                    "--no-navigate cannot be combined with --storage-state or --cookie-header"
+                        .to_string(),
                 ));
             }
             fetch_attached_cdp(ctx, expected_origin.as_deref(), options, is_axtree, start).await
@@ -1337,14 +1338,14 @@ async fn fetch_navigated_with_links(
     if ctx.is_authenticated() {
         if options.render == RenderMode::Cef {
             return Err(FetchError::CefUnavailable(
-                "CEF renderer cannot be used with --storage-state".to_string(),
+                "CEF renderer cannot be used with --storage-state or --cookie-header".to_string(),
             ));
         }
         if (has_browser_actions || options.wait_for_selector.is_some() || is_axtree)
             && options.render != RenderMode::Cdp
         {
             return Err(FetchError::CdpUnavailable(
-                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state"
+                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state or --cookie-header"
                     .to_string(),
             ));
         }
@@ -1439,6 +1440,36 @@ async fn fetch_navigated_with_links(
                     output,
                     discovered_links_with_titles,
                 });
+            }
+        }
+    }
+
+    if effective_source_mode == SourceMode::Auto
+        && options.source == SourceMode::Auto
+        && !ctx.is_authenticated()
+    {
+        if let Some(candidate) = resolve_feed_rewrite(&effective) {
+            if let Some(page) = try_fetch_feed_rewrite(
+                ctx,
+                &effective,
+                &candidate,
+                options,
+                start,
+                acquire::AcquisitionMode::Standard,
+            )
+            .await?
+            {
+                return extract_and_finalize_page_with_links(
+                    ctx,
+                    url,
+                    page,
+                    options,
+                    is_axtree,
+                    authorized_origin.as_ref(),
+                    start,
+                    collect_links,
+                )
+                .await;
             }
         }
     }
@@ -2879,6 +2910,90 @@ mod tests {
 
         // Disguised HTML-as-PNG was safely rejected without failing enrichment.
         assert!(resources[2].staged_path.is_none());
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn env_proxy_refuses_cef_upfront_and_in_renderer_and_disables_page_cache() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use crate::transport::ProxyPolicy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8000);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let cases = [
+            (
+                ProxyPolicy::from_env_vars(
+                    Some("http://proxy.lan:8080"),
+                    Some("http://proxy.lan:8080"),
+                    Some("localhost"),
+                ),
+                "NO_PROXY",
+            ),
+            (
+                ProxyPolicy::from_env_vars(
+                    Some("http://proxy-a.lan:8080"),
+                    Some("http://proxy-b.lan:8080"),
+                    None,
+                ),
+                "HTTP_PROXY",
+            ),
+        ];
+
+        for (policy, expected_fragment) in cases {
+            let ctx = RuntimeContext::new(RuntimeConfig {
+                state_dir: state_dir.clone(),
+                proxy: policy,
+                no_web_bot_auth: true,
+                use_daemon: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+            // 1. Upfront RenderMode::Cef refusal in acquire_page.
+            let err = fetch_document(
+                &ctx,
+                "https://example.com/",
+                &FetchOptions {
+                    render: RenderMode::Cef,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, FetchError::CefUnavailable(ref msg) if msg.contains(expected_fragment)),
+                "expected CefUnavailable containing {expected_fragment}, got {err:?}"
+            );
+
+            // 2. Defense-in-depth in CefRenderer::render.
+            let render_err = ctx
+                .cef
+                .render(
+                    "https://example.com/",
+                    &crate::transport::cef::CefRenderOptions::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                transport_error_kind(&render_err),
+                Some(TransportErrorKind::ProtocolMismatch)
+            );
+            assert!(render_err.to_string().contains(expected_fragment));
+
+            // 3. CDP renderer disabled when Env proxy is active.
+            assert!(ctx.cdp_renderer().is_none());
+        }
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

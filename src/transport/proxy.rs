@@ -217,9 +217,9 @@ pub fn parse_no_proxy_list(raw: &str) -> Vec<NoProxyRule> {
 }
 
 fn parse_no_proxy_rule(token: &str) -> Option<NoProxyRule> {
-    // Preliminary parser; Slice 2B expands full CIDR / wildcard / [IPv6]:port coverage.
     if let Some((ip_part, prefix_part)) = token.split_once('/') {
-        let ip: IpAddr = ip_part.trim().parse().ok()?;
+        let cleaned_ip = ip_part.trim().trim_start_matches('[').trim_end_matches(']');
+        let ip: IpAddr = cleaned_ip.parse().ok()?;
         let prefix_len: u8 = prefix_part.trim().parse().ok()?;
         let max_bits = match ip {
             IpAddr::V4(_) => 32,
@@ -239,36 +239,48 @@ fn parse_no_proxy_rule(token: &str) -> Option<NoProxyRule> {
         .or_else(|| host_part.strip_prefix('.'))
     {
         let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
-        if suffix.is_empty() {
+        if suffix.is_empty() || suffix.contains('*') {
             return None;
         }
         return Some(NoProxyRule::DomainSuffix { suffix, port });
     }
-    let host = host_part.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
+    let normalized = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || normalized.contains('*') {
         return None;
     }
+    let host = match normalized.parse::<IpAddr>() {
+        Ok(ip) => ip.to_string(),
+        Err(_) => normalized,
+    };
     Some(NoProxyRule::Host { host, port })
 }
 
 fn split_host_and_optional_port(token: &str) -> Option<(&str, Option<u16>)> {
     if let Some(rest) = token.strip_prefix('[') {
         let (addr, tail) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
         if tail.is_empty() {
             return Some((addr, None));
         }
-        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        let port = tail
+            .strip_prefix(':')?
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)?;
         return Some((addr, Some(port)));
     }
     if token.parse::<IpAddr>().is_ok() {
         return Some((token, None));
     }
     if let Some((host, port_str)) = token.rsplit_once(':') {
-        if !host.contains(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                return Some((host, Some(port)));
-            }
+        if host.contains(':') {
+            // Multiple colons without brackets and failed IpAddr parse -> malformed IPv6.
+            return None;
         }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some((host, Some(port)));
     }
     Some((token, None))
 }
@@ -278,13 +290,17 @@ pub fn matches_no_proxy(url: &Url, no_proxy: &[NoProxyRule]) -> bool {
     let Some(raw_host) = url.host_str() else {
         return false;
     };
-    let host = raw_host
+    let unbracketed = raw_host
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    let host_ip = unbracketed.parse::<IpAddr>().ok();
+    let host = match host_ip {
+        Some(ip) => ip.to_string(),
+        None => unbracketed,
+    };
     let url_port = url.port_or_known_default();
-    let host_ip = host.parse::<IpAddr>().ok();
 
     for rule in no_proxy {
         match rule {
@@ -347,6 +363,222 @@ fn ip_in_cidr(ip: IpAddr, network: IpAddr, prefix_len: u8) -> bool {
                 .unwrap_or(0);
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
+        (IpAddr::V6(v6), IpAddr::V4(b)) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|a| ip_in_cidr(IpAddr::V4(a), IpAddr::V4(b), prefix_len)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_proxy_matches_all_supported_forms_and_rejects_mismatches() {
+        let rules = parse_no_proxy_list(
+            "localhost, EXAMPLE.COM., .corp.internal., *.staging.org:8443, \
+             api.local:8080, [2001:0db8::0001]:9000, ::1, 10.0.0.0/8, \
+             192.168.1.0/24, fd00::/8, bad:99999, bad:port, 10.0.0.1/33",
+        );
+
+        let should_bypass = [
+            "http://localhost/",
+            "http://LOCALHOST:3000/test",
+            "https://example.com/a",
+            "https://EXAMPLE.COM./a",
+            "https://corp.internal/",
+            "https://sub.corp.internal/path",
+            "https://APP.SUB.CORP.INTERNAL./path",
+            "https://staging.org:8443/",
+            "https://a.staging.org:8443/x",
+            "http://api.local:8080/v1",
+            "http://[2001:db8::1]:9000/metrics",
+            "http://[::1]/health",
+            "http://[::1]:8080/health",
+            "http://10.42.0.7/internal",
+            "http://[::ffff:10.42.0.7]/internal",
+            "http://192.168.1.55:8080/",
+            "http://[fd12:3456::1]/",
+        ];
+        for raw in should_bypass {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                matches_no_proxy(&url, &rules),
+                "expected NO_PROXY match for {raw}"
+            );
+        }
+
+        let should_proxy = [
+            "https://sub.example.com/",
+            "https://notcorp.internal/",
+            "https://a.staging.org/",
+            "https://a.staging.org:443/",
+            "http://api.local:9090/",
+            "http://api.local/",
+            "http://[2001:db8::1]:9001/",
+            "http://[2001:db8::2]:9000/",
+            "http://192.168.2.1/",
+            "http://11.0.0.1/",
+            "http://[fe80::1]/",
+            "https://public.example.org/",
+        ];
+        for raw in should_proxy {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                !matches_no_proxy(&url, &rules),
+                "expected NO_PROXY miss for {raw}"
+            );
+        }
+
+        let wildcard = parse_no_proxy_list(" * ");
+        assert!(matches_no_proxy(
+            &Url::parse("https://anything.example.org/").unwrap(),
+            &wildcard
+        ));
+    }
+
+    #[test]
+    fn env_policy_routes_per_scheme_and_ignores_all_proxy() {
+        let policy = ProxyPolicy::from_env_vars(
+            Some("http://http-proxy.local:8080"),
+            Some("http://https-proxy.local:8443"),
+            Some("bypass.example.com, .internal.lan"),
+        );
+        assert!(policy.is_active());
+        assert!(policy.is_env());
+        assert_eq!(policy.explicit_url(), None);
+        assert_eq!(
+            policy.for_url(&Url::parse("http://public.example.org/a").unwrap()),
+            Some("http://http-proxy.local:8080")
+        );
+        assert_eq!(
+            policy.for_url(&Url::parse("https://public.example.org/a").unwrap()),
+            Some("http://https-proxy.local:8443")
+        );
+        assert_eq!(
+            policy.for_url(&Url::parse("https://bypass.example.com/a").unwrap()),
+            None
+        );
+        assert_eq!(
+            policy.for_url(&Url::parse("http://svc.internal.lan/a").unwrap()),
+            None
+        );
+
+        // Verify ALL_PROXY / all_proxy are never read by ProxyPolicy::from_env().
+        let saved_http = std::env::var_os("http_proxy");
+        let saved_http_up = std::env::var_os("HTTP_PROXY");
+        let saved_https = std::env::var_os("https_proxy");
+        let saved_https_up = std::env::var_os("HTTPS_PROXY");
+        let saved_no = std::env::var_os("no_proxy");
+        let saved_no_up = std::env::var_os("NO_PROXY");
+        let saved_all = std::env::var_os("all_proxy");
+        let saved_all_up = std::env::var_os("ALL_PROXY");
+
+        for var in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+        ] {
+            std::env::remove_var(var);
+        }
+        std::env::set_var("ALL_PROXY", "socks5://ignored-upper.local:1080");
+        std::env::set_var("all_proxy", "socks5://ignored-lower.local:1080");
+
+        let from_env = ProxyPolicy::from_env();
+
+        let restore = |name: &str, val: Option<std::ffi::OsString>| match val {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        };
+        restore("http_proxy", saved_http);
+        restore("HTTP_PROXY", saved_http_up);
+        restore("https_proxy", saved_https);
+        restore("HTTPS_PROXY", saved_https_up);
+        restore("no_proxy", saved_no);
+        restore("NO_PROXY", saved_no_up);
+        restore("all_proxy", saved_all);
+        restore("ALL_PROXY", saved_all_up);
+
+        assert_eq!(
+            from_env,
+            ProxyPolicy::Env {
+                http_proxy: None,
+                https_proxy: None,
+                no_proxy: Vec::new(),
+            }
+        );
+        assert_eq!(
+            from_env.for_url(&Url::parse("https://example.org/").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn debug_redacts_proxy_credentials() {
+        let explicit =
+            ProxyPolicy::Explicit("http://user_secret:pass_secret@proxy.lan:3128".into());
+        let dbg_exp = format!("{explicit:?}");
+        assert!(!dbg_exp.contains("user_secret"), "{dbg_exp}");
+        assert!(!dbg_exp.contains("pass_secret"), "{dbg_exp}");
+        assert!(dbg_exp.contains("http://proxy.lan:3128"), "{dbg_exp}");
+
+        let env = ProxyPolicy::from_env_vars(
+            Some("http://u1_secret:p1_secret@h1.lan:8080"),
+            Some("socks5://u2_secret:p2_secret@h2.lan:1080"),
+            Some("localhost"),
+        );
+        let dbg_env = format!("{env:?}");
+        assert!(!dbg_env.contains("u1_secret"), "{dbg_env}");
+        assert!(!dbg_env.contains("p1_secret"), "{dbg_env}");
+        assert!(!dbg_env.contains("u2_secret"), "{dbg_env}");
+        assert!(!dbg_env.contains("p2_secret"), "{dbg_env}");
+        assert!(dbg_env.contains("http://h1.lan:8080"), "{dbg_env}");
+        assert!(dbg_env.contains("socks5://h2.lan:1080"), "{dbg_env}");
+    }
+
+    #[test]
+    fn cef_proxy_url_refuses_no_proxy_and_split_env_proxies() {
+        assert_eq!(ProxyPolicy::Direct.cef_proxy_url(), Ok(None));
+        assert_eq!(
+            ProxyPolicy::Explicit("http://proxy.lan:8080".into()).cef_proxy_url(),
+            Ok(Some("http://proxy.lan:8080"))
+        );
+
+        let unified = ProxyPolicy::from_env_vars(
+            Some("http://proxy.lan:8080"),
+            Some("http://proxy.lan:8080"),
+            None,
+        );
+        assert_eq!(unified.cef_proxy_url(), Ok(Some("http://proxy.lan:8080")));
+
+        let empty_env = ProxyPolicy::from_env_vars(None, None, None);
+        assert_eq!(empty_env.cef_proxy_url(), Ok(None));
+
+        let with_no_proxy = ProxyPolicy::from_env_vars(
+            Some("http://proxy.lan:8080"),
+            Some("http://proxy.lan:8080"),
+            Some("localhost"),
+        );
+        assert!(with_no_proxy
+            .cef_proxy_url()
+            .unwrap_err()
+            .contains("NO_PROXY"));
+
+        let split = ProxyPolicy::from_env_vars(
+            Some("http://proxy-a.lan:8080"),
+            Some("http://proxy-b.lan:8080"),
+            None,
+        );
+        assert!(split.cef_proxy_url().unwrap_err().contains("HTTP_PROXY"));
+
+        let http_only = ProxyPolicy::from_env_vars(Some("http://proxy-a.lan:8080"), None, None);
+        assert!(http_only.cef_proxy_url().is_err());
+
+        let https_only = ProxyPolicy::from_env_vars(None, Some("http://proxy-b.lan:8080"), None);
+        assert!(https_only.cef_proxy_url().is_err());
     }
 }

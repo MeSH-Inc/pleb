@@ -14,13 +14,13 @@ use crate::context::RuntimeContext;
 use crate::extract;
 use crate::fetch::representation::{combine_evidence, raw_forge_draft};
 use crate::fetch::{
-    acquired_digest, sha256_hex, verify_acquired_digest, AcquiredRepresentation, ContentOutcome,
-    FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
+    acquired_digest, sha256_hex, verify_acquired_digest, AcquiredPage, AcquiredRepresentation,
+    ContentOutcome, FetchError, FetchOptions, FetchOutput, NavigationLinks, ProjectionRecipe,
 };
 use crate::policy::page_cache::{now_unix_secs, AcceptClass};
 use crate::policy::{
-    is_markdown_content_type, is_mirror_acceptable_content_type, PageCacheKey, RawSourceCandidate,
-    RawSourceKind, RenderMode, SiteCache, SourceMode,
+    is_markdown_content_type, is_mirror_acceptable_content_type, FeedRewriteCandidate,
+    PageCacheKey, RawSourceCandidate, RawSourceKind, RenderMode, SiteCache, SourceMode,
 };
 use crate::transport::{
     transport_error_kind, RequestHeaderOptions, TransportClient, TransportErrorKind,
@@ -842,4 +842,465 @@ pub(super) async fn try_fetch_markdown_mirror(
     }
 
     Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::fetch) async fn try_fetch_feed_rewrite(
+    ctx: &RuntimeContext,
+    effective_url: &url::Url,
+    candidate: &FeedRewriteCandidate,
+    options: &FetchOptions,
+    start: Instant,
+    mode: AcquisitionMode<'_>,
+) -> Result<Option<AcquiredPage>, FetchError> {
+    let evidence_capture = mode.is_public_capture();
+    if options.source != SourceMode::Auto || ctx.is_authenticated() || evidence_capture {
+        return Ok(None);
+    }
+
+    if options.public_only {
+        ensure_public_only_url(&candidate.feed_url)?;
+    }
+
+    let feed_str = candidate.feed_url.as_str();
+    if options.respect_robots {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx
+            .robots
+            .is_allowed_with_policy(&robots_client, feed_str, options.public_only)
+            .await
+        {
+            return Ok(None);
+        }
+    }
+
+    let max_bytes = ctx
+        .config
+        .max_response_bytes
+        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+    let req_opts = RequestHeaderOptions {
+        public_only: options.public_only,
+        ..Default::default()
+    };
+    let client = ctx.client().map_err(FetchError::Transport)?;
+    let resp = match execute_acquisition_get(
+        ctx,
+        &client,
+        feed_str,
+        ctx.config.timeout,
+        max_bytes,
+        &req_opts,
+        None,
+        mode,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            if is_terminal_acquisition_error(&err, evidence_capture) {
+                return Err(map_acquisition_error(feed_str, err, max_bytes));
+            }
+            if options.public_only
+                && matches!(
+                    transport_error_kind(&err),
+                    Some(TransportErrorKind::RedirectBlocked)
+                )
+            {
+                return Err(map_transport_error(feed_str, err, max_bytes));
+            }
+            return Ok(None);
+        }
+    };
+
+    if options.respect_robots && resp.final_url != feed_str {
+        let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
+        if !ctx
+            .robots
+            .is_allowed_with_policy(&robots_client, &resp.final_url, options.public_only)
+            .await
+        {
+            return Err(FetchError::RobotsDisallowed {
+                host: url::Url::parse(&resp.final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| candidate.feed_url.host_str().unwrap_or("").to_string()),
+                url: resp.final_url,
+            });
+        }
+    }
+
+    super::reject_probe_challenge(&resp)?;
+    if matches!(resp.status, 403 | 429) {
+        let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+        let is_html = resp.is_html()
+            || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
+        let classification = crate::policy::classify_response_with_headers(
+            resp.status,
+            is_html,
+            Some(feed_str),
+            Some(&resp.final_url),
+            &body_text,
+            &resp.diagnostics,
+            &mut None,
+        );
+        let err = match classification {
+            crate::policy::ResponseClassification::Challenge {
+                status,
+                block_reason,
+                reason,
+            } => FetchError::Challenge {
+                url: resp.final_url,
+                status,
+                block_reason,
+                reason,
+            },
+            crate::policy::ResponseClassification::RateLimited {
+                status,
+                retry_after_secs,
+            } => {
+                let base = match retry_after_secs {
+                    Some(secs) => format!("rate limited by origin (Retry-After: {secs}s)"),
+                    None => "rate limited by origin".to_string(),
+                };
+                FetchError::Blocked {
+                    url: resp.final_url,
+                    status,
+                    reason: crate::policy::BlockReason::RateLimited,
+                    detail: super::escalation::format_block_detail(&base, &resp.diagnostics),
+                }
+            }
+            crate::policy::ResponseClassification::Blocked { status, reason } => {
+                FetchError::Blocked {
+                    url: resp.final_url,
+                    status,
+                    reason,
+                    detail: super::escalation::format_block_detail(
+                        "site blocked the request",
+                        &resp.diagnostics,
+                    ),
+                }
+            }
+            _ => FetchError::Blocked {
+                url: resp.final_url,
+                status: resp.status,
+                reason: if resp.status == 429 {
+                    crate::policy::BlockReason::RateLimited
+                } else {
+                    crate::policy::BlockReason::OriginForbidden
+                },
+                detail: super::escalation::format_block_detail(
+                    "site blocked the request",
+                    &resp.diagnostics,
+                ),
+            },
+        };
+        return Err(map_acquisition_error(feed_str, err.into(), max_bytes));
+    }
+
+    if resp.status != 200 {
+        return Ok(None);
+    }
+
+    let binary_or_html = probe_is_binary_or_html(&resp, true)?;
+    if binary_or_html || resp.is_html() {
+        return Ok(None);
+    }
+
+    let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+    let mime = extract::extract_mime(resp.content_type.as_deref());
+    let trimmed = body_text.trim_start_matches('\u{feff}').trim_start();
+    let is_xml_feed = matches!(
+        mime.as_deref(),
+        Some(
+            "application/rss+xml"
+                | "application/atom+xml"
+                | "application/rdf+xml"
+                | "application/xml"
+                | "text/xml"
+        )
+    );
+    if trimmed.is_empty()
+        || !extract::feed::is_feed_document(mime.as_deref(), &body_text)
+        || (is_xml_feed && !trimmed.starts_with('<'))
+    {
+        return Ok(None);
+    }
+
+    let digest =
+        verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
+    let feed_final_url =
+        url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
+    ctx.site_cache.record(
+        &SiteCache::key(effective_url),
+        ctx.primary_transport_name(),
+        start.elapsed().as_millis() as u64,
+    );
+
+    Ok(Some(AcquiredPage {
+        cache_evidence: Some(resp.cache_evidence),
+        body: resp.body,
+        acquired_sha256: Some(digest),
+        final_url: effective_url.to_string(),
+        extract_base_url: Some(feed_final_url),
+        status_code: resp.status,
+        content_type: resp.content_type,
+        strategy: "feed_rewrite".to_string(),
+        content_outcome: ContentOutcome::Complete,
+        escalated: false,
+        cached: false,
+        warning: None,
+        parsed: None,
+        axtree_text: None,
+        imperative_tools: Vec::new(),
+        capture_meta: Default::default(),
+        pending_pdf_cache: None,
+        mirror_metadata: None,
+        navigational_links: Vec::new(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+    use crate::context::{ensure_private_dir, RuntimeConfig};
+    use crate::policy::BlockReason;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct TempState(PathBuf);
+
+    impl TempState {
+        fn new() -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(7000);
+            std::env::set_var("PLEB_NO_HOME_CEF", "1");
+            std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/pleb-t-{}-{seq}", std::process::id()));
+            ensure_private_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn config(&self) -> RuntimeConfig {
+            RuntimeConfig {
+                state_dir: self.0.clone(),
+                no_web_bot_auth: true,
+                use_daemon: false,
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Drop for TempState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_rewrite_handles_success_terminal_blocks_fallbacks_and_guards() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/ok.rss" => {
+                            let body = r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>r/rust</title><entry><title>Hello</title><link href="https://www.reddit.com/r/rust/comments/abc/hello/"/><content type="html">Body text</content></entry></feed>"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/forbidden.rss" => "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied".to_string(),
+                        "/ratelimit.rss" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".to_string(),
+                        "/challenge.rss" => "HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html>cf</html>".to_string(),
+                        "/html.rss" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 30\r\nConnection: close\r\n\r\n<html><body>oops</body></html>".to_string(),
+                        "/missing.rss" => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = TempState::new();
+        let ctx = RuntimeContext::new(state.config()).unwrap();
+        let effective = url::Url::parse(&format!("http://{addr}/r/rust")).unwrap();
+        let auto_opts = FetchOptions::default();
+
+        // 1. Valid Atom feed returns AcquiredPage with strategy="feed_rewrite" and representation_url.
+        let ok_cand = FeedRewriteCandidate {
+            feed_url: url::Url::parse(&format!("http://{addr}/ok.rss")).unwrap(),
+        };
+        let page = try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &ok_cand,
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::Standard,
+        )
+        .await
+        .unwrap()
+        .expect("expected feed_rewrite page");
+        assert_eq!(page.strategy, "feed_rewrite");
+        assert_eq!(page.final_url, effective.as_str());
+        assert_eq!(
+            page.extract_base_url.as_ref().map(url::Url::as_str),
+            Some(ok_cand.feed_url.as_str())
+        );
+
+        // 2. 403 is terminal (Blocked).
+        let err_403 = try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &FeedRewriteCandidate {
+                feed_url: url::Url::parse(&format!("http://{addr}/forbidden.rss")).unwrap(),
+            },
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::Standard,
+        )
+        .await
+        .err()
+        .expect("403 must be terminal");
+        assert!(matches!(err_403, FetchError::Blocked { status: 403, .. }));
+
+        // 3. 429 is terminal (RateLimited).
+        let err_429 = try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &FeedRewriteCandidate {
+                feed_url: url::Url::parse(&format!("http://{addr}/ratelimit.rss")).unwrap(),
+            },
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::Standard,
+        )
+        .await
+        .err()
+        .expect("429 must be terminal");
+        assert!(matches!(
+            err_429,
+            FetchError::Blocked {
+                status: 429,
+                reason: BlockReason::RateLimited,
+                ..
+            }
+        ));
+
+        // 4. Challenge is terminal (Challenge).
+        let err_chal = try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &FeedRewriteCandidate {
+                feed_url: url::Url::parse(&format!("http://{addr}/challenge.rss")).unwrap(),
+            },
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::Standard,
+        )
+        .await
+        .err()
+        .expect("challenge must be terminal");
+        assert!(matches!(err_chal, FetchError::Challenge { .. }));
+
+        // 5. HTML 200 and 404 gracefully return Ok(None).
+        for path in ["/html.rss", "/missing.rss"] {
+            let res = try_fetch_feed_rewrite(
+                &ctx,
+                &effective,
+                &FeedRewriteCandidate {
+                    feed_url: url::Url::parse(&format!("http://{addr}{path}")).unwrap(),
+                },
+                &auto_opts,
+                Instant::now(),
+                AcquisitionMode::Standard,
+            )
+            .await
+            .unwrap();
+            assert!(res.is_none(), "expected Ok(None) for {path}");
+        }
+
+        // 6. Guards: Literal, Negotiate, PublicEvidenceCapture, and authenticated runtime make ZERO requests.
+        let before_guards = hits.load(Ordering::SeqCst);
+        for mode_src in [SourceMode::Literal, SourceMode::Negotiate] {
+            let opts = FetchOptions {
+                source: mode_src,
+                ..Default::default()
+            };
+            assert!(try_fetch_feed_rewrite(
+                &ctx,
+                &effective,
+                &ok_cand,
+                &opts,
+                Instant::now(),
+                AcquisitionMode::Standard,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        }
+        let robots_client =
+            TransportClient::new_anonymous_cookieless(None, ctx.config.timeout).unwrap();
+        assert!(try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &ok_cand,
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::PublicEvidenceCapture {
+                robots_client: &robots_client,
+            },
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        let pin = CookieDomainPin::parse("localhost").unwrap();
+        let jar = PinnedCookieJar::from_json_bytes(
+            br#"{"cookies":[{"name":"sid","value":"abc","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+            pin,
+        )
+        .unwrap();
+        let auth_ctx = RuntimeContext::new_authenticated(state.config(), jar, None).unwrap();
+        assert!(try_fetch_feed_rewrite(
+            &auth_ctx,
+            &effective,
+            &ok_cand,
+            &auto_opts,
+            Instant::now(),
+            AcquisitionMode::Standard,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before_guards,
+            "guarded invocations must issue zero network requests"
+        );
+
+        server.abort();
+    }
 }

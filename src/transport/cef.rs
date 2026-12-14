@@ -405,7 +405,7 @@ impl CefRenderer {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
         }
-        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefStartupError)?;
+        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefProtocolError)?;
         if let Some(proxy) = resolved_proxy {
             validate_cef_proxy_arg(proxy)?;
         }
@@ -607,7 +607,7 @@ impl CefRenderer {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
         }
 
-        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefStartupError)?;
+        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefProtocolError)?;
         if let Some(proxy) = resolved_proxy {
             let sanitized = validate_cef_proxy_arg(proxy)?;
             cmd.arg(format!("--proxy-server={sanitized}"));

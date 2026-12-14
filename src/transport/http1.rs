@@ -46,6 +46,7 @@ pub mod header {
     pub const IF_NONE_MATCH: &str = "if-none-match";
     pub const LINK: &str = "link";
     pub const LOCATION: &str = "location";
+    pub const PROXY_AUTHORIZATION: &str = "proxy-authorization";
     pub const RETRY_AFTER: &str = "retry-after";
     pub const SET_COOKIE: &str = "set-cookie";
 
@@ -585,18 +586,56 @@ impl ConnectionPool {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ResolvedProxyPolicy {
+    Direct,
+    Explicit(ProxyConfig),
+    Env {
+        http_proxy: Option<ProxyConfig>,
+        https_proxy: Option<ProxyConfig>,
+        no_proxy: Vec<crate::transport::NoProxyRule>,
+    },
+}
+
+impl ResolvedProxyPolicy {
+    fn for_url(&self, url: &Url) -> Option<&ProxyConfig> {
+        match self {
+            Self::Direct => None,
+            Self::Explicit(cfg) => Some(cfg),
+            Self::Env {
+                http_proxy,
+                https_proxy,
+                no_proxy,
+            } => {
+                if crate::transport::proxy::matches_no_proxy(url, no_proxy) {
+                    return None;
+                }
+                match url.scheme() {
+                    "https" => https_proxy.as_ref(),
+                    "http" => http_proxy.as_ref(),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Http1Client {
     tls_config: Arc<rustls::ClientConfig>,
     user_agent: String,
     default_headers: HeaderMap,
-    proxy: Option<ProxyConfig>,
+    proxy_policy: Arc<ResolvedProxyPolicy>,
     redirect_policy: RedirectPolicy,
     default_timeout: Option<Duration>,
     pool: Arc<ConnectionPool>,
 }
 
 impl Http1Client {
+    pub(crate) fn is_proxied_for_url(&self, url: &Url) -> bool {
+        self.proxy_policy.for_url(url).is_some()
+    }
+
     pub fn builder(tls_config: Arc<rustls::ClientConfig>) -> Http1ClientBuilder {
         Http1ClientBuilder {
             tls_config,
@@ -681,15 +720,26 @@ impl Http1ClientBuilder {
                 "user-agent contains invalid HTTP header octets".to_string(),
             ));
         }
-        let proxy = match self.proxy_policy.explicit_url() {
-            Some(raw) => Some(ProxyConfig::parse(raw)?),
-            None => None,
+        let proxy_policy = match self.proxy_policy {
+            crate::transport::ProxyPolicy::Direct => ResolvedProxyPolicy::Direct,
+            crate::transport::ProxyPolicy::Explicit(raw) => {
+                ResolvedProxyPolicy::Explicit(ProxyConfig::parse(&raw)?)
+            }
+            crate::transport::ProxyPolicy::Env {
+                http_proxy,
+                https_proxy,
+                no_proxy,
+            } => ResolvedProxyPolicy::Env {
+                http_proxy: http_proxy.as_deref().map(ProxyConfig::parse).transpose()?,
+                https_proxy: https_proxy.as_deref().map(ProxyConfig::parse).transpose()?,
+                no_proxy,
+            },
         };
         Ok(Http1Client {
             tls_config: self.tls_config,
             user_agent: self.user_agent,
             default_headers: self.default_headers,
-            proxy,
+            proxy_policy: Arc::new(proxy_policy),
             redirect_policy: self.redirect_policy,
             default_timeout: self.default_timeout,
             pool: Arc::new(ConnectionPool::default()),
@@ -804,6 +854,9 @@ impl Http1RequestBuilder {
             // Drain/close the redirect response body cleanly before following.
             resp.drain_small_body().await;
 
+            // Never carry stale proxy credentials across redirect hops.
+            headers.remove(header::PROXY_AUTHORIZATION);
+
             if matches!(status, 301..=303) && method == Method::Post {
                 method = Method::Get;
                 body.clear();
@@ -853,10 +906,14 @@ async fn send_single_hop(
         .port_or_known_default()
         .ok_or_else(|| Http1Error::Builder("request URL is missing port".to_string()))?;
 
+    let hop_proxy = if pinned_addrs.is_some() {
+        None
+    } else {
+        client.proxy_policy.for_url(url)
+    };
     let use_http_absolute_form = !is_https
-        && pinned_addrs.is_none()
         && matches!(
-            client.proxy.as_ref().map(|p| &p.scheme),
+            hop_proxy.map(|p| &p.scheme),
             Some(ProxyScheme::Http | ProxyScheme::Https)
         );
     let allow_keep_alive = pinned_addrs.is_none();
@@ -870,6 +927,7 @@ async fn send_single_hop(
         use_http_absolute_form,
         allow_keep_alive,
         client,
+        hop_proxy,
         request_headers,
         body,
     );
@@ -878,11 +936,7 @@ async fn send_single_hop(
         https: is_https,
         host: host.to_ascii_lowercase(),
         port,
-        proxy: if pinned_addrs.is_some() {
-            None
-        } else {
-            client.proxy.as_ref().map(|p| p.key.clone())
-        },
+        proxy: hop_proxy.map(|p| p.key.clone()),
     };
 
     // Try a pooled keep-alive connection first (retrying once on stale-connection EOF for GET).
@@ -914,7 +968,16 @@ async fn send_single_hop(
         }
     }
 
-    let mut stream = dial_target(client, is_https, host, port, pinned_addrs, deadline).await?;
+    let mut stream = dial_target(
+        client,
+        hop_proxy,
+        is_https,
+        host,
+        port,
+        pinned_addrs,
+        deadline,
+    )
+    .await?;
 
     let parsed = match exchange_on_stream(&mut stream, &wire_request, method, deadline).await {
         Ok(parsed) => parsed,
@@ -946,6 +1009,7 @@ fn serialize_request(
     absolute_form: bool,
     keep_alive: bool,
     client: &Http1Client,
+    hop_proxy: Option<&ProxyConfig>,
     request_headers: &HeaderMap,
     body: &[u8],
 ) -> Vec<u8> {
@@ -990,6 +1054,13 @@ fn serialize_request(
     }
 
     for (name, value) in &client.default_headers {
+        if !absolute_form
+            && name
+                .as_str()
+                .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
+        {
+            continue;
+        }
         if !request_headers.contains_key(name.as_str()) {
             buf.extend_from_slice(name.as_str().as_bytes());
             buf.extend_from_slice(b": ");
@@ -999,6 +1070,13 @@ fn serialize_request(
     }
 
     for (name, value) in request_headers {
+        if !absolute_form
+            && name
+                .as_str()
+                .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
+        {
+            continue;
+        }
         buf.extend_from_slice(name.as_str().as_bytes());
         buf.extend_from_slice(b": ");
         buf.extend_from_slice(value.as_bytes());
@@ -1006,12 +1084,8 @@ fn serialize_request(
     }
 
     if absolute_form {
-        if let Some(auth) = client
-            .proxy
-            .as_ref()
-            .and_then(ProxyConfig::basic_auth_header)
-        {
-            if !request_headers.contains_key("proxy-authorization") {
+        if let Some(auth) = hop_proxy.and_then(ProxyConfig::basic_auth_header) {
+            if !request_headers.contains_key(header::PROXY_AUTHORIZATION) {
                 buf.extend_from_slice(b"Proxy-Authorization: ");
                 buf.extend_from_slice(auth.as_bytes());
                 buf.extend_from_slice(b"\r\n");
@@ -1110,6 +1184,7 @@ async fn wrap_tls(
 
 async fn dial_target(
     client: &Http1Client,
+    hop_proxy: Option<&ProxyConfig>,
     target_https: bool,
     target_host: &str,
     target_port: u16,
@@ -1127,7 +1202,7 @@ async fn dial_target(
         };
     }
 
-    let Some(proxy) = &client.proxy else {
+    let Some(proxy) = hop_proxy else {
         let tcp = dial_tcp_host(target_host, target_port, deadline).await?;
         return if target_https {
             Ok(HttpStream::Tls(Box::new(
@@ -2262,5 +2337,127 @@ mod tests {
             dbg.contains("socks5://127.0.0.1:1080"),
             "Debug missing sanitized key: {dbg}"
         );
+    }
+
+    #[tokio::test]
+    async fn env_proxy_policy_fails_closed_on_malformed_url_and_routes_per_hop_without_auth_leak() {
+        // Malformed HTTP_PROXY or HTTPS_PROXY fails closed at build time.
+        assert!(Http1Client::builder(test_tls_config())
+            .proxy_policy(crate::transport::ProxyPolicy::from_env_vars(
+                Some("ftp://unsupported.local:21"),
+                None,
+                None,
+            ))
+            .build()
+            .is_err());
+        assert!(Http1Client::builder(test_tls_config())
+            .proxy_policy(crate::transport::ProxyPolicy::from_env_vars(
+                None,
+                Some("not a url"),
+                None,
+            ))
+            .build()
+            .is_err());
+
+        // Mock HTTP proxy that verifies absolute-form request and Proxy-Authorization header.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = Arc::clone(&proxy_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    assert!(
+                        first.starts_with("GET http://"),
+                        "HTTP proxy expected absolute-form target, got: {first}"
+                    );
+                    let has_auth = req.lines().any(|l| {
+                        l.to_ascii_lowercase()
+                            .starts_with("proxy-authorization: basic ")
+                    });
+                    assert!(has_auth, "HTTP proxy expected Proxy-Authorization: {req}");
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nvia-proxy",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        // Mock direct origin that asserts origin-form target and ZERO Proxy-Authorization header.
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let hits = Arc::clone(&direct_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    assert!(
+                        first.starts_with("GET /direct "),
+                        "direct origin expected origin-form target, got: {first}"
+                    );
+                    let leaked = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:"));
+                    assert!(!leaked, "direct hop leaked Proxy-Authorization: {req}");
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\ndirect-clean",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let policy = crate::transport::ProxyPolicy::from_env_vars(
+            Some(&format!("http://alice:secret@{proxy_addr}")),
+            None,
+            Some(&format!("127.0.0.1:{}", direct_addr.port())),
+        );
+        let client = Http1Client::builder(test_tls_config())
+            .proxy_policy(policy)
+            .build()
+            .unwrap();
+
+        let mut proxied = client
+            .get("http://proxied.example.test/item")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_all(&mut proxied).await, b"via-proxy");
+
+        // Even with a stale Proxy-Authorization header attached, a direct NO_PROXY hop strips it.
+        let mut direct = client
+            .get(&format!("http://{direct_addr}/direct"))
+            .header(header::PROXY_AUTHORIZATION, "Basic c3RhbGU6bGVhaw==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_all(&mut direct).await, b"direct-clean");
+
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        proxy_srv.abort();
+        direct_srv.abort();
     }
 }

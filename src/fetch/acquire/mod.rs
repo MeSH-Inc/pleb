@@ -7,7 +7,7 @@ mod source;
 #[cfg(test)]
 pub(super) use escalation::is_non_retryable_cef_error;
 pub(super) use escalation::{classify_cdp_attach_result, map_cdp_error, map_transport_error};
-pub(super) use source::{acquire_raw_source, try_fetch_raw_source};
+pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_raw_source};
 
 use cache::{
     cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
@@ -400,7 +400,10 @@ pub(super) async fn acquire_page(
                 &html_key,
             )
     });
-    let cef_available = !evidence_capture && !public_only && ctx.cef.is_available();
+    let cef_available = !evidence_capture
+        && !public_only
+        && ctx.cef.is_available()
+        && ctx.config.proxy.cef_proxy_url().is_ok();
     let cdp_renderer = if evidence_capture || public_only {
         None
     } else {
@@ -410,11 +413,16 @@ pub(super) async fn acquire_page(
     let effective_selector =
         wait_for_selector.or_else(|| rule.and_then(|r| r.wait_for_selector.as_deref()));
 
-    if render_mode == RenderMode::Cef && !cef_available {
-        return Err(FetchError::CefUnavailable(format!(
-            "render=cef requested but pleb-renderer was not found; install CEF ({}) or use --render cdp with --cdp-url",
-            crate::transport::cef::rebuild_command_hint()
-        )));
+    if render_mode == RenderMode::Cef {
+        if let Err(reason) = ctx.config.proxy.cef_proxy_url() {
+            return Err(FetchError::CefUnavailable(reason));
+        }
+        if !cef_available {
+            return Err(FetchError::CefUnavailable(format!(
+                "render=cef requested but pleb-renderer was not found; install CEF ({}) or use --render cdp with --cdp-url",
+                crate::transport::cef::rebuild_command_hint()
+            )));
+        }
     }
     if render_mode == RenderMode::Cdp {
         if ctx.config.proxy.is_active() {

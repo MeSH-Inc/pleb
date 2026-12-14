@@ -649,12 +649,144 @@ impl PinnedCookieJar {
     /// Parses and validates a raw `Cookie:` header (`name=value; ...`) from a
     /// bounded reader (e.g. `stdin`) and pins every cookie to `pin`.
     pub fn from_cookie_header_reader<R: Read>(
-        _reader: R,
-        _pin: CookieDomainPin,
+        reader: R,
+        pin: CookieDomainPin,
     ) -> Result<Self, StorageStateError> {
-        Err(StorageStateError::InvalidCookie(
-            "--cookie-header parsing is not yet implemented".to_string(),
-        ))
+        const MAX_COOKIE_VALUE_BYTES: usize = 4096;
+
+        let mut buf = ZeroizingBytes::new(Vec::with_capacity(4096));
+        let mut limited = reader.take(MAX_COOKIE_HEADER_BYTES as u64 + 1);
+        limited
+            .read_to_end(&mut buf.0)
+            .map_err(|err| StorageStateError::ReadFailed(err.kind().to_string()))?;
+        if buf.as_slice().len() > MAX_COOKIE_HEADER_BYTES {
+            return Err(StorageStateError::InputTooLarge {
+                limit: MAX_COOKIE_HEADER_BYTES,
+            });
+        }
+
+        let text = std::str::from_utf8(buf.as_slice()).map_err(|_| {
+            StorageStateError::InvalidCookie("cookie header input must be valid UTF-8".to_string())
+        })?;
+        let trimmed = text
+            .trim_matches([' ', '\t'])
+            .trim_end_matches(['\r', '\n'])
+            .trim_matches([' ', '\t']);
+        if trimmed
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || (b.is_ascii_control() && b != b'\t'))
+        {
+            return Err(StorageStateError::InvalidCookie(
+                "cookie header must not contain embedded newlines or control characters"
+                    .to_string(),
+            ));
+        }
+
+        let mut body = if starts_with_ascii_ci(trimmed, "cookie:") {
+            trimmed["cookie:".len()..].trim_start_matches([' ', '\t'])
+        } else {
+            trimmed
+        };
+        while let Some(rest) = body.trim_end_matches([' ', '\t']).strip_suffix(';') {
+            body = rest;
+        }
+        body = body.trim_matches([' ', '\t']);
+        if body.is_empty() {
+            return Err(StorageStateError::NoUsableCookies {
+                pin: pin.host().to_string(),
+            });
+        }
+
+        let mut cookies = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut next_order = 0u64;
+        let mut serialized_len = 0usize;
+
+        for segment in body.split(';') {
+            let pair = segment.trim_matches([' ', '\t']);
+            let Some((name, value)) = pair.split_once('=') else {
+                return Err(StorageStateError::InvalidCookie(
+                    "cookie header entry must be in name=value form".to_string(),
+                ));
+            };
+            if !is_valid_cookie_name(name) {
+                return Err(StorageStateError::InvalidCookie(
+                    "cookie name is not a valid RFC 7230 token".to_string(),
+                ));
+            }
+            if value.len() > MAX_COOKIE_VALUE_BYTES {
+                return Err(StorageStateError::InvalidCookie(format!(
+                    "cookie '{name}' value exceeds {MAX_COOKIE_VALUE_BYTES} byte limit"
+                )));
+            }
+            if !is_valid_cookie_value(value) {
+                return Err(StorageStateError::InvalidCookie(format!(
+                    "cookie '{name}' has invalid RFC 6265 value octets"
+                )));
+            }
+            if pin.is_localhost()
+                && (starts_with_ascii_ci(name, "__Host-")
+                    || starts_with_ascii_ci(name, "__Secure-"))
+            {
+                return Err(StorageStateError::InvalidCookie(
+                    "__Host- and __Secure- cookie prefixes require HTTPS and cannot be used with a localhost HTTP pin"
+                        .to_string(),
+                ));
+            }
+            if !seen_names.insert(name.to_string()) {
+                return Err(StorageStateError::DuplicateCookieIdentity);
+            }
+            if cookies.len() >= MAX_PINNED_COOKIES {
+                return Err(StorageStateError::TooManyPinnedCookies {
+                    limit: MAX_PINNED_COOKIES,
+                });
+            }
+
+            if !cookies.is_empty() {
+                serialized_len += 2; // "; "
+            }
+            serialized_len += name.len() + 1 + value.len();
+            if serialized_len > MAX_COOKIE_HEADER_BYTES {
+                return Err(StorageStateError::CookieHeaderTooLarge {
+                    actual: serialized_len,
+                    limit: MAX_COOKIE_HEADER_BYTES,
+                });
+            }
+
+            let host_only = pin.is_localhost() || starts_with_ascii_ci(name, "__Host-");
+            let secure = !pin.is_localhost();
+            let path = "/".to_string();
+            validate_cookie_prefixes(name, secure, host_only, &path)?;
+
+            cookies.push(PinnedCookie {
+                name: name.to_string(),
+                value: SecretString::new(value),
+                domain: pin.host().to_string(),
+                host_only,
+                path,
+                expires: None,
+                http_only: false,
+                secure,
+                same_site: SameSite::Lax,
+                order: next_order,
+            });
+            next_order += 1;
+        }
+
+        if cookies.is_empty() {
+            return Err(StorageStateError::NoUsableCookies {
+                pin: pin.host().to_string(),
+            });
+        }
+
+        Ok(Self {
+            pin,
+            cookies,
+            origins: BTreeMap::new(),
+            next_order,
+            excluded_out_of_pin_count: 0,
+            expired_dropped_count: 0,
+        })
     }
 
     /// Parses and validates `storageState.json` bytes against `pin` at the
@@ -2281,5 +2413,181 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "theme");
         assert_eq!(entries[0].value.as_str(), "dark");
+    }
+
+    #[test]
+    fn cookie_header_reader_parses_pins_and_validates_strictly() {
+        // 1. Domain pin: optional Cookie: prefix, trailing semicolon, '=' in base64 value, Secure + Lax.
+        let pin = CookieDomainPin::parse("example.com").unwrap();
+        let jar = PinnedCookieJar::from_cookie_header_reader(
+            "  Cookie: sid=tok==; __Host-csrf=hval; __Secure-pref=1;  \r\n".as_bytes(),
+            pin,
+        )
+        .unwrap();
+        assert_eq!(jar.cookie_count(), 3);
+        let apex = origin("https://example.com");
+        let sub = origin("https://app.example.com");
+        let http_apex = origin("http://example.com");
+        let off_pin = origin("https://evil.org");
+
+        let apex_hdr = jar
+            .cookie_header_for(
+                &apex,
+                "/dash",
+                CookieRequestContext::top_level(None, false),
+                NOW,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apex_hdr.as_str(),
+            "sid=tok==; __Host-csrf=hval; __Secure-pref=1"
+        );
+        assert!(!format!("{apex_hdr:?}").contains("tok=="));
+
+        // __Host- cookie is host-only (withheld from subdomains), regular + __Secure- sent to subdomain.
+        let sub_hdr = jar
+            .cookie_header_for(
+                &sub,
+                "/dash",
+                CookieRequestContext::top_level(None, false),
+                NOW,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_hdr.as_str(), "sid=tok==; __Secure-pref=1");
+
+        // Never sent over HTTP on non-localhost or off-pin.
+        assert!(jar
+            .cookie_header_for(
+                &http_apex,
+                "/",
+                CookieRequestContext::top_level(None, false),
+                NOW
+            )
+            .unwrap()
+            .is_none());
+        assert!(jar
+            .cookie_header_for(
+                &off_pin,
+                "/",
+                CookieRequestContext::top_level(None, false),
+                NOW
+            )
+            .unwrap()
+            .is_none());
+
+        // 2. Localhost pin: allows HTTP localhost:<port> with host_only=true, secure=false; rejects __Host-/__Secure-.
+        let local_pin = CookieDomainPin::parse("localhost").unwrap();
+        let local_jar = PinnedCookieJar::from_cookie_header_reader(
+            "cookie: a=1; b=2\n".as_bytes(),
+            local_pin.clone(),
+        )
+        .unwrap();
+        let local_origin =
+            CanonicalOrigin::from_url(&Url::parse("http://localhost:8080").unwrap()).unwrap();
+        assert_eq!(
+            local_jar
+                .cookie_header_for(
+                    &local_origin,
+                    "/app",
+                    CookieRequestContext::top_level(None, false),
+                    NOW,
+                )
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "a=1; b=2"
+        );
+        for prefix_hdr in [
+            "__Host-sid=1",
+            "__Secure-sid=1",
+            "__host-sid=1",
+            "__SECURE-sid=1",
+        ] {
+            let err = PinnedCookieJar::from_cookie_header_reader(
+                prefix_hdr.as_bytes(),
+                local_pin.clone(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, StorageStateError::InvalidCookie(ref msg) if msg.contains("HTTPS")),
+                "expected HTTPS prefix refusal for {prefix_hdr}, got {err:?}"
+            );
+        }
+
+        // 3. Rejects empty, malformed, embedded CR/LF/control chars, duplicates, oversized value, oversized input, >128 cookies.
+        let pin = CookieDomainPin::parse("example.com").unwrap();
+        for empty in ["", "   \r\n", "Cookie:   ", "Cookie: ; ; "] {
+            assert!(
+                matches!(
+                    PinnedCookieJar::from_cookie_header_reader(empty.as_bytes(), pin.clone()),
+                    Err(StorageStateError::NoUsableCookies { .. })
+                ),
+                "expected NoUsableCookies for {empty:?}"
+            );
+        }
+        for invalid in [
+            "a=1\nb=2",
+            "a=1\r\nX-Inject: 1",
+            "a=1\x00",
+            "a=1\x1b[31m",
+            "no_equals_sign",
+            "=novalue",
+            "bad name=1",
+            "a=bad value",
+            "a=1; ; b=2",
+        ] {
+            assert!(
+                matches!(
+                    PinnedCookieJar::from_cookie_header_reader(invalid.as_bytes(), pin.clone()),
+                    Err(StorageStateError::InvalidCookie(_))
+                ),
+                "expected InvalidCookie for {invalid:?}"
+            );
+        }
+        assert!(matches!(
+            PinnedCookieJar::from_cookie_header_reader(b"a=1; a=2".as_slice(), pin.clone()),
+            Err(StorageStateError::DuplicateCookieIdentity)
+        ));
+        let long_val = format!("a={}", "x".repeat(4097));
+        assert!(matches!(
+            PinnedCookieJar::from_cookie_header_reader(long_val.as_bytes(), pin.clone()),
+            Err(StorageStateError::InvalidCookie(_))
+        ));
+        let too_large = "a=".to_string() + &"x".repeat(MAX_COOKIE_HEADER_BYTES);
+        assert!(matches!(
+            PinnedCookieJar::from_cookie_header_reader(too_large.as_bytes(), pin.clone()),
+            Err(StorageStateError::InputTooLarge {
+                limit: MAX_COOKIE_HEADER_BYTES
+            })
+        ));
+        let too_many: String = (0..=MAX_PINNED_COOKIES)
+            .map(|i| format!("c{i}=1"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(matches!(
+            PinnedCookieJar::from_cookie_header_reader(too_many.as_bytes(), pin.clone()),
+            Err(StorageStateError::TooManyPinnedCookies {
+                limit: MAX_PINNED_COOKIES
+            })
+        ));
+        // Tight `;`-packed input within raw byte limit that overflows MAX_COOKIE_HEADER_BYTES when normalized with `"; "`.
+        let packed = format!(
+            "c0={};c1={};c2={};c3={};c4={}",
+            "a".repeat(4090),
+            "b".repeat(4090),
+            "c".repeat(4090),
+            "d".repeat(4090),
+            "e".repeat(5)
+        );
+        assert_eq!(packed.len(), MAX_COOKIE_HEADER_BYTES);
+        assert!(matches!(
+            PinnedCookieJar::from_cookie_header_reader(packed.as_bytes(), pin),
+            Err(StorageStateError::CookieHeaderTooLarge {
+                limit: MAX_COOKIE_HEADER_BYTES,
+                ..
+            })
+        ));
     }
 }
