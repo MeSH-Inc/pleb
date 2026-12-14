@@ -291,7 +291,8 @@ def run_pleb_mcp_fetch(
             return proc.returncode or 1, response.get("error", {}), visible, elapsed_ms
         text = result["content"][0]["text"]
         if result.get("isError") is True:
-            error = json_object(text)
+            # MCP errors are typed by `kind` in structuredContent and carry no exit code.
+            error = result.get("structuredContent") or json_object(text)
             return error.get("exit_code", 1), error, text, elapsed_ms
         metadata = result["structuredContent"]
         visible = text + compact_json(metadata)
@@ -313,15 +314,19 @@ def acquisition_fields(item: dict[str, Any], challenge_classified: bool = False)
 
 
 def is_challenge(exit_code: int, payload: dict[str, Any]) -> bool:
-    return exit_code == 2 and payload.get("kind") == "challenge"
+    return exit_code != 0 and payload.get("kind") == "challenge"
 
 
 def matches_unavailable(signal: str, exit_code: int, payload: dict[str, Any]) -> bool:
+    """Match an honest-unavailable signal on both surfaces.
+
+    `incomplete_shell` is a successful fetch flagged as a JavaScript shell. Any
+    other signal names the error `kind`, which the CLI's JSON and the MCP
+    `structuredContent` both carry; MCP errors have no exit code.
+    """
     if signal == "incomplete_shell":
         return exit_code == 0 and payload.get("content_outcome") == "incomplete_shell"
-    if signal == "challenge":
-        return is_challenge(exit_code, payload)
-    return signal == f"exit_{exit_code}" and exit_code != 0
+    return exit_code != 0 and payload.get("kind") == signal
 
 
 def item_evidence(item: dict[str, Any]) -> str:

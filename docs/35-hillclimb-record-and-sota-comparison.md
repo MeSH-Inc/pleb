@@ -169,7 +169,7 @@ Limits of this result:
 
 - The task set was written in this repository and `--focus` was developed against it. It shows the size of the effect, not an independent ranking.
 - The external rows are static extractors given frozen HTML. They have no way to signal a challenge or shell, so their false-usable counts reflect a missing feature rather than a bug. The BM25 row re-implements Crawl4AI's filter pattern; it is not Crawl4AI itself.
-- `pleb_mcp_focus` scored 9/9 answerable at 4,000 tokens with 0 false-usable, but only 1/4 on the unavailable cases: three returned short error payloads that the harness did not recognise as honest. Whether that is harness drift or an MCP error-shape gap was not investigated here.
+- `pleb_mcp_focus` scored 9/9 answerable at 4,000 tokens with 0 false-usable, but only 1/4 on the unavailable cases: three returned short error payloads that the harness did not recognise as honest. Whether that is harness drift or an MCP error-shape gap was not investigated here. **Resolved 2026-12-14: harness drift.** MCP errors carry no exit code by design and are typed by `kind` in `structuredContent`; the harness parsed only the prose and expected exit codes. With the harness reading `kind` on both surfaces, `pleb_mcp_focus` scores 4/4 unavailable and 13/13 at 4,000 tokens (11/13 at 1,200), identical to `pleb_focus_cli`, with the binary installed before the fix as well as after. The same check found one product defect: an MCP 404 told the agent to check its tool arguments and permissions; it now gives the CLI's hint to check the URL or map the site.
 - Multi-URL batch track: focused batch completed 1 of 2 workflows inside the 4,000-token budget; unfocused batch completed 0 of 2.
 - The live track against Jina Reader and Firecrawl was not run.
 
@@ -608,5 +608,5 @@ On mixed pages it is mid-field among heuristic extractors and far from the model
 2. Climb WebMainBench under `docs/36`. Done: first score (0.653 direct, 0.704 dialect-neutral) and re-score after the A12 change (0.672 / 0.723; A13). Next: recover the pages where A12 dropped body content (recall −0.015). Targets in order: pass magic-html (0.714) on the direct score, then 0.75; lift `formula_edit` above the heuristic rows by ending TeX escaping; lift `table_edit` past 0.40.
 3. Run the live track of `bench/task_eval` against Jina Reader and Firecrawl and record the result.
 4. Publish a no-evasion unblock rate from the canary set, stated beside Wick's Cronet-only figure.
-5. Resolve the `pleb_mcp_focus` 1/4 honest-unavailable result from A10.
+5. ~~Resolve the `pleb_mcp_focus` 1/4 honest-unavailable result from A10.~~ Done 2026-12-14: harness drift (A10).
 6. Record an `s8` SEI run so Wave I has a measured outcome.

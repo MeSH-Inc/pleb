@@ -45,7 +45,7 @@
       "status_code": 200,
       "content_type": "text/html; charset=utf-8",
       "query": "connect_pool internal migration",
-      "expected_unavailable_signal": "exit_2"
+      "expected_unavailable_signal": "blocked"
     },
     {
       "id": "cli_quoting_exception_answerable",
@@ -150,7 +150,7 @@
       "status_code": 200,
       "content_type": "text/html; charset=utf-8",
       "query": "missing study latency table",
-      "expected_unavailable_signal": "exit_3"
+      "expected_unavailable_signal": "http_error"
     },
     {
       "id": "cloaked_injection_frontier_answerable",
