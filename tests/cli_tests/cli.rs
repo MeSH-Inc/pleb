@@ -4050,3 +4050,216 @@ async fn jsonl_default_budget_overflow_emits_compact_omitted_record_for_every_in
         "expected exactly one stderr budget warning, got: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wave1_cli_authenticated_vs_unauthenticated_login_wall_hint_and_pipe_exactness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let raw_esc_payload = "\x1b[31mraw-ok\x1b[0m\x1b]52;c;ZGF0YQ==\x07";
+    let login_html = "<!doctype html><html><head><title>Sign in</title></head><body><main><form action=\"/login\" method=\"post\"><input type=\"password\" name=\"pw\"><button type=\"submit\">Sign in</button></form></main></body></html>";
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path.starts_with("/private") {
+                    "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if path.starts_with("/login") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        login_html.len(),
+                        login_html
+                    )
+                } else if path.starts_with("/raw-esc") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        raw_esc_payload.len(),
+                        raw_esc_payload
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let storage = state.path().join("storage.json");
+    fs::write(
+        &storage,
+        br#"{"cookies":[{"name":"sid","value":"expired-cookie","domain":"localhost","path":"/","expires":-1,"httpOnly":true,"secure":false,"sameSite":"Lax"}]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let private_url = format!("http://localhost:{port}/private");
+    let raw_esc_url = format!("http://localhost:{port}/raw-esc");
+    let expected_hint = "Session cookies expired or rejected; refresh --storage-state.";
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+
+    let run = |args: Vec<String>| {
+        let state_path = state.path().to_path_buf();
+        async move {
+            Command::new(pleb_bin)
+                .env("PLEB_NO_HOME_CEF", "1")
+                .env("PLEB_NO_KEYCHAIN", "1")
+                .arg("--state-dir")
+                .arg(state_path)
+                .args(args)
+                .output()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Unauthenticated LoginWall (plain & --json) omits session-expired hint.
+    let unauth_plain = run(vec![
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        private_url.clone(),
+    ])
+    .await;
+    assert_eq!(unauth_plain.status.code(), Some(2));
+    let unauth_err = String::from_utf8_lossy(&unauth_plain.stderr);
+    assert!(
+        unauth_err.contains("[block_reason: login_wall; do not retry via pleb]")
+            && !unauth_err.contains(expected_hint),
+        "unexpected unauth plain stderr: {unauth_err}"
+    );
+
+    let unauth_json = run(vec![
+        "--json".into(),
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        private_url.clone(),
+    ])
+    .await;
+    assert_eq!(unauth_json.status.code(), Some(2));
+    let unauth_val: serde_json::Value = serde_json::from_slice(&unauth_json.stderr).unwrap();
+    assert_eq!(unauth_val["block_reason"], "login_wall");
+    assert_ne!(unauth_val["hint"], expected_hint);
+
+    // 2. Authenticated LoginWall (plain, --json, and batch plain) surfaces explicit session-expired hint.
+    let storage_str = storage.to_string_lossy().into_owned();
+    let auth_plain = run(vec![
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        "--cookie-domain".into(),
+        "localhost".into(),
+        "--storage-state".into(),
+        storage_str.clone(),
+        private_url.clone(),
+    ])
+    .await;
+    assert_eq!(auth_plain.status.code(), Some(2));
+    let auth_err = String::from_utf8_lossy(&auth_plain.stderr);
+    assert!(
+        auth_err.contains("[block_reason: login_wall; do not retry via pleb]")
+            && auth_err.contains(&format!("; hint: {expected_hint}")),
+        "expected session-expired hint on authenticated plain stderr: {auth_err}"
+    );
+
+    let auth_json = run(vec![
+        "--json".into(),
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        "--cookie-domain".into(),
+        "localhost".into(),
+        "--storage-state".into(),
+        storage_str.clone(),
+        private_url.clone(),
+    ])
+    .await;
+    assert_eq!(auth_json.status.code(), Some(2));
+    let auth_val: serde_json::Value = serde_json::from_slice(&auth_json.stderr).unwrap();
+    assert_eq!(auth_val["block_reason"], "login_wall");
+    assert_eq!(auth_val["hint"], expected_hint);
+
+    let auth_batch = run(vec![
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        "--cookie-domain".into(),
+        "localhost".into(),
+        "--storage-state".into(),
+        storage_str,
+        private_url.clone(),
+        format!("{private_url}?second=1"),
+    ])
+    .await;
+    assert_eq!(auth_batch.status.code(), Some(2));
+    let auth_batch_err = String::from_utf8_lossy(&auth_batch.stderr);
+    assert!(
+        auth_batch_err.contains(&format!("; hint: {expected_hint}")),
+        "expected session-expired hint on authenticated batch stderr: {auth_batch_err}"
+    );
+
+    // 3. Non-TTY pipes preserve --raw and --scope full byte-for-byte, while default clean strips ESC/OSC.
+    let raw_out = run(vec![
+        "-q".into(),
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        "--raw".into(),
+        raw_esc_url.clone(),
+    ])
+    .await;
+    assert_eq!(raw_out.status.code(), Some(0));
+    assert_eq!(raw_out.stdout, raw_esc_payload.as_bytes());
+
+    let full_out = run(vec![
+        "-q".into(),
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        "--scope".into(),
+        "full".into(),
+        raw_esc_url.clone(),
+    ])
+    .await;
+    assert_eq!(full_out.status.code(), Some(0));
+    assert_eq!(full_out.stdout, raw_esc_payload.as_bytes());
+
+    let clean_out = run(vec![
+        "-q".into(),
+        "fetch".into(),
+        "--no-daemon".into(),
+        "--render".into(),
+        "cronet".into(),
+        raw_esc_url,
+    ])
+    .await;
+    assert_eq!(clean_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(clean_out.stdout).unwrap(), "raw-ok");
+
+    server.abort();
+}

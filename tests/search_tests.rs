@@ -2577,3 +2577,85 @@ async fn http_400_naming_exhausted_credits_benches_the_provider() {
     serper_srv.abort();
     brave_srv.abort();
 }
+
+#[tokio::test]
+async fn wave1_remote_provider_results_strip_esc_osc_c1_controls_end_to_end() {
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let payload = serde_json::json!({
+        "web": {
+            "results": [
+                {
+                    "title": "\u{001b}[31mRust\u{001b}[0m \u{001b}]52;c;ZGF0YQ==\u{0007}Safety [31m\r\nSpoof",
+                    "url": "https://docs.example.org/rust\u{001b}]8;;evil\u{0007}",
+                    "description": "Body \u{001b}]52;c;ZGF0YQ==\u{0007}\u{009b}2Jwith \u{009d}0;spoof\u{009c}literal [31m text\u{0000}\u{007f}.",
+                    "extra_snippets": [
+                        "\u{001b}[32mExtra\u{001b}[0m snippet [31m\u{0007}",
+                        "\u{001b}]0;only-osc\u{0007}"
+                    ],
+                    "page_age": "2026-05-01T00:00:00Z"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (brave_base, _, brave_srv) =
+        spawn_mock_server(move |_, _| MockHttpResponse::json(200, &payload)).await;
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        ..ProviderEndpoints::default()
+    };
+    let _env = EnvGuard::new(&[("BRAVE_API_KEY", "b-key")]);
+    let ctx = test_ctx(state_guard.path().to_path_buf());
+    let resp = search_with_endpoints(
+        &ctx,
+        "rust safety",
+        &SearchOptions {
+            limit: SearchLimit::new(3).unwrap(),
+            provider: SearchProvider::Brave,
+            extra_snippets: true,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(resp.results.len(), 1);
+    let item = &resp.results[0];
+    assert_eq!(item.title, "Rust Safety [31m Spoof");
+    assert_eq!(item.url, "https://docs.example.org/rust");
+    assert_eq!(item.snippet, "Body with literal [31m text.");
+    assert_eq!(item.extra_snippets, vec!["Extra snippet [31m"]);
+    assert_eq!(item.published_date.as_deref(), Some("2026-05-01"));
+
+    let json = serde_json::to_string(&resp).unwrap();
+    let rendered = pleb::search::format_results(&resp);
+    let urls = pleb::search::format_urls_only(&resp);
+    for surface in [&json, &rendered, &urls] {
+        for forbidden in [
+            "\x1b",
+            "\x07",
+            "\u{009b}",
+            "\u{009d}",
+            "\u{009c}",
+            "\\u001b",
+            "\\u009b",
+            "\\u009d",
+            "52;c;ZGF0YQ==",
+            "spoof",
+            "only-osc",
+            "evil",
+        ] {
+            assert!(
+                !surface.contains(forbidden),
+                "search output leaked {forbidden:?}: {surface}"
+            );
+        }
+    }
+    assert!(rendered.contains("[31m"), "{rendered}");
+    assert_eq!(urls, "https://docs.example.org/rust");
+
+    brave_srv.abort();
+}
