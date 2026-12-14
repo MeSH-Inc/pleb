@@ -24,6 +24,30 @@ pub fn is_feed_document(mime: Option<&str>, body: &str) -> bool {
     }
 }
 
+/// Returns `true` only when `body` actually parses as a supported XML (RSS/Atom/RDF)
+/// or JSON Feed for the given `Content-Type` header (or when `content_type` is absent).
+pub fn is_parseable_feed(body: &str, content_type: Option<&str>) -> bool {
+    let mime = super::extract_mime(content_type);
+    match mime.as_deref() {
+        Some("application/feed+json") => parse_json_feed(body, 1).is_some(),
+        Some("application/json") => {
+            looks_like_json_feed(body) && parse_json_feed(body, 1).is_some()
+        }
+        Some(
+            "application/rss+xml"
+            | "application/atom+xml"
+            | "application/rdf+xml"
+            | "application/xml"
+            | "text/xml",
+        ) => parse_xml_feed(body, 1).is_some(),
+        None => {
+            parse_xml_feed(body, 1).is_some()
+                || (looks_like_json_feed(body) && parse_json_feed(body, 1).is_some())
+        }
+        _ => false,
+    }
+}
+
 fn looks_like_json_feed(body: &str) -> bool {
     body.contains("jsonfeed.org/version/1")
         && serde_json::from_str::<serde_json::Value>(body)
@@ -60,7 +84,9 @@ pub fn extract_feed(
     };
 
     let inner = options.without_projection_or_slice();
+    let skip_excerpt = options.find.is_some();
     let budget = if options.focus.is_none()
+        && options.find.is_none()
         && options.sections.is_empty()
         && !options.outline
         && options.offset == 0
@@ -70,10 +96,10 @@ pub fn extract_feed(
         usize::MAX
     };
     let total = feed.total_entries;
-    let parts = match options.format {
+    let (parts, any_excerpted) = match options.format {
         // Fragments are compacted separately so adjacent equal entry titles survive.
-        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner)?,
-        OutputFormat::Text => render_feed_text(&feed, page_url, &inner),
+        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner, skip_excerpt)?,
+        OutputFormat::Text => render_feed_text(&feed, page_url, &inner, skip_excerpt),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     };
     let header = parts.len() - feed.items.len();
@@ -116,6 +142,7 @@ pub fn extract_feed(
         if options.format == OutputFormat::Markdown
             && shown < total
             && options.focus.is_none()
+            && options.find.is_none()
             && options.sections.is_empty()
             && options.offset == 0
         {
@@ -139,6 +166,7 @@ pub fn extract_feed(
     // warrants a warning, even if the user also supplied an entry cap.
     let warning = warning.filter(|_| clipped || options.max_entries.is_none());
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
+    doc.source_incomplete |= any_excerpted;
     if !options.outline {
         doc.feed_ends = Some(ends);
         doc.next_offset = resume;
@@ -315,9 +343,9 @@ enum FeedBody {
     Plain(String),
 }
 
-fn excerpt(mut body: String, markdown: bool) -> String {
+fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
     if body.len() <= MAX_FEED_EXCERPT_BYTES {
-        return body;
+        return (body, false);
     }
     let limit = MAX_FEED_EXCERPT_BYTES - '…'.len_utf8();
     let prefix = &body[..super::floor_char_boundary(&body, limit)];
@@ -375,15 +403,17 @@ fn excerpt(mut body: String, markdown: bool) -> String {
         body.push('\n');
     }
     body.push('…');
-    body
+    (body, true)
 }
 
 fn render_feed_markdown(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-) -> Result<Vec<String>> {
+    skip_excerpt: bool,
+) -> Result<(Vec<String>, bool)> {
     let mut parts: Vec<String> = Vec::new();
+    let mut any_excerpted = false;
     if let Some(title) = &feed.title {
         parts.push(format!("# {title}"));
     }
@@ -429,17 +459,29 @@ fn render_feed_markdown(
             };
             if !rendered_body.is_empty() {
                 section.push_str("\n\n");
-                section.push_str(&excerpt(rendered_body, true));
+                if skip_excerpt {
+                    section.push_str(&rendered_body);
+                } else {
+                    let (excerpted_body, excerpted) = excerpt(rendered_body, true);
+                    any_excerpted |= excerpted;
+                    section.push_str(&excerpted_body);
+                }
             }
         }
         parts.push(section);
     }
 
-    Ok(parts)
+    Ok((parts, any_excerpted))
 }
 
-fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions) -> Vec<String> {
+fn render_feed_text(
+    feed: &ParsedFeed,
+    page_url: &Url,
+    options: &ExtractOptions,
+    skip_excerpt: bool,
+) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
+    let mut any_excerpted = false;
     if let Some(title) = &feed.title {
         parts.push(title.clone());
     }
@@ -469,13 +511,19 @@ fn render_feed_text(feed: &ParsedFeed, page_url: &Url, options: &ExtractOptions)
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
             };
             if !text.is_empty() {
-                lines.push(excerpt(text, false));
+                if skip_excerpt {
+                    lines.push(text);
+                } else {
+                    let (excerpted_body, excerpted) = excerpt(text, false);
+                    any_excerpted |= excerpted;
+                    lines.push(excerpted_body);
+                }
             }
         }
         parts.push(lines.join("\n"));
     }
 
-    parts
+    (parts, any_excerpted)
 }
 
 fn clean_fragment_markdown(
@@ -1165,6 +1213,111 @@ mod tests {
 
         let xml2 = "<ééééé/>";
         assert_eq!(detect_xml_feed_root(xml2), None);
+    }
+
+    #[test]
+    fn find_skips_360b_excerpt_and_max_bytes_preclip_while_excerpted_feed_marks_source_incomplete()
+    {
+        let url = Url::parse("https://example.org/rss.xml").unwrap();
+        let long_prefix = "Routine changelog context about transport improvements. ".repeat(12);
+        let rss = format!(
+            "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Releases</title>\
+             <item><title>First</title><description>Introductory note.</description></item>\
+             <item><title>Second</title><description>{long_prefix} Deep token deep_needle_past_360 appears here.</description></item>\
+             </channel></rss>"
+        );
+
+        // 1. Ordinary feed fetch excerpts >360B entry and sets `source_incomplete = true`
+        //    without flipping `truncated` on an otherwise-unclipped feed.
+        let ordinary = extract_feed(
+            &rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        assert!(!ordinary.truncated);
+        assert!(ordinary.source_incomplete);
+        assert!(!ordinary.content.contains("deep_needle_past_360"));
+
+        // 2. Direct `extract_feed` with `--find` and tight `--max-bytes` neither pre-clips entries
+        //    nor clips entry bodies at 360 bytes.
+        let find_opts = ExtractOptions {
+            find: Some("deep_needle_past_360".into()),
+            max_bytes: Some(200),
+            ..Default::default()
+        };
+        let raw_find = extract_feed(&rss, &url, Some("application/rss+xml"), &find_opts).unwrap();
+        assert!(!raw_find.source_incomplete);
+        assert!(raw_find.content.contains("deep_needle_past_360"));
+
+        // End-to-end `extract_document` finds the needle past byte 360 and bounds output to max_bytes.
+        let doc_find =
+            crate::extract::extract_document(&rss, &url, Some("application/rss+xml"), &find_opts)
+                .unwrap();
+        let fr = doc_find.find_result.as_ref().unwrap();
+        assert_eq!(fr.total_matches, 1);
+        assert!(fr.complete && !fr.certified_absent);
+        assert!(doc_find.content.len() <= 200);
+        assert!(doc_find.content.contains("deep_needle_past_360"));
+
+        // 3. `--focus` on excerpted feed refuses whole-document absence claim for clipped token.
+        let focus_doc = crate::extract::extract_document(
+            &rss,
+            &url,
+            Some("application/rss+xml"),
+            &ExtractOptions {
+                focus: Some("Routine deep_needle_past_360".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let warn = focus_doc.warning.as_deref().unwrap_or("");
+        assert!(
+            warn.contains("focus literal missing from excerpt")
+                && !warn.contains("absent from entire extracted document"),
+            "{warn:?}"
+        );
+    }
+
+    #[test]
+    fn is_parseable_feed_rejects_html_and_malformed_payloads() {
+        let valid_rss = "<rss version=\"2.0\"><channel><title>T</title><item><title>A</title></item></channel></rss>";
+        let valid_atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>T</title></feed>";
+        let valid_json = r#"{"version":"https://jsonfeed.org/version/1.1","title":"T","items":[]}"#;
+
+        assert!(is_parseable_feed(
+            valid_rss,
+            Some("application/rss+xml; charset=utf-8")
+        ));
+        assert!(is_parseable_feed(valid_atom, Some("application/atom+xml")));
+        assert!(is_parseable_feed(valid_json, Some("application/feed+json")));
+        assert!(is_parseable_feed(valid_json, Some("application/json")));
+        assert!(is_parseable_feed(valid_rss, None));
+        assert!(is_parseable_feed(valid_json, None));
+
+        // HTML error page or broken XML served with feed MIME must be rejected.
+        assert!(!is_parseable_feed(
+            "<!doctype html><html><body>502 Bad Gateway</body></html>",
+            Some("application/rss+xml")
+        ));
+        assert!(!is_parseable_feed(
+            "<rss></rss>",
+            Some("application/rss+xml")
+        ));
+        assert!(!is_parseable_feed(
+            "not xml at all",
+            Some("application/atom+xml")
+        ));
+        assert!(!is_parseable_feed(
+            r#"{"error":"not a feed"}"#,
+            Some("application/feed+json")
+        ));
+        assert!(!is_parseable_feed(
+            r#"{"items":[{"title":"plain api"}]}"#,
+            Some("application/json")
+        ));
+        assert!(!is_parseable_feed(valid_rss, Some("text/html")));
     }
 }
 

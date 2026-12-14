@@ -122,6 +122,8 @@ struct PdfWorkerResponseMeta {
     #[serde(default)]
     truncated: bool,
     #[serde(default)]
+    pub has_incomplete_pages: bool,
+    #[serde(default)]
     outcome: Option<ContentOutcome>,
     #[serde(default)]
     warning_kind: Option<PdfWarningKind>,
@@ -443,8 +445,20 @@ async fn extract_pdf_worker(
     });
 
     let resp = res_rx.await.map_err(|_| PdfWorkerError::WorkerFailed)??;
+    Ok(finalize_pdf_worker_response(
+        resp,
+        options,
+        redact_authenticated_misses,
+    ))
+}
 
+fn finalize_pdf_worker_response(
+    resp: PdfWorkerResponse,
+    options: &ExtractOptions,
+    redact_authenticated_misses: bool,
+) -> PdfExtractionResult {
     let page_starts = resp.meta.page_starts;
+    let content_outcome = resp.meta.outcome.unwrap_or(ContentOutcome::Complete);
     let raw_content = if options.format == OutputFormat::Html {
         let escaped = resp
             .content
@@ -456,22 +470,25 @@ async fn extract_pdf_worker(
         resp.content
     };
 
-    let mut draft = super::ExtractedDocumentDraft::from(
-        ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
-            .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string())),
-    );
+    let mut raw_doc = ExtractedDocument::plain(resp.meta.title, raw_content, resp.meta.truncated)
+        .with_warning(resp.meta.warning_kind.map(|w| w.message().to_string()));
+    if resp.meta.has_incomplete_pages || content_outcome != ContentOutcome::Complete {
+        raw_doc.source_incomplete = true;
+    }
+    let mut draft = super::ExtractedDocumentDraft::from(raw_doc);
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
     }
-    let doc = draft.finish(options, false, false, redact_authenticated_misses);
+    let mut doc = draft.finish(options, false, false, redact_authenticated_misses);
+    doc.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
 
-    Ok(PdfExtractionResult {
+    PdfExtractionResult {
         document: doc,
-        content_outcome: resp.meta.outcome.unwrap_or(ContentOutcome::Complete),
+        content_outcome,
         warning_kind: resp.meta.warning_kind,
         page_count: resp.meta.page_count,
         page_starts,
-    })
+    }
 }
 
 /// Entry point for the hidden `pleb --internal-pdf-extract` child worker.
@@ -759,6 +776,7 @@ fn error_response(err: PdfWorkerError) -> PdfWorkerResponse {
             page_count: 0,
             extracted_text_chars: 0,
             truncated: false,
+            has_incomplete_pages: false,
             outcome: None,
             warning_kind: None,
             page_starts: Vec::new(),
@@ -782,7 +800,7 @@ fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
 }
 
 fn sanitize_outline_title(raw: &str) -> String {
-    let stripped = super::strip_terminal_escapes_and_controls_cow(raw);
+    let stripped = super::strip_terminal_escapes_and_controls_to_space_cow(raw);
     let mut out = String::new();
     let mut char_count = 0usize;
     let mut last_space = false;
@@ -791,14 +809,14 @@ fn sanitize_outline_title(raw: &str) -> String {
             out.push('…');
             break;
         }
-        if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
+        if ch.is_whitespace() || ch.is_control() {
             if !out.is_empty() && !last_space {
                 out.push(' ');
                 char_count += 1;
                 last_space = true;
             }
         } else {
-            last_space = ch == ' ';
+            last_space = false;
             out.push(ch);
             char_count += 1;
         }
@@ -882,6 +900,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
 
     let mut extracted_text_chars = 0usize;
     let mut failed_pages = 0usize;
+    let mut has_unextracted_image_page = false;
     let mut page_starts = Vec::new();
 
     doc.learn_margins(pages_to_inspect);
@@ -902,6 +921,9 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         }
         let non_ws = page_text.chars().filter(|ch| !ch.is_whitespace()).count();
         if non_ws == 0 {
+            if doc.page_has_images(page_idx) {
+                has_unextracted_image_page = true;
+            }
             continue;
         }
         let trimmed = page_text.trim();
@@ -949,8 +971,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         }
         ContentOutcome::Complete
     } else if all_pages_inspected {
-        let has_images = (0..pages_to_inspect).any(|idx| doc.page_has_images(idx));
-        if has_images {
+        if has_unextracted_image_page {
             warning_kind = Some(PdfWarningKind::ImageOnly);
             ContentOutcome::ImageOnlyDocument
         } else {
@@ -982,6 +1003,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
             page_count,
             extracted_text_chars,
             truncated,
+            has_incomplete_pages: failed_pages > 0 || has_unextracted_image_page,
             outcome: Some(outcome),
             warning_kind,
             page_starts,
@@ -1010,6 +1032,188 @@ mod tests {
             ),
             "Chapter 1 Intro Literal [31m"
         );
+        // Bare C0/C1 controls (e.g. form-feed `\x0c`, vertical tab `\x0b`, `\r`, `\n`, `\t`)
+        // collapse to single spaces rather than gluing adjacent words together.
+        assert_eq!(sanitize_outline_title("Chapter\u{000C}One"), "Chapter One");
+        assert_eq!(
+            sanitize_outline_title("Chapter\u{000C}\u{000B}  \t\nOne\r\nTwo"),
+            "Chapter One Two"
+        );
+    }
+
+    #[test]
+    fn pdf_incomplete_pages_and_image_only_never_certify_absence() {
+        let find_opts = ExtractOptions {
+            find: Some("missing_clause".into()),
+            ..Default::default()
+        };
+        let focus_opts = ExtractOptions {
+            focus: Some("Page missing_clause".into()),
+            ..Default::default()
+        };
+
+        // 1. Image-only PDF (`ContentOutcome::ImageOnlyDocument`) must never certify absence.
+        let image_only_resp = PdfWorkerResponse {
+            meta: PdfWorkerResponseMeta {
+                title: Some("Scanned".into()),
+                ok: true,
+                error: None,
+                page_count: 1,
+                extracted_text_chars: 0,
+                truncated: false,
+                has_incomplete_pages: true,
+                outcome: Some(ContentOutcome::ImageOnlyDocument),
+                warning_kind: Some(PdfWarningKind::ImageOnly),
+                page_starts: Vec::new(),
+            },
+            content: String::new(),
+        };
+        let image_only = finalize_pdf_worker_response(image_only_resp, &find_opts, false);
+        assert_eq!(
+            image_only.content_outcome,
+            ContentOutcome::ImageOnlyDocument
+        );
+        assert!(image_only.document.source_incomplete);
+        let fr = image_only.document.find_result.as_ref().unwrap();
+        assert!(!fr.complete && !fr.certified_absent);
+        assert!(image_only
+            .document
+            .content
+            .contains("absence not certified"));
+
+        // 2. Mixed PDF (Page 1 text + Page 2 scanned image or decode failure) sets
+        //    `has_incomplete_pages = true` -> `source_incomplete = true`, blocking both
+        //    `certified_absent` on `--find` and `"absent from entire extracted document"` on `--focus`.
+        let mixed_find = finalize_pdf_worker_response(
+            PdfWorkerResponse {
+                meta: PdfWorkerResponseMeta {
+                    title: Some("Mixed".into()),
+                    ok: true,
+                    error: None,
+                    page_count: 2,
+                    extracted_text_chars: 24,
+                    truncated: false,
+                    has_incomplete_pages: true,
+                    outcome: Some(ContentOutcome::Complete),
+                    warning_kind: Some(PdfWarningKind::PartialPageErrors),
+                    page_starts: vec![(1, 0)],
+                },
+                content: "## Page 1\n\nPage one text.".into(),
+            },
+            &find_opts,
+            false,
+        );
+        assert!(mixed_find.document.source_incomplete);
+        let mixed_fr = mixed_find.document.find_result.as_ref().unwrap();
+        assert!(!mixed_fr.complete && !mixed_fr.certified_absent);
+        assert!(mixed_find
+            .document
+            .content
+            .contains("absence not certified"));
+
+        let mixed_focus = finalize_pdf_worker_response(
+            PdfWorkerResponse {
+                meta: PdfWorkerResponseMeta {
+                    title: Some("Mixed".into()),
+                    ok: true,
+                    error: None,
+                    page_count: 2,
+                    extracted_text_chars: 24,
+                    truncated: false,
+                    has_incomplete_pages: true,
+                    outcome: Some(ContentOutcome::Complete),
+                    warning_kind: None,
+                    page_starts: vec![(1, 0)],
+                },
+                content: "## Page 1\n\nPage one text.".into(),
+            },
+            &focus_opts,
+            false,
+        );
+        let warn = mixed_focus.document.warning.as_deref().unwrap_or("");
+        assert!(
+            warn.contains("focus literal missing from excerpt")
+                && !warn.contains("absent from entire extracted document"),
+            "{warn:?}"
+        );
+
+        // 3. Complete text PDF certifies absence cleanly.
+        let complete = finalize_pdf_worker_response(
+            PdfWorkerResponse {
+                meta: PdfWorkerResponseMeta {
+                    title: Some("Complete".into()),
+                    ok: true,
+                    error: None,
+                    page_count: 1,
+                    extracted_text_chars: 24,
+                    truncated: false,
+                    has_incomplete_pages: false,
+                    outcome: Some(ContentOutcome::Complete),
+                    warning_kind: None,
+                    page_starts: vec![(1, 0)],
+                },
+                content: "## Page 1\n\nPage one text.".into(),
+            },
+            &find_opts,
+            false,
+        );
+        assert!(!complete.document.source_incomplete);
+        let complete_fr = complete.document.find_result.as_ref().unwrap();
+        assert!(complete_fr.complete && complete_fr.certified_absent);
+
+        // 4. End-to-end `extract_pdf_in_worker` on a real 2-page PDF (Page 1 text + Page 2 scanned image).
+        let text_stream = "BT /F1 12 Tf 72 720 Td (Visible text on page one.) Tj ET\n";
+        let img_stream = "q\n200 0 0 200 72 500 cm\n/Im0 Do\nQ\n";
+        let img_data = "ABC";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 8 0 R >> >> /Contents 7 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}endstream", text_stream.len(), text_stream),
+            format!("<< /Length {} >>\nstream\n{}endstream", img_stream.len(), img_stream),
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n{}endstream",
+                img_data.len(),
+                img_data
+            ),
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        let worker_req = PdfWorkerRequestHeader {
+            format: PdfWorkerFormat::Markdown,
+            max_pages: MAX_PDF_PAGES,
+            max_text_bytes: MAX_PDF_TEXT_BYTES,
+            strip_concealed_unicode: true,
+        };
+        let worker_resp = extract_pdf_in_worker(&worker_req, pdf);
+        assert!(worker_resp.meta.ok);
+        assert!(worker_resp.meta.has_incomplete_pages);
+        assert_eq!(worker_resp.meta.outcome, Some(ContentOutcome::Complete));
+        let mixed_real = finalize_pdf_worker_response(worker_resp, &find_opts, false);
+        assert!(mixed_real.document.source_incomplete);
+        let real_fr = mixed_real.document.find_result.as_ref().unwrap();
+        assert!(!real_fr.complete && !real_fr.certified_absent);
     }
     #[test]
     fn demote_pdf_page_headings_shifts_headings_under_page_h2_and_skips_fences() {

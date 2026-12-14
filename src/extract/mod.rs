@@ -20,7 +20,7 @@ pub mod webmcp;
 pub mod youtube;
 
 pub use axtree::format_axtree_from_cdp_json;
-pub use charset::{decode_text_bytes, decode_text_bytes_cow};
+pub use charset::{decode_text_bytes, decode_text_bytes_cow, decode_text_bytes_with_status};
 pub use dom::ParsedHtml;
 pub use focus::{
     extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
@@ -439,6 +439,10 @@ pub struct ExtractedDocument {
     pub published_date: Option<String>,
     pub content: String,
     pub truncated: bool,
+    /// Set when extraction lost source fidelity (e.g. excerpted feed bodies, failed/scanned
+    /// PDF pages, or lossy/unsupported charset decoding) even when `truncated` is `false`.
+    #[doc(hidden)]
+    pub source_incomplete: bool,
     pub next_offset: Option<usize>,
     /// Complete rendered feed part boundaries, for subsequent wire cuts.
     pub feed_ends: Option<Vec<crate::extract::FeedBoundary>>,
@@ -472,8 +476,9 @@ impl ExtractedDocument {
     /// message text aligned with `certified_absent` (e.g. on `IncompleteShell` or
     /// truncated upstream acquisitions).
     pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
+        let effective_complete = source_complete && !self.source_incomplete;
         if let Some(ref mut find_result) = self.find_result {
-            find_result.finalize_provenance(digest, source_complete);
+            find_result.finalize_provenance(digest, effective_complete);
             if find_result.total_matches == 0 {
                 if let Some(query) = self.find_query.as_deref() {
                     let msg = focus::format_find_absence_message(
@@ -488,6 +493,27 @@ impl ExtractedDocument {
                         msg
                     };
                 }
+            }
+        }
+    }
+
+    /// Downgrade whole-document `--focus` absence wording when upstream acquisition
+    /// or extraction was incomplete so callers never claim absence from the entire document.
+    pub fn finalize_focus_provenance(&mut self, source_complete: bool) {
+        if source_complete && !self.source_incomplete {
+            return;
+        }
+        if let Some(ref mut warning) = self.warning {
+            if warning.contains("absent from entire extracted document") {
+                *warning = warning
+                    .replace(
+                        "absent from entire extracted document",
+                        "absent from excerpt (acquisition incomplete)",
+                    )
+                    .replace(
+                        " (checked full extracted text; pass --scope full only if it may appear in pruned chrome or hidden markup)",
+                        "",
+                    );
             }
         }
     }
@@ -642,8 +668,11 @@ pub(crate) fn extract_document_bytes_draft(
             } else {
                 body
             };
-            let decoded = decode_text_bytes(bounded, content_type);
+            let (decoded, lossy_decode) = decode_text_bytes_with_status(bounded, content_type);
             let mut draft = extract(&decoded)?;
+            if lossy_decode {
+                draft.document.source_incomplete = true;
+            }
             if byte_truncated {
                 let doc = &mut draft.document;
                 doc.truncated = true;
@@ -657,8 +686,12 @@ pub(crate) fn extract_document_bytes_draft(
             return Ok(draft);
         }
     }
-    let decoded = decode_text_bytes_cow(body, content_type);
-    extract(&decoded)
+    let (decoded, lossy_decode) = decode_text_bytes_with_status(body, content_type);
+    let mut draft = extract(&decoded)?;
+    if lossy_decode {
+        draft.document.source_incomplete = true;
+    }
+    Ok(draft)
 }
 
 pub fn extract_document(
@@ -886,6 +919,12 @@ pub(super) fn strip_terminal_escapes_and_controls_cow(s: &str) -> std::borrow::C
     strip_escapes_and_controls_impl(s, false, false, false, false)
 }
 
+pub(super) fn strip_terminal_escapes_and_controls_to_space_cow(
+    s: &str,
+) -> std::borrow::Cow<'_, str> {
+    strip_escapes_and_controls_impl(s, false, false, false, true)
+}
+
 /// Neutralize terminal escape sequences, C0/DEL/C1 controls, and lone `\r`
 /// overwrites for multi-line terminal output while leaving plain text untouched.
 pub fn sanitize_terminal_text(s: &str) -> std::borrow::Cow<'_, str> {
@@ -1046,14 +1085,7 @@ pub(crate) fn extract_document_core(
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
     } else if feed::is_feed_document(mime.as_deref(), body) {
-        let feed_opts = if options.find.is_some() {
-            let mut cloned = options.clone();
-            cloned.max_bytes = None;
-            std::borrow::Cow::Owned(cloned)
-        } else {
-            std::borrow::Cow::Borrowed(options)
-        };
-        feed::extract_feed(body, page_url, mime.as_deref(), &feed_opts)?.into()
+        feed::extract_feed(body, page_url, mime.as_deref(), options)?.into()
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
@@ -1457,8 +1489,10 @@ fn finalize_document(
         }
     }
     sanitize_extracted_document(doc, options);
+    let source_truncated = doc.truncated
+        || doc.source_incomplete
+        || matches!(selection, AppliedSelection::Rows { .. });
     if let Some(query) = options.find.as_deref() {
-        let source_truncated = doc.truncated || matches!(selection, AppliedSelection::Rows { .. });
         let outcome = focus::apply_find(
             &doc.content,
             query,
@@ -1477,11 +1511,8 @@ fn finalize_document(
         doc.find_result = Some(outcome.result);
         return;
     }
-    let whole_doc_check = focus::check_whole_document_literals(
-        &doc.content,
-        options,
-        !doc.truncated && !matches!(selection, AppliedSelection::Rows { .. }),
-    );
+    let whole_doc_check =
+        focus::check_whole_document_literals(&doc.content, options, !source_truncated);
     doc.pre_slice_sections = if options.shows_sections_cue() {
         PreSliceSections::scan(&doc.content, doc.content.len())
     } else {
@@ -1835,10 +1866,9 @@ fn is_declared_or_bom_utf16(content_type: Option<&str>, body: &[u8]) -> bool {
     if body.starts_with(&[0xFF, 0xFE]) || body.starts_with(&[0xFE, 0xFF]) {
         return true;
     }
-    matches!(
-        charset::extract_charset_from_content_type(content_type).as_deref(),
-        Some("utf-16" | "utf-16le" | "utf-16be")
-    )
+    charset::extract_charset_from_content_type(content_type)
+        .as_deref()
+        .is_some_and(charset::is_utf16_label)
 }
 
 #[derive(Debug, Clone)]
@@ -3152,4 +3182,96 @@ fn find_works_uniformly_across_html_feed_data_and_plain_text() {
         "No matches for \"clear_poison\" (document incomplete; absence not certified)."
     );
     assert!(!incomplete_doc.content.contains("certified absent"));
+}
+
+#[test]
+fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
+    let url = ::url::Url::parse("https://example.org/legacy").unwrap();
+
+    // Unsupported charset with non-ASCII bytes marks `source_incomplete = true`:
+    // `--find` refuses to certify absence and `--focus` refuses whole-document absence claim.
+    let cp1251_html =
+        b"<html><body><main><h1>Notes</h1><p>Mutex locking \xD0\x90\xC0.</p></main></body></html>";
+    let find_doc = extract_document_bytes(
+        cp1251_html,
+        &url,
+        Some("text/html; charset=windows-1251"),
+        &ExtractOptions {
+            find: Some("missing_symbol".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(find_doc.source_incomplete);
+    let fr = find_doc.find_result.as_ref().unwrap();
+    assert!(!fr.complete && !fr.certified_absent);
+    assert!(find_doc.content.contains("absence not certified"));
+
+    let focus_doc = extract_document_bytes(
+        cp1251_html,
+        &url,
+        Some("text/html; charset=windows-1251"),
+        &ExtractOptions {
+            focus: Some("Mutex nonexistent_symbol".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(focus_doc.source_incomplete);
+    assert_eq!(focus_doc.focus_outcome, Some(FocusOutcome::MissingLiteral));
+    let focus_warn = focus_doc.warning.as_deref().unwrap_or("");
+    assert!(
+        focus_warn.contains("focus literal missing from excerpt")
+            && !focus_warn.contains("absent from entire extracted document"),
+        "{focus_warn:?}"
+    );
+
+    // Pure ASCII under unsupported charset remains complete.
+    let ascii_html =
+        b"<html><body><main><h1>Notes</h1><p>Pure ASCII body.</p></main></body></html>";
+    let ascii_find = extract_document_bytes(
+        ascii_html,
+        &url,
+        Some("text/html; charset=shift_jis"),
+        &ExtractOptions {
+            find: Some("missing_symbol".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!ascii_find.source_incomplete);
+    assert!(ascii_find.find_result.as_ref().unwrap().certified_absent);
+
+    // `finalize_focus_provenance(false)` downgrades whole-document absence wording.
+    let mut complete_focus = extract_document(
+        "<html><body><main><h1>Notes</h1><p>Mutex locking overview.</p></main></body></html>",
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            focus: Some("Mutex nonexistent_symbol".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(complete_focus
+        .warning
+        .as_deref()
+        .unwrap()
+        .contains("absent from entire extracted document"));
+    // No-op when `source_complete == true` and `!source_incomplete`.
+    complete_focus.finalize_focus_provenance(true);
+    assert!(complete_focus
+        .warning
+        .as_deref()
+        .unwrap()
+        .contains("absent from entire extracted document"));
+    // Downgraded when upstream acquisition is incomplete.
+    complete_focus.finalize_focus_provenance(false);
+    let downgraded = complete_focus.warning.as_deref().unwrap();
+    assert!(
+        downgraded.contains("absent from excerpt (acquisition incomplete)")
+            && !downgraded.contains("absent from entire extracted document")
+            && !downgraded.contains("checked full extracted text"),
+        "{downgraded:?}"
+    );
 }

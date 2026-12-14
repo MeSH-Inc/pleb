@@ -43,9 +43,8 @@ const XML_SNIFF_LIMIT: usize = 256;
 
 use std::borrow::Cow;
 
-/// Decode raw HTTP response bytes using BOMs, declared UTF-16, the UTF-8
-/// fast path, or a charset from `Content-Type`, an XML declaration in the
-/// first 256 bytes, or the first 2048 bytes of HTML `<meta>` tags.
+/// Decode raw HTTP response bytes using BOMs, declared `Content-Type` charsets,
+/// XML declarations (for XML/feed/absent MIME types), or HTML `<meta>` tags.
 ///
 /// Per WHATWG encoding rules, `iso-8859-1`, `latin1`, `latin-1`, `cp1252`, and
 /// `windows-1252` are decoded with the Windows-1252 table, and ASCII-sniffed
@@ -57,51 +56,162 @@ pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
 
 /// Zero-copy variant of [`decode_text_bytes`] that borrows `body` when it is valid UTF-8.
 pub fn decode_text_bytes_cow<'a>(body: &'a [u8], content_type: Option<&str>) -> Cow<'a, str> {
-    if let Some(rest) = body.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest);
+    decode_text_bytes_with_status(body, content_type).0
+}
+
+/// Decode raw HTTP response bytes and report whether decoding was lossy or fell back
+/// from an unsupported charset on non-ASCII bytes (`lossy_or_unsupported == true`).
+///
+/// Pure ASCII payloads decoded under any ASCII-compatible charset (even unsupported
+/// labels like `windows-1251` or `shift_jis`) decode losslessly with `false`.
+pub fn decode_text_bytes_with_status<'a>(
+    bytes: &'a [u8],
+    content_type: Option<&str>,
+) -> (Cow<'a, str>, bool) {
+    // 1. BOMs always take highest precedence (WHATWG Encoding Standard + XML 1.0).
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return decode_utf8_with_status(rest);
     }
-    if let Some(rest) = body.strip_prefix(&[0xFF, 0xFE]) {
-        return Cow::Owned(decode_utf16(rest, u16::from_le_bytes));
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (decoded, lossy) = decode_utf16_with_status(rest, u16::from_le_bytes);
+        return (Cow::Owned(decoded), lossy);
     }
-    if let Some(rest) = body.strip_prefix(&[0xFE, 0xFF]) {
-        return Cow::Owned(decode_utf16(rest, u16::from_be_bytes));
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (decoded, lossy) = decode_utf16_with_status(rest, u16::from_be_bytes);
+        return (Cow::Owned(decoded), lossy);
     }
 
-    let declared = extract_charset_from_content_type(content_type);
-    // ASCII-range UTF-16 code units can pass UTF-8 validation.
-    if !matches!(
-        declared.as_deref(),
-        Some("utf-16" | "utf-16le" | "utf-16be")
-    ) {
-        if let Ok(s) = std::str::from_utf8(body) {
-            return Cow::Borrowed(s);
+    // 2. Authoritative Content-Type charset takes precedence over UTF-8 sniffing,
+    //    so declared windows-1252 / iso-8859-1 / UTF-16* payloads are never misread.
+    if let Some(declared) = extract_charset_from_content_type(content_type) {
+        return decode_with_charset(bytes, &declared);
+    }
+
+    // 3. Pure ASCII with no BOM and no Content-Type charset decodes identically
+    //    under UTF-8 and every ASCII-compatible charset (and ASCII-sniffed UTF-16 maps to UTF-8).
+    if bytes.is_ascii() {
+        return (
+            Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")),
+            false,
+        );
+    }
+
+    // 4. Sniff embedded declarations by MIME type:
+    //    - XML / feed / absent Content-Type: `<?xml encoding="...">` (authoritative for XML),
+    //      falling back to `<meta charset>` for XHTML or absent Content-Type.
+    //    - `text/html`: `<meta charset>` only (never `<?xml encoding="...">`, per WHATWG HTML).
+    let mime = super::extract_mime(content_type);
+    let sniffed = if is_xml_or_absent_mime(mime.as_deref()) {
+        sniff_xml_encoding(bytes).or_else(|| {
+            if matches!(mime.as_deref(), None | Some("application/xhtml+xml")) {
+                sniff_meta_charset(bytes)
+            } else {
+                None
+            }
+        })
+    } else if mime.as_deref() == Some("text/html") {
+        sniff_meta_charset(bytes)
+    } else {
+        None
+    };
+
+    if let Some(label) = sniffed.map(normalize_ascii_sniffed_charset) {
+        return decode_with_charset(bytes, &label);
+    }
+
+    // 5. Default to UTF-8 (lossy fallback flags incomplete decoding).
+    decode_utf8_with_status(bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownCharset {
+    Utf8,
+    Windows1252,
+    Utf16Le,
+    Utf16Be,
+}
+
+pub(crate) fn is_utf16_le_label(label: &str) -> bool {
+    matches!(
+        label,
+        "utf-16"
+            | "utf-16le"
+            | "ucs-2"
+            | "csunicode"
+            | "iso-10646-ucs-2"
+            | "unicode"
+            | "unicodefeff"
+    )
+}
+
+pub(crate) fn is_utf16_be_label(label: &str) -> bool {
+    matches!(label, "utf-16be" | "unicodefffe")
+}
+
+pub(crate) fn is_utf16_label(label: &str) -> bool {
+    is_utf16_le_label(label) || is_utf16_be_label(label)
+}
+
+fn classify_charset(label: &str) -> Option<KnownCharset> {
+    match label {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8"
+        | "x-unicode20utf8" => Some(KnownCharset::Utf8),
+        "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso_8859-1" | "iso-ir-100"
+        | "iso8859-1" | "iso88591" | "iso_8859-1:1987" | "latin1" | "latin-1" | "l1"
+        | "us-ascii" | "ascii" | "ansi_x3.4-1968" | "cp819" | "ibm819" => {
+            Some(KnownCharset::Windows1252)
         }
-    }
-
-    let charset = declared.or_else(|| {
-        let sniffed = if is_markup_or_absent_content_type(content_type) {
-            sniff_xml_encoding(body).or_else(|| sniff_meta_charset(body))
-        } else {
-            sniff_meta_charset(body)
-        };
-        sniffed.map(normalize_ascii_sniffed_charset)
-    });
-
-    match charset.as_deref() {
-        Some(
-            "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso_8859-1" | "latin1"
-            | "latin-1" | "l1" | "us-ascii" | "ascii" | "ansi_x3.4-1968",
-        ) => Cow::Owned(decode_windows_1252(body)),
-        Some("utf-16" | "utf-16le") => Cow::Owned(decode_utf16(body, u16::from_le_bytes)),
-        Some("utf-16be") => Cow::Owned(decode_utf16(body, u16::from_be_bytes)),
-        _ => String::from_utf8_lossy(body),
+        l if is_utf16_le_label(l) => Some(KnownCharset::Utf16Le),
+        l if is_utf16_be_label(l) => Some(KnownCharset::Utf16Be),
+        _ => None,
     }
 }
 
-fn is_markup_or_absent_content_type(content_type: Option<&str>) -> bool {
-    match super::extract_mime(content_type).as_deref() {
+fn decode_with_charset<'a>(bytes: &'a [u8], label: &str) -> (Cow<'a, str>, bool) {
+    match classify_charset(label) {
+        Some(KnownCharset::Utf16Le) => {
+            let (decoded, lossy) = decode_utf16_with_status(bytes, u16::from_le_bytes);
+            (Cow::Owned(decoded), lossy)
+        }
+        Some(KnownCharset::Utf16Be) => {
+            let (decoded, lossy) = decode_utf16_with_status(bytes, u16::from_be_bytes);
+            (Cow::Owned(decoded), lossy)
+        }
+        Some(KnownCharset::Windows1252) => {
+            if bytes.is_ascii() {
+                (
+                    Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")),
+                    false,
+                )
+            } else {
+                (Cow::Owned(decode_windows_1252(bytes)), false)
+            }
+        }
+        Some(KnownCharset::Utf8) => decode_utf8_with_status(bytes),
+        None => {
+            if bytes.is_ascii() {
+                (
+                    Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII is valid UTF-8")),
+                    false,
+                )
+            } else {
+                (String::from_utf8_lossy(bytes), true)
+            }
+        }
+    }
+}
+
+fn decode_utf8_with_status<'a>(bytes: &'a [u8]) -> (Cow<'a, str>, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (Cow::Borrowed(s), false),
+        Err(_) => (String::from_utf8_lossy(bytes), true),
+    }
+}
+
+fn is_xml_or_absent_mime(mime: Option<&str>) -> bool {
+    match mime {
         None => true,
-        Some("text/html" | "text/xml" | "application/xml") => true,
+        Some("text/xml" | "application/xml") => true,
         Some(mime) => mime.ends_with("+xml"),
     }
 }
@@ -109,9 +219,10 @@ fn is_markup_or_absent_content_type(content_type: Option<&str>) -> bool {
 /// Per the WHATWG Encoding Standard, a byte stream readable as ASCII `<meta>` or
 /// `<?xml>` cannot be UTF-16, so ASCII-sniffed `utf-16*` declarations map to UTF-8.
 fn normalize_ascii_sniffed_charset(charset: String) -> String {
-    match charset.as_str() {
-        "utf-16" | "utf-16le" | "utf-16be" => "utf-8".to_string(),
-        _ => charset,
+    if is_utf16_label(&charset) {
+        "utf-8".to_string()
+    } else {
+        charset
     }
 }
 
@@ -127,16 +238,25 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> String {
+fn decode_utf16_with_status(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> (String, bool) {
     let (chunks, rem) = bytes.as_chunks::<2>();
     let iter = chunks.iter().copied().map(from_bytes);
-    let mut out: String = char::decode_utf16(iter)
-        .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
+    let mut lossy = false;
+    let mut out = String::with_capacity(chunks.len());
+    for res in char::decode_utf16(iter) {
+        match res {
+            Ok(ch) => out.push(ch),
+            Err(_) => {
+                lossy = true;
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
     if !rem.is_empty() {
+        lossy = true;
         out.push(char::REPLACEMENT_CHARACTER);
     }
-    out
+    (out, lossy)
 }
 
 pub(crate) fn extract_charset_from_content_type(content_type: Option<&str>) -> Option<String> {
@@ -420,7 +540,6 @@ mod tests {
 
         for ct in [
             None,
-            Some("text/html"),
             Some("text/xml"),
             Some("application/xml"),
             Some("application/rss+xml"),
@@ -434,6 +553,20 @@ mod tests {
                 "ct={ct:?}: {decoded:?}"
             );
         }
+
+        // `text/html` MUST NOT sniff `<?xml encoding=...>`; HTML `<meta charset>` takes precedence.
+        assert!(
+            decode_text_bytes(&xml, Some("text/html")).contains("<title>Caf\u{FFFD}"),
+            "text/html must not sniff XML declaration"
+        );
+        let html_with_xml_prolog =
+            b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><meta charset=\"utf-8\"><p>Caf\xC3\xA9</p>";
+        let (decoded_html, lossy_html) =
+            decode_text_bytes_with_status(html_with_xml_prolog, Some("text/html"));
+        assert!(
+            !lossy_html && decoded_html.contains("<p>Café</p>"),
+            "{decoded_html:?}"
+        );
 
         // Single-quoted encoding and leading whitespace within 256 bytes also sniff.
         let mut single_quoted =
@@ -507,5 +640,83 @@ mod tests {
             decode_text_bytes(json_win1252, Some("application/json; charset=windows-1252")),
             "{\"city\":\"Café\",\"price\":\"€12\"}"
         );
+    }
+
+    #[test]
+    fn explicit_legacy_charset_precedes_utf8_fast_path_and_reports_lossy_status() {
+        // Valid-UTF-8 byte sequence `\xC2\xA3` under explicit windows-1252 / iso-8859-1 must
+        // decode as `Â£` rather than silently short-circuiting as UTF-8 `£`.
+        let xml_win1252 = b"<?xml version='1.0' encoding='windows-1252'?><x>\xC2\xA3</x>";
+        let (decoded_xml, lossy_xml) =
+            decode_text_bytes_with_status(xml_win1252, Some("application/xml"));
+        assert!(!lossy_xml);
+        assert_eq!(
+            decoded_xml,
+            "<?xml version='1.0' encoding='windows-1252'?><x>Â£</x>"
+        );
+
+        let (decoded_hdr, lossy_hdr) = decode_text_bytes_with_status(
+            b"<p>\xC2\xA3</p>",
+            Some("text/html; charset=iso-8859-1"),
+        );
+        assert!(!lossy_hdr);
+        assert_eq!(decoded_hdr, "<p>Â£</p>");
+
+        // BOM still beats declared legacy Content-Type charset.
+        let (decoded_bom, lossy_bom) = decode_text_bytes_with_status(
+            b"\xEF\xBB\xBF<p>\xC2\xA3</p>",
+            Some("text/html; charset=windows-1252"),
+        );
+        assert!(!lossy_bom);
+        assert_eq!(decoded_bom, "<p>£</p>");
+
+        // WHATWG UTF-16 aliases (`ucs-2`, `csunicode`, `unicodefffe`).
+        let le_raw = b"<\x00p\x00>\x00h\x00i\x00<\x00/\x00p\x00>\x00";
+        for ct in [
+            "text/html; charset=ucs-2",
+            "text/html; charset=csunicode",
+            "text/html; charset=iso-10646-ucs-2",
+        ] {
+            let (decoded, lossy) = decode_text_bytes_with_status(le_raw, Some(ct));
+            assert!(!lossy, "{ct}");
+            assert_eq!(decoded, "<p>hi</p>", "{ct}");
+        }
+        let be_raw = b"\x00<\x00p\x00>\x00h\x00i\x00<\x00/\x00p\x00>";
+        let (decoded_be, lossy_be) =
+            decode_text_bytes_with_status(be_raw, Some("text/html; charset=unicodefffe"));
+        assert!(!lossy_be);
+        assert_eq!(decoded_be, "<p>hi</p>");
+
+        // ASCII-sniffed UTF-16 alias in `<meta>` maps to UTF-8.
+        let meta_ucs2 = b"<!doctype html><meta charset=\"ucs-2\"><p>Caf\xC3\xA9</p>";
+        let (decoded_meta_ucs2, lossy_meta_ucs2) =
+            decode_text_bytes_with_status(meta_ucs2, Some("text/html"));
+        assert!(!lossy_meta_ucs2);
+        assert_eq!(
+            decoded_meta_ucs2,
+            "<!doctype html><meta charset=\"ucs-2\"><p>Café</p>"
+        );
+
+        // Lossy / unsupported status flags:
+        // Pure ASCII under unsupported charset is lossless (`false`).
+        let (ascii_dec, ascii_lossy) = decode_text_bytes_with_status(
+            b"<p>Hello ASCII</p>",
+            Some("text/html; charset=shift_jis"),
+        );
+        assert!(!ascii_lossy && ascii_dec == "<p>Hello ASCII</p>");
+
+        // Non-ASCII bytes under unsupported charset (`windows-1251`, `shift_jis`, `gbk`) flag `true`,
+        // even if the bytes happen to be valid UTF-8.
+        let (_, cp1251_invalid_lossy) =
+            decode_text_bytes_with_status(b"Caf\xE9", Some("text/html; charset=windows-1251"));
+        assert!(cp1251_invalid_lossy);
+        let (_, cp1251_utf8_like_lossy) =
+            decode_text_bytes_with_status(b"\xD0\x90", Some("text/html; charset=windows-1251"));
+        assert!(cp1251_utf8_like_lossy);
+
+        // Invalid UTF-8 under default/UTF-8 flags `true`.
+        let (bad_utf8, bad_utf8_lossy) =
+            decode_text_bytes_with_status(b"Caf\xE9", Some("text/plain"));
+        assert!(bad_utf8_lossy && bad_utf8.contains('\u{FFFD}'));
     }
 }
