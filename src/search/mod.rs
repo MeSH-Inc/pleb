@@ -1998,6 +1998,37 @@ fn markdown_index_keys_and_provider_fusion() {
     assert!(results[0].url.contains("/foo/"));
 }
 
+fn sanitize_search_result(result: &mut SearchResult) {
+    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(&result.title)
+    {
+        result.title = cleaned;
+    }
+    if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(&result.url) {
+        result.url = cleaned;
+    }
+    crate::extract::strip_terminal_escapes_and_controls(&mut result.snippet);
+    if let Some(date) = &mut result.published_date {
+        if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(date) {
+            *date = cleaned;
+        }
+        if date.trim().is_empty() {
+            result.published_date = None;
+        }
+    }
+    for extra in &mut result.extra_snippets {
+        crate::extract::strip_terminal_escapes_and_controls(extra);
+    }
+    result
+        .extra_snippets
+        .retain(|extra| !extra.trim().is_empty());
+    for alt in &mut result.alternate_urls {
+        if let std::borrow::Cow::Owned(cleaned) = crate::extract::sanitize_terminal_line(alt) {
+            *alt = cleaned;
+        }
+    }
+    result.alternate_urls.retain(|alt| !alt.trim().is_empty());
+}
+
 /// Collapse exact canonical-URL duplicates and near-duplicate URL aliases/cross-posts
 /// (preserving higher-ranked items and recording distinct alias URLs in `alternate_urls`).
 pub fn deduplicate_search_results(
@@ -2017,7 +2048,8 @@ pub fn deduplicate_search_results(
     let mut kept: Vec<KeptEntry> = Vec::with_capacity(results.len().min(limit));
     let mut collapsed = 0usize;
 
-    for item in results {
+    for mut item in results {
+        sanitize_search_result(&mut item);
         let canonical_url = url::Url::parse(&item.url)
             .ok()
             .map(search_url_key)
@@ -2343,9 +2375,9 @@ async fn execute_concrete_provider(
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
 ) -> Result<ProviderSuccess, ProviderFailure> {
-    if provider == ConcreteProvider::DuckDuckGo {
+    let mut success = if provider == ConcreteProvider::DuckDuckGo {
         let effective_query = build_effective_query(raw_query, options.site.as_deref());
-        return search_ddg(
+        search_ddg(
             ctx,
             &endpoints.ddg_url,
             &effective_query,
@@ -2356,26 +2388,30 @@ async fn execute_concrete_provider(
         .map(|results| ProviderSuccess {
             results,
             observed_budget: None,
-        });
+        })?
+    } else {
+        let client = ctx.http_client().map_err(|err| ProviderFailure {
+            status: None,
+            cooldown_secs: 60,
+            message: format!("failed to initialize HTTP client: {err}"),
+        })?;
+        let secret = secret.unwrap_or_default();
+        execute_json_provider(
+            &client,
+            ctx.config.timeout,
+            provider,
+            secret,
+            raw_query,
+            limit,
+            options,
+            endpoints,
+        )
+        .await?
+    };
+    for result in &mut success.results {
+        sanitize_search_result(result);
     }
-
-    let client = ctx.http_client().map_err(|err| ProviderFailure {
-        status: None,
-        cooldown_secs: 60,
-        message: format!("failed to initialize HTTP client: {err}"),
-    })?;
-    let secret = secret.unwrap_or_default();
-    execute_json_provider(
-        &client,
-        ctx.config.timeout,
-        provider,
-        secret,
-        raw_query,
-        limit,
-        options,
-        endpoints,
-    )
-    .await
+    Ok(success)
 }
 
 fn record_skipped_attempts(
@@ -2412,7 +2448,7 @@ pub fn format_urls_only(response: &SearchResponse) -> String {
     response
         .results
         .iter()
-        .map(|r| r.url.as_str())
+        .map(|r| crate::extract::sanitize_terminal_line(&r.url))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2470,22 +2506,41 @@ pub fn format_results(response: &SearchResponse) -> String {
 
     let mut out = String::new();
     for (i, r) in response.results.iter().enumerate() {
-        match r.published_date.as_deref() {
-            Some(date) if !date.is_empty() => {
-                out.push_str(&format!("{}. [{}]({}) ({})\n", i + 1, r.title, r.url, date));
+        let title = crate::extract::sanitize_terminal_line(&r.title);
+        let url = crate::extract::sanitize_terminal_line(&r.url);
+        let date = r
+            .published_date
+            .as_deref()
+            .map(crate::extract::sanitize_terminal_line)
+            .filter(|d| !d.is_empty());
+        match date {
+            Some(date) => {
+                out.push_str(&format!("{}. [{}]({}) ({})\n", i + 1, title, url, date));
             }
-            _ => {
-                out.push_str(&format!("{}. [{}]({})\n", i + 1, r.title, r.url));
+            None => {
+                out.push_str(&format!("{}. [{}]({})\n", i + 1, title, url));
             }
         }
-        if !r.snippet.is_empty() {
-            out.push_str(&format!("   {}\n", r.snippet));
+        let snippet = crate::extract::sanitize_terminal_text(&r.snippet);
+        if !snippet.is_empty() {
+            out.push_str(&format!("   {snippet}\n"));
         }
         for extra in &r.extra_snippets {
-            out.push_str(&format!("   > {}\n", extra));
+            let extra = crate::extract::sanitize_terminal_text(extra);
+            if !extra.is_empty() {
+                out.push_str(&format!("   > {extra}\n"));
+            }
         }
         if !r.alternate_urls.is_empty() {
-            out.push_str(&format!("   Also at: {}\n", r.alternate_urls.join(", ")));
+            let alts: Vec<_> = r
+                .alternate_urls
+                .iter()
+                .map(|u| crate::extract::sanitize_terminal_line(u))
+                .filter(|u| !u.is_empty())
+                .collect();
+            if !alts.is_empty() {
+                out.push_str(&format!("   Also at: {}\n", alts.join(", ")));
+            }
         }
         out.push('\n');
     }
@@ -2557,4 +2612,75 @@ fn factual_auto_prefers_serper_but_semantic_and_extra_snippets_prefer_tavily() {
             serper_first
         );
     }
+}
+
+#[test]
+fn search_result_sanitization_strips_terminal_escapes_and_controls() {
+    let raw = vec![
+        SearchResult {
+            title: "Rust\x1b[31m Guide\x1b[0m\r\nSpoof".into(),
+            url: "https://example.org/docs\x1b]8;;evil\x07".into(),
+            snippet: "Hello \x1b]52;c;ZGF0YQ==\x07\u{009B}2Jworld\x00\x7f".into(),
+            published_date: Some("\u{009B}31m2025-05-01\x1b[0m\n".into()),
+            extra_snippets: vec![
+                "\x1b[32mExtra\x1b[0m detail\x07".into(),
+                "\x1b]0;only-osc\x07".into(),
+            ],
+            alternate_urls: vec![
+                "https://mirror.example.org/docs\x1b[31m".into(),
+                "\x1b]0;drop\x07".into(),
+            ],
+        },
+        SearchResult {
+            title: "Second".into(),
+            url: "https://example.org/second".into(),
+            snippet: "Plain snippet".into(),
+            published_date: Some("\x1b]0;only-escape\x07".into()),
+            extra_snippets: vec![],
+            alternate_urls: vec![],
+        },
+    ];
+
+    let (deduped, collapsed) = deduplicate_search_results(raw, 5, true);
+    assert_eq!(collapsed, 0);
+    assert_eq!(deduped.len(), 2);
+
+    assert_eq!(deduped[0].title, "Rust GuideSpoof");
+    assert_eq!(deduped[0].url, "https://example.org/docs");
+    assert_eq!(deduped[0].snippet, "Hello world");
+    assert_eq!(deduped[0].published_date.as_deref(), Some("2025-05-01"));
+    assert_eq!(deduped[0].extra_snippets, vec!["Extra detail"]);
+    assert_eq!(
+        deduped[0].alternate_urls,
+        vec!["https://mirror.example.org/docs"]
+    );
+    assert_eq!(deduped[1].published_date, None);
+
+    let json = serde_json::to_string(&deduped).unwrap();
+    assert!(!json.contains("\\u001b") && !json.contains("\\u009b") && !json.contains("\\u0007"));
+
+    // format_results also sanitizes synthetic SearchResponse inputs directly.
+    let synthetic = SearchResponse {
+        provider: "brave",
+        providers_used: vec![],
+        results: vec![SearchResult {
+            title: "Evil\x1b[31mTitle\x1b[0m\r\nFake".into(),
+            url: "https://example.org/\x1b]0;x\x07path".into(),
+            snippet: "Body\x1b]52;c;abc\x07\roverwrite".into(),
+            published_date: Some("2025-01-01\x1b[31m".into()),
+            extra_snippets: vec!["\x1b[1mBold\x1b[0m".into()],
+            alternate_urls: vec!["https://alt.example.org/\x1b[0m".into()],
+        }],
+        timing_ms: 1,
+        paced_ms: 0,
+        collapsed_duplicates: 0,
+        fallback_from: vec![],
+    };
+    let rendered = format_results(&synthetic);
+    assert!(!rendered.contains('\x1b') && !rendered.contains('\r'));
+    assert!(rendered.contains("1. [EvilTitleFake](https://example.org/path) (2025-01-01)"));
+    assert!(rendered.contains("   Body\noverwrite"));
+    assert!(rendered.contains("   > Bold"));
+    assert!(rendered.contains("   Also at: https://alt.example.org/"));
+    assert_eq!(format_urls_only(&synthetic), "https://example.org/path");
 }

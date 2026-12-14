@@ -9,11 +9,13 @@ use auth_command::{
 };
 use cli_output::{
     batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, emit_cli_error,
-    feed_cue, fetch_stderr_cues, jsonl_omission_record, markdown_source_cue, plain_error_message,
+    eprint_terminal_block, eprintln_terminal_line, feed_cue, fetch_stderr_cues,
+    format_terminal_stderr_line, jsonl_omission_record, markdown_source_cue, plain_error_message,
     plain_manifest, preflight_authenticated_context, print_cdp_status, print_daemon_status,
-    print_json, read_bounded_auth_batch_stdin, read_bounded_batch_stdin, read_bounded_stdin,
-    staged_asset_cue, write_batch_jsonl, write_cli_output_file, write_contract_catalog,
-    write_file_atomic, CliError, ExtractOutput, StatusJson, BATCH_BYTES,
+    print_json, println_terminal, read_bounded_auth_batch_stdin, read_bounded_batch_stdin,
+    read_bounded_stdin, staged_asset_cue, write_batch_jsonl, write_cli_output_file,
+    write_contract_catalog, write_file_atomic, write_terminal_stdout, CliError, ExtractOutput,
+    StatusJson, BATCH_BYTES,
 };
 use skill_setup_command::{
     install_bundled_skill, install_bundled_skill_targets, print_setup_report,
@@ -703,14 +705,16 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let res =
                     fetch::fetch_staged_asset(&ctx, url, opts.referer.as_deref(), respect_robots)
                         .await
-                        .map_err(CliError::from_fetch)?;
+                        .map_err(|err| {
+                            CliError::from_fetch_with_auth(err, ctx.is_authenticated())
+                        })?;
                 if json {
                     print_json(&res)?;
                 } else {
                     if !quiet {
-                        eprintln!("{}", staged_asset_cue(&res, ctx.is_authenticated()));
+                        eprintln_terminal_line(&staged_asset_cue(&res, ctx.is_authenticated()));
                     }
-                    println!("{}", res.staged_path);
+                    println_terminal(&res.staged_path);
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -719,7 +723,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 let url = &target_urls[0];
                 let res = fetch::fetch_raw(&ctx, url, respect_robots)
                     .await
-                    .map_err(CliError::from_fetch)?;
+                    .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
 
                 if !quiet {
                     eprintln!(
@@ -773,7 +777,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 };
                 let mut res = fetch::fetch_target(&ctx, target, &opts)
                     .await
-                    .map_err(CliError::from_fetch)?;
+                    .map_err(|err| CliError::from_fetch_with_auth(err, ctx.is_authenticated()))?;
 
                 if jsonl {
                     let item = BatchItemResult::from_result(&display_url, Ok(res), metadata_only);
@@ -823,46 +827,47 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         res.content_bytes = res.content.len();
                     }
                     if !quiet {
-                        use std::fmt::Write as _;
+                        let stderr_is_tty = std::io::stderr().is_terminal();
                         let mut block = String::new();
+                        let mut push_line = |line: &str| {
+                            block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
+                            block.push('\n');
+                        };
                         for cue in
                             fetch_stderr_cues(&res, &opts, ctx.is_authenticated(), metadata_only)
                         {
-                            writeln!(block, "{cue}").unwrap();
+                            push_line(&cue);
                         }
                         if let Some(warning) = &res.warning {
-                            writeln!(block, "Warning: {}", warning).unwrap();
+                            push_line(&format!("Warning: {warning}"));
                         }
                         if metadata_only {
-                            writeln!(
-                                block,
+                            push_line(&format!(
                                 "Bytes: {} | Truncated: {}",
                                 res.content_bytes, res.truncated
-                            )
-                            .unwrap();
+                            ));
                         }
                         if let Some(next_offset) = res.next_offset {
-                            writeln!(block, "Next-Offset: {}", next_offset).unwrap();
+                            push_line(&format!("Next-Offset: {next_offset}"));
                             if default_page {
-                                writeln!(block, "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full.").unwrap();
+                                push_line(&format!(
+                                    "32 KiB limit. Continue with --offset {next_offset}, select --section or --focus, or pass --max-bytes <N> or --scope full."
+                                ));
                             }
                         }
                         if res.cached {
-                            writeln!(
-                                block,
-                                "Status: {} | Strategy: {} | Cached: true | Time: {}ms\n",
+                            push_line(&format!(
+                                "Status: {} | Strategy: {} | Cached: true | Time: {}ms",
                                 res.status_code, res.strategy, res.timing_ms
-                            )
-                            .unwrap();
+                            ));
                         } else {
-                            writeln!(
-                                block,
-                                "Status: {} | Strategy: {} | Time: {}ms\n",
+                            push_line(&format!(
+                                "Status: {} | Strategy: {} | Time: {}ms",
                                 res.status_code, res.strategy, res.timing_ms
-                            )
-                            .unwrap();
+                            ));
                         }
-                        eprint!("{block}");
+                        block.push('\n');
+                        eprint_terminal_block(&block);
                     }
                     if let Some(ref path) = output {
                         write_cli_output_file(
@@ -871,7 +876,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             ctx.is_authenticated(),
                         )?;
                     } else {
-                        print!("{}", res.content);
+                        write_terminal_stdout(&res.content);
                     }
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -1037,17 +1042,19 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     fetch::diagnostic_path(&s.url)
                                 };
                                 if let Some(cue) = markdown_source_cue(source, &s.strategy) {
-                                    eprintln!("[{target}] {cue}");
+                                    eprintln_terminal_line(&format!("[{target}] {cue}"));
                                 }
                                 if s.feed_ends.is_some() {
                                     if let Some(cue) =
                                         feed_cue(s.content_bytes, s.truncated, entry_limit)
                                     {
-                                        eprintln!("[{target}] {cue}");
+                                        eprintln_terminal_line(&format!("[{target}] {cue}"));
                                     }
                                 }
                                 if let Some(ref warning) = s.warning {
-                                    eprintln!("warning [{target}]: {warning}");
+                                    eprintln_terminal_line(&format!(
+                                        "warning [{target}]: {warning}"
+                                    ));
                                 }
                             }
                             let cue = pleb::extract::format_ui_gates_cue_with_details(
@@ -1114,15 +1121,22 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             if printed_any {
                                 println!();
                             }
-                            print!("{page}");
+                            write_terminal_stdout(&page);
                             printed_any = true;
                         }
                         BatchItemResult::Failure(f) => {
-                            eprintln!(
+                            let mut msg = format!(
                                 "error [{}]: {}",
                                 f.url,
                                 plain_error_message(&f.error, f.exit_code, f.block_reason)
                             );
+                            if batch_is_authenticated
+                                && f.block_reason == Some(pleb::policy::BlockReason::LoginWall)
+                            {
+                                msg.push_str("; hint: ");
+                                msg.push_str(CliError::AUTH_LOGIN_WALL_HINT);
+                            }
+                            eprintln_terminal_line(&msg);
                         }
                     }
                 }
@@ -1261,16 +1275,20 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             } else {
                 if !quiet {
-                    use std::fmt::Write as _;
+                    let stderr_is_tty = std::io::stderr().is_terminal();
                     let mut block = String::new();
+                    let mut push_line = |line: &str| {
+                        block.push_str(&format_terminal_stderr_line(line, stderr_is_tty));
+                        block.push('\n');
+                    };
                     if let Some(title) = doc.title.as_ref().filter(|_| !metadata_only) {
-                        writeln!(block, "Title: {title}").unwrap();
+                        push_line(&format!("Title: {title}"));
                     }
                     if let Some(provenance) = pleb::extract::format_provenance_line(
                         doc.published_date.as_deref(),
                         doc.author.as_deref(),
                     ) {
-                        writeln!(block, "{provenance}").unwrap();
+                        push_line(&provenance);
                     }
                     if !metadata_only {
                         if let Some(cue) = extract_opts.sections_cue(
@@ -1278,21 +1296,21 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             &doc.content,
                             Surface::CliExtract,
                         ) {
-                            writeln!(block, "{cue}").unwrap();
+                            push_line(&cue);
                         }
                     }
                     if !plan.resource_manifest {
                         if let Some(cue) =
                             fetch::format_resource_cue(&doc.resources, Surface::CliExtract)
                         {
-                            writeln!(block, "{cue}").unwrap();
+                            push_line(&cue);
                         }
                     }
                     if !plan.tool_manifest {
                         if let Some(cue) =
                             pleb::extract::format_webmcp_cue(&doc.tools, Surface::CliExtract)
                         {
-                            writeln!(block, "{cue}").unwrap();
+                            push_line(&cue);
                         }
                     }
                     if let Some(cue) = pleb::extract::format_ui_gates_cue(
@@ -1300,32 +1318,33 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         InDomRescue::for_document(extract_opts.format, extract_opts.scope, false),
                         Surface::CliExtract,
                     ) {
-                        writeln!(block, "{cue}").unwrap();
+                        push_line(&cue);
                     }
                     if doc.feed_ends.is_some() {
                         if let Some(cue) =
                             feed_cue(content_bytes, doc.truncated, extract_opts.max_entries)
                         {
-                            writeln!(block, "{cue}").unwrap();
+                            push_line(&cue);
                         }
                     }
                     if let Some(ref warning) = doc.warning {
-                        writeln!(block, "Warning: {warning}").unwrap();
+                        push_line(&format!("Warning: {warning}"));
                     }
                     if metadata_only {
-                        writeln!(block, "Truncated: {}", doc.truncated).unwrap();
+                        push_line(&format!("Truncated: {}", doc.truncated));
                     }
                     if let Some(next_offset) = doc.next_offset {
-                        writeln!(block, "Next-Offset: {next_offset}").unwrap();
+                        push_line(&format!("Next-Offset: {next_offset}"));
                     }
-                    writeln!(block, "Bytes: {content_bytes} | Time: {timing_ms}ms\n").unwrap();
-                    eprint!("{block}");
+                    push_line(&format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
+                    block.push('\n');
+                    eprint_terminal_block(&block);
                 }
                 if let Some(ref path) = output {
                     write_file_atomic(path, doc.content.as_bytes())
                         .map_err(|e| CliError::runtime("io_error", e))?;
                 } else {
-                    print!("{}", doc.content);
+                    write_terminal_stdout(&doc.content);
                 }
             }
 
@@ -1350,24 +1369,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let effective_limit = opts.limit.as_usize();
             if urls_only {
                 if !quiet {
-                    eprintln!(
-                        "{}",
-                        search::format_search_status_line(&response, effective_limit)
-                    );
+                    eprintln_terminal_line(&search::format_search_status_line(
+                        &response,
+                        effective_limit,
+                    ));
                 }
                 if !response.results.is_empty() {
-                    println!("{}", search::format_urls_only(&response));
+                    println_terminal(&search::format_urls_only(&response));
                 }
             } else if json {
                 print_json(&response)?;
             } else {
                 if !quiet {
-                    eprintln!(
-                        "{}\n",
+                    eprint_terminal_block(&format!(
+                        "{}\n\n",
                         search::format_search_status_line(&response, effective_limit)
-                    );
+                    ));
                 }
-                println!("{}", search::format_results(&response));
+                println_terminal(&search::format_results(&response));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1445,7 +1464,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             };
             let result = crawl::crawl(&ctx, &url, options).await.map_err(|e| {
                 match e.downcast::<FetchError>() {
-                    Ok(fetch_err) => CliError::from_fetch(fetch_err),
+                    Ok(fetch_err) => {
+                        CliError::from_fetch_with_auth(fetch_err, ctx.is_authenticated())
+                    }
                     Err(other) => {
                         if ctx.is_authenticated() {
                             CliError::runtime(
@@ -1463,13 +1484,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } else {
                 let host = crawl::url_host_or_raw(&url);
                 if !quiet {
-                    eprintln!(
-                        "Crawled {} pages in {:.1}s\n",
+                    eprint_terminal_block(&format!(
+                        "Crawled {} pages in {:.1}s\n\n",
                         result.pages.len(),
                         result.timing_ms as f64 / 1000.0
-                    );
+                    ));
                 }
-                print!("{}", crawl::format_crawl_output(&result, &host));
+                write_terminal_stdout(&crawl::format_crawl_output(&result, &host));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1488,13 +1509,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             } else {
                 let host = crawl::url_host_or_raw(&url);
                 if !quiet {
-                    eprintln!(
-                        "Found {} URLs in {:.1}s\n",
+                    eprint_terminal_block(&format!(
+                        "Found {} URLs in {:.1}s\n\n",
                         result.urls.len(),
                         result.timing_ms as f64 / 1000.0
-                    );
+                    ));
                 }
-                print!("{}", crawl::format_map_output(&result, &host));
+                write_terminal_stdout(&crawl::format_map_output(&result, &host));
             }
             Ok(ExitCode::SUCCESS)
         }

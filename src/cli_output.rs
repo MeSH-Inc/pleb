@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,17 +42,30 @@ impl CliError {
         Self::invalid_input(error.render(surface))
     }
 
+    pub(crate) const AUTH_LOGIN_WALL_HINT: &'static str =
+        "Session cookies expired or rejected; refresh --storage-state.";
+
     pub(crate) fn from_fetch(err: FetchError) -> Self {
-        Self {
-            hint: match &err {
+        Self::from_fetch_with_auth(err, false)
+    }
+
+    pub(crate) fn from_fetch_with_auth(err: FetchError, authenticated: bool) -> Self {
+        let block_reason = err.block_reason();
+        let hint = if authenticated && block_reason == Some(pleb::policy::BlockReason::LoginWall) {
+            Some(Self::AUTH_LOGIN_WALL_HINT)
+        } else {
+            match &err {
                 FetchError::HttpError { status: 404, .. } => crate::fetch::fetch_error_hint(&err),
                 FetchError::UnsupportedContentType { .. } => Some(
                     "Use --stage to save this asset or --raw -o <path> to download the response.",
                 ),
                 _ => None,
-            },
+            }
+        };
+        Self {
+            hint,
             kind: err.kind(),
-            block_reason: err.block_reason(),
+            block_reason,
             exit_code: err.exit_code().clamp(1, 255) as u8,
             message: err.to_string(),
         }
@@ -517,11 +531,78 @@ pub(crate) fn write_cli_output_file(
     }
 }
 
+pub(crate) fn format_terminal_stdout(text: &str, is_tty: bool) -> Cow<'_, str> {
+    if is_tty {
+        pleb::extract::sanitize_terminal_text(text)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub(crate) fn write_terminal_stdout(text: &str) {
+    let rendered = format_terminal_stdout(text, std::io::stdout().is_terminal());
+    print!("{rendered}");
+}
+
+pub(crate) fn println_terminal(text: &str) {
+    let rendered = format_terminal_stdout(text, std::io::stdout().is_terminal());
+    println!("{rendered}");
+}
+
+pub(crate) fn format_terminal_stderr_line(line: &str, is_tty: bool) -> Cow<'_, str> {
+    if is_tty {
+        pleb::extract::sanitize_terminal_line(line)
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+pub(crate) fn format_terminal_stderr_block(block: &str, is_tty: bool) -> Cow<'_, str> {
+    if !is_tty {
+        return Cow::Borrowed(block);
+    }
+    let mut out: Option<String> = None;
+    let mut offset = 0;
+    for segment in block.split('\n') {
+        let cleaned = pleb::extract::sanitize_terminal_line(segment);
+        match (&mut out, cleaned) {
+            (Some(buf), cleaned) => {
+                if offset > 0 {
+                    buf.push('\n');
+                }
+                buf.push_str(&cleaned);
+            }
+            (None, Cow::Owned(cleaned)) => {
+                let mut buf = String::with_capacity(block.len());
+                buf.push_str(&block[..offset]);
+                buf.push_str(&cleaned);
+                out = Some(buf);
+            }
+            (None, Cow::Borrowed(_)) => {}
+        }
+        offset += segment.len() + 1;
+    }
+    match out {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(block),
+    }
+}
+
+pub(crate) fn eprint_terminal_block(block: &str) {
+    let rendered = format_terminal_stderr_block(block, std::io::stderr().is_terminal());
+    eprint!("{rendered}");
+}
+
+pub(crate) fn eprintln_terminal_line(line: &str) {
+    let rendered = format_terminal_stderr_line(line, std::io::stderr().is_terminal());
+    eprintln!("{rendered}");
+}
+
 pub(crate) fn emit_cli_error(err: &CliError, json: bool) {
     if json {
         eprintln!("{}", cli_error_json(err));
     } else {
-        eprintln!("{}", plain_cli_error(err));
+        eprintln_terminal_line(&plain_cli_error(err));
     }
 }
 
@@ -540,7 +621,9 @@ pub(crate) fn cli_error_json(err: &CliError) -> serde_json::Value {
 
 pub(crate) fn plain_cli_error(err: &CliError) -> String {
     let message = plain_error_message(&err.message, err.exit_code, err.block_reason);
-    if err.kind == "invalid_citation" {
+    if err.kind == "invalid_citation"
+        || (err.block_reason == Some(pleb::policy::BlockReason::LoginWall) && err.hint.is_some())
+    {
         if let Some(hint) = err.hint {
             return format!("error: {message}; hint: {hint}");
         }
@@ -700,4 +783,101 @@ pub(crate) fn fetch_stderr_cues(
         !authenticated,
     ));
     cues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pleb::policy::BlockReason;
+
+    #[test]
+    fn terminal_stdout_sanitizes_only_when_tty() {
+        let payload = "ok\x1b[31mred\x1b[0m\x1b]52;c;cHdu\x07\u{009B}2J\roverwrite\nline2\x00\x7f";
+        assert_eq!(format_terminal_stdout(payload, false), payload);
+        assert_eq!(
+            format_terminal_stdout(payload, true),
+            "okred\noverwrite\nline2"
+        );
+        assert!(matches!(
+            format_terminal_stdout("clean\nline2\tindented", true),
+            Cow::Borrowed("clean\nline2\tindented")
+        ));
+    }
+
+    #[test]
+    fn terminal_stderr_line_and_block_sanitize_only_when_tty() {
+        let line = "Title: safe\x1b[31mred\x1b[0m\x1b]0;spoof\x07\rFAKE\nStatus: 200\t\u{009B}1A";
+        assert_eq!(format_terminal_stderr_line(line, false), line);
+        assert_eq!(
+            format_terminal_stderr_line(line, true),
+            "Title: saferedFAKEStatus: 200"
+        );
+
+        let block = "Title: ok\x1b[31m!\x1b[0m\rspoof\nWarning: \x1b]52;c;abc\x07bad\tinfo\nStatus: 200\n\n";
+        assert_eq!(format_terminal_stderr_block(block, false), block);
+        assert_eq!(
+            format_terminal_stderr_block(block, true),
+            "Title: ok!spoof\nWarning: badinfo\nStatus: 200\n\n"
+        );
+        assert!(matches!(
+            format_terminal_stderr_block("Status: 200\n\n", true),
+            Cow::Borrowed("Status: 200\n\n")
+        ));
+        assert_eq!(
+            format_terminal_stderr_block("\n\x1b[31mfirst\x1b[0m\nsecond\n", true),
+            "\nfirst\nsecond\n"
+        );
+    }
+
+    #[test]
+    fn authenticated_login_wall_surfaces_session_expired_hint() {
+        let login_err = || FetchError::Blocked {
+            url: "https://app.example.com/dashboard".into(),
+            status: 401,
+            reason: BlockReason::LoginWall,
+            detail: "authentication required".into(),
+        };
+
+        let unauth = CliError::from_fetch_with_auth(login_err(), false);
+        assert_eq!(unauth.hint, None);
+        assert_eq!(unauth.block_reason, Some(BlockReason::LoginWall));
+        assert_eq!(
+            cli_error_json(&unauth)["hint"],
+            fetch::recovery_hint("blocked")
+        );
+        assert!(!plain_cli_error(&unauth).contains("hint:"));
+        assert!(
+            plain_cli_error(&unauth).contains("[block_reason: login_wall; do not retry via pleb]")
+        );
+
+        let auth = CliError::from_fetch_with_auth(login_err(), true);
+        assert_eq!(auth.hint, Some(CliError::AUTH_LOGIN_WALL_HINT));
+        assert_eq!(auth.block_reason, Some(BlockReason::LoginWall));
+        assert_eq!(
+            cli_error_json(&auth)["hint"],
+            "Session cookies expired or rejected; refresh --storage-state."
+        );
+        assert_eq!(cli_error_json(&auth)["block_reason"], "login_wall");
+        let plain = plain_cli_error(&auth);
+        assert!(plain.contains("[block_reason: login_wall; do not retry via pleb]"));
+        assert!(plain
+            .ends_with("; hint: Session cookies expired or rejected; refresh --storage-state."));
+
+        // Non-LoginWall authenticated blocks keep default recovery hint without session-expired text.
+        let waf = CliError::from_fetch_with_auth(
+            FetchError::Blocked {
+                url: "https://app.example.com/dashboard".into(),
+                status: 403,
+                reason: BlockReason::EdgeWafBlock,
+                detail: "waf blocked".into(),
+            },
+            true,
+        );
+        assert_eq!(waf.hint, None);
+        assert_eq!(
+            cli_error_json(&waf)["hint"],
+            fetch::recovery_hint("blocked")
+        );
+        assert!(!plain_cli_error(&waf).contains("refresh --storage-state"));
+    }
 }

@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use pleb::arguments::Bounded;
@@ -13,6 +14,7 @@ use pleb::evidence::search::{search_evidence_collection, MatchOutcome};
 use pleb::evidence::{EvidenceError, McpAccess};
 use serde::Serialize;
 
+use crate::cli_output::{eprintln_terminal_line, format_terminal_stdout, println_terminal};
 use crate::{print_json, CliError};
 
 fn plain_title(title: Option<&str>) -> String {
@@ -98,12 +100,12 @@ pub fn try_run_sync(
             )?;
             emit(json, &result, |result| {
                 if result.integrity.blob_verified == Some(true) {
-                    eprintln!(
+                    eprintln_terminal_line(&format!(
                         "Integrity: verified (blob sha256={:.12}..., unit_verified={})",
                         result.provenance.acquired_sha256, result.integrity.unit_verified
-                    );
+                    ));
                 }
-                println!("`{}`\n", result.citation);
+                println_terminal(&format!("`{}`\n", result.citation));
                 if result.truncated {
                     if let Some(offset) = result.next_offset {
                         println!("> Passage truncated. Continue with `--offset {offset}`.\n");
@@ -111,8 +113,10 @@ pub fn try_run_sync(
                         println!("> Passage truncated. Increase `--max-bytes` to fit the next character.\n");
                     }
                 }
-                print!("{}", result.content);
-                if !result.content.ends_with('\n') {
+                let rendered =
+                    format_terminal_stdout(&result.content, std::io::stdout().is_terminal());
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
                     println!();
                 }
             })?;
@@ -137,7 +141,7 @@ pub fn try_run_sync(
                         .as_ref()
                         .map(|s| format!(" (snippet `{s}`)"))
                         .unwrap_or_default();
-                    println!(
+                    println_terminal(&format!(
                         "- `{citation}`{snippet} ({:.6}) [{} | {}]\n\n  {}\n",
                         hit.score,
                         hit.url.as_deref().unwrap_or("local import"),
@@ -147,7 +151,7 @@ pub fn try_run_sync(
                             &hit.heading
                         },
                         hit.snippet.replace('\n', "\n  ")
-                    );
+                    ));
                 }
             })?;
             Ok(ExitCode::SUCCESS)
@@ -183,12 +187,17 @@ pub fn try_run_sync(
                 }
                 ListOutput::Snapshots { summary, snapshots } => {
                     print_collection(summary);
+                    let stdout_is_tty = std::io::stdout().is_terminal();
                     for snapshot in snapshots {
                         let origin = match snapshot.origin_kind {
                             pleb::evidence::OriginKind::LocalImport => "local import",
                             pleb::evidence::OriginKind::PublicHttp => "public HTTP",
                         };
-                        let title = plain_title(snapshot.title.as_deref());
+                        let raw_title = snapshot
+                            .title
+                            .as_deref()
+                            .map(|t| format_terminal_stdout(t, stdout_is_tty));
+                        let title = plain_title(raw_title.as_deref());
                         let units = if snapshot.unit_count == 1 {
                             "unit"
                         } else {
@@ -199,10 +208,10 @@ pub fn try_run_sync(
                             .as_ref()
                             .map(|url| format!(" {url}"))
                             .unwrap_or_default();
-                        println!(
+                        println_terminal(&format!(
                             "- `{}` · {title} · {} {units} · {origin}{url}",
                             snapshot.citation, snapshot.unit_count
-                        );
+                        ));
                     }
                 }
             })?;
@@ -231,7 +240,10 @@ pub fn try_run_sync(
                     );
                     for issue in &report.issues {
                         let target = issue.snapshot_id.as_deref().unwrap_or("manifest");
-                        println!("  - [{target}] {}: {}", issue.kind, issue.detail);
+                        println_terminal(&format!(
+                            "  - [{target}] {}: {}",
+                            issue.kind, issue.detail
+                        ));
                     }
                 }
             })?;
@@ -390,10 +402,7 @@ fn print_units(
         } else {
             unit.heading_path.join(" › ")
         };
-        println!(
-            "{}",
-            format!("- `{}` {}", unit.citation, heading).trim_end()
-        );
+        println_terminal(format!("- `{}` {}", unit.citation, heading).trim_end());
     }
     let next = offset + units.len();
     if next < total {
@@ -474,28 +483,36 @@ fn print_diff(result: &DiffOutput) {
                 println!("Comparison limit reached. Compare smaller citation ranges.");
             }
             for unit in changed_units {
-                println!(
+                println_terminal(&format!(
                     "\nChanged `{}`{} → `{}`{}",
                     unit.left.citation,
                     label(&unit.left.heading),
                     unit.right.citation,
                     label(&unit.right.heading)
-                );
+                ));
                 print_diff_body(&unit.line_diff);
             }
             for unit in added_units {
-                println!("- Added `{}`{}", unit.citation, label(&unit.heading));
+                println_terminal(&format!(
+                    "- Added `{}`{}",
+                    unit.citation,
+                    label(&unit.heading)
+                ));
             }
             for unit in removed_units {
-                println!("- Removed `{}`{}", unit.citation, label(&unit.heading));
+                println_terminal(&format!(
+                    "- Removed `{}`{}",
+                    unit.citation,
+                    label(&unit.heading)
+                ));
             }
             for group in ambiguous_units {
-                println!("- Ambiguous alignment `{}`", group.alignment_key);
+                println_terminal(&format!("- Ambiguous alignment `{}`", group.alignment_key));
                 for unit in &group.left {
-                    println!("  - Left `{}`", unit.citation);
+                    println_terminal(&format!("  - Left `{}`", unit.citation));
                 }
                 for unit in &group.right {
-                    println!("  - Right `{}`", unit.citation);
+                    println_terminal(&format!("  - Right `{}`", unit.citation));
                 }
             }
         }
@@ -531,8 +548,9 @@ fn print_line_diff(
 
 fn print_diff_body(diff: &str) {
     if !diff.is_empty() {
+        let rendered = format_terminal_stdout(diff, std::io::stdout().is_terminal());
         println!();
-        for line in diff.lines() {
+        for line in rendered.lines() {
             println!("    {line}");
         }
     }
