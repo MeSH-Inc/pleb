@@ -2706,6 +2706,7 @@ fn prune_dom(
         collect_link_density_prune_ids(root, &metrics, &mut density_detach);
         if mode == ExtractionScope::Article {
             collect_article_recirculation_prune_ids(root, &metrics, &mut density_detach);
+            collect_article_link_led_prune_ids(root, &metrics, &mut density_detach);
         }
     }
     if !density_detach.is_empty() {
@@ -3117,6 +3118,76 @@ fn collect_article_recirculation_prune_ids(
         for child in node.children().rev() {
             stack.push(child);
         }
+    }
+}
+
+const LINK_LED_MIN_PROSE: usize = 300;
+const LINK_LED_PROSE_MULTIPLE: usize = 2;
+const LINK_LED_COMMA_FLOOR: usize = 10;
+const LINK_LED_LIST_SHARE_PERCENT: usize = 50;
+
+/// A `div` or `section` with several links whose text is at least half link text.
+fn link_led_block(
+    node: NodeRef<'_>,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+) -> Option<NodeMetrics> {
+    let el = node.value().as_element()?;
+    let m = *metrics.get(&node.id())?;
+    (matches!(el.name(), "div" | "section")
+        && !(m.has_landmark || m.has_h1 || m.has_table_header || m.code_bytes > 0)
+        && m.link_count >= 2
+        && m.link_text_bytes * 2 >= m.prose_bytes.max(1))
+    .then_some(m)
+}
+
+/// Comma-rich text is annotated prose (citations, credits); a block that is
+/// mostly list items is a link list the author placed in the body.
+fn link_led_block_is_content(
+    node: NodeRef<'_>,
+    block: &NodeMetrics,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+) -> bool {
+    let (mut commas, mut list_bytes) = (0usize, 0usize);
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        match n.value() {
+            Node::Text(text) => commas += text.matches([',', '，', '、']).count(),
+            Node::Element(el) if matches!(el.name(), "ul" | "ol" | "dl") => {
+                list_bytes += metrics.get(&n.id()).map_or(0, |m| m.prose_bytes);
+            }
+            _ => pending.extend(n.children()),
+        }
+    }
+    commas >= LINK_LED_COMMA_FLOOR
+        || list_bytes * 100 >= block.prose_bytes * LINK_LED_LIST_SHARE_PERCENT
+}
+
+/// Where a parent's running prose is at least twice the text of its link-led
+/// child blocks, those blocks are teasers beside the body. Where they are a
+/// larger share the page is a directory or gallery and they are its content.
+fn collect_article_link_led_prune_ids(
+    root: NodeRef<'_>,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let m = metrics.get(&node.id()).copied().unwrap_or_default();
+        let blocks: Vec<(NodeRef<'_>, NodeMetrics)> = node
+            .child_elements()
+            .filter_map(|child| Some((child, link_led_block(child, metrics)?)))
+            .collect();
+        let led: usize = blocks.iter().map(|(_, b)| b.prose_bytes).sum();
+        let led_links: usize = blocks.iter().map(|(_, b)| b.link_text_bytes).sum();
+        // Text outside the link-led blocks, with link text discounted throughout.
+        let running = (m.prose_bytes + led_links).saturating_sub(m.link_text_bytes + led);
+        let teasers = running >= LINK_LED_MIN_PROSE && led * LINK_LED_PROSE_MULTIPLE <= running;
+        for (child, block) in &blocks {
+            if teasers && !link_led_block_is_content(*child, block, metrics) {
+                out.push(child.id());
+            }
+        }
+        stack.extend(node.child_elements());
     }
 }
 

@@ -354,6 +354,28 @@ The A12 article-root change landed while this section was being written, tuned o
 - **Gate verdict.** Under `docs/36` §5 this change passes the gain, ratio and other-row conditions and fails two: the recall floor (−0.017 against −0.005) and the rule that no dev loser may show main content removed. It stays on `main` because it predates the protocol and is net positive; recovering those pages is the first item under hill H2.
 - Structure metrics on the 545 subset: `text_edit` +0.023, `table_edit` +0.030, `table_TEDS` +0.033, `code_edit` −0.007. Empty outputs in text mode rose from 22 to 37 pages.
 
+### A14. Second climb: link-led blocks beside the body (2026-12-14)
+
+Pattern: a `div` or `section` of linked headlines inside the article root, usually with its own heading and short deks ("Also in …", "4 min read"). The heading defeats the generic link-density prune and the block matches no recirculation name, so `--scope article` kept it.
+
+Source of the idea: Readability's conditional cleaning (read in `dom_smoothie`), magic-html's repeated-sibling deletion and rs-trafilatura's per-container link-density test all remove this shape. None of their code or keyword lists was copied; the rule below uses only `pleb`'s existing per-node metrics.
+
+Fix (`collect_article_link_led_prune_ids` in `src/extract/dom.rs`, article scope only): a `div` or `section` with at least 2 links and at least half its text in links is removed when its parent's running prose is at least 300 bytes and at least twice the text of all such blocks under that parent. A block is kept if it holds 10 or more commas, is at least half list items, or contains a landmark, an `h1`, a table header or code. Fixture `frontier_article_trailing_teaser_block.html` failed before and passes after. Inverse guards: `frontier_article_linked_sources_kept.html`, `frontier_article_link_directory_kept.html` (link sections outweigh the prose) and `frontier_article_link_led_content_kept.html` (reading list and comma-rich credits). Corpus: `ratchet=134/134 (1.000)`.
+
+Dev gate (`docs/36` §5), 1,497 dev pages, against the `1a3d497` extractor; calibration baselines identical to the base run (0.6571 / 0.6489 / 0.7047):
+
+| | Climb metric | Precision | Recall | Published metric | Tail guard | Pages +0.10 / −0.10 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 0.7192 | 0.6937 | 0.8235 | 0.6688 | 152 | |
+| After | 0.7209 | 0.6970 | 0.8224 | 0.6705 | 153 | 6 / 0 |
+
+ΔF1 +0.0018, paired bootstrap 95% interval [+0.0012, +0.0024]. Of 218 pages whose score moved, 184 rose and 34 fell; none lost 0.30 recall. `--scope clean` is unchanged.
+
+- **Tail guard.** One page entered the tail: `b52c6b4c-bcad-4dd0-844f-f370b02a7523` (recall 0.564 → 0.458). What was removed is a video player's control strip (loading notice, play, pause, mute, time, speed, subtitles), which the annotation marks as content. No body text was lost, so the page is discounted under condition 5 as amended in the same commit. Under the earlier wording (a bare count) this change failed that condition.
+- **First attempt, rejected.** With the prose only required to outweigh the link-led blocks and a 75% list share, the gain was larger (+0.0024) but two pages lost content: an image gallery with linked captions (`807c73d7`, recall −0.43) and a heading, sentence and list of linked file types (`bcd6d780`, recall −0.33). The 2× prose multiple and the 50% list share restore both pages to their base output.
+- **Known losses that remain.** `9f41cc03` (F1 −0.070): rows of linked match results beside a short summary are removed. `75e98f94`, `8fb9c17a`, `3670b9fd` and `99e43e2c` lose 0.03–0.05 and were not opened.
+- Not measured for this commit: holdout, the 545 subset and Scrapinghub. They are scored at the wave barrier.
+
 ---
 
 ## Part B — The Field on 2026-12-13

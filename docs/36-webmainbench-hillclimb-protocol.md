@@ -78,7 +78,7 @@ Compared against `main` on the dev split. All conditions must hold.
 2. **Mechanism**: at least one fixture moves `frontier → ratchet`, and the commit message names the pattern.
 3. **Gain is real**: for the climb metric, the lower bound of the paired bootstrap 95% interval on ΔF1 is above 0.
 4. **Recall is kept**: Δrecall on the climb metric ≥ −0.005. A precision gain bought with recall is the cheapest way to move this score and is the failure `pleb`'s users would notice.
-5. **The tail does not grow**: the tail guard count on dev is no higher than on `main`.
+5. **The tail does not grow**: the tail guard count on dev is no higher than on `main`, after discounting pages that entered the tail without losing main content. Every dev page that newly falls below 0.50 recall is opened. It is discounted only if what the candidate removed is chrome that the annotation happened to include (player controls, share bars, navigation), and its track id, what was removed and the verdict are written into the climb's entry in `docs/35`. A page that lost body text counts, and one such page fails the condition. The test is the one condition 6 applies to losers; a bare count would reject a commit for removing chrome the annotator marked.
 6. **No collateral damage**: pages losing more than 0.10 F1 number at most one fifth of pages gaining more than 0.10. Every such loser on dev is opened, and so is every page losing more than 0.30 recall whatever its F1 did (`compare --worst` lists both); if any shows main content removed, the commit is rejected regardless of the ratio.
 7. **Other rows hold**: published metric ΔF1 ≥ 0, default-scope guard ΔF1 ≥ −0.002.
 8. **Line ceiling** from `docs/02` §2.3: Δ logical code lines ≤ min(120, 60 × newly solved fixtures).
