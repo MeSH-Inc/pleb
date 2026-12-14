@@ -370,6 +370,10 @@ fn handle_element<'a>(
     {
         return;
     }
+    if let Some(tex) = tex_image_alt(el).filter(|_| tag == "img") {
+        push_inline_output(frames, &format_math_markdown(tex, false));
+        return;
+    }
     if !opts.include_images && matches!(tag, "img" | "picture" | "source") {
         return;
     }
@@ -1093,6 +1097,20 @@ fn max_backtick_run(s: &str) -> usize {
         }
     }
     max_run
+}
+
+/// TeX source of a formula that the page shows as a server-rendered image: the
+/// `alt` of an `<img>` whose class list has the token `latex`, or whose `src`
+/// is a TeX renderer endpoint (WordPress `latex.php`, CodeCogs). An `alt` that
+/// already holds a `$` cannot be wrapped as a span and stays an image.
+fn tex_image_alt(el: &Element) -> Option<&str> {
+    let class = el.attr("class").unwrap_or_default();
+    let src = el.attr("src").unwrap_or_default();
+    let renders_tex = class.split_ascii_whitespace().any(|c| c == "latex")
+        || src.contains("latex.php?")
+        || src.contains("latex.codecogs.com/");
+    let usable = |alt: &&str| renders_tex && !alt.is_empty() && !alt.contains('$');
+    el.attr("alt").map(str::trim).filter(usable)
 }
 
 fn format_math_markdown(tex: &str, display: bool) -> String {

@@ -1,0 +1,22 @@
+<!-- pleb-fixture: {"tier":"ratchet","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","url":"https://typeset.example.org/guide/getting-started","expected_title":"Getting Started With Typesetting","variants":[{"name":"article_md_images","format":"markdown","scope":"article","include_images":true,"expected_substrings":["![LaTeX project logo, a_b](https://typeset.example.org/img/latex-logo.png)","![Plot of x^2 against x_0](https://typeset.example.org/img/parabola.png)","![Editor latex_view screenshot](https://typeset.example.org/img/shot.png)","![Price table: $5 & $6](https://latex.codecogs.com/gif.latex?prices)"],"forbidden_substrings":["$LaTeX","$Plot","$Editor","$$","$Price"],"minimum_output_bytes":600,"maximum_output_bytes":1600}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Getting Started With Typesetting</title>
+</head>
+<body>
+<main>
+<article>
+<h1>Getting Started With Typesetting</h1>
+<p>This guide introduces the typesetting toolchain for new contributors. It covers installation, the editor, and the conventions the project uses for figures, so that a first document can be built without reading the full manual.</p>
+<p><img class="latex-logo" alt="LaTeX project logo, a_b" src="/img/latex-logo.png"></p>
+<p>Figures are ordinary images with descriptive alternative text. The first example is a simple curve, drawn with the plotting package and exported at the default resolution.</p>
+<p><img class="figure" alt="Plot of x^2 against x_0" src="/img/parabola.png"></p>
+<p>The editor preview updates as you type, and its layout can be changed from the view menu when working on a small screen.</p>
+<p><img class="screenshot" alt="Editor latex_view screenshot" src="/img/shot.png"></p>
+<p>An alternative text that already contains a dollar sign cannot be wrapped as a formula, so the image form is kept for it even when the renderer is a formula service.</p>
+<p><img alt="Price table: $5 &amp; $6" src="https://latex.codecogs.com/gif.latex?prices"></p>
+</article>
+</main>
+</body>
+</html>
