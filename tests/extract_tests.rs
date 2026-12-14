@@ -6637,7 +6637,7 @@ fn data_table_pipes_technical_replies_and_form_inputs_are_not_actions() {
     let doc = extract_document(html, &url, Some("text/html"), &ExtractOptions::default()).unwrap();
     assert!(doc.ui_gates.is_empty());
     assert!(
-        doc.content.contains(r"\[reply\]")
+        doc.content.contains("Use [reply] in")
             && doc.content.contains("A &#124; B")
             && doc.content.contains("ordinary precedence"),
         "{}",

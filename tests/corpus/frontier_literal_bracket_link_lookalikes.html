@@ -1,0 +1,19 @@
+<!-- pleb-fixture: {"tier":"ratchet","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","url":"https://docs.example.org/markup/escaping-notes","expected_title":"Escaping Notes","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["\\[label\\](not a target)","\\[note\\]: this line is prose","\\[^1\\] is a footnote marker","\\[ \\] unchecked and \\[x\\] checked","a stray \\] before an opening \\[ bracket","[wrapped]\\(aside)"],"forbidden_substrings":["[label](not","[note]:","[^1]","[ ] unchecked","[x] checked","[wrapped]("],"minimum_output_bytes":700,"maximum_output_bytes":1400}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Escaping Notes</title>
+</head>
+<body>
+<main>
+<article>
+<h1>Escaping Notes</h1>
+<p>These notes list the bracket forms that a Markdown reader would act on, so a writer must keep them escaped when they appear as plain prose in a source document.</p>
+<p>The form [label](not a target) would become a link if left alone, even though the author only meant a bracketed word followed by a parenthetical remark.</p>
+<p>[note]: this line is prose, yet a reader would take it for a link reference definition and hide it from the rendered page entirely.</p>
+<p>Likewise [^1] is a footnote marker in several dialects, and the pair [ ] unchecked and [x] checked are task boxes at the start of a list item.</p>
+<p>Unbalanced text such as a stray ] before an opening [ bracket has no pair to trust, and a pair split across elements like <span>[wrapped]</span>(aside) must not join into a link.</p>
+</article>
+</main>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!-- pleb-fixture: {"tier":"ratchet","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","url":"https://news.example.org/harbour/dredging-report","expected_title":"Harbour Dredging Report","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["first survey [1] and the later audit [2][3] agree","[fcgid:warn] [pid 21944] mod\\_fcgid: stderr","a quoted aside [sic] in the minutes","[Photo: harbour office]","[Editor: Mara Lind]"],"forbidden_substrings":["\\[1\\]","\\[Editor","\\[fcgid","\\[sic\\]","\\[Photo"],"minimum_output_bytes":600,"maximum_output_bytes":1400}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Harbour Dredging Report</title>
+</head>
+<body>
+<main>
+<article>
+<h1>Harbour Dredging Report</h1>
+<p>The harbour board published its dredging report after two seasons of soundings. The first survey [1] and the later audit [2][3] agree that the channel has lost close to a metre of depth since the breakwater was extended.</p>
+<p>The contractor's log, reproduced in the appendix, opens with the line [fcgid:warn] [pid 21944] mod_fcgid: stderr from the telemetry gateway, which the board read as a sensor fault and not a pump failure.</p>
+<p>Board members recorded a quoted aside [sic] in the minutes about the cost of a second dredger, and voted to defer the purchase until the spring tides have been measured again.</p>
+<p><span>[Photo: harbour office]</span></p>
+<p>[Editor: Mara Lind]</p>
+</article>
+</main>
+</body>
+</html>

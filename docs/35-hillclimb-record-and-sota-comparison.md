@@ -486,6 +486,27 @@ The 5% direct-content threshold and the quarter-of-body share were each tried at
 
 Not measured for this commit: holdout and the 545 subset, which are scored at the wave barrier. One earlier comparison in this work scored the base binary against itself after a build was skipped; it was caught by checksum and re-run, and no number above comes from it.
 
+### A17. H1 remainder, step 1: literal bracket pairs stay unescaped (2026-12-14)
+
+Before any code, the dev `formula_edit` residue was classified page by page with the benchmark's own formula splitter (`docs/36` §2, "Formula fidelity diagnostic"). Of the 66 dev-subset pages the metric averages over, 40 have no formula in the reference: about half pair two bare prices into a formula, and about half are `pleb`'s own escaping, where a literal `[text]` was written `\[text\]` and read as display math. Real formula loss is confined to about 7 pages (MathML with no TeX annotation, TeX held in image `alt` text, a few typesetter pages).
+
+This commit takes the escaping half. Pattern: prose containing a bracketed word that is not a link (`[1]`, `[sic]`, `[Editor: …]`, a log line's `[warn]`). CommonMark reads such a pair as literal text, so the backslashes were noise for every reader. Fix (`literal_bracket_pairs` in `src/extract/html_markdown.rs`): an innermost `[`…`]` pair inside one text node is left unescaped unless it is followed by `(` or `:` (inline link, reference definition) or its content is a footnote, alert or task-box marker; a `(` or `:` arriving from the next text node after a bare `]` is escaped instead. Unpaired brackets stay escaped. Fixtures `frontier_literal_bracket_pairs.html` and the inverse guard `frontier_literal_bracket_link_lookalikes.html`, both `ratchet`. Three older expectations that pinned the escaped form were updated (`\[draft\]` and `\[backup\]` in the two A15 fixtures, `\[reply\]` in `tests/extract_tests.rs`). Net 26 logical lines. Escaping every literal `$` was considered and not done: it is a dialect change whose gain is almost all denominator.
+
+Dev gate against `main` at the barrier (`b1-sub-dev-3889ea5`, 1,497 pages; calibration baselines identical):
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Published row F1 | 0.6753 | 0.6770, Δ +0.0017 [+0.0013, +0.0021]; 3 pages gain > 0.10, 0 lose |
+| Climb row F1 | 0.7243 | 0.7244, Δ +0.0001 [+0.0000, +0.0002] |
+| Default-scope row F1 | 0.6364 | 0.6380 |
+| Climb row Δrecall / tail guard | | +0.0000 / 137 → 137 |
+| `formula_edit`, benchmark (103-page dev subset) | 0.2602 | 0.3159 |
+| `formula_edit`, 26 pages whose reference has a formula | 0.6605 | 0.6682 |
+| `text_edit` / `code_edit` / `table_edit` / `table_TEDS` | 0.7588 / 0.6324 / 0.2568 / 0.4936 | 0.7591 / 0.6324 / 0.2569 / 0.4937 |
+
+As the diagnostic predicted, the benchmark number moves by 0.056 and the fidelity number by 0.008: most of the gain is pages leaving the average. Two near-zero pages fell on `formula_edit` (`dd4bd97e` 0.059 → 0.023, `c2348f33` 0.081 → 0.000); both are in the real-loss class and were not opened further. Holdout and the open 545 subset were not scored.
+
+
 ## Part B — The Field on 2026-12-13
 
 Everything in this part comes from public pages, registries and the GitHub API read on 2026-12-13 by a research pass; it was not re-verified a second time. Prices, versions and star counts are as seen that day. "Not found" means the vendor's public pages did not state it.

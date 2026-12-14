@@ -2711,6 +2711,10 @@ fn emit_text_node(text: &str, frames: &mut [Frame], keep_tex: bool) {
         };
     if !to_add.is_empty() {
         frame.flush_pending_block_break();
+        if frame.buf.ends_with(']') && !frame.buf.ends_with("\\]") && to_add.starts_with(['(', ':'])
+        {
+            frame.buf.push('\\');
+        }
         frame.buf.push_str(to_add);
         frame.write_epoch += 1;
         frame.trim_leading_spaces = false;
@@ -2838,9 +2842,11 @@ fn escape_markdown_text(text: Cow<'_, str>, heading: bool, line_start: bool) -> 
     let escaped: Cow<'_, str> = if !need_leading && !need_inline {
         text
     } else {
+        let literal = literal_bracket_pairs(src);
         let mut out = String::with_capacity(src.len() + 8);
-        for ch in src.chars() {
+        for (at, ch) in src.char_indices() {
             match ch {
+                '[' | ']' if literal.contains(&at) => out.push(ch),
                 '\\' => out.push_str("\\\\"),
                 '*' => out.push_str("\\*"),
                 '_' => out.push_str("\\_"),
@@ -2866,6 +2872,30 @@ fn escape_markdown_text(text: Cow<'_, str>, heading: bool, line_start: bool) -> 
     };
 
     escape_html_like_tags(escaped)
+}
+
+/// Byte offsets of `[`…`]` pairs a CommonMark reader leaves as literal text: an
+/// innermost pair that is not followed by `(` or `:` (inline link, reference
+/// definition) and whose content is not a footnote, alert or task-box marker.
+fn literal_bracket_pairs(src: &str) -> Vec<usize> {
+    let (bytes, mut literal, mut open) = (src.as_bytes(), Vec::new(), None);
+    for (at, byte) in bytes.iter().enumerate() {
+        match (byte, open) {
+            (b'[', _) => open = Some(at),
+            (b']', Some(start)) => {
+                let inner = &src[start + 1..at];
+                if !matches!(bytes.get(at + 1), Some(b'(' | b':'))
+                    && !inner.starts_with(['^', '!'])
+                    && !matches!(inner, "" | " " | "x" | "X")
+                {
+                    literal.extend([start, at]);
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    literal
 }
 
 fn escape_html_like_tags(text: Cow<'_, str>) -> Cow<'_, str> {
