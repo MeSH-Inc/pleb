@@ -966,6 +966,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_WEB_BOT_AUTH` | Disables RFC 9421 Web Bot Auth signing (`--no-web-bot-auth`). |
 | `PLEB_CDP_URL`, `PLEB_CDP_TIMEOUT`, `PLEB_PREFER_CDP` | Default WebSocket CDP endpoint, render timeout (seconds), and `--render auto` CDP priority. |
 | `PLEB_ASKPASS` | Program run by `pleb auth setup --dialog` and `pleb auth set --dialog` instead of the platform dialog; receives the prompt as its only argument and prints the secret on stdout (empty output skips). |
+| `PLEB_EXA_SEARCH_TYPE` | Exa search type: `lite` ($4 per 1,000 requests, index only) or `auto` ($7, Exa's default when unset). See docs/39. |
 | `PLEB_NO_KEYCHAIN=1` | Disables macOS Keychain reads/writes (forces `credentials.json` under `--storage auto`; required for hermetic tests). |
 | `PLEB_CEF_RENDERER` | Explicit path to a `v6-meta` `pleb-renderer` binary (overrides `<state_dir>/cef` discovery). |
 | `PLEB_NO_HOME_CEF=1` | Disables fallback discovery of `~/.pleb/cef` (used in hermetic tests). |

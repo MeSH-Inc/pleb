@@ -14,6 +14,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- **Exa search type switch**: `PLEB_EXA_SEARCH_TYPE=lite|auto` selects Exa's search type (unset keeps Exa's default, `auto`). A paired 240-query pilot (docs/39, `scripts/eval/exa_ab.py`) found `lite` 2.9× faster and 43% cheaper with no significant quality loss overall.
+
 - **Free-tier budget defaults**: without a declared budget, Serper is treated as a one-time signup credit pool (conserved, tried after on-pace providers) and Exa as its $10 monthly free grant, 1,428 `auto` searches per UTC month counted locally, which can slow Exa when spend runs ahead but never moves it ahead of the intent order; `--budget free-only` refuses an undeclared Serper. `pleb auth budget` replaces either default; status shows `source: default` while it applies. `pleb auth setup` names each provider's free credits.
 
 - **Search routing third pass**: exact routing now recognises errno names (`ECONNREFUSED`), `CVE-` ids, compiler codes (`TS2345`, `LNK2019`), exception type names (`TypeError`, `java.lang.NullPointerException`) and `file.ext:line`, while `async/await`, `TCP/IP` and `HTTP/2` read as prose; exact queries with `--extra-snippets` try snippet-less providers last; federated fusion weights Exa and Tavily up for `--mode semantic` and Serper for exact queries; an HTTP `400` that names exhausted credits benches the provider like a `402`; Tavily snapshots, which carry no billing cycle, are no longer paced against the calendar month; a long-lived MCP server reuses resolved credentials for up to 5 minutes while the credential files and variables are unchanged.

@@ -543,12 +543,28 @@ struct ExaContentsConfig {
 #[serde(rename_all = "camelCase")]
 struct ExaRequest<'a> {
     query: &'a str,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    search_type: Option<&'static str>,
     num_results: usize,
     contents: ExaContentsConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_published_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     include_domains: Option<Vec<String>>,
+}
+
+/// Exa search type from `PLEB_EXA_SEARCH_TYPE` (`lite` or `auto`); unset leaves Exa's default,
+/// `auto`. Every field pleb sends is one `lite` accepts.
+fn exa_search_type() -> Option<&'static str> {
+    match std::env::var("PLEB_EXA_SEARCH_TYPE").ok()?.trim() {
+        "lite" => Some("lite"),
+        "auto" => Some("auto"),
+        "" => None,
+        other => {
+            crate::log::warn!("ignoring PLEB_EXA_SEARCH_TYPE={other:?}; expected lite or auto");
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -568,6 +584,7 @@ async fn search_exa(
 
     let payload = ExaRequest {
         query: query_text,
+        search_type: exa_search_type(),
         num_results: limit,
         contents: ExaContentsConfig {
             highlights: ExaHighlightsConfig {

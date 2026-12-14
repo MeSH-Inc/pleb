@@ -1,0 +1,241 @@
+# stratum	query	freshness	site	known_answer_url_prefixes (comma-separated, scheme/www ignored)
+exact	E0382 borrow of moved value			doc.rust-lang.org/error_codes/E0382,doc.rust-lang.org/error-index
+exact	E0499 cannot borrow as mutable more than once			doc.rust-lang.org/error_codes/E0499
+exact	ECONNREFUSED 127.0.0.1:5432 node postgres			
+exact	ERR_REQUIRE_ESM node			nodejs.org/api/errors
+exact	ModuleNotFoundError: No module named 'distutils'			
+exact	TS2345 argument of type is not assignable to parameter of type			
+exact	LNK2019 unresolved external symbol			learn.microsoft.com
+exact	java.lang.NullPointerException cannot invoke because is null			
+exact	CVE-2024-3094 xz backdoor			nvd.nist.gov/vuln/detail/CVE-2024-3094,cve.org
+exact	CVE-2021-44228 log4shell			nvd.nist.gov/vuln/detail/CVE-2021-44228,logging.apache.org
+exact	"error: linker `cc` not found"			
+exact	std::sync::Mutex poisoned lock			doc.rust-lang.org/std/sync
+exact	tokio::select! cancellation safety			docs.rs/tokio
+exact	"fatal: refusing to merge unrelated histories"			
+exact	ERR_CONNECTION_REFUSED chrome localhost			
+exact	SC2086 double quote to prevent globbing			shellcheck.net/wiki/SC2086,github.com/koalaman/shellcheck/wiki/SC2086
+exact	EADDRINUSE address already in use :::3000			
+exact	"Cannot find module" typescript paths tsconfig			
+exact	0xC0000005 access violation			
+exact	SQLITE_BUSY database is locked			sqlite.org
+exact	"unexpected EOF while parsing" python			
+exact	kubernetes CrashLoopBackOff exit code 137			kubernetes.io
+exact	"no space left on device" docker overlay2			
+exact	git error: src refspec main does not match any			
+exact	TypeError: Cannot read properties of undefined (reading 'map')			
+exact	pip error: externally-managed-environment			peps.python.org/pep-0668,packaging.python.org
+exact	ENOSPC System limit for number of file watchers reached			
+exact	"certificate verify failed: unable to get local issuer certificate"			
+exact	src/main.rs:42 thread main panicked at index out of bounds			
+exact	ORA-12154 TNS could not resolve the connect identifier			
+exact	HTTP 429 Retry-After header semantics			developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After,httpwg.org,rfc-editor.org
+exact	serde_json::Error EOF while parsing a value			docs.rs/serde_json
+exact	CS0246 type or namespace name could not be found			learn.microsoft.com
+exact	"ImportError: cannot import name" circular import			
+exact	EPERM operation not permitted npm install			
+exact	ValueError: setting an array element with a sequence			
+exact	asyncio RuntimeError: Event loop is closed			
+exact	"Segmentation fault (core dumped)" python C extension			
+exact	ECONNRESET socket hang up axios			
+exact	E0277 the trait bound is not satisfied			doc.rust-lang.org/error_codes/E0277
+conceptual	how do CRDTs guarantee convergence without coordination			
+conceptual	why does Rust need pinning for async futures			
+conceptual	what is the difference between optimistic and pessimistic concurrency control			
+conceptual	how does a log-structured merge tree trade write amplification for read cost			
+conceptual	why are B-trees preferred over binary search trees on disk			
+conceptual	how does the Raft leader election avoid split brain			
+conceptual	what problem does consistent hashing solve in distributed caches			
+conceptual	how does garbage collection pause time relate to heap size			
+conceptual	why is attention quadratic in sequence length and how do linear attention methods avoid it			
+conceptual	how do bloom filters trade false positives for memory			
+conceptual	what makes a hash function suitable for hash tables versus cryptography			
+conceptual	how does TCP congestion control react to packet loss			
+conceptual	why does HTTP/2 still suffer head-of-line blocking over TCP			
+conceptual	how does reciprocal rank fusion combine search rankings			
+conceptual	what are the tradeoffs between event sourcing and CRUD state storage			
+conceptual	how does speculative decoding speed up language model inference			
+conceptual	why do vector databases use approximate nearest neighbor search			
+conceptual	how does copy-on-write work in filesystems like ZFS and btrfs			
+conceptual	what is the difference between snapshot isolation and serializable isolation			
+conceptual	how does WebAssembly sandboxing isolate memory			
+conceptual	why is floating point addition not associative			
+conceptual	how do content-defined chunking algorithms enable deduplication			
+conceptual	what are the failure modes of two-phase commit			
+conceptual	how does a JIT compiler decide what to optimize			
+conceptual	why do memory allocators use size classes			
+conceptual	how does QUIC handle connection migration between networks			
+conceptual	what is backpressure in stream processing and how is it propagated			
+conceptual	how does row-level security work in PostgreSQL			
+conceptual	why is idempotency important for payment APIs			
+conceptual	how do linearizability and sequential consistency differ			
+conceptual	essays arguing that most software complexity is accidental rather than essential			
+conceptual	research on why code review catches fewer bugs than expected			
+conceptual	how do browsers decide when to repaint versus reflow			
+conceptual	what techniques reduce tail latency in large distributed services			
+conceptual	how does differential privacy add noise while preserving aggregate accuracy			
+conceptual	why do monorepos need specialized build systems			
+conceptual	how do LLM agents use tool calling to plan multi-step tasks			
+conceptual	what is the end-to-end principle in network design			
+conceptual	how does prompt caching reduce LLM inference cost			
+conceptual	how does a capability-based security model differ from access control lists			
+navigational	tokio documentation			docs.rs/tokio,tokio.rs
+navigational	serde derive attributes reference			serde.rs
+navigational	Exa API pricing			exa.ai/pricing
+navigational	Brave Search API documentation			api-dashboard.search.brave.com,brave.com/search/api
+navigational	Tavily API docs			docs.tavily.com
+navigational	Firecrawl documentation			docs.firecrawl.dev
+navigational	SearXNG documentation			docs.searxng.org
+navigational	Python asyncio documentation			docs.python.org/3/library/asyncio
+navigational	PostgreSQL CREATE INDEX documentation			postgresql.org/docs
+navigational	MDN fetch API			developer.mozilla.org/en-US/docs/Web/API/Fetch_API,developer.mozilla.org/en-US/docs/Web/API/fetch
+navigational	Kubernetes kubectl cheat sheet			kubernetes.io/docs/reference/kubectl
+navigational	Rust book ownership chapter			doc.rust-lang.org/book
+navigational	SQLite WAL mode documentation			sqlite.org/wal.html
+navigational	Chromium Cronet README			chromium.googlesource.com,source.chromium.org,developer.android.com
+navigational	Chromium Embedded Framework project			bitbucket.org/chromiumembedded,github.com/chromiumembedded,magpcss.org
+navigational	Anthropic Model Context Protocol specification			modelcontextprotocol.io,spec.modelcontextprotocol.io
+navigational	clap derive tutorial			docs.rs/clap
+navigational	reqwest crate			docs.rs/reqwest,crates.io/crates/reqwest
+navigational	Homebrew formula cookbook			docs.brew.sh
+navigational	Apple notarization documentation			developer.apple.com
+navigational	Litestream documentation			litestream.io
+navigational	Kamal deploy documentation			kamal-deploy.org
+navigational	Cloudflare Tunnel docs			developers.cloudflare.com
+navigational	Railway docs			docs.railway.com,docs.railway.app
+navigational	Playwright test documentation			playwright.dev
+navigational	uv python package manager			docs.astral.sh/uv,github.com/astral-sh/uv
+navigational	ripgrep repository			github.com/BurntSushi/ripgrep
+navigational	Mozilla Readability library			github.com/mozilla/readability
+navigational	trafilatura documentation			trafilatura.readthedocs.io
+navigational	html5ever crate			docs.rs/html5ever,github.com/servo/html5ever
+navigational	RFC 9110 HTTP semantics			rfc-editor.org/rfc/rfc9110,httpwg.org/specs/rfc9110,datatracker.ietf.org/doc/html/rfc9110
+navigational	RFC 9421 HTTP message signatures			rfc-editor.org/rfc/rfc9421,datatracker.ietf.org/doc/html/rfc9421
+navigational	Web Bot Auth draft			datatracker.ietf.org
+navigational	Rust async book			rust-lang.github.io/async-book
+navigational	Go context package			pkg.go.dev/context
+navigational	Node.js streams documentation			nodejs.org/api/stream
+navigational	Tailwind CSS docs			tailwindcss.com/docs
+navigational	Docker compose file reference			docs.docker.com
+navigational	GitHub Actions workflow syntax			docs.github.com
+navigational	OpenTelemetry Rust			opentelemetry.io,docs.rs/opentelemetry,github.com/open-telemetry/opentelemetry-rust
+recent	Rust release announcement	month		blog.rust-lang.org
+recent	Node.js security release	month		nodejs.org
+recent	Chrome stable channel update	week		chromereleases.googleblog.com
+recent	PostgreSQL release notes	month		postgresql.org
+recent	Python release	month		python.org,discuss.python.org
+recent	Kubernetes release	month		kubernetes.io
+recent	OpenAI API changelog	month		
+recent	Anthropic Claude announcement	month		anthropic.com
+recent	Exa search API changelog	month		exa.ai,docs.exa.ai
+recent	TypeScript release	month		devblogs.microsoft.com/typescript
+recent	critical vulnerability disclosed	week		
+recent	GitHub changelog	week		github.blog
+recent	Cloudflare outage	month		
+recent	SQLite release	month		sqlite.org
+recent	Firefox release notes	month		mozilla.org
+recent	WebAssembly proposal update	month		
+recent	tokio release	month		github.com/tokio-rs,tokio.rs
+recent	Linux kernel release	month		kernel.org,lwn.net
+recent	Apple developer news	week		developer.apple.com
+recent	Hacker News Rust discussion	week		news.ycombinator.com
+recent	new open source LLM release	week		
+recent	AI agent framework launch	month		
+recent	web scraping legal ruling	month		
+recent	search API pricing change	month		
+recent	Chromium Cronet release	month		
+recent	npm supply chain attack	month		
+recent	Kubernetes CVE	month		
+recent	Docker Desktop release notes	month		docs.docker.com
+recent	Go release	month		go.dev
+recent	React release	month		react.dev
+recent	Deno release	month		deno.com
+recent	Bun release	month		bun.sh,bun.com
+recent	PyPI malware	month		
+recent	Let's Encrypt announcement	month		letsencrypt.org
+recent	HTTP/3 adoption report	month		
+recent	Homebrew release	month		brew.sh
+recent	VS Code release notes	month		code.visualstudio.com
+recent	Swift release	month		swift.org
+recent	Zig release	month		ziglang.org
+recent	MCP specification update	month		modelcontextprotocol.io
+site	async runtime spawn blocking		docs.rs	
+site	borrow checker non lexical lifetimes		blog.rust-lang.org	
+site	connection pooling		postgresql.org	
+site	structured concurrency		python.org	
+site	write ahead log checkpoint		sqlite.org	
+site	content security policy		developer.mozilla.org	
+site	rate limiting middleware		github.com	
+site	vector search		exa.ai	
+site	pagination		docs.tavily.com	
+site	crawl depth		docs.firecrawl.dev	
+site	user agent bot detection		news.ycombinator.com	
+site	headless chrome fingerprinting		github.com	
+site	extract main content from html		stackoverflow.com	
+site	retry with exponential backoff		aws.amazon.com	
+site	readability algorithm		mozilla.org	
+site	keychain access command line		developer.apple.com	
+site	launchd plist keepalive		apple.stackexchange.com	
+site	zero copy deserialization		docs.rs	
+site	unix domain socket path length		man7.org	
+site	tls session resumption		blog.cloudflare.com	
+site	memory ordering acquire release		doc.rust-lang.org	
+site	cargo features additive		doc.rust-lang.org	
+site	pinning dependencies lockfile		docs.astral.sh	
+site	css container queries		web.dev	
+site	service worker caching		developer.chrome.com	
+site	compose healthcheck		docs.docker.com	
+site	signal handling graceful shutdown		tokio.rs	
+site	json schema draft 2020-12		json-schema.org	
+site	robots.txt crawl delay		developers.google.com	
+site	sitemaps index		sitemaps.org	
+site	http caching heuristics		httpwg.org	
+site	cookie samesite		web.dev	
+site	oauth device flow		datatracker.ietf.org	
+site	sandboxing with seatbelt		developer.apple.com	
+site	tail latency		research.google	
+site	retrieval augmented generation evaluation		arxiv.org	
+site	agent tool use benchmark		arxiv.org	
+site	query classification for search routing		arxiv.org	
+site	learning to rank		en.wikipedia.org	
+site	fuzzing parsers		lwn.net	
+research	what are the best practices for evaluating retrieval quality in RAG systems without human labels			
+research	how should an AI coding agent decide when to search the web versus read local documentation			
+research	compare approaches for extracting main article content from noisy HTML pages and their accuracy			
+research	what evidence is there that semantic search outperforms keyword search for technical queries			
+research	how do production search engines detect and handle query intent such as navigational versus informational			
+research	what are the legal considerations for automated web crawling for AI training in the US and EU			
+research	how do companies manage API cost budgets across multiple paid search providers			
+research	what are effective strategies to reduce hallucinated citations in LLM generated research reports			
+research	how do web archives like the Wayback Machine decide crawl frequency for pages			
+research	what techniques do browsers use to detect automated headless browsing and how reliable are they			
+research	comparison of embedding models for code search quality and latency			
+research	what is the current state of the art in long-context retrieval benchmarks			
+research	how do teams run A/B tests for search ranking changes with small traffic			
+research	what are the tradeoffs between running SearXNG locally and paying for a search API			
+research	how do LLM agents cache web pages to avoid refetching while staying fresh			
+research	what are the risks of prompt injection through fetched web content and mitigations			
+research	how do open-source projects fund infrastructure costs for package registries			
+research	what metrics best predict developer productivity improvements from AI tools			
+research	how have search API prices changed since 2023 and why			
+research	what do studies say about reproducibility of LLM benchmark results			
+research	how should a CLI tool store API keys securely across macOS and Linux			
+research	what architecture patterns let a local tool serve both CLI and MCP clients			
+research	how do rate limits and quotas differ between Google, Bing, and Brave search APIs			
+research	evidence on whether reciprocal rank fusion beats single best retriever			
+research	how do people evaluate web page boilerplate removal tools and what datasets exist			
+research	what are the main causes of flaky integration tests and how do large codebases reduce them			
+research	how does Chromium's network stack differ from curl in TLS and HTTP/2 fingerprints			
+research	what approaches exist for deduplicating near-identical web pages in search results			
+research	how do research assistants decide when they have enough sources to answer a question			
+research	what are the privacy implications of telemetry in developer tools			
+research	how do academic search engines like Semantic Scholar rank papers			
+research	what is known about the quality of AI-generated content in search indexes			
+research	what are successful designs for agent onboarding flows that request API credentials			
+research	how do vector index refresh strategies affect freshness for news search			
+research	what are the best open datasets of web search queries with relevance judgments			
+research	how should a search router choose between providers given cost and quality signals			
+research	what studies compare Exa, Tavily and Google results for LLM grounding			
+research	how do sandboxed AI agents safely execute shell commands			
+research	what are common failure modes when LLMs summarize long technical documents			
+research	how do large organizations govern use of third-party AI APIs and data retention			
