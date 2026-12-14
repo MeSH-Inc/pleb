@@ -265,7 +265,7 @@ fn render_steps<'a>(
 
                 match node.value() {
                     Node::Text(text) => {
-                        emit_text_node(text, &mut frames, hooks.hints.tex_typesetter);
+                        emit_text_node(text, &mut frames, hooks.hints.tex_typesetter, !opts.full);
                     }
                     Node::Element(el) => {
                         handle_element(
@@ -385,10 +385,15 @@ fn handle_element<'a>(
                 if cell_label == "[icon]" {
                     push_inline_output(frames, &cell_label);
                 } else {
-                    emit_text_node(&cell_label, frames, false);
+                    emit_text_node(&cell_label, frames, false, !opts.full);
                 }
             } else if let Some(summary) = extract_svg_diagram_summary(node, el) {
-                let trimmed = summary.trim();
+                let cleaned = if opts.full {
+                    Cow::Borrowed(summary.as_str())
+                } else {
+                    super::strip_concealed_unicode_cow(&summary)
+                };
+                let trimmed = cleaned.trim();
                 if !trimmed.is_empty() {
                     push_inline_output(frames, &format!("[Diagram: {trimmed}]"));
                 }
@@ -403,7 +408,7 @@ fn handle_element<'a>(
             CfEmailDecoded::ShareQuery => return,
             CfEmailDecoded::InlineAddress(addr) => {
                 if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                    emit_text_node(&addr, frames, false);
+                    emit_text_node(&addr, frames, false, !opts.full);
                     return;
                 }
                 if tag == "a" {
@@ -533,6 +538,9 @@ fn handle_element<'a>(
     if tag == "pre" {
         let mut code = String::new();
         collect_pre_code_text(node, &mut code);
+        if !opts.full {
+            super::strip_concealed_unicode(&mut code);
+        }
         if !code.trim().is_empty() {
             let lang = find_code_lang(
                 node,
@@ -606,7 +614,10 @@ fn handle_element<'a>(
         if !subtree_has_table_content(node, hooks.hints) {
             return;
         }
-        if let Some((lang, code)) = try_extract_code_gutter_table(node) {
+        if let Some((lang, mut code)) = try_extract_code_gutter_table(node) {
+            if !opts.full {
+                super::strip_concealed_unicode(&mut code);
+            }
             let fenced = format_fenced_code_block(lang.as_deref(), &code);
             push_block_output(frames, &fenced);
             return;
@@ -665,7 +676,12 @@ fn handle_element<'a>(
                 RescuedPanelKind::Disclosure => "Disclosure",
             };
             let hashes = "#".repeat(lvl);
-            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()), false, true);
+            let label = if opts.full {
+                Cow::Borrowed(meta.label.trim())
+            } else {
+                super::strip_concealed_unicode_cow(meta.label.trim())
+            };
+            let escaped_label = escape_markdown_text(label, false, true);
             prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
         }
     }
@@ -1136,9 +1152,24 @@ fn format_image_markdown(
     }
     match resolve_and_clean_url(raw_src, opts.base_url) {
         ResolvedUrl::Resolved(dest) => {
-            let clean_alt = alt.map(clean_alt_text).unwrap_or_default();
+            let clean_alt = alt
+                .map(|raw| {
+                    if opts.full {
+                        clean_alt_text(raw)
+                    } else {
+                        clean_alt_text(&super::strip_concealed_unicode_cow(raw))
+                    }
+                })
+                .unwrap_or_default();
             let formatted_dest = format_destination(&dest);
-            let formatted_title = format_title(title);
+            let sanitized_title = title.map(|raw| {
+                if opts.full {
+                    Cow::Borrowed(raw)
+                } else {
+                    super::strip_concealed_unicode_cow(raw)
+                }
+            });
+            let formatted_title = format_title(sanitized_title.as_deref());
             Some(format!("![{clean_alt}]({formatted_dest}{formatted_title})"))
         }
         ResolvedUrl::Drop | ResolvedUrl::UnwrapText => None,
@@ -2702,16 +2733,22 @@ fn push_block_output(frames: &mut [Frame], s: &str) {
     top.trim_leading_spaces = !top.is_pre;
 }
 
-fn emit_text_node(text: &str, frames: &mut [Frame], keep_tex: bool) {
+fn emit_text_node(text: &str, frames: &mut [Frame], keep_tex: bool, sanitize: bool) {
+    let text = if sanitize {
+        super::strip_concealed_unicode_cow(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    let text = text.as_ref();
+    if text.is_empty() {
+        return;
+    }
     let heading = text.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && frames
             .iter()
             .rev()
             .any(|f| matches!(f.kind, FrameKind::Heading(_)));
     let frame = frames.last_mut().expect("active frame");
-    if text.is_empty() {
-        return;
-    }
     if frame.is_pre {
         frame.flush_pending_block_break();
         frame.buf.push_str(text);

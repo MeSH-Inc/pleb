@@ -296,10 +296,7 @@ fn classify_body(
                 .get_or_insert_with(|| dom::ParsedHtml::parse(body))
                 .text_metrics();
             if !cookie_wall && m.prose_bytes >= 600 && m.unhidden_visible_text_len >= 200 {
-                if m.prose_bytes < 2000
-                    && m.has_password_input
-                    && is_login_redirect(requested_url, final_url)
-                {
+                if is_login_wall(&m, parsed.as_ref(), requested_url, final_url) {
                     return ResponseClassification::Blocked {
                         status,
                         reason: BlockReason::LoginWall,
@@ -366,9 +363,7 @@ fn classify_body(
             doc.text_metrics()
         });
 
-        if (metrics.prose_bytes < 600 && is_login_redirect(requested_url, final_url))
-            || (metrics.prose_bytes < 400 && metrics.has_password_input)
-        {
+        if is_login_wall(&metrics, parsed.as_ref(), requested_url, final_url) {
             return ResponseClassification::Blocked {
                 status,
                 reason: BlockReason::LoginWall,
@@ -403,6 +398,79 @@ fn is_login_redirect(requested_url: Option<&str>, final_url: Option<&str>) -> bo
         return false;
     };
     !is_auth_path(req) && is_auth_path(fin)
+}
+
+fn is_login_wall(
+    metrics: &dom::DomTextMetrics,
+    parsed: Option<&dom::ParsedHtml>,
+    requested_url: Option<&str>,
+    final_url: Option<&str>,
+) -> bool {
+    let redirect = is_login_redirect(requested_url, final_url);
+    if (metrics.prose_bytes < 600 && redirect)
+        || (metrics.prose_bytes < 400 && metrics.has_password_input)
+        || (metrics.prose_bytes < 2000 && metrics.has_password_input && redirect)
+    {
+        return true;
+    }
+    metrics.prose_bytes >= 400
+        && metrics.prose_bytes < 2000
+        && metrics.has_visible_login_form
+        && requested_url.is_none_or(|r| !is_auth_path(r))
+        && (final_url.is_some_and(is_auth_path)
+            || parsed
+                .and_then(dom::ParsedHtml::title)
+                .as_deref()
+                .is_some_and(title_is_login))
+}
+
+fn title_is_login(title: &str) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    let mut segments: Vec<&str> = vec![normalized.as_str()];
+    for sep in [" - ", " :: ", ": ", "|", "—", "–", "·", "•"] {
+        segments = segments
+            .into_iter()
+            .flat_map(|seg| seg.split(sep))
+            .collect();
+    }
+    segments.into_iter().any(|raw| {
+        let seg = raw.trim();
+        matches!(
+            seg,
+            "login"
+                | "log in"
+                | "log-in"
+                | "signin"
+                | "sign in"
+                | "sign-in"
+                | "authenticate"
+                | "authentication"
+                | "authentication required"
+                | "login required"
+                | "log in required"
+                | "sign in required"
+                | "single sign-on"
+                | "sso"
+        ) || [
+            "login ",
+            "log in ",
+            "log-in ",
+            "signin ",
+            "sign in ",
+            "sign-in ",
+            "authenticate ",
+        ]
+        .iter()
+        .any(|prefix| seg.starts_with(prefix))
+            || [
+                " login", " log in", " log-in", " signin", " sign in", " sign-in",
+            ]
+            .iter()
+            .any(|suffix| seg.ends_with(suffix))
+    })
 }
 
 fn is_cookie_wall_lower(lower: &str) -> bool {
@@ -741,5 +809,105 @@ mod tests {
         );
         assert!(matches!(cls_art, ResponseClassification::Ok));
         assert!(detect_interstitial_challenge(&article_html).is_none());
+    }
+
+    #[test]
+    fn non_redirect_visible_login_wall_and_inverse_guards() {
+        let prose_700 = "Access your private workspace documents, notifications, and team settings after verifying your credentials below. ".repeat(7);
+        let prose_500 = "Access your private workspace documents, notifications, and team settings after verifying your credentials below. ".repeat(5);
+
+        // Non-redirect login wall with >= 600 prose bytes (< 2000), visible login form, and login title.
+        for (prose, title) in [
+            (&prose_700, "Sign in to Workspace"),
+            (&prose_500, "Acme Portal | Log in"),
+            (&prose_700, "Member Login - Portal"),
+            (&prose_700, "Authentication Required"),
+        ] {
+            let html = format!(
+                r#"<html><head><title>{title}</title></head><body><main><h1>Sign in</h1><p>{prose}</p><form method="post"><input type="text" name="u"><input type="password" name="p"><button type="submit">Log in</button></form></main></body></html>"#
+            );
+            let mut parsed = None;
+            assert_eq!(
+                classify_response_with_context(
+                    200,
+                    true,
+                    Some("https://app.example.com/reports/q4"),
+                    Some("https://app.example.com/reports/q4"),
+                    &html,
+                    &mut parsed,
+                ),
+                ResponseClassification::Blocked {
+                    status: 200,
+                    reason: BlockReason::LoginWall,
+                },
+                "expected LoginWall for title={title:?}"
+            );
+        }
+
+        // Hidden modal login form must NOT trigger LoginWall even with a login title.
+        let hidden_modal = format!(
+            r#"<html><head><title>Sign in - Docs</title></head><body><main><h1>Overview</h1><p>{prose_700}</p></main><div hidden><form><input type="password"><button>Sign in</button></form></div><dialog open><form><input type="password"><button>Log in</button></form></dialog><header><form><input type="password"><button>Log in</button></form></header></body></html>"#
+        );
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://docs.example.com/overview"),
+                Some("https://docs.example.com/overview"),
+                &hidden_modal,
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+
+        // Bare login form without login title or auth path must NOT trigger LoginWall.
+        let non_login_title = format!(
+            r#"<html><head><title>How to Build an Auth Service</title></head><body><main><h1>Demo</h1><p>{prose_700}</p><form><input type="password"><button>Log in</button></form></main></body></html>"#
+        );
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://blog.example.com/auth-demo"),
+                Some("https://blog.example.com/auth-demo"),
+                &non_login_title,
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+
+        // Direct navigation to /login preserves ResponseClassification::Ok even with visible login form and login title.
+        let direct_login = format!(
+            r#"<html><head><title>Sign in</title></head><body><main><h1>Sign in</h1><p>{prose_700}</p><form><input type="password"><button>Sign in</button></form></main></body></html>"#
+        );
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://app.example.com/login"),
+                Some("https://app.example.com/login"),
+                &direct_login,
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
+
+        // Prose >= 2000 bytes never triggers non-redirect LoginWall.
+        let long_prose =
+            "Detailed documentation covering deployment topology and session recovery. ".repeat(35);
+        let long_html = format!(
+            r#"<html><head><title>Sign in</title></head><body><main><p>{long_prose}</p><form><input type="password"><button>Sign in</button></form></main></body></html>"#
+        );
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://app.example.com/guide"),
+                Some("https://app.example.com/guide"),
+                &long_html,
+                &mut None,
+            ),
+            ResponseClassification::Ok
+        );
     }
 }

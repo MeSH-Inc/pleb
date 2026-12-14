@@ -644,7 +644,7 @@ impl ParsedHtml {
             script_count: scan.script_count,
             has_empty_spa_root,
             has_password_input: scan.has_password_input,
-            has_visible_login_form: false,
+            has_visible_login_form: scan.has_visible_login_form,
         }
     }
 
@@ -1286,11 +1286,53 @@ pub(crate) fn is_protected_container(el: &Element) -> bool {
 }
 
 #[derive(Default)]
+struct FormLoginState {
+    has_visible_password: bool,
+    has_visible_login_submit: bool,
+}
+
+#[derive(Default)]
 struct TextMetricsScan {
     script_count: usize,
     unhidden_visible_text_len: usize,
     has_password_input: bool,
+    has_visible_login_form: bool,
     spa_root_ids: Vec<NodeId>,
+    form_stack: Vec<FormLoginState>,
+    button_stack: Vec<String>,
+}
+
+fn is_login_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Matches `\b(log\s*in|sign\s*in|authenticate)\b` (ASCII case-insensitive).
+fn matches_login_label(text: &str) -> bool {
+    for (idx, _) in text.char_indices() {
+        if text[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(is_login_word_char)
+        {
+            continue;
+        }
+        let rest = &text[idx..];
+        let tail = if let Some(after) = strip_prefix_ci(rest, "authenticate") {
+            Some(after)
+        } else if let Some(after_verb) =
+            strip_prefix_ci(rest, "log").or_else(|| strip_prefix_ci(rest, "sign"))
+        {
+            strip_prefix_ci(after_verb.trim_start(), "in")
+        } else {
+            None
+        };
+        if let Some(after) = tail {
+            if !after.chars().next().is_some_and(is_login_word_char) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl NodeMetrics {
@@ -1316,18 +1358,23 @@ fn walk_node_metrics(
     visits: &mut usize,
     mut scan: Option<&mut TextMetricsScan>,
 ) -> NodeMetrics {
+    const MAX_BUTTON_TEXT_BYTES: usize = 512;
+
     enum Step<'a> {
         Enter {
             node: NodeRef<'a>,
             in_link: bool,
             in_code: bool,
             in_hidden: bool,
+            in_login_excluded: bool,
             parent_acc_idx: usize,
         },
         ExitElement {
             node_id: NodeId,
             acc_idx: usize,
             parent_acc_idx: usize,
+            exits_form: bool,
+            exits_button: bool,
         },
     }
 
@@ -1337,6 +1384,7 @@ fn walk_node_metrics(
         in_link,
         in_code,
         in_hidden,
+        in_login_excluded: in_hidden,
         parent_acc_idx: 0,
     }];
 
@@ -1346,7 +1394,27 @@ fn walk_node_metrics(
                 node_id,
                 acc_idx,
                 parent_acc_idx,
+                exits_form,
+                exits_button,
             } => {
+                if let Some(s) = scan.as_deref_mut() {
+                    if exits_button {
+                        if let Some(label) = s.button_stack.pop() {
+                            if matches_login_label(&label) {
+                                if let Some(form) = s.form_stack.last_mut() {
+                                    form.has_visible_login_submit = true;
+                                }
+                            }
+                        }
+                    }
+                    if exits_form {
+                        if let Some(form) = s.form_stack.pop() {
+                            if form.has_visible_password && form.has_visible_login_submit {
+                                s.has_visible_login_form = true;
+                            }
+                        }
+                    }
+                }
                 let acc = accumulators.pop().expect("balanced metrics accumulator");
                 debug_assert_eq!(accumulators.len(), acc_idx);
                 map.insert(node_id, acc);
@@ -1357,6 +1425,7 @@ fn walk_node_metrics(
                 in_link,
                 in_code,
                 in_hidden,
+                in_login_excluded,
                 parent_acc_idx,
             } => {
                 *visits += 1;
@@ -1366,6 +1435,15 @@ fn walk_node_metrics(
                         if !in_hidden {
                             if let Some(s) = scan.as_deref_mut() {
                                 s.unhidden_visible_text_len += bytes;
+                                if !in_login_excluded {
+                                    if let Some(buf) = s.button_stack.last_mut() {
+                                        if buf.len() < MAX_BUTTON_TEXT_BYTES {
+                                            let rem = MAX_BUTTON_TEXT_BYTES - buf.len();
+                                            let take = super::floor_char_boundary(text, rem);
+                                            buf.push_str(&text[..take]);
+                                        }
+                                    }
+                                }
                             }
                         }
                         let mut m = NodeMetrics::default();
@@ -1393,13 +1471,60 @@ fn walk_node_metrics(
                         let child_in_hidden = in_hidden
                             || tag == "head"
                             || classify_element_visibility(el) != ElementVisibility::Visible;
+                        let is_login_excluded_el =
+                            matches!(tag, "header" | "nav" | "aside" | "dialog")
+                                || el.attr("role").is_some_and(|r| {
+                                    eq_any_ci(
+                                        r.trim(),
+                                        &["navigation", "search", "banner", "dialog"],
+                                    )
+                                });
+                        let child_in_login_excluded =
+                            in_login_excluded || child_in_hidden || is_login_excluded_el;
+                        let mut exits_form = false;
+                        let mut exits_button = false;
                         if let Some(s) = scan.as_deref_mut() {
-                            if tag == "input"
+                            if tag == "input" {
+                                if let Some(ty) = el.attr("type").map(str::trim) {
+                                    if ty.eq_ignore_ascii_case("password") {
+                                        s.has_password_input = true;
+                                        if !child_in_login_excluded {
+                                            if let Some(form) = s.form_stack.last_mut() {
+                                                form.has_visible_password = true;
+                                            }
+                                        }
+                                    } else if !child_in_login_excluded
+                                        && (ty.eq_ignore_ascii_case("submit")
+                                            || ty.eq_ignore_ascii_case("button"))
+                                    {
+                                        if let Some(form) = s.form_stack.last_mut() {
+                                            if el.attr("value").is_some_and(matches_login_label) {
+                                                form.has_visible_login_submit = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if tag == "form" && !child_in_login_excluded {
+                                s.form_stack.push(FormLoginState::default());
+                                exits_form = true;
+                            } else if tag == "button"
+                                && !child_in_login_excluded
+                                && !s.form_stack.is_empty()
                                 && el
                                     .attr("type")
-                                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+                                    .is_none_or(|t| !t.trim().eq_ignore_ascii_case("reset"))
                             {
-                                s.has_password_input = true;
+                                s.button_stack.push(String::new());
+                                exits_button = true;
+                            } else if tag == "br" && !child_in_login_excluded {
+                                if let Some(buf) = s.button_stack.last_mut() {
+                                    if !buf.is_empty()
+                                        && !buf.ends_with(char::is_whitespace)
+                                        && buf.len() < MAX_BUTTON_TEXT_BYTES
+                                    {
+                                        buf.push(' ');
+                                    }
+                                }
                             }
                             if is_spa_root(el) {
                                 s.spa_root_ids.push(node.id());
@@ -1426,6 +1551,8 @@ fn walk_node_metrics(
                             node_id: node.id(),
                             acc_idx,
                             parent_acc_idx,
+                            exits_form,
+                            exits_button,
                         });
                         for child in node.children().rev() {
                             stack.push(Step::Enter {
@@ -1433,6 +1560,7 @@ fn walk_node_metrics(
                                 in_link: child_in_link,
                                 in_code: child_in_code,
                                 in_hidden: child_in_hidden,
+                                in_login_excluded: child_in_login_excluded,
                                 parent_acc_idx: acc_idx,
                             });
                         }
@@ -1444,6 +1572,7 @@ fn walk_node_metrics(
                                 in_link,
                                 in_code,
                                 in_hidden,
+                                in_login_excluded,
                                 parent_acc_idx,
                             });
                         }
@@ -5971,5 +6100,70 @@ mod meta_refresh_tests {
                 "meta-refresh SSRF/downgrade target must be blocked: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn visible_login_form_metrics_respect_visibility_containers_and_form_scope() {
+        // Positive cases: visible <form> with visible password input + visible login submit control.
+        for html in [
+            r#"<main><form><input type="password" name="pw"><button type="submit">Log in</button></form></main>"#,
+            r#"<main><form><input type="password"><button><span>Sign</span> <span>In</span> to App</button></form></main>"#,
+            r#"<main><form><input type="password"><input type="submit" value="Login"></form></main>"#,
+            r#"<main><form><input type="password"><input type="button" value="Authenticate with SSO"></form></main>"#,
+            r#"<main><form><input type="password"><button type="button">Log<br>in</button></form></main>"#,
+        ] {
+            let m = ParsedHtml::parse(html).text_metrics();
+            assert!(m.has_password_input, "expected has_password_input: {html}");
+            assert!(
+                m.has_visible_login_form,
+                "expected has_visible_login_form: {html}"
+            );
+        }
+
+        // Excluded containers and hidden modals keep has_password_input=true while has_visible_login_form=false.
+        for html in [
+            r#"<div hidden><form><input type="password"><button>Log in</button></form></div>"#,
+            r#"<div style="display:none"><form><input type="password"><button>Sign in</button></form></div>"#,
+            r#"<div aria-hidden="true"><form><input type="password"><button>Log in</button></form></div>"#,
+            r#"<div class="d-none"><form><input type="password"><button>Log in</button></form></div>"#,
+            r#"<dialog open><form><input type="password"><button>Sign in</button></form></dialog>"#,
+            r#"<dialog><form><input type="password"><button>Sign in</button></form></dialog>"#,
+            r#"<div role="dialog"><form><input type="password"><button>Sign in</button></form></div>"#,
+            r#"<header><form><input type="password"><button>Log in</button></form></header>"#,
+            r#"<nav><form><input type="password"><button>Log in</button></form></nav>"#,
+            r#"<aside><form><input type="password"><button>Log in</button></form></aside>"#,
+            r#"<div role="navigation"><form><input type="password"><button>Log in</button></form></div>"#,
+            r#"<div role="search"><form><input type="password"><button>Log in</button></form></div>"#,
+            r#"<div role="banner"><form><input type="password"><button>Log in</button></form></div>"#,
+            // Hidden password input or hidden submit button inside visible form.
+            r#"<main><form><input type="password" hidden><button>Log in</button></form></main>"#,
+            r#"<main><form><input type="password"><button hidden>Log in</button></form></main>"#,
+            r#"<main><form><input type="password"><button><span class="sr-only">Log in</span>Continue</button></form></main>"#,
+            // Password input and login button split across two separate forms.
+            r#"<main><form><input type="password"></form><form><button>Log in</button></form></main>"#,
+            // Non-login button labels and word-boundary false positives.
+            r#"<main><form><input type="password"><button>Sign up</button></form></main>"#,
+            r#"<main><form><input type="password"><button>Blog in progress</button></form></main>"#,
+            r#"<main><form><input type="password"><button>Log into settings</button></form></main>"#,
+            r#"<main><form><input type="password"><button>Reauthenticate</button></form></main>"#,
+            r#"<main><form><input type="password"><button type="reset">Log in</button></form></main>"#,
+        ] {
+            let m = ParsedHtml::parse(html).text_metrics();
+            assert!(
+                m.has_password_input,
+                "has_password_input must remain untouched: {html}"
+            );
+            assert!(
+                !m.has_visible_login_form,
+                "must NOT trigger has_visible_login_form: {html}"
+            );
+        }
+
+        // Login button without password input.
+        let no_pw = ParsedHtml::parse(
+            r#"<main><form><input type="text"><button>Log in</button></form></main>"#,
+        )
+        .text_metrics();
+        assert!(!no_pw.has_password_input && !no_pw.has_visible_login_form);
     }
 }

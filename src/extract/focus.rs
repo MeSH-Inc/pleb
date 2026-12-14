@@ -1588,21 +1588,15 @@ fn prioritize_matches(
     }
 }
 
-/// Only explicit literals warrant a warning. Never infer absence from the
-/// source, or count a collapsed heading or hidden link destination as evidence.
-pub(super) fn annotate(
-    doc: &mut super::ExtractedDocument,
-    options: &super::ExtractOptions,
-    authenticated: bool,
-) {
-    use super::FocusOutcome;
-    let Some(query) = options.focus.as_deref() else {
-        return;
-    };
-    if doc.focus_outcome == Some(FocusOutcome::NoMatch) {
-        return;
-    }
-    doc.focus_outcome = Some(FocusOutcome::Ranked);
+pub(super) enum WholeDocLiteralCheck {
+    /// Pre-projection extracted document was complete; holds requested focus
+    /// literals confirmed absent from the entire visible extracted document.
+    Complete { absent_from_doc: Vec<String> },
+    /// Pre-projection document was already partial/pre-sliced or not checked.
+    Unknown,
+}
+
+fn extract_focus_literals(query: &str) -> Vec<String> {
     let mut literals: Vec<String> = Vec::new();
     for (i, part) in query.split('"').enumerate() {
         let quoted = i % 2 == 1;
@@ -1633,6 +1627,59 @@ pub(super) fn annotate(
             }
         }
     }
+    literals
+}
+
+/// Check requested literal focus anchors (`atomic_identifier` / quoted phrases)
+/// against the full pre-projection extracted document before slicing/truncation.
+pub(super) fn check_whole_document_literals(
+    full_content: &str,
+    options: &super::ExtractOptions,
+    complete_source: bool,
+) -> WholeDocLiteralCheck {
+    if !complete_source {
+        return WholeDocLiteralCheck::Unknown;
+    }
+    let Some(query) = options.focus.as_deref() else {
+        return WholeDocLiteralCheck::Unknown;
+    };
+    let mut literals = extract_focus_literals(query);
+    if literals.is_empty() {
+        return WholeDocLiteralCheck::Unknown;
+    }
+    let visible = strip_inline_markdown_links(full_content);
+    literals.retain(|word| phrase_span(&visible, Some(word)).is_none());
+    WholeDocLiteralCheck::Complete {
+        absent_from_doc: literals,
+    }
+}
+
+/// Only explicit literals warrant a warning. Never count a collapsed heading
+/// or hidden link destination as visible evidence.
+#[cfg(test)]
+pub(super) fn annotate(
+    doc: &mut super::ExtractedDocument,
+    options: &super::ExtractOptions,
+    authenticated: bool,
+) {
+    annotate_with_whole_doc(doc, options, authenticated, &WholeDocLiteralCheck::Unknown);
+}
+
+pub(super) fn annotate_with_whole_doc(
+    doc: &mut super::ExtractedDocument,
+    options: &super::ExtractOptions,
+    authenticated: bool,
+    whole_doc: &WholeDocLiteralCheck,
+) {
+    use super::FocusOutcome;
+    let Some(query) = options.focus.as_deref() else {
+        return;
+    };
+    if doc.focus_outcome == Some(FocusOutcome::NoMatch) {
+        return;
+    }
+    doc.focus_outcome = Some(FocusOutcome::Ranked);
+    let mut literals = extract_focus_literals(query);
     if literals.is_empty() {
         return;
     }
@@ -1646,16 +1693,75 @@ pub(super) fn annotate(
         return;
     }
     doc.focus_outcome = Some(FocusOutcome::MissingLiteral);
-    let missing = if authenticated {
-        String::new()
-    } else {
-        format!(": {:?}", literals)
-    };
-    let warning = format!("focus literal missing from excerpt{missing}. Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).");
+    let warning =
+        format_missing_literal_warning(&literals, whole_doc, options.scope, authenticated);
     doc.warning = Some(match doc.warning.take() {
         Some(prev) => format!("{prev}; {warning}"),
         None => warning,
     });
+}
+
+fn format_missing_literal_warning(
+    missing_from_excerpt: &[String],
+    whole_doc: &WholeDocLiteralCheck,
+    scope: super::ExtractionScope,
+    authenticated: bool,
+) -> String {
+    match whole_doc {
+        WholeDocLiteralCheck::Unknown => {
+            let missing = if authenticated {
+                String::new()
+            } else {
+                format!(": {:?}", missing_from_excerpt)
+            };
+            format!("focus literal missing from excerpt{missing}. Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).")
+        }
+        WholeDocLiteralCheck::Complete { absent_from_doc } => {
+            let mut absent = Vec::new();
+            let mut elsewhere = Vec::new();
+            for literal in missing_from_excerpt {
+                if absent_from_doc.iter().any(|w| w == literal) {
+                    absent.push(literal.as_str());
+                } else {
+                    elsewhere.push(literal.as_str());
+                }
+            }
+            match (absent.is_empty(), elsewhere.is_empty()) {
+                (false, true) => {
+                    let missing = if authenticated {
+                        String::new()
+                    } else {
+                        format!(": {:?}", absent)
+                    };
+                    if scope == super::ExtractionScope::Full {
+                        format!(
+                            "focus literal absent from entire extracted document{missing}. Verify before citing."
+                        )
+                    } else {
+                        format!(
+                            "focus literal absent from entire extracted document{missing}. Verify before citing (checked full extracted text; pass --scope full only if it may appear in pruned chrome or hidden markup)."
+                        )
+                    }
+                }
+                (true, false) => {
+                    let missing = if authenticated {
+                        String::new()
+                    } else {
+                        format!(": {:?}", elsewhere)
+                    };
+                    format!("focus literal missing from excerpt{missing} (present elsewhere in extracted document). Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).")
+                }
+                (false, false) => {
+                    if authenticated {
+                        "focus literal absent from entire extracted document and missing from excerpt (present elsewhere in extracted document). Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).".to_string()
+                    } else {
+                        format!("focus literal absent from entire extracted document: {absent:?}; missing from excerpt (present elsewhere in extracted document): {elsewhere:?}. Verify before citing. Remove --focus (MCP focus) and inspect --outline (outline=true).")
+                    }
+                }
+                (true, true) => unreachable!("missing_from_excerpt is non-empty"),
+            }
+        }
+    }
 }
 
 pub(super) fn atomic_identifier(phrase: &str) -> bool {
@@ -4020,4 +4126,119 @@ fn collapsed_headings_are_not_literal_evidence() {
         false,
     );
     assert_eq!(doc.focus_outcome, Some(super::FocusOutcome::MissingLiteral));
+}
+
+#[test]
+fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
+    let filler =
+        "Routine operational telemetry note explaining buffer tuning and keepalive heartbeats. "
+            .repeat(12);
+    let full_md = format!(
+        "# Mutex Guide\n\n## Overview\n\nMutex locking coordinates shared state across worker threads. {filler}\n\n## Recovery\n\nCall clear_poison after handling a panicked guard.\n"
+    );
+
+    // 1. Literal absent from the entire extracted document.
+    let opts_absent = super::ExtractOptions {
+        focus: Some("Mutex nonexistent_method".into()),
+        max_bytes: Some(256),
+        ..Default::default()
+    };
+    let doc_absent = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
+        None,
+        full_md.clone(),
+        false,
+    ))
+    .finish(&opts_absent, false, false, false);
+    assert_eq!(
+        doc_absent.focus_outcome,
+        Some(super::FocusOutcome::MissingLiteral)
+    );
+    let warn_absent = doc_absent.warning.as_deref().unwrap();
+    assert!(
+        warn_absent.contains("absent from entire extracted document")
+            && warn_absent.contains("nonexistent_method")
+            && warn_absent.contains("Verify before citing"),
+        "{warn_absent}"
+    );
+    assert!(!warn_absent.contains("present elsewhere"), "{warn_absent}");
+
+    // 2. Literal missing from excerpt because of tight budget, but present elsewhere in document.
+    let opts_elsewhere = super::ExtractOptions {
+        focus: Some("Mutex locking coordinates shared state clear_poison".into()),
+        max_bytes: Some(180),
+        ..Default::default()
+    };
+    let doc_elsewhere = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
+        None,
+        full_md.clone(),
+        false,
+    ))
+    .finish(&opts_elsewhere, false, false, false);
+    assert_eq!(
+        doc_elsewhere.focus_outcome,
+        Some(super::FocusOutcome::MissingLiteral)
+    );
+    let warn_elsewhere = doc_elsewhere.warning.as_deref().unwrap();
+    assert!(
+        warn_elsewhere.contains("missing from excerpt")
+            && warn_elsewhere.contains("present elsewhere in extracted document")
+            && warn_elsewhere.contains("clear_poison")
+            && warn_elsewhere.contains("Verify before citing")
+            && warn_elsewhere.contains("--outline"),
+        "{warn_elsewhere}"
+    );
+
+    // 3. Mixed query: one literal absent from entire document, one present elsewhere outside excerpt.
+    let opts_mixed = super::ExtractOptions {
+        focus: Some(
+            "Mutex locking coordinates shared state nonexistent_method clear_poison".into(),
+        ),
+        max_bytes: Some(180),
+        ..Default::default()
+    };
+    let doc_mixed = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
+        None,
+        full_md.clone(),
+        false,
+    ))
+    .finish(&opts_mixed, false, false, false);
+    assert_eq!(
+        doc_mixed.focus_outcome,
+        Some(super::FocusOutcome::MissingLiteral)
+    );
+    let warn_mixed = doc_mixed.warning.as_deref().unwrap();
+    assert!(
+        warn_mixed.contains("absent from entire extracted document: [\"nonexistent_method\"]")
+            && warn_mixed.contains("missing from excerpt (present elsewhere in extracted document): [\"clear_poison\"]"),
+        "{warn_mixed}"
+    );
+
+    // Authenticated redaction hides literals in both absent and mixed warnings.
+    let doc_mixed_auth = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
+        None,
+        full_md.clone(),
+        false,
+    ))
+    .finish(&opts_mixed, false, false, true);
+    let warn_mixed_auth = doc_mixed_auth.warning.as_deref().unwrap();
+    assert!(
+        !warn_mixed_auth.contains("nonexistent_method")
+            && !warn_mixed_auth.contains("clear_poison"),
+        "{warn_mixed_auth}"
+    );
+
+    // 4. Pre-truncated document never claims whole-document absence.
+    let doc_partial =
+        super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(None, full_md, true))
+            .finish(&opts_absent, false, false, false);
+    assert_eq!(
+        doc_partial.focus_outcome,
+        Some(super::FocusOutcome::MissingLiteral)
+    );
+    let warn_partial = doc_partial.warning.as_deref().unwrap();
+    assert!(
+        warn_partial.contains("focus literal missing from excerpt")
+            && !warn_partial.contains("entire extracted document"),
+        "{warn_partial}"
+    );
 }
