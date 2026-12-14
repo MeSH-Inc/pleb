@@ -201,7 +201,7 @@ def run_pleb(
 ) -> tuple[int, dict[str, Any], str, float]:
     render_args = ["--render", render_mode] if render_mode is not None else []
     cmd = [
-        pleb_bin, "--state-dir", state_dir, "--no-daemon", "--json", "fetch",
+        pleb_bin, "--state-dir", state_dir, "fetch", "--no-daemon", "--json",
         *render_args, *extra_args, url,
     ]
     started = time.perf_counter()
@@ -220,7 +220,7 @@ def run_pleb_batch(
     urls: list[str],
     extra_args: list[str],
 ) -> tuple[int, list[dict[str, Any]], str, float]:
-    cmd = [pleb_bin, "--state-dir", state_dir, "--no-daemon", "fetch", "-", "--jsonl", *extra_args]
+    cmd = [pleb_bin, "--state-dir", state_dir, "fetch", "--no-daemon", "-", "--jsonl", *extra_args]
     started = time.perf_counter()
     proc = subprocess.run(
         cmd, input="\n".join(urls) + "\n", capture_output=True, encoding="utf-8",
@@ -251,7 +251,7 @@ def run_pleb_mcp_fetch(
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {"name": "pleb_fetch", "arguments": arguments},
     }
-    cmd = [pleb_bin, "--state-dir", state_dir, "--no-daemon", "mcp"]
+    cmd = [pleb_bin, "--state-dir", state_dir, "mcp", "--no-daemon"]
     started = time.perf_counter()
     with tempfile.TemporaryFile(dir="/tmp") as diagnostics, subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
@@ -540,7 +540,7 @@ def evaluate_strategy(
             else:
                 extra = []
                 if strategy == "pleb_article_full":
-                    extra = ["--extract", "article"]
+                    extra = ["--scope", "article"]
                 elif strategy == "pleb_prefix_budget":
                     extra = ["--max-bytes", str(budget_tokens * 4)]
                 elif strategy == "pleb_focus_cli":

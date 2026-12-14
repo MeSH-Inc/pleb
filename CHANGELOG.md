@@ -4,6 +4,21 @@ All notable changes to `pleb` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and starting with `1.0.0`, `pleb` adheres to binary-first [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as specified in [STABILITY.md](STABILITY.md).
 
+## [1.0.0-rc.3] — 2026-12-13
+
+Third `1.0.0` release candidate, and the first published to the `MeSH-Inc/homebrew-tap` formula. Adds additive search capabilities within the frozen `1.0` contracts (see [docs/34-search-credit-budgets.md](docs/34-search-credit-budgets.md)).
+
+### Added
+
+- **Firecrawl search provider**: `--provider firecrawl` (`FIRECRAWL_API_KEY`, `pleb auth set firecrawl`) searches with `POST /v2/search` without scraping, and joins `auto` and `federated` routing.
+- **Credit-aware search routing**: `auto` and `federated` weigh each metered provider's remaining credits (Brave `X-RateLimit-*` headers, Tavily `/usage`, Firecrawl `/v2/team/credit-usage`, and declared allowances). `pleb search --budget <balanced|free-only|ignore>` sets the policy; `pleb auth budget` refreshes and lists budgets, declares `--monthly`/`--once` allowances, marks `--paid` credits, and saves a default `--policy` that MCP `pleb_search` follows. `SearchProviderStatus` reports an additive `budget` object.
+
+### Fixed
+
+- **Multi-identifier `--focus` slicing** in code blocks and excerpts.
+
+---
+
 ## [1.0.0-rc.2] — 2026-12-12
 
 Second `1.0.0` release candidate and first `1.0.0` pre-release published to both `crates.io` and GitHub Releases. Incorporates all post-`rc.1` qualification and documentation fixes so the GitHub tag, Tier-1 archives, and `crates.io` tarball match byte-for-byte.
