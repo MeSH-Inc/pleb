@@ -19,16 +19,16 @@ A change that raises the benchmark score without a fixture explaining the mechan
 
 All numbers come from `bench/webmainbench/score.py` and the benchmark's own scorers.
 
-| Role | Metric | `main` at `1a3d497` (dev / holdout / open) |
-| :--- | :--- | :--- |
-| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7231 / 0.7222 |
-| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6714 / 0.6708 |
-| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8221 / 0.8224 |
-| Tail guard | Pages with ROUGE-5 recall < 0.50, `pleb-article-md-renorm` | 152 / 483 / 635 |
-| Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6383 / 0.6375 |
-| Structure guards (545 subset, open: 434 pages) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8014, 0.3821, 0.5669, 0.7753 |
-| Formula metric (545 subset, open) | `formula_edit`, no-LLM scorer | 0.1749 |
-| Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11, §A12) | 0.911 |
+| Role | Metric | `main` at `1a3d497` (dev / holdout / open) | Barrier 1, `4b624a7` |
+| :--- | :--- | :--- | :--- |
+| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7231 / 0.7222 | 0.7242 / 0.7283 / 0.7273 |
+| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6714 / 0.6708 | 0.6752 / 0.6770 / 0.6766 |
+| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8221 / 0.8224 | 0.8300 / 0.8287 / 0.8290 |
+| Tail guard | Pages with ROUGE-5 recall < 0.50, `pleb-article-md-renorm` | 152 / 483 / 635 | 137 / 442 / 579 |
+| Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6383 / 0.6375 | 0.6364 / 0.6391 / 0.6385 |
+| Structure guards (545 subset, open: 434 pages) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8014, 0.3821, 0.5669, 0.7753 | 0.7918, 0.3853, 0.5725, 0.7870 |
+| Formula metric (545 subset, open) | `formula_edit`, no-LLM scorer | 0.1749 | 0.2277 |
+| Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11, §A12) | 0.911 | 0.912 |
 
 Why the climb metric is the renormalised row: the published row loses about 0.05 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
 
@@ -112,13 +112,13 @@ A wave is 3–6 accepted climb commits or one week, whichever comes first. At th
 2. Runs the `rouge` track and the `fine` track on `--split open`, with calibration baselines.
 3. Runs `compare` on the holdout split against the previous barrier's run.
 4. Re-scores Scrapinghub (`docs/35` §A11).
-5. Runs the whole-repo subtraction pass.
+5. Has the whole-repo subtraction pass run by the owner of the files concerned and audits it under the subtraction gate (§5); the verifier does not author it.
 6. Re-opens every dev page discounted under condition 5 during the wave, and every dev loser a climb entry in `docs/35` records as not opened.
 7. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and open, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, the number of condition 5 discounts used and overturned, and the holdout look total (§3 rule 5).
 
 **Overfit test.** Let `g_dev` and `g_hold` be the wave's gain on the climb metric. The wave stands if `g_hold ≥ 0.5 × g_dev` and the holdout interval's lower bound is above 0. Otherwise the wave's commits are reverted one at a time, newest first, re-scoring dev and holdout (aggregates only), until the test passes; reverted fixtures return to `frontier`.
 
-**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the open part of the 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 5 pages (0.1% of the split) against the previous barrier; the reference for the first barrier is 483. A breach of any of these is handled the same way.
+**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the open part of the 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 5 pages (0.1% of the split) against the previous barrier; the reference after barrier 1 is 442. A breach of any of these is handled the same way.
 
 **Discount test.** If the verifier finds body text removed on a discounted page, the commit that used the discount is reverted first, before the overfit test is read.
 

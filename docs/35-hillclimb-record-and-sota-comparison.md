@@ -337,6 +337,36 @@ Structure metrics on the open part of the 545 subset (434 pages), from a fine-tr
 
 Look counts: holdout 2 (both rows above, on the original holdout), vault 0. The two full-set scorings included the vault pages inside "holdout" and "all"; no vault-only number has been computed. Subtracting the re-split holdout from the original would give the vault's mean at these two commits. Both predate any climb under `docs/36`, so that is a baseline, not an adaptive look.
 
+#### Barrier 1 (2026-12-14)
+
+Wave: A14 link-led blocks (`eb96eee`), A15 raw TeX (`fe19543`), A16 article-root repair (`4b624a7`, landed under the waiver in `docs/36` §5). Verifier: a session that authored no `src/` change in the wave. Binary built from a clean worktree of `4b624a7`; `rouge` and `fine` run on `--split open`; reference is the `1a3d497` row above. The three calibration baselines reproduce their recorded values on dev, holdout and open to four decimals.
+
+| Commit | Climb dev / holdout / open | Published dev / holdout / open | Recall (climb) dev / holdout / open | Tail guard dev / holdout / open | Default scope dev / holdout / open |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `4b624a7` | 0.7242 / 0.7283 / 0.7273 | 0.6752 / 0.6770 / 0.6766 | 0.8300 / 0.8287 / 0.8290 | 137 / 442 / 579 | 0.6364 / 0.6391 / 0.6385 |
+
+| Commit | code\_edit | table\_edit | table\_TEDS | text\_edit | formula\_edit | overall | Scrapinghub F1 | Discounts used / overturned | Holdout looks | Vault looks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
+| `4b624a7`, open subset | 0.7918 | 0.3853 | 0.5725 | 0.7870 | 0.2277 | 0.5529 | 0.912 | 1 / 0 | 3 | 0 |
+
+Wave gain on the climb metric against `1a3d497`:
+
+| Split | Pages | ΔF1 | 95% interval | ΔPrecision | ΔRecall | Pages gaining > 0.10 | Pages losing > 0.10 | Pages losing > 0.30 recall |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| Dev | 1,497 | +0.0050 | [+0.0018, +0.0087] | +0.0013 | +0.0065 | 30 | 13 | 0 |
+| Holdout | 4,723 | +0.0052 | [+0.0032, +0.0073] | +0.0017 | +0.0066 | 98 | 54 | 4 |
+| Open | 6,220 | +0.0051 | [+0.0034, +0.0069] | +0.0016 | +0.0066 | 128 | 67 | 4 |
+
+- **Overfit test: passes.** The holdout gain (+0.0052) is as large as the dev gain (+0.0050) and its interval is above zero. The A16 thresholds were chosen over three looks at dev; they hold on pages nobody opened, and the holdout tail falls by 41 pages.
+- **Guard test: passes.** Scrapinghub 0.911 → 0.912 (the `1a3d497` binary re-scored in the same run gives 0.911). Holdout tail guard 483 → 442. No structure guard falls by more than 0.01, but `code_edit` falls 0.0096 (0.8014 → 0.7918), which is at the limit.
+- **`code_edit` is unattributed.** On the 103-page dev subset `code_edit` is 0.6324 at `1a3d497`, `e572b1c` and `4b624a7`, and no dev page's value moved, so the whole fall is on holdout subset pages that may not be opened. Attributing it by commit would cost holdout looks and was not done. If it falls again at barrier 2 the guard fails. The dev subset cannot see this metric move, which is `docs/36` §10 item 1 in practice.
+- **Discount test: passes.** `b52c6b4c` was re-opened: what `eb96eee` removes is a video player's control strip. The discount stands.
+- **A14 losers recorded as not opened**, re-opened against the landed rule. `8fb9c17a` loses one heading that is not annotated. `3670b9fd` loses its "Author(s)" line, `75e98f94` a masked contact block and `99e43e2c` one line naming the linked items; each is a few annotated lines, not body prose. **`9f41cc03` loses 159 lines of match results, 152 of them annotated**: each result row is a `div` with two links and more than half its text in links, so the link-led rule removes the panels. Its F1 loss is 0.07, below the 0.10 that forces a page open, so no condition fired. Captured as `frontier_article_linked_result_rows_kept.html`, which passes at `1a3d497` and fails from `eb96eee` on. Corpus: `ratchet=140/140`, `frontier=0/2`.
+- **Gate amendments re-read.** A14's condition 5 discount is kept, now provisional and verifier-checked (`docs/36` §5.1 rule 3). A15's rule that structure commits count condition 6 on the published row is kept: both climb-row losers (`d8bfa68a`, `f92851ce`) were re-opened and differ only in backslash escaping inside math, with no text removed.
+- **Line ceiling.** Non-blank, non-comment `src/` lines added minus removed: A14 60, A15 59, A16 8. Each is within its ceiling.
+- **Collateral on holdout.** 54 holdout pages lose more than 0.10 F1 against 98 gaining, and 4 lose more than 0.30 recall. That ratio is the one waived for A16 on dev; it is not a barrier condition, and the pages cannot be opened.
+- **Subtraction pass:** assigned to the `src/extract/dom.rs` owner and audited by the verifier, as `docs/02` has it; recorded below when it lands.
+
 #### Re-score after the A12 change
 
 The A12 article-root change landed while this section was being written, tuned on Scrapinghub and before `docs/36` existed. It was re-scored here from a clean build of `1a3d497` as the first use of the `compare` gate. The holdout pages had not been seen by anyone, so this is a blind test of that change.
