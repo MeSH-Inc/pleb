@@ -319,6 +319,7 @@ pub async fn execute_signed_get(
     let mut current_url = origin_url.clone();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut chain_evidence = HttpCacheEvidence::default();
+    let mut any_hop_signed = false;
 
     for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -330,7 +331,9 @@ pub async fn execute_signed_get(
         }
 
         let wba = signer.sign_url(&current_url)?;
-        if wba.is_some() {
+        let hop_signed = wba.is_some();
+        any_hop_signed |= hop_signed;
+        if hop_signed {
             chain_evidence.record_refusal(PublicCaptureRefusal::AuthenticatedRequest);
         }
         let hop_opts = RequestHeaderOptions {
@@ -373,6 +376,15 @@ pub async fn execute_signed_get(
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
         {
+            let next_signed = signer.is_url_eligible(&next_url);
+            if (any_hop_signed || next_signed || opts.public_only)
+                && client.is_proxied_for_url(&current_url) != client.is_proxied_for_url(&next_url)
+            {
+                return Err(anyhow::Error::new(TransportError::new(
+                    TransportErrorKind::RedirectBlocked,
+                    "redirect crossed proxy/direct boundary with credentials or public-only policy active",
+                )));
+            }
             current_url = next_url;
             continue;
         }
@@ -539,4 +551,147 @@ pub async fn execute_guarded_get(
         TransportErrorKind::LoadError,
         format!("exceeded maximum redirect hops ({MAX_SIGNED_REDIRECT_HOPS})"),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{transport_error_kind, ProxyPolicy};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_signer() -> WebBotAuthSigner {
+        let jwk = SecretString::new(
+            r#"{"kty":"OKP","crv":"Ed25519","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#,
+        );
+        let agent = SecretString::new("https://agent.example.org/");
+        WebBotAuthSigner::from_credentials(&jwk, &agent).unwrap()
+    }
+
+    #[tokio::test]
+    async fn execute_signed_get_blocks_proxy_direct_boundary_crossings_under_env_proxy() {
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let hits = Arc::clone(&direct_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:65433/signed-via-proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = Arc::clone(&proxy_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.contains("/to-direct") {
+                        "HTTP/1.1 302 Found\r\nLocation: https://direct.example.test/signed-direct\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first.contains("/same-side") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://proxied.example.test/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let policy = ProxyPolicy::from_env_vars(
+            Some(&format!("http://{proxy_addr}")),
+            Some(&format!("http://{proxy_addr}")),
+            Some(&format!(
+                "127.0.0.1:{}, direct.example.test",
+                direct_addr.port()
+            )),
+        );
+        let client =
+            TransportClient::new_http1_with_policy(policy, Duration::from_secs(5)).unwrap();
+
+        // 1. Proxied -> NO_PROXY direct crossing when next hop is signed must fail with RedirectBlocked.
+        let signer = test_signer();
+        let p2d_err = execute_signed_get(
+            &client,
+            "http://proxied.example.test/to-direct",
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            Some(&signer),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&p2d_err),
+            Some(TransportErrorKind::RedirectBlocked),
+            "expected RedirectBlocked on proxy->direct signed redirect, got {p2d_err:?}"
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 2. NO_PROXY direct -> proxied crossing when next hop is signed must fail with RedirectBlocked
+        //    and MUST NOT send any request to the proxy for the second hop.
+        let loopback_signer = test_signer().with_allow_loopback_for_test(true);
+        let d2p_err = execute_signed_get(
+            &client,
+            &format!("http://{direct_addr}/start"),
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            Some(&loopback_signer),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&d2p_err),
+            Some(TransportErrorKind::RedirectBlocked),
+            "expected RedirectBlocked on direct->proxy signed redirect, got {d2p_err:?}"
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "second hop must never touch the proxy after RedirectBlocked"
+        );
+
+        // 3. Same-side proxied -> proxied redirect succeeds cleanly.
+        let ok = execute_signed_get(
+            &client,
+            "http://proxied.example.test/same-side",
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            Some(&signer),
+        )
+        .await
+        .expect("same-side proxied redirect should succeed");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"ok");
+
+        direct_srv.abort();
+        proxy_srv.abort();
+    }
 }

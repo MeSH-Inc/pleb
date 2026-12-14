@@ -826,6 +826,16 @@ impl TransportClient {
         }
     }
 
+    pub(crate) fn is_proxied_for_url(&self, url: &url::Url) -> bool {
+        match &self.backend {
+            #[cfg(feature = "cronet")]
+            TransportBackend::Cronet { .. } => false,
+            TransportBackend::Http1 { client, .. } => client.is_proxied_for_url(url),
+            #[cfg(unix)]
+            TransportBackend::Daemon { .. } => self.has_explicit_proxy,
+        }
+    }
+
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
         self.get_with_options(
             url,
