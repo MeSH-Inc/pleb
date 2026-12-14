@@ -23,7 +23,8 @@ HELP_FLAGS = {"-h", "--help", "-V", "--version"}
 
 def is_help_call(rec: dict[str, Any]) -> bool:
     argv = rec.get("argv") or []
-    return any(tok in HELP_FLAGS for tok in argv) or rec.get("subcommand") == "help" or rec.get("tool") == "tools/list"
+    return (any(tok in HELP_FLAGS for tok in argv) or rec.get("subcommand") == "help"
+            or rec.get("tool") == "tools/list" or argv == ["skill", "print"])
 
 
 def is_raw_or_file_write(rec: dict[str, Any]) -> bool:
@@ -71,8 +72,12 @@ def classify_repeat(prev: dict[str, Any], curr: dict[str, Any]) -> str:
             curr_argv, "--reveal", "--scroll", "--render", "--wait-for-selector"
         ):
             return "productive:ui_gate_reveal"
-        if "Next-Offset" in prev_cues and has_flag(curr_argv, "--offset"):
+        if "Next-Offset" in prev_cues and has_flag(curr_argv, "--offset", "--section"):
             return "productive:pagination"
+        if (prev_exit == 8 and has_flag(prev_argv, "--render")
+                and ("--format=html" in curr_argv or any(
+                    a == "--format" and b == "html" for a, b in zip(curr_argv, curr_argv[1:])))):
+            return "productive:source_inspection"
         if (has_flag(prev_argv, "--resources") or "Resources" in prev_cues) and (
             has_flag(curr_argv, "--stage-resources")
             or (has_flag(curr_argv, "--resources") and not has_flag(prev_argv, "--stage-resources"))
@@ -403,8 +408,20 @@ def compute_overlap_urls(by_worker: dict[str, list[dict[str, Any]]]) -> list[dic
     return overlaps
 
 
+def anchored(value: float, best: float, mid: float, worst: float, weight: int) -> float:
+    """Interpolate through all three SREP anchors, including the half-credit point."""
+    if best < worst:
+        return anchored(-value, -best, -mid, -worst, weight)
+    fraction = ((value - worst) / (mid - worst) if value <= mid
+                else 1 + (value - mid) / (best - mid))
+    return round(weight * min(2, max(0, fraction)) / 2, 2)
+
+
 def summarize_run(run_dir: str) -> dict[str, Any]:
-    by_worker = load_traces(run_dir)
+    return summarize_workers(run_dir, load_traces(run_dir))
+
+
+def summarize_workers(run_dir: str, by_worker: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     worker_summaries: list[dict[str, Any]] = []
     for worker, rows in by_worker.items():
         cli = [r for r in rows if "tool" not in r]
@@ -430,15 +447,6 @@ def summarize_run(run_dir: str) -> dict[str, Any]:
     d1_rate = (1.0 - total_syntax / total_non_help) if total_non_help else 1.0
     d2_ratio = (total_friction / total_non_help) if total_non_help else 0.0
 
-    def lin_score(val: float, hi: float, lo: float, weight: float) -> float:
-        if hi == lo:
-            return weight
-        if hi > lo:
-            frac = max(0.0, min(1.0, (val - lo) / (hi - lo)))
-        else:
-            frac = max(0.0, min(1.0, (lo - val) / (lo - hi)))
-        return round(frac * weight, 2)
-
     mechanical = {
         "cli_workers": len(cli_workers),
         "mcp_workers": sum(1 for w in worker_summaries if w["surface"] == "mcp"),
@@ -447,10 +455,10 @@ def summarize_run(run_dir: str) -> dict[str, Any]:
         "total_mcp_non_help_calls": sum(w["non_help_calls"] for w in worker_summaries if w["surface"] == "mcp"),
         "total_syntax_errors": total_syntax,
         "first_try_valid_rate": round(d1_rate, 4),
-        "d1_mechanical_score_of_15": lin_score(d1_rate, 0.97, 0.70, 15.0),
+        "d1_mechanical_score_of_15": anchored(d1_rate, .97, .85, .70, 15),
         "total_friction_calls": total_friction,
         "friction_ratio": round(d2_ratio, 4),
-        "d2_mechanical_score_of_20": lin_score(d2_ratio, 0.05, 0.45, 20.0),
+        "d2_mechanical_score_of_20": anchored(d2_ratio, .05, .20, .45, 20),
         "total_context_blowups": total_blowups,
         "total_challenge_retries": total_challenge_retries,
         "total_daemon_errors": total_daemon_errors,

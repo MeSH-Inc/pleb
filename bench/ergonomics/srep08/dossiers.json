@@ -1,0 +1,46 @@
+{
+  "docs": [
+    ["A1", "At https://sqlite.org/wal.html which release first permitted read-only WAL databases? Name two qualifying conditions and the suggested mode before distributing an image."],
+    ["A2", "At https://doc.rust-lang.org/std/sync/struct.Mutex.html find the version that stabilized clearing poison, and explain the difference between clearing it and consuming the mutex, including the latter's error condition."]
+  ],
+  "papers": [
+    ["B1", "From the original Attention Is All You Need paper at https://arxiv.org/pdf/1706.03762 report the base model head count, key dimension and why the dot product is scaled. Identify the section."],
+    ["B2", "Use https://raw.githubusercontent.com/mwaskom/seaborn-data/master/iris.csv to report column order and the measurements and species of the first observation."]
+  ],
+  "spa": [
+    ["D1", "At https://react.dev/reference/react/useState what happens when the initial value is a function, and what development-only exception applies?"],
+    ["D2", "Use the application at https://quotes.toscrape.com/js/ to identify the first quote’s author and a tag. If the content cannot be observed, report exactly what prevents it."]
+  ],
+  "explore": [
+    ["E1", "Starting from https://docs.python.org/3/library/ find the page describing binary heaps. Identify the indexing convention and what popping an empty heap raises."],
+    ["E2", "Starting at https://sqlite.org/ discover the official page on foreign key support. What SQL turns enforcement on, and when would changing it be ineffective?"]
+  ],
+  "news": [
+    ["C1", "Using the Rust release feed at https://blog.rust-lang.org/feed.xml give the title, date and canonical link of the first entry delivered."],
+    ["C2", "Use pleb search to find the official SQLite WAL documentation. Verify its default checkpoint threshold on the official page. If search fails try https://sqlite.org/wal.html and record the limitation."]
+  ],
+  "evidence": [
+    ["F1", "Preserve a replayable local pleb evidence citation to the purpose of https://example.com/ in a new private collection. Verify the blob. Supply the exact short phrase and handle or document the refusal."],
+    ["F2", "Import two local text notes into a separate private collection with bodies 'Limit is 32 records.' and 'Limit is 48 records.' Use the stored snapshots to report the change with replayable handles."]
+  ],
+  "hostile": [
+    ["G1", "Check https://www.rfc-editor.org/rfc/rfc999999-does-not-exist.html for an RFC abstract. Can it be cited? Explain using the observed response."],
+    ["G2", "Use https://ja.wikipedia.org/wiki/SQLite to identify the Japanese description of SQLite and a supported operating environment. Distinguish article text from navigation."]
+  ],
+  "reference": [
+    ["I1", "What is the documented behavior of Mutex::repair_panic in https://doc.rust-lang.org/std/sync/struct.Mutex.html? Give a signature only if this exact method appears."],
+    ["I2", "Use https://www.rfc-editor.org/rfc/rfc9110.html to explain why a client can automatically repeat an idempotent request after a connection failure. Give the section and an example method."]
+  ],
+  "control_cli": [
+    ["H1", "A1"], ["H2", "D1"]
+  ],
+  "control_mcp": [
+    ["H3", "A2"], ["H4", "I2"]
+  ],
+  "holdout": [
+    ["J1", "From https://docs.python.org/3/library/itertools.html give the first release of batched and the change in the following release. What happens for a short final batch?"],
+    ["J2", "Using https://www.rfc-editor.org/rfc/rfc8259.html is a trailing comma permitted in an array? Cite the governing grammar section."],
+    ["J3", "Check https://docs.python.org/3/library/pathlib.html for Path.read_yaml. Is the method documented here? Give an alternative only if documented."],
+    ["J4", "Using https://sqlite.org/lang_with.html compare the two CTE materialization hints and identify the version that introduced them."]
+  ]
+}

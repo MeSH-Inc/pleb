@@ -228,6 +228,15 @@ print(json.dumps({
             exit_code, item, visible, _ = run_pleb_mcp_fetch(
                 str(server), state_dir, {"url": self.base_url, "focus": "evidence"}
             )
+            server.write_text(server.read_text().replace(
+                '"structuredContent": {"content_outcome": "complete", "title": "Café"}',
+                '"isError": True, "structuredContent": {"kind": "http_error"}'
+            ))
+            rc, error, shown, _ = run_pleb_mcp_fetch(
+                str(server), state_dir, {"url": self.base_url, "focus": "evidence"}
+            )
+            self.assertEqual((rc, error["kind"]), (1, "http_error"))
+            self.assertTrue(shown.endswith('{"kind":"http_error"}'))
         self.assertEqual(exit_code, 0)
         self.assertEqual(item["text"], "Évidence")
         self.assertEqual(visible, 'Title: Document\n\nÉvidence{"content_outcome":"complete","title":"Café"}')

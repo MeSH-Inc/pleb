@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +21,7 @@ sys.path.insert(0, HERE)
 import mcp_call
 import pleb_trace  # noqa: E402
 import score_traces  # noqa: E402
+from srep08 import scorecard
 
 
 FAKE_PLEB_SCRIPT = """#!/usr/bin/env python3
@@ -74,6 +76,40 @@ sys.exit(1)
 
 
 class TestErgonomicsHarness(unittest.TestCase):
+    def test_audited_output_cost_includes_guide_errors_and_mcp(self):
+        folder = Path(self.root) / "captures"
+        folder.mkdir()
+        rows = [{"argv": ["skill", "print"], "task_id": "guide", "stdout_bytes": 4},
+                {"tool": "pleb_fetch", "task_id": "A1", "resp_bytes": 5},
+                {"argv": ["fetch"], "task_id": "A1", "stdout_bytes": 0, "stderr_bytes": 2}]
+        for n, (row, out, err) in enumerate(zip(rows, ("read", "reply", ""), ("", "", "no"))):
+            prefix = folder / f"fielda-{row['task_id']}-{n}"
+            prefix.with_suffix(".out").write_text(out)
+            prefix.with_suffix(".err").write_text(err)
+        workers = {"fielda": rows}
+        tokens, _ = scorecard.captures(Path(self.root), workers, list)
+        self.assertEqual(tokens, {"fielda": 4, "A1": 7})
+        (folder / "fielda-A1-1.out").write_text("shortened")
+        with self.assertRaisesRegex(ValueError, "capture mismatch"):
+            scorecard.captures(Path(self.root), workers, list)
+
+    def test_protocol_anchors(self):
+        self.assertEqual(score_traces.anchored(.85, .97, .85, .7, 15), 7.5)
+        self.assertEqual(score_traces.anchored(.2, .05, .2, .45, 20), 10)
+        self.assertEqual(score_traces.anchored(.01, .05, .2, .45, 20), 20)
+        self.assertEqual(score_traces.anchored(.6, .05, .2, .45, 20), 0)
+
+    def test_skill_discovery_and_recovery(self):
+        self.assertTrue(score_traces.is_help_call({"argv": ["skill", "print"]}))
+        classify = score_traces.classify_repeat
+        fetch = {"subcommand": "fetch"}
+        self.assertEqual(classify(dict(fetch, cues=["Next-Offset"]),
+                                  dict(fetch, argv=["--section", "Table"])), "productive:pagination")
+        failure = dict(fetch, exit_code=8, argv=["--render", "cef"])
+        self.assertEqual(classify(failure, dict(fetch, argv=["--format", "html"])),
+                         "productive:source_inspection")
+        self.assertEqual(classify(failure, failure), "friction:repeat_refetch")
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="pe-test-")
         self.root = self.tmp.name

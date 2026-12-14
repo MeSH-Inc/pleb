@@ -78,3 +78,13 @@ Run the harness unit tests with system Python.
 ```bash
 python3 -m unittest discover -s bench/task_eval -p 'test_*.py' -v
 ```
+
+## Retrieval diagnostics
+
+```bash
+uv run --with tiktoken python -B bench/task_eval/retrieval.py --pleb-bin ./target/release/pleb
+```
+
+Use the same tokenizer and fixture revision for both binaries. The diagnostic runs nine answerable tasks with the original query, a paraphrased question, and a manually chosen outline-to-section path with a pinned digest. Navigation charges both calls and requires the headings to be visible. Each row requires all evidence within 4,000 output tokens. This measures evidence delivery with known selectors. Blind agent behavior is measured separately in [SREP08](../ergonomics/srep08/README.md).
+
+Six absent literals and six present controls on otherwise complete documents run through both CLI and MCP. Credit an absence only when the structured outcome and warning identify it. Credit a positive control only if the actual literal is visible without an erroneous warning. Neither score measures whether an agent ultimately abstains.

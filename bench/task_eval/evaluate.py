@@ -293,7 +293,8 @@ def run_pleb_mcp_fetch(
         if result.get("isError") is True:
             # MCP errors are typed by `kind` in structuredContent and carry no exit code.
             error = result.get("structuredContent") or json_object(text)
-            return error.get("exit_code", 1), error, text, elapsed_ms
+            visible = text + (compact_json(error) if result.get("structuredContent") else "")
+            return error.get("exit_code", 1), error, visible, elapsed_ms
         metadata = result["structuredContent"]
         visible = text + compact_json(metadata)
         evidence_text = text if "requests" in arguments else text.partition("\n\n")[2]
