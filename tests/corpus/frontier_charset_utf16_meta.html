@@ -1,0 +1,15 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://legacy.example.com/utf16-misdeclared","status_code":200,"content_type":"text/html","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Encoding Resilience Notes","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["WHATWG prescanning maps ASCII-sniffed UTF-16 meta declarations to UTF-8 — keeping café notes and standard ASCII prose cleanly readable."],"forbidden_substrings":["�","cafÃ©"],"minimum_output_bytes":100,"maximum_output_bytes":600,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-16">
+  <title>Encoding Resilience Notes</title>
+</head>
+<body>
+  <!-- legacy-non-utf8-byte: � -->
+  <main>
+    <h1>Encoding Resilience Notes</h1>
+    <p>WHATWG prescanning maps ASCII-sniffed UTF-16 meta declarations to UTF-8 — keeping café notes and standard ASCII prose cleanly readable.</p>
+  </main>
+</body>
+</html>

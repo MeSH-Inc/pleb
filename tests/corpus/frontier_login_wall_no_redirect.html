@@ -1,0 +1,24 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://app.example.com/dashboard","final_url":"https://app.example.com/dashboard","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":2,"expected_error_kind":"blocked","expected_response_classification":"blocked","expected_block_reason":"login_wall","expected_title":"Sign in — Example App","variants":[]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sign in — Example App</title>
+</head>
+<body>
+  <main>
+    <h1>Sign in to Example App</h1>
+    <p>Enter your workspace email and password below to resume your Example App dashboard session, review live deployment pipelines, inspect audit logs, and manage team permissions across production environments.</p>
+    <p>Your organization enforces single-session authentication for all dashboard routes. When an existing browser cookie expires or is cleared, Example App renders this sign-in gate directly on the requested dashboard URL until valid credentials are submitted.</p>
+    <form action="/session" method="post">
+      <label for="email">Work email</label>
+      <input id="email" type="email" name="email" autocomplete="username">
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" autocomplete="current-password">
+      <button type="submit">Sign in</button>
+    </form>
+    <p>Need help accessing your workspace? Confirm that third-party cookie blockers are disabled for app.example.com, check whether your workspace administrator rotated hardware security keys, or request a temporary recovery link through your IT helpdesk.</p>
+    <p>All sign-in attempts are recorded in your organization security ledger along with client timestamp, workspace identifier, and regional gateway details for compliance verification.</p>
+  </main>
+</body>
+</html>

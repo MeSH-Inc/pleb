@@ -1,0 +1,19 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://docs.example.com/security/terminal-controls","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Terminal Safety [31m Guide","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Alert: red text stays clean while literal","[31m","stays intact.","Clipboard and window controls stay clean."],"expected_code_blocks":[{"snippet":"echo ok\nliteral [31m"}],"forbidden_substrings":["\u001b","\u0007","\u009d","\u009c","52;c;ZGF0YQ==","spoof","[31mred","[0m"],"forbidden_all_outputs_substrings":["\u001b","\u0007","\u009d","\u009c","52;c;ZGF0YQ==","spoof"],"minimum_output_bytes":90,"maximum_output_bytes":600},{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["Alert: red text stays clean while literal","[31m","stays intact.","Clipboard and window controls stay clean."],"expected_code_blocks":[{"snippet":"echo ok\nliteral [31m"}],"forbidden_substrings":["\u001b","\u0007","\u009d","\u009c","52;c;ZGF0YQ==","spoof","[31mred","[0m"],"forbidden_all_outputs_substrings":["\u001b","\u0007","\u009d","\u009c","52;c;ZGF0YQ==","spoof"]},{"name":"clean_text","format":"text","scope":"clean","expected_substrings":["Alert: red text stays clean while literal [31m stays intact.","Clipboard and window controls stay clean.","echo ok literal [31m"],"forbidden_substrings":["\u001b","\u0007","\u009d","\u009c","52;c;ZGF0YQ==","spoof","[31mred","[0m"]},{"name":"full_md","format":"markdown","scope":"full","expected_title":"\u001b[31mTerminal \u001b]52;c;ZGF0YQ==\u0007Safety \u009d0;spoof\u009c[31m Guide","expected_substrings":["52;c;ZGF0YQ==","\u009d0;spoof\u009c","[31m"],"expected_code_blocks":[{"snippet":"\u001b[31mecho ok\u001b[0m\n\u001b]52;c;ZGF0YQ==\u0007\u009d0;spoof\u009cliteral [31m"}]},{"name":"clean_html","format":"html","scope":"clean","exact_passthrough":true,"expected_title":"\u001b[31mTerminal \u001b]52;c;ZGF0YQ==\u0007Safety \u009d0;spoof\u009c[31m Guide","expected_substrings":["\u001b[31mred text\u001b[0m","\u001b]52;c;ZGF0YQ==\u0007","\u009d0;spoof\u009c","literal [31m"]}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>[31mTerminal ]52;c;ZGF0YQ==Safety 0;spoof[31m Guide</title>
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Terminal Safety [31m Guide</h1>
+      <p>Alert: [31mred text[0m stays clean while literal [31m stays intact.</p>
+      <p>Clipboard ]52;c;ZGF0YQ==and window 0;spoofcontrols stay clean.</p>
+      <pre><code>[31mecho ok[0m
+]52;c;ZGF0YQ==0;spoofliteral [31m</code></pre>
+    </article>
+  </main>
+</body>
+</html>

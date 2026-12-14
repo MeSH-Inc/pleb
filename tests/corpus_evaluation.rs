@@ -11,7 +11,9 @@ use pleb::extract::{
     ExtractionScope, InDomRescue, OutputFormat, ParsedHtml, ResourceKind, RevealPolicy,
 };
 use pleb::fetch::ContentOutcome;
-use pleb::policy::{classify_response_with_context, is_safe_redirect_url, ResponseClassification};
+use pleb::policy::{
+    classify_response_with_context, is_safe_redirect_url, BlockReason, ResponseClassification,
+};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -32,6 +34,8 @@ struct FixtureSpec {
     expected_exit_code: i32,
     expected_error_kind: Option<String>,
     expected_response_classification: Option<String>,
+    #[serde(default)]
+    expected_block_reason: Option<BlockReason>,
     expected_title: Option<String>,
     expected_markdown_alternate: Option<String>,
     #[serde(default)]
@@ -415,14 +419,22 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
         &body_str,
         &mut parsed,
     );
-    let (cls_name, mut actual_exit, mut actual_kind) = match &cls {
-        ResponseClassification::Ok => ("ok", 0, None),
-        ResponseClassification::Blocked { .. } | ResponseClassification::RateLimited { .. } => {
-            ("blocked", 2, Some("blocked"))
+    let (cls_name, mut actual_exit, mut actual_kind, actual_block_reason) = match &cls {
+        ResponseClassification::Ok => ("ok", 0, None, None),
+        ResponseClassification::Blocked { reason, .. } => {
+            ("blocked", 2, Some("blocked"), Some(*reason))
         }
-        ResponseClassification::Challenge { .. } => ("challenge", 2, Some("challenge")),
-        ResponseClassification::JavaScriptShell { .. } => ("javascript_shell", 0, None),
-        ResponseClassification::HttpError { .. } => ("http_error", 3, Some("http_error")),
+        ResponseClassification::RateLimited { .. } => (
+            "blocked",
+            2,
+            Some("blocked"),
+            Some(BlockReason::RateLimited),
+        ),
+        ResponseClassification::Challenge { block_reason, .. } => {
+            ("challenge", 2, Some("challenge"), Some(*block_reason))
+        }
+        ResponseClassification::JavaScriptShell { .. } => ("javascript_shell", 0, None, None),
+        ResponseClassification::HttpError { .. } => ("http_error", 3, Some("http_error"), None),
     };
     if actual_exit == 0 && detect_binary_content(spec.content_type.as_deref(), body_bytes).is_some()
     {
@@ -443,6 +455,14 @@ fn evaluate_fixture(path: &Path) -> (String, FixtureSpec, FixtureOutcome) {
             cls_ok = false;
             out.failures
                 .push(format!("kind: got {actual_kind:?}, want {exp_kind}"));
+        }
+    }
+    if let Some(exp_reason) = spec.expected_block_reason {
+        if actual_block_reason != Some(exp_reason) {
+            cls_ok = false;
+            out.failures.push(format!(
+                "block_reason: got {actual_block_reason:?}, want {exp_reason:?}"
+            ));
         }
     }
     if actual_exit != spec.expected_exit_code {

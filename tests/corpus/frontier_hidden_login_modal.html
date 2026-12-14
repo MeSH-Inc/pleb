@@ -1,0 +1,28 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://docs.example.com/releases/v1-4","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Release Notes","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Version 1.4 introduces deterministic stream cancellation for idle HTTP/2 connections","Storage compaction now runs incrementally during low-traffic windows instead of pausing foreground writes.","Upgrade packages are available for Linux and macOS; no schema migration is required when upgrading from any 1.3 release."],"forbidden_substrings":["Sign in","Password"],"minimum_output_bytes":600,"maximum_output_bytes":1400,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Release Notes</title>
+</head>
+<body>
+  <header>
+    <div hidden>
+      <form action="/login" method="post">
+        <label for="u">Email</label>
+        <input id="u" type="email" name="email">
+        <label for="p">Password</label>
+        <input id="p" type="password" name="password">
+        <button type="submit">Sign in</button>
+      </form>
+    </div>
+  </header>
+  <main>
+    <h1>Release Notes</h1>
+    <p>Version 1.4 introduces deterministic stream cancellation for idle HTTP/2 connections, reduces idle memory usage in the worker pool by twenty percent, and improves retry jitter handling under transient upstream load spikes.</p>
+    <p>Storage compaction now runs incrementally during low-traffic windows instead of pausing foreground writes. Operators can inspect live compaction lag metrics from the local diagnostics endpoint without restarting the service process.</p>
+    <p>Bug fixes in this patch resolve an edge case in header canonicalization when proxies forward duplicate cache directives, repair timezone offset formatting in exported audit summaries, and harden configuration reload validation.</p>
+    <p>Upgrade packages are available for Linux and macOS; no schema migration is required when upgrading from any 1.3 release.</p>
+  </main>
+</body>
+</html>
