@@ -1,6 +1,6 @@
 # 36 — WebMainBench Hill-Climb Protocol
 
-Status: proposed 2026-12-13; tail guard, recall-drop opening and holdout look count added the same day from `docs/37`. The first measurement is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`); the reference for the next climb is `main` at `1a3d497`, re-scored in the same section. Harness and pins are in `bench/webmainbench/README.md`.
+Status: proposed 2026-12-13; tail guard, recall-drop opening and holdout look count added the same day from `docs/37`, and the holdout was re-split into holdout and a sealed vault before any wave ran. The first measurement is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`); the reference for the next climb is `main` at `1a3d497`, re-scored in the same section. Harness and pins are in `bench/webmainbench/README.md`.
 
 This protocol governs how `pleb`'s extraction is improved against WebMainBench. It extends `docs/02` (two-tier corpus, lexicographic Pareto gate, generator–verifier separation, subtraction passes) and `AGENTS.md` (three-tier iteration); where this document is silent, those apply.
 
@@ -19,15 +19,15 @@ A change that raises the benchmark score without a fixture explaining the mechan
 
 All numbers come from `bench/webmainbench/score.py` and the benchmark's own scorers.
 
-| Role | Metric | `main` at `1a3d497` (dev / holdout / all) |
+| Role | Metric | `main` at `1a3d497` (dev / holdout / open) |
 | :--- | :--- | :--- |
-| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7240 / 0.7231 |
-| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6722 / 0.6715 |
-| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8239 / 0.8238 |
-| Tail guard | Pages with ROUGE-5 recall < 0.50, `pleb-article-md-renorm` | 152 / recorded at the first barrier / — |
-| Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6388 / 0.6381 |
-| Structure guards (545 subset, all) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8126, 0.3676, 0.5508, 0.7749 |
-| Formula metric (545 subset, all) | `formula_edit`, no-LLM scorer | 0.1927 |
+| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7231 / 0.7222 |
+| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6714 / 0.6708 |
+| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8221 / 0.8224 |
+| Tail guard | Pages with ROUGE-5 recall < 0.50, `pleb-article-md-renorm` | 152 / 483 / 635 |
+| Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6383 / 0.6375 |
+| Structure guards (545 subset, open: 434 pages) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8014, 0.3821, 0.5669, 0.7753 |
+| Formula metric (545 subset, open) | `formula_edit`, no-LLM scorer | 0.1749 |
 | Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11, §A12) | 0.911 |
 
 Why the climb metric is the renormalised row: the published row loses about 0.05 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
@@ -36,20 +36,25 @@ Why there is a tail guard: mean recall hides pages that lost their body. The A12
 
 **Changing `pleb`'s Markdown dialect to raise the published score is out of scope for this protocol.** A dialect change needs its own justification from agent-task evidence (`bench/task_eval`, SREP).
 
-## 3. Dev and holdout
+## 3. Dev, holdout and vault
 
-The dataset is split once, by page id, and the split never changes:
+The dataset is split by page id on `b = sha256(track_id)[:8] % 5`. The split was fixed on 2026-12-13, before the first wave, and does not change again:
 
-- **Dev** — `sha256(track_id)[:8] % 5 == 0`: 1,497 pages of the full set, 103 of the 545 subset. Authors may open these pages, read outputs, and derive fixtures from them.
-- **Holdout** — the other 6,312 pages (442 of the subset). Scored only. Nobody opens a holdout page, its ground truth, or `pleb`'s output for it, and `compare --worst` is run on dev only.
+- **Dev** — `b == 0`: 1,497 pages of the full set, 103 of the 545 subset. Authors may open these pages, read outputs, and derive fixtures from them.
+- **Holdout** — `b` in 1–3: 4,723 pages (331 of the subset). Scored at every wave barrier, never read. Nobody opens a holdout page, its ground truth, or `pleb`'s output for it, and `compare --worst` is run on dev only.
+- **Vault** — `b == 4`: 1,589 pages (111 of the subset). Never read, and scored only for a milestone claim (§8).
+
+**Open** means dev plus holdout (6,220 pages, 434 of the subset); it is what routine runs score. `score.py` defaults to `--split open` and refuses `--split vault` and `--split all` without `--milestone-claim`.
+
+Why a vault: the holdout is consulted at every barrier and inside the revert loop, so it wears out as evidence (`docs/37` §1 G4). The vault is consulted at most a handful of times over the whole climb. Until this re-split the vault pages were part of the holdout, so they are included in the two full-set scorings recorded in `docs/35` §A13 (`a0a1672` and `1a3d497`, both before any climb under this protocol). No vault-only number has been computed and no vault page has been opened.
 
 Rules:
 
-1. Holdout is scored only by the verifier and only at a wave barrier (§6), not per commit.
-2. Only aggregate holdout numbers are recorded: the summary table and the `compare` table. No per-page listing.
-3. If someone inspects a holdout page, it is recorded in the wave's entry in `docs/35` and the holdout result for that wave is reported as contaminated.
+1. Holdout is scored only by the verifier and only at a wave barrier (§6), not per commit. The vault is scored only by the verifier and only under §8.
+2. Only aggregate holdout and vault numbers are recorded: the summary table and the `compare` table. No per-page listing. Result files from full-set runs made before the re-split contain vault rows; they are aggregated only through `score.py`, which enforces the split.
+3. If someone inspects a holdout or vault page, it is recorded in the wave's entry in `docs/35` and the result for that split is reported as contaminated from then on.
 4. The calibration baselines (`trafilatura-html-md`, `readability-html-md`, `magichtml-html-md`) run beside every scored `pleb` row. If any drifts more than 0.002 from its recorded value on the same split, the run is invalid and nothing is concluded from it.
-5. Holdout looks are counted. Every scoring of the holdout split, including each re-score inside the §6 revert loop, adds one to a running total kept in the `docs/35` §A13 wave table. The total stands at 2 (`a0a1672`, `1a3d497`). Past 20, holdout gains are reported as adaptive, and a §8 milestone claim needs evidence the climb has not seen: a vault split (§10 item 4) or freshly sampled pages (`docs/37` §5.1).
+5. Holdout looks are counted. Every scoring of the holdout split, including each re-score inside the §6 revert loop, adds one to a running total kept in the `docs/35` §A13 wave table. The total stands at 2 (`a0a1672`, `1a3d497`). Past 20, holdout gains are reported as adaptive in the wave table and only the vault counts as unadapted evidence.
 
 ## 4. The loop for one hill
 
@@ -87,19 +92,19 @@ Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 �
 A wave is 3–6 accepted climb commits or one week, whichever comes first. At the barrier the verifier, who authored none of the wave's commits:
 
 1. Builds a release binary from a clean worktree of `main`.
-2. Runs the full `rouge` track and the full `fine` track, with calibration baselines.
+2. Runs the `rouge` track and the `fine` track on `--split open`, with calibration baselines.
 3. Runs `compare` on the holdout split against the previous barrier's run.
 4. Re-scores Scrapinghub (`docs/35` §A11).
 5. Runs the whole-repo subtraction pass.
-6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and all, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, and the holdout look total (§3 rule 5).
+6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and open, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, and the holdout look total (§3 rule 5).
 
 **Overfit test.** Let `g_dev` and `g_hold` be the wave's gain on the climb metric. The wave stands if `g_hold ≥ 0.5 × g_dev` and the holdout interval's lower bound is above 0. Otherwise the wave's commits are reverted one at a time, newest first, re-scoring dev and holdout (aggregates only), until the test passes; reverted fixtures return to `frontier`.
 
-**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the full 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 6 pages (0.1% of the split) against the previous barrier; the first barrier records the reference. A breach of any of these is handled the same way.
+**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the open part of the 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 5 pages (0.1% of the split) against the previous barrier; the reference for the first barrier is 483. A breach of any of these is handled the same way.
 
 ## 7. Hills, in climbing order
 
-Sizes come from the first measurement at `a0a1672` (`docs/35` §A13) unless a row says otherwise. Order is by expected gain per unit of risk.
+Sizes come from the first measurement at `a0a1672` (`docs/35` §A13), on the full set and full subset, unless a row says otherwise. Targets are read on the open set and open subset, whose references are in §2. Order is by expected gain per unit of risk.
 
 | # | Hill | Evidence at baseline | Seam | First target |
 | :-- | :--- | :--- | :--- | :--- |
@@ -124,6 +129,10 @@ Not hills under this protocol: Markdown dialect (§2), language-specific tokenis
 | M2 | 0.765 | ≥ 0.714 | Published score passes magic-html |
 | M3 | 0.80 | ≥ 0.75 | Best deterministic extractor on the board by a margin |
 
+The milestone columns are full-set numbers, because that is what the leaderboard publishes. Between claims, progress is read from the open set, which sits within 0.001 of the full set at `1a3d497` (0.7222 against 0.7231).
+
+**Milestone claim.** When the open-set numbers reach a milestone, the verifier scores the vault once: `report --split vault --milestone-claim` on the retained `1a3d497` run and on a run of the claiming commit, then `compare` between them, then the same for `--split all`. The claim stands if the full-set numbers meet the row and the vault gain on the climb metric is at least half the holdout gain since `1a3d497`. If it does not stand, the result is recorded and no commit is reverted on vault evidence; reverting until the vault passes would turn it into a second holdout. Each claim is one vault look, recorded in `docs/35` §A13. There are three milestones, so the vault is expected to be scored three times.
+
 The model-based rows (0.85–0.91) are not a target. Reaching them heuristically would take site-shaped rules, which §4 forbids.
 
 Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout, or when a wave fails the overfit test twice. At that point the remaining gap is more likely annotation convention than extraction error, and the next step is a sampled disagreement audit on dev rather than another wave.
@@ -132,7 +141,7 @@ Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout
 
 - Single-hill work is Tier 1: one agent on `main`.
 - When five or more frontier fixtures from this protocol are open, run a Tier 2 wave: `corpus-verifier` owns `tests/` and the barrier, `author` climbs, `shepherd` rebases and runs the subtraction pass.
-- Authors never run the holdout split. The verifier never authors `src/` changes in the same wave.
+- Authors never run the holdout or vault split. The verifier never authors `src/` changes in the same wave.
 - Benchmark runs use a binary built from a clean worktree of the commit under test, never the main checkout's `target/`, because other sessions leave uncommitted edits there. Offline `pleb extract` does not need the `cronet` feature.
 - The dataset, checkouts, virtual environment and result directories live outside the repository (`/Volumes/rabbitx10/build/wmb` when present).
 
@@ -141,5 +150,4 @@ Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout
 1. The 103-page dev subset is thin for structure metrics. If H1 or H6 gains prove too noisy to gate on, move the 545 subset to a 40/60 split before the first structure wave lands, not after.
 2. The published 545 leaderboard uses an LLM to split formulas. A one-off LLM-scored run would make `formula_edit` and `overall` comparable to the published rows; it costs API credit and sends benchmark pages to a provider, so it needs an explicit decision.
 3. The renormalised row depends on Python-Markdown. If a pattern is found where renormalisation itself drops content, fix the harness and re-baseline in one commit, separate from any `src/` change.
-4. Holdout has no reserve. Carving a vault out of it now (for example `sha256(track_id)[:8] % 5 == 4`, about 1,560 pages, never scored until a milestone claim) costs a re-aggregation of two recorded runs; doing it after several waves costs the evidence. Needs a decision before the first barrier.
-5. The per-page bootstrap in condition 3 treats pages as independent. Resampling by host widens the dev interval by about 9% (`docs/37` §3.2), which is not worth a rule. Re-check before gating on any slice under about 200 pages.
+4. The per-page bootstrap in condition 3 treats pages as independent. Resampling by host widens the dev interval by about 9% (`docs/37` §3.2), which is not worth a rule. Re-check before gating on any slice under about 200 pages.

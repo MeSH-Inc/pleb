@@ -16,7 +16,7 @@ Never place the dataset, checkouts or result directories inside the working tree
 ## Tracks
 
 ```bash
-# ROUGE-5 F1, full set (about 10 minutes on 10 cores)
+# ROUGE-5 F1 (about 10 minutes on 10 cores for the full set)
 python score.py rouge --bench "$W/data/webmainbench.jsonl" --mineru-html "$SRC/MinerU-HTML" \
   --pleb-bin "$PLEB" --out "$W/run" \
   --strategies pleb-article-md,pleb-clean-md,pleb-article-md-renorm,trafilatura-html-md,readability-html-md,magichtml-html-md
@@ -26,7 +26,7 @@ python score.py fine --bench "$W/data/WebMainBench_545.jsonl" --webmainbench "$S
   --pleb-bin "$PLEB" --out "$W/run" --strategies pleb-article-md,trafilatura,magic-html
 ```
 
-Both accept `--split dev|holdout|all` and `--limit N`.
+Both accept `--split open|dev|holdout` and `--limit N`; the default is `open`. The commands above therefore score 6,220 and 434 pages. `--split vault` and `--split all` need `--milestone-claim` (`docs/36` §8).
 
 ```bash
 python score.py report  "$W/run/rouge_pages.jsonl" --split dev
@@ -54,4 +54,14 @@ The fine track runs with `use_llm: False` because the published 545 leaderboard 
 
 ## Splits
 
-`--split dev` selects pages where `sha256(track_id)[:8] % 5 == 0`: 1,497 of 7,809 and 103 of 545. Everything else is `holdout`. Dev pages may be opened and turned into sanitized fixtures; holdout pages are scored but never read (`docs/36` §3).
+Pages are bucketed by `b = sha256(track_id)[:8] % 5` (`docs/36` §3):
+
+| Split | Buckets | Full set | 545 subset | Use |
+| :--- | :--- | ---: | ---: | :--- |
+| `dev` | 0 | 1,497 | 103 | May be opened and turned into sanitized fixtures |
+| `holdout` | 1–3 | 4,723 | 331 | Scored at wave barriers, never read |
+| `vault` | 4 | 1,589 | 111 | Scored only for a milestone claim, never read |
+| `open` | 0–3 | 6,220 | 434 | Default: dev plus holdout |
+| `all` | 0–4 | 7,809 | 545 | Includes the vault |
+
+`--worst` is accepted on `--split dev` only.

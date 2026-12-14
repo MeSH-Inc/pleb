@@ -303,12 +303,39 @@ Limits of this result:
 
 #### Wave record
 
-`docs/36` fixes a 20/80 dev/holdout split of this dataset and the rules for climbing it. One row is appended per wave barrier. "Climb" is the dialect-neutral row (`pleb-article-md-renorm`), "published" is the direct row (`pleb-article-md`).
+`docs/36` fixes a split of this dataset (20/80 dev/holdout when these rows were recorded; see the re-split note below) and the rules for climbing it. One row is appended per wave barrier. "Climb" is the dialect-neutral row (`pleb-article-md-renorm`), "published" is the direct row (`pleb-article-md`).
 
 | Barrier | Commit | Climb dev / holdout / all | Published dev / holdout / all | code\_edit | table\_edit | table\_TEDS | text\_edit | formula\_edit | Scrapinghub F1 |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline, 2026-12-13 | `a0a1672` | 0.7010 / 0.7045 / 0.7038 | 0.6512 / 0.6534 / 0.6530 | 0.8199 | 0.3380 | 0.5180 | 0.7518 | 0.1860 | 0.862 |
 | After the A12 article-root change, 2026-12-13 | `1a3d497` | 0.7192 / 0.7240 / 0.7231 | 0.6688 / 0.6722 / 0.6715 | 0.8126 | 0.3676 | 0.5508 | 0.7749 | 0.1927 | 0.911 (A12) |
+
+**Re-split, 2026-12-13.** Before any wave ran, `docs/36` §3 took one fifth of the dataset out of the holdout as a sealed vault, scored only for milestone claims. In the two rows above "holdout" is the original 6,312 pages and "all" is the full set, so both include the vault pages. From here on the columns are dev / holdout / open, where holdout is 4,723 pages and open is dev plus holdout (6,220). The same two runs re-aggregated on the new splits are the reference for the first barrier:
+
+| Commit | Climb dev / holdout / open | Published dev / holdout / open | Recall (climb) dev / holdout / open | Tail guard dev / holdout / open |
+| :--- | :--- | :--- | :--- | :--- |
+| `a0a1672` | 0.7010 / 0.7043 / 0.7035 | 0.6512 / 0.6532 / 0.6527 | 0.8405 / 0.8377 / 0.8384 | 134 / 431 / 565 |
+| `1a3d497` | 0.7192 / 0.7231 / 0.7222 | 0.6688 / 0.6714 / 0.6708 | 0.8235 / 0.8221 / 0.8224 | 152 / 483 / 635 |
+
+The tail guard is the count of pages with recall below 0.50 on the climb row (`docs/36` §2).
+
+Calibration baselines on the new splits, identical in both runs (`docs/36` §3 rule 4 compares against these):
+
+| Baseline | Dev | Holdout | Open |
+| :--- | ---: | ---: | ---: |
+| `trafilatura-html-md` | 0.6571 | 0.6354 | 0.6406 |
+| `readability-html-md` | 0.6489 | 0.6568 | 0.6549 |
+| `magichtml-html-md` | 0.7047 | 0.7208 | 0.7169 |
+
+Structure metrics on the open part of the 545 subset (434 pages), from a fine-track run of the `1a3d497` binary with `--split open`. These replace the full-subset values as the reference for the `docs/36` §6 guard test:
+
+| Commit | code\_edit | table\_edit | table\_TEDS | text\_edit | formula\_edit | overall |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1a3d497`, open subset | 0.8014 | 0.3821 | 0.5669 | 0.7753 | 0.1749 | 0.5401 |
+
+`a0a1672` was not re-run on the open subset; its full-subset values are in the first table.
+
+Look counts: holdout 2 (both rows above, on the original holdout), vault 0. The two full-set scorings included the vault pages inside "holdout" and "all"; no vault-only number has been computed. Subtracting the re-split holdout from the original would give the vault's mean at these two commits. Both predate any climb under `docs/36`, so that is a baseline, not an adaptive look.
 
 #### Re-score after the A12 change
 
@@ -318,6 +345,8 @@ The A12 article-root change landed while this section was being written, tuned o
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
 | Dev | 1,497 | +0.0182 | [+0.0147, +0.0216] | +0.0403 | −0.0170 | 111 | 18 |
 | Holdout | 6,312 | +0.0195 | [+0.0178, +0.0211] | +0.0401 | −0.0150 | 470 | 46 |
+| Holdout after the re-split | 4,723 | +0.0188 | [+0.0169, +0.0207] | +0.0394 | −0.0156 | 343 | 39 |
+| Open after the re-split | 6,220 | +0.0187 | [+0.0170, +0.0204] | +0.0396 | −0.0159 | 454 | 57 |
 | All | 7,809 | +0.0192 | [+0.0178, +0.0207] | +0.0401 | −0.0154 | 581 | 64 |
 
 - **It generalises.** The holdout gain is as large as the dev gain, the published score rises 0.653 → 0.672 (now above Readability, 0.042 below magic-html), and `--scope clean` and the three calibration baselines are unchanged to four decimals.

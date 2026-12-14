@@ -11,7 +11,7 @@ Status: analysis and proposal, 2026-12-13. Measurements in §3 are from the dev 
 | G1 | **Annotator convention.** ROUGE F1 against one annotation scheme rewards matching that scheme's view of titles, bylines, captions and comments. | The A12 change was tuned on Scrapinghub, where recall did not move, and cost 0.017 recall on WebMainBench dev. | Partly managed: cross-benchmark guard, `docs/36` §8 stopping rule. §5.1 here removes the annotator. |
 | G2 | **Symmetric metric, asymmetric harm.** An agent that is silently missing the body is far worse off than one reading extra chrome, but F1 prices both the same, and a mean hides the tail. | §3.1: A12 pushed 18 dev pages below 0.50 recall and passed every `docs/36` §5 condition as then written. | **Gated**: tail guard, `docs/36` §2, §5.5, §6. |
 | G3 | **Recall loss hidden inside an F1 gain.** The collateral check opens pages by F1 loss. A page can lose a third of its content and stay inside the F1 threshold because precision rose. | §3.1: 3 of 17 dev pages losing more than 0.30 recall were not F1 losers. | **Gated**: `docs/36` §5.6 opens by recall drop too. |
-| G4 | **Holdout decay.** Every holdout scoring is an adaptive query, and the overfit test's revert loop scores it several times per failed wave. After enough looks the holdout behaves like dev. | None yet; two looks so far. | **Counted**: `docs/36` §3 rule 5. A vault split is an open question there. |
+| G4 | **Holdout decay.** Every holdout scoring is an adaptive query, and the overfit test's revert loop scores it several times per failed wave. After enough looks the holdout behaves like dev. | None yet; two looks so far. | **Gated**: looks are counted (`docs/36` §3 rule 5) and a sealed vault of 1,589 pages is scored only for milestone claims (`docs/36` §3, §8). |
 | G5 | **Threshold accretion.** Each hill adds constants to `src/extract/dom.rs`. The fixture explains the mechanism but not the number, and the number is chosen on dev. | Not measured. | Open. §5.3 here. The line ceiling and subtraction passes limit code, not constants. |
 | G6 | **Climbing the renormalised row.** The climb metric is not what ships. The 0.05 gap to the published row is a standing pull towards `html2text`'s dialect. | `docs/36` §2. | Managed: dialect changes are out of scope there. |
 | G7 | **Correlated pages.** Pages from one host or template are not independent, so a per-page bootstrap could be too narrow. | §3.2: measured, and negligible on this dataset. | **Not adopted.** Revisit only for slices. |
@@ -65,9 +65,10 @@ The interval widens by about 9%. That does not justify a harness change or a new
 
 ## 4. Gates adopted in `docs/36`
 
-1. **Tail guard** (§2, §5.5, §6). The count of pages with recall below 0.50 on the climb metric must not rise on dev for a climb commit, and must not rise by more than 6 pages on holdout at a barrier.
+1. **Tail guard** (§2, §5.5, §6). The count of pages with recall below 0.50 on the climb metric must not rise on dev for a climb commit, and must not rise by more than 5 pages on holdout at a barrier.
 2. **Recall drops are opened** (§5.6). Every dev page losing more than 0.30 recall is opened, whatever its F1 did.
-3. **Holdout looks are counted** (§3 rule 5), with a budget of 20 before a milestone claim needs fresh evidence.
+3. **Holdout looks are counted** (§3 rule 5); past 20 its gains are reported as adaptive.
+4. **Vault** (§3, §8). One fifth of the dataset was taken out of the holdout before the first wave and is scored only when a milestone is claimed. `score.py` refuses to score it without `--milestone-claim`.
 
 `score.py report` and `compare` print the columns these need.
 
@@ -80,7 +81,7 @@ Ordered by how much each adds per unit of Goodhart risk. The first two create ev
 - **Structured twins.** Where a page carries JSON-LD `articleBody`, a full-text feed entry or a print view, that text is a reference nobody annotated. `pleb` already negotiates these sources (`docs/03`); scoring DOM extraction against them is new.
 - **Template induction.** Fetch several sibling pages from one site. Text that repeats across them is boilerplate by construction, and text unique to each is content.
 
-Both give fresh pages on demand, so there is no holdout to wear out (G4) and no annotator convention (G1). Both are biased towards sites that publish structured data or have regular templates, so they supplement the benchmarks and do not replace them. They need live fetches, so they run as an out-of-loop audit, never in `cargo test`.
+Both give fresh pages on demand, so there is nothing to wear out (G4) and no annotator convention (G1). Both are biased towards sites that publish structured data or have regular templates, so they supplement the benchmarks and do not replace them. They need live fetches, so they run as an out-of-loop audit, never in `cargo test`.
 
 ### 5.2 Metamorphic tests
 
@@ -118,7 +119,7 @@ An automated version of the current loop: a model proposes edits to an isolated 
 
 ## 6. Suggested order
 
-1. Done here: tail guard, recall-drop opening, holdout look count.
+1. Done here: tail guard, recall-drop opening, holdout look count, vault.
 2. §5.2 metamorphic tests. Offline, no new data, and they harden H2 before it lands.
 3. §2 B4 risk–coverage measurement on dev, from data already on disk plus `pleb`'s completeness signal.
 4. §5.3 parameter struct and sensitivity sweep.
@@ -127,6 +128,5 @@ An automated version of the current loop: a model proposes edits to an isolated 
 
 ## 7. Open questions
 
-1. Whether to carve a vault out of holdout before the first wave (`docs/36` §10 item 4).
-2. Whether 0.50 is the right floor for the tail guard. It was chosen as "the page has lost at least half its content"; §3.1 shows the same direction at 0.20.
-3. §5.1 and §5.5 fetch live pages. The set of sites and the storage of fetched text need a decision before either runs.
+1. Whether 0.50 is the right floor for the tail guard. It was chosen as "the page has lost at least half its content"; §3.1 shows the same direction at 0.20.
+2. §5.1 and §5.5 fetch live pages. The set of sites and the storage of fetched text need a decision before either runs.

@@ -53,11 +53,17 @@ _STATE: dict = {}
 
 
 def in_split(track_id: str, split: str) -> bool:
-    """Fixed 20/80 dev/holdout partition keyed on the page id (docs/36 §3)."""
+    """Fixed 20/60/20 dev/holdout/vault partition keyed on the page id (docs/36 §3).
+
+    `open` is dev plus holdout. `vault` and `all` include sealed pages and are refused
+    unless --milestone-claim is given.
+    """
     if split == "all":
         return True
-    dev = int(hashlib.sha256(track_id.encode()).hexdigest()[:8], 16) % 5 == 0
-    return dev == (split == "dev")
+    bucket = int(hashlib.sha256(track_id.encode()).hexdigest()[:8], 16) % 5
+    if split == "open":
+        return bucket != 4
+    return {0: "dev", 4: "vault"}.get(bucket, "holdout") == split
 
 
 def run_pleb(strategy: str, html: str, url: str) -> tuple[str, int]:
@@ -290,6 +296,9 @@ def cmd_fine(args: argparse.Namespace) -> None:
     print("pleb exit codes:", summary["_pleb_exit_codes"])
 
 
+SPLITS = ["open", "dev", "holdout", "vault", "all"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="track", required=True)
@@ -300,7 +309,9 @@ def main() -> None:
         p.add_argument("--out", required=True, help="result directory (outside the repo)")
         p.add_argument("--strategies", required=True, type=lambda s: s.split(","))
         p.add_argument("--limit", type=int)
-        p.add_argument("--split", choices=["all", "dev", "holdout"], default="all")
+        p.add_argument("--split", choices=SPLITS, default="open")
+        p.add_argument("--milestone-claim", action="store_true",
+                       help="permit --split vault or all, which score the sealed vault (docs/36 §3)")
         p.set_defaults(fn=fn)
         if name == "rouge":
             p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
@@ -309,7 +320,9 @@ def main() -> None:
             p.add_argument("--webmainbench", required=True, help="WebMainBench checkout")
     for name, fn in (("report", cmd_report), ("compare", cmd_compare)):
         p = sub.add_parser(name, help=fn.__doc__.replace("%", "%%"))
-        p.add_argument("--split", choices=["all", "dev", "holdout"], default="all")
+        p.add_argument("--split", choices=SPLITS, default="open")
+        p.add_argument("--milestone-claim", action="store_true",
+                       help="permit --split vault or all, which score the sealed vault (docs/36 §3)")
         p.add_argument("--strategies", type=lambda s: s.split(","))
         p.set_defaults(fn=fn)
         if name == "report":
@@ -320,6 +333,10 @@ def main() -> None:
             p.add_argument("--worst", type=int, default=0,
                            help="also list the N most-regressed page ids (dev split only)")
     args = parser.parse_args()
+    if args.split in ("vault", "all") and not args.milestone_claim:
+        parser.error(f"--split {args.split} scores the sealed vault; it needs --milestone-claim (docs/36 §3)")
+    if getattr(args, "worst", 0) and args.split != "dev":
+        parser.error("--worst lists page ids and is allowed on --split dev only (docs/36 §3)")
     args.fn(args)
 
 
