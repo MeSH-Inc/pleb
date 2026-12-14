@@ -113,11 +113,20 @@ pub struct UserBudget {
     pub builtin: bool,
 }
 
-/// Exa's free tier: $10 of credits each month, reset on the 1st and not carried over. pleb
-/// sends `auto` search with highlights for up to 10 results, billed at $7 per 1,000 requests,
-/// so the grant covers 1,428 requests. A one-time onboarding bonus or promo credits are extra;
-/// declare them with `pleb auth budget exa`.
-pub const EXA_FREE_MONTHLY_REQUESTS: u64 = 10_000 / 7;
+/// Exa's free tier: $10 of credits each month, reset on the 1st and not carried over. A search
+/// with highlights for up to 10 results bills $4 per 1,000 requests as `lite` (pleb's default)
+/// and $7 as `auto`, so the grant covers 2,500 or 1,428 requests. A one-time onboarding bonus
+/// or promo credits are extra; declare them with `pleb auth budget exa`.
+pub const EXA_FREE_MONTHLY_CENTS: u64 = 1_000;
+
+/// Requests the monthly free grant covers at the search type pleb is sending.
+pub fn exa_free_monthly_requests() -> u64 {
+    let price_per_1k_cents = match super::providers::exa_search_type() {
+        "auto" => 700,
+        _ => 400,
+    };
+    EXA_FREE_MONTHLY_CENTS * 1_000 / price_per_1k_cents
+}
 
 /// What pleb assumes about a provider's credits when the user declared nothing and the
 /// provider does not report them: Serper's free credits are a one-time signup pool of unknown
@@ -130,7 +139,7 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
             ..UserBudget::default()
         }),
         ConcreteProvider::Exa => Some(UserBudget {
-            allowance: Some(EXA_FREE_MONTHLY_REQUESTS),
+            allowance: Some(exa_free_monthly_requests()),
             period: Some(AllowancePeriod::Monthly),
             builtin: true,
             ..UserBudget::default()
@@ -999,23 +1008,28 @@ mod tests {
         assert_eq!(standing, BudgetStanding::Conserve);
         assert_eq!(status.unwrap().source, Some(BudgetSource::Default));
 
+        assert_eq!(
+            exa_free_monthly_requests(),
+            2_500,
+            "lite: $10 at $4 per 1,000"
+        );
         let mut exa = default_budget(ConcreteProvider::Exa).unwrap();
         let (standing, status) = evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, now);
         // A guessed balance ranks with unseen ones rather than ahead of the intent order.
         assert_eq!(standing, BudgetStanding::Unknown);
         let status = status.unwrap();
-        assert_eq!(status.remaining, Some(EXA_FREE_MONTHLY_REQUESTS));
+        assert_eq!(status.remaining, Some(exa_free_monthly_requests()));
         assert_eq!(status.source, Some(BudgetSource::Default));
 
         // Spending most of the month's grant on day one falls behind pace; the next month resets.
-        exa.record_spend(EXA_FREE_MONTHLY_REQUESTS - 10, now);
+        exa.record_spend(exa_free_monthly_requests() - 10, now);
         let (standing, _) = evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, now);
         assert_eq!(standing, BudgetStanding::Conserve);
         let next_month = now + 31 * 86_400;
         let (standing, status) =
             evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, next_month);
         assert_eq!(standing, BudgetStanding::Unknown);
-        assert_eq!(status.unwrap().remaining, Some(EXA_FREE_MONTHLY_REQUESTS));
+        assert_eq!(status.unwrap().remaining, Some(exa_free_monthly_requests()));
 
         // A user declaration replaces the default.
         let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-bd", std::process::id()));

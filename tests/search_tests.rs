@@ -714,6 +714,8 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
     );
     let ebody: serde_json::Value = serde_json::from_str(&ereq.body).unwrap();
     assert_eq!(ebody["numResults"], 3);
+    // `lite` unless PLEB_EXA_SEARCH_TYPE=auto (docs/39).
+    assert_eq!(ebody["type"], "lite");
     assert_eq!(ebody["contents"]["highlights"]["maxCharacters"], 1200);
     assert!(ebody["contents"]["highlights"]
         .get("numSentences")

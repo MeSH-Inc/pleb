@@ -87,9 +87,9 @@ Policies (`--budget`, else the saved policy, else `balanced`):
   below the query cost.
 - Built-in defaults when nothing is declared (`source: default`): Serper's free credits are a
   one-time signup pool of unknown remaining size, so Serper is `conserve`. Exa grants $10 of
-  credits each month (reset on the 1st, not carried over); pleb's `auto` search with highlights
-  for up to 10 results bills $7 per 1,000 requests, so the default is a monthly allowance of 1,428
-  requests, spent down locally. A default ranks as `unknown` while on pace (a guess never moves
+  credits each month (reset on the 1st, not carried over); pleb's `lite` search with highlights
+  for up to 10 results bills $4 per 1,000 requests ($7 for `auto`), so the default is a monthly
+  allowance of 2,500 requests (1,428 under `PLEB_EXA_SEARCH_TYPE=auto`), spent down locally. A default ranks as `unknown` while on pace (a guess never moves
   a provider ahead of the intent order) and as `conserve`/`exhausted` once local spend runs
   ahead. `free-only` needs a known balance, so it refuses an undeclared Serper. Exa's one-time onboarding bonus and promo-code credits
   are not counted; declare the real balance with `pleb auth budget exa`, which replaces the

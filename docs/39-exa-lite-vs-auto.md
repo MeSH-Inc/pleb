@@ -122,7 +122,8 @@ What the judges noted:
 
 ## Next run
 
-1. Make `lite` pleb's default for Exa, with `PLEB_EXA_SEARCH_TYPE=auto` as the way to go back.
+1. Done: `lite` became pleb's default for Exa the same day, with `PLEB_EXA_SEARCH_TYPE=auto`
+   as the way back, and the built-in Exa free-tier allowance rose from 1,428 to 2,500 requests.
 2. Test the length rule on new queries: send 4 words or fewer to auto and everything else to
    lite. Weight the new queries towards short navigational and site queries.
 3. Judge each pair with two judges, label 30 pairs by hand to check them, and add a run with
