@@ -23,7 +23,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
   -V, --version
           Print version
@@ -55,7 +55,7 @@ Arguments:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -92,7 +92,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -593,7 +593,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -777,7 +777,7 @@ Options:
           [possible values: respect, ignore]
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Network Options:
       --proxy <PROXY>
@@ -858,7 +858,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -886,7 +886,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -910,7 +910,7 @@ Usage: pleb status [OPTIONS]
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Network Options:
       --proxy <PROXY>
@@ -990,7 +990,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -1014,7 +1014,7 @@ Usage: pleb mcp [OPTIONS]
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Network Options:
       --proxy <PROXY>
@@ -1124,7 +1124,7 @@ Options:
           Print planned registration commands without modifying harness configs
 
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>
@@ -1152,7 +1152,7 @@ Commands:
 
 Options:
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 
 Global Options:
       --state-dir <STATE_DIR>

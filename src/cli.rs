@@ -197,20 +197,42 @@ pub struct GlobalArguments {
         long,
         global = true,
         help_heading = "Global Options",
-        env = "PLEB_HOME"
+        env = "PLEB_HOME",
+        help = "State dir (~/.pleb)",
+        long_help = "Directory for local cache and session state; defaults to `~/.pleb`"
     )]
     pub state_dir: Option<PathBuf>,
 
     /// Enable verbose diagnostic logging to stderr.
-    #[arg(short, long, global = true, help_heading = "Global Options")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        help_heading = "Global Options",
+        help = "Verbose stderr logs",
+        long_help = "Enable verbose diagnostic logging to stderr"
+    )]
     pub verbose: bool,
 
     /// Suppress non-error status lines on stderr.
-    #[arg(short, long, global = true, help_heading = "Global Options")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        help_heading = "Global Options",
+        help = "Quiet stderr",
+        long_help = "Suppress non-error status lines on stderr"
+    )]
     pub quiet: bool,
 
     /// Emit JSON output on stdout and JSON error envelopes on stderr.
-    #[arg(long, global = true, help_heading = "Global Options")]
+    #[arg(
+        long,
+        global = true,
+        help_heading = "Global Options",
+        help = "JSON output & errors",
+        long_help = "Emit JSON output on stdout and JSON error envelopes on stderr"
+    )]
     pub json: bool,
 }
 
@@ -221,7 +243,13 @@ pub type Seconds<const DEFAULT: u64> = Bounded<1, { u64::MAX }, DEFAULT>;
 #[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigningArguments {
     /// Disable RFC 9421 Web Bot Auth request signing.
-    #[arg(long, env = "PLEB_NO_WEB_BOT_AUTH", value_parser = parse_flag_argument)]
+    #[arg(
+        long,
+        env = "PLEB_NO_WEB_BOT_AUTH",
+        value_parser = parse_flag_argument,
+        hide_short_help = true,
+        long_help = "Disable RFC 9421 Web Bot Auth request signing"
+    )]
     pub no_web_bot_auth: bool,
 }
 
@@ -231,20 +259,39 @@ pub struct SigningArguments {
 #[command(next_help_heading = "Network Options")]
 pub struct NetworkArguments {
     /// SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`.
-    #[arg(long, env = "PLEB_PROXY")]
+    #[arg(
+        long,
+        env = "PLEB_PROXY",
+        help = "SOCKS5/HTTP proxy URL",
+        long_help = "SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`"
+    )]
     pub proxy: Option<String>,
 
     /// Network request timeout in seconds.
-    #[arg(long, default_value_t)]
+    #[arg(
+        long,
+        default_value_t,
+        help = "Request timeout (s)",
+        long_help = "Network request timeout in seconds"
+    )]
     pub timeout: Seconds<30>,
 
     /// Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB
     /// for raw output.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        long_help = "Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output"
+    )]
     pub max_response_bytes: Option<ByteCount>,
 
     /// CEF render timeout in seconds.
-    #[arg(long, default_value_t)]
+    #[arg(
+        long,
+        default_value_t,
+        hide_short_help = true,
+        long_help = "CEF render timeout in seconds"
+    )]
     pub cef_timeout: Seconds<60>,
 
     #[command(flatten)]
@@ -252,23 +299,52 @@ pub struct NetworkArguments {
     pub signing: SigningArguments,
 
     /// WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`.
-    #[arg(long, env = "PLEB_CDP_URL")]
+    #[arg(
+        long,
+        env = "PLEB_CDP_URL",
+        help = "CDP WebSocket URL",
+        long_help = "WebSocket CDP or Kitesurf endpoint URL: `ws://` on loopback, or `wss://`"
+    )]
     pub cdp_url: Option<String>,
 
     /// CDP render timeout in seconds.
-    #[arg(long, env = "PLEB_CDP_TIMEOUT", default_value_t)]
+    #[arg(
+        long,
+        env = "PLEB_CDP_TIMEOUT",
+        default_value_t,
+        hide_short_help = true,
+        long_help = "CDP render timeout in seconds"
+    )]
     pub cdp_timeout: Seconds<60>,
 
     /// Prefer CDP over local CEF during `--render auto` escalation.
-    #[arg(long, env = "PLEB_PREFER_CDP", value_parser = parse_flag_argument)]
+    #[arg(
+        long,
+        env = "PLEB_PREFER_CDP",
+        value_parser = parse_flag_argument,
+        hide_short_help = true,
+        long_help = "Prefer CDP over local CEF during `--render auto` escalation"
+    )]
     pub prefer_cdp: bool,
 
     /// Run transport in-process instead of through the background daemon.
-    #[arg(long, env = "PLEB_NO_DAEMON", value_parser = parse_flag_argument)]
+    #[arg(
+        long,
+        env = "PLEB_NO_DAEMON",
+        value_parser = parse_flag_argument,
+        hide_short_help = true,
+        long_help = "Run transport in-process instead of through the background daemon"
+    )]
     pub no_daemon: bool,
 
     /// Idle timeout in seconds of the auto-started background daemon.
-    #[arg(long, env = "PLEB_DAEMON_IDLE_SECONDS", default_value_t)]
+    #[arg(
+        long,
+        env = "PLEB_DAEMON_IDLE_SECONDS",
+        default_value_t,
+        hide_short_help = true,
+        long_help = "Idle timeout in seconds of the auto-started background daemon"
+    )]
     pub daemon_idle_timeout: Seconds<300>,
 }
 
@@ -452,10 +528,20 @@ pub enum Command {
 pub struct StorageStateArguments {
     /// Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin;
     /// requires `--cookie-domain`.
-    #[arg(long, value_name = "PATH|-")]
+    #[arg(
+        long,
+        value_name = "PATH|-",
+        help = "Playwright storageState (0600)",
+        long_help = "Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`"
+    )]
     pub storage_state: Option<PathBuf>,
     /// Bare DNS hostname that pins cookie eligibility for `--storage-state`.
-    #[arg(long, value_name = "HOST")]
+    #[arg(
+        long,
+        value_name = "HOST",
+        help = "Cookie host for --storage-state",
+        long_help = "Bare DNS hostname that pins cookie eligibility for `--storage-state`"
+    )]
     pub cookie_domain: Option<String>,
 }
 
@@ -464,40 +550,83 @@ pub struct StorageStateArguments {
 pub struct FetchCommandLine {
     /// HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an
     /// optional expected origin.
+    #[arg(
+        help = "HTTP(S) URLs, or `-` for stdin",
+        long_help = "HTTP(S) URLs, or `-` to read newline-separated URLs from stdin; with `--no-navigate`, an optional expected origin"
+    )]
     pub urls: Vec<String>,
     /// Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Parent URL for Referer",
+        long_help = "Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers"
+    )]
     pub referer: Option<String>,
     /// Write the raw response bytes, without extraction, to stdout or `--output`.
-    #[arg(long, conflicts_with_all = [
-        "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
-        "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
-    ])]
+    #[arg(
+        long,
+        help = "Write raw bytes",
+        long_help = "Write the raw response bytes, without extraction, to stdout or `--output`",
+        conflicts_with_all = [
+            "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        ]
+    )]
     pub raw: bool,
     /// Stage one fetched asset into `<state_dir>/artifacts/` and print its local path.
-    #[arg(long, conflicts_with_all = [
-        "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
-        "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
-    ])]
+    #[arg(
+        long,
+        help = "Stage asset into artifacts/",
+        long_help = "Stage one fetched asset into `<state_dir>/artifacts/` and print its local path",
+        conflicts_with_all = [
+            "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
+        ]
+    )]
     pub stage: bool,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
-    #[arg(long, value_name = "N")]
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Feed entry cap (default 50)",
+        long_help = "Maximum feed entries (default 50). Byte limits keep whole entries"
+    )]
     pub max_entries: Option<Bounded<1, 10000>>,
     /// Write output to this file instead of stdout, only after success.
-    #[arg(short = 'o', long, conflicts_with = "metadata_only")]
+    #[arg(
+        short = 'o',
+        long,
+        conflicts_with = "metadata_only",
+        help = "Write to file",
+        long_help = "Write output to this file instead of stdout, only after success"
+    )]
     pub output: Option<PathBuf>,
     /// Concurrent requests in batch mode.
-    #[arg(long, default_value_t)]
+    #[arg(
+        long,
+        default_value_t,
+        help = "Batch concurrency",
+        long_help = "Concurrent requests in batch mode"
+    )]
     pub concurrency: BatchConcurrency,
     /// Stream one JSON object per completed URL in batch mode.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Stream batch JSONL",
+        long_help = "Stream one JSON object per completed URL in batch mode"
+    )]
     pub jsonl: bool,
     #[command(flatten)]
     #[schemars(flatten)]
     pub storage: StorageStateArguments,
     /// Private (`0700`) directory that receives staged files of an authenticated `--stage`,
     /// `--stage-resources` or `--resources diagrams|all`.
-    #[arg(long, value_name = "DIR")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Private dir (0700) for auth staging",
+        long_help = "Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`"
+    )]
     pub output_dir: Option<PathBuf>,
 }
 
@@ -717,4 +846,24 @@ fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
     assert!(help(&["pleb", "mcp", "--help"]).contains("pleb_evidence"));
     assert!(help(&["pleb", "evidence", "read", "--help"])
         .contains("cite:<collection>/<id>#<locator>[@start..end]"));
+
+    let fetch_short = help(&["pleb", "fetch", "-h"]);
+    let search_short = help(&["pleb", "search", "-h"]);
+    let search_long = help(&["pleb", "search", "--help"]);
+    assert!(
+        fetch_short.len() < fetch.len() && fetch_short.len() <= 3_200,
+        "expected compact `pleb fetch -h` (<= 3200 B), got {} B:\n{fetch_short}",
+        fetch_short.len()
+    );
+    assert!(
+        search_short.len() < search_long.len() && search_short.len() <= 1_400,
+        "expected compact `pleb search -h` (<= 1400 B), got {} B:\n{search_short}",
+        search_short.len()
+    );
+    assert!(
+        fetch_short.contains("--focus")
+            && fetch_short.contains("--proxy")
+            && fetch_short.contains("--cdp-url")
+            && fetch.contains("--daemon-idle-timeout")
+    );
 }
