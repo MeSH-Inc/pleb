@@ -670,14 +670,16 @@ pub(crate) fn feed_cue(
     })
 }
 
-fn printable(c: char, scope: pleb::extract::ExtractionScope) -> bool {
-    !c.is_control()
-        && (scope == pleb::extract::ExtractionScope::Full
-            || !pleb::extract::is_concealed_unicode(c))
+fn strip_scope_concealed(value: &mut String, scope: pleb::extract::ExtractionScope) {
+    if scope != pleb::extract::ExtractionScope::Full {
+        value.retain(|c| !pleb::extract::is_concealed_unicode(c));
+    }
 }
 
-fn terminal_title(value: &str, scope: pleb::extract::ExtractionScope) -> String {
-    value.chars().filter(|&c| printable(c, scope)).collect()
+fn clean_manifest_line(value: &str, scope: pleb::extract::ExtractionScope) -> String {
+    let mut out = pleb::extract::sanitize_terminal_line(value).into_owned();
+    strip_scope_concealed(&mut out, scope);
+    out
 }
 
 pub(crate) fn plain_manifest(
@@ -689,16 +691,18 @@ pub(crate) fn plain_manifest(
     limit: Option<usize>,
 ) -> (String, bool, Option<usize>) {
     if let Some(title) = title {
-        title.retain(|c| printable(c, scope));
+        *title = clean_manifest_line(title, scope);
     }
-    let mut text = format!(
+    let raw_text = format!(
         "Title: {}\nContent-Type: {}\nResources: {}\n\n{}",
         title.as_deref().unwrap_or("(untitled)"),
-        terminal_title(mime.unwrap_or("unknown"), scope),
+        clean_manifest_line(mime.unwrap_or("unknown"), scope),
         resources.len(),
         pleb::extract::format_resource_manifest_markdown(resources)
     );
-    text.retain(|c| c == '\n' || printable(c, scope));
+    let mut text = pleb::extract::sanitize_terminal_text(&raw_text).into_owned();
+    text.retain(|c| c == '\n' || !c.is_control());
+    strip_scope_concealed(&mut text, scope);
     let start = text.ceil_char_boundary(offset.min(text.len()));
     let end = text.floor_char_boundary(
         start

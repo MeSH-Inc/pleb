@@ -29,7 +29,7 @@ This plan partitions work into **two active waves** plus **one deferred follow-u
    - **Opt-in** `--proxy env` / `PLEB_PROXY=env` (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` with CIDR/wildcard/`host:port`) via unified `ProxyPolicy` replacing `RuntimeConfig::proxy: Option<String>` across every guard, executing hop-by-hop on `http1` (bypassing Cronet/daemon when active, refusing CEF when `NO_PROXY` is set).
    - Ephemeral stdin-only `--cookie-header -` reusing `CookieDomainPin` / `PinnedCookieJar` across `fetch` and `crawl` via a unified `JarSource` enum.
 
-3. **Deferred Follow-Up Spec (`docs/41-static-docs-index-discovery.md`, Post-`1.1.0`)**
+3. **Deferred Follow-Up Spec (`docs/42-static-docs-index-discovery.md`, Post-`1.1.0`)**
    - Universal static docs-index search (`Sphinx`, `MkDocs`, `RDoc`, `Node.js all.json`, and rustdoc via `<crate>/all.html`) using seed-HTML generator detection, existing `page-cache/` (`AcceptClass::Raw`) with full custody gates, `#[doc(hidden)]` module boundaries, and CLI-only `MapCommandLine`.
 
 ### Explicit Cuts & Non-Goals
