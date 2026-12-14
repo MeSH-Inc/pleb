@@ -1,0 +1,36 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://papers.example.org/recent","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Recent Systems Papers","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["[pdf]","/pdf/2501.00001","/pdf/2501.00005","source"],"expected_links":["https://papers.example.org/pdf/2501.00001","https://papers.example.org/pdf/2501.00002","https://papers.example.org/pdf/2501.00003","https://papers.example.org/pdf/2501.00004","https://papers.example.org/pdf/2501.00005","https://papers.example.org/src/lib.rs"],"forbidden_substrings":["Copy","Share"],"minimum_output_bytes":200,"maximum_output_bytes":2500,"expected_structure":{"minimum_headings":1,"minimum_links":6}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Recent Systems Papers</title></head>
+<body>
+  <main>
+    <h1>Recent Systems Papers</h1>
+    <p>Curated preprints with full manuscripts and companion artifact repositories.</p>
+    <article>
+      <h2>Deterministic Scheduler Queues</h2>
+      <p>Bounded work-stealing buffers with formal liveness proofs across multi-socket servers.</p>
+      <p><a href="/pdf/2501.00001">[pdf]</a> <button type="button">Copy</button> <a href="#share">Share</a></p>
+    </article>
+    <article>
+      <h2>Incremental HTML Tokenization</h2>
+      <p>Zero-allocation streaming state machines for bounded-memory document ingestion pipelines.</p>
+      <p><a href="/pdf/2501.00002">[pdf]</a> <button type="button">Copy</button> <a href="#share">Share</a></p>
+    </article>
+    <article>
+      <h2>Isolated Socket Protocols</h2>
+      <p>Peer-credential validation and framing invariants for local Unix domain daemons.</p>
+      <p><a href="/pdf/2501.00003">[pdf]</a> <button type="button">Copy</button> <a href="#share">Share</a></p>
+    </article>
+    <article>
+      <h2>Immutable Snapshot Digests</h2>
+      <p>Content-addressed citation offsets resilient to whitespace normalization and re-encoding.</p>
+      <p><a href="/pdf/2501.00004">[pdf]</a> <button type="button">Copy</button> <a href="#share">Share</a></p>
+    </article>
+    <article>
+      <h2>Verified Cache Custody Gates</h2>
+      <p>Fail-closed storage partitioning for public responses versus credentialed origin fetches.</p>
+      <p><a href="/pdf/2501.00005">[pdf]</a> <a href="/src/lib.rs">source</a> <a href="#share">Share</a></p>
+    </article>
+  </main>
+</body>
+</html>

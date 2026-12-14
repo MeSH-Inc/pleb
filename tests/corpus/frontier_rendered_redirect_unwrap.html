@@ -1,0 +1,14 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://results.example.org/page","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Curated References","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["https://docs.rs/serde/latest/serde/","tracker.example.org/out?url=http","tracker.example.org/out?url=https"],"expected_links":["https://docs.rs/serde/latest/serde/"],"expected_images":["https://tracker.example.org/out?url=https%3A%2F%2Fcdn.example.org%2Fdiagram.png"],"forbidden_substrings":["duckduckgo.com/l/","http://127.0.0.1/admin","javascript:alert"],"minimum_output_bytes":120,"maximum_output_bytes":1800,"expected_structure":{"minimum_headings":1,"minimum_links":3}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Curated References</title></head>
+<body>
+  <main>
+    <h1>Curated References</h1>
+    <p>Primary documentation for Rust serialization is available at <a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Fserde%2Flatest%2Fserde%2F&rut=abc">Serde Docs</a> for schema and derive macro guidance.</p>
+    <p>An adversarial loopback target must remain wrapped: <a href="https://tracker.example.org/out?url=http%3A%2F%2F127.0.0.1%2Fadmin">Private Trap</a>.</p>
+    <p>A non-navigable script scheme must never unwrap: <a href="https://tracker.example.org/redirect?target=javascript%3Aalert(1)">Js Trap</a>.</p>
+    <p>Embedded image sources must keep their original URL without redirect unwrapping: <img src="https://tracker.example.org/out?url=https%3A%2F%2Fcdn.example.org%2Fdiagram.png" alt="Diagram"></p>
+  </main>
+</body>
+</html>

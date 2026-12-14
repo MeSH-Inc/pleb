@@ -1,0 +1,20 @@
+<!-- pleb-fixture: {"tier":"frontier","url":"https://meta.discourse.example/t/topic-slug/12345","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","expected_title":"Deterministic Worker Pools - Discussions","expected_markdown_alternate":"https://meta.discourse.example/raw/12345","variants":[{"name":"clean_md","format":"markdown","scope":"clean","expected_substrings":["Deterministic Worker Pools","Isolating long-running render jobs from the main control loop prevents head-of-line stalls.","Confirmed that bounded queues keep p99 latency predictable under burst load."],"minimum_output_bytes":100,"maximum_output_bytes":1500,"expected_structure":{"minimum_headings":1}}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="generator" content="Discourse 3.4.0 - https://github.com/discourse/discourse">
+  <title>Deterministic Worker Pools - Discussions</title>
+</head>
+<body>
+  <main>
+    <h1>Deterministic Worker Pools</h1>
+    <article class="topic-post">
+      <p>Isolating long-running render jobs from the main control loop prevents head-of-line stalls. We switched each worker process to a bounded request channel with explicit startup readiness handshakes.</p>
+    </article>
+    <article class="topic-post">
+      <p>Confirmed that bounded queues keep p99 latency predictable under burst load. Raw topic exports also preserve exact code fences without client-side hydration overhead.</p>
+    </article>
+  </main>
+</body>
+</html>

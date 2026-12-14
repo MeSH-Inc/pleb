@@ -73,8 +73,8 @@ fn plain_command(state: &Path) -> Command {
         .arg(state)
         .env("PLEB_HOME", state)
         .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_PROXY");
+        .env("PLEB_NO_KEYCHAIN", "1");
+    common::scrub_proxy_env(&mut command);
     command
 }
 

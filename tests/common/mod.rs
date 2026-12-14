@@ -8,6 +8,33 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+pub const AMBIENT_PROXY_ENV_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+pub fn scrub_proxy_env(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env_remove("PLEB_PROXY");
+    for var in AMBIENT_PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    command
+}
+
+pub fn scrub_proxy_env_tokio(
+    command: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    command.env_remove("PLEB_PROXY");
+    for var in AMBIENT_PROXY_ENV_VARS {
+        command.env_remove(var);
+    }
+    command
+}
+
 pub struct TempStateDir(PathBuf);
 
 impl TempStateDir {

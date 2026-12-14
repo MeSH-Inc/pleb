@@ -5176,8 +5176,9 @@ async fn authenticated_focus_miss_keeps_query_out_of_stderr_and_json() {
             .env("PLEB_HOME", state.path())
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_PROXY")
-            .env_remove("PLEB_CDP_URL")
+            .env_remove("PLEB_CDP_URL");
+        common::scrub_proxy_env_tokio(&mut command);
+        command
             .args([
                 "fetch",
                 "--no-daemon",

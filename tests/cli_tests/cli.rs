@@ -548,7 +548,9 @@ fn wave14_batch_stdin_command(state: &TempStateDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pleb"));
     command
         .env("PLEB_NO_HOME_CEF", "1")
-        .env("PLEB_NO_KEYCHAIN", "1")
+        .env("PLEB_NO_KEYCHAIN", "1");
+    crate::common::scrub_proxy_env_tokio(&mut command);
+    command
         .args(["--state-dir"])
         .arg(state)
         .args([
@@ -3580,8 +3582,9 @@ async fn network_options_follow_network_subcommands_and_keep_environment_variabl
         command
             .env("PLEB_NO_HOME_CEF", "1")
             .env("PLEB_NO_KEYCHAIN", "1")
-            .env_remove("PLEB_CDP_URL")
-            .env_remove("PLEB_PROXY")
+            .env_remove("PLEB_CDP_URL");
+        crate::common::scrub_proxy_env_tokio(&mut command);
+        command
             .arg("--state-dir")
             .arg(state_dir.path())
             .args(arguments);

@@ -14,7 +14,7 @@ fn pleb(home: impl AsRef<std::path::Path>) -> std::process::Command {
         .env("PLEB_HOME", home.as_ref())
         .env("PLEB_NO_HOME_CEF", "1")
         .env("PLEB_NO_KEYCHAIN", "1")
-        .env_remove("PLEB_CDP_URL")
-        .env_remove("PLEB_PROXY");
+        .env_remove("PLEB_CDP_URL");
+    common::scrub_proxy_env(&mut command);
     command
 }
