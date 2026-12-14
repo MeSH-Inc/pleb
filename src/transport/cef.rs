@@ -238,6 +238,12 @@ impl Drop for KillOnDrop {
 /// secrets are never exposed on process argv (`ps` / `/proc/<pid>/cmdline`).
 pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if !trimmed.contains("://") {
+        return Err(anyhow::Error::new(CefProtocolError(
+            "invalid proxy URL: missing scheme (expected http://, https://, or socks5://)"
+                .to_string(),
+        )));
+    }
     let parsed = url::Url::parse(trimmed).map_err(|_| {
         anyhow::Error::new(CefProtocolError(
             "CEF renderer received an invalid proxy URL".to_string(),
@@ -245,10 +251,10 @@ pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
     })?;
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => {}
-        other => {
-            return Err(anyhow::Error::new(CefProtocolError(format!(
-                "CEF renderer does not support proxy scheme '{other}'"
-            ))));
+        _ => {
+            return Err(anyhow::Error::new(CefProtocolError(
+                "unsupported proxy scheme (expected http://, https://, or socks5://)".to_string(),
+            )));
         }
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -1270,4 +1276,36 @@ fn linux_multiarch_lib_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cef_proxy_arg;
+
+    #[test]
+    fn validate_cef_proxy_arg_never_leaks_schemeless_credentials_or_bad_scheme() {
+        let err_schemeless = validate_cef_proxy_arg("AKIAxyzTOKEN:@proxy.vendor.com:8001")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_schemeless.contains("AKIAxyzTOKEN"),
+            "schemeless CEF proxy error leaked token: {err_schemeless}"
+        );
+        assert!(
+            err_schemeless.contains("missing scheme"),
+            "unexpected error: {err_schemeless}"
+        );
+
+        let err_scheme = validate_cef_proxy_arg("AKIAxyzTOKEN://proxy.vendor.com:8001")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_scheme.contains("AKIAxyzTOKEN"),
+            "unsupported CEF proxy scheme error leaked token: {err_scheme}"
+        );
+        assert!(
+            err_scheme.contains("unsupported proxy scheme"),
+            "unexpected error: {err_scheme}"
+        );
+    }
 }

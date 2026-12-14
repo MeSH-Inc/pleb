@@ -185,16 +185,44 @@ impl ProxyPolicy {
                             .to_string(),
                     );
                 }
-                if http_proxy != https_proxy {
-                    return Err(
+                match (http_proxy.as_deref(), https_proxy.as_deref()) {
+                    (None, None) => Ok(None),
+                    (Some(http), Some(https)) if proxy_urls_equivalent(http, https) => {
+                        Ok(Some(https))
+                    }
+                    _ => Err(
                         "CEF rendering cannot be used with --proxy env when HTTP_PROXY and HTTPS_PROXY differ because CEF only supports a single --proxy-server"
                             .to_string(),
-                    );
+                    ),
                 }
-                Ok(https_proxy.as_deref())
             }
         }
     }
+}
+
+fn proxy_urls_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    let effective_port = |u: &Url| {
+        u.port_or_known_default().or(match u.scheme() {
+            "socks5" | "socks5h" => Some(1080),
+            _ => None,
+        })
+    };
+    let path_is_root = |u: &Url| u.path().is_empty() || u.path() == "/";
+    let paths_match = (path_is_root(&ua) && path_is_root(&ub)) || ua.path() == ub.path();
+    ua.scheme() == ub.scheme()
+        && ua.username() == ub.username()
+        && ua.password() == ub.password()
+        && ua.host() == ub.host()
+        && effective_port(&ua) == effective_port(&ub)
+        && paths_match
+        && ua.query() == ub.query()
+        && ua.fragment() == ub.fragment()
 }
 
 /// Parse a comma-separated `NO_PROXY` list into structured rules.
@@ -580,5 +608,59 @@ mod tests {
 
         let https_only = ProxyPolicy::from_env_vars(None, Some("http://proxy-b.lan:8080"), None);
         assert!(https_only.cef_proxy_url().is_err());
+    }
+
+    #[test]
+    fn cef_proxy_url_normalizes_equivalent_urls_and_rejects_mismatches() {
+        // Equivalent URLs differing only by trailing slash, case, or default port match cleanly.
+        let slash_equiv = ProxyPolicy::from_env_vars(
+            Some("http://proxy.example:8080"),
+            Some("http://proxy.example:8080/"),
+            None,
+        );
+        assert_eq!(
+            slash_equiv.cef_proxy_url(),
+            Ok(Some("http://proxy.example:8080/"))
+        );
+
+        let default_port_equiv = ProxyPolicy::from_env_vars(
+            Some("HTTP://PROXY.EXAMPLE:80"),
+            Some("http://proxy.example/"),
+            None,
+        );
+        assert_eq!(
+            default_port_equiv.cef_proxy_url(),
+            Ok(Some("http://proxy.example/"))
+        );
+
+        let socks_equiv = ProxyPolicy::from_env_vars(
+            Some("socks5://proxy.example"),
+            Some("socks5://proxy.example:1080/"),
+            None,
+        );
+        assert_eq!(
+            socks_equiv.cef_proxy_url(),
+            Ok(Some("socks5://proxy.example:1080/"))
+        );
+
+        // Distinct ports, schemes, or credentials still fail closed.
+        for (http, https) in [
+            ("http://proxy.example:8080", "http://proxy.example:8443"),
+            ("http://proxy.example:8080", "https://proxy.example:8080"),
+            (
+                "http://u1:p1@proxy.example:8080",
+                "http://u2:p1@proxy.example:8080",
+            ),
+            (
+                "http://u1:p1@proxy.example:8080",
+                "http://u1:p2@proxy.example:8080",
+            ),
+        ] {
+            let mismatch = ProxyPolicy::from_env_vars(Some(http), Some(https), None);
+            assert!(
+                mismatch.cef_proxy_url().is_err(),
+                "expected mismatch error for http={http:?} https={https:?}"
+            );
+        }
     }
 }

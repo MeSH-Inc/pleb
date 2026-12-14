@@ -529,6 +529,7 @@ async fn raw_source_output(
         representation.content_type,
         representation.strategy,
         ContentOutcome::Complete,
+        true,
         representation.acquired_sha256,
         false,
         representation.cached,
@@ -1021,15 +1022,29 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     );
     if trimmed.is_empty()
         || !extract::feed::is_feed_document(mime.as_deref(), &body_text)
-        || (is_xml_feed && !trimmed.starts_with('<'))
+        || (is_xml_feed && (!trimmed.starts_with('<') || !has_closing_xml_feed_tag(&body_text)))
     {
+        return Ok(None);
+    }
+
+    let feed_final_url =
+        url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
+    let probe_opts = extract::ExtractOptions {
+        format: extract::OutputFormat::Text,
+        scope: extract::ExtractionScope::Clean,
+        max_entries: Some(1),
+        ..Default::default()
+    };
+    let parsed_feed =
+        extract::feed::extract_feed(&body_text, &feed_final_url, mime.as_deref(), &probe_opts)
+            .ok()
+            .is_some_and(|doc| doc.feed_ends.is_some());
+    if !parsed_feed {
         return Ok(None);
     }
 
     let digest =
         verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
-    let feed_final_url =
-        url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
     ctx.site_cache.record(
         &SiteCache::key(effective_url),
         ctx.primary_transport_name(),
@@ -1057,6 +1072,34 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         mirror_metadata: None,
         navigational_links: Vec::new(),
     }))
+}
+
+fn has_closing_xml_feed_tag(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    for needle in [
+        b"</feed".as_slice(),
+        b"</rss".as_slice(),
+        b"</rdf:rdf".as_slice(),
+    ] {
+        let mut start = 0;
+        while start + needle.len() < bytes.len() {
+            let Some(rel) = bytes[start..]
+                .windows(needle.len())
+                .position(|w| w.eq_ignore_ascii_case(needle))
+            else {
+                break;
+            };
+            let mut idx = start + rel + needle.len();
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'>' {
+                return true;
+            }
+            start += rel + 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1134,6 +1177,20 @@ mod tests {
                         "/forbidden.rss" => "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied".to_string(),
                         "/ratelimit.rss" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".to_string(),
                         "/challenge.rss" => "HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html>cf</html>".to_string(),
+                        "/error-xml.rss" => {
+                            let body = "<error>Unavailable</error>";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/broken-xml.rss" => {
+                            let body = "<feed><entry><title>broken";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
                         "/html.rss" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 30\r\nConnection: close\r\n\r\n<html><body>oops</body></html>".to_string(),
                         "/missing.rss" => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
@@ -1225,8 +1282,13 @@ mod tests {
         .expect("challenge must be terminal");
         assert!(matches!(err_chal, FetchError::Challenge { .. }));
 
-        // 5. HTML 200 and 404 gracefully return Ok(None).
-        for path in ["/html.rss", "/missing.rss"] {
+        // 5. HTML 200, 404, and invalid HTTP 200 XML payloads gracefully return Ok(None) for HTML fallback.
+        for path in [
+            "/html.rss",
+            "/missing.rss",
+            "/error-xml.rss",
+            "/broken-xml.rss",
+        ] {
             let res = try_fetch_feed_rewrite(
                 &ctx,
                 &effective,

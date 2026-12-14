@@ -836,6 +836,21 @@ impl TransportClient {
         }
     }
 
+    pub(crate) fn has_session_cookies_for(&self, url: &url::Url) -> bool {
+        match &self.backend {
+            TransportBackend::Http1 {
+                cookie_jar: Some(jar),
+                ..
+            } => {
+                let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .cookie_header_for(url, SessionCookieJar::now_unix_secs())
+                    .is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub async fn get(&self, url: &str) -> Result<HttpResponse> {
         self.get_with_options(
             url,
@@ -1723,6 +1738,7 @@ async fn execute_http1_hops(
                 }
             }
         }
+        let hop_headers_had_cookie = hop_headers.contains_key(http1::header::COOKIE);
         let mut resp = execute_http1_get(
             no_redirect_client,
             &current_url,
@@ -1796,10 +1812,21 @@ async fn execute_http1_hops(
                 format!("blocked unsafe redirect to {target}"),
             )));
         }
+        let jar_has_cookie_for = |target_url: &url::Url| {
+            cookie_jar.is_some_and(|jar| {
+                let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .cookie_header_for(target_url, SessionCookieJar::now_unix_secs())
+                    .is_some()
+            })
+        };
         let has_auth_or_public = opts.public_only
             || opts.web_bot_auth.is_some()
             || headers.contains_key(http1::header::AUTHORIZATION)
-            || headers.contains_key(http1::header::COOKIE);
+            || headers.contains_key(http1::header::COOKIE)
+            || hop_headers_had_cookie
+            || current_parsed.as_ref().is_some_and(jar_has_cookie_for)
+            || jar_has_cookie_for(&target);
         if has_auth_or_public {
             let prev_proxied = current_parsed
                 .as_ref()
@@ -2592,6 +2619,165 @@ mod tests {
         assert_eq!(
             transport_error_kind(&d2p),
             Some(TransportErrorKind::RedirectBlocked)
+        );
+
+        proxy_srv.abort();
+        direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_http1_hops_blocks_session_cookie_crossing_proxy_direct_boundary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let direct_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let hits = Arc::clone(&direct_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = match path {
+                        "/seed" => {
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=direct_jar; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        }
+                        "/to-proxied" => {
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:65432/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        _ => {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect"
+                        }
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = Arc::clone(&proxy_hits_srv);
+                let direct_port = direct_addr.port();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.contains("/to-https") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nSet-Cookie: sid=abc; Path=/\r\nLocation: https://127.0.0.1:{direct_port}/secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if first.contains("/to-noproxy-port") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nSet-Cookie: sid=abc; Path=/\r\nLocation: http://127.0.0.1:{direct_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if first.contains("/to-noproxy-suffix") {
+                        "HTTP/1.1 302 Found\r\nSet-Cookie: sid=abc; Domain=example.test; Path=/\r\nLocation: http://direct.internal.example.test/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. HTTP_PROXY set, HTTPS_PROXY unset: proxied HTTP Set-Cookie -> direct HTTPS must fail closed.
+        let http_only_policy =
+            ProxyPolicy::from_env_vars(Some(&format!("http://{proxy_addr}")), None, None);
+        let client_https =
+            TransportClient::new_http1_with_policy(http_only_policy, Duration::from_secs(5))
+                .unwrap();
+        let err_https = client_https
+            .get(&format!("http://127.0.0.1:{}/to-https", direct_addr.port()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err_https),
+            Some(TransportErrorKind::RedirectBlocked),
+            "proxied HTTP Set-Cookie -> direct HTTPS must fail closed: {err_https:?}"
+        );
+        assert_eq!(
+            direct_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "second hop must never contact direct target"
+        );
+        assert!(client_https.has_session_cookies_for(
+            &url::Url::parse(&format!("https://127.0.0.1:{}/secure", direct_addr.port())).unwrap()
+        ));
+
+        // 2. NO_PROXY port and domain-suffix transitions with Set-Cookie must fail closed with zero second-hop requests.
+        let noproxy_policy = ProxyPolicy::from_env_vars(
+            Some(&format!("http://{proxy_addr}")),
+            None,
+            Some(&format!(
+                "127.0.0.1:{}, .internal.example.test",
+                direct_addr.port()
+            )),
+        );
+        let client_noproxy =
+            TransportClient::new_http1_with_policy(noproxy_policy, Duration::from_secs(5)).unwrap();
+
+        let err_port = client_noproxy
+            .get("http://127.0.0.1:65432/to-noproxy-port")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err_port),
+            Some(TransportErrorKind::RedirectBlocked),
+            "proxied Set-Cookie -> NO_PROXY port must fail closed: {err_port:?}"
+        );
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let err_suffix = client_noproxy
+            .get("http://edge.example.test/to-noproxy-suffix")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err_suffix),
+            Some(TransportErrorKind::RedirectBlocked),
+            "proxied Set-Cookie -> NO_PROXY suffix must fail closed: {err_suffix:?}"
+        );
+        assert_eq!(direct_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Direct hop sending a previously stored jar cookie -> proxied redirect must fail closed without touching proxy.
+        let seed_ok = client_noproxy
+            .get(&format!("http://{direct_addr}/seed"))
+            .await
+            .unwrap();
+        assert_eq!(seed_ok.status, 200);
+        let proxy_hits_before = proxy_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let err_d2p = client_noproxy
+            .get(&format!("http://{direct_addr}/to-proxied"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err_d2p),
+            Some(TransportErrorKind::RedirectBlocked),
+            "direct jar cookie -> proxied redirect must fail closed: {err_d2p:?}"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            proxy_hits_before,
+            "second hop must never contact proxy after direct->proxy cookie refusal"
         );
 
         proxy_srv.abort();

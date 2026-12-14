@@ -660,6 +660,13 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 }
             }
 
+            if render == RenderMode::Cdp && config.proxy.is_active() {
+                return Err(CliError::from_fetch(FetchError::CdpUnavailable(
+                    "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
+                        .to_string(),
+                )));
+            }
+
             let stream_stdin = is_stdin && jsonl && !is_authenticated;
             let target_urls = if is_stdin && !stream_stdin {
                 if is_authenticated {
@@ -1885,5 +1892,78 @@ mod tests {
         let mut nul_jwk = b"{\"kty\":\"OKP\"\x00}".to_vec();
         assert!(validate_secret_input(CredentialProvider::WebBotAuthJwk, &mut nul_jwk).is_err());
         assert!(nul_jwk.iter().all(|&b| b == 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_with_proxy_fails_before_touching_output_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(9100);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+
+        let root = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let state_dir = root.join("state");
+        let existing_out = root.join("existing_out");
+        let missing_out = root.join("missing_out");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&existing_out).unwrap();
+        std::fs::set_permissions(&existing_out, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let storage_path = root.join("storage.json");
+        std::fs::write(
+            &storage_path,
+            br#"{"cookies":[{"name":"sid","value":"abc","domain":"example.com","path":"/","expires":-1,"httpOnly":true,"secure":true,"sameSite":"Lax"}]}"#,
+        )
+        .unwrap();
+
+        for out_dir in [&existing_out, &missing_out] {
+            let cli = Cli::try_parse_from([
+                "pleb",
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "fetch",
+                "--no-daemon",
+                "--render",
+                "cdp",
+                "--cdp-url",
+                "ws://127.0.0.1:9222/devtools/browser/test",
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--storage-state",
+                storage_path.to_str().unwrap(),
+                "--cookie-domain",
+                "example.com",
+                "--output-dir",
+                out_dir.to_str().unwrap(),
+                "https://example.com/private",
+            ])
+            .unwrap();
+            let err = run(cli).await.unwrap_err();
+            assert_eq!(err.exit_code, 8);
+            assert_eq!(err.kind, "cdp_unavailable");
+            assert!(err.message.contains("cannot be used with --proxy"));
+        }
+
+        let existing_mode = std::fs::metadata(&existing_out)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            existing_mode, 0o755,
+            "existing --output-dir permissions must remain untouched on CDP+proxy refusal"
+        );
+        assert!(
+            !missing_out.exists(),
+            "missing --output-dir must not be created on CDP+proxy refusal"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

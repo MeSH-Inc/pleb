@@ -340,7 +340,7 @@ pub async fn extract_offline_bytes(
     }
     let acquired_sha256 = sha256_hex(raw_bytes);
 
-    let (document, content_outcome) = if !declared_html
+    let (mut document, content_outcome) = if !declared_html
         && !sniffed_html
         && extract::is_verified_pdf_payload(Some(&content_type), parsed_url.path(), raw_bytes)
     {
@@ -372,15 +372,33 @@ pub async fn extract_offline_bytes(
             extract_opts,
         )
         .map_err(OfflineExtractError::Extract)?;
+        let content_outcome = if extract::is_html_content_type(Some(&content_type)) {
+            let decoded = extract::decode_text_bytes_cow(raw_bytes, Some(&content_type));
+            if matches!(
+                crate::policy::classify_response_with_parsed(200, true, &decoded, &mut None),
+                crate::policy::ResponseClassification::JavaScriptShell { .. }
+            ) {
+                ContentOutcome::IncompleteShell
+            } else {
+                ContentOutcome::Complete
+            }
+        } else {
+            ContentOutcome::Complete
+        };
         (
             draft.finalize(
                 extract_opts,
                 include_resource_manifest,
                 include_tool_manifest,
             ),
-            ContentOutcome::Complete,
+            content_outcome,
         )
     };
+
+    document.finalize_find_provenance(
+        acquired_sha256.clone(),
+        content_outcome == ContentOutcome::Complete,
+    );
 
     Ok(OfflineExtractResult {
         document,
@@ -484,6 +502,7 @@ impl FetchOutput {
         content_type: Option<String>,
         strategy: String,
         content_outcome: ContentOutcome,
+        source_complete: bool,
         acquired_sha256: String,
         escalated: bool,
         cached: bool,
@@ -492,7 +511,7 @@ impl FetchOutput {
     ) -> Self {
         document.finalize_find_provenance(
             acquired_sha256.clone(),
-            content_outcome == ContentOutcome::Complete,
+            content_outcome == ContentOutcome::Complete && source_complete,
         );
         Self {
             url: url.to_string(),
@@ -758,6 +777,7 @@ impl AcquiredRepresentation {
     fn into_output(
         self,
         outcome: ContentOutcome,
+        source_complete: bool,
         escalated: bool,
         start: Instant,
         document: extract::ExtractedDocument,
@@ -770,6 +790,7 @@ impl AcquiredRepresentation {
             self.content_type,
             self.strategy,
             outcome,
+            source_complete,
             self.acquired_sha256,
             escalated,
             self.cached,
@@ -1638,6 +1659,7 @@ async fn extract_and_finalize_page_with_links(
         return Ok(FetchedNavigationDocument {
             output: representation.into_output(
                 page.content_outcome,
+                true,
                 page.escalated,
                 start,
                 pdf_res.document,
@@ -1751,6 +1773,7 @@ async fn extract_and_finalize_page_with_links(
         extracted.published_date = extracted.published_date.take().or(meta.published_date);
     }
 
+    let reveal_capped = page.capture_meta.reveal_capped;
     if is_axtree {
         extracted.content = page.axtree_text.take().ok_or_else(|| {
             FetchError::CdpUnavailable("CDP render did not capture accessibility tree".to_string())
@@ -1760,10 +1783,13 @@ async fn extract_and_finalize_page_with_links(
         extract::merge_revealed_panels(
             extracted,
             &page.capture_meta.revealed_panels,
-            page.capture_meta.reveal_capped,
+            reveal_capped,
             extract_url,
             &options.extract,
         );
+    }
+    if reveal_capped {
+        extracted.truncated = true;
     }
 
     // Spec §4.2: disable passive XHR dataset indexing by default when
@@ -1837,7 +1863,13 @@ async fn extract_and_finalize_page_with_links(
 
     extracted.warning = warning;
     Ok(FetchedNavigationDocument {
-        output: representation.into_output(page.content_outcome, page.escalated, start, extracted),
+        output: representation.into_output(
+            page.content_outcome,
+            !reveal_capped,
+            page.escalated,
+            start,
+            extracted,
+        ),
         discovered_links_with_titles,
     })
 }
@@ -2993,6 +3025,212 @@ mod tests {
             assert!(ctx.cdp_renderer().is_none());
         }
 
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn extract_offline_bytes_classifies_js_shell_and_finalizes_find_provenance() {
+        let url = url::Url::parse("https://spa.example.com/app").unwrap();
+        let find_opts = ExtractOptions {
+            find: Some("missing_phrase".to_string()),
+            ..Default::default()
+        };
+
+        let shell_html = b"<!doctype html><html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+        let shell = extract_offline_bytes(
+            shell_html,
+            &url,
+            "text/html; charset=utf-8".to_string(),
+            &find_opts,
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline extract should succeed for JS shell HTML");
+        assert_eq!(shell.content_outcome, ContentOutcome::IncompleteShell);
+        let shell_find = shell
+            .document
+            .find_result
+            .as_ref()
+            .expect("find_result expected");
+        assert_eq!(
+            shell_find.digest.as_deref(),
+            Some(shell.acquired_sha256.as_str())
+        );
+        assert!(!shell_find.complete);
+        assert!(!shell_find.certified_absent);
+        assert_eq!(shell_find.total_matches, 0);
+        assert!(
+            shell
+                .document
+                .content
+                .contains("document incomplete; absence not certified"),
+            "unexpected absence text: {}",
+            shell.document.content
+        );
+
+        let complete_html = b"<!doctype html><html><body><main><h1>Docs</h1><p>Complete server-rendered documentation body.</p></main></body></html>";
+        let complete = extract_offline_bytes(
+            complete_html,
+            &url,
+            "text/html; charset=utf-8".to_string(),
+            &find_opts,
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline extract should succeed for complete HTML");
+        assert_eq!(complete.content_outcome, ContentOutcome::Complete);
+        let complete_find = complete
+            .document
+            .find_result
+            .as_ref()
+            .expect("find_result expected");
+        assert_eq!(
+            complete_find.digest.as_deref(),
+            Some(complete.acquired_sha256.as_str())
+        );
+        assert!(complete_find.complete);
+        assert!(complete_find.certified_absent);
+        assert_eq!(complete_find.total_matches, 0);
+    }
+
+    #[test]
+    fn reveal_capped_prevents_certified_absence_in_fetch_output() {
+        let url = url::Url::parse("https://docs.example.com/tabs").unwrap();
+        let html =
+            b"<!doctype html><html><body><main><p>Visible panel text.</p></main></body></html>";
+        let find_opts = ExtractOptions {
+            find: Some("hidden_tab_token".to_string()),
+            ..Default::default()
+        };
+        let mut draft = extract::extract_document_bytes_draft(
+            html,
+            &url,
+            Some("text/html; charset=utf-8"),
+            &find_opts,
+        )
+        .unwrap();
+        // Simulate reveal_capped=true propagation before finalizing.
+        draft.document.truncated = true;
+        let doc = draft.finish(&find_opts, false, false, false);
+        let out = FetchOutput::from_document(
+            url.as_str(),
+            url.to_string(),
+            None,
+            200,
+            Some("text/html; charset=utf-8".to_string()),
+            "cdp".to_string(),
+            ContentOutcome::Complete,
+            false,
+            sha256_hex(html),
+            false,
+            false,
+            Instant::now(),
+            doc,
+        );
+        let find = out.find_result.as_ref().expect("find_result expected");
+        assert!(!find.complete);
+        assert!(!find.certified_absent);
+        assert!(
+            out.content
+                .contains("document incomplete; absence not certified"),
+            "clipped reveal must not certify absence: {}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_and_extract_resources_manifest_with_find_have_identical_results() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8500);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let html = r#"<!doctype html><html><head><title>Parity</title></head><body><main><h1>Architecture</h1><p>Core prose without manifest headers.</p><figure><img src="/arch-diagram.svg" alt="Architecture Diagram" width="800" height="600"></figure></main></body></html>"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html_bytes = html.as_bytes().to_vec();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = html_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let target_url = format!("http://{addr}/parity");
+        let parsed = url::Url::parse(&target_url).unwrap();
+        let extract_opts = ExtractOptions {
+            find: Some("Linked Resources".to_string()),
+            ..Default::default()
+        };
+
+        let offline = extract_offline_bytes(
+            html.as_bytes(),
+            &parsed,
+            "text/html; charset=utf-8".to_string(),
+            &extract_opts,
+            true,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline extract should succeed");
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let fetched = fetch_document(
+            &ctx,
+            &target_url,
+            &FetchOptions {
+                resources: ResourcePolicy::Manifest,
+                extract: extract_opts,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fetch should succeed");
+
+        assert_eq!(offline.document.find_result, fetched.find_result);
+        assert_eq!(offline.document.content, fetched.content);
+        let find = fetched.find_result.as_ref().expect("find_result expected");
+        assert_eq!(find.total_matches, 0);
+        assert!(find.certified_absent);
+        assert!(
+            !fetched.resources.is_empty(),
+            "resource descriptors should still be preserved in metadata"
+        );
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

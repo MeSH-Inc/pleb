@@ -424,6 +424,65 @@ fn is_login_wall(
                 .is_some_and(title_is_login))
 }
 
+fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn title_is_instructional(normalized: &str, segments: &[&str]) -> bool {
+    const INSTRUCTIONAL_PHRASES: &[&str] = &[
+        "tutorial",
+        "tutorials",
+        "guide",
+        "guides",
+        "examples",
+        "how to",
+        "documentation",
+        "reference",
+        "demo",
+        "demos",
+        "building a",
+        "creating a",
+        "designing",
+        "walkthrough",
+        "code example",
+        "form example",
+        "live example",
+        "sample",
+        "samples",
+    ];
+    if INSTRUCTIONAL_PHRASES
+        .iter()
+        .any(|phrase| contains_word_or_phrase(normalized, phrase))
+    {
+        return true;
+    }
+    segments
+        .iter()
+        .any(|seg| matches!(seg.trim(), "docs" | "example"))
+}
+
+fn login_segment_is_instructional(seg: &str, after_prefix: Option<&str>) -> bool {
+    if let Some(rest) = after_prefix {
+        let rest = rest.trim_start();
+        if rest.starts_with("to ") || rest.starts_with("into ") || rest.starts_with("with ") {
+            return false;
+        }
+    }
+    contains_word_or_phrase(seg, "example") || contains_word_or_phrase(seg, "docs")
+}
+
 fn title_is_login(title: &str) -> bool {
     let normalized = title.trim().to_ascii_lowercase();
     if normalized.is_empty() {
@@ -436,9 +495,12 @@ fn title_is_login(title: &str) -> bool {
             .flat_map(|seg| seg.split(sep))
             .collect();
     }
+    if title_is_instructional(&normalized, &segments) {
+        return false;
+    }
     segments.into_iter().any(|raw| {
         let seg = raw.trim();
-        matches!(
+        if matches!(
             seg,
             "login"
                 | "log in"
@@ -454,7 +516,10 @@ fn title_is_login(title: &str) -> bool {
                 | "sign in required"
                 | "single sign-on"
                 | "sso"
-        ) || [
+        ) {
+            return true;
+        }
+        if let Some(rest) = [
             "login ",
             "log in ",
             "log-in ",
@@ -464,12 +529,19 @@ fn title_is_login(title: &str) -> bool {
             "authenticate ",
         ]
         .iter()
-        .any(|prefix| seg.starts_with(prefix))
-            || [
-                " login", " log in", " log-in", " signin", " sign in", " sign-in",
-            ]
-            .iter()
-            .any(|suffix| seg.ends_with(suffix))
+        .find_map(|prefix| seg.strip_prefix(prefix))
+        {
+            return !login_segment_is_instructional(seg, Some(rest));
+        }
+        if [
+            " login", " log in", " log-in", " signin", " sign in", " sign-in",
+        ]
+        .iter()
+        .any(|suffix| seg.ends_with(suffix))
+        {
+            return !login_segment_is_instructional(seg, None);
+        }
+        false
     })
 }
 
@@ -909,5 +981,63 @@ mod tests {
             ),
             ResponseClassification::Ok
         );
+    }
+
+    #[test]
+    fn login_tutorial_page_with_visible_demo_form_stays_ok() {
+        let prose_700 = "Follow this step-by-step walkthrough to build an accessible email and password authentication form with client validation and error states. ".repeat(5);
+        assert!(prose_700.len() >= 650 && prose_700.len() < 1200);
+        let tutorial_html = format!(
+            r#"<!doctype html><html><head><title>Login form tutorial</title></head><body><main><h1>Login form tutorial</h1><p>{prose_700}</p><form method="post"><input type="text" name="user"><input type="password" name="pass"><button type="submit">Log in</button></form></main></body></html>"#
+        );
+        let mut parsed = None;
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://docs.example.com/guides/forms"),
+                Some("https://docs.example.com/guides/forms"),
+                &tutorial_html,
+                &mut parsed,
+            ),
+            ResponseClassification::Ok
+        );
+        assert!(parsed.unwrap().text_metrics().has_visible_login_form);
+
+        for non_wall_title in [
+            "Login form tutorial",
+            "Login Form Example",
+            "Login Examples | CSS Docs",
+            "Sign in Guide - Developer Docs",
+            "How to Build a Login",
+            "Building a Login",
+            "Creating a Sign in",
+            "Designing a Login",
+            "Login Documentation",
+            "Login | Docs",
+            "Login Reference",
+            "Log in Demo",
+        ] {
+            assert!(
+                !title_is_login(non_wall_title),
+                "instructional title should not match login wall: {non_wall_title:?}"
+            );
+        }
+
+        for real_wall_title in [
+            "Sign in — App",
+            "Sign in — Example App",
+            "Log in to Example",
+            "Login | Portal",
+            "Login",
+            "Sign in to Workspace",
+            "Member Login - Portal",
+            "Authentication Required",
+        ] {
+            assert!(
+                title_is_login(real_wall_title),
+                "real login wall title should match: {real_wall_title:?}"
+            );
+        }
     }
 }

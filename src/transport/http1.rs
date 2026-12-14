@@ -411,16 +411,23 @@ impl fmt::Debug for ProxyConfig {
 impl ProxyConfig {
     fn parse(raw: &str) -> Result<Self, Http1Error> {
         let trimmed = raw.trim();
+        if !trimmed.contains("://") {
+            return Err(Http1Error::Builder(
+                "invalid proxy URL: missing scheme (expected http://, https://, or socks5://)"
+                    .to_string(),
+            ));
+        }
         let url = Url::parse(trimmed)
             .map_err(|e| Http1Error::Builder(format!("invalid proxy URL: {e}")))?;
         let scheme = match url.scheme() {
             "http" => ProxyScheme::Http,
             "https" => ProxyScheme::Https,
             "socks5" | "socks5h" => ProxyScheme::Socks5,
-            other => {
-                return Err(Http1Error::Builder(format!(
-                    "unsupported proxy scheme '{other}'"
-                )));
+            _ => {
+                return Err(Http1Error::Builder(
+                    "unsupported proxy scheme (expected http://, https://, or socks5://)"
+                        .to_string(),
+                ));
             }
         };
         let host = url
@@ -2336,6 +2343,33 @@ mod tests {
         assert!(
             dbg.contains("socks5://127.0.0.1:1080"),
             "Debug missing sanitized key: {dbg}"
+        );
+    }
+
+    #[test]
+    fn proxy_config_parse_never_leaks_schemeless_credentials_or_bad_scheme() {
+        let err_schemeless = ProxyConfig::parse("AKIAxyzTOKEN:@proxy.vendor.com:8001")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_schemeless.contains("AKIAxyzTOKEN"),
+            "schemeless proxy error leaked token: {err_schemeless}"
+        );
+        assert!(
+            err_schemeless.contains("missing scheme"),
+            "unexpected error: {err_schemeless}"
+        );
+
+        let err_scheme = ProxyConfig::parse("AKIAxyzTOKEN://proxy.vendor.com:8001")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_scheme.contains("AKIAxyzTOKEN"),
+            "unsupported proxy scheme error leaked token: {err_scheme}"
+        );
+        assert!(
+            err_scheme.contains("unsupported proxy scheme"),
+            "unexpected error: {err_scheme}"
         );
     }
 

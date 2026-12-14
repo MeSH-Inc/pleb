@@ -76,6 +76,10 @@ impl BatchItemSuccess {
             for section in &mut self.sections {
                 section.retain_prefix(end);
             }
+            if let Some(ref mut find) = self.find_result {
+                find.expanded = false;
+                self.next_offset = None;
+            }
             return;
         }
         use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
@@ -104,6 +108,10 @@ impl BatchItemSuccess {
             .saturating_sub(origin.prefix_bytes)
             .min(origin.source_bytes);
         self.next_offset = (progress > 0).then(|| origin.start_offset + progress);
+        if let Some(ref mut find) = self.find_result {
+            find.expanded = false;
+            self.next_offset = None;
+        }
         self.truncated = true;
     }
 }
@@ -553,4 +561,75 @@ fn batch_host_key(ctx: &RuntimeContext, raw_url: &str, apply_rewrites: bool) -> 
         .host_str()
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "__invalid__".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{FindMatch, FindResult, SliceOrigin};
+
+    #[test]
+    fn limit_content_clears_find_expanded_and_next_offset() {
+        let long_excerpt = "Matching paragraph content for expanded --find excerpt. ".repeat(10);
+        let mut item = BatchItemSuccess {
+            url: "https://example.com/doc".to_string(),
+            ok: true,
+            final_url: "https://example.com/doc".to_string(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("text/html; charset=utf-8".to_string()),
+            title: Some("Doc".to_string()),
+            author: None,
+            published_date: None,
+            strategy: "http1".to_string(),
+            content_outcome: ContentOutcome::Complete,
+            acquired_sha256: "0".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            feed_ends: None,
+            slice_origin: SliceOrigin {
+                start_offset: 0,
+                prefix_bytes: 0,
+                source_bytes: long_excerpt.len(),
+            },
+            timing_ms: 1,
+            content_bytes: long_excerpt.len(),
+            warning: None,
+            focus_outcome: None,
+            find_result: Some(FindResult {
+                digest: Some("0".repeat(64)),
+                checked_scope: "clean".to_string(),
+                complete: true,
+                certified_absent: false,
+                total_matches: 1,
+                expanded: true,
+                matches: vec![FindMatch {
+                    section: Some("Overview".to_string()),
+                    snippet: "Matching paragraph content".to_string(),
+                }],
+            }),
+            content: Some(long_excerpt.clone()),
+            resources: Vec::new(),
+            sections: Vec::new(),
+            tools: Vec::new(),
+            ui_gates: Vec::new(),
+        };
+
+        // No cut when within limit preserves expanded=true.
+        item.limit_content(long_excerpt.len() + 10, true);
+        assert!(!item.truncated);
+        assert!(item.find_result.as_ref().unwrap().expanded);
+
+        // Wire cut clears expanded and keeps next_offset=None.
+        item.limit_content(64, true);
+        assert!(item.truncated);
+        assert_eq!(item.next_offset, None);
+        assert!(item.content_bytes <= 64);
+        assert!(
+            !item.find_result.as_ref().unwrap().expanded,
+            "wire cut must clear stale find_result.expanded"
+        );
+    }
 }

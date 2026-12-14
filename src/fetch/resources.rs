@@ -489,7 +489,10 @@ pub(super) async fn enrich_document_resources(
     warning: &mut Option<String>,
     options: &FetchOptions,
 ) -> std::result::Result<Vec<String>, FetchError> {
-    if options.resources == ResourcePolicy::Manifest && !resources.is_empty() {
+    if options.resources == ResourcePolicy::Manifest
+        && options.extract.find.is_none()
+        && !resources.is_empty()
+    {
         let manifest = extract::format_resource_manifest_markdown(resources);
         if !manifest.trim().is_empty() {
             content.push_str("\n\n");

@@ -359,6 +359,8 @@ pub async fn execute_signed_get(
             ..Default::default()
         };
 
+        let hop_had_session_cookies =
+            !opts.stateless_anonymous && client.has_session_cookies_for(&current_url);
         let mut resp = client
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
@@ -377,7 +379,11 @@ pub async fn execute_signed_get(
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
         {
             let next_signed = signer.is_url_eligible(&next_url);
-            if (any_hop_signed || next_signed || opts.public_only)
+            let has_session_cookies = !opts.stateless_anonymous
+                && (hop_had_session_cookies
+                    || client.has_session_cookies_for(&current_url)
+                    || client.has_session_cookies_for(&next_url));
+            if (any_hop_signed || next_signed || opts.public_only || has_session_cookies)
                 && client.is_proxied_for_url(&current_url) != client.is_proxied_for_url(&next_url)
             {
                 return Err(anyhow::Error::new(TransportError::new(
@@ -690,6 +696,94 @@ mod tests {
         .expect("same-side proxied redirect should succeed");
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, b"ok");
+
+        direct_srv.abort();
+        proxy_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_signed_get_blocks_unsigned_hop_session_cookies_crossing_proxy_direct_boundary()
+    {
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = direct_listener.accept().await {
+                let hits = Arc::clone(&direct_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let hits = Arc::clone(&proxy_hits_srv);
+                let direct_port = direct_addr.port();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nSet-Cookie: sid=abc; Path=/\r\nLocation: http://127.0.0.1:{direct_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Plain HTTP hops are never signed by WebBotAuthSigner, so only session-cookie tracking
+        // catches the proxy->direct transition here.
+        let policy = ProxyPolicy::from_env_vars(
+            Some(&format!("http://{proxy_addr}")),
+            None,
+            Some(&format!("127.0.0.1:{}", direct_addr.port())),
+        );
+        let client =
+            TransportClient::new_http1_with_policy(policy, Duration::from_secs(5)).unwrap();
+        let signer = test_signer();
+
+        let err = execute_signed_get(
+            &client,
+            "http://127.0.0.1:65432/unsigned-cookie-hop",
+            Duration::from_secs(5),
+            64 * 1024,
+            &RequestHeaderOptions::default(),
+            Some(&signer),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            transport_error_kind(&err),
+            Some(TransportErrorKind::RedirectBlocked),
+            "unsigned hop with jar cookie crossing proxy->direct must fail closed: {err:?}"
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "second hop must never contact direct target"
+        );
+        assert!(client.has_session_cookies_for(
+            &Url::parse(&format!("http://127.0.0.1:{}/final", direct_addr.port())).unwrap()
+        ));
+        assert!(!client.has_session_cookies_for(&Url::parse("https://other.example/").unwrap()));
 
         direct_srv.abort();
         proxy_srv.abort();

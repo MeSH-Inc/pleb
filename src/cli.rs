@@ -567,8 +567,13 @@ impl StorageStateArguments {
 
     /// Returns true if authenticated credentials will be read from `stdin`.
     pub fn reads_stdin(&self) -> bool {
-        self.storage_state.as_deref() == Some(std::path::Path::new("-"))
-            || self.cookie_header.is_some()
+        self.storage_state
+            .as_deref()
+            .is_some_and(|path| path.as_os_str() == "-")
+            || self
+                .cookie_header
+                .as_deref()
+                .is_some_and(|path| path.as_os_str() == "-")
     }
 
     /// Validate and resolve the unified credential source and pinned cookie domain.
@@ -593,7 +598,7 @@ impl StorageStateArguments {
                 Err("--cookie-header and --cookie-domain must be provided together")
             }
             (Some(path), None, Some(domain)) => {
-                let src = if path == std::path::Path::new("-") {
+                let src = if path.as_os_str() == "-" {
                     JarSource::Stdin
                 } else {
                     JarSource::Path(path.clone())
@@ -601,7 +606,7 @@ impl StorageStateArguments {
                 Ok(Some((src, domain.clone())))
             }
             (None, Some(path), Some(domain)) => {
-                if path != std::path::Path::new("-") {
+                if path.as_os_str() != "-" {
                     return Err("--cookie-header only accepts '-' to read from stdin");
                 }
                 Ok(Some((JarSource::CookieHeaderStdin, domain.clone())))
@@ -915,5 +920,60 @@ fn cli_accepts_digest_alias_and_explains_document_and_evidence_options() {
             && fetch_short.contains("--proxy")
             && fetch_short.contains("--cdp-url")
             && fetch.contains("--daemon-idle-timeout")
+    );
+}
+
+#[test]
+fn storage_state_exact_stdin_sentinel_rejects_trailing_slash() {
+    use crate::auth::storage_state::JarSource;
+
+    let bad_cookie_header = StorageStateArguments {
+        storage_state: None,
+        cookie_header: Some(PathBuf::from("-/")),
+        cookie_domain: Some("example.com".to_string()),
+    };
+    assert!(!bad_cookie_header.reads_stdin());
+    assert_eq!(
+        bad_cookie_header.jar_source(),
+        Err("--cookie-header only accepts '-' to read from stdin")
+    );
+
+    let ok_cookie_header = StorageStateArguments {
+        storage_state: None,
+        cookie_header: Some(PathBuf::from("-")),
+        cookie_domain: Some("example.com".to_string()),
+    };
+    assert!(ok_cookie_header.reads_stdin());
+    assert_eq!(
+        ok_cookie_header.jar_source(),
+        Ok(Some((
+            JarSource::CookieHeaderStdin,
+            "example.com".to_string()
+        )))
+    );
+
+    let trailing_slash_storage = StorageStateArguments {
+        storage_state: Some(PathBuf::from("-/")),
+        cookie_header: None,
+        cookie_domain: Some("example.com".to_string()),
+    };
+    assert!(!trailing_slash_storage.reads_stdin());
+    assert_eq!(
+        trailing_slash_storage.jar_source(),
+        Ok(Some((
+            JarSource::Path(PathBuf::from("-/")),
+            "example.com".to_string()
+        )))
+    );
+
+    let stdin_storage = StorageStateArguments {
+        storage_state: Some(PathBuf::from("-")),
+        cookie_header: None,
+        cookie_domain: Some("example.com".to_string()),
+    };
+    assert!(stdin_storage.reads_stdin());
+    assert_eq!(
+        stdin_storage.jar_source(),
+        Ok(Some((JarSource::Stdin, "example.com".to_string())))
     );
 }
