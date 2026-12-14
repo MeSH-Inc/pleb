@@ -89,6 +89,12 @@ Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 �
 
 **Repair commits** (owner-approved 2026-12-14). A commit whose purpose is to restore content that an earlier commit removed may land without a significant F1 gain. It replaces condition 3 with: the lower bound of the ΔF1 interval on the climb metric is at or above −0.001, Δrecall on the climb metric is above 0, and the tail guard count is strictly lower than on `main` with no discounts used. Every other condition applies unchanged. The commit message and the `docs/35` entry name the earlier commit being repaired. A repair counts towards the wave's commit total.
 
+**Waivers.** A waiver lets one named commit land despite a failed condition. It changes no rule, is granted only by the owner, and is recorded here in its own commit before the commit it covers lands.
+
+| Date | Commit covered | Condition waived | Why | What still checks it |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-14 | Article-root repair of `1a3d497` (`7805e0d` on `swarm/article-root`, before rebase) | Condition 6, both parts: 11 dev pages lose more than 0.10 F1 against 24 gaining (limit 4), and `7c990955` loses annotated body text (a member list whose names are links) | Against `e572b1c` on dev it moves the tail guard 153 → 137 and recall +0.0081 with ΔF1 +0.0037 [+0.0006, +0.0072]; ten of the eleven losers gained chrome and lost no content; `main` already carries the content losses of `1a3d497` that this repairs | The candidate was edited after its losers were seen and its thresholds were searched on dev, so the barrier 1 holdout comparison and overfit test (§6) decide whether it stays. `7c990955` is captured as a `frontier` fixture for the H2 remainder |
+
 ### 5.1 Rules for running the gate
 
 1. **The base is current `main`.** If a commit touching `src/extract/` lands after a candidate's dev gate was run, the candidate is re-scored against the new `main` before it lands. A14 and A15 were each gated against `1a3d497` and never measured together; the first barrier is where that is found out.
