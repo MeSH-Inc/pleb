@@ -154,6 +154,10 @@ def cmd_rouge(args: argparse.Namespace) -> None:
     (out_dir / "rouge_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
+LOW_RECALL = 0.50   # a page below this has lost its main content (docs/36 §2, tail guard)
+RECALL_DROP = 0.30  # per-page recall loss that is opened regardless of F1 (docs/36 §5)
+
+
 def _mean(sel: list[dict], key: str = "f1"):
     return round(statistics.fmean(x[key] for x in sel), 4) if sel else None
 
@@ -169,12 +173,13 @@ def _rouge_summary(rows: dict[str, list[dict]], strategies: list[str]) -> dict:
             "prec": _mean(r, "prec"), "rec": _mean(r, "rec"),
             "nonzero_exit": sum(1 for x in r if x["exit"]),
             "empty_pred": sum(1 for x in r if not x["pred_chars"]),
+            "low_recall": sum(1 for x in r if x["rec"] < LOW_RECALL),
         }
-    print("| Strategy | Pages | All | Simple | Mid | Hard | Prec | Rec | Exit≠0 | Empty |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Strategy | Pages | All | Simple | Mid | Hard | Prec | Rec | Exit≠0 | Empty | Rec<0.50 |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, s in summary.items():
         print(f"| {name} | {s['pages']} | {s['all']} | {s['simple']} | {s['mid']} | {s['hard']} "
-              f"| {s['prec']} | {s['rec']} | {s['nonzero_exit']} | {s['empty_pred']} |")
+              f"| {s['prec']} | {s['rec']} | {s['nonzero_exit']} | {s['empty_pred']} | {s['low_recall']} |")
     return summary
 
 
@@ -199,8 +204,9 @@ def cmd_compare(args: argparse.Namespace) -> None:
     """Paired page-level delta between two runs, with a bootstrap 95% interval."""
     base, cand = _load_pages(args.base, args.split), _load_pages(args.candidate, args.split)
     rng = random.Random(0)
-    print("| Strategy | Pages | Base F1 | Cand F1 | ΔF1 | 95% CI | ΔPrec | ΔRec | Pages +0.10 | Pages −0.10 |")
-    print("|---|---:|---:|---:|---:|---|---:|---:|---:|---:|")
+    print("| Strategy | Pages | Base F1 | Cand F1 | ΔF1 | 95% CI | ΔPrec | ΔRec | Pages +0.10 | Pages −0.10 "
+          "| Rec<0.50 base | Rec<0.50 cand | Rec −0.30 |")
+    print("|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
     for name in args.strategies or sorted(set(base) & set(cand)):
         ids = sorted(set(base[name]) & set(cand[name]))
         if not ids:
@@ -211,13 +217,20 @@ def cmd_compare(args: argparse.Namespace) -> None:
               f"| {statistics.fmean(cand[name][i]['f1'] for i in ids):.4f} | {statistics.fmean(d['f1']):+.4f} "
               f"| [{boots[50]:+.4f}, {boots[1949]:+.4f}] | {statistics.fmean(d['prec']):+.4f} "
               f"| {statistics.fmean(d['rec']):+.4f} | {sum(x > 0.10 for x in d['f1'])} "
-              f"| {sum(x < -0.10 for x in d['f1'])} |")
+              f"| {sum(x < -0.10 for x in d['f1'])} "
+              f"| {sum(base[name][i]['rec'] < LOW_RECALL for i in ids)} "
+              f"| {sum(cand[name][i]['rec'] < LOW_RECALL for i in ids)} "
+              f"| {sum(x < -RECALL_DROP for x in d['rec'])} |")
     if args.worst:
         name = (args.strategies or sorted(set(base) & set(cand)))[0]
         ids = sorted(set(base[name]) & set(cand[name]),
                      key=lambda i: cand[name][i]["f1"] - base[name][i]["f1"])[: args.worst]
         for i in ids:
             print(f"{cand[name][i]['f1'] - base[name][i]['f1']:+.3f}  {i}")
+        for i in sorted(set(base[name]) & set(cand[name])):
+            drop = cand[name][i]["rec"] - base[name][i]["rec"]
+            if drop < -RECALL_DROP:
+                print(f"rec {drop:+.3f}  {i}")
 
 
 # ----------------------------------------------------------------- fine track

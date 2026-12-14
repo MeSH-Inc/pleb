@@ -1,6 +1,6 @@
 # 36 — WebMainBench Hill-Climb Protocol
 
-Status: proposed 2026-12-13. The first measurement is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`); the reference for the next climb is `main` at `1a3d497`, re-scored in the same section. Harness and pins are in `bench/webmainbench/README.md`.
+Status: proposed 2026-12-13; tail guard, recall-drop opening and holdout look count added the same day from `docs/37`. The first measurement is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`); the reference for the next climb is `main` at `1a3d497`, re-scored in the same section. Harness and pins are in `bench/webmainbench/README.md`.
 
 This protocol governs how `pleb`'s extraction is improved against WebMainBench. It extends `docs/02` (two-tier corpus, lexicographic Pareto gate, generator–verifier separation, subtraction passes) and `AGENTS.md` (three-tier iteration); where this document is silent, those apply.
 
@@ -24,12 +24,15 @@ All numbers come from `bench/webmainbench/score.py` and the benchmark's own scor
 | **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7240 / 0.7231 |
 | **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6722 / 0.6715 |
 | Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8239 / 0.8238 |
+| Tail guard | Pages with ROUGE-5 recall < 0.50, `pleb-article-md-renorm` | 152 / recorded at the first barrier / — |
 | Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6388 / 0.6381 |
 | Structure guards (545 subset, all) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8126, 0.3676, 0.5508, 0.7749 |
 | Formula metric (545 subset, all) | `formula_edit`, no-LLM scorer | 0.1927 |
 | Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11, §A12) | 0.911 |
 
 Why the climb metric is the renormalised row: the published row loses about 0.05 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
+
+Why there is a tail guard: mean recall hides pages that lost their body. The A12 change moved 18 dev pages below 0.50 recall (134 → 152) while raising F1 and passing the collateral check (`docs/37` §3.1). For an agent a page missing half its content is a wrong answer, not a 0.5.
 
 **Changing `pleb`'s Markdown dialect to raise the published score is out of scope for this protocol.** A dialect change needs its own justification from agent-task evidence (`bench/task_eval`, SREP).
 
@@ -46,6 +49,7 @@ Rules:
 2. Only aggregate holdout numbers are recorded: the summary table and the `compare` table. No per-page listing.
 3. If someone inspects a holdout page, it is recorded in the wave's entry in `docs/35` and the holdout result for that wave is reported as contaminated.
 4. The calibration baselines (`trafilatura-html-md`, `readability-html-md`, `magichtml-html-md`) run beside every scored `pleb` row. If any drifts more than 0.002 from its recorded value on the same split, the run is invalid and nothing is concluded from it.
+5. Holdout looks are counted. Every scoring of the holdout split, including each re-score inside the §6 revert loop, adds one to a running total kept in the `docs/35` §A13 wave table. The total stands at 2 (`a0a1672`, `1a3d497`). Past 20, holdout gains are reported as adaptive, and a §8 milestone claim needs evidence the climb has not seen: a vault split (§10 item 4) or freshly sampled pages (`docs/37` §5.1).
 
 ## 4. The loop for one hill
 
@@ -69,13 +73,14 @@ Compared against `main` on the dev split. All conditions must hold.
 2. **Mechanism**: at least one fixture moves `frontier → ratchet`, and the commit message names the pattern.
 3. **Gain is real**: for the climb metric, the lower bound of the paired bootstrap 95% interval on ΔF1 is above 0.
 4. **Recall is kept**: Δrecall on the climb metric ≥ −0.005. A precision gain bought with recall is the cheapest way to move this score and is the failure `pleb`'s users would notice.
-5. **No collateral damage**: pages losing more than 0.10 F1 number at most one fifth of pages gaining more than 0.10. Every such loser on dev is opened; if any shows main content removed, the commit is rejected regardless of the ratio.
-6. **Other rows hold**: published metric ΔF1 ≥ 0, default-scope guard ΔF1 ≥ −0.002.
-7. **Line ceiling** from `docs/02` §2.3: Δ logical code lines ≤ min(120, 60 × newly solved fixtures).
+5. **The tail does not grow**: the tail guard count on dev is no higher than on `main`.
+6. **No collateral damage**: pages losing more than 0.10 F1 number at most one fifth of pages gaining more than 0.10. Every such loser on dev is opened, and so is every page losing more than 0.30 recall whatever its F1 did (`compare --worst` lists both); if any shows main content removed, the commit is rejected regardless of the ratio.
+7. **Other rows hold**: published metric ΔF1 ≥ 0, default-scope guard ΔF1 ≥ −0.002.
+8. **Line ceiling** from `docs/02` §2.3: Δ logical code lines ≤ min(120, 60 × newly solved fixtures).
 
-Commits aimed at a structure metric (tables, formulas, code) use the 545 subset instead: the targeted metric must rise on the 103-page dev subset, no other structure guard may fall by more than 0.01 there, and conditions 1, 2, 4, 5 and 7 still apply on the full dev split. The dev subset is small (code-bearing pages number in the low dozens), so structure gains are provisional until the barrier.
+Commits aimed at a structure metric (tables, formulas, code) use the 545 subset instead: the targeted metric must rise on the 103-page dev subset, no other structure guard may fall by more than 0.01 there, and conditions 1, 2, 4, 5, 6 and 8 still apply on the full dev split. The dev subset is small (code-bearing pages number in the low dozens), so structure gains are provisional until the barrier.
 
-Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 ≥ −0.001 on dev.
+Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 ≥ −0.001 on dev and condition 5.
 
 ## 6. Wave barrier
 
@@ -86,11 +91,11 @@ A wave is 3–6 accepted climb commits or one week, whichever comes first. At th
 3. Runs `compare` on the holdout split against the previous barrier's run.
 4. Re-scores Scrapinghub (`docs/35` §A11).
 5. Runs the whole-repo subtraction pass.
-6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and all, the four structure guards, `formula_edit`, Scrapinghub F1.
+6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and all, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, and the holdout look total (§3 rule 5).
 
 **Overfit test.** Let `g_dev` and `g_hold` be the wave's gain on the climb metric. The wave stands if `g_hold ≥ 0.5 × g_dev` and the holdout interval's lower bound is above 0. Otherwise the wave's commits are reverted one at a time, newest first, re-scoring dev and holdout (aggregates only), until the test passes; reverted fixtures return to `frontier`.
 
-**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the full 545 subset by more than 0.01. A breach is handled the same way.
+**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the full 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 6 pages (0.1% of the split) against the previous barrier; the first barrier records the reference. A breach of any of these is handled the same way.
 
 ## 7. Hills, in climbing order
 
@@ -99,7 +104,7 @@ Sizes come from the first measurement at `a0a1672` (`docs/35` §A13) unless a ro
 | # | Hill | Evidence at baseline | Seam | First target |
 | :-- | :--- | :--- | :--- | :--- |
 | H1 | **TeX escaped inside math delimiters** | `formula_edit` 0.186 against 0.29–0.31 for other heuristics; 66 of 98 TeX-bearing subset pages affected | `src/extract/` Markdown writer | `formula_edit` ≥ 0.31 with no other guard moving |
-| H2 | **Article root: recover split bodies, then trim further** | The A12 descent gained +0.019 and holds on holdout, but 60 of 1,497 dev pages lose more than 0.10 recall (14 lose more than 0.50) where the body spans sibling containers. Before it, 25.3% of pages were over-inclusion with median output 1.16× annotated length | `src/extract/dom.rs` `narrow_article_root` and pruning | First: dev recall back to ≥ 0.835 with no F1 loss. Then: climb metric +0.02 |
+| H2 | **Article root: recover split bodies, then trim further** | The A12 descent gained +0.019 and holds on holdout, but 60 of 1,497 dev pages lose more than 0.10 recall (14 lose more than 0.50) where the body spans sibling containers. Before it, 25.3% of pages were over-inclusion with median output 1.16× annotated length | `src/extract/dom.rs` `narrow_article_root` and pruning | First: dev recall back to ≥ 0.835 and the tail guard back to ≤ 134, with no F1 loss. Then: climb metric +0.02 |
 | H3 | **Layout tables and table-adjacent chrome** | Table-tagged pages (47% of the set) score 0.571 against 0.726 without | table classification, data versus layout | Table slice +0.03 on dev |
 | H4 | **Misses** | 252 pages (3.2%) below 0.2 on both precision and recall; 7 empty outputs | root selection fallbacks | Halve the dev miss count |
 | H5 | **Comment and thread boundaries** | Conversational pages: precision 0.544 at recall 0.783; already the best heuristic row | thread structure | Conversational slice +0.02 without recall loss |
@@ -136,3 +141,5 @@ Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout
 1. The 103-page dev subset is thin for structure metrics. If H1 or H6 gains prove too noisy to gate on, move the 545 subset to a 40/60 split before the first structure wave lands, not after.
 2. The published 545 leaderboard uses an LLM to split formulas. A one-off LLM-scored run would make `formula_edit` and `overall` comparable to the published rows; it costs API credit and sends benchmark pages to a provider, so it needs an explicit decision.
 3. The renormalised row depends on Python-Markdown. If a pattern is found where renormalisation itself drops content, fix the harness and re-baseline in one commit, separate from any `src/` change.
+4. Holdout has no reserve. Carving a vault out of it now (for example `sha256(track_id)[:8] % 5 == 4`, about 1,560 pages, never scored until a milestone claim) costs a re-aggregation of two recorded runs; doing it after several waves costs the evidence. Needs a decision before the first barrier.
+5. The per-page bootstrap in condition 3 treats pages as independent. Resampling by host widens the dev interval by about 9% (`docs/37` §3.2), which is not worth a rule. Re-check before gating on any slice under about 200 pages.

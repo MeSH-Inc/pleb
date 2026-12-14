@@ -33,7 +33,7 @@ python score.py report  "$W/run/rouge_pages.jsonl" --split dev
 python score.py compare "$W/base/rouge_pages.jsonl" "$W/cand/rouge_pages.jsonl" --split dev --strategies pleb-article-md-renorm
 ```
 
-`compare` prints the paired page-level ΔF1 with a bootstrap 95% interval (2,000 resamples, fixed seed) and the count of pages that moved by more than 0.10 in each direction.
+`compare` prints the paired page-level ΔF1 with a bootstrap 95% interval (2,000 resamples, fixed seed) and the count of pages that moved by more than 0.10 in each direction. It also prints the tail guard (pages with recall below 0.50) for both runs and the count of pages losing more than 0.30 recall; `--worst N` lists those pages after the N worst by F1. `report` prints the tail guard per strategy (`docs/36` §2, §5).
 
 ## pleb strategies
 
