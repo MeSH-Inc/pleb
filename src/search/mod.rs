@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod providers;
 pub mod state;
 
@@ -19,7 +20,14 @@ pub use state::{
     parse_retry_after, provider_health_summary, ProviderHealthEntry,
 };
 
-use providers::{execute_json_provider, search_ddg, ProviderFailure};
+pub use budget::{
+    declare_user_budget, read_budget_config, read_user_budgets, saved_policy, set_saved_policy,
+    AllowancePeriod, BudgetConfig, BudgetDeclaration, BudgetPolicy, BudgetSource, BudgetStanding,
+    BudgetStatus, UsageEndpoints, UserBudget,
+};
+
+use budget::BudgetSkip;
+use providers::{execute_json_provider, search_ddg, ProviderFailure, ProviderSuccess};
 use state::{
     is_cooldown_active, key_fingerprint, record_outcome, reserve_dispatch, reserve_explicit,
     reserve_federated, DispatchDecision, DispatchOutcome, SkippedProvider,
@@ -29,6 +37,7 @@ const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/sea
 const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
 const SERPER_SEARCH_ENDPOINT: &str = "https://google.serper.dev/search";
 const EXA_SEARCH_ENDPOINT: &str = "https://api.exa.ai/search";
+const FIRECRAWL_SEARCH_ENDPOINT: &str = "https://api.firecrawl.dev/v2/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_EXTRA_SNIPPETS: usize = 5;
 const MAX_ALTERNATE_URLS: usize = 3;
@@ -55,6 +64,7 @@ pub enum SearchProvider {
     Tavily,
     Serper,
     Exa,
+    Firecrawl,
     Searxng,
     #[value(name = "duckduckgo")]
     #[serde(rename = "duckduckgo")]
@@ -68,6 +78,7 @@ pub enum ConcreteProvider {
     Tavily,
     Serper,
     Exa,
+    Firecrawl,
     Searxng,
     DuckDuckGo,
 }
@@ -78,6 +89,7 @@ impl ConcreteProvider {
         Self::Tavily,
         Self::Serper,
         Self::Exa,
+        Self::Firecrawl,
         Self::Searxng,
         Self::DuckDuckGo,
     ];
@@ -88,6 +100,7 @@ impl ConcreteProvider {
             Self::Tavily => "tavily",
             Self::Serper => "serper",
             Self::Exa => "exa",
+            Self::Firecrawl => "firecrawl",
             Self::Searxng => "searxng",
             Self::DuckDuckGo => "duckduckgo",
         }
@@ -99,6 +112,7 @@ impl ConcreteProvider {
             Self::Tavily => Some(CredentialProvider::Tavily),
             Self::Serper => Some(CredentialProvider::Serper),
             Self::Exa => Some(CredentialProvider::Exa),
+            Self::Firecrawl => Some(CredentialProvider::Firecrawl),
             Self::Searxng => Some(CredentialProvider::Searxng),
             Self::DuckDuckGo => None,
         }
@@ -192,6 +206,8 @@ pub struct SearchOptions {
     pub freshness: Option<Freshness>,
     pub site: Option<String>,
     pub extra_snippets: bool,
+    /// Credit budget policy; `None` uses the policy saved with `pleb auth budget --policy`.
+    pub budget: Option<BudgetPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -238,6 +254,9 @@ pub struct SearchProviderStatus {
     pub cooldown_remaining_secs: u64,
     pub month_requests: u32,
     pub last_error_status: Option<u16>,
+    /// Remaining credits and routing standing (docs/34); omitted when nothing is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -246,7 +265,11 @@ pub struct ProviderEndpoints {
     pub tavily_url: String,
     pub serper_url: String,
     pub exa_url: String,
+    pub firecrawl_url: String,
     pub ddg_url: String,
+    /// Usage endpoints refreshed alongside `auto`/`federated` searches; `None` (the default)
+    /// keeps budget snapshots to what search responses and local spend report.
+    pub usage: Option<UsageEndpoints>,
 }
 
 impl Default for ProviderEndpoints {
@@ -256,7 +279,19 @@ impl Default for ProviderEndpoints {
             tavily_url: TAVILY_SEARCH_ENDPOINT.to_string(),
             serper_url: SERPER_SEARCH_ENDPOINT.to_string(),
             exa_url: EXA_SEARCH_ENDPOINT.to_string(),
+            firecrawl_url: FIRECRAWL_SEARCH_ENDPOINT.to_string(),
             ddg_url: DDG_SEARCH_ENDPOINT.to_string(),
+            usage: None,
+        }
+    }
+}
+
+impl ProviderEndpoints {
+    /// Production search endpoints plus production usage endpoints.
+    pub fn live() -> Self {
+        Self {
+            usage: Some(UsageEndpoints::default()),
+            ..Self::default()
         }
     }
 }
@@ -268,11 +303,25 @@ enum ProviderAttempt {
         cooldown_remaining_secs: u64,
         last_error_status: Option<u16>,
     },
+    BudgetSkipped {
+        provider: ConcreteProvider,
+        reason: String,
+    },
     Failed {
         provider: ConcreteProvider,
         status: Option<u16>,
         message: String,
     },
+}
+
+impl ProviderAttempt {
+    fn provider(&self) -> ConcreteProvider {
+        match self {
+            Self::Skipped { provider, .. }
+            | Self::BudgetSkipped { provider, .. }
+            | Self::Failed { provider, .. } => *provider,
+        }
+    }
 }
 
 impl ProviderAttempt {
@@ -294,6 +343,9 @@ impl ProviderAttempt {
                     cooldown_remaining_secs
                 ),
             },
+            Self::BudgetSkipped { provider, reason } => {
+                format!("{}: skipped ({reason})", provider.as_str())
+            }
             Self::Failed {
                 provider,
                 status,
@@ -350,6 +402,7 @@ fn build_search_provider_status_map(
     by_provider: &HashMap<CredentialProvider, Option<&ResolvedCredential>>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
     let health = provider_health_summary(state_dir)?;
+    let user_budgets = read_user_budgets(state_dir);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -375,6 +428,23 @@ fn build_search_provider_status_map(
             Some(r) => (true, Some(r.source)),
             None => (false, None),
         };
+        let budget = ConcreteProvider::ALL
+            .iter()
+            .copied()
+            .find(|c| c.credential_provider() == Some(provider))
+            .and_then(|concrete| {
+                let current_fp = cred.map(|r| key_fingerprint(r.value.as_str()));
+                let cost = budget::estimated_cost(concrete, 10, &SearchOptions::default());
+                budget::evaluate(
+                    concrete,
+                    entry,
+                    user_budgets.get(name),
+                    current_fp.as_deref(),
+                    cost,
+                    now_secs,
+                )
+                .1
+            });
         statuses.insert(
             name.to_string(),
             SearchProviderStatus {
@@ -383,6 +453,7 @@ fn build_search_provider_status_map(
                 cooldown_remaining_secs,
                 month_requests: entry.map(|e| e.month_requests).unwrap_or(0),
                 last_error_status: entry.and_then(|e| e.last_error_status),
+                budget,
             },
         );
     }
@@ -578,7 +649,7 @@ fn has_path_or_namespace_token(query: &str) -> bool {
     false
 }
 
-fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcreteProvider; 6] {
+fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcreteProvider; 7] {
     match (
         options.mode,
         is_lexical_needle(raw_query),
@@ -587,6 +658,7 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
         (SearchMode::Semantic, _, _) => [
             ConcreteProvider::Exa,
             ConcreteProvider::Tavily,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Brave,
             ConcreteProvider::Serper,
             ConcreteProvider::Searxng,
@@ -596,6 +668,7 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
             ConcreteProvider::Searxng,
             ConcreteProvider::Serper,
             ConcreteProvider::Brave,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Tavily,
             ConcreteProvider::Exa,
             ConcreteProvider::DuckDuckGo,
@@ -605,6 +678,7 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
             ConcreteProvider::Tavily,
             ConcreteProvider::Exa,
             ConcreteProvider::Serper,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Searxng,
             ConcreteProvider::DuckDuckGo,
         ],
@@ -612,6 +686,7 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
             ConcreteProvider::Searxng,
             ConcreteProvider::Brave,
             ConcreteProvider::Serper,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Tavily,
             ConcreteProvider::Exa,
             ConcreteProvider::DuckDuckGo,
@@ -635,6 +710,7 @@ fn resolve_all_credentials(
             CredentialProvider::Tavily => ConcreteProvider::Tavily,
             CredentialProvider::Serper => ConcreteProvider::Serper,
             CredentialProvider::Exa => ConcreteProvider::Exa,
+            CredentialProvider::Firecrawl => ConcreteProvider::Firecrawl,
             CredentialProvider::Searxng => ConcreteProvider::Searxng,
             _ => continue,
         };
@@ -670,6 +746,10 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
             "https://dashboard.exa.ai/api-keys",
             "neural index; first choice for --mode semantic",
         ),
+        CredentialProvider::Firecrawl => (
+            "https://www.firecrawl.dev/app/api-keys",
+            "Google-style index with search operators; 1,000 free credits/month (2 per 10 results)",
+        ),
         CredentialProvider::Searxng => (
             "https://docs.searxng.org/admin/installation.html",
             "base URL of a self-hosted SearXNG instance; first choice for exact and general queries",
@@ -703,6 +783,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         freshness: None,
         site: None,
         extra_snippets: false,
+        budget: Some(BudgetPolicy::Ignore),
     };
     let response = search_explicit(
         ctx,
@@ -721,7 +802,7 @@ pub async fn search(
     query: &str,
     options: &SearchOptions,
 ) -> Result<SearchResponse> {
-    search_with_endpoints(ctx, query, options, &ProviderEndpoints::default()).await
+    search_with_endpoints(ctx, query, options, &ProviderEndpoints::live()).await
 }
 
 pub async fn search_with_endpoints(
@@ -732,25 +813,46 @@ pub async fn search_with_endpoints(
 ) -> Result<SearchResponse> {
     let start = Instant::now();
     let count = options.limit.as_usize();
+    let resolved;
+    let options = if options.budget.is_some() {
+        options
+    } else {
+        resolved = SearchOptions {
+            budget: Some(budget::saved_policy(&ctx.config.state_dir)),
+            ..options.clone()
+        };
+        &resolved
+    };
 
-    let mut response = match options.provider {
-        SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await?,
-        SearchProvider::Federated => {
-            search_federated(ctx, query, count, options, endpoints).await?
-        }
-        explicit => {
-            let provider = match explicit {
-                SearchProvider::Brave => ConcreteProvider::Brave,
-                SearchProvider::Tavily => ConcreteProvider::Tavily,
-                SearchProvider::Serper => ConcreteProvider::Serper,
-                SearchProvider::Exa => ConcreteProvider::Exa,
-                SearchProvider::Searxng => ConcreteProvider::Searxng,
-                SearchProvider::DuckDuckGo => ConcreteProvider::DuckDuckGo,
-                SearchProvider::Auto | SearchProvider::Federated => unreachable!(),
-            };
-            search_explicit(ctx, provider, query, count, options, endpoints).await?
+    let dispatch = async {
+        match options.provider {
+            SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await,
+            SearchProvider::Federated => {
+                search_federated(ctx, query, count, options, endpoints).await
+            }
+            explicit => {
+                let provider = match explicit {
+                    SearchProvider::Brave => ConcreteProvider::Brave,
+                    SearchProvider::Tavily => ConcreteProvider::Tavily,
+                    SearchProvider::Serper => ConcreteProvider::Serper,
+                    SearchProvider::Exa => ConcreteProvider::Exa,
+                    SearchProvider::Firecrawl => ConcreteProvider::Firecrawl,
+                    SearchProvider::Searxng => ConcreteProvider::Searxng,
+                    SearchProvider::DuckDuckGo => ConcreteProvider::DuckDuckGo,
+                    SearchProvider::Auto | SearchProvider::Federated => unreachable!(),
+                };
+                search_explicit(ctx, provider, query, count, options, endpoints).await
+            }
         }
     };
+    // Usage refreshes run beside the search and inform the next routing decision only.
+    let refresh = async {
+        if let Some(usage) = &endpoints.usage {
+            refresh_stale_budgets(ctx, usage, false).await;
+        }
+    };
+    let (response, ()) = tokio::join!(dispatch, refresh);
+    let mut response = response?;
     let (deduped, collapsed) =
         deduplicate_search_results(response.results, count, options.extra_snippets);
     response.results = deduped;
@@ -827,6 +929,7 @@ async fn search_explicit(
     };
 
     reserve_explicit(&ctx.config.state_dir, provider, fp_opt.clone()).await?;
+    let cost = budget::estimated_cost(provider, count, options);
 
     let outcome = execute_concrete_provider(
         ctx,
@@ -840,12 +943,18 @@ async fn search_explicit(
     .await;
 
     match outcome {
-        Ok(results) => {
+        Ok(ProviderSuccess {
+            results,
+            observed_budget,
+        }) => {
             record_outcome(
                 &ctx.config.state_dir,
                 provider,
                 fp_opt,
-                DispatchOutcome::Success,
+                DispatchOutcome::Success {
+                    cost,
+                    observed: observed_budget,
+                },
             )
             .await?;
             Ok(SearchResponse {
@@ -883,14 +992,22 @@ async fn search_auto(
 ) -> Result<SearchResponse> {
     let (creds, fingerprints) = resolve_all_credentials(&ctx.config.state_dir)?;
     let full_order = auto_candidate_order(raw_query, options);
-    let configured_order: Vec<ConcreteProvider> = full_order
+    let intent_order: Vec<ConcreteProvider> = full_order
         .into_iter()
         .filter(|&p| p == ConcreteProvider::DuckDuckGo || creds.contains_key(&p))
         .collect();
+    let (configured_order, budget_skips) =
+        budget_ranked(ctx, &intent_order, &fingerprints, count, options).await?;
 
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
     let mut tried = Vec::new();
-    let mut attempts: Vec<ProviderAttempt> = Vec::new();
+    let mut attempts: Vec<ProviderAttempt> = budget_skips
+        .into_iter()
+        .map(|s| ProviderAttempt::BudgetSkipped {
+            provider: s.provider,
+            reason: s.reason,
+        })
+        .collect();
     let mut skipped_recorded: HashSet<ConcreteProvider> = HashSet::new();
     let mut total_paced_ms = 0u64;
 
@@ -933,23 +1050,27 @@ async fn search_auto(
 
         let secret = creds.get(&provider).map(|c| c.value.as_str());
         let fp = fingerprints.get(&provider).cloned();
+        let cost = budget::estimated_cost(provider, count, options);
         match execute_concrete_provider(ctx, provider, secret, raw_query, count, options, endpoints)
             .await
         {
-            Ok(results) => {
+            Ok(ProviderSuccess {
+                results,
+                observed_budget,
+            }) => {
                 record_outcome(
                     &ctx.config.state_dir,
                     provider,
                     fp,
-                    DispatchOutcome::Success,
+                    DispatchOutcome::Success {
+                        cost,
+                        observed: observed_budget,
+                    },
                 )
                 .await?;
                 let mut fallback_from: Vec<&'static str> = Vec::new();
                 for attempt in &attempts {
-                    let name = match attempt {
-                        ProviderAttempt::Skipped { provider, .. }
-                        | ProviderAttempt::Failed { provider, .. } => provider.as_str(),
-                    };
+                    let name = attempt.provider().as_str();
                     if name != provider.as_str() && !fallback_from.contains(&name) {
                         fallback_from.push(name);
                     }
@@ -1001,26 +1122,41 @@ async fn search_federated(
     endpoints: &ProviderEndpoints,
 ) -> Result<SearchResponse> {
     let (creds, fingerprints) = resolve_all_credentials(&ctx.config.state_dir)?;
-    let configured: Vec<ConcreteProvider> = creds.keys().copied().collect();
+    let all_configured: Vec<ConcreteProvider> = creds.keys().copied().collect();
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
+    let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
+    let (ranked, budget_skips) =
+        budget_ranked(ctx, &all_configured, &fingerprints, sub_limit, options).await?;
+    // `ranked` drops budget-skipped providers; `reserve_federated` applies its own preference
+    // order and moves the `conserve` providers behind the rest.
+    let conserve = budget_conserve_set(ctx, &ranked, &fingerprints, sub_limit, options)?;
 
     let reservation = reserve_federated(
         &ctx.config.state_dir,
-        configured,
+        ranked,
+        conserve,
         fingerprints.clone(),
         timeout_ms,
     )
     .await?;
 
-    let mut attempts: Vec<ProviderAttempt> = reservation
-        .skipped
+    let mut attempts: Vec<ProviderAttempt> = budget_skips
         .into_iter()
-        .map(|s| ProviderAttempt::Skipped {
+        .map(|s| ProviderAttempt::BudgetSkipped {
             provider: s.provider,
-            cooldown_remaining_secs: s.cooldown_remaining_secs,
-            last_error_status: s.last_error_status,
+            reason: s.reason,
         })
         .collect();
+    attempts.extend(
+        reservation
+            .skipped
+            .into_iter()
+            .map(|s| ProviderAttempt::Skipped {
+                provider: s.provider,
+                cooldown_remaining_secs: s.cooldown_remaining_secs,
+                last_error_status: s.last_error_status,
+            }),
+    );
 
     if reservation.selected.is_empty() {
         bail!("{}", format_all_attempts_failed(&attempts));
@@ -1032,7 +1168,6 @@ async fn search_federated(
         .map(|(_, _, wait_ms)| *wait_ms)
         .max()
         .unwrap_or(0);
-    let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
     let mut successes: Vec<(usize, ConcreteProvider, Vec<SearchResult>)> = Vec::new();
 
     if reservation.selected.len() == 1 && reservation.selected[0].1 == ConcreteProvider::DuckDuckGo
@@ -1053,7 +1188,10 @@ async fn search_federated(
                     &ctx.config.state_dir,
                     provider,
                     None,
-                    DispatchOutcome::Success,
+                    DispatchOutcome::Success {
+                        cost: 0,
+                        observed: None,
+                    },
                 )
                 .await?;
                 successes.push((slot, provider, results));
@@ -1082,7 +1220,7 @@ async fn search_federated(
         let mut join_set: JoinSet<(
             usize,
             ConcreteProvider,
-            Result<Vec<SearchResult>, ProviderFailure>,
+            Result<ProviderSuccess, ProviderFailure>,
         )> = JoinSet::new();
 
         for (slot, provider, wait_ms) in reservation.selected {
@@ -1117,12 +1255,18 @@ async fn search_federated(
             };
             let fp = fingerprints.get(&provider).cloned();
             match res {
-                Ok(results) => {
+                Ok(ProviderSuccess {
+                    results,
+                    observed_budget,
+                }) => {
                     record_outcome(
                         &ctx.config.state_dir,
                         provider,
                         fp,
-                        DispatchOutcome::Success,
+                        DispatchOutcome::Success {
+                            cost: budget::estimated_cost(provider, sub_limit, options),
+                            observed: observed_budget,
+                        },
                     )
                     .await?;
                     successes.push((slot, provider, results));
@@ -1552,6 +1696,126 @@ fn push_unique_extra(extras: &mut Vec<String>, primary_snippet: &str, candidate:
     extras.push(trimmed.to_string());
 }
 
+/// Budget standings of `providers` from the current state and user declarations.
+fn budget_standings(
+    ctx: &RuntimeContext,
+    providers: &[ConcreteProvider],
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    limit: usize,
+    options: &SearchOptions,
+) -> (
+    BTreeMap<ConcreteProvider, (BudgetStanding, bool)>,
+    BTreeMap<ConcreteProvider, BudgetStatus>,
+) {
+    let entries = state::read_health_entries(&ctx.config.state_dir);
+    let user_budgets = read_user_budgets(&ctx.config.state_dir);
+    let now_secs = state::now_epoch_secs();
+    let mut standings = BTreeMap::new();
+    let mut statuses = BTreeMap::new();
+    for &provider in providers {
+        let user = user_budgets.get(provider.as_str());
+        let (standing, status) = budget::evaluate(
+            provider,
+            entries.get(provider.as_str()),
+            user,
+            fingerprints.get(&provider).map(String::as_str),
+            budget::estimated_cost(provider, limit, options),
+            now_secs,
+        );
+        standings.insert(provider, (standing, user.is_some_and(|u| u.paid)));
+        if let Some(status) = status {
+            statuses.insert(provider, status);
+        }
+    }
+    (standings, statuses)
+}
+
+/// `order` reranked under `options.budget`, with the providers the budget removed.
+async fn budget_ranked(
+    ctx: &RuntimeContext,
+    order: &[ConcreteProvider],
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    limit: usize,
+    options: &SearchOptions,
+) -> Result<(Vec<ConcreteProvider>, Vec<BudgetSkip>)> {
+    let (standings, statuses) = budget_standings(ctx, order, fingerprints, limit, options);
+    Ok(budget::rank(
+        order,
+        &standings,
+        options.budget.unwrap_or_default(),
+        state::now_epoch_secs(),
+        &statuses,
+    ))
+}
+
+/// Providers in `ranked` whose standing is `conserve` under a budget-aware policy.
+fn budget_conserve_set(
+    ctx: &RuntimeContext,
+    ranked: &[ConcreteProvider],
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
+    limit: usize,
+    options: &SearchOptions,
+) -> Result<Vec<ConcreteProvider>> {
+    if options.budget.unwrap_or_default() == BudgetPolicy::Ignore {
+        return Ok(Vec::new());
+    }
+    let (standings, _) = budget_standings(ctx, ranked, fingerprints, limit, options);
+    Ok(standings
+        .into_iter()
+        .filter(|(_, (standing, _))| *standing == BudgetStanding::Conserve)
+        .map(|(provider, _)| provider)
+        .collect())
+}
+
+/// Refreshes usage-endpoint snapshots for configured providers whose snapshot is older than
+/// the refresh TTL (or all of them with `force`). Failures are logged and recorded as attempts.
+pub async fn refresh_stale_budgets(ctx: &RuntimeContext, usage: &UsageEndpoints, force: bool) {
+    let Ok((creds, fingerprints)) = resolve_all_credentials(&ctx.config.state_dir) else {
+        return;
+    };
+    let entries = state::read_health_entries(&ctx.config.state_dir);
+    let now_secs = state::now_epoch_secs();
+    let mut jobs = Vec::new();
+    for (provider, cred) in &creds {
+        let provider = *provider;
+        if !budget::reports_usage(provider) {
+            continue;
+        }
+        let fp = fingerprints.get(&provider).cloned();
+        let entry = entries.get(provider.as_str());
+        let rotated = matches!(
+            (entry.and_then(|e| e.key_fingerprint.as_deref()), fp.as_deref()),
+            (Some(stored), Some(current)) if stored != current
+        );
+        if force || rotated || budget::needs_refresh(entry, now_secs) {
+            jobs.push((provider, fp, cred.value.as_str()));
+        }
+    }
+    let fetches = jobs
+        .iter()
+        .map(|(provider, _, secret)| budget::fetch_usage(ctx, *provider, secret, usage))
+        .collect();
+    let fetched = crate::fetch::resources::join_all_futures(fetches).await;
+    for ((provider, fp, _), fetched) in jobs.into_iter().zip(fetched) {
+        let snapshot = match fetched {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                crate::log::warn!(
+                    "search budget refresh for {} failed: {err:#}",
+                    provider.as_str()
+                );
+                None
+            }
+        };
+        let dir = ctx.config.state_dir.clone();
+        let now = state::now_epoch_secs();
+        let _ = tokio::task::spawn_blocking(move || {
+            state::record_budget_refresh_sync(&dir, provider, fp.as_deref(), snapshot, now)
+        })
+        .await;
+    }
+}
+
 async fn execute_concrete_provider(
     ctx: &RuntimeContext,
     provider: ConcreteProvider,
@@ -1560,7 +1824,7 @@ async fn execute_concrete_provider(
     limit: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
+) -> Result<ProviderSuccess, ProviderFailure> {
     if provider == ConcreteProvider::DuckDuckGo {
         let effective_query = build_effective_query(raw_query, options.site.as_deref());
         return search_ddg(
@@ -1570,7 +1834,11 @@ async fn execute_concrete_provider(
             limit,
             options.freshness,
         )
-        .await;
+        .await
+        .map(|results| ProviderSuccess {
+            results,
+            observed_budget: None,
+        });
     }
 
     let client = ctx.http_client().map_err(|err| ProviderFailure {

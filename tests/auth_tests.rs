@@ -59,6 +59,7 @@ fn env_takes_precedence_over_file_and_remove_is_idempotent() {
             ("TAVILY_API_KEY", None),
             ("SERPER_API_KEY", None),
             ("EXA_API_KEY", None),
+            ("FIRECRAWL_API_KEY", None),
             ("SEARXNG_URL", None),
         ]);
 
@@ -806,6 +807,7 @@ fn credential_bundle_sits_between_individual_env_and_stored_credentials() {
         ("TAVILY_API_KEY", None),
         ("SERPER_API_KEY", None),
         ("EXA_API_KEY", None),
+        ("FIRECRAWL_API_KEY", None),
         ("SEARXNG_URL", None),
         ("PLEB_WEB_BOT_AUTH_JWK", None),
         ("PLEB_WEB_BOT_AUTH_AGENT", None),

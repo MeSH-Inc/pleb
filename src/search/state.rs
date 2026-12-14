@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::auth::CredentialProvider;
 use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
 
+use super::budget::{read_user_budgets, save_user_budgets, BudgetSnapshot};
 use super::{ConcreteProvider, Freshness};
 
 const STATE_FILE_NAME: &str = "search-state.json";
-const LOCK_FILE_NAME: &str = "search-state.lock";
+pub(crate) const LOCK_FILE_NAME: &str = "search-state.lock";
 pub(crate) const BRAVE_BURST_WINDOW_MS: u64 = 1_100;
 const BRAVE_MAX_PACING_WAIT_MS: u64 = 2_500;
 const MAX_FUTURE_SLOT_HORIZON_MS: u64 = 5_000;
@@ -24,6 +25,18 @@ pub struct ProviderHealthEntry {
     pub last_error_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
+    /// Last reported remaining credits, decremented locally per dispatch (docs/34).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetSnapshot>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub budget_refresh_attempt_epoch_secs: u64,
+    /// Set by a quota failure so the next search refreshes the usage endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_refresh_due: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone)]
@@ -51,9 +64,14 @@ pub(crate) struct FederatedReservation {
     pub skipped: Vec<SkippedProvider>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum DispatchOutcome {
-    Success,
+    Success {
+        /// Estimated credits this dispatch consumed.
+        cost: u64,
+        /// Budget reported by the response itself (Brave headers).
+        observed: Option<BudgetSnapshot>,
+    },
     Failure {
         status: Option<u16>,
         cooldown_secs: u64,
@@ -107,7 +125,7 @@ pub(crate) fn utc_month_key(epoch_secs: u64) -> String {
     format!("{year:04}-{month:02}")
 }
 
-pub(crate) fn format_rfc3339_utc(epoch_secs: u64) -> String {
+pub fn format_rfc3339_utc(epoch_secs: u64) -> String {
     let days = (epoch_secs / 86_400) as i64;
     let rem = epoch_secs % 86_400;
     let hour = rem / 3_600;
@@ -209,6 +227,9 @@ fn record_reservation(
         if stored != current {
             entry.cooldown_until_epoch_secs = 0;
             entry.last_error_status = None;
+            // The budget belonged to the previous key's account.
+            entry.budget = None;
+            entry.budget_refresh_due = true;
         }
     }
     if let Some(fp) = fingerprint {
@@ -337,12 +358,20 @@ pub(crate) async fn reserve_explicit(
 pub(crate) async fn reserve_federated(
     state_dir: &Path,
     configured: Vec<ConcreteProvider>,
+    conserve: Vec<ConcreteProvider>,
     fingerprints: BTreeMap<ConcreteProvider, String>,
     timeout_ms: u64,
 ) -> Result<FederatedReservation> {
     let dir = state_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        reserve_federated_sync(&dir, &configured, &fingerprints, now_epoch_ms(), timeout_ms)
+        reserve_federated_sync(
+            &dir,
+            &configured,
+            &conserve,
+            &fingerprints,
+            now_epoch_ms(),
+            timeout_ms,
+        )
     })
     .await
     .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
@@ -351,6 +380,7 @@ pub(crate) async fn reserve_federated(
 fn reserve_federated_sync(
     state_dir: &Path,
     configured: &[ConcreteProvider],
+    conserve: &[ConcreteProvider],
     fingerprints: &BTreeMap<ConcreteProvider, String>,
     now_ms: u64,
     timeout_ms: u64,
@@ -370,6 +400,7 @@ fn reserve_federated_sync(
             ConcreteProvider::Tavily,
             ConcreteProvider::Serper,
             ConcreteProvider::Exa,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Searxng,
             ConcreteProvider::Brave,
         ]
@@ -379,15 +410,20 @@ fn reserve_federated_sync(
             ConcreteProvider::Serper,
             ConcreteProvider::Exa,
             ConcreteProvider::Tavily,
+            ConcreteProvider::Firecrawl,
             ConcreteProvider::Searxng,
         ]
     };
+    // Budget-conserved providers keep their relative order behind the rest (docs/34).
+    let mut ordered: Vec<ConcreteProvider> = preferred_order
+        .iter()
+        .copied()
+        .filter(|p| configured.contains(p))
+        .collect();
+    ordered.sort_by_key(|p| conserve.contains(p));
 
     let mut chosen = Vec::new();
-    for &provider in preferred_order {
-        if !configured.contains(&provider) {
-            continue;
-        }
+    for provider in ordered {
         let fp = fingerprints.get(&provider).map(String::as_str);
         if let Some(entry) = map.get(provider.as_str()) {
             if is_cooldown_active(entry, fp, now_secs) {
@@ -482,13 +518,20 @@ pub(crate) fn record_outcome_sync(
     let mut map = read_state_map(&path);
 
     let entry = map.entry(provider.as_str().to_string()).or_default();
+    let mut spent = 0;
     match outcome {
-        DispatchOutcome::Success => {
+        DispatchOutcome::Success { cost, observed } => {
             entry.cooldown_until_epoch_secs = 0;
             entry.last_error_status = None;
-            if let Some(fp) = fingerprint {
-                entry.key_fingerprint = Some(fp.to_string());
+            match observed {
+                Some(snapshot) => entry.budget = Some(snapshot),
+                None => {
+                    if let Some(budget) = entry.budget.as_mut() {
+                        budget.remaining = budget.remaining.saturating_sub(cost);
+                    }
+                }
             }
+            spent = cost;
         }
         DispatchOutcome::Failure {
             status,
@@ -498,13 +541,59 @@ pub(crate) fn record_outcome_sync(
             if cooldown_secs > 0 {
                 entry.cooldown_until_epoch_secs = now_secs.saturating_add(cooldown_secs);
             }
-            if let Some(fp) = fingerprint {
-                entry.key_fingerprint = Some(fp.to_string());
+            if matches!(status, Some(402 | 432 | 433)) {
+                if let Some(budget) = entry.budget.as_mut() {
+                    budget.remaining = 0;
+                }
+                entry.budget_refresh_due = true;
             }
         }
     }
+    if let Some(fp) = fingerprint {
+        entry.key_fingerprint = Some(fp.to_string());
+    }
+    save_state_atomic(&path, &map)?;
 
+    if spent > 0 {
+        let mut budgets = read_user_budgets(state_dir);
+        if let Some(user) = budgets.get_mut(provider.as_str()) {
+            if user.allowance.is_some() {
+                user.record_spend(spent, now_secs);
+                save_user_budgets(state_dir, &budgets)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stores the result of one usage-endpoint refresh; a failed refresh only records its attempt.
+pub(crate) fn record_budget_refresh_sync(
+    state_dir: &Path,
+    provider: ConcreteProvider,
+    fingerprint: Option<&str>,
+    snapshot: Option<Option<BudgetSnapshot>>,
+    now_secs: u64,
+) -> Result<()> {
+    ensure_private_dir(state_dir)?;
+    let _lock = acquire_private_lock(&state_dir.join(LOCK_FILE_NAME))?;
+    let path = state_dir.join(STATE_FILE_NAME);
+    let mut map = read_state_map(&path);
+    let entry = map.entry(provider.as_str().to_string()).or_default();
+    entry.budget_refresh_attempt_epoch_secs = now_secs;
+    if let Some(snapshot) = snapshot {
+        entry.budget = snapshot;
+        entry.budget_refresh_due = false;
+        if let Some(fp) = fingerprint {
+            entry.key_fingerprint = Some(fp.to_string());
+        }
+    }
     save_state_atomic(&path, &map)
+}
+
+/// Unlocked read of every provider's health entry; budgets are advisory, so a concurrent
+/// writer's atomic rename is the only consistency needed.
+pub(crate) fn read_health_entries(state_dir: &Path) -> BTreeMap<String, ProviderHealthEntry> {
+    read_state_map(&state_dir.join(STATE_FILE_NAME))
 }
 
 pub fn provider_health_summary(
@@ -553,6 +642,9 @@ pub fn clear_provider_cooldown(state_dir: &Path, provider: CredentialProvider) -
     if let Some(entry) = map.get_mut(provider.as_str()) {
         entry.cooldown_until_epoch_secs = 0;
         entry.last_error_status = None;
+        // A stored or removed key may belong to another account: re-learn its budget.
+        entry.budget = None;
+        entry.budget_refresh_due = true;
         save_state_atomic(&path, &map)?;
     }
     Ok(())
@@ -584,4 +676,41 @@ fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -
     let payload = serde_json::to_vec_pretty(map)?;
     write_private_file_atomic(path, &payload)?;
     Ok(())
+}
+
+#[test]
+fn rotated_key_drops_the_previous_budget_at_reservation() {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "tavily".to_string(),
+        ProviderHealthEntry {
+            key_fingerprint: Some("old".to_string()),
+            budget: Some(BudgetSnapshot {
+                remaining: 0,
+                limit: Some(1_000),
+                cycle_start_epoch_secs: None,
+                cycle_end_epoch_secs: None,
+                source: super::budget::BudgetSource::UsageEndpoint,
+                observed_at_epoch_secs: 1,
+            }),
+            ..ProviderHealthEntry::default()
+        },
+    );
+    record_reservation(
+        &mut map,
+        ConcreteProvider::Tavily,
+        Some("old"),
+        5,
+        "2026-12",
+    );
+    assert!(map["tavily"].budget.is_some());
+    record_reservation(
+        &mut map,
+        ConcreteProvider::Tavily,
+        Some("new"),
+        6,
+        "2026-12",
+    );
+    assert!(map["tavily"].budget.is_none());
+    assert!(map["tavily"].budget_refresh_due);
 }

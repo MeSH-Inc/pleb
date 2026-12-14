@@ -68,6 +68,7 @@ impl SearchEnvGuard {
             "TAVILY_API_KEY",
             "SERPER_API_KEY",
             "EXA_API_KEY",
+            "FIRECRAWL_API_KEY",
             "SEARXNG_URL",
             "PLEB_NO_KEYCHAIN",
             "PLEB_NO_HOME_CEF",
@@ -165,6 +166,7 @@ fn adversarial_auth_whitespace_env_falls_through_and_concurrent_writes_preserve_
         ("TAVILY_API_KEY", None),
         ("SERPER_API_KEY", None),
         ("EXA_API_KEY", None),
+        ("FIRECRAWL_API_KEY", None),
         ("SEARXNG_URL", None),
     ]);
     let dir = TempStateDir::new();
@@ -269,6 +271,7 @@ async fn adversarial_cli_zero_secret_leakage_in_json_and_verbose_logs() {
             .env("SEARXNG_URL", searxng_url)
             .env_remove("SERPER_API_KEY")
             .env_remove("EXA_API_KEY")
+            .env_remove("FIRECRAWL_API_KEY")
             .args(["--state-dir"])
             .arg(state_dir.path())
             .args(&args)
@@ -442,6 +445,7 @@ async fn adversarial_concurrent_brave_burst_spills_over_atomically_to_tavily() {
         freshness: None,
         site: None,
         extra_snippets: false,
+        budget: Default::default(),
     };
 
     let (res1, res2) = tokio::join!(
@@ -517,6 +521,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         freshness: None,
         site: None,
         extra_snippets: true,
+        budget: Default::default(),
     };
 
     let resp = search_with_endpoints(&ctx, "federated test", &opts, &endpoints)

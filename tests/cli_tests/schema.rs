@@ -1147,7 +1147,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
             let bytes = line.len();
             assert!(bytes < 9216, "tools/list response is {bytes} bytes");
             if id.is_string() {
-                assert_eq!(bytes, 9153, "tools/list wire bytes including LF");
+                assert_eq!(bytes, 9165, "tools/list wire bytes including LF");
             }
 
             eprintln!(

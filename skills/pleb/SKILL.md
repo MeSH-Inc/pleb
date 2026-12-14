@@ -108,19 +108,20 @@ For standalone SVG files, `pleb extract diagram.svg` returns embedded labels and
 
 - **Multi-provider search (`auto` balances configured providers with cooldown/burst pacing and intent routing; DuckDuckGo HTML fallback; collapses duplicate URL aliases into `Also at:` / `alternate_urls`, gates multi-excerpt quotes strictly behind `--extra-snippets`, and emits a one-line `Provider | Results | Time` `stderr` header unless `-q`/`--json`):**
   ```bash
-  pleb search -n 8 [--provider auto|brave|tavily|serper|exa|searxng|duckduckgo|federated] [--mode auto|exact|semantic] [--freshness day|week|month|year] [--site <domain>] [--extra-snippets] "<query>"
+  pleb search -n 8 [--provider auto|brave|tavily|serper|exa|firecrawl|searxng|duckduckgo|federated] [--mode auto|exact|semantic] [--freshness day|week|month|year] [--site <domain>] [--extra-snippets] [--budget balanced|free-only|ignore] "<query>"
   ```
 - **Tool-owned credential storage (`provider env -> PLEB_CREDENTIALS bundle -> <state_dir>/credentials.enc (AES-256-GCM wrapped by one macOS Keychain vault-key item) -> <state_dir>/credentials.json`):**
   ```bash
-  pleb auth set <brave|tavily|serper|exa|searxng|web-bot-auth-jwk|web-bot-auth-agent|cdp-access-client-id|cdp-access-client-secret|cdp-access-host> [--stdin] [--storage auto|keychain|file]
+  pleb auth set <brave|tavily|serper|exa|firecrawl|searxng|web-bot-auth-jwk|web-bot-auth-agent|cdp-access-client-id|cdp-access-client-secret|cdp-access-host> [--stdin] [--storage auto|keychain|file]
   pleb auth init-web-bot-auth --agent <https-url> [--storage auto|keychain|file] [--force]
   pleb auth remove <provider> [--storage auto|keychain|file]
   pleb auth status [--json]
+  pleb auth budget [--policy balanced|free-only|ignore] [<provider> [--monthly <credits> | --once <credits>] [--paid | --free] [--clear]]  # credit standing per provider; --policy also sets the MCP default
   pleb auth setup                                            # interactive: hidden prompt, store, verify per search provider
   pleb auth export [--include search,web-bot-auth,cdp-access]  # one PLEB_CREDENTIALS value for containers/cloud sandboxes
   ```
   Guiding a user through keys: read `pleb auth status --json` (or `pleb_status` over MCP), explain which providers are missing, and have the user run `pleb auth setup` or `pleb auth set <provider>` in their own terminal. Never ask the user to paste a key into the chat, and never run `pleb auth export` except piped directly into a secret store (`pleb auth export | gh secret set PLEB_CREDENTIALS`). Inside a local harness sandbox (Codex Seatbelt, Claude Code sandbox) the CLI cannot read Keychain or write `~/.pleb`; call the pleb MCP tools instead. In containers and cloud sandboxes, set `PLEB_CREDENTIALS` and a writable `PLEB_HOME`. The bundle carries search keys by default; `web-bot-auth` and `cdp-access` add signing identity and access tokens.
-  Value formats: `web-bot-auth-jwk` requires an Ed25519 private OKP JWK JSON object (`kty`, `crv`, `d`, `x`; multi-line JSON allowed via `--stdin`); `web-bot-auth-agent` requires an `https://` URL (no whitespace/query/fragment); `cdp-access-host` requires a bare `host[:port]` (no scheme/path); `searxng` requires an `http://` or `https://` base URL. Environment overrides: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`. Set `PLEB_NO_KEYCHAIN=1` (or `true`) to bypass macOS Keychain in hermetic/headless runs. Secrets are never accepted as positional CLI args, printed in status/error output, or leaked into daemon/CEF child processes.
+  Value formats: `web-bot-auth-jwk` requires an Ed25519 private OKP JWK JSON object (`kty`, `crv`, `d`, `x`; multi-line JSON allowed via `--stdin`); `web-bot-auth-agent` requires an `https://` URL (no whitespace/query/fragment); `cdp-access-host` requires a bare `host[:port]` (no scheme/path); `searxng` requires an `http://` or `https://` base URL. Environment overrides: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`. Set `PLEB_NO_KEYCHAIN=1` (or `true`) to bypass macOS Keychain in hermetic/headless runs. Secrets are never accepted as positional CLI args, printed in status/error output, or leaked into daemon/CEF child processes.
 - **Search-to-Batch Fetch pipeline:**
   ```bash
   pleb search --urls-only -n 5 "<query>" | pleb fetch - --jsonl --concurrency 4

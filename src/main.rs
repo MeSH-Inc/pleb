@@ -3,7 +3,10 @@ mod cli_output;
 mod evidence_command;
 mod skill_setup_command;
 
-use auth_command::{format_agent_identity_summary, run_auth_setup, run_sync_auth};
+use auth_command::{
+    format_agent_identity_summary, run_auth_budget, run_auth_setup, run_sync_auth,
+    AuthBudgetRequest,
+};
 use cli_output::{
     batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, emit_cli_error,
     feed_cue, fetch_stderr_cues, jsonl_omission_record, markdown_source_cue, plain_error_message,
@@ -25,7 +28,7 @@ use pleb::arguments::{Surface, ValidationContext};
 use pleb::auth;
 use pleb::cli::{
     AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
-    HookAction, SessionAction, SkillAction, StorageStateArguments,
+    HookAction, SearchCommandLine, SessionAction, SkillAction, StorageStateArguments,
 };
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
@@ -287,6 +290,12 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             command: Command::Auth {
                 action: AuthAction::Setup,
             },
+        })),
+        Command::Auth {
+            action: action @ AuthAction::Budget { .. },
+        } => SyncDispatch::Async(Box::new(Cli {
+            global: cli.global,
+            command: Command::Auth { action },
         })),
         Command::Auth { action } => SyncDispatch::Done(run_sync_auth(action, &config, quiet, json)),
         other => SyncDispatch::Async(Box::new(Cli {
@@ -1320,12 +1329,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             Ok(ExitCode::SUCCESS)
         }
-        Command::Search { arguments, .. } => {
+        Command::Search {
+            arguments,
+            command_line: SearchCommandLine { budget },
+            ..
+        } => {
             let SearchPlan {
                 query,
-                options: opts,
+                options: mut opts,
                 urls_only,
             } = arguments.plan();
+            opts.budget = budget;
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
             let response = search::search(&ctx, &query, &opts)
@@ -1358,6 +1372,29 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Command::Auth {
             action: AuthAction::Setup,
         } => run_auth_setup(config, json).await,
+        Command::Auth {
+            action:
+                AuthAction::Budget {
+                    policy,
+                    provider,
+                    monthly,
+                    once,
+                    paid,
+                    free,
+                    clear,
+                },
+        } => {
+            let request = AuthBudgetRequest {
+                policy,
+                provider,
+                monthly,
+                once,
+                paid,
+                free,
+                clear,
+            };
+            run_auth_budget(config, request, json).await
+        }
         Command::Auth { .. } => {
             unreachable!("sync auth commands are dispatched before runtime startup")
         }

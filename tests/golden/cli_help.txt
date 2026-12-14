@@ -476,7 +476,7 @@ Options:
           Search provider
           
           [default: auto]
-          [possible values: auto, brave, tavily, serper, exa, searxng, duckduckgo, federated]
+          [possible values: auto, brave, tavily, serper, exa, firecrawl, searxng, duckduckgo, federated]
 
       --mode <MODE>
           Routing intent
@@ -501,6 +501,11 @@ Options:
           Extra snippets.
           
           Requested from providers that support them.
+
+      --budget <BUDGET>
+          Credit budget policy for --provider auto and federated. balanced skips providers with no credits left and tries over-pace, one-time, or paid credit pools last; free-only uses only SearXNG, DuckDuckGo, and free allowances with known remaining credits; ignore keeps the fixed provider order. Defaults to the policy saved with `pleb auth budget --policy`, which MCP pleb_search also follows, else balanced.
+          
+          [possible values: balanced, free-only, ignore]
 
   -h, --help
           Print help (see a summary with '-h')
@@ -581,6 +586,7 @@ Commands:
   remove             Remove a stored search, Web Bot Auth, or CDP Access credential
   setup              Interactively store and verify search provider keys, one provider at a time
   export             Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
+  budget             Refresh and show search credit budgets, or declare one for a provider
   status             Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
   init-web-bot-auth  Generate an Ed25519 Web Bot Auth keypair and print its public directory JSON
   help               Print this message or the help of the given subcommand(s)

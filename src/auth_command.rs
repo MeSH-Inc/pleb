@@ -184,7 +184,9 @@ pub(crate) fn run_sync_auth(
             }
             Ok(ExitCode::SUCCESS)
         }
-        AuthAction::Setup => unreachable!("auth setup is async"),
+        AuthAction::Setup | AuthAction::Budget { .. } => {
+            unreachable!("auth setup and budget are async")
+        }
     }
 }
 
@@ -575,6 +577,12 @@ pub(crate) fn print_auth_statuses(statuses: &AuthStatusJson) {
         if let Some(code) = status.last_error_status {
             line.push_str(&format!(" | last_error: HTTP {code}"));
         }
+        if status.budget.is_some() {
+            line.push_str(&format!(
+                " | budget: {}",
+                format_budget_status(status.budget.as_ref())
+            ));
+        }
         println!("{line}");
     }
     println!(
@@ -585,4 +593,167 @@ pub(crate) fn print_auth_statuses(statuses: &AuthStatusJson) {
         "cdp-access: {}",
         format_cdp_access_summary(&statuses.cdp_access)
     );
+}
+
+/// Arguments of `pleb auth budget`.
+pub(crate) struct AuthBudgetRequest {
+    pub policy: Option<search::BudgetPolicy>,
+    pub provider: Option<CredentialProvider>,
+    pub monthly: Option<u64>,
+    pub once: Option<u64>,
+    pub paid: bool,
+    pub free: bool,
+    pub clear: bool,
+}
+
+/// Declares a budget for one provider, or refreshes usage endpoints and lists every budget.
+pub(crate) async fn run_auth_budget(
+    config: RuntimeConfig,
+    request: AuthBudgetRequest,
+    json: bool,
+) -> Result<ExitCode, CliError> {
+    let state_dir = config.state_dir.clone();
+    if let Some(provider) = request.provider {
+        if !provider.is_search_provider() || provider == CredentialProvider::Searxng {
+            return Err(CliError::invalid_input(format!(
+                "{} has no search credits to budget; choose brave, tavily, serper, exa, or firecrawl",
+                provider.as_str()
+            )));
+        }
+        let mut declarations = Vec::new();
+        if request.clear {
+            declarations.push(search::BudgetDeclaration::Clear);
+        }
+        if let Some(credits) = request.monthly {
+            declarations.push(search::BudgetDeclaration::Allowance {
+                credits,
+                period: search::AllowancePeriod::Monthly,
+            });
+        }
+        if let Some(credits) = request.once {
+            declarations.push(search::BudgetDeclaration::Allowance {
+                credits,
+                period: search::AllowancePeriod::Once,
+            });
+        }
+        if request.paid || request.free {
+            declarations.push(search::BudgetDeclaration::Paid(request.paid));
+        }
+        if declarations.is_empty() {
+            return Err(CliError::invalid_input(
+                "pass --monthly <credits>, --once <credits>, --paid, --free, or --clear",
+            ));
+        }
+        let mut entry = None;
+        for declaration in declarations {
+            entry = search::declare_user_budget(&state_dir, provider.as_str(), declaration)
+                .map_err(|e| CliError::runtime("auth_error", e))?;
+        }
+        if json {
+            print_json(&serde_json::json!({
+                "provider": provider.as_str(),
+                "declared": entry,
+            }))?;
+        } else {
+            match entry {
+                Some(budget) => println!("{}: {}", provider.as_str(), format_user_budget(&budget)),
+                None => println!("{}: budget declaration removed", provider.as_str()),
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(policy) = request.policy {
+        search::set_saved_policy(&state_dir, policy)
+            .map_err(|e| CliError::runtime("auth_error", e))?;
+    }
+    let policy = search::saved_policy(&state_dir);
+    let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
+    search::refresh_stale_budgets(&ctx, &search::UsageEndpoints::default(), true).await;
+    let statuses = search::search_provider_statuses(&state_dir)
+        .map_err(|e| CliError::runtime("auth_error", e))?;
+    let budgets: BTreeMap<String, Option<search::BudgetStatus>> = statuses
+        .into_iter()
+        .filter(|(name, status)| {
+            name != "searxng" && (status.configured || status.budget.is_some())
+        })
+        .map(|(name, status)| (name, status.budget))
+        .collect();
+    if json {
+        print_json(&serde_json::json!({
+            "policy": policy,
+            "providers": budgets,
+        }))?;
+    } else if budgets.is_empty() {
+        println!("policy: {}", policy_label(policy));
+        println!("No metered search provider is configured.");
+    } else {
+        println!("policy: {}", policy_label(policy));
+        for (name, budget) in &budgets {
+            println!("{name}: {}", format_budget_status(budget.as_ref()));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn policy_label(policy: search::BudgetPolicy) -> &'static str {
+    match policy {
+        search::BudgetPolicy::Balanced => "balanced",
+        search::BudgetPolicy::FreeOnly => "free-only",
+        search::BudgetPolicy::Ignore => "ignore",
+    }
+}
+
+fn format_user_budget(budget: &search::UserBudget) -> String {
+    let mut parts = Vec::new();
+    match (budget.allowance, budget.period) {
+        (Some(credits), Some(search::AllowancePeriod::Monthly)) => {
+            parts.push(format!("{credits} credits per UTC month"));
+        }
+        (Some(credits), Some(search::AllowancePeriod::Once)) => {
+            parts.push(format!("one-time pool of {credits} credits"));
+        }
+        _ => {}
+    }
+    parts.push(if budget.paid { "paid" } else { "free" }.to_string());
+    parts.join(", ")
+}
+
+pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> String {
+    let Some(budget) = budget else {
+        return "budget unknown (no usage report; declare one with `pleb auth budget <provider> --monthly <credits>`)".to_string();
+    };
+    let mut parts = Vec::new();
+    match (budget.remaining, budget.limit) {
+        (Some(remaining), Some(limit)) => parts.push(format!("{remaining}/{limit} credits left")),
+        (Some(remaining), None) => parts.push(format!("{remaining} credits left")),
+        _ => {}
+    }
+    parts.push(
+        match budget.standing {
+            search::BudgetStanding::Unmetered => "unmetered",
+            search::BudgetStanding::OnPace => "on pace",
+            search::BudgetStanding::Unknown => "unknown",
+            search::BudgetStanding::Conserve => "conserved (tried after on-pace providers)",
+            search::BudgetStanding::Exhausted => "exhausted (skipped)",
+        }
+        .to_string(),
+    );
+    if budget.paid {
+        parts.push("paid".to_string());
+    }
+    if let Some(end) = budget.cycle_end_epoch_secs {
+        parts.push(format!("resets {}", search::state::format_rfc3339_utc(end)));
+    }
+    if let Some(source) = budget.source {
+        parts.push(
+            match source {
+                search::BudgetSource::Header => "from response headers",
+                search::BudgetSource::UsageEndpoint => "from usage endpoint",
+                search::BudgetSource::User => "declared",
+            }
+            .to_string(),
+        );
+    }
+    parts.join(", ")
 }

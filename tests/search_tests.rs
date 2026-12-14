@@ -29,6 +29,7 @@ const ALL_CRED_ENV_VARS: &[&str] = &[
     "TAVILY_API_KEY",
     "SERPER_API_KEY",
     "EXA_API_KEY",
+    "FIRECRAWL_API_KEY",
     "SEARXNG_URL",
 ];
 
@@ -1902,4 +1903,282 @@ fn offline_search_deduplicates_markdown_index_only() {
     assert_eq!(collapsed, 1);
     assert_eq!(kept.len(), 4);
     assert_eq!(kept[0].url, "https://example.org/foo/");
+}
+
+/// docs/34: Firecrawl request mapping, Brave header budgets, usage-endpoint refresh, and
+/// credit-aware routing under `balanced` and `free-only`.
+#[tokio::test]
+async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
+    use pleb::search::{
+        declare_user_budget, AllowancePeriod, BudgetDeclaration, BudgetPolicy, BudgetStanding,
+        UsageEndpoints,
+    };
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let state_dir = state_guard.path().to_path_buf();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let (firecrawl_base, firecrawl_reqs, firecrawl_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"success":true,"data":{"web":[{"url":"https://firecrawl.example/a","title":"From Firecrawl","description":"f"}]}}"#,
+        )
+    })
+    .await;
+    let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"web":{"results":[{"title":"From Brave","url":"https://brave.example","description":"b"}]}}"#,
+        )
+        .with_header("X-RateLimit-Limit", "1, 2000")
+        .with_header("X-RateLimit-Remaining", "1, 0")
+        .with_header("X-RateLimit-Reset", "1, 86400")
+    })
+    .await;
+    let (serper_base, serper_reqs, serper_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"organic":[{"title":"From Serper","link":"https://serper.example","snippet":"s"}]}"#,
+        )
+    })
+    .await;
+    let (tavily_base, tavily_reqs, tavily_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"title":"From Tavily","url":"https://tavily.example","content":"t"}]}"#,
+        )
+    })
+    .await;
+    let (tavily_usage_base, tavily_usage_reqs, tavily_usage_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"key":{"usage":1000,"limit":null},"account":{"current_plan":"Researcher","plan_usage":1000,"plan_limit":1000}}"#,
+        )
+    })
+    .await;
+    let period_start = pleb::search::state::format_rfc3339_utc(now - 86_400);
+    let period_end = pleb::search::state::format_rfc3339_utc(now + 29 * 86_400);
+    let firecrawl_usage_body = format!(
+        r#"{{"success":true,"data":{{"remainingCredits":990,"planCredits":1000,"billingPeriodStart":"{period_start}","billingPeriodEnd":"{period_end}"}}}}"#
+    );
+    let (firecrawl_usage_base, firecrawl_usage_reqs, firecrawl_usage_srv) =
+        spawn_mock_server(move |_, _| MockHttpResponse::json(200, firecrawl_usage_body.clone()))
+            .await;
+
+    let endpoints = ProviderEndpoints {
+        brave_url: format!("{brave_base}/web/search"),
+        tavily_url: format!("{tavily_base}/search"),
+        serper_url: format!("{serper_base}/search"),
+        firecrawl_url: format!("{firecrawl_base}/v2/search"),
+        usage: Some(UsageEndpoints {
+            tavily_url: format!("{tavily_usage_base}/usage"),
+            firecrawl_url: format!("{firecrawl_usage_base}/v2/team/credit-usage"),
+        }),
+        ..ProviderEndpoints::default()
+    };
+    let ctx = test_ctx(state_dir.clone());
+    let _env = EnvGuard::new(&[
+        ("BRAVE_API_KEY", "b-key"),
+        ("TAVILY_API_KEY", "t-key"),
+        ("FIRECRAWL_API_KEY", "f-key"),
+    ]);
+
+    // 1. Explicit Firecrawl maps freshness, site, limit, and skips scraping.
+    let r = search_with_endpoints(
+        &ctx,
+        "tokio runtime",
+        &SearchOptions {
+            limit: SearchLimit::new(5).unwrap(),
+            provider: SearchProvider::Firecrawl,
+            freshness: Some(Freshness::Week),
+            site: Some("docs.rs".to_string()),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.provider, "firecrawl");
+    assert_eq!(r.results[0].url, "https://firecrawl.example/a");
+    let req = firecrawl_reqs.lock().unwrap()[0].clone();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.target, "/v2/search");
+    assert_eq!(
+        req.headers.get("authorization").map(String::as_str),
+        Some("Bearer f-key")
+    );
+    let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+    assert_eq!(body["query"], "site:docs.rs tokio runtime");
+    assert_eq!(body["limit"], 5);
+    assert_eq!(body["sources"][0]["type"], "web");
+    assert_eq!(body["sources"][0]["tbs"], "qdr:w");
+    assert_eq!(body["enrichment"], false);
+    assert!(body.get("scrapeOptions").is_none());
+
+    // 2. Brave's monthly rate-limit headers become a budget snapshot (0 left: exhausted).
+    search_with_endpoints(
+        &ctx,
+        "anything",
+        &SearchOptions {
+            provider: SearchProvider::Brave,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    let statuses = search_provider_statuses(&state_dir).unwrap();
+    let brave_budget = statuses["brave"].budget.clone().unwrap();
+    assert_eq!(brave_budget.standing, BudgetStanding::Exhausted);
+    assert_eq!(
+        (brave_budget.remaining, brave_budget.limit),
+        (Some(0), Some(2000))
+    );
+
+    // Explicit searches refreshed the usage endpoints once; the TTL holds further refreshes.
+    assert_eq!(tavily_usage_reqs.lock().unwrap().len(), 1);
+    assert_eq!(firecrawl_usage_reqs.lock().unwrap().len(), 1);
+    assert_eq!(
+        tavily_usage_reqs.lock().unwrap()[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer t-key")
+    );
+    let statuses = search_provider_statuses(&state_dir).unwrap();
+    assert_eq!(
+        statuses["tavily"].budget.as_ref().unwrap().standing,
+        BudgetStanding::Exhausted
+    );
+    let firecrawl_budget = statuses["firecrawl"].budget.clone().unwrap();
+    assert_eq!(firecrawl_budget.standing, BudgetStanding::OnPace);
+    // 990 reported, minus nothing: the explicit search happened before the refresh landed.
+    assert!(firecrawl_budget.remaining.unwrap() <= 990);
+
+    // 3. Balanced auto skips exhausted Brave (general order) and Tavily (semantic order).
+    let general = search_with_endpoints(
+        &ctx,
+        "how does rust async work",
+        &SearchOptions::default(),
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(general.provider, "firecrawl");
+    assert!(general.fallback_from.contains(&"brave"));
+    let semantic = search_with_endpoints(
+        &ctx,
+        "papers about retrieval augmented agents",
+        &SearchOptions {
+            mode: SearchMode::Semantic,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(semantic.provider, "firecrawl");
+    assert!(semantic.fallback_from.contains(&"tavily"));
+    assert!(tavily_reqs.lock().unwrap().is_empty());
+    assert_eq!(tavily_usage_reqs.lock().unwrap().len(), 1);
+
+    // 4. Serper has no usage report: balanced tries it, free-only refuses it.
+    std::env::set_var("SERPER_API_KEY", "s-key");
+    let free_only = search_with_endpoints(
+        &ctx,
+        "how does rust async work",
+        &SearchOptions {
+            budget: Some(BudgetPolicy::FreeOnly),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(free_only.provider, "firecrawl");
+    assert!(free_only.fallback_from.contains(&"serper"));
+    assert!(serper_reqs.lock().unwrap().is_empty());
+
+    // A saved policy applies when a search passes none (MCP `pleb_search`).
+    pleb::search::set_saved_policy(&state_dir, BudgetPolicy::FreeOnly).unwrap();
+    let saved = search_with_endpoints(
+        &ctx,
+        "how does rust async work",
+        &SearchOptions::default(),
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.provider, "firecrawl");
+    assert!(saved.fallback_from.contains(&"serper"));
+    pleb::search::set_saved_policy(&state_dir, BudgetPolicy::Balanced).unwrap();
+
+    // 5. A one-time Serper pool of 1 credit is conserved, then exhausted after one search.
+    declare_user_budget(
+        &state_dir,
+        "serper",
+        BudgetDeclaration::Allowance {
+            credits: 1,
+            period: AllowancePeriod::Once,
+        },
+    )
+    .unwrap();
+    let pinned = search_with_endpoints(
+        &ctx,
+        "anything",
+        &SearchOptions {
+            provider: SearchProvider::Serper,
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pinned.provider, "serper");
+    let statuses = search_provider_statuses(&state_dir).unwrap();
+    assert_eq!(
+        statuses["serper"].budget.as_ref().unwrap().standing,
+        BudgetStanding::Exhausted
+    );
+    let after = search_with_endpoints(
+        &ctx,
+        "how does rust async work",
+        &SearchOptions::default(),
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.provider, "firecrawl");
+    assert!(after.fallback_from.contains(&"serper"));
+    assert_eq!(serper_reqs.lock().unwrap().len(), 1);
+
+    // 6. `ignore` keeps the fixed order and dispatches exhausted Brave first (after the
+    // Brave burst window, which would otherwise demote it).
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let ignored = search_with_endpoints(
+        &ctx,
+        "how does rust async work",
+        &SearchOptions {
+            budget: Some(BudgetPolicy::Ignore),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ignored.provider, "brave");
+
+    for srv in [
+        firecrawl_srv,
+        brave_srv,
+        serper_srv,
+        tavily_srv,
+        tavily_usage_srv,
+        firecrawl_usage_srv,
+    ] {
+        srv.abort();
+    }
 }

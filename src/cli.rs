@@ -357,6 +357,8 @@ pub enum Command {
         #[command(flatten)]
         arguments: SearchArguments,
         #[command(flatten)]
+        command_line: SearchCommandLine,
+        #[command(flatten)]
         network: NetworkArguments,
     },
     /// Manage stored search, agent identity, and CDP Access credentials
@@ -499,6 +501,21 @@ pub struct FetchCommandLine {
     pub output_dir: Option<PathBuf>,
 }
 
+/// Command-line-only arguments of `pleb search`.
+#[derive(clap::Args, JsonSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SearchCommandLine {
+    /// Credit budget policy.
+    ///
+    /// Applies to `--provider auto` and `federated`. Without it, the policy saved with
+    /// `pleb auth budget --policy` applies (MCP `pleb_search` follows it too), else `balanced`.
+    #[arg(
+        long,
+        value_enum,
+        long_help = "Credit budget policy for --provider auto and federated. balanced skips providers with no credits left and tries over-pace, one-time, or paid credit pools last; free-only uses only SearXNG, DuckDuckGo, and free allowances with known remaining credits; ignore keeps the fixed provider order. Defaults to the policy saved with `pleb auth budget --policy`, which MCP pleb_search also follows, else balanced."
+    )]
+    pub budget: Option<crate::search::BudgetPolicy>,
+}
+
 /// Command-line-only arguments of `pleb extract`.
 #[derive(clap::Args, JsonSchema, Clone, Debug, PartialEq, Eq)]
 pub struct ExtractCommandLine {
@@ -584,6 +601,30 @@ pub enum AuthAction {
         /// Credential groups to include; web-bot-auth and cdp-access carry signing identity and access tokens
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [CredentialGroup::Search])]
         include: Vec<CredentialGroup>,
+    },
+    /// Refresh and show search credit budgets, or declare one for a provider
+    Budget {
+        /// Save the default credit budget policy for searches without --budget, including MCP
+        #[arg(long, value_enum, conflicts_with = "provider")]
+        policy: Option<crate::search::BudgetPolicy>,
+        /// Search provider to declare a budget for; omit to refresh and list every budget
+        #[arg(value_enum)]
+        provider: Option<CredentialProvider>,
+        /// Monthly credit allowance that resets at the start of each UTC month
+        #[arg(long, requires = "provider", conflicts_with_all = ["once", "clear"])]
+        monthly: Option<u64>,
+        /// One-time credit pool, spent down until declared again
+        #[arg(long, requires = "provider", conflicts_with = "clear")]
+        once: Option<u64>,
+        /// Mark the provider's credits as paid; --budget free-only skips paid credits
+        #[arg(long, requires = "provider", conflicts_with_all = ["free", "clear"])]
+        paid: bool,
+        /// Mark the provider's credits as free again
+        #[arg(long, requires = "provider", conflicts_with = "clear")]
+        free: bool,
+        /// Remove the provider's declared allowance and paid mark
+        #[arg(long, requires = "provider")]
+        clear: bool,
     },
     /// Show search provider, Web Bot Auth, and CDP Access credential and cooldown status
     Status {

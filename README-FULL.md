@@ -37,7 +37,7 @@ Key capabilities beyond upstream `wickproject/wick`:
 - **HTTP Message Signatures (`web-bot-auth`)**: Optional RFC 9421 Ed25519 request signing on outbound HTTPS requests (`pleb auth set web-bot-auth-jwk`, disabled per invocation with `--no-web-bot-auth`).
 - **Structured source negotiation and first-class non-HTML parsing**: Rewrites GitHub, GitLab, and Gist pages to raw source, follows advertised Markdown mirrors, negotiates `text/markdown`, converts RSS/Atom/JSON feeds to Markdown digests, extracts YouTube metadata and captions, and cleans WebVTT/SRT transcripts.
 - **Single-parse `O(N)` DOM extraction and zero-fetch resource indexing**: Prunes chrome, rescues code tables, math, and SVG labels, indexes high-salience linked assets without extra requests, and stages binary artifacts on demand with magic-byte verification.
-- **Multi-provider search and local credential storage (`pleb auth`)**: Balances queries across `brave`, `tavily`, `serper`, `exa`, `searxng`, `duckduckgo`, and `federated` modes with cooldown tracking, burst pacing, intent routing, and tool-owned credentials.
+- **Multi-provider search and local credential storage (`pleb auth`)**: Balances queries across `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, and `federated` modes with credit-aware budgets, cooldown tracking, burst pacing, intent routing, and tool-owned credentials.
 
 ### Behavioral Boundaries
 
@@ -487,16 +487,37 @@ Staged files are written atomically to `<state_dir>/artifacts/<hash>-<name>.<ext
 
 ### Search Providers and Routing
 
-`pleb search` supports six concrete providers (`brave`, `tavily`, `serper`, `exa`, `searxng`, and zero-key `duckduckgo`) plus two orchestration modes (`auto` and `federated`):
+`pleb search` supports seven concrete providers (`brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, and zero-key `duckduckgo`) plus two orchestration modes (`auto` and `federated`):
 
 - **`--provider auto` *(default)***: Routes queries to the highest-priority configured and healthy provider according to `--mode`, `--extra-snippets`, and query shape, falling back to `duckduckgo` if no API provider is configured or all configured providers fail:
-  - `--mode semantic`: `exa -> tavily -> brave -> serper -> searxng -> duckduckgo`
-  - `--mode exact` (or lexical needle detected in `--mode auto`: quoted phrases, `::` scope operators, `E0382`-style error codes, `ERR_*`, `0x*` hex tokens, or path/namespace tokens): `searxng -> serper -> brave -> tavily -> exa -> duckduckgo`
-  - `--mode auto` with `--extra-snippets`: `brave -> tavily -> exa -> serper -> searxng -> duckduckgo`
-  - `--mode auto` general query: `searxng -> brave -> serper -> tavily -> exa -> duckduckgo`
+  - `--mode semantic`: `exa -> tavily -> firecrawl -> brave -> serper -> searxng -> duckduckgo`
+  - `--mode exact` (or lexical needle detected in `--mode auto`: quoted phrases, `::` scope operators, `E0382`-style error codes, `ERR_*`, `0x*` hex tokens, or path/namespace tokens): `searxng -> serper -> brave -> firecrawl -> tavily -> exa -> duckduckgo`
+  - `--mode auto` with `--extra-snippets`: `brave -> tavily -> exa -> serper -> firecrawl -> searxng -> duckduckgo`
+  - `--mode auto` general query: `searxng -> brave -> serper -> firecrawl -> tavily -> exa -> duckduckgo`
 - **`--provider federated`**: Queries configured healthy providers concurrently and merges rankings using deterministic Reciprocal Rank Fusion (`RRF`, `k = 60`).
 
 Provider health, monthly UTC request counts, error cooldowns, and Brave burst pacing (`1100ms` window, spilling to the next healthy provider in `auto` mode) are tracked in `<state_dir>/search-state.json` under an exclusive `search-state.lock`.
+
+`firecrawl` searches with `POST /v2/search` and never requests scraping (`pleb` fetches pages itself), so one search costs 2 Firecrawl credits per 10 results.
+
+### Credit Budgets (`--budget`, `pleb auth budget`)
+
+`auto` and `federated` routing weigh each metered provider's remaining credits (docs/34):
+
+- **Sources**: Brave's `X-RateLimit-*` monthly values on every response; Tavily `GET /usage` and Firecrawl `GET /v2/team/credit-usage`, refreshed beside a search at most once an hour (or after an HTTP 402/432/433 quota failure); declared allowances for providers that report nothing (`serper`, `exa`). Every successful search subtracts its estimated cost until the next report.
+- **Standing**: `on_pace` (enough credits left for the time left in the cycle), `unknown` (nothing reported or declared), `conserve` (burning faster than the cycle, a one-time pool, or credits marked paid), `exhausted` (less than one search left), or `unmetered` (`searxng`, `duckduckgo`).
+- **`--budget balanced`** *(default; CLI flag, otherwise the policy saved with `pleb auth budget --policy`, which MCP `pleb_search` also follows)*: skips `exhausted` providers and tries `conserve` providers after the rest, keeping intent order within each group; `duckduckgo` stays last. **`--budget free-only`** dispatches only `searxng`, `duckduckgo`, and free allowances with known remaining credits. **`--budget ignore`** keeps the fixed order. A pinned `--provider` is never re-routed. Budget-skipped providers appear in `fallback_from` and in the all-failed error.
+
+```bash
+pleb auth budget
+pleb auth budget --policy free-only
+pleb auth budget serper --once 2500
+pleb auth budget exa --monthly 1000
+pleb auth budget tavily --paid
+pleb auth budget serper --clear
+```
+
+Declarations live in `<state_dir>/search-budgets.json`, which `pleb session clear` keeps. `pleb auth status --json`, `pleb status --json`, and `pleb_status` report each provider's `budget` (`standing`, `remaining`, `limit`, `cycle_end_epoch_secs`, `source`, `paid`).
 
 ### WebMCP Tool Indexing (`--tools`)
 
@@ -522,9 +543,9 @@ pleb auth status --json
 pleb auth remove tavily
 ```
 
-- **Supported providers**: `brave`, `tavily`, `serper`, `exa`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`.
+- **Supported providers**: `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`.
 - **Guided setup**: `pleb auth setup` walks through each search provider in an interactive terminal: where to get a key, what `auto` routing uses it for, a hidden prompt (Enter skips), storage under `--storage auto`, and one single-result verification query. It skips providers that are already configured and exits `1` if any new key fails verification (the key stays stored).
-- **Resolution precedence**: Provider environment variable (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`) -> `PLEB_CREDENTIALS` bundle -> `<state_dir>/credentials.enc` (`0o600` AES-256-GCM vault wrapped by one `vault-key` item in macOS Keychain under service `pleb`; skipped with zero Keychain calls when absent or when `PLEB_NO_KEYCHAIN=1`) -> `<state_dir>/credentials.json` (`0o600`).
+- **Resolution precedence**: Provider environment variable (`BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`) -> `PLEB_CREDENTIALS` bundle -> `<state_dir>/credentials.enc` (`0o600` AES-256-GCM vault wrapped by one `vault-key` item in macOS Keychain under service `pleb`; skipped with zero Keychain calls when absent or when `PLEB_NO_KEYCHAIN=1`) -> `<state_dir>/credentials.json` (`0o600`).
 - **Input hygiene**: `pleb auth set` never accepts secrets as positional arguments. Interactive mode reads from `/dev/tty` with echo disabled; `--stdin` accepts printable ASCII up to `4096` bytes (multi-line JSON whitespace is allowed solely for `web-bot-auth-jwk` and canonicalized on store). Child `daemon.sock` and CEF processes explicitly scrub all credential env vars and `PLEB_CDP_URL`. In-memory secret buffers are zeroized on drop, and `pleb auth status` never prints secret values, private keys, or Access tokens.
 - **Cooldown reset**: `pleb auth set` and `pleb auth remove` clear any stale cooldown entry for that provider. `pleb auth remove` warns on `stderr` if the provider's environment variable or `PLEB_CREDENTIALS` still supplies it.
 
@@ -811,12 +832,13 @@ pleb search --extra-snippets "cronet http2"
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
 | `-n`, `--limit` | `limit` | integer `1..=20` | `8` | Result count. |
-| `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
+| `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
 | `--freshness` | `freshness` | `day`, `week`, `month`, `year` | — | Recency filter. |
 | `--site` | `site` | string | — | Domain filter. Prepends `site:<domain>` to the query. |
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
+| `--budget` | — | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `--provider auto` and `federated`. Without it, the policy saved with `pleb auth budget --policy` applies (MCP `pleb_search` follows it too), else `balanced`. |
 <!-- /pleb:reference -->
 
 `--freshness` applies the requested time filter to each provider tried under `--provider auto`, including the DuckDuckGo fallback. It leaves routing order unchanged. `--provider auto` balances configured providers and `federated` merges them with reciprocal rank fusion; `--mode` steers routing order under `auto`. `--site` strips the scheme and slashes from the domain. Extra snippets are suppressed unless `--extra-snippets` is set, even when a provider returns them. `--urls-only` prints one bare URL per line and an empty `stdout` on zero results.
@@ -827,9 +849,10 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 
 | Subcommand | Description |
 | :--- | :--- |
-| `pleb auth set <provider> [--stdin] [--storage <auto\|keychain\|file>]` | Stores a credential (`brave`, `tavily`, `serper`, `exa`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`) via hidden TTY prompt or `--stdin` and clears stale search cooldowns. |
+| `pleb auth set <provider> [--stdin] [--storage <auto\|keychain\|file>]` | Stores a credential (`brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `web-bot-auth-jwk`, `web-bot-auth-agent`, `cdp-access-client-id`, `cdp-access-client-secret`, `cdp-access-host`) via hidden TTY prompt or `--stdin` and clears stale search cooldowns. |
 | `pleb auth remove <provider> [--storage <auto\|keychain\|file>]` | Deletes stored credentials, clears cooldowns, and warns if an env var still overrides the provider. |
 | `pleb auth init-web-bot-auth --agent <URL> [--storage <auto\|keychain\|file>] [--force]` | Generates an Ed25519 keypair + validates `agent`, stores `web-bot-auth-jwk` & `web-bot-auth-agent`, and prints public directory JSON (no private `"d"` key material emitted). |
+| `pleb auth budget [--policy <balanced\|free-only\|ignore>] [<provider> [--monthly <credits> \| --once <credits>] [--paid \| --free] [--clear]]` | Without a provider, saves the default search budget policy (`--policy`), refreshes Tavily and Firecrawl usage, and lists every search budget; with one, declares a monthly or one-time allowance, marks credits paid or free, or clears the declaration. |
 | `pleb auth status` | Reports search provider statuses, `agent_identity` (`keyid`), and `cdp_access` (`access_host`) configuration (supports `--json`). |
 
 ### `pleb crawl` and `pleb map`
@@ -923,7 +946,7 @@ Boolean variables accept `1`, `true`, `yes`, or `on` to enable and `0`, `false`,
 | `PLEB_NO_DAEMON` | Default for `--no-daemon` (bypass `daemon.sock`). |
 | `PLEB_DAEMON_IDLE_SECONDS` | Default for `--daemon-idle-timeout` (seconds, default `300`). |
 | `PLEB_TIMEZONE` | Optional IANA timezone override injected into CEF `Intl.DateTimeFormat`. |
-| `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL` | Search provider credentials; take precedence over macOS Keychain and `<state_dir>/credentials.json`. |
+| `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL` | Search provider credentials; take precedence over macOS Keychain and `<state_dir>/credentials.json`. |
 | `PLEB_CREDENTIALS` | Credential bundle from `pleb auth export` (`pleb-credentials-v1:...`); checked after the individual provider variables and before the Keychain vault and `credentials.json`. |
 | `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT` | Ed25519 private JWK and `https://` signature-agent URL for RFC 9421 Web Bot Auth signing. |
 | `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST` | Host-scoped Cloudflare Access service-token credentials attached only when `wss://` CDP host matches `PLEB_CDP_ACCESS_HOST`. |

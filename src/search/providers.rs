@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::context::{RuntimeContext, SearchRedirectError};
 
+use super::budget::{parse_brave_rate_headers, BudgetSnapshot};
 use super::state::{exa_start_published_date, now_epoch_secs, parse_retry_after};
 use super::{
     build_effective_query, normalize_site, ConcreteProvider, Freshness, ProviderEndpoints,
@@ -40,11 +41,28 @@ impl std::error::Error for ProviderFailure {}
 
 const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Results of one successful provider dispatch.
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderSuccess {
+    pub results: Vec<SearchResult>,
+    /// Remaining credits reported by the response itself (Brave headers).
+    pub observed_budget: Option<BudgetSnapshot>,
+}
+
+impl ProviderSuccess {
+    fn new(results: Vec<SearchResult>) -> Self {
+        Self {
+            results,
+            observed_budget: None,
+        }
+    }
+}
+
 pub(crate) async fn execute_provider_request(
     provider: ConcreteProvider,
     request: Http1RequestBuilder,
     now_secs: u64,
-) -> Result<String, ProviderFailure> {
+) -> Result<(String, Option<BudgetSnapshot>), ProviderFailure> {
     let mut resp = request.send().await.map_err(|err| {
         let err = anyhow::Error::new(err.without_url());
         let detail = err
@@ -71,6 +89,17 @@ pub(crate) async fn execute_provider_request(
         )
     };
     if status.is_success() {
+        let observed_budget = if provider == ConcreteProvider::Brave {
+            let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
+            parse_brave_rate_headers(
+                header("x-ratelimit-limit"),
+                header("x-ratelimit-remaining"),
+                header("x-ratelimit-reset"),
+                now_secs,
+            )
+        } else {
+            None
+        };
         let is_encoded = crate::transport::encoding::parse_content_encodings(resp.headers())
             .ok()
             .flatten()
@@ -109,8 +138,9 @@ pub(crate) async fn execute_provider_request(
                 )
             }
         })?;
-        return Ok(String::from_utf8(body)
-            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()));
+        let body = String::from_utf8(body)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        return Ok((body, observed_budget));
     }
 
     let retry_after = resp
@@ -231,24 +261,25 @@ pub(crate) async fn execute_json_provider(
     limit: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
+) -> Result<ProviderSuccess, ProviderFailure> {
     let now_secs = now_epoch_secs();
     let effective_query = build_effective_query(raw_query, options.site.as_deref());
 
-    match provider {
-        ConcreteProvider::Brave => {
-            search_brave(
-                client,
-                timeout,
-                &endpoints.brave_url,
-                &effective_query,
-                limit,
-                secret,
-                options,
-                now_secs,
-            )
-            .await
-        }
+    if provider == ConcreteProvider::Brave {
+        return search_brave(
+            client,
+            timeout,
+            &endpoints.brave_url,
+            &effective_query,
+            limit,
+            secret,
+            options,
+            now_secs,
+        )
+        .await;
+    }
+    let results = match provider {
+        ConcreteProvider::Brave => unreachable!("brave is dispatched above"),
         ConcreteProvider::Tavily => {
             search_tavily(
                 client,
@@ -302,12 +333,26 @@ pub(crate) async fn execute_json_provider(
             )
             .await
         }
+        ConcreteProvider::Firecrawl => {
+            search_firecrawl(
+                client,
+                timeout,
+                &endpoints.firecrawl_url,
+                &effective_query,
+                limit,
+                secret,
+                options,
+                now_secs,
+            )
+            .await
+        }
         ConcreteProvider::DuckDuckGo => Err(ProviderFailure::new(
             None,
             0,
             "duckduckgo must be dispatched via TransportClient".to_string(),
         )),
-    }
+    }?;
+    Ok(ProviderSuccess::new(results))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,7 +365,7 @@ async fn search_brave(
     api_key: &str,
     options: &SearchOptions,
     now_secs: u64,
-) -> Result<Vec<SearchResult>, ProviderFailure> {
+) -> Result<ProviderSuccess, ProviderFailure> {
     let encoded = crate::extract::url::percent_encode(effective_query);
     let mut url = format!("{endpoint}?count={limit}&q={encoded}");
     if let Some(f) = options.freshness {
@@ -336,9 +381,14 @@ async fn search_brave(
         .timeout(timeout)
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json");
-    let body = execute_provider_request(ConcreteProvider::Brave, req, now_secs).await?;
-    parse_brave_json(&body, limit, options.extra_snippets)
-        .map_err(|err| parse_failure(ConcreteProvider::Brave, err))
+    let (body, observed_budget) =
+        execute_provider_request(ConcreteProvider::Brave, req, now_secs).await?;
+    let results = parse_brave_json(&body, limit, options.extra_snippets)
+        .map_err(|err| parse_failure(ConcreteProvider::Brave, err))?;
+    Ok(ProviderSuccess {
+        results,
+        observed_budget,
+    })
 }
 
 #[derive(Serialize)]
@@ -391,7 +441,7 @@ async fn search_tavily(
         .header("Accept", "application/json")
         .header(CONTENT_TYPE, "application/json")
         .body(body_bytes);
-    let body = execute_provider_request(ConcreteProvider::Tavily, req, now_secs).await?;
+    let (body, _) = execute_provider_request(ConcreteProvider::Tavily, req, now_secs).await?;
     parse_tavily_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Tavily, err))
 }
@@ -430,7 +480,7 @@ async fn search_serper(
         .header("Accept", "application/json")
         .header(CONTENT_TYPE, "application/json")
         .body(body_bytes);
-    let body = execute_provider_request(ConcreteProvider::Serper, req, now_secs).await?;
+    let (body, _) = execute_provider_request(ConcreteProvider::Serper, req, now_secs).await?;
     parse_serper_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Serper, err))
 }
@@ -496,9 +546,115 @@ async fn search_exa(
         .header("Accept", "application/json")
         .header(CONTENT_TYPE, "application/json")
         .body(body_bytes);
-    let body = execute_provider_request(ConcreteProvider::Exa, req, now_secs).await?;
+    let (body, _) = execute_provider_request(ConcreteProvider::Exa, req, now_secs).await?;
     parse_exa_json(&body, limit, options.extra_snippets)
         .map_err(|err| parse_failure(ConcreteProvider::Exa, err))
+}
+
+#[derive(Serialize)]
+struct FirecrawlSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tbs: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct FirecrawlRequest<'a> {
+    query: &'a str,
+    limit: usize,
+    sources: [FirecrawlSource; 1],
+    enrichment: bool,
+}
+
+/// Firecrawl search without `scrapeOptions`: pleb fetches pages itself, so a search costs only
+/// the base search credits (docs/34).
+#[allow(clippy::too_many_arguments)]
+async fn search_firecrawl(
+    client: &Http1Client,
+    timeout: Duration,
+    endpoint: &str,
+    effective_query: &str,
+    limit: usize,
+    api_key: &str,
+    options: &SearchOptions,
+    now_secs: u64,
+) -> Result<Vec<SearchResult>, ProviderFailure> {
+    let payload = FirecrawlRequest {
+        query: effective_query,
+        limit,
+        sources: [FirecrawlSource {
+            kind: "web",
+            tbs: options.freshness.map(Freshness::serper_tbs),
+        }],
+        enrichment: false,
+    };
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err.into()))?;
+    let req = client
+        .post(endpoint)
+        .timeout(timeout)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "application/json")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body_bytes);
+    let (body, _) = execute_provider_request(ConcreteProvider::Firecrawl, req, now_secs).await?;
+    parse_firecrawl_json(&body, limit)
+        .map_err(|err| parse_failure(ConcreteProvider::Firecrawl, err))
+}
+
+#[derive(Deserialize)]
+struct FirecrawlPayload {
+    #[serde(default)]
+    data: Option<FirecrawlData>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FirecrawlData {
+    Sources {
+        #[serde(default)]
+        web: Vec<FirecrawlResult>,
+    },
+    Legacy(Vec<FirecrawlResult>),
+}
+
+#[derive(Deserialize)]
+struct FirecrawlResult {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Parses Firecrawl `/v2/search` (`data.web[]`) and the legacy `/v1/search` (`data[]`) shapes.
+pub(crate) fn parse_firecrawl_json(json_str: &str, max: usize) -> Result<Vec<SearchResult>> {
+    let payload: FirecrawlPayload = serde_json::from_str(json_str)?;
+    let web = match payload.data {
+        Some(FirecrawlData::Sources { web }) | Some(FirecrawlData::Legacy(web)) => web,
+        None => Vec::new(),
+    };
+    Ok(web
+        .into_iter()
+        .filter_map(|r| {
+            let url = r.url.trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            let title = clean_html_text(r.title.as_deref().unwrap_or_default());
+            Some(SearchResult {
+                title: if title.is_empty() { url.clone() } else { title },
+                url,
+                snippet: clean_html_text(r.description.as_deref().unwrap_or_default()),
+                published_date: None,
+                extra_snippets: Vec::new(),
+                alternate_urls: Vec::new(),
+            })
+        })
+        .take(max)
+        .collect())
 }
 
 pub(crate) fn build_searxng_search_url(
@@ -531,7 +687,7 @@ async fn search_searxng(
         .get(&url)
         .timeout(timeout)
         .header("Accept", "application/json");
-    let body = execute_provider_request(ConcreteProvider::Searxng, req, now_secs).await?;
+    let (body, _) = execute_provider_request(ConcreteProvider::Searxng, req, now_secs).await?;
     parse_searxng_json(&body, limit).map_err(|err| parse_failure(ConcreteProvider::Searxng, err))
 }
 
@@ -1129,6 +1285,27 @@ fn is_internal_ddg_url(url: &str) -> bool {
         return true;
     };
     host.eq_ignore_ascii_case("duckduckgo.com") || host.ends_with(".duckduckgo.com")
+}
+
+#[test]
+fn firecrawl_parses_v2_and_legacy_shapes() {
+    let v2 = r#"{"success":true,"data":{"web":[{"url":" https://a.example/ ","title":"A &amp; B","description":"desc"},{"url":""},{"url":"https://b.example/"}]}}"#;
+    let results = parse_firecrawl_json(v2, 10).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].url, "https://a.example/");
+    assert_eq!(results[0].title, "A & B");
+    assert_eq!(results[1].title, "https://b.example/");
+    let legacy =
+        r#"{"success":true,"data":[{"url":"https://c.example/","title":"C","description":"d"}]}"#;
+    assert_eq!(
+        parse_firecrawl_json(legacy, 10).unwrap()[0].url,
+        "https://c.example/"
+    );
+    assert!(
+        parse_firecrawl_json(r#"{"success":true,"data":{"web":[]}}"#, 10)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

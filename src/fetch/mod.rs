@@ -2,7 +2,7 @@ mod acquire;
 mod batch;
 mod public;
 mod representation;
-mod resources;
+pub(crate) mod resources;
 
 pub use batch::{
     batch_exit_code, batch_stdin_requests, fetch_batch, fetch_batch_requests, fetch_batch_stream,

@@ -301,6 +301,7 @@
             "tavily",
             "serper",
             "exa",
+            "firecrawl",
             "searxng",
             "duckduckgo",
             "federated"

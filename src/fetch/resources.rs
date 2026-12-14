@@ -138,7 +138,7 @@ pub(super) fn record_staged_artifact(
     staged_path
 }
 
-pub(super) async fn join_all_futures<T, F>(futs: Vec<F>) -> Vec<T>
+pub(crate) async fn join_all_futures<T, F>(futs: Vec<F>) -> Vec<T>
 where
     F: std::future::Future<Output = T>,
 {
