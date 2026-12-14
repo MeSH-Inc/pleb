@@ -538,8 +538,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             opts.extract.max_entries = max_entries.map(|n| n.as_usize());
             opts.extract.find = find.map(pleb::arguments::NonblankString::into_string);
             opts.extract
-                .validate_projection()
-                .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
+                .validate_find()
+                .map_err(CliError::invalid_input)?;
             opts.referer = referer;
             let respect_robots = opts.respect_robots;
             let render = opts.render;
@@ -1157,8 +1157,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             plan.options.max_entries = max_entries.map(|n| n.as_usize());
             plan.options.find = find.map(pleb::arguments::NonblankString::into_string);
             plan.options
-                .validate_projection()
-                .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
+                .validate_find()
+                .map_err(CliError::invalid_input)?;
             let max_input_bytes = max_input_bytes.as_usize();
             let parsed_url = plan.base_url();
             // One byte past the limit detects oversized input.

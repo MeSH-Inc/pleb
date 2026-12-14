@@ -198,7 +198,7 @@ impl ProxyPolicy {
 }
 
 /// Parse a comma-separated `NO_PROXY` list into structured rules.
-pub fn parse_no_proxy_list(raw: &str) -> Vec<NoProxyRule> {
+pub(crate) fn parse_no_proxy_list(raw: &str) -> Vec<NoProxyRule> {
     let mut rules = Vec::new();
     for entry in raw.split(',') {
         let token = entry.trim();
@@ -286,7 +286,7 @@ fn split_host_and_optional_port(token: &str) -> Option<(&str, Option<u16>)> {
 }
 
 /// Evaluate whether `url` matches any rule in `no_proxy`.
-pub fn matches_no_proxy(url: &Url, no_proxy: &[NoProxyRule]) -> bool {
+pub(crate) fn matches_no_proxy(url: &Url, no_proxy: &[NoProxyRule]) -> bool {
     let Some(raw_host) = url.host_str() else {
         return false;
     };

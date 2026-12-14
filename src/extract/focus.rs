@@ -2369,7 +2369,11 @@ fn bounded_single_match_region(
 }
 
 /// Format the canonical 0-match absence message for `--find`, aligned with `certified_absent`.
-pub fn format_find_absence_message(query: &str, scope: &str, certified_absent: bool) -> String {
+pub(crate) fn format_find_absence_message(
+    query: &str,
+    scope: &str,
+    certified_absent: bool,
+) -> String {
     if certified_absent {
         format!("No matches for \"{query}\" (certified absent across complete {scope} document).")
     } else {

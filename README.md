@@ -68,13 +68,13 @@ OpenAPI 3.x and Swagger 2.0 JSON render as operation sections with parameters, r
 
 Use `pleb schema [operation]` to print the Draft 2020-12 contracts for MCP inputs, CLI JSON and JSONL outputs, and errors offline.
 
-`--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
+`--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. For exact whole-document phrase presence/absence checks on the CLI, use `--find <QUERY>` (reports `certified_absent` only on complete extractions and auto-expands a single matching section). Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
 
 For a known term, start with `--focus 'connect_pool v2.4' --max-bytes 4000`. For unfamiliar documents, use `--outline --max-bytes 2000 --json`, then copy the selector inside `[#3]` into `--section '#3' --max-bytes 8192 --expect-sha256 DIGEST`. Take the digest from `acquired_sha256`. MCP uses `outline=true`, then `sections=["#3"]` and `expected_sha256` in a separate call. Remove focus before an outline, section or offset read.
 
 `content_outcome` describes acquisition. On focused reads `focus_outcome` describes retrieval. `ranked` means relevant content was selected, `no_match` can return a prefix, and `missing_literal` warns that a requested identifier, version or double-quoted phrase was absent from the excerpt. Verify the passage before citing it.
 
-Plain single-URL `pleb fetch` defaults to 32 KiB (32,768 bytes) on stdout, including one URL on stdin and `--no-navigate`. Continue from `Next-Offset` with `--offset <N>`, set `--max-bytes <N>`, or use `--scope full`. This default excludes `--json`, `--jsonl`, `--raw`, `-o`, `--focus`, `--section`, `--outline`, and `--metadata-only`. It does not apply to `pleb extract` or MCP.
+Plain single-URL `pleb fetch` defaults to 32 KiB (32,768 bytes) on stdout, including one URL on stdin and `--no-navigate`. Continue from `Next-Offset` with `--offset <N>`, set `--max-bytes <N>`, or use `--scope full`. This default excludes `--json`, `--jsonl`, `--raw`, `-o`, `--focus`, `--find`, `--section`, `--outline`, and `--metadata-only`. It does not apply to `pleb extract` or MCP.
 
 Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
 
@@ -107,7 +107,7 @@ Replace the sample snapshot IDs with IDs from capture, import, or list. Run `ple
 
 The recorded corpus benchmark (`cargo run --release --example corpus_benchmark`) covered `49` contracts. Across its `43` extractable fixtures, pleb reduced payload size by `70.2%` (`48,578` → `14,480` bytes) at `53.6 us` mean release latency (`20.11 MiB/s`). The benchmark also correctly classified all `6` challenge, login, and JavaScript-shell fixtures. [Benchmark example](examples/corpus_benchmark.rs)
 
-The full corpus evaluation covers `152` contracts (`145` on-disk fixtures and `7` inline scorecard cases). Sparse HTTP 200 cookie walls return `block_reason: "cookie_wall"` and exit code `2` without a browser retry. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
+The full corpus evaluation covers `156` contracts (`149` on-disk fixtures and `7` inline scorecard cases). Sparse HTTP 200 cookie walls return `block_reason: "cookie_wall"` and exit code `2` without a browser retry. Active CAPTCHA and bot challenges fail fast with exit code `2`, a typed `block_reason`, and zero evasion scripts. [Corpus evaluation](tests/corpus_evaluation.rs) · [Benchmark methodology](README-FULL.md#benchmarks) · [Comparison with alternatives](README-FULL.md#comparison-with-alternatives)
 
 ## Documentation
 

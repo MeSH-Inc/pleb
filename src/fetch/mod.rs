@@ -618,7 +618,7 @@ pub async fn fetch_document_with_links(
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     debug_assert!(
-        options.extract.validate_projection().is_ok(),
+        options.extract.validate_projection().is_ok() && options.extract.validate_find().is_ok(),
         "unvalidated projection"
     );
     let start = Instant::now();
@@ -1191,7 +1191,7 @@ pub async fn fetch_target(
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
     debug_assert!(
-        options.extract.validate_projection().is_ok(),
+        options.extract.validate_projection().is_ok() && options.extract.validate_find().is_ok(),
         "unvalidated projection"
     );
     let start = Instant::now();

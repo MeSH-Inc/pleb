@@ -23,8 +23,7 @@ pub use axtree::format_axtree_from_cdp_json;
 pub use charset::{decode_text_bytes, decode_text_bytes_cow};
 pub use dom::ParsedHtml;
 pub use focus::{
-    extract_outline, format_find_absence_message, format_sections_cue, OutlineResult,
-    PreSliceSections, SECTIONS_CUE_MIN_BYTES,
+    extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
 };
 pub use markdown::truncate_markdown;
 pub use resources::{
@@ -227,23 +226,36 @@ impl Default for ExtractOptions {
 }
 
 impl ExtractOptions {
-    /// Checks the projection and slicing rules that argument validation enforces.
-    pub fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
+    /// Checks the projection and slicing rules that shared CLI/MCP argument validation enforces.
+    pub(crate) fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
         crate::arguments::document::check_projection(
             self.format,
             self.focus.is_some(),
             self.sections.len(),
             self.outline,
             self.offset as u64,
-        )?;
-        if self.find.is_some() {
-            crate::arguments::document::check_find(
-                self.format,
-                self.focus.is_some(),
-                self.sections.len(),
-                self.outline,
-                self.offset as u64,
-            )?;
+        )
+    }
+
+    /// Checks CLI-only `--find` rules against output format and projection flags.
+    pub fn validate_find(&self) -> std::result::Result<(), &'static str> {
+        if self.find.is_none() {
+            return Ok(());
+        }
+        if !matches!(self.format, OutputFormat::Markdown | OutputFormat::Text) {
+            return Err("--find requires --format markdown or --format text");
+        }
+        if self.focus.is_some() {
+            return Err("--find cannot be combined with --focus");
+        }
+        if !self.sections.is_empty() {
+            return Err("--find cannot be combined with --section");
+        }
+        if self.outline {
+            return Err("--find cannot be combined with --outline");
+        }
+        if self.offset > 0 {
+            return Err("--find cannot be combined with --offset");
         }
         Ok(())
     }
