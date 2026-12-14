@@ -642,6 +642,7 @@ fn output_definitions() -> Value {
         "type": "object",
         "additionalProperties": reference("SearchProviderStatus"),
     });
+    status_required["search_onboarding"] = reference("SearchOnboarding");
     status_required["agent_identity"] = reference("AgentIdentityStatus");
     status_required["daemon"] = reference("DaemonStatus");
     let mcp_status_required = status_required.clone();
@@ -729,7 +730,7 @@ fn output_definitions() -> Value {
     mcp_map_optional["sitemap_incomplete"] = boolean.clone();
     mcp_map_optional["wire_omitted_urls"] = positive_count.clone();
 
-    let structured = json!({
+    let mut structured = json!({
         "McpFetch": object(mcp_fetch_required, mcp_fetch_optional.clone()),
         "McpFetchBatch": object(json!({
             "mode": {"const": "batch"}, "count": positive_count, "succeeded": count, "failed": count,
@@ -873,6 +874,18 @@ fn output_definitions() -> Value {
             "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
         }), json!({})),
     });
+    // Assigned outside the literal above, which is at the `json!` recursion limit.
+    structured["SearchOnboarding"] = object(
+        json!({"state": {"enum": ["pending", "declined", "configured"]}}),
+        json!({"missing": nonempty_array(reference("MissingSearchProvider")), "next": string}),
+    );
+    structured["MissingSearchProvider"] = object(
+        json!({
+            "provider": string, "role": string, "obtain_label": string, "obtain_url": string,
+            "env_var": string,
+        }),
+        json!({}),
+    );
     let Value::Object(structured) = structured else {
         unreachable!("structured schema definitions are an object");
     };

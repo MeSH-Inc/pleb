@@ -2,6 +2,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use pleb::fetch;
+use pleb::search::SearchOnboardingState;
 use pleb::setup;
 use pleb::transport::cef::{self, RendererProbe};
 use serde::Serialize;
@@ -84,6 +85,15 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
             println!("    effect: PreToolUse redirects Claude Code WebFetch calls to pleb.");
             println!("    undo: switch to fallback-only with `pleb setup --target claude --hooks fallback` or remove with `pleb setup --target claude --hooks redirect --remove`.");
         }
+    }
+    if report
+        .search_onboarding
+        .as_ref()
+        .is_some_and(|onboarding| onboarding.state == SearchOnboardingState::Pending)
+    {
+        println!(
+            "  search keys: none (DuckDuckGo works without one; optional: `pleb auth setup`, or `pleb auth setup --decline` to stop agents offering)"
+        );
     }
     println!(
         "  Cronet TLS: {}",

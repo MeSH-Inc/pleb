@@ -117,6 +117,9 @@ pub struct SetupReport {
     pub hook: Option<HookSetupResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillInstallStatus>,
+    /// Search key standing after registration, so an installing agent knows whether to ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_onboarding: Option<crate::search::SearchOnboarding>,
 }
 
 struct HarnessSpec<'a> {
@@ -204,6 +207,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         results,
         hook,
         skills: Vec::new(),
+        search_onboarding: None,
     })
 }
 

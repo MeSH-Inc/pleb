@@ -1,4 +1,5 @@
 pub mod budget;
+pub mod onboarding;
 pub mod providers;
 pub mod state;
 
@@ -14,6 +15,10 @@ use crate::auth::{self, CredentialProvider, CredentialSource, ResolvedCredential
 use crate::context::RuntimeContext;
 use crate::extract::url::normalize_crawl_url;
 
+pub use onboarding::{
+    decline_search_keys, search_onboarding, MissingSearchProvider, SearchOnboarding,
+    SearchOnboardingState,
+};
 pub use providers::{clean_ddg_url, parse_brave_json, parse_ddg_html, parse_tavily_json};
 pub use state::{
     civil_from_days, clear_provider_cooldown, clear_search_state, days_from_civil,

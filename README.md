@@ -25,6 +25,10 @@ pleb setup
 
 # Optional: store and verify search provider keys (DuckDuckGo works without any key)
 pleb auth setup
+
+# Or let the installing agent ask: it reads `search_onboarding` from `pleb setup --json`, then runs one of
+pleb auth setup --providers brave,tavily --dialog   # secure-input dialog; the agent never sees the key
+pleb auth setup --decline                           # no keys; agents stop offering
 ```
 
 See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites, `--hooks` options (`redirect`, `fallback`, `none`), and verification. `pleb` cuts releases frequently; because it is strictly zero-telemetry and never phones home for version checks, upgrade explicitly via Homebrew (`brew upgrade pleb`), `cargo install pleb --locked`, or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).

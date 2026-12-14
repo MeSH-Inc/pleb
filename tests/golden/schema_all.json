@@ -11185,6 +11185,33 @@
               ],
               "type": "object"
             },
+            "MissingSearchProvider": {
+              "properties": {
+                "env_var": {
+                  "type": "string"
+                },
+                "obtain_label": {
+                  "type": "string"
+                },
+                "obtain_url": {
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "env_var",
+                "obtain_label",
+                "obtain_url",
+                "provider",
+                "role"
+              ],
+              "type": "object"
+            },
             "PageCacheStats": {
               "properties": {
                 "bytes": {
@@ -11260,6 +11287,31 @@
                 "sandbox_capability",
                 "sandbox_status",
                 "status"
+              ],
+              "type": "object"
+            },
+            "SearchOnboarding": {
+              "properties": {
+                "missing": {
+                  "items": {
+                    "$ref": "#/$defs/MissingSearchProvider"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "next": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "declined",
+                    "configured"
+                  ]
+                }
+              },
+              "required": [
+                "state"
               ],
               "type": "object"
             },
@@ -11347,6 +11399,9 @@
                 "page_cache": {
                   "$ref": "#/$defs/PageCacheStats"
                 },
+                "search_onboarding": {
+                  "$ref": "#/$defs/SearchOnboarding"
+                },
                 "search_providers": {
                   "additionalProperties": {
                     "$ref": "#/$defs/SearchProviderStatus"
@@ -11374,6 +11429,7 @@
                 "cronet_enabled",
                 "daemon",
                 "page_cache",
+                "search_onboarding",
                 "search_providers",
                 "state_dir",
                 "version"
@@ -11567,6 +11623,9 @@
                 "page_cache": {
                   "$ref": "#/$defs/PageCacheStats"
                 },
+                "search_onboarding": {
+                  "$ref": "#/$defs/SearchOnboarding"
+                },
                 "search_providers": {
                   "additionalProperties": {
                     "$ref": "#/$defs/SearchProviderStatus"
@@ -11587,9 +11646,37 @@
                 "cronet_enabled",
                 "daemon",
                 "page_cache",
+                "search_onboarding",
                 "search_providers",
                 "state_dir",
                 "version"
+              ],
+              "type": "object"
+            },
+            "MissingSearchProvider": {
+              "properties": {
+                "env_var": {
+                  "type": "string"
+                },
+                "obtain_label": {
+                  "type": "string"
+                },
+                "obtain_url": {
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "env_var",
+                "obtain_label",
+                "obtain_url",
+                "provider",
+                "role"
               ],
               "type": "object"
             },
@@ -11668,6 +11755,31 @@
                 "sandbox_capability",
                 "sandbox_status",
                 "status"
+              ],
+              "type": "object"
+            },
+            "SearchOnboarding": {
+              "properties": {
+                "missing": {
+                  "items": {
+                    "$ref": "#/$defs/MissingSearchProvider"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "next": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "declined",
+                    "configured"
+                  ]
+                }
+              },
+              "required": [
+                "state"
               ],
               "type": "object"
             },
@@ -11903,6 +12015,9 @@
                 "page_cache": {
                   "$ref": "#/$defs/PageCacheStats"
                 },
+                "search_onboarding": {
+                  "$ref": "#/$defs/SearchOnboarding"
+                },
                 "search_providers": {
                   "additionalProperties": {
                     "$ref": "#/$defs/SearchProviderStatus"
@@ -11923,9 +12038,37 @@
                 "cronet_enabled",
                 "daemon",
                 "page_cache",
+                "search_onboarding",
                 "search_providers",
                 "state_dir",
                 "version"
+              ],
+              "type": "object"
+            },
+            "MissingSearchProvider": {
+              "properties": {
+                "env_var": {
+                  "type": "string"
+                },
+                "obtain_label": {
+                  "type": "string"
+                },
+                "obtain_url": {
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                },
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "env_var",
+                "obtain_label",
+                "obtain_url",
+                "provider",
+                "role"
               ],
               "type": "object"
             },
@@ -12004,6 +12147,31 @@
                 "sandbox_capability",
                 "sandbox_status",
                 "status"
+              ],
+              "type": "object"
+            },
+            "SearchOnboarding": {
+              "properties": {
+                "missing": {
+                  "items": {
+                    "$ref": "#/$defs/MissingSearchProvider"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "next": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "pending",
+                    "declined",
+                    "configured"
+                  ]
+                }
+              },
+              "required": [
+                "state"
               ],
               "type": "object"
             },

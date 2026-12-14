@@ -30,10 +30,13 @@ pub(crate) fn run_sync_auth(
         AuthAction::Set {
             provider,
             stdin,
+            dialog,
             storage,
         } => {
             let secret = if stdin {
                 read_secret_from_stdin(provider)?
+            } else if dialog && !std::io::stdin().is_terminal() {
+                read_secret_from_dialog(provider)?
             } else {
                 read_secret_from_tty(provider)?
             };
@@ -184,7 +187,7 @@ pub(crate) fn run_sync_auth(
             }
             Ok(ExitCode::SUCCESS)
         }
-        AuthAction::Setup | AuthAction::Budget { .. } => {
+        AuthAction::Setup { .. } | AuthAction::Budget { .. } => {
             unreachable!("auth setup and budget are async")
         }
     }
@@ -409,6 +412,131 @@ fn read_hidden_tty_line(_prompt: &str) -> Result<Vec<u8>, CliError> {
     ))
 }
 
+const ASKPASS_ENV: &str = "PLEB_ASKPASS";
+const DIALOG_TIMEOUT_SECS: u32 = 600;
+
+/// AppleScript run handler: `argv` is the prompt, then the window title. It prints the hidden
+/// answer, or nothing when the user chooses Skip or the dialog times out.
+const MACOS_DIALOG_SCRIPT: [&str; 5] = [
+    "on run argv",
+    "set reply to display dialog (item 1 of argv) with title (item 2 of argv) default answer \"\" buttons {\"Skip\", \"Save\"} default button \"Save\" with hidden answer giving up after ((item 3 of argv) as integer)",
+    "if button returned of reply is \"Save\" then return text returned of reply",
+    "return \"\"",
+    "end run",
+];
+
+/// A program that shows a prompt, reads one secret without echo and prints it on stdout.
+struct SecretDialog {
+    command: std::process::Command,
+    /// Exit code the program uses when the user cancels, which reads as a skip.
+    cancel_code: Option<i32>,
+}
+
+fn dialog_unavailable(reason: impl std::fmt::Display) -> CliError {
+    CliError::invalid_input(format!(
+        "no secure dialog is available ({reason}); run the command in an interactive terminal, pipe the key into `pleb auth set <provider> --stdin`, or set {ASKPASS_ENV} to a program that prompts for it"
+    ))
+}
+
+/// Picks the dialog program: `PLEB_ASKPASS` when set, else `osascript` on macOS, else `zenity`
+/// or `kdialog` under a graphical Linux session. System programs are run from fixed paths.
+fn secret_dialog(prompt: &str) -> Result<SecretDialog, CliError> {
+    use std::process::Command;
+
+    if let Some(program) = std::env::var_os(ASKPASS_ENV).filter(|value| !value.is_empty()) {
+        let mut command = Command::new(program);
+        command.arg(prompt);
+        return Ok(SecretDialog {
+            command,
+            cancel_code: None,
+        });
+    }
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return Err(dialog_unavailable("this is an SSH session"));
+    }
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new("/usr/bin/osascript");
+        for line in MACOS_DIALOG_SCRIPT {
+            command.args(["-e", line]);
+        }
+        command.args([prompt, "pleb", &DIALOG_TIMEOUT_SECS.to_string()]);
+        return Ok(SecretDialog {
+            command,
+            cancel_code: None,
+        });
+    }
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err(dialog_unavailable("no graphical session"));
+    }
+    let zenity = std::path::Path::new("/usr/bin/zenity");
+    if zenity.is_file() {
+        let mut command = Command::new(zenity);
+        command.args(["--entry", "--hide-text", "--title=pleb"]);
+        command.arg(format!("--text={prompt}"));
+        command.arg(format!("--timeout={DIALOG_TIMEOUT_SECS}"));
+        return Ok(SecretDialog {
+            command,
+            cancel_code: Some(1),
+        });
+    }
+    let kdialog = std::path::Path::new("/usr/bin/kdialog");
+    if kdialog.is_file() {
+        let mut command = Command::new(kdialog);
+        command.args(["--title", "pleb", "--password", prompt]);
+        return Ok(SecretDialog {
+            command,
+            cancel_code: Some(1),
+        });
+    }
+    Err(dialog_unavailable(
+        "neither zenity nor kdialog is installed",
+    ))
+}
+
+/// Asks for one secret through the dialog program. An empty result means the user skipped.
+/// The caller owns zeroizing the returned bytes.
+fn read_hidden_dialog_line(prompt: &str) -> Result<Vec<u8>, CliError> {
+    let SecretDialog {
+        mut command,
+        cancel_code,
+    } = secret_dialog(prompt)?;
+    auth::scrub_sensitive_env(&mut command);
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| dialog_unavailable(format!("cannot start the dialog program: {e}")))?;
+    let mut answer = output.stdout;
+    if !output.status.success() {
+        auth::zeroize_bytes(&mut answer);
+        let code = output.status.code();
+        if code.is_some() && code == cancel_code {
+            return Ok(Vec::new());
+        }
+        return Err(dialog_unavailable("the dialog program failed"));
+    }
+    while matches!(answer.last(), Some(b'\n' | b'\r')) {
+        answer.pop();
+    }
+    Ok(answer)
+}
+
+fn read_secret_from_dialog(provider: CredentialProvider) -> Result<SecretString, CliError> {
+    let mut buf = read_hidden_dialog_line(&format!(
+        "Enter the {} credential for pleb ({}).\n\npleb stores it locally and never prints it.",
+        provider.as_str(),
+        provider.env_var()
+    ))?;
+    if buf.trim_ascii().is_empty() {
+        auth::zeroize_bytes(&mut buf);
+        return Err(CliError::invalid_input(format!(
+            "no {} credential was entered",
+            provider.as_str()
+        )));
+    }
+    validate_secret_input(provider, &mut buf)
+}
+
 pub(crate) fn credential_source_label(source: CredentialSource) -> &'static str {
     match source {
         CredentialSource::Environment => "environment",
@@ -460,16 +588,49 @@ pub(crate) fn format_cdp_access_summary(status: &auth::CdpAccessStatus) -> Strin
 
 /// Walks the user through each search provider: where to get a key, a hidden prompt, storage,
 /// and one verification query.
+pub(crate) struct AuthSetupOptions {
+    /// Search providers to ask about; empty means all of them.
+    pub(crate) providers: Vec<CredentialProvider>,
+    pub(crate) dialog: bool,
+    pub(crate) decline: bool,
+}
+
 pub(crate) async fn run_auth_setup(
     config: RuntimeConfig,
+    options: AuthSetupOptions,
     json: bool,
 ) -> Result<ExitCode, CliError> {
-    if !std::io::stdin().is_terminal() {
+    let state_dir = config.state_dir.clone();
+    if options.decline {
+        search::decline_search_keys(&state_dir).map_err(|e| CliError::runtime("auth_error", e))?;
+        if json {
+            print_json(&serde_json::json!({ "declined": true }))?;
+        } else {
+            eprintln!(
+                "Recorded: no search keys. pleb searches DuckDuckGo; run `pleb auth setup` any time to add keys."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(other) = options
+        .providers
+        .iter()
+        .find(|provider| !provider.is_search_provider())
+    {
+        return Err(CliError::invalid_input(format!(
+            "{0} is not a search provider; store it with `pleb auth set {0}`",
+            other.as_str()
+        )));
+    }
+    let use_dialog = !std::io::stdin().is_terminal();
+    if use_dialog && !options.dialog {
         return Err(CliError::invalid_input(
-            "pleb auth setup needs an interactive terminal; pipe each key into `pleb auth set <provider> --stdin` instead",
+            "pleb auth setup needs an interactive terminal; pass --dialog to ask through a secure dialog, or pipe each key into `pleb auth set <provider> --stdin`",
         ));
     }
-    let state_dir = config.state_dir.clone();
+    let selected = |provider: &CredentialProvider| {
+        options.providers.is_empty() || options.providers.contains(provider)
+    };
     let configured = auth::resolve_credentials(&state_dir, CredentialProvider::SEARCH_PROVIDERS)
         .map_err(|e| CliError::runtime("auth_error", e))?;
     let ctx = RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
@@ -479,7 +640,11 @@ pub(crate) async fn run_auth_setup(
     let mut stored = Vec::new();
     let mut verified = Vec::new();
     let mut failed = Vec::new();
-    for &provider in CredentialProvider::SEARCH_PROVIDERS {
+    let mut skipped = Vec::new();
+    for &provider in CredentialProvider::SEARCH_PROVIDERS
+        .iter()
+        .filter(|provider| selected(provider))
+    {
         let guide = search::provider_guide(provider).expect("search providers have a guide");
         eprintln!(
             "\n{}: {}\n  {}: {}",
@@ -496,13 +661,25 @@ pub(crate) async fn run_auth_setup(
             );
             continue;
         }
-        let mut buf = read_hidden_tty_line(&format!(
-            "  Enter {} ({}), or press Enter to skip: ",
-            provider.as_str(),
-            provider.env_var()
-        ))?;
+        let mut buf = if use_dialog {
+            read_hidden_dialog_line(&format!(
+                "Enter {} for pleb search ({}).\n\n{}\n{}: {}\n\npleb stores it locally and never prints it. Choose Skip to leave this provider out.",
+                provider.as_str(),
+                provider.env_var(),
+                guide.role,
+                guide.obtain_label,
+                guide.obtain_url
+            ))?
+        } else {
+            read_hidden_tty_line(&format!(
+                "  Enter {} ({}), or press Enter to skip: ",
+                provider.as_str(),
+                provider.env_var()
+            ))?
+        };
         if buf.trim_ascii().is_empty() {
             auth::zeroize_bytes(&mut buf);
+            skipped.push(provider.as_str());
             eprintln!("  Skipped.");
             continue;
         }
@@ -543,6 +720,7 @@ pub(crate) async fn run_auth_setup(
     if json {
         print_json(&serde_json::json!({
             "stored": stored,
+            "skipped": skipped,
             "verified": verified,
             "verification_failed": failed,
         }))?;

@@ -569,6 +569,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
     let search_providers = search::search_provider_statuses_from_results(state_dir, &credentials)?;
     let agent_identity =
         crate::auth::agent_identity_status_from_results(&credentials, ctx.config.no_web_bot_auth);
+    let search_onboarding = search::search_onboarding(state_dir, &search_providers);
     let cef_renderer = cef::probe_renderer_with_override(
         &ctx.config.state_dir,
         ctx.config.cef_renderer_executable.as_deref(),
@@ -591,6 +592,7 @@ async fn build_mcp_status(ctx: &RuntimeContext) -> Result<Value> {
         "state_dir": state_dir.display().to_string(),
         "page_cache": crate::policy::page_cache::page_cache_stats(state_dir),
         "search_providers": search_providers,
+        "search_onboarding": search_onboarding,
         "agent_identity": agent_identity,
     }))
 }

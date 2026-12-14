@@ -131,6 +131,7 @@ pub(crate) struct StatusJson {
     pub(crate) state_dir: String,
     pub(crate) page_cache: pleb::policy::PageCacheStats,
     pub(crate) search_providers: BTreeMap<String, SearchProviderStatus>,
+    pub(crate) search_onboarding: pleb::search::SearchOnboarding,
     pub(crate) agent_identity: auth::AgentIdentityStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) skills: Vec<SkillStatusEntry>,

@@ -1809,6 +1809,204 @@ async fn cli_auth_export_bundle_configures_a_fresh_state_dir() {
     assert!(setup_error["error"].as_str().unwrap().contains("--stdin"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let state = TempStateDir::new();
+    let declined_state = TempStateDir::new();
+    let scripts = TempStateDir::new();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let secret = "pleb-dialog-secret-7f6e5d4c";
+    let pleb = |state: &TempStateDir| {
+        let mut command = Command::new(pleb_bin);
+        command
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env_remove("PLEB_CREDENTIALS")
+            .env_remove("PLEB_ASKPASS")
+            .stdin(Stdio::null());
+        for variable in [
+            "BRAVE_API_KEY",
+            "TAVILY_API_KEY",
+            "SERPER_API_KEY",
+            "EXA_API_KEY",
+            "FIRECRAWL_API_KEY",
+            "SEARXNG_URL",
+        ] {
+            command.env_remove(variable);
+        }
+        command.arg("--state-dir").arg(state.path());
+        command
+    };
+    let askpass = |name: &str, body: &str| {
+        let path = scripts.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let onboarding = |state: &TempStateDir| {
+        let mut command = pleb(state);
+        command.args(["--json", "status"]);
+        async move {
+            let output = command.output().await.unwrap();
+            assert!(output.status.success());
+            let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            status["search_onboarding"].clone()
+        }
+    };
+
+    // 1. A fresh state dir is pending and lists every search provider with its guide.
+    let pending = onboarding(&state).await;
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["missing"].as_array().unwrap().len(), 6);
+    assert_eq!(pending["missing"][0]["provider"], "brave");
+    assert_eq!(pending["missing"][0]["env_var"], "BRAVE_API_KEY");
+    assert!(pending["next"].as_str().unwrap().contains("--decline"));
+
+    // 2. Without a terminal, setup refuses unless --dialog is passed, and rejects non-search slots.
+    let no_dialog = pleb(&state)
+        .args(["--json", "auth", "setup", "--providers", "brave"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(no_dialog.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&no_dialog.stderr).contains("--dialog"));
+    let not_search = pleb(&state)
+        .args([
+            "auth",
+            "setup",
+            "--providers",
+            "web-bot-auth-jwk",
+            "--dialog",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(not_search.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&not_search.stderr).contains("not a search provider"));
+
+    // 3. An empty dialog answer skips the provider; only the selected provider is asked.
+    let prompt_log = scripts.path().join("prompts");
+    let skip = askpass(
+        "skip",
+        &format!("printf '%s\\n' \"$1\" >> '{}'", prompt_log.display()),
+    );
+    let skipped = pleb(&state)
+        .env("PLEB_ASKPASS", &skip)
+        .args([
+            "--json",
+            "auth",
+            "setup",
+            "--providers",
+            "tavily",
+            "--dialog",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        skipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let skipped_json: serde_json::Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(skipped_json["skipped"], serde_json::json!(["tavily"]));
+    assert_eq!(skipped_json["stored"], serde_json::json!([]));
+    let prompts = fs::read_to_string(&prompt_log).unwrap();
+    assert!(prompts.contains("TAVILY_API_KEY"));
+    assert!(prompts.contains("https://app.tavily.com/"));
+    assert!(!prompts.contains("BRAVE_API_KEY"));
+    assert_eq!(onboarding(&state).await["state"], "pending");
+
+    // 4. A failing dialog program is reported as unavailable, with the terminal alternative.
+    let broken = askpass("broken", "exit 3");
+    let unavailable = pleb(&state)
+        .env("PLEB_ASKPASS", &broken)
+        .args([
+            "--json",
+            "auth",
+            "setup",
+            "--providers",
+            "tavily",
+            "--dialog",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status.code(), Some(6));
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("no secure dialog is available"));
+
+    // 5. `auth set --dialog` stores the answer without echoing it, and the dialog program sees
+    //    no credential variables.
+    let env_log = scripts.path().join("env");
+    let answer = askpass(
+        "answer",
+        &format!(
+            "printf '%s' \"${{TAVILY_API_KEY:-unset}}\" > '{}'\nprintf '%s\\n' '{secret}'",
+            env_log.display()
+        ),
+    );
+    let set = pleb(&state)
+        .env("PLEB_ASKPASS", &answer)
+        .env("TAVILY_API_KEY", "tavily-env-value")
+        .args(["--json", "auth", "set", "brave", "--dialog"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&set.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&set.stderr).contains(secret));
+    assert_eq!(fs::read_to_string(&env_log).unwrap(), "unset");
+    let configured = onboarding(&state).await;
+    assert_eq!(configured["state"], "configured");
+    assert!(configured.get("missing").is_none());
+    assert!(configured.get("next").is_none());
+
+    // 6. An empty answer to `auth set --dialog` stores nothing.
+    let empty = pleb(&declined_state)
+        .env("PLEB_ASKPASS", &skip)
+        .args(["auth", "set", "brave", "--dialog"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(6));
+
+    // 7. --decline is remembered, conflicts with the asking flags, and yields to a stored key.
+    let conflict = pleb(&declined_state)
+        .args(["auth", "setup", "--decline", "--dialog"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert_eq!(onboarding(&declined_state).await["state"], "pending");
+    let decline = pleb(&declined_state)
+        .args(["--json", "auth", "setup", "--decline"])
+        .output()
+        .await
+        .unwrap();
+    assert!(decline.status.success());
+    let decline_json: serde_json::Value = serde_json::from_slice(&decline.stdout).unwrap();
+    assert_eq!(decline_json["declined"], true);
+    let declined = onboarding(&declined_state).await;
+    assert_eq!(declined["state"], "declined");
+    assert!(declined.get("missing").is_none());
+    let set_after_decline = pleb(&declined_state)
+        .env("PLEB_ASKPASS", &answer)
+        .args(["auth", "set", "brave", "--dialog"])
+        .output()
+        .await
+        .unwrap();
+    assert!(set_after_decline.status.success());
+    assert_eq!(onboarding(&declined_state).await["state"], "configured");
+}
+
 #[tokio::test]
 async fn cli_status_auth_status_redaction_and_m6_flag_validations() {
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");

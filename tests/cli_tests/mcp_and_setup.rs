@@ -837,6 +837,7 @@ async fn setup_registers_and_removes_claude_and_codex_via_mock_clis() {
     assert!(!fake_home.join(".claude/skills/pleb/SKILL.md").exists());
     let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
     assert_eq!(dry_json["dry_run"], true);
+    assert!(dry_json["search_onboarding"]["state"].is_string());
     assert_eq!(dry_json["results"][0]["status"], "planned");
     assert_eq!(
         dry_json["results"][0]["command"],

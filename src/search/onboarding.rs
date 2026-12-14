@@ -1,0 +1,118 @@
+//! First-run search key onboarding: which providers lack a key, and whether the user already
+//! said no, so an installing agent asks once and later sessions do not ask again.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::auth::CredentialProvider;
+use crate::context::{ensure_private_dir, write_private_file_atomic};
+
+use super::{provider_guide, SearchProviderStatus};
+
+const ONBOARDING_FILE_NAME: &str = "onboarding.json";
+
+const NEXT_STEP: &str = "Ask the user once whether to add search provider keys; DuckDuckGo works without one. Yes: run `pleb auth setup --providers <names> --dialog` and let the user type each key into the prompt. No: run `pleb auth setup --decline`. Never ask for a key in chat.";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct OnboardingFile {
+    #[serde(default)]
+    search_keys_declined: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOnboardingState {
+    /// No search key is configured and the user has not been asked.
+    Pending,
+    /// The user declined search keys; do not offer again unless they raise it.
+    Declined,
+    /// At least one search provider is configured.
+    Configured,
+}
+
+/// A search provider without a credential, with what an agent needs to describe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingSearchProvider {
+    pub provider: &'static str,
+    pub role: &'static str,
+    pub obtain_label: &'static str,
+    pub obtain_url: &'static str,
+    pub env_var: &'static str,
+}
+
+/// Search key onboarding standing. `missing` and `next` are present only while `pending`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchOnboarding {
+    pub state: SearchOnboardingState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<MissingSearchProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<&'static str>,
+}
+
+fn search_keys_declined(state_dir: &Path) -> bool {
+    std::fs::read(state_dir.join(ONBOARDING_FILE_NAME))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<OnboardingFile>(&raw).ok())
+        .is_some_and(|file| file.search_keys_declined)
+}
+
+/// Records that the user does not want search keys.
+pub fn decline_search_keys(state_dir: &Path) -> Result<()> {
+    ensure_private_dir(state_dir)?;
+    let json = serde_json::to_vec_pretty(&OnboardingFile {
+        search_keys_declined: true,
+    })?;
+    write_private_file_atomic(&state_dir.join(ONBOARDING_FILE_NAME), &json)?;
+    Ok(())
+}
+
+/// Derives the onboarding standing from provider statuses and the decline marker. A configured
+/// provider wins over an earlier decline.
+pub fn search_onboarding(
+    state_dir: &Path,
+    statuses: &BTreeMap<String, SearchProviderStatus>,
+) -> SearchOnboarding {
+    let is_configured = |provider: &CredentialProvider| {
+        statuses
+            .get(provider.as_str())
+            .is_some_and(|status| status.configured)
+    };
+    let state = if CredentialProvider::SEARCH_PROVIDERS
+        .iter()
+        .any(is_configured)
+    {
+        SearchOnboardingState::Configured
+    } else if search_keys_declined(state_dir) {
+        SearchOnboardingState::Declined
+    } else {
+        SearchOnboardingState::Pending
+    };
+    if state != SearchOnboardingState::Pending {
+        return SearchOnboarding {
+            state,
+            missing: Vec::new(),
+            next: None,
+        };
+    }
+    let missing = CredentialProvider::SEARCH_PROVIDERS
+        .iter()
+        .filter_map(|&provider| {
+            let guide = provider_guide(provider)?;
+            Some(MissingSearchProvider {
+                provider: provider.as_str(),
+                role: guide.role,
+                obtain_label: guide.obtain_label,
+                obtain_url: guide.obtain_url,
+                env_var: provider.env_var(),
+            })
+        })
+        .collect();
+    SearchOnboarding {
+        state,
+        missing,
+        next: Some(NEXT_STEP),
+    }
+}

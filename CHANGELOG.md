@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 - **Evaluation harnesses & protocol records**: Added the WebMainBench evaluation harness (`bench/webmainbench/`), the hill-climb record and SOTA comparison ([docs/35-hillclimb-record-and-sota-comparison.md](docs/35-hillclimb-record-and-sota-comparison.md)), the WebMainBench hill-climb protocol with tail-recall guard and holdout look counter ([docs/36-webmainbench-hillclimb-protocol.md](docs/36-webmainbench-hillclimb-protocol.md)), and the Goodhart-risk analysis ([docs/37-goodhart-risks-blind-spots-and-automated-climbing.md](docs/37-goodhart-risks-blind-spots-and-automated-climbing.md)).
 - **Homebrew formula update**: Rendered `packaging/homebrew/pleb.rb` for `v1.0.0-rc.3`.
+- **Agent-guided search key onboarding**: `pleb setup --json`, `pleb status --json`, and `pleb_status` report `search_onboarding` (`pending`, `declined`, `configured`, with the missing providers while pending). `pleb auth setup` gains `--providers` to ask about named providers only, `--dialog` to ask through a secure-input dialog when there is no terminal (`osascript` on macOS, `zenity`/`kdialog` on Linux, or the `PLEB_ASKPASS` program), and `--decline` to record that the user wants no keys. `pleb auth set` gains `--dialog`.
 
 ### Changed
 

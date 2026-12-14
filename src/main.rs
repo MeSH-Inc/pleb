@@ -5,7 +5,7 @@ mod skill_setup_command;
 
 use auth_command::{
     format_agent_identity_summary, run_auth_budget, run_auth_setup, run_sync_auth,
-    AuthBudgetRequest,
+    AuthBudgetRequest, AuthSetupOptions,
 };
 use cli_output::{
     batch_jsonl_io_error, batch_jsonl_stdout, bounded_jsonl, build_cdp_status, emit_cli_error,
@@ -264,6 +264,11 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                     })
                     .collect();
             }
+            if !remove {
+                report.search_onboarding = search::search_provider_statuses(&config.state_dir)
+                    .ok()
+                    .map(|statuses| search::search_onboarding(&config.state_dir, &statuses));
+            }
             if json {
                 print_json(&report)?;
             } else if !quiet {
@@ -284,15 +289,7 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
             }
         })()),
         Command::Auth {
-            action: AuthAction::Setup,
-        } => SyncDispatch::Async(Box::new(Cli {
-            global: cli.global,
-            command: Command::Auth {
-                action: AuthAction::Setup,
-            },
-        })),
-        Command::Auth {
-            action: action @ AuthAction::Budget { .. },
+            action: action @ (AuthAction::Setup { .. } | AuthAction::Budget { .. }),
         } => SyncDispatch::Async(Box::new(Cli {
             global: cli.global,
             command: Command::Auth { action },
@@ -416,6 +413,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let cdp_renderer = build_cdp_status(&config, cdp_access);
             let page_cache = pleb::policy::page_cache::page_cache_stats(&config.state_dir);
             let skills = probe_installed_skills();
+            let search_onboarding = search::search_onboarding(&config.state_dir, &search_providers);
 
             if json {
                 let payload = StatusJson {
@@ -427,6 +425,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     state_dir: config.state_dir.display().to_string(),
                     page_cache,
                     search_providers,
+                    search_onboarding,
                     agent_identity,
                     skills,
                 };
@@ -1370,8 +1369,24 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Auth {
-            action: AuthAction::Setup,
-        } => run_auth_setup(config, json).await,
+            action:
+                AuthAction::Setup {
+                    providers,
+                    dialog,
+                    decline,
+                },
+        } => {
+            run_auth_setup(
+                config,
+                AuthSetupOptions {
+                    providers,
+                    dialog,
+                    decline,
+                },
+                json,
+            )
+            .await
+        }
         Command::Auth {
             action:
                 AuthAction::Budget {

@@ -581,6 +581,9 @@ pub enum AuthAction {
         /// Read credential from stdin (<= 4096 bytes; single line, or multi-line JSON for web-bot-auth-jwk)
         #[arg(long)]
         stdin: bool,
+        /// Without a terminal, ask through a native secure-input dialog (or the PLEB_ASKPASS program)
+        #[arg(long, conflicts_with = "stdin")]
+        dialog: bool,
         /// Credential storage backend
         #[arg(long, value_enum, default_value_t = CredentialStorage::Auto)]
         storage: CredentialStorage,
@@ -595,7 +598,17 @@ pub enum AuthAction {
         storage: CredentialStorage,
     },
     /// Interactively store and verify search provider keys, one provider at a time
-    Setup,
+    Setup {
+        /// Search providers to ask about, comma-separated (default: every unconfigured one)
+        #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "decline")]
+        providers: Vec<CredentialProvider>,
+        /// Without a terminal, ask through a native secure-input dialog (or the PLEB_ASKPASS program)
+        #[arg(long, conflicts_with = "decline")]
+        dialog: bool,
+        /// Record that the user does not want search keys, so agents stop offering them
+        #[arg(long)]
+        decline: bool,
+    },
     /// Print selected credentials as one PLEB_CREDENTIALS value for sandboxed and cloud agents
     Export {
         /// Credential groups to include; web-bot-auth and cdp-access carry signing identity and access tokens
