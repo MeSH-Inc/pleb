@@ -749,7 +749,7 @@ impl ParsedHtml {
         let mut plan = plan_disclosures_and_gates(doc, mode, reveal, format);
         let rescued_ids: HashSet<NodeId> = plan.rescued_panels.keys().copied().collect();
         let mut hints = RenderHints::default();
-        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints, plan.baseline_root_id);
+        let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints);
 
         let root_id = if let Some(baseline_root) = plan.baseline_root_id {
             if doc.tree.get(baseline_root).is_some() {
@@ -759,6 +759,13 @@ impl ParsedHtml {
             }
         } else {
             select_root_id(doc, mode, &metrics)
+        };
+        // Narrow on post-prune metrics: the baseline root was chosen while select
+        // options and other detached text still counted as prose.
+        let root_id = if mode == ExtractionScope::Article {
+            narrow_article_root(doc, root_id, &metrics)
+        } else {
+            root_id
         };
 
         let surviving_rescued: HashSet<NodeId> = plan
@@ -2322,7 +2329,6 @@ pub(super) fn surviving_preview_nodes(
         mode,
         &HashSet::new(),
         &mut RenderHints::default(),
-        Some(root),
     );
     let Some(root) = clean.root_element().descendants().find(|n| n.id() == root) else {
         return HashSet::new();
@@ -2364,7 +2370,6 @@ fn prune_dom(
     mode: ExtractionScope,
     rescued_ids: &HashSet<NodeId>,
     hints: &mut RenderHints,
-    baseline_root_id: Option<NodeId>,
 ) -> HashMap<NodeId, NodeMetrics> {
     let clean_or_article = matches!(mode, ExtractionScope::Clean | ExtractionScope::Article);
     let mut to_detach: Vec<NodeId> = Vec::new();
@@ -2715,10 +2720,8 @@ fn prune_dom(
     }
     if !density_detach.is_empty() {
         detach_nodes(doc, density_detach);
-        // Only Article mode without a surviving baseline root consumes post-prune metrics.
-        if mode == ExtractionScope::Article
-            && baseline_root_id.is_none_or(|id| doc.tree.get(id).is_none())
-        {
+        // Article mode narrows its root on post-prune metrics.
+        if mode == ExtractionScope::Article {
             metrics = collect_doc_metrics(doc, None).0;
         }
     }
@@ -3782,16 +3785,14 @@ pub(crate) fn select_root_id(
     if mode != ExtractionScope::Article {
         return body_id;
     }
-    narrow_article_root(
-        doc,
-        select_article_landmark_id(doc, metrics, body_id),
-        metrics,
-    )
+    select_article_landmark_id(doc, metrics, body_id)
 }
 
 /// Descends from the landmark root while one container child holds the dominant
-/// share of its parent's non-link prose, shedding minor sibling bylines, share
-/// bars, comment forms and recirculation blocks. Stops where prose is split.
+/// share of its parent's non-link prose, shedding minor sibling containers such
+/// as share bars, comment forms and recirculation blocks. Stops where prose is
+/// split, where the parent has block content of its own, or before the kept
+/// share of the starting root would fall below the threshold.
 fn narrow_article_root(
     doc: &Html,
     root_id: NodeId,
@@ -3803,31 +3804,43 @@ fn narrow_article_root(
             .map(|m| (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes))
             .unwrap_or(0)
     };
+    let root_bytes = content(root_id);
     let mut current = root_id;
     while let Some(node) = doc.tree.get(current) {
-        let dominant = node
+        let containers: Vec<(NodeId, usize)> = node
             .children()
             .filter(|child| {
                 matches!(child.value(), Node::Element(el)
                     if matches!(el.name(), "div" | "section" | "article" | "main"))
             })
             .map(|child| (child.id(), content(child.id())))
-            .max_by_key(|(_, bytes)| *bytes);
-        match dominant {
-            Some((id, bytes))
-                if bytes >= ARTICLE_NARROW_MIN_BYTES
-                    && bytes * 100 >= content(current) * ARTICLE_NARROW_SHARE_PERCENT =>
-            {
-                current = id
-            }
-            _ => break,
+            .collect();
+        let Some(&(id, bytes)) = containers.iter().max_by_key(|(_, bytes)| *bytes) else {
+            break;
+        };
+        // Paragraphs, lists and tables that sit beside the containers are body text.
+        let nested: usize = containers.iter().map(|(_, bytes)| *bytes).sum();
+        let direct = content(current).saturating_sub(nested);
+        if bytes < ARTICLE_NARROW_MIN_BYTES
+            || bytes * 100 < content(current) * ARTICLE_NARROW_SHARE_PERCENT
+            || bytes * 100 < root_bytes * ARTICLE_NARROW_ROOT_SHARE_PERCENT
+            || direct * 100 > content(current) * ARTICLE_NARROW_DIRECT_PERCENT
+        {
+            break;
         }
+        current = id;
     }
     current
 }
 
+/// An `<article>` must hold at least 1/4 of the body prose to be the root.
+const ARTICLE_MIN_BODY_SHARE: usize = 4;
 const ARTICLE_NARROW_MIN_BYTES: usize = 600;
 const ARTICLE_NARROW_SHARE_PERCENT: usize = 80;
+/// Floor on the share of the starting root kept across the whole descent.
+const ARTICLE_NARROW_ROOT_SHARE_PERCENT: usize = 65;
+/// Above this share of direct block content the parent is itself the body.
+const ARTICLE_NARROW_DIRECT_PERCENT: usize = 5;
 
 fn select_article_landmark_id(
     doc: &Html,
@@ -3841,6 +3854,7 @@ fn select_article_landmark_id(
             .unwrap_or(0)
     };
 
+    let body_text_len = node_text_len(body_id);
     let articles: Vec<(NodeId, usize)> = doc
         .elements()
         .filter(|&(_, el)| el.name() == "article")
@@ -3848,8 +3862,11 @@ fn select_article_landmark_id(
         .filter(|(_, len)| *len >= 100)
         .collect();
 
-    if articles.len() == 1 {
-        return articles[0].0;
+    // A lone teaser card marked up as <article> is not the page's article.
+    if let [(id, len)] = articles[..] {
+        if len * ARTICLE_MIN_BODY_SHARE >= body_text_len {
+            return id;
+        }
     }
     if articles.len() > 1 {
         let total: usize = articles.iter().map(|(_, l)| *l).sum();

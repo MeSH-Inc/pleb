@@ -395,6 +395,66 @@ The climb-row dip is the harness, not the extractor. Both losing pages were open
 
 ---
 
+### A16. Repair of the A12 descent: narrow after pruning, stop at direct body text (2026-12-14)
+
+Commit repaired: `1a3d497` (A12). Class: repair commit (`docs/36` §5). Landed under a one-time owner waiver of condition 6 (`docs/36` §5 "Waivers", `c283fc3`); the reasons it needed one are below.
+
+What A12 got wrong, found by tracing dev pages that lost recall:
+
+- **Phantom text.** The descent ran on metrics collected before pruning, so it followed text that is detached later (`select` options, tooltip text) and left the real body behind. Fixture `frontier_article_select_options_not_prose.html`.
+- **Nested containers.** Where each container holds its own paragraphs beside the next container, every level shed a little and the losses compounded. Fixture `frontier_article_nested_sheets_kept.html`.
+- **Teaser `<article>`.** A single small `<article>` card was taken as the root when the body sat in a plain `div`. Fixture `frontier_article_teaser_card_not_root.html`, inverse guard `frontier_article_minority_article_kept.html`.
+
+Fix (`src/extract/dom.rs`): `narrow_article_root` now runs after `prune_dom` on post-prune metrics; it stops when the parent's direct block content exceeds 5% of its non-link prose, and when the kept container would hold less than 65% of the starting root. In `select_article_landmark_id` a lone `<article>` must hold at least a quarter of the body text. `prune_dom` loses an unused parameter. 43 lines added, 26 removed.
+
+Dev gate against `main` at `e572b1c`, 1,497 pages, both binaries built from clean worktrees:
+
+| | Climb metric | Precision | Recall | Published metric | Tail guard | Pages +0.10 / −0.10 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 0.7205 | 0.6966 | 0.8219 | 0.6719 | 153 | |
+| After | 0.7242 | 0.6950 | 0.8300 | 0.6752 | 137 | 24 / 11 |
+
+ΔF1 +0.0037, paired bootstrap 95% interval [+0.0006, +0.0072]; Δrecall +0.0081; published ΔF1 +0.0033 [+0.0004, +0.0065]; `--scope clean` unchanged; no page loses 0.30 recall. Scrapinghub F1 0.912 → 0.912 (precision 0.856 → 0.851, recall 0.975 → 0.981). Against the pre-A12 baseline `a0a1672` the climb metric is +0.0232 with recall −0.0105 and tail 134 → 137, so A12's recall loss is reduced, not removed, and the H2 target of dev recall ≥ 0.835 is not met.
+
+**Why a waiver.** Condition 6 fails on both prongs: 11 losers against 24 gainers is above one fifth, and one loser lost annotated text. All 11 were opened and the base and candidate outputs diffed line by line against the annotation:
+
+| Page | ΔF1 | ΔRecall | Verdict |
+| :--- | ---: | ---: | :--- |
+| `7c990955` | −0.13 | −0.13 | **Body text lost**: a group page's member list (248 bytes) beside its description. Names are links, so the list is small in non-link prose and the description clears 80% |
+| `97e27532` | −0.10 | 0.00 | No text lost; +934 bytes of a customer-service block |
+| `6061db9b` | −0.15 | 0.00 | No text lost; +385 bytes of related news headings |
+| `9c55ed1d` | −0.18 | +0.01 | No text lost; +731 bytes of image captions |
+| `9b76483b` | −0.14 | 0.00 | No text lost; +612 bytes of sidebar notices |
+| `0467c429` | −0.34 | 0.00 | No text lost; +2,368 bytes of a listing |
+| `6e74a22b` | −0.54 | 0.00 | No text lost; +3,755 bytes of print and contents chrome |
+| `9587ad0f` | −0.44 | +0.01 | No text lost; +1,274 bytes of a social block |
+| `26a109c5` | −0.31 | +0.28 | No text lost; +1,608 bytes of a sign-up block |
+| `4d927bc7` | −0.26 | +0.05 | No text lost; +1,324 bytes of post meta |
+| `ba8cd43c` | −0.30 | 0.00 | No text lost; +72 bytes of a list heading |
+
+The ten precision losers are the cost of stopping earlier. `7c990955` was not fixed, since a rule added for it would be fitted to one dev page; its shape is captured as `frontier_article_member_list_beside_description.html` (tier `frontier`, which in its synthetic form also fails on `e572b1c`) for the rest of H2.
+
+**Looks at dev, and what was tried.** This change was shaped over three scored looks at dev, which is more than a climb should take; the barrier's holdout comparison is the check on it.
+
+1. Variants scored against `1a3d497` before the rebase (climb metric on dev / tail guard / Scrapinghub F1; `1a3d497` itself is 0.7192 / 152 / 0.911):
+
+| Variant | Dev climb | Tail | Scrapinghub | Outcome |
+| :--- | ---: | ---: | ---: | :--- |
+| Direct-content stop and 80% root floor, pre-prune metrics | 0.7196 | n/a | 0.901 | Superseded |
+| Same, share measured on link-inclusive text | 0.7070 | n/a | 0.879 | Rejected |
+| Post-prune metrics, root floor 80% | 0.7219 | 135 | 0.904 | Rejected: breaks the A12 ratchet fixture |
+| Post-prune metrics, root floor 65% | 0.7227 | 138 | 0.906 | Kept |
+| Post-prune metrics, no root floor | 0.7228 | 138 | 0.906 | Rejected: no bound on cumulative loss |
+| Root floor 80% plus "kept text ≥ 50% of all text, links included" | 0.7214 | 134 | 0.901 | Rejected: no gain |
+| Same at 65% | 0.7196 | 134 | 0.901 | Rejected |
+
+The 5% direct-content threshold and the quarter-of-body share were each tried at one value only.
+
+2. First score against `e572b1c`: +0.0035 [+0.0000, +0.0074], tail 138, 15 losers. Five had lost body text; four were multi-post pages (`ac30a9fe`, `a3802fb3`, `4219e443`, `69d57baf`) where the quarter-of-body filter discarded small `<article>` elements before counting them, leaving one "lone" article.
+3. The filter was restricted to pages with exactly one `<article>` and the result re-scored; that is the table above. Those four pages are byte-identical to `main`.
+
+Not measured for this commit: holdout and the 545 subset, which are scored at the wave barrier. One earlier comparison in this work scored the base binary against itself after a build was skipped; it was caught by checksum and re-run, and no number above comes from it.
+
 ## Part B — The Field on 2026-12-13
 
 Everything in this part comes from public pages, registries and the GitHub API read on 2026-12-13 by a research pass; it was not re-verified a second time. Prices, versions and star counts are as seen that day. "Not found" means the vendor's public pages did not state it.
