@@ -541,16 +541,203 @@ pub fn is_concealed_unicode(c: char) -> bool {
     )
 }
 
+const MAX_CSI_SEQUENCE_BYTES: usize = 256;
+const MAX_STRING_SEQUENCE_BYTES: usize = 4096;
+
+#[inline]
+fn is_disallowed_terminal_control(c: char) -> bool {
+    let code = c as u32;
+    (code < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+        || code == 0x7F
+        || (0x80..=0x9F).contains(&code)
+}
+
+fn find_csi_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let limit = bytes
+        .len()
+        .min(start.saturating_add(MAX_CSI_SEQUENCE_BYTES));
+    let mut i = start;
+    while i < limit && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
+    }
+    while i < limit && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < limit && (0x40..=0x7E).contains(&bytes[i]) {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn find_string_sequence_end(bytes: &[u8], start: usize, allow_bel: bool) -> Option<usize> {
+    let limit = bytes
+        .len()
+        .min(start.saturating_add(MAX_STRING_SEQUENCE_BYTES));
+    let mut i = start;
+    while i < limit {
+        match bytes[i] {
+            0x07 if allow_bel => return Some(i + 1),
+            0x1B if i + 1 < limit && bytes[i + 1] == b'\\' => return Some(i + 2),
+            0xC2 if i + 1 < limit && bytes[i + 1] == 0x9C => return Some(i + 2),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_esc_sequence_end(bytes: &[u8], esc_idx: usize) -> usize {
+    let next = esc_idx + 1;
+    let Some(&b) = bytes.get(next) else {
+        return next;
+    };
+    match b {
+        b'[' => find_csi_end(bytes, next + 1).unwrap_or(next + 1),
+        b']' => find_string_sequence_end(bytes, next + 1, true).unwrap_or(next + 1),
+        b'P' | b'X' | b'^' | b'_' => {
+            find_string_sequence_end(bytes, next + 1, false).unwrap_or(next + 1)
+        }
+        0x20..=0x2F => {
+            let limit = bytes.len().min(next.saturating_add(16));
+            let mut i = next;
+            while i < limit && (0x20..=0x2F).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < limit && (0x30..=0x7E).contains(&bytes[i]) {
+                i + 1
+            } else {
+                next
+            }
+        }
+        0x30..=0x7E => next + 1,
+        _ => next,
+    }
+}
+
+fn strip_escapes_and_controls_impl(
+    input: &str,
+    strip_concealed: bool,
+    single_line: bool,
+    normalize_cr: bool,
+) -> std::borrow::Cow<'_, str> {
+    let needs_work = input.chars().any(|c| {
+        is_disallowed_terminal_control(c)
+            || (strip_concealed && is_concealed_unicode(c))
+            || (single_line && matches!(c, '\t' | '\n' | '\r'))
+            || (normalize_cr && c == '\r')
+    });
+    if !needs_work {
+        return std::borrow::Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B {
+            i = find_esc_sequence_end(bytes, i);
+            continue;
+        }
+        if b < 0x80 {
+            if b == b'\r' {
+                if !single_line {
+                    if normalize_cr {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            out.push('\n');
+                            i += 2;
+                            continue;
+                        }
+                        out.push('\n');
+                    } else {
+                        out.push('\r');
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'\t' | b'\n') {
+                if !single_line {
+                    out.push(b as char);
+                }
+                i += 1;
+                continue;
+            }
+            if b >= 0x20 && b != 0x7F {
+                out.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let code = ch as u32;
+        match code {
+            0x85 => {
+                if !single_line {
+                    out.push('\n');
+                }
+                i += ch_len;
+            }
+            0x9B => {
+                i = find_csi_end(bytes, i + ch_len).unwrap_or(i + ch_len);
+            }
+            0x9D => {
+                i = find_string_sequence_end(bytes, i + ch_len, true).unwrap_or(i + ch_len);
+            }
+            0x90 | 0x98 | 0x9E | 0x9F => {
+                i = find_string_sequence_end(bytes, i + ch_len, false).unwrap_or(i + ch_len);
+            }
+            0x80..=0x9F => {
+                i += ch_len;
+            }
+            _ => {
+                if !(strip_concealed && is_concealed_unicode(ch)) {
+                    out.push(ch);
+                }
+                i += ch_len;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Strip complete ESC/C1 terminal escape sequences (CSI, OSC, DCS, SOS, PM, APC,
+/// nF/2-byte ESC) plus residual C0 (except `\t`, `\n`, `\r`), DEL, and C1
+/// control characters in place, mapping NEL (`U+0085`) to `\n`.
+pub fn strip_terminal_escapes_and_controls(s: &mut String) {
+    if let std::borrow::Cow::Owned(cleaned) =
+        strip_escapes_and_controls_impl(s, false, false, false)
+    {
+        *s = cleaned;
+    }
+}
+
+/// Neutralize terminal escape sequences, C0/DEL/C1 controls, and lone `\r`
+/// overwrites for multi-line terminal output while leaving plain text untouched.
+pub fn sanitize_terminal_text(s: &str) -> std::borrow::Cow<'_, str> {
+    strip_escapes_and_controls_impl(s, false, false, true)
+}
+
+/// Neutralize terminal escape sequences and all control characters (including
+/// `\r`, `\n`, `\t`) for single-line stderr cues and diagnostic lines.
+pub fn sanitize_terminal_line(s: &str) -> std::borrow::Cow<'_, str> {
+    strip_escapes_and_controls_impl(s, false, true, false)
+}
+
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
-/// overrides/isolates) from every textual output, whatever the source content type;
-/// `Full` scope and HTML output preserve these characters.
+/// overrides/isolates) and terminal escape/control sequences from every textual
+/// output, whatever the source content type; `Full` scope and HTML output
+/// preserve these characters.
 fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
     options.scope != ExtractionScope::Full && options.format != OutputFormat::Html
 }
 
 fn strip_concealed_unicode(s: &mut String) {
-    if s.chars().any(is_concealed_unicode) {
-        s.retain(|c| !is_concealed_unicode(c));
+    if let std::borrow::Cow::Owned(cleaned) = strip_escapes_and_controls_impl(s, true, false, false)
+    {
+        *s = cleaned;
     }
 }
 

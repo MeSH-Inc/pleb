@@ -21,6 +21,7 @@ pub struct DomTextMetrics {
     pub script_count: usize,
     pub has_empty_spa_root: bool,
     pub has_password_input: bool,
+    pub has_visible_login_form: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -643,6 +644,7 @@ impl ParsedHtml {
             script_count: scan.script_count,
             has_empty_spa_root,
             has_password_input: scan.has_password_input,
+            has_visible_login_form: false,
         }
     }
 
