@@ -18,7 +18,9 @@ use super::markdown::{
     clean_alt_text, format_anchor_markdown, format_destination, format_title,
     is_compact_citation_anchor, split_document_whitespace,
 };
-use super::url::{resolve_and_clean_url, ResolvedUrl};
+use super::url::{
+    resolve_and_clean_url, strip_tracking_parameters, unwrap_tracking_redirect, ResolvedUrl,
+};
 
 fn heading_backlink(node: NodeRef<'_>, el: &Element) -> bool {
     let Some(fragment) = el.attr("href").and_then(|h| h.strip_prefix('#')) else {
@@ -1198,7 +1200,13 @@ fn format_anchor_frame(
     }
     match resolve_and_clean_url(raw_href, opts.base_url) {
         ResolvedUrl::Drop | ResolvedUrl::UnwrapText => inner.to_string(),
-        ResolvedUrl::Resolved(dest) => {
+        ResolvedUrl::Resolved(mut dest) => {
+            if let Ok(parsed) = Url::parse(&dest) {
+                if let Some(mut unwrapped) = unwrap_tracking_redirect(&parsed) {
+                    strip_tracking_parameters(&mut unwrapped);
+                    dest = unwrapped.to_string();
+                }
+            }
             let wraps_block = leading_ws.contains("\n\n") || trailing_ws.contains("\n\n");
             let already_linked = !seen_hrefs.insert(dest.clone());
             let body = format_anchor_markdown(

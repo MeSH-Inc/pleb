@@ -970,7 +970,14 @@ pub(crate) fn extract_document_core(
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
     } else if feed::is_feed_document(mime.as_deref(), body) {
-        feed::extract_feed(body, page_url, mime.as_deref(), options)?.into()
+        let feed_opts = if options.find.is_some() {
+            let mut cloned = options.clone();
+            cloned.max_bytes = None;
+            std::borrow::Cow::Owned(cloned)
+        } else {
+            std::borrow::Cow::Borrowed(options)
+        };
+        feed::extract_feed(body, page_url, mime.as_deref(), &feed_opts)?.into()
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
@@ -1354,7 +1361,8 @@ fn finalize_document(
 ) {
     doc.filter_resources(&options.resource_kinds);
     let preselected_union = matches!(selection, AppliedSelection::MultiSection(_));
-    if append_resources_manifest && !preselected_union && !doc.resources.is_empty() {
+    let skip_manifests = preselected_union || options.find.is_some();
+    if append_resources_manifest && !skip_manifests && !doc.resources.is_empty() {
         let manifest = resources::format_resource_manifest_markdown(&doc.resources);
         if !manifest.trim().is_empty() {
             if !doc.content.trim().is_empty() {
@@ -1363,7 +1371,7 @@ fn finalize_document(
             doc.content.push_str(manifest.trim());
         }
     }
-    if append_tools_manifest && !preselected_union && !doc.tools.is_empty() {
+    if append_tools_manifest && !skip_manifests && !doc.tools.is_empty() {
         let manifest = webmcp::format_webmcp_manifest_markdown(&doc.tools);
         if !manifest.trim().is_empty() {
             if !doc.content.trim().is_empty() {
@@ -1373,6 +1381,25 @@ fn finalize_document(
         }
     }
     sanitize_extracted_document(doc, options);
+    if let Some(query) = options.find.as_deref() {
+        let source_truncated = doc.truncated || matches!(selection, AppliedSelection::Rows { .. });
+        let outcome = focus::apply_find(
+            &doc.content,
+            query,
+            options.scope,
+            options.format == OutputFormat::Markdown,
+            options.max_bytes,
+            source_truncated,
+        );
+        doc.content = outcome.content;
+        doc.truncated = outcome.truncated;
+        doc.next_offset = None;
+        doc.feed_ends = None;
+        doc.slice_origin = SliceOrigin::default();
+        doc.pre_slice_sections = None;
+        doc.find_result = Some(outcome.result);
+        return;
+    }
     let whole_doc_check = focus::check_whole_document_literals(
         &doc.content,
         options,
@@ -2888,4 +2915,139 @@ fn feed_projection_and_openapi_with_embedded_esc_osc_keep_valid_offsets_without_
             doc.content
         );
     }
+}
+
+#[test]
+fn rendered_anchor_unwraps_tracking_redirect_while_preserving_img_crawl_and_rejected() {
+    let base = ::url::Url::parse("https://news.example.com/feed").unwrap();
+    let html = r#"<html><body><main>
+        <p><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fapi%3Futm_source%3Dddg%26v%3D2&amp;utm_medium=cpc">Docs</a></p>
+        <p><a href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data">Blocked</a></p>
+        <p><img src="https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png" alt="Diagram"></p>
+    </main></body></html>"#;
+
+    let parsed = ParsedHtml::parse(html);
+    let crawl_links = parsed.navigation_links(&base);
+    assert!(
+        crawl_links
+            .iter()
+            .any(|(u, _, _)| u.as_str().contains("duckduckgo.com/l/")),
+        "crawl discovery must keep outer URL: {crawl_links:?}"
+    );
+
+    let doc = extract_document(html, &base, Some("text/html"), &ExtractOptions::default()).unwrap();
+    assert!(
+        doc.content
+            .contains("[Docs](https://docs.example.org/api?v=2)"),
+        "rendered anchor should unwrap once and strip target tracking params:\n{}",
+        doc.content
+    );
+    assert!(
+        doc.content
+            .contains("duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254"),
+        "rejected SSRF redirect must preserve outer URL:\n{}",
+        doc.content
+    );
+    assert!(
+        doc.content.contains(
+            "![Diagram](https://redir.example.com/out?url=https%3A%2F%2Fcdn.example.org%2Fpic.png)"
+        ),
+        "<img src> must NOT unwrap tracking redirect:\n{}",
+        doc.content
+    );
+}
+
+#[test]
+fn find_works_uniformly_across_html_feed_data_and_plain_text() {
+    let html_url = ::url::Url::parse("https://example.org/doc").unwrap();
+    let html = r#"<html><head><title>Doc</title></head><body><main>
+        <h2>Alpha</h2><p>First section text.</p>
+        <h2>Beta</h2><p>Unique marker_xyz lives here.</p>
+    </main></body></html>"#;
+    let doc = extract_document(
+        html,
+        &html_url,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("marker_xyz".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr = doc.find_result.as_ref().unwrap();
+    assert_eq!(fr.total_matches, 1);
+    assert!(fr.complete && fr.expanded && !fr.certified_absent);
+    assert_eq!(fr.checked_scope, "clean");
+    assert!(doc.content.contains("## Beta") && !doc.content.contains("## Alpha"));
+
+    // RSS feed with max_entries cap marks find incomplete and refuses to certify absence;
+    // RSS feed with small max_bytes still searches all unclipped entries before formatting!
+    let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Updates</title>
+        <item><title>One</title><link>https://example.org/1</link><description>First body</description></item>
+        <item><title>Two</title><link>https://example.org/2</link><description>Late feed_needle here</description></item>
+    </channel></rss>"#;
+    let feed_url = ::url::Url::parse("https://example.org/rss.xml").unwrap();
+    let feed_hit = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            find: Some("feed_needle".into()),
+            max_bytes: Some(120),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(feed_hit.find_result.as_ref().unwrap().total_matches, 1);
+    assert!(
+        feed_hit.content.contains("feed_needle"),
+        "{}",
+        feed_hit.content
+    );
+
+    let feed_capped_miss = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            find: Some("feed_needle".into()),
+            max_entries: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let capped_fr = feed_capped_miss.find_result.as_ref().unwrap();
+    assert_eq!(capped_fr.total_matches, 0);
+    assert!(!capped_fr.complete && !capped_fr.certified_absent);
+    assert!(feed_capped_miss.content.contains("absence not certified"));
+
+    // Plain text + raw code document paths.
+    let raw = wrap_raw_code_document(
+        "lib.rs",
+        "pub fn alpha() {}\npub fn find_me() {}\n",
+        Some("rust"),
+        &ExtractOptions {
+            find: Some("find_me".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(raw.find_result.as_ref().unwrap().total_matches, 1);
+    assert!(raw.content.contains("find_me"));
+
+    // JSON data path.
+    let json_url = ::url::Url::parse("https://api.example.org/users.json").unwrap();
+    let json_doc = extract_document(
+        r#"[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]"#,
+        &json_url,
+        Some("application/json"),
+        &ExtractOptions {
+            find: Some("charlie".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let json_fr = json_doc.find_result.as_ref().unwrap();
+    assert_eq!(json_fr.total_matches, 0);
+    assert!(json_fr.complete && json_fr.certified_absent);
 }
