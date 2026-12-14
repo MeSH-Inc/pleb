@@ -173,6 +173,31 @@ Limits of this result:
 - Multi-URL batch track: focused batch completed 1 of 2 workflows inside the 4,000-token budget; unfocused batch completed 0 of 2.
 - The live track against Jina Reader and Firecrawl was not run.
 
+### A11. Scrapinghub article-extraction benchmark (2026-12-13)
+
+First score on a benchmark not authored in this repository: 181 news and blog pages, body-text F1 over 4-token shingles, scored with the benchmark's own `evaluate.py` (repo at `4a3bc97`). Each page was piped to `pleb extract --url <page url>` with a release binary reporting `1.0.0-rc.3`; no flags or code were tuned, and all 181 extractions exited 0.
+
+| Extractor | F1 | Precision | Recall |
+| :--- | ---: | ---: | ---: |
+| rs_trafilatura | 0.970 ± 0.004 | 0.951 | 0.990 |
+| go_trafilatura | 0.960 ± 0.007 | 0.940 | 0.980 |
+| trafilatura 2.0.0 | 0.958 ± 0.005 | 0.938 | 0.978 |
+| Readability.js 0.6.0 | 0.947 ± 0.005 | 0.914 | 0.982 |
+| goose3 | 0.896 ± 0.015 | 0.940 | 0.856 |
+| dom_smoothie | 0.865 ± 0.008 | 0.785 | 0.963 |
+| **`pleb --scope article --format text`** | **0.862 ± 0.012** | **0.771** | **0.977** |
+| `pleb --scope clean --format text` | 0.818 ± 0.010 | 0.699 | 0.987 |
+| `pleb --scope article --format markdown` | 0.699 ± 0.014 | 0.552 | 0.952 |
+| html2text | 0.662 ± 0.015 | 0.499 | 0.983 |
+
+Reading the result:
+
+- Recall is competitive (0.977; only 3 pages below 0.8). `pleb` rarely drops article text.
+- Precision is the gap. Median per-page precision is 0.835; 72 of 181 pages fall below 0.8 and 20 below 0.5. Against 136,505 ground-truth tokens, `pleb` emitted roughly 8,500 extra tokens before the article, 16,500 after it and 7,900 inside it. The trailing share is the largest: related-article lists, footers and copyright lines on news sites survive `--scope article`.
+- Three pages scored zero on both measures because the output was a different article or footer text than the labelled body.
+- The Markdown row is not a fair extraction score: link targets and image syntax count as false positives under this tokenizer. It is listed to show that the default output format cannot be scored on this benchmark as-is.
+- The benchmark grades news article bodies only. It says nothing about documentation, code, tables or challenge classification, which is where the ratchet corpus concentrates.
+
 ---
 
 ## Part B — The Field on 2026-12-13
@@ -221,7 +246,7 @@ Everything in this part comes from public pages, registries and the GitHub API r
 
 | Question | Public reference point | `pleb` number |
 | :--- | :--- | :--- |
-| Article body extraction | Scrapinghub benchmark: rs_trafilatura 0.970, Trafilatura 0.958, Readability.js 0.947 F1 ([repo](https://github.com/scrapinghub/article-extraction-benchmark)) | None |
+| Article body extraction | Scrapinghub benchmark: rs_trafilatura 0.970, Trafilatura 0.958, Readability.js 0.947 F1 | **Measured: 0.862** (A11) — moved out of "unmeasured"; 0.108 behind the leader, all of it precision |
 | Mixed-page extraction incl. code and tables | WebMainBench: Trafilatura code-block score 0.18, table score 0.12 on the fine-grained subset | None |
 | Unblock rate without evasion | Wick Cronet-only 17/25 | None recorded (`tests/unblock_canary_tests.rs` exists; no published rate) |
 | Live head-to-head vs Jina Reader and Firecrawl | — | Harness track exists, not run |
@@ -231,11 +256,11 @@ Everything in this part comes from public pages, registries and the GitHub API r
 
 `pleb` is at or beyond the state of the art on the properties it chose to compete on: custody, honest failure, context economy for agents, citation integrity, and engineering rigor. The evidence for that is internal (ratchet corpus, SEI, sealed holdout) plus the one external observation that its distinguishing features have no documented equivalent elsewhere.
 
-It is not shown to be near the state of the art on raw extraction accuracy or unblock rate, because it has never been scored on a benchmark anyone else uses. Every extraction number in Part A comes from fixtures and tasks authored in this repository.
+On article-body extraction it is measurably behind: F1 0.862 against 0.970 for the best deterministic extractor on the Scrapinghub benchmark (A11), level with `dom_smoothie` and below Readability.js. The deficit is boilerplate retained after and before the article on news pages, not lost content. Mixed-page extraction and unblock rate remain unscored on any external benchmark.
 
 ### B4. Next hills, in order of evidential value
 
-1. Score `pleb extract` on the Scrapinghub article benchmark (open dataset, offline, deterministic). Target: within 0.01 of rs_trafilatura's 0.970.
+1. Close the article-precision gap found in A11. Capture the worst news pages (trailing related-article blocks, footers, wrong-article selection) as `frontier` fixtures and climb them structurally; re-score after each wave. Done: first score recorded (0.862). Target: Readability.js parity (0.947) first, then 0.96.
 2. Score it on WebMainBench's fine-grained subset, where code and table fidelity are graded and heuristic extractors are weakest. This is where the ratchet corpus predicts an advantage.
 3. Run the live track of `bench/task_eval` against Jina Reader and Firecrawl and record the result.
 4. Publish a no-evasion unblock rate from the canary set, stated beside Wick's Cronet-only figure.
