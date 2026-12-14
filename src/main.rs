@@ -1227,12 +1227,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 content_outcome,
                 acquired_sha256,
             } = offline;
-            if let Some(ref mut find_result) = doc.find_result {
-                find_result.finalize_provenance(
-                    acquired_sha256.clone(),
-                    content_outcome == fetch::ContentOutcome::Complete,
-                );
-            }
+            doc.finalize_find_provenance(
+                acquired_sha256.clone(),
+                content_outcome == fetch::ContentOutcome::Complete,
+            );
             let timing_ms = start.elapsed().as_millis() as u64;
             if metadata_only && !json {
                 (doc.content, doc.truncated, doc.next_offset) = plain_manifest(

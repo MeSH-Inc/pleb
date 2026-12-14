@@ -490,12 +490,10 @@ impl FetchOutput {
         start: Instant,
         mut document: extract::ExtractedDocument,
     ) -> Self {
-        if let Some(ref mut find_result) = document.find_result {
-            find_result.finalize_provenance(
-                acquired_sha256.clone(),
-                content_outcome == ContentOutcome::Complete,
-            );
-        }
+        document.finalize_find_provenance(
+            acquired_sha256.clone(),
+            content_outcome == ContentOutcome::Complete,
+        );
         Self {
             url: url.to_string(),
             final_url,
