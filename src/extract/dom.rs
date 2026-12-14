@@ -3707,7 +3707,58 @@ pub(crate) fn select_root_id(
     if mode != ExtractionScope::Article {
         return body_id;
     }
+    narrow_article_root(
+        doc,
+        select_article_landmark_id(doc, metrics, body_id),
+        metrics,
+    )
+}
 
+/// Descends from the landmark root while one container child holds the dominant
+/// share of its parent's non-link prose, shedding minor sibling bylines, share
+/// bars, comment forms and recirculation blocks. Stops where prose is split.
+fn narrow_article_root(
+    doc: &Html,
+    root_id: NodeId,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+) -> NodeId {
+    let content = |id: NodeId| {
+        metrics
+            .get(&id)
+            .map(|m| (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes))
+            .unwrap_or(0)
+    };
+    let mut current = root_id;
+    while let Some(node) = doc.tree.get(current) {
+        let dominant = node
+            .children()
+            .filter(|child| {
+                matches!(child.value(), Node::Element(el)
+                    if matches!(el.name(), "div" | "section" | "article" | "main"))
+            })
+            .map(|child| (child.id(), content(child.id())))
+            .max_by_key(|(_, bytes)| *bytes);
+        match dominant {
+            Some((id, bytes))
+                if bytes >= ARTICLE_NARROW_MIN_BYTES
+                    && bytes * 100 >= content(current) * ARTICLE_NARROW_SHARE_PERCENT =>
+            {
+                current = id
+            }
+            _ => break,
+        }
+    }
+    current
+}
+
+const ARTICLE_NARROW_MIN_BYTES: usize = 600;
+const ARTICLE_NARROW_SHARE_PERCENT: usize = 80;
+
+fn select_article_landmark_id(
+    doc: &Html,
+    metrics: &HashMap<NodeId, NodeMetrics>,
+    body_id: NodeId,
+) -> NodeId {
     let node_text_len = |id: NodeId| {
         metrics
             .get(&id)
