@@ -182,7 +182,7 @@ Assignments after barrier 1 (owner-approved 2026-12-14). Sessions are named by t
 | Order | Hill | Session | Files |
 | :-- | :--- | :--- | :--- |
 | 1 | H2 remainder: wrong dominant container, link-heavy bodies, landmark-free root fallback | "Hills climbed record and SOTA comparison" | `src/extract/dom.rs` root selection |
-| 1 | H1 remainder, starting with a per-page classification of the dev `formula_edit` residue before any code; then H6. H1 steps 1 and 2 landed (`docs/35` §A17, §A18); MathML sized and deferred behind condition 6; H6 shelved (§A19) | "Pleb vs Trafilatura comparison" | `src/extract/html_markdown.rs` |
+| 1 | H1 remainder, starting with a per-page classification of the dev `formula_edit` residue before any code; then H6. H1 steps 1 and 2 landed (`docs/35` §A17, §A18); MathML without a TeX annotation sized at about 45–55 logical lines for 2 dev-subset pages, not started (the condition 6 amendment, `bee4b99`, removed the waiver it would have needed); H6 shelved (§A19) | "Pleb vs Trafilatura comparison" | `src/extract/html_markdown.rs` |
 | 2 | H3: data versus layout tables | "Permissive license rivals analysis" | `src/extract/dom.rs` prune pass, probably `src/extract/html_markdown.rs`; starts when both owners above have landed or shelved |
 
 Barrier 1 verifier: the "Goodharting risks in Pleb benchmarks" session, which authored no `src/` change in the wave.
