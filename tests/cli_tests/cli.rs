@@ -1937,7 +1937,9 @@ async fn cli_auth_setup_dialog_decline_and_search_onboarding_state() {
         .await
         .unwrap();
     assert_eq!(unavailable.status.code(), Some(6));
-    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("no secure dialog is available"));
+    let unavailable_stderr = String::from_utf8_lossy(&unavailable.stderr);
+    assert!(unavailable_stderr.contains("no secure dialog is available"));
+    assert!(unavailable_stderr.contains("\"kind\":\"dialog_unavailable\""));
 
     // 5. `auth set --dialog` stores the answer without echoing it, and the dialog program sees
     //    no credential variables.

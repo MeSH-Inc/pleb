@@ -433,9 +433,17 @@ struct SecretDialog {
 }
 
 fn dialog_unavailable(reason: impl std::fmt::Display) -> CliError {
-    CliError::invalid_input(format!(
-        "no secure dialog is available ({reason}); run the command in an interactive terminal, pipe the key into `pleb auth set <provider> --stdin`, or set {ASKPASS_ENV} to a program that prompts for it"
-    ))
+    CliError {
+        message: format!(
+            "no secure dialog is available ({reason}); the user must run the same command without --dialog in their own terminal, or set {ASKPASS_ENV} to a program that prompts for the key"
+        ),
+        kind: "dialog_unavailable",
+        hint: Some(
+            "Ask the user to run `pleb auth setup --providers <names>` in their own terminal. Never ask for the key in chat or build a command containing it. In containers and cloud sandboxes, set PLEB_CREDENTIALS from `pleb auth export` on a machine that has the keys.",
+        ),
+        block_reason: None,
+        exit_code: 6,
+    }
 }
 
 /// Picks the dialog program: `PLEB_ASKPASS` when set, else `osascript` on macOS, else `zenity`

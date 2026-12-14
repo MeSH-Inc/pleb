@@ -5,7 +5,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::CredentialProvider;
-use crate::context::{acquire_private_lock, ensure_private_dir, write_private_file_atomic};
+use crate::context::{
+    acquire_private_lock, ensure_private_dir, write_private_file_atomic_advisory,
+};
 
 use super::budget::{read_user_budgets, save_user_budgets, BudgetSnapshot};
 use super::{ConcreteProvider, Freshness};
@@ -680,9 +682,12 @@ fn read_state_map(path: &Path) -> BTreeMap<String, ProviderHealthEntry> {
     }
 }
 
+/// `search-state.json` holds cooldowns, pacing slots, counters and credit snapshots: losing
+/// the latest write costs at most one stale routing decision, so it skips the full fsync that
+/// would otherwise sit on every search's critical path, twice.
 fn save_state_atomic(path: &Path, map: &BTreeMap<String, ProviderHealthEntry>) -> Result<()> {
     let payload = serde_json::to_vec_pretty(map)?;
-    write_private_file_atomic(path, &payload)?;
+    write_private_file_atomic_advisory(path, &payload)?;
     Ok(())
 }
 

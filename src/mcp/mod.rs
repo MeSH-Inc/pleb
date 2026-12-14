@@ -381,7 +381,7 @@ async fn dispatch_method(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end]."
+                "instructions": "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end]."
             }))
         }
         "ping" => Ok(json!({})),

@@ -2182,3 +2182,67 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
         srv.abort();
     }
 }
+
+#[tokio::test]
+async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one() {
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+
+    // SearXNG answers 200 with nothing, as an instance with blocked upstream engines does.
+    let (searx_base, searx_reqs, searx_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::json(200, r#"{"results":[]}"#)).await;
+    let (serper_base, serper_reqs, serper_srv) = spawn_mock_server(|_, n| match n {
+        0 => MockHttpResponse::json(
+            200,
+            r#"{"organic":[{"title":"From Serper","link":"https://serper.example","snippet":"s"}]}"#,
+        ),
+        1 => MockHttpResponse::json(200, r#"{"organic":[]}"#),
+        _ => MockHttpResponse::json(500, r#"{"message":"down"}"#),
+    })
+    .await;
+    let (ddg_base, ddg_reqs, ddg_srv) =
+        spawn_mock_server(|_, _| MockHttpResponse::html(500, "down")).await;
+    let endpoints = ProviderEndpoints {
+        serper_url: format!("{serper_base}/search"),
+        ddg_url: format!("{ddg_base}/html/"),
+        ..ProviderEndpoints::default()
+    };
+    let _env = EnvGuard::new(&[("SEARXNG_URL", &searx_base), ("SERPER_API_KEY", "s-key")]);
+    let ctx = test_ctx(state_guard.path().to_path_buf());
+    let options = SearchOptions {
+        limit: SearchLimit::new(3).unwrap(),
+        provider: SearchProvider::Auto,
+        ..SearchOptions::default()
+    };
+
+    // 1. The empty SearXNG answer sends auto on to Serper, and is reported.
+    let resp = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(resp.provider, "serper");
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.fallback_from, vec!["searxng"]);
+
+    // 2. An empty answer from a metered provider stands: no further spend, no DuckDuckGo.
+    let resp = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(resp.provider, "serper");
+    assert!(resp.results.is_empty());
+
+    // 3. When everything after the empty answer fails, the empty answer is returned, not an
+    //    error; the empty SearXNG answers set no cooldown (it was asked every time).
+    let resp = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(resp.provider, "searxng");
+    assert!(resp.results.is_empty());
+    assert_eq!(resp.fallback_from, vec!["serper", "duckduckgo"]);
+    assert_eq!(searx_reqs.lock().unwrap().len(), 3);
+    assert_eq!(serper_reqs.lock().unwrap().len(), 3);
+    assert_eq!(ddg_reqs.lock().unwrap().len(), 1);
+
+    searx_srv.abort();
+    serper_srv.abort();
+    ddg_srv.abort();
+}

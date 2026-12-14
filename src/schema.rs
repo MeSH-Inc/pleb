@@ -557,6 +557,7 @@ fn output_definitions() -> Value {
             "context_error",
             "crawl_error",
             "daemon_error",
+            "dialog_unavailable",
             "extract_error",
             "hook_error",
             "interrupted",

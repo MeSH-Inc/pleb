@@ -14,6 +14,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release
 
 ### Changed
 
+- **Search routing and onboarding audit fixes**: `auto` search moves past an empty answer from SearXNG or DuckDuckGo to the next provider (an empty answer from a metered provider still stands) and returns the empty answer only if every later provider fails. `--budget balanced` now tries providers with unknown remaining credits (a metered Brave plan, Serper or Exa without `pleb auth budget`) after those with known headroom. Each search reads stored credentials once, off the async workers, instead of once for routing and again for the usage refresh, and `search-state.json` writes no longer fsync. Setup and onboarding: `pleb setup --json` reports `restart_hint`, the MCP server instructions and the skill's new First Run section point agents at `search_onboarding`, and an unavailable key dialog fails with kind `dialog_unavailable` and a hint that never suggests piping a key.
+
 - **Article-scope extraction root**: Narrowed `--scope article` selection to the dominant prose container when an article wraps sidebar or secondary blocks (`src/extract/dom.rs`), preserving split-section articles via an inverse corpus guard.
 
 ### Removed

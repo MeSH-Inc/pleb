@@ -317,6 +317,8 @@ enum ProviderAttempt {
         status: Option<u16>,
         message: String,
     },
+    /// Answered successfully with no results; `auto` moves on to the next candidate.
+    Empty { provider: ConcreteProvider },
 }
 
 impl ProviderAttempt {
@@ -324,7 +326,8 @@ impl ProviderAttempt {
         match self {
             Self::Skipped { provider, .. }
             | Self::BudgetSkipped { provider, .. }
-            | Self::Failed { provider, .. } => *provider,
+            | Self::Failed { provider, .. }
+            | Self::Empty { provider } => *provider,
         }
     }
 }
@@ -359,6 +362,7 @@ impl ProviderAttempt {
                 Some(code) => format!("{}: failed (HTTP {code}: {message})", provider.as_str()),
                 None => format!("{}: failed ({message})", provider.as_str()),
             },
+            Self::Empty { provider } => format!("{}: returned no results", provider.as_str()),
         }
     }
 }
@@ -699,12 +703,13 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
     }
 }
 
-fn resolve_all_credentials(
-    state_dir: &Path,
-) -> Result<(
+/// Resolved search credentials and their key fingerprints, read once per search.
+type SearchCredentials = (
     BTreeMap<ConcreteProvider, ResolvedCredential>,
     BTreeMap<ConcreteProvider, String>,
-)> {
+);
+
+fn resolve_all_credentials(state_dir: &Path) -> Result<SearchCredentials> {
     let mut creds = BTreeMap::new();
     let mut fingerprints = BTreeMap::new();
     for (cp, resolved) in
@@ -797,6 +802,7 @@ pub async fn verify_provider(ctx: &RuntimeContext, provider: CredentialProvider)
         1,
         &options,
         &ProviderEndpoints::default(),
+        None,
     )
     .await?;
     Ok(response.results.len())
@@ -829,11 +835,27 @@ pub async fn search_with_endpoints(
         &resolved
     };
 
+    // One credential read (a Keychain round trip when the vault is in use) serves the dispatch
+    // and the usage refresh; it blocks, so it runs off the async workers.
+    let state_dir = ctx.config.state_dir.clone();
+    let resolved = tokio::task::spawn_blocking(move || resolve_all_credentials(&state_dir))
+        .await
+        .context("search credential resolution task failed")?;
+    let shared: Option<SearchCredentials> = match options.provider {
+        SearchProvider::Auto | SearchProvider::Federated => Some(resolved?),
+        // An explicit provider only needs its own key; a broken unrelated one must not fail it.
+        _ => resolved.ok(),
+    };
+
     let dispatch = async {
         match options.provider {
-            SearchProvider::Auto => search_auto(ctx, query, count, options, endpoints).await,
+            SearchProvider::Auto => {
+                let (creds, fingerprints) = shared.as_ref().expect("resolved for auto");
+                search_auto(ctx, query, count, options, endpoints, creds, fingerprints).await
+            }
             SearchProvider::Federated => {
-                search_federated(ctx, query, count, options, endpoints).await
+                let (creds, fingerprints) = shared.as_ref().expect("resolved for federated");
+                search_federated(ctx, query, count, options, endpoints, creds, fingerprints).await
             }
             explicit => {
                 let provider = match explicit {
@@ -846,14 +868,23 @@ pub async fn search_with_endpoints(
                     SearchProvider::DuckDuckGo => ConcreteProvider::DuckDuckGo,
                     SearchProvider::Auto | SearchProvider::Federated => unreachable!(),
                 };
-                search_explicit(ctx, provider, query, count, options, endpoints).await
+                search_explicit(
+                    ctx,
+                    provider,
+                    query,
+                    count,
+                    options,
+                    endpoints,
+                    shared.as_ref(),
+                )
+                .await
             }
         }
     };
     // Usage refreshes run beside the search and inform the next routing decision only.
     let refresh = async {
-        if let Some(usage) = &endpoints.usage {
-            refresh_stale_budgets(ctx, usage, false).await;
+        if let (Some(usage), Some((creds, fingerprints))) = (&endpoints.usage, shared.as_ref()) {
+            refresh_stale_budgets_with(ctx, usage, false, creds, fingerprints).await;
         }
     };
     let (response, ()) = tokio::join!(dispatch, refresh);
@@ -915,11 +946,16 @@ async fn search_explicit(
     count: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
+    shared: Option<&SearchCredentials>,
 ) -> Result<SearchResponse> {
-    let (cred_opt, fp_opt) = match provider.credential_provider() {
-        Some(cp) => {
-            let resolved =
-                auth::resolve_credential(&ctx.config.state_dir, cp)?.ok_or_else(|| {
+    let owned;
+    let (cred_opt, fp_opt): (Option<&ResolvedCredential>, Option<String>) = match provider
+        .credential_provider()
+    {
+        Some(cp) => match shared.and_then(|(creds, _)| creds.get(&provider)) {
+            Some(found) => (Some(found), Some(key_fingerprint(found.value.as_str()))),
+            None => {
+                owned = auth::resolve_credential(&ctx.config.state_dir, cp)?.ok_or_else(|| {
                     anyhow::anyhow!(
                         "{} is not configured (set {} or run `pleb auth set {}`)",
                         provider.as_str(),
@@ -927,9 +963,10 @@ async fn search_explicit(
                         cp.as_str()
                     )
                 })?;
-            let fp = key_fingerprint(resolved.value.as_str());
-            (Some(resolved), Some(fp))
-        }
+                let fp = key_fingerprint(owned.value.as_str());
+                (Some(&owned), Some(fp))
+            }
+        },
         None => (None, None),
     };
 
@@ -939,7 +976,7 @@ async fn search_explicit(
     let outcome = execute_concrete_provider(
         ctx,
         provider,
-        cred_opt.as_ref().map(|c| c.value.as_str()),
+        cred_opt.map(|c| c.value.as_str()),
         raw_query,
         count,
         options,
@@ -994,15 +1031,16 @@ async fn search_auto(
     count: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
+    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
 ) -> Result<SearchResponse> {
-    let (creds, fingerprints) = resolve_all_credentials(&ctx.config.state_dir)?;
     let full_order = auto_candidate_order(raw_query, options);
     let intent_order: Vec<ConcreteProvider> = full_order
         .into_iter()
         .filter(|&p| p == ConcreteProvider::DuckDuckGo || creds.contains_key(&p))
         .collect();
     let (configured_order, budget_skips) =
-        budget_ranked(ctx, &intent_order, &fingerprints, count, options).await?;
+        budget_ranked(ctx, &intent_order, fingerprints, count, options).await?;
 
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
     let mut tried = Vec::new();
@@ -1015,6 +1053,7 @@ async fn search_auto(
         .collect();
     let mut skipped_recorded: HashSet<ConcreteProvider> = HashSet::new();
     let mut total_paced_ms = 0u64;
+    let mut answered_empty: Option<ConcreteProvider> = None;
 
     loop {
         let remaining: Vec<ConcreteProvider> = configured_order
@@ -1073,22 +1112,15 @@ async fn search_auto(
                     },
                 )
                 .await?;
-                let mut fallback_from: Vec<&'static str> = Vec::new();
-                for attempt in &attempts {
-                    let name = attempt.provider().as_str();
-                    if name != provider.as_str() && !fallback_from.contains(&name) {
-                        fallback_from.push(name);
-                    }
+                if results.is_empty() && continues_past_empty(provider) {
+                    // A self-hosted or scraped index can answer 200 with nothing when its
+                    // upstream engines are blocked; a keyed provider may still find results.
+                    attempts.push(ProviderAttempt::Empty { provider });
+                    answered_empty.get_or_insert(provider);
+                    tried.push(provider);
+                    continue;
                 }
-                return Ok(SearchResponse {
-                    provider: provider.as_str(),
-                    providers_used: vec![],
-                    results,
-                    timing_ms: 0,
-                    paced_ms: total_paced_ms,
-                    collapsed_duplicates: 0,
-                    fallback_from,
-                });
+                return Ok(auto_response(provider, results, total_paced_ms, &attempts));
             }
             Err(failure) => {
                 crate::log::warn!(
@@ -1116,7 +1148,49 @@ async fn search_auto(
         }
     }
 
+    if let Some(provider) = answered_empty {
+        return Ok(auto_response(
+            provider,
+            Vec::new(),
+            total_paced_ms,
+            &attempts,
+        ));
+    }
     bail!("{}", format_all_attempts_failed(&attempts))
+}
+
+/// Free providers whose empty answer sends `auto` on to the next candidate. A metered
+/// provider's empty answer stands: retrying elsewhere would spend credits on a query that
+/// plausibly has no results.
+fn continues_past_empty(provider: ConcreteProvider) -> bool {
+    matches!(
+        provider,
+        ConcreteProvider::Searxng | ConcreteProvider::DuckDuckGo
+    )
+}
+
+fn auto_response(
+    provider: ConcreteProvider,
+    results: Vec<SearchResult>,
+    paced_ms: u64,
+    attempts: &[ProviderAttempt],
+) -> SearchResponse {
+    let mut fallback_from: Vec<&'static str> = Vec::new();
+    for attempt in attempts {
+        let name = attempt.provider().as_str();
+        if name != provider.as_str() && !fallback_from.contains(&name) {
+            fallback_from.push(name);
+        }
+    }
+    SearchResponse {
+        provider: provider.as_str(),
+        providers_used: vec![],
+        results,
+        timing_ms: 0,
+        paced_ms,
+        collapsed_duplicates: 0,
+        fallback_from,
+    }
 }
 
 async fn search_federated(
@@ -1125,16 +1199,17 @@ async fn search_federated(
     count: usize,
     options: &SearchOptions,
     endpoints: &ProviderEndpoints,
+    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
 ) -> Result<SearchResponse> {
-    let (creds, fingerprints) = resolve_all_credentials(&ctx.config.state_dir)?;
     let all_configured: Vec<ConcreteProvider> = creds.keys().copied().collect();
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
     let sub_limit = count.clamp(10, SearchLimit::MAX as usize);
     let (ranked, budget_skips) =
-        budget_ranked(ctx, &all_configured, &fingerprints, sub_limit, options).await?;
+        budget_ranked(ctx, &all_configured, fingerprints, sub_limit, options).await?;
     // `ranked` drops budget-skipped providers; `reserve_federated` applies its own preference
     // order and moves the `conserve` providers behind the rest.
-    let conserve = budget_conserve_set(ctx, &ranked, &fingerprints, sub_limit, options)?;
+    let conserve = budget_conserve_set(ctx, &ranked, fingerprints, sub_limit, options)?;
 
     let reservation = reserve_federated(
         &ctx.config.state_dir,
@@ -1778,10 +1853,20 @@ pub async fn refresh_stale_budgets(ctx: &RuntimeContext, usage: &UsageEndpoints,
     let Ok((creds, fingerprints)) = resolve_all_credentials(&ctx.config.state_dir) else {
         return;
     };
+    refresh_stale_budgets_with(ctx, usage, force, &creds, &fingerprints).await;
+}
+
+async fn refresh_stale_budgets_with(
+    ctx: &RuntimeContext,
+    usage: &UsageEndpoints,
+    force: bool,
+    creds: &BTreeMap<ConcreteProvider, ResolvedCredential>,
+    fingerprints: &BTreeMap<ConcreteProvider, String>,
+) {
     let entries = state::read_health_entries(&ctx.config.state_dir);
     let now_secs = state::now_epoch_secs();
     let mut jobs = Vec::new();
-    for (provider, cred) in &creds {
+    for (provider, cred) in creds {
         let provider = *provider;
         if !budget::reports_usage(provider) {
             continue;

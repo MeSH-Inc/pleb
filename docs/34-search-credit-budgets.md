@@ -82,8 +82,10 @@ Each candidate gets a `BudgetStanding`:
 
 Policies (`--budget`, else the saved policy, else `balanced`):
 
-- `balanced`: skip `exhausted`; keep intent order among `unmetered | on_pace | unknown`, then
-  `conserve` in intent order; DuckDuckGo stays last.
+- `balanced`: skip `exhausted`; keep intent order among `unmetered | on_pace`, then `unknown`,
+  then `conserve`, each in intent order; DuckDuckGo stays last. Credits pleb can see go before
+  credits it cannot (a metered Brave plan, Serper or Exa without a declared budget), so a free
+  allowance is not left idle while an unseen balance is billed.
 - `free-only`: dispatch only `unmetered` providers and free (`!paid`) providers with a known
   remaining ≥ cost; `conserve` free pools still follow `on_pace` ones. DuckDuckGo stays last.
 - `ignore`: legacy fixed intent order; snapshots are still recorded.

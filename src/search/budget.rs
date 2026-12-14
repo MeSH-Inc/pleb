@@ -363,7 +363,11 @@ pub(crate) fn rank(
     if policy == BudgetPolicy::Ignore {
         return (order.to_vec(), Vec::new());
     }
+    // Providers with known headroom come first, then those whose credits cannot be seen (a
+    // metered Brave plan, Serper and Exa without a declared budget, a key not yet refreshed),
+    // then those to conserve. Within a tier the intent order holds.
     let mut first = Vec::new();
+    let mut unknown = Vec::new();
     let mut later = Vec::new();
     let mut last = Vec::new();
     let mut skipped = Vec::new();
@@ -401,9 +405,11 @@ pub(crate) fn rank(
                 });
             }
             BudgetStanding::Conserve => later.push(provider),
+            BudgetStanding::Unknown => unknown.push(provider),
             _ => first.push(provider),
         }
     }
+    first.extend(unknown);
     first.extend(later);
     first.extend(last);
     (first, skipped)
@@ -933,9 +939,10 @@ mod tests {
         .collect();
         let none = BTreeMap::new();
         let (ranked, skipped) = rank(&order, &standings, BudgetPolicy::Balanced, 0, &none);
+        // Known headroom (Firecrawl, SearXNG) before unknown credits (Brave) before conserve.
         assert_eq!(
             ranked,
-            vec![Firecrawl, Brave, Searxng, Exa, Serper, DuckDuckGo]
+            vec![Firecrawl, Searxng, Brave, Exa, Serper, DuckDuckGo]
         );
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].provider, Tavily);

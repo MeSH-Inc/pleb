@@ -1,6 +1,6 @@
 ---
 name: pleb
-description: Local web fetcher and stdio MCP server with Cronet, CEF, search, crawl, map, resource staging, and durable evidence snapshots. Use for HTTP 403/429/503, login or cookie blocks, empty JavaScript shells, clean Markdown, harness setup, and offline citations (`pleb evidence` / `pleb_evidence`).
+description: Local web fetcher and stdio MCP server with Cronet, CEF, search, crawl, map, resource staging, and durable evidence snapshots. Use for HTTP 403/429/503, login or cookie blocks, empty JavaScript shells, clean Markdown, harness setup, first-run search provider keys (`search_onboarding`), and offline citations (`pleb evidence` / `pleb_evidence`).
 metadata:
   author: Memory Sync Hub LLC
   repository: https://github.com/MeSH-Inc/pleb
@@ -10,6 +10,13 @@ metadata:
 # pleb
 
 Local, MIT-licensed, zero-telemetry web acquisition CLI and stdio MCP server by Memory Sync Hub LLC, designed to eliminate HTTP `403` blocks and empty SPA shells in AI coding harnesses (Claude Code, Codex, and local agents).
+
+## First Run
+
+1. `pleb setup --json` registers `pleb mcp`, this skill, and the Claude Code WebFetch hook. Tell the user in one sentence that Claude Code WebFetch now goes through pleb (to use pleb only when WebFetch fails: `pleb setup --target claude --hooks fallback`). The `pleb_*` MCP tools appear only in a new session (`restart_hint`); the CLI works now.
+2. Read `search_onboarding`. Only when `state` is `pending`, ask the user one question: skip (DuckDuckGo works without a key) or which `missing` providers to add, using each one's `role` and `obtain_url`. `declined` or `configured`: do not offer keys unless the user raises it.
+3. Yes: tell the user a dialog is about to open, then run `pleb auth setup --providers brave --dialog --json` (one provider per run keeps each call short). Error kind `dialog_unavailable` (SSH, no graphical session, sandbox): ask the user to run `pleb auth setup --providers brave` in their own terminal. Never ask for a key in chat, and never build a command containing one. No: `pleb auth setup --decline`.
+4. Check with `pleb search -n 1 "<topic>"`. A key listed in `verification_failed` is stored; report it rather than asking again.
 
 ## Harness Setup, MCP Server, and Readiness Check
 
@@ -121,7 +128,7 @@ For standalone SVG files, `pleb extract diagram.svg` returns embedded labels and
   pleb auth setup --decline                                  # record that the user wants no search keys
   pleb auth export [--include search,web-bot-auth,cdp-access]  # one PLEB_CREDENTIALS value for containers/cloud sandboxes
   ```
-  First-run key onboarding: read `search_onboarding` from `pleb setup --json`, `pleb status --json`, or `pleb_status` over MCP. Act only when `state` is `pending`; `declined` and `configured` mean do not offer keys unless the user raises it. When pending, ask the user one question: skip (DuckDuckGo works without a key) or which of the `missing` providers to add, using each entry's `role` and `obtain_url`. If they pick providers, run `pleb auth setup --providers brave,tavily --dialog` with their choices: with no terminal it opens a secure-input dialog per provider that the user types into, then stores and verifies each key and reports `stored`, `skipped`, `verified`, and `verification_failed` with `--json`. If the dialog is unavailable (exit `6`: SSH, no graphical session), have the user run `pleb auth setup --providers brave,tavily` in their own terminal. If they decline, run `pleb auth setup --decline`. Replace one key with `pleb auth set <provider> --dialog`. Never ask the user to paste a key into the chat, and never run `pleb auth export` except piped directly into a secret store (`pleb auth export | gh secret set PLEB_CREDENTIALS`). Inside a local harness sandbox (Codex Seatbelt, Claude Code sandbox) the CLI cannot read Keychain or write `~/.pleb`; call the pleb MCP tools instead. In containers and cloud sandboxes, set `PLEB_CREDENTIALS` and a writable `PLEB_HOME`. The bundle carries search keys by default; `web-bot-auth` and `cdp-access` add signing identity and access tokens.
+  First-run key onboarding: see First Run above; `pleb auth set <provider> --dialog` replaces one key. Never ask the user to paste a key into the chat, and never run `pleb auth export` except piped directly into a secret store (`pleb auth export | gh secret set PLEB_CREDENTIALS`). Inside a local harness sandbox (Codex Seatbelt, Claude Code sandbox) the CLI cannot read Keychain or write `~/.pleb`; call the pleb MCP tools instead. In containers and cloud sandboxes, set `PLEB_CREDENTIALS` and a writable `PLEB_HOME`. The bundle carries search keys by default; `web-bot-auth` and `cdp-access` add signing identity and access tokens.
   Value formats: `web-bot-auth-jwk` requires an Ed25519 private OKP JWK JSON object (`kty`, `crv`, `d`, `x`; multi-line JSON allowed via `--stdin`); `web-bot-auth-agent` requires an `https://` URL (no whitespace/query/fragment); `cdp-access-host` requires a bare `host[:port]` (no scheme/path); `searxng` requires an `http://` or `https://` base URL. Environment overrides: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `FIRECRAWL_API_KEY`, `SEARXNG_URL`, `PLEB_WEB_BOT_AUTH_JWK`, `PLEB_WEB_BOT_AUTH_AGENT`, `PLEB_CDP_ACCESS_CLIENT_ID`, `PLEB_CDP_ACCESS_CLIENT_SECRET`, `PLEB_CDP_ACCESS_HOST`. Set `PLEB_NO_KEYCHAIN=1` (or `true`) to bypass macOS Keychain in hermetic/headless runs. Secrets are never accepted as positional CLI args, printed in status/error output, or leaked into daemon/CEF child processes.
 - **Search-to-Batch Fetch pipeline:**
   ```bash

@@ -117,6 +117,10 @@ pub struct SetupReport {
     pub hook: Option<HookSetupResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillInstallStatus>,
+    /// Set when this run registered or would register the MCP server: its tools appear only in
+    /// a new harness session, while the CLI works at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_hint: Option<&'static str>,
     /// Search key standing after registration, so an installing agent knows whether to ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_onboarding: Option<crate::search::SearchOnboarding>,
@@ -132,6 +136,8 @@ struct HarnessSpec<'a> {
     add_args: &'a [&'a str],
     detail: Option<String>,
 }
+
+const RESTART_HINT: &str = "The pleb_* MCP tools appear only in a new Claude Code or Codex session; the pleb CLI (pleb search, pleb fetch) works now.";
 
 pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
     let pleb_bin = resolve_pleb_binary(options.pleb_binary.as_deref())?;
@@ -207,6 +213,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
         results,
         hook,
         skills: Vec::new(),
+        restart_hint: (!options.remove).then_some(RESTART_HINT),
         search_onboarding: None,
     })
 }

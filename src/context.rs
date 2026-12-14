@@ -272,6 +272,21 @@ pub fn acquire_private_lock(lock_path: &Path) -> std::io::Result<std::fs::File> 
 }
 
 pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    write_private_file_atomic_with(path, payload, true)
+}
+
+/// Like [`write_private_file_atomic`] without flushing to stable storage. The rename stays
+/// atomic, so readers see the old or the new file; a power loss may revert it. For advisory
+/// state that is cheap to lose, such as provider cooldowns and counters.
+pub fn write_private_file_atomic_advisory(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    write_private_file_atomic_with(path, payload, false)
+}
+
+fn write_private_file_atomic_with(
+    path: &Path,
+    payload: &[u8],
+    durable: bool,
+) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         Some(_) => Path::new("."),
@@ -319,7 +334,10 @@ pub fn write_private_file_atomic(path: &Path, payload: &[u8]) -> std::io::Result
             temp_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         temp_file.write_all(payload)?;
-        temp_file.sync_all()
+        if durable {
+            temp_file.sync_all()?;
+        }
+        Ok(())
     })();
     drop(temp_file);
 

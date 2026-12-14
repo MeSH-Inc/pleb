@@ -92,8 +92,11 @@ pub(crate) fn print_setup_report(report: &setup::SetupReport, cef_probe: &Render
         .is_some_and(|onboarding| onboarding.state == SearchOnboardingState::Pending)
     {
         println!(
-            "  search keys: none (DuckDuckGo works without one; optional: `pleb auth setup`, or `pleb auth setup --decline` to stop agents offering)"
+            "  search keys: none yet; DuckDuckGo works without one. Add keys: `pleb auth setup` in a terminal, or from an agent `pleb auth setup --providers <names> --dialog`; `pleb auth setup --decline` stops agents offering. Provider list: `pleb setup --json` (search_onboarding)."
         );
+    }
+    if let Some(hint) = report.restart_hint {
+        println!("  next session: {hint}");
     }
     println!(
         "  Cronet TLS: {}",
