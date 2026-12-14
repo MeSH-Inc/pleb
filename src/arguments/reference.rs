@@ -15,7 +15,7 @@ use super::traversal::{CrawlArguments, MapArguments};
 use super::{catalog_input_schema, HTTP_URL_PATTERN, SHA256_PATTERN};
 use crate::cli::{
     Cli, ExtractCommandLine, FetchCommandLine, GlobalArguments, NetworkArguments,
-    SearchCommandLine, StorageStateArguments,
+    StorageStateArguments,
 };
 use crate::mcp::{
     CrawlToolArguments, ExtractToolArguments, FetchToolArguments, MapToolArguments,
@@ -72,10 +72,9 @@ pub fn reference_table(table: ReferenceTable) -> String {
             table,
             &[catalog_input_schema::<ExtractCommandLine>()],
         ),
-        ReferenceTable::Search => operation_table::<SearchArguments, SearchToolArguments>(
-            table,
-            &[catalog_input_schema::<SearchCommandLine>()],
-        ),
+        ReferenceTable::Search => {
+            operation_table::<SearchArguments, SearchToolArguments>(table, &[])
+        }
         ReferenceTable::Crawl => operation_table::<CrawlArguments, CrawlToolArguments>(
             table,
             &[catalog_input_schema::<StorageStateArguments>()],

@@ -18,10 +18,10 @@ use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
 use crate::arguments::search::SearchArguments;
 use crate::arguments::traversal::{CrawlArguments, MapArguments};
-use crate::arguments::{BatchConcurrency, Bounded, ByteCount, NonblankString};
+use crate::arguments::{BatchConcurrency, Bounded, ByteCount};
 use crate::auth::bundle::CredentialGroup;
 use crate::auth::{CredentialProvider, CredentialStorage};
-use crate::context::RuntimeConfig;
+use crate::context::{McpProfile, RuntimeConfig};
 use crate::schema::SchemaOperation;
 use crate::setup;
 
@@ -141,19 +141,15 @@ fn query_switch_collisions() {
         for value in ["-shm", "-v", "--max-connections"] {
             let parsed = Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).unwrap();
             assert!(!parsed.global.verbose);
-            let Command::Extract {
-                command_line,
-                arguments,
-            } = parsed.command
-            else {
+            let Command::Extract { arguments, .. } = parsed.command else {
                 panic!()
             };
             let selector = arguments
                 .selection
                 .focus
                 .as_ref()
+                .or(arguments.selection.find.as_ref())
                 .or_else(|| arguments.selection.sections.first())
-                .or(command_line.find.as_ref())
                 .unwrap();
             assert_eq!(selector.as_str(), value);
         }
@@ -439,8 +435,6 @@ pub enum Command {
         #[command(flatten)]
         arguments: SearchArguments,
         #[command(flatten)]
-        command_line: SearchCommandLine,
-        #[command(flatten)]
         network: NetworkArguments,
     },
     /// Manage stored search, agent identity, and CDP Access credentials
@@ -491,6 +485,9 @@ pub enum Command {
         /// Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
         #[arg(long, env = "PLEB_MCP_PUBLIC_ONLY", value_parser = parse_flag_argument)]
         public_only: bool,
+        /// MCP tool catalog profile (`full` = all 7 tools; `core` = compact 3-tool fetch/search/status surface)
+        #[arg(long, value_enum, env = "PLEB_MCP_PROFILE", default_value_t)]
+        profile: McpProfile,
     },
     /// Register `pleb mcp` and bundled skill with Claude Code and Codex
     Setup {
@@ -636,7 +633,7 @@ pub struct FetchCommandLine {
         help = "Write raw bytes",
         long_help = "Write the raw response bytes, without extraction, to stdout or `--output`",
         conflicts_with_all = [
-            "format", "scope", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "format", "scope", "reveal", "tools", "focus", "find", "sections", "outline", "offset",
             "metadata_only", "max_bytes", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
         ]
     )]
@@ -647,22 +644,11 @@ pub struct FetchCommandLine {
         help = "Stage asset into artifacts/",
         long_help = "Stage one fetched asset into `<state_dir>/artifacts/` and print its local path",
         conflicts_with_all = [
-            "raw", "output", "format", "reveal", "tools", "focus", "sections", "outline", "offset",
+            "raw", "output", "format", "reveal", "tools", "focus", "find", "sections", "outline", "offset",
             "metadata_only", "max_entries", "jsonl", "no_navigate", "scroll", "expected_sha256",
         ]
     )]
     pub stage: bool,
-    /// Exact case-insensitive phrase search across the complete extracted document.
-    #[arg(
-        long,
-        value_name = "QUERY",
-        help = "Whole-doc phrase find",
-        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence",
-        conflicts_with_all = [
-            "focus", "outline", "sections", "offset", "raw", "stage", "metadata_only",
-        ]
-    )]
-    pub find: Option<NonblankString>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(
         long,
@@ -709,38 +695,12 @@ pub struct FetchCommandLine {
     pub output_dir: Option<PathBuf>,
 }
 
-/// Command-line-only arguments of `pleb search`.
-#[derive(clap::Args, JsonSchema, Clone, Debug, PartialEq, Eq)]
-pub struct SearchCommandLine {
-    /// Credit budget policy.
-    ///
-    /// Applies to `--provider auto` and `federated`. Without it, the policy saved with
-    /// `pleb auth budget --policy` applies (MCP `pleb_search` follows it too), else `balanced`.
-    #[arg(
-        long,
-        value_enum,
-        long_help = "Credit budget policy for --provider auto and federated. balanced skips providers with no credits left and tries over-pace, one-time, or paid credit pools last; free-only uses only SearXNG, DuckDuckGo, and free allowances with known remaining credits; ignore keeps the fixed provider order. Defaults to the policy saved with `pleb auth budget --policy`, which MCP pleb_search also follows, else balanced."
-    )]
-    pub budget: Option<crate::search::BudgetPolicy>,
-}
-
 /// Command-line-only arguments of `pleb extract`.
 #[derive(clap::Args, JsonSchema, Clone, Debug, PartialEq, Eq)]
 pub struct ExtractCommandLine {
     /// Input file path, or `-` to read stdin.
     #[arg(value_name = "INPUT")]
     pub input: Option<PathBuf>,
-    /// Exact case-insensitive phrase search across the complete extracted document.
-    #[arg(
-        long,
-        value_name = "QUERY",
-        help = "Whole-doc phrase find",
-        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence",
-        conflicts_with_all = [
-            "focus", "outline", "sections", "offset", "metadata_only",
-        ]
-    )]
-    pub find: Option<NonblankString>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(long, value_name = "N")]
     pub max_entries: Option<Bounded<1, 10000>>,

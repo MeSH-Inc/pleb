@@ -17,6 +17,7 @@ use crate::arguments::{
     is_absent, parse_group, reject_unknown_keys, remove_absent, ArgumentError, ByteCount,
     ByteOffset, HttpUrl, NonblankString, Parameter, Sha256Digest, Surface, ValidationContext,
 };
+use crate::context::McpProfile;
 use crate::evidence::diff::DiffReference;
 use crate::evidence::{CitationHandle, CollectionName, SnapshotId};
 use crate::extract::OutputFormat;
@@ -62,9 +63,18 @@ impl std::fmt::Display for ToolCallError {
 
 impl std::error::Error for ToolCallError {}
 
-/// Parses and validates the arguments of tool `name` without touching the runtime: unknown
-/// keys, value types, target and batch shape, and the operation's shared rules.
+/// Parses and validates the arguments of tool `name` under the `Full` MCP profile.
 pub fn plan_tool_call(
+    name: &str,
+    arguments: &serde_json::Map<String, Value>,
+    context: &ValidationContext,
+) -> std::result::Result<ToolCall, ToolCallError> {
+    plan_tool_call_for_profile(McpProfile::Full, name, arguments, context)
+}
+
+/// Parses and validates the arguments of tool `name` under the selected MCP `profile`.
+pub fn plan_tool_call_for_profile(
+    profile: McpProfile,
     name: &str,
     arguments: &serde_json::Map<String, Value>,
     context: &ValidationContext,
@@ -72,12 +82,12 @@ pub fn plan_tool_call(
     use SchemaOperation::*;
     let (operation, surface) = match name {
         "pleb_fetch" => (Fetch, Surface::McpFetch),
-        "pleb_extract" => (Extract, Surface::McpExtract),
         "pleb_search" => (Search, Surface::McpSearch),
-        "pleb_crawl" => (Crawl, Surface::McpCrawl),
-        "pleb_map" => (Map, Surface::McpMap),
         "pleb_status" => (Status, Surface::McpStatus),
-        "pleb_evidence" => {
+        "pleb_extract" if profile == McpProfile::Full => (Extract, Surface::McpExtract),
+        "pleb_crawl" if profile == McpProfile::Full => (Crawl, Surface::McpCrawl),
+        "pleb_map" if profile == McpProfile::Full => (Map, Surface::McpMap),
+        "pleb_evidence" if profile == McpProfile::Full => {
             reject_unknown_keys(arguments, mcp_input_property_keys(Evidence))
                 .map_err(invalid_evidence_arguments)?;
             EvidenceActionContract::validate_arguments(arguments)?;
@@ -94,7 +104,10 @@ pub fn plan_tool_call(
     remove_absent(&mut arguments);
     let arguments = &arguments;
     let plan = || {
-        reject_unknown_keys(arguments, mcp_input_property_keys(operation))?;
+        reject_unknown_keys(
+            arguments,
+            crate::schema::mcp_input_property_keys_for_profile(operation, profile),
+        )?;
         Ok(match operation {
             Fetch => ToolCall::Fetch(FetchToolArguments::validate(arguments, context)?),
             Extract => {
@@ -121,7 +134,7 @@ pub fn plan_tool_call(
     plan().map_err(|error| ToolCallError::Arguments { surface, error })
 }
 
-/// Fetch URLs. Use focus or outline then sections.
+/// Fetch URLs. Use focus, find, or outline then sections.
 ///
 /// Pass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.
 #[derive(JsonSchema)]

@@ -46,6 +46,27 @@ impl AuthenticatedSession {
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// MCP tool catalog profile exposed by `pleb mcp`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProfile {
+    /// All seven tools with full schemas (under 12,288 B max-ID `tools/list`).
+    #[default]
+    Full,
+    /// Compact 3-tool surface (`pleb_fetch` core args, `pleb_search`, `pleb_status`; under 4,096 B).
+    Core,
+}
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub state_dir: PathBuf,
@@ -64,6 +85,7 @@ pub struct RuntimeConfig {
     pub cdp_timeout: Duration,
     pub prefer_cdp: bool,
     pub mcp_public_only: bool,
+    pub mcp_profile: McpProfile,
     /// Internal integration-test override; never enabled by CLI/MCP production code.
     #[doc(hidden)]
     pub allow_local_page_cache_for_tests: bool,
@@ -114,6 +136,7 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("cdp_timeout", &self.cdp_timeout)
             .field("prefer_cdp", &self.prefer_cdp)
             .field("mcp_public_only", &self.mcp_public_only)
+            .field("mcp_profile", &self.mcp_profile)
             .field(
                 "allow_local_page_cache_for_tests",
                 &self.allow_local_page_cache_for_tests,
@@ -162,6 +185,7 @@ impl Default for RuntimeConfig {
             cdp_timeout: Duration::from_secs(60),
             prefer_cdp: false,
             mcp_public_only: false,
+            mcp_profile: McpProfile::Full,
             allow_local_page_cache_for_tests: false,
             allow_local_mcp_batch_for_tests: false,
         }

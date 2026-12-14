@@ -50,7 +50,10 @@ pub(super) async fn call_fetch(
                     let extract = &request.options().extract;
                     (
                         request.max_bytes(),
-                        extract.focus.is_some() || extract.outline || !extract.sections.is_empty(),
+                        extract.focus.is_some()
+                            || extract.find.is_some()
+                            || extract.outline
+                            || !extract.sections.is_empty(),
                     )
                 })
                 .collect();
@@ -83,8 +86,10 @@ pub(super) async fn call_fetch(
     let has_stage_request = !opts.stage_resources.is_empty();
     let url = url.map(|url| url.to_string());
 
-    opts.extract.max_bytes =
-        document_max_bytes(opts.extract.max_bytes, opts.extract.focus.is_some());
+    opts.extract.max_bytes = document_max_bytes(
+        opts.extract.max_bytes,
+        opts.extract.focus.is_some() || opts.extract.find.is_some(),
+    );
 
     let (target, opts) = if ctx.config.mcp_public_only {
         if passive_attach {
@@ -184,6 +189,9 @@ pub(super) async fn call_fetch(
             );
             if let Some(staged) = fetch::format_staged_resources_line(&res.resources) {
                 lines.push(staged);
+            }
+            if let Some(ref find) = res.find_result {
+                lines.push(crate::extract::format_find_cue(find));
             }
             if let Some(warning) = bounded.as_ref().map_or(res.warning.as_deref(), |metadata| {
                 metadata["warning"].as_str()
@@ -668,8 +676,10 @@ pub(super) async fn call_extract(
     let explicit_ct = plan.content_type.clone();
     let metadata_only = plan.metadata_only;
     let mut extract_opts = plan.options;
-    extract_opts.max_bytes =
-        document_max_bytes(extract_opts.max_bytes, extract_opts.focus.is_some());
+    extract_opts.max_bytes = document_max_bytes(
+        extract_opts.max_bytes,
+        extract_opts.focus.is_some() || extract_opts.find.is_some(),
+    );
     let inline_content = input.content.as_deref();
 
     let (raw_bytes, initial_content_type) = if let Some(text) = inline_content {
@@ -753,11 +763,15 @@ pub(super) async fn call_extract(
         }
     };
     let fetch::OfflineExtractResult {
-        document: doc,
+        document: mut doc,
         content_type,
         content_outcome,
         acquired_sha256,
     } = offline;
+    doc.finalize_find_provenance(
+        acquired_sha256.clone(),
+        content_outcome == ContentOutcome::Complete,
+    );
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     let bounded = if structured {
@@ -778,6 +792,7 @@ pub(super) async fn call_extract(
         set_optional(&mut metadata, "published_date", doc.published_date.as_ref());
         set_optional(&mut metadata, "warning", doc.warning.as_ref());
         set_optional(&mut metadata, "focus_outcome", doc.focus_outcome);
+        set_optional(&mut metadata, "find_result", doc.find_result.as_ref());
         if !doc.section_matches.is_empty() {
             metadata["sections"] = json!(doc.section_matches);
         }
@@ -831,6 +846,9 @@ pub(super) async fn call_extract(
         &doc.ui_gates,
         Surface::McpExtract,
     );
+    if let Some(ref find) = doc.find_result {
+        lines.push(crate::extract::format_find_cue(find));
+    }
     if let Some(warning) = bounded.as_ref().map_or(doc.warning.as_deref(), |metadata| {
         metadata["warning"].as_str()
     }) {
@@ -848,12 +866,15 @@ pub(super) async fn call_extract(
 }
 
 /// Resolves the content byte budget of one MCP document (`pleb_fetch` single URL or
-/// `pleb_extract`): explicit values are capped at the document budget, `focus` keeps its
-/// own default projection budget, and every other request gets the full document budget.
-pub(super) fn document_max_bytes(requested: Option<usize>, has_focus: bool) -> Option<usize> {
+/// `pleb_extract`): explicit values are capped at the document budget, `focus` and `find`
+/// keep their own default projection budgets, and every other request gets the full document budget.
+pub(super) fn document_max_bytes(
+    requested: Option<usize>,
+    has_bounded_projection: bool,
+) -> Option<usize> {
     match requested {
         Some(bytes) => Some(bytes.min(MAX_MCP_DOCUMENT_OUTPUT_BYTES)),
-        None if has_focus => None,
+        None if has_bounded_projection => None,
         None => Some(MAX_MCP_DOCUMENT_OUTPUT_BYTES),
     }
 }

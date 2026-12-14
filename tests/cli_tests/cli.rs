@@ -3784,7 +3784,7 @@ fn offline_single_url_stdout_budget() {
     let path = state.path().join("full.md");
     assert!(single(&["-o", path.to_str().unwrap()]).stdout.is_empty());
     assert!(std::fs::metadata(&path).unwrap().len() > 32768);
-    assert!(single(&["--focus", "Example"]).stdout.len() <= 16000);
+    assert!(single(&["--focus", "Example"]).stdout.len() <= 8000);
     assert!(single(&["--outline"]).stdout.len() < 1024);
     let extract = crate::pleb(state.path())
         .arg("extract")

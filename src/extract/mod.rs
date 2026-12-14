@@ -231,13 +231,15 @@ impl ExtractOptions {
         crate::arguments::document::check_projection(
             self.format,
             self.focus.is_some(),
+            self.find.is_some(),
             self.sections.len(),
             self.outline,
+            false,
             self.offset as u64,
         )
     }
 
-    /// Checks CLI-only `--find` rules against output format and projection flags.
+    /// Checks `--find` / `find` rules against output format and projection flags.
     pub fn validate_find(&self) -> std::result::Result<(), &'static str> {
         if self.find.is_none() {
             return Ok(());
@@ -367,7 +369,7 @@ pub struct FindMatch {
     pub snippet: String,
 }
 
-/// Whole-document exact phrase search outcome returned by CLI-only `--find`.
+/// Whole-document exact phrase search outcome returned by `--find` / MCP `find`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FindResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +390,39 @@ impl FindResult {
         self.digest = Some(digest);
         self.complete &= source_complete;
         self.certified_absent = self.complete && self.total_matches == 0;
+    }
+}
+
+/// Format a compact `Find:` summary line shared by CLI stderr and MCP text headers.
+pub fn format_find_cue(find: &FindResult) -> String {
+    if find.total_matches == 0 {
+        if find.certified_absent {
+            if find.checked_scope.is_empty() {
+                "Find: 0 matches (certified absent across complete document)".to_string()
+            } else {
+                format!(
+                    "Find: 0 matches (certified absent across complete {} document)",
+                    find.checked_scope
+                )
+            }
+        } else {
+            "Find: 0 matches (incomplete document; absence not certified)".to_string()
+        }
+    } else {
+        let noun = if find.total_matches == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        match (find.expanded, find.complete) {
+            (true, true) => format!("Find: {} {noun} (expanded)", find.total_matches),
+            (false, true) => format!("Find: {} {noun}", find.total_matches),
+            (true, false) => format!(
+                "Find: {} {noun} (expanded; incomplete document)",
+                find.total_matches
+            ),
+            (false, false) => format!("Find: {} {noun} (incomplete document)", find.total_matches),
+        }
     }
 }
 

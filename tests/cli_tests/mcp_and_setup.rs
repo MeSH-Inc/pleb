@@ -179,7 +179,7 @@ async fn mcp_initialize_list_fetch_block_diagnostics_and_status() {
     );
     let tools = &list_resp["result"]["tools"];
     let catalog_bytes = serde_json::to_string(tools).unwrap().len();
-    assert!(catalog_bytes < 9216, "catalog is {catalog_bytes} bytes");
+    assert!(catalog_bytes < 12_288, "catalog is {catalog_bytes} bytes");
     assert!(tools
         .as_array()
         .unwrap()
@@ -661,7 +661,7 @@ async fn mcp_extract_emits_discovery_and_pre_slice_sections_cues() {
             .as_str()
             .unwrap();
         assert!(
-            description.contains("262144") && description.contains("16000"),
+            description.contains("262144") && description.contains("8000"),
             "{description}"
         );
     }
@@ -2755,4 +2755,394 @@ async fn cli_focus_miss_can_resume_without_focus() {
     assert_ne!(resumed["content"], meta["content"]);
     assert!(resumed["content"].as_str().unwrap().contains("Paragraph"));
     assert!(resumed.get("focus_outcome").is_none());
+}
+
+#[tokio::test]
+async fn mcp_core_profile_wire_budget_tool_scoping_and_find_budget_support() {
+    let base = spawn_mcp_test_origin().await;
+    let state = TempStateDir::new();
+    let cfg = RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        mcp_profile: pleb::context::McpProfile::Core,
+        cef_renderer_executable: Some(state.path().join("missing-cef")),
+        ..Default::default()
+    };
+    let ctx = Arc::new(RuntimeContext::new(cfg).unwrap());
+
+    let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        serve_io(ctx, BufReader::new(server_in), server_out)
+            .await
+            .unwrap();
+    });
+    let mut writer = client_out;
+    let mut reader = BufReader::new(client_in);
+
+    let init = send_rpc(
+        &mut writer,
+        &mut reader,
+        &initialize_request(1, "2025-11-25"),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+
+    let list_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": u64::MAX, "method": "tools/list"}),
+    )
+    .await;
+    let wire_bytes = serde_json::to_string(&list_resp).unwrap().len();
+    assert!(
+        wire_bytes < 4_096,
+        "core profile max-ID tools/list response is {wire_bytes} bytes (>= 4096)"
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tool_names, vec!["pleb_fetch", "pleb_search", "pleb_status"]);
+    for tool in tools {
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "core tool missing description: {tool}"
+        );
+        for (prop, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+            assert!(
+                schema["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "core tool {} property '{prop}' missing description",
+                tool["name"]
+            );
+        }
+    }
+
+    // Disallowed tools outside the core profile are rejected as unknown.
+    for blocked_tool in ["pleb_crawl", "pleb_map", "pleb_extract", "pleb_evidence"] {
+        let resp = send_rpc(
+            &mut writer,
+            &mut reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": blocked_tool, "arguments": {}}
+            }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{blocked_tool}: {resp}");
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown tool"),
+            "{blocked_tool}: {resp}"
+        );
+    }
+
+    // Non-core arguments on pleb_fetch and pleb_search are rejected.
+    let bad_fetch = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": format!("{base}/doc"), "render": "cronet"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_fetch["error"]["code"], -32602, "{bad_fetch}");
+    let bad_search = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_search",
+                "arguments": {"query": "rust", "provider": "brave"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_search["error"]["code"], -32602, "{bad_search}");
+
+    // Core pleb_fetch supports whole-document find (match + certified absent).
+    let found = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": format!("{base}/doc"), "find": "Clean markdown"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(found["result"]["isError"], false, "{found}");
+    let found_text = found["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(found_text.contains("Find: 1 match"), "{found_text}");
+    assert_eq!(
+        found["result"]["structuredContent"]["find_result"]["certified_absent"],
+        false
+    );
+    assert_eq!(
+        found["result"]["structuredContent"]["find_result"]["total_matches"],
+        1
+    );
+    assert_eq!(
+        found["result"]["structuredContent"]["find_result"]["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let absent = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_fetch",
+                "arguments": {"url": format!("{base}/doc"), "find": "never_appears_here"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(absent["result"]["isError"], false, "{absent}");
+    let absent_text = absent["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        absent_text.contains("Find: 0 matches (certified absent across complete clean document)"),
+        "{absent_text}"
+    );
+    assert_eq!(
+        absent["result"]["structuredContent"]["find_result"]["certified_absent"],
+        true
+    );
+
+    // Core pleb_search validates budget enum cleanly.
+    let bad_budget = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_search",
+                "arguments": {"query": "rust", "budget": "unlimited"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_budget["error"]["code"], -32602, "{bad_budget}");
+
+    let status_resp = send_rpc(
+        &mut writer,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {"name": "pleb_status", "arguments": {}}
+        }),
+    )
+    .await;
+    assert_eq!(status_resp["result"]["isError"], false, "{status_resp}");
+
+    drop(writer);
+    server.await.unwrap();
+
+    // Also verify CLI flag `--profile core` and env `PLEB_MCP_PROFILE=core` wire up end-to-end.
+    for (args, env_val) in [
+        (vec!["mcp", "--profile", "core"], None),
+        (vec!["mcp"], Some("core")),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pleb"))
+            .env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PLEB_MCP_PROFILE")
+            .envs(env_val.map(|v| ("PLEB_MCP_PROFILE", v)))
+            .arg("--state-dir")
+            .arg(state.path())
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut out_reader = BufReader::new(stdout);
+        let _ = send_rpc(
+            &mut stdin,
+            &mut out_reader,
+            &initialize_request(1, "2025-11-25"),
+        )
+        .await;
+        let list = send_rpc(
+            &mut stdin,
+            &mut out_reader,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["pleb_fetch", "pleb_search", "pleb_status"]);
+        drop(stdin);
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "{args:?} env={env_val:?}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_full_profile_find_on_fetch_and_extract_plus_search_budget_and_conflicts() {
+    let base = spawn_mcp_test_origin().await;
+    let state = TempStateDir::new();
+    let mut session =
+        EvidenceSession::start(EvidenceSession::context(&state, true), "2025-11-25").await;
+
+    // 1. pleb_extract with find (match + certified_absent).
+    let html = "<html><head><title>Spec</title></head><body><main><h1>Spec</h1><p>Alpha token appears in section one.</p></main></body></html>";
+    let extract_hit = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {"content": html, "content_type": "text/html", "find": "Alpha token"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(extract_hit["result"]["isError"], false, "{extract_hit}");
+    assert!(
+        extract_hit["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Find: 1 match"),
+        "{extract_hit}"
+    );
+    assert_eq!(
+        extract_hit["result"]["structuredContent"]["find_result"]["total_matches"],
+        1
+    );
+    assert_eq!(
+        extract_hit["result"]["structuredContent"]["find_result"]["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        extract_hit["result"]["structuredContent"]["find_result"]["certified_absent"],
+        false
+    );
+
+    let extract_miss = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "pleb_extract",
+                "arguments": {"content": html, "content_type": "text/html", "find": "Omega token"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(extract_miss["result"]["isError"], false, "{extract_miss}");
+    assert!(
+        extract_miss["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Find: 0 matches (certified absent across complete clean document)"),
+        "{extract_miss}"
+    );
+    assert_eq!(
+        extract_miss["result"]["structuredContent"]["find_result"]["certified_absent"],
+        true
+    );
+
+    // 2. Projection conflicts with find are rejected on MCP tools.
+    for bad_args in [
+        json!({"url": format!("{base}/doc"), "find": "Clean", "focus": "Clean"}),
+        json!({"url": format!("{base}/doc"), "find": "Clean", "outline": true}),
+        json!({"url": format!("{base}/doc"), "find": "Clean", "sections": ["#1"]}),
+        json!({"url": format!("{base}/doc"), "find": "Clean", "offset": 10}),
+        json!({"url": format!("{base}/doc"), "find": "Clean", "metadata_only": true}),
+        json!({"url": format!("{base}/doc"), "find": "Clean", "format": "html"}),
+    ] {
+        let resp = send_rpc(
+            &mut session.writer,
+            &mut session.reader,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "pleb_fetch", "arguments": bad_args}
+            }),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{bad_args}: {resp}");
+    }
+
+    // 3. pleb_search accepts budget="free-only" (passes validation; fails only on unconfigured providers)
+    // and rejects invalid budget values with -32602.
+    let bad_budget = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "invalid"}}
+        }),
+    )
+    .await;
+    assert_eq!(bad_budget["error"]["code"], -32602, "{bad_budget}");
+
+    let valid_budget = send_rpc(
+        &mut session.writer,
+        &mut session.reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {"name": "pleb_search", "arguments": {"query": "rust", "budget": "free-only"}}
+        }),
+    )
+    .await;
+    assert!(
+        valid_budget.get("error").is_none(),
+        "valid budget should not fail parameter validation: {valid_budget}"
+    );
+
+    session.close().await;
 }

@@ -33,7 +33,7 @@ pub const HTTP_URL_PATTERN: &str = r"^\s*[Hh][Tt][Tt][Pp][Ss]?:\s*\S";
 pub const SHA256_PATTERN: &str = "^[0-9a-fA-F]{64}$";
 
 /// Search result count.
-pub type SearchLimit = Bounded<1, 20, 8>;
+pub type SearchLimit = Bounded<1, 20, 5>;
 /// Crawl link depth below the seed.
 pub type CrawlDepth = Bounded<0, 5, 2>;
 /// Crawl pages returned.
@@ -1304,7 +1304,7 @@ mod tests {
             parse(json!({"focus": null, "sections": [], "limit": null})).unwrap(),
             SampleGroup::default()
         );
-        assert_eq!(SampleGroup::default().limit.get(), 8);
+        assert_eq!(SampleGroup::default().limit.get(), 5);
         let error = parse(json!({"focus": "  "})).unwrap_err();
         assert_eq!(
             error.render(Surface::McpFetch),
@@ -1352,7 +1352,7 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "focus": {"type": "string", "pattern": r"\S"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
                     "no_cache": {"type": "boolean"},
                     "sections": {"type": "array", "items": {"type": "string", "pattern": r"\S"}}
                 }

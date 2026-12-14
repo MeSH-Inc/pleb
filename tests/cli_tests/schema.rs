@@ -1205,10 +1205,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         .map(|(id, line)| {
             assert!(line.ends_with('\n'));
             let bytes = line.len();
-            assert!(bytes < 9216, "tools/list response is {bytes} bytes");
-            if id.is_string() {
-                assert_eq!(bytes, 9208, "tools/list wire bytes including LF");
-            }
+            assert!(bytes < 12_288, "tools/list response is {bytes} bytes");
 
             eprintln!(
                 "tools/list response with {}-byte ID: {bytes} bytes",
@@ -1222,7 +1219,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         .collect::<Vec<_>>();
     let catalog_json = serde_json::to_string(&responses[1]["result"]["tools"]).unwrap();
     let catalog_bytes = catalog_json.len();
-    assert!(catalog_bytes < 9216, "catalog is {catalog_bytes} bytes");
+    assert!(catalog_bytes < 12_288, "catalog is {catalog_bytes} bytes");
     assert!(!catalog_json.contains("#/properties/"));
     assert_eq!(responses[0]["result"], responses[1]["result"]);
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
@@ -1245,7 +1242,7 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
         assert_eq!(tool.as_object().unwrap().len(), 4);
         if name == "evidence" {
             let bytes = serde_json::to_vec(tool).unwrap().len();
-            assert!(bytes <= 1270, "evidence descriptor grew to {bytes} bytes");
+            assert!(bytes <= 1536, "evidence descriptor grew to {bytes} bytes");
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             assert_eq!(properties.len(), 15);
             assert!(properties["action"]["enum"].is_array());
@@ -1265,14 +1262,13 @@ fn tools_list_matches_catalog_properties_without_privileged_or_future_inputs() {
                 "Inline text, at most 1.5 MiB."
             );
         }
-        let hints: &[&str] = match name {
-            "evidence" => &["action", "collection", "citation", "query", "left", "right"],
-            "search" => &["site", "mode"],
-            "map" | "crawl" => &["path_filter"],
-            _ => &[],
-        };
-        for &key in hints {
-            assert!(properties[key]["description"].is_string());
+        for (key, property) in properties.as_object().unwrap() {
+            assert!(
+                property["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "{name}.{key} requires a readable tools/list description"
+            );
         }
         let canonical_properties = &input["properties"];
         assert!(

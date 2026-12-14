@@ -128,9 +128,6 @@ Options:
       --stage
           Stage one fetched asset into `<state_dir>/artifacts/` and print its local path
 
-      --find <QUERY>
-          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
-
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 
@@ -213,7 +210,10 @@ Options:
           Unwrap links
 
       --focus <FOCUS>
-          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
+          Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
+
+      --find <QUERY>
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
@@ -354,9 +354,6 @@ Arguments:
           Input file path, or `-` to read stdin
 
 Options:
-      --find <QUERY>
-          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
-
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 
@@ -427,7 +424,10 @@ Options:
           Unwrap links
 
       --focus <FOCUS>
-          Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
+          Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section.
+
+      --find <QUERY>
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
 
       --section <SELECTOR>
           Match a heading by exact text, prefix, substring or #index. Repeat --section to combine sections and their subsections without --offset.
@@ -479,7 +479,7 @@ Options:
   -n, --limit <LIMIT>
           Result count
           
-          [default: 8]
+          [default: 5]
 
       --provider <PROVIDER>
           Search provider
@@ -1083,6 +1083,16 @@ Network Options:
           Enforce DNS-pinned public-only egress on single-URL pleb_fetch (disallows local/LAN targets, proxies, and loopback CDP attach)
           
           [env: PLEB_MCP_PUBLIC_ONLY=]
+
+      --profile <PROFILE>
+          MCP tool catalog profile (`full` = all 7 tools; `core` = compact 3-tool fetch/search/status surface)
+
+          Possible values:
+          - full: All seven tools with full schemas (under 12,288 B max-ID `tools/list`)
+          - core: Compact 3-tool surface (`pleb_fetch` core args, `pleb_search`, `pleb_status`; under 4,096 B)
+          
+          [env: PLEB_MCP_PROFILE=]
+          [default: full]
 
 Global Options:
       --state-dir <STATE_DIR>

@@ -48,6 +48,18 @@ pub struct SearchArguments {
     #[arg(long)]
     #[serde(default)]
     pub extra_snippets: bool,
+    /// Credit budget policy.
+    ///
+    /// Applies to `auto` and `federated` routing. Defaults to the policy saved with
+    /// `pleb auth budget --policy`, else `balanced`.
+    #[arg(
+        long,
+        value_enum,
+        help = "Credit budget policy",
+        long_help = "Credit budget policy for --provider auto and federated. balanced skips providers with no credits left and tries over-pace, one-time, or paid credit pools last; free-only uses only SearXNG, DuckDuckGo, and free allowances with known remaining credits; ignore keeps the fixed provider order. Defaults to the policy saved with `pleb auth budget --policy`, which MCP pleb_search also follows, else balanced."
+    )]
+    #[serde(default)]
+    pub budget: Option<crate::search::BudgetPolicy>,
 }
 
 /// Search request with every argument resolved.
@@ -71,7 +83,7 @@ impl SearchArguments {
                 freshness: self.freshness,
                 site: self.site.map(NonblankString::into_string),
                 extra_snippets: self.extra_snippets,
-                budget: None,
+                budget: self.budget,
             },
             urls_only: self.urls_only,
         }

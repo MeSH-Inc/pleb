@@ -33,7 +33,7 @@ pleb auth setup --decline                           # no keys; agents stop offer
 
 See [Installation and Runtime Setup](README-FULL.md#installation-and-runtime-setup) for prerequisites, `--hooks` options (`redirect`, `fallback`, `none`), and verification. `pleb` cuts releases frequently; because it is strictly zero-telemetry and never phones home for version checks, upgrade explicitly via Homebrew (`brew upgrade pleb`), `cargo install pleb --locked`, or `git pull && cargo install --path . --features cronet --locked` (see [Upgrading](README-FULL.md#upgrading)).
 
-`pleb mcp` exposes seven tools. The `tools/list` catalog is under 9,216 bytes and includes `pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`. All seven tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
+`pleb mcp` exposes seven tools (`pleb_fetch`, `pleb_search`, `pleb_crawl`, `pleb_map`, `pleb_extract`, `pleb_evidence`, and `pleb_status`) in a `tools/list` catalog under 12,288 bytes, or a compact three-tool surface (`pleb_fetch`, `pleb_search`, `pleb_status`) under 4,096 bytes with `pleb mcp --profile core`. All tools carry MCP annotations. `pleb_evidence` can modify or delete snapshots when granted write access.
 
 Plain fetch output identifies automatic Markdown mirrors and negotiated Markdown on stderr. Use `--source literal` for live HTML and UI gates. CLI JSON errors include a recovery `hint`. An ordinary HTTP 429 can report `rate_limited`. Stop and respect the site's retry interval. Active verification pages report `bot_challenge` and receive no retry.
 

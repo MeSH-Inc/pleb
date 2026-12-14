@@ -745,35 +745,7 @@ pub(crate) fn markdown_source_cue(
 }
 
 pub(crate) fn find_result_cue(find: &pleb::extract::FindResult) -> String {
-    if find.total_matches == 0 {
-        if find.certified_absent {
-            if find.checked_scope.is_empty() {
-                "Find: 0 matches (certified absent across complete document)".to_string()
-            } else {
-                format!(
-                    "Find: 0 matches (certified absent across complete {} document)",
-                    find.checked_scope
-                )
-            }
-        } else {
-            "Find: 0 matches (incomplete document; absence not certified)".to_string()
-        }
-    } else {
-        let noun = if find.total_matches == 1 {
-            "match"
-        } else {
-            "matches"
-        };
-        match (find.expanded, find.complete) {
-            (true, true) => format!("Find: {} {noun} (expanded)", find.total_matches),
-            (false, true) => format!("Find: {} {noun}", find.total_matches),
-            (true, false) => format!(
-                "Find: {} {noun} (expanded; incomplete document)",
-                find.total_matches
-            ),
-            (false, false) => format!("Find: {} {noun} (incomplete document)", find.total_matches),
-        }
-    }
+    pleb::extract::format_find_cue(find)
 }
 
 pub(crate) fn fetch_stderr_cues(

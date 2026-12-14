@@ -9,9 +9,10 @@ mod wire_tests;
 pub(crate) use evidence::fit_structured_evidence_read_for_test;
 pub(crate) use plan::EvidenceActionContract;
 pub use plan::{
-    plan_tool_call, BatchItemPlan, CrawlToolArguments, EvidenceActionKind, EvidenceToolArguments,
-    ExtractInputArguments, ExtractToolArguments, FetchTargetArguments, FetchToolArguments,
-    FetchToolPlan, MapToolArguments, SearchToolArguments, ToolCall, ToolCallError,
+    plan_tool_call, plan_tool_call_for_profile, BatchItemPlan, CrawlToolArguments,
+    EvidenceActionKind, EvidenceToolArguments, ExtractInputArguments, ExtractToolArguments,
+    FetchTargetArguments, FetchToolArguments, FetchToolPlan, MapToolArguments, SearchToolArguments,
+    ToolCall, ToolCallError,
 };
 
 use evidence::{
@@ -27,9 +28,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::arguments::ValidationContext;
-use crate::context::RuntimeContext;
+use crate::context::{McpProfile, RuntimeContext};
 use crate::fetch::{FetchError, PublicRequestError};
-use crate::schema::{mcp_input_property_keys, mcp_tool_definitions, SchemaOperation};
+use crate::schema::{mcp_input_property_keys, mcp_tool_definitions_for_profile, SchemaOperation};
 use crate::search;
 use crate::transport::cef;
 
@@ -370,6 +371,10 @@ async fn dispatch_method(
                 .find(|version| *version == requested)
                 .unwrap_or(DEFAULT_PROTOCOL);
             *negotiated_protocol = Some(negotiated);
+            let instructions = match ctx.config.mcp_profile {
+                McpProfile::Full => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end].",
+                McpProfile::Core => "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF). Use pleb_fetch with focus, find, or outline then sections + expected_sha256; use pleb_search for web queries and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat.",
+            };
             Ok(json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
@@ -381,11 +386,13 @@ async fn dispatch_method(
                     "name": "pleb",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "pleb fetches web pages locally via Chrome's network stack (Cronet) and offscreen Chromium (CEF) to resolve datacenter-IP and bot-User-Agent 403 blocks cleanly. Use pleb_fetch whenever a remote fetch is blocked or returns an empty JS shell. For batch pleb_fetch use requests[] with a public url and optional overrides per item, without top-level url or urls. Use pleb_extract offline, pleb_search for queries, pleb_map for URLs, pleb_crawl for pages and pleb_status for diagnostics. First session: if pleb_status reports search_onboarding.state pending, follow its next field once; never ask for an API key in chat. Before pleb_evidence run pleb evidence init <col> --mcp-access read-only or read-write (required for capture/delete). Read cite:<col>/<id>#<locator>[@start..end]."
+                "instructions": instructions
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
+        "tools/list" => {
+            Ok(json!({ "tools": mcp_tool_definitions_for_profile(ctx.config.mcp_profile) }))
+        }
         "tools/call" => {
             let params_obj = params
                 .and_then(Value::as_object)
@@ -426,8 +433,13 @@ async fn call_tool(
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> std::result::Result<Value, RpcError> {
-    let call = plan_tool_call(name, args, &ValidationContext::new(&ctx.config))
-        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+    let call = plan_tool_call_for_profile(
+        ctx.config.mcp_profile,
+        name,
+        args,
+        &ValidationContext::new(&ctx.config),
+    )
+    .map_err(|error| RpcError::invalid_params(error.to_string()))?;
     match call {
         ToolCall::Fetch(plan) => call_fetch(ctx, budget, plan).await,
         ToolCall::Extract { input, plan } => {

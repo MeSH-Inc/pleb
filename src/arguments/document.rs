@@ -41,12 +41,23 @@ pub struct SelectionArguments {
     /// Known term.
     ///
     /// Projects Markdown or text onto the sections relevant to the query, within
-    /// `max_bytes` or a 16,000-byte budget.
+    /// `max_bytes` or an 8,000-byte budget.
     #[arg(
         long,
-        long_help = "Rank relevant sections with BM25 within --max-bytes (default 16,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
+        long_help = "Rank relevant sections with BM25 within --max-bytes (default 8,000 bytes). Use a short known term. For unfamiliar documents start with --outline --max-bytes 2000, then select --section."
     )]
     pub focus: Option<NonblankString>,
+    /// Whole-doc phrase find.
+    ///
+    /// Exact case-insensitive phrase search across the complete extracted document,
+    /// returning matched excerpts or certifying absence on complete acquisitions.
+    #[arg(
+        long,
+        value_name = "QUERY",
+        help = "Whole-doc phrase find",
+        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence"
+    )]
+    pub find: Option<NonblankString>,
     /// Heading or #index.
     ///
     /// Each selector includes its subsections; several selectors return their union and
@@ -65,7 +76,7 @@ pub struct SelectionArguments {
     pub outline: bool,
     /// Byte cap.
     ///
-    /// MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP
+    /// MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP
     /// batch items default to 12000 bytes and share at most 120000 bytes.
     #[arg(
         long,
@@ -97,8 +108,10 @@ impl SelectionArguments {
         check_projection(
             format,
             self.focus.is_some(),
+            self.find.is_some(),
             self.sections.len(),
             self.outline,
+            self.metadata_only,
             offset,
         )
     }
@@ -121,7 +134,7 @@ impl SelectionArguments {
             max_bytes: self.max_bytes.map(ByteCount::as_usize),
             condense_focus_misses: false,
             focus: self.focus.map(NonblankString::into_string),
-            find: None,
+            find: self.find.map(NonblankString::into_string),
             sections: self
                 .sections
                 .into_iter()
@@ -144,14 +157,18 @@ const _: () = assert!(RESOURCE_KIND_COUNT == 6, "update the kind-count message")
 pub(crate) fn check_projection(
     format: OutputFormat,
     has_focus: bool,
+    has_find: bool,
     section_count: usize,
     outline: bool,
+    metadata_only: bool,
     offset: u64,
 ) -> Result<(), ArgumentError> {
     let focus = || Parameter::named("focus");
+    let find = || Parameter::named("find");
     let sections = || Parameter::named("sections");
     let outline_parameter = || Parameter::named("outline");
     let offset_parameter = || Parameter::named("offset");
+    let metadata = || Parameter::named("metadata_only");
     let markdown = || Parameter::set_to("format", "markdown");
     let excluded = |first: Parameter, second: Parameter| {
         Err(ArgumentError::rule(
@@ -179,6 +196,12 @@ pub(crate) fn check_projection(
             [focus(), markdown(), Parameter::set_to("format", "text")],
         ));
     }
+    if has_find && !matches!(format, OutputFormat::Markdown | OutputFormat::Text) {
+        return Err(ArgumentError::rule(
+            "{0} requires {1} or {2}",
+            [find(), markdown(), Parameter::set_to("format", "text")],
+        ));
+    }
     if outline && format != OutputFormat::Markdown {
         return Err(ArgumentError::rule(
             "{0} requires {1}",
@@ -194,6 +217,9 @@ pub(crate) fn check_projection(
     if outline && has_focus {
         return excluded(outline_parameter(), focus());
     }
+    if outline && has_find {
+        return excluded(outline_parameter(), find());
+    }
     if outline && has_sections {
         return excluded(outline_parameter(), sections());
     }
@@ -203,8 +229,20 @@ pub(crate) fn check_projection(
     if has_sections && has_focus {
         return excluded(sections(), focus());
     }
+    if has_sections && has_find {
+        return excluded(sections(), find());
+    }
     if has_offset && has_focus {
         return excluded(offset_parameter(), focus());
+    }
+    if has_offset && has_find {
+        return excluded(offset_parameter(), find());
+    }
+    if has_find && has_focus {
+        return excluded(find(), focus());
+    }
+    if has_find && metadata_only {
+        return excluded(find(), metadata());
     }
     Ok(())
 }

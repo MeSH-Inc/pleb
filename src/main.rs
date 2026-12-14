@@ -30,7 +30,7 @@ use pleb::arguments::{Surface, ValidationContext};
 use pleb::auth;
 use pleb::cli::{
     AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
-    HookAction, SearchCommandLine, SessionAction, SkillAction,
+    HookAction, SessionAction, SkillAction,
 };
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
@@ -167,8 +167,14 @@ fn build_runtime_config(command: &Command, global: &GlobalArguments) -> RuntimeC
             ..RuntimeConfig::default()
         },
     };
-    if let Command::Mcp { public_only, .. } = command {
+    if let Command::Mcp {
+        public_only,
+        profile,
+        ..
+    } = command
+    {
         config.mcp_public_only = *public_only;
+        config.mcp_profile = *profile;
     }
     config
 }
@@ -515,7 +521,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     referer,
                     raw,
                     stage,
-                    find,
                     output,
                     concurrency,
                     max_entries,
@@ -536,10 +541,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
             opts.extract.raw_available = true;
             opts.extract.max_entries = max_entries.map(|n| n.as_usize());
-            opts.extract.find = find.map(pleb::arguments::NonblankString::into_string);
-            opts.extract
-                .validate_find()
-                .map_err(CliError::invalid_input)?;
             opts.referer = referer;
             let respect_robots = opts.respect_robots;
             let render = opts.render;
@@ -1139,7 +1140,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             command_line:
                 ExtractCommandLine {
                     input,
-                    find,
                     output,
                     max_input_bytes,
                     max_entries,
@@ -1155,10 +1155,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             plan.options.max_entries = max_entries.map(|n| n.as_usize());
-            plan.options.find = find.map(pleb::arguments::NonblankString::into_string);
-            plan.options
-                .validate_find()
-                .map_err(CliError::invalid_input)?;
             let max_input_bytes = max_input_bytes.as_usize();
             let parsed_url = plan.base_url();
             // One byte past the limit detects oversized input.
@@ -1354,17 +1350,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
 
             Ok(ExitCode::SUCCESS)
         }
-        Command::Search {
-            arguments,
-            command_line: SearchCommandLine { budget },
-            ..
-        } => {
+        Command::Search { arguments, .. } => {
             let SearchPlan {
                 query,
-                options: mut opts,
+                options: opts,
                 urls_only,
             } = arguments.plan();
-            opts.budget = budget;
             let ctx =
                 RuntimeContext::new(config).map_err(|e| CliError::runtime("context_error", e))?;
             let response = search::search(&ctx, &query, &opts)

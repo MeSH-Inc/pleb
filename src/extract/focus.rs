@@ -13,8 +13,8 @@ use super::{
 };
 use crate::arguments::Surface;
 
-/// Default byte budget (~4,000 tokens) when `--focus` is used without explicit `--max-bytes`.
-pub const DEFAULT_FOCUS_MAX_BYTES: usize = 16_000;
+/// Default byte budget (~2,000 tokens) when `--focus` is used without explicit `--max-bytes`.
+pub const DEFAULT_FOCUS_MAX_BYTES: usize = 8_000;
 
 /// Default byte budget (~2,000 tokens) when CLI-only `--find` is used without explicit `--max-bytes`.
 pub const DEFAULT_FIND_MAX_BYTES: usize = 8 * 1024;

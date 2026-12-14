@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 use crate::arguments::fetch::{public_batch_exclusions, BatchItemArguments};
 use crate::arguments::{catalog_input_schema, compact_tool_input};
+use crate::context::McpProfile;
 use crate::evidence::diff::DiffOutput;
 use crate::evidence::ops::{CaptureOutput, DeleteOutput, InitOutput, ListOutput, ReadOutput};
 use crate::evidence::search::SearchOutput as EvidenceSearchOutput;
@@ -206,58 +207,120 @@ fn standalone_schema(mut body: Value, all_defs: &Value) -> Value {
     body
 }
 
+const CORE_OPERATIONS: [SchemaOperation; 3] = [
+    SchemaOperation::Fetch,
+    SchemaOperation::Search,
+    SchemaOperation::Status,
+];
+const CORE_FETCH_PROPERTIES: &[&str] = &[
+    "url",
+    "focus",
+    "find",
+    "outline",
+    "sections",
+    "max_bytes",
+    "offset",
+    "expected_sha256",
+    "no_links",
+];
+const CORE_SEARCH_PROPERTIES: &[&str] = &["query", "limit", "mode", "freshness", "site", "budget"];
+
+fn build_tool_annotations(operation: SchemaOperation) -> Value {
+    // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
+    let writes = matches!(
+        operation,
+        SchemaOperation::Fetch | SchemaOperation::Evidence
+    );
+    json!({
+        "readOnlyHint": !writes,
+        "destructiveHint": operation == SchemaOperation::Evidence,
+        "idempotentHint": !writes,
+        "openWorldHint": !matches!(operation, SchemaOperation::Status | SchemaOperation::Extract),
+    })
+}
+
+pub(crate) fn mcp_tool_definitions_for_profile(profile: McpProfile) -> &'static [Value] {
+    match profile {
+        McpProfile::Full => mcp_tool_definitions(),
+        McpProfile::Core => mcp_core_tool_definitions(),
+    }
+}
+
 pub(crate) fn mcp_tool_definitions() -> &'static [Value] {
     static TOOLS: OnceLock<[Value; SchemaOperation::OPERATIONS.len()]> = OnceLock::new();
     TOOLS.get_or_init(|| {
         SchemaOperation::OPERATIONS.map(|operation| {
             let schema = typed_input(operation);
             let mut input = compact_tool_input(schema.clone());
-            match operation {
-                SchemaOperation::Extract => {
-                    // The byte cap has no equivalent JSON Schema length constraint.
-                    input["properties"]["content"]["description"] =
-                        json!(description_summary(&schema["properties"]["content"]));
+            if operation == SchemaOperation::Evidence {
+                let properties = &mut input["properties"];
+                // Full citation and diff operand grammars live in the catalog.
+                for name in ["citation", "left", "right"] {
+                    properties[name] = json!({"type": "string"});
                 }
-                SchemaOperation::Evidence => {
-                    let properties = &mut input["properties"];
-                    // Full citation and diff operand grammars live in the catalog.
-                    for name in ["citation", "left", "right"] {
-                        properties[name] = json!({"type": "string"});
-                    }
-                }
-                _ => {}
             }
-            let hints: &[&str] = match operation {
-                SchemaOperation::Fetch => &[
-                    "url", "format", "scope", "render", "source", "resources", "stage_resources",
-                    "focus", "sections", "offset", "max_bytes", "no_images", "no_links",
-                    "metadata_only", "tools",
-                ],
-                SchemaOperation::Evidence => {
-                    &["action", "collection", "citation", "query", "left", "right"]
+            if let Some(properties) = input["properties"].as_object_mut() {
+                for (key, prop) in properties.iter_mut() {
+                    prop["description"] = json!(description_summary(&schema["properties"][key]));
                 }
-                SchemaOperation::Search => &["mode", "site"],
-                SchemaOperation::Map | SchemaOperation::Crawl => &["path_filter"],
-                _ => &[],
-            };
-            for &key in hints {
-                input["properties"][key]["description"] =
-                    json!(description_summary(&schema["properties"][key]));
             }
-            let mut tool = json!({
+            json!({
                 "name": format!("pleb_{}", operation.name()),
                 "description": description_summary(schema),
                 "inputSchema": input,
+                "annotations": build_tool_annotations(operation),
+            })
+        })
+    })
+}
+
+fn mcp_core_tool_definitions() -> &'static [Value] {
+    static TOOLS: OnceLock<[Value; CORE_OPERATIONS.len()]> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        CORE_OPERATIONS.map(|operation| {
+            let schema = typed_input(operation);
+            let compact = compact_tool_input(schema.clone());
+            let allowed: &[&str] = match operation {
+                SchemaOperation::Fetch => CORE_FETCH_PROPERTIES,
+                SchemaOperation::Search => CORE_SEARCH_PROPERTIES,
+                SchemaOperation::Status => &[],
+                _ => unreachable!("core profile only exposes fetch, search, and status"),
+            };
+            let mut props = Map::new();
+            for &key in allowed {
+                let mut prop = compact["properties"][key].clone();
+                prop["description"] = json!(description_summary(&schema["properties"][key]));
+                props.insert(key.to_owned(), prop);
+            }
+            let mut input = json!({
+                "type": "object",
+                "properties": props,
+                "additionalProperties": false,
             });
-            // Fetch staging can evict artifacts. Extract only reads inputs and lists resources.
-            let writes = matches!(operation, SchemaOperation::Fetch | SchemaOperation::Evidence);
-            tool["annotations"] = json!({
-                "readOnlyHint": !writes,
-                "destructiveHint": operation == SchemaOperation::Evidence,
-                "idempotentHint": !writes,
-                "openWorldHint": !matches!(operation, SchemaOperation::Status | SchemaOperation::Extract),
-            });
-            tool
+            match operation {
+                SchemaOperation::Fetch => {
+                    input["required"] = json!(["url"]);
+                }
+                SchemaOperation::Search => {
+                    input["required"] = json!(["query"]);
+                }
+                SchemaOperation::Status => {}
+                _ => unreachable!(),
+            }
+            let description = match operation {
+                SchemaOperation::Fetch => {
+                    "Fetch a URL as clean Markdown. Use focus, find, or outline then sections."
+                }
+                SchemaOperation::Search => "Search the web and return ranked snippets.",
+                SchemaOperation::Status => description_summary(schema),
+                _ => unreachable!(),
+            };
+            json!({
+                "name": format!("pleb_{}", operation.name()),
+                "description": description,
+                "inputSchema": input,
+                "annotations": build_tool_annotations(operation),
+            })
         })
     })
 }
@@ -276,6 +339,36 @@ fn operation_index(operation: SchemaOperation) -> usize {
         .iter()
         .position(|candidate| *candidate == operation)
         .expect("MCP tool operation")
+}
+
+pub(crate) fn mcp_input_property_keys_for_profile(
+    operation: SchemaOperation,
+    profile: McpProfile,
+) -> &'static [String] {
+    match profile {
+        McpProfile::Full => mcp_input_property_keys(operation),
+        McpProfile::Core => {
+            static CORE_KEYS: OnceLock<[Vec<String>; CORE_OPERATIONS.len()]> = OnceLock::new();
+            let keys = CORE_KEYS.get_or_init(|| {
+                [
+                    CORE_FETCH_PROPERTIES
+                        .iter()
+                        .map(|&s| s.to_owned())
+                        .collect(),
+                    CORE_SEARCH_PROPERTIES
+                        .iter()
+                        .map(|&s| s.to_owned())
+                        .collect(),
+                    Vec::new(),
+                ]
+            });
+            let idx = CORE_OPERATIONS
+                .iter()
+                .position(|candidate| *candidate == operation)
+                .expect("core MCP tool operation");
+            &keys[idx]
+        }
+    }
 }
 
 pub(crate) fn mcp_input_property_keys(operation: SchemaOperation) -> &'static [String] {

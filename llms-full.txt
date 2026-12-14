@@ -139,7 +139,6 @@ These apply to every subcommand, before or after its name.
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
 | `--raw` | — | boolean | — | Write the raw response bytes, without extraction, to stdout or `--output`. |
 | `--stage` | — | boolean | — | Stage one fetched asset into `<state_dir>/artifacts/` and print its local path. |
-| `--find` | — | string | — | Exact case-insensitive phrase search across the complete extracted document. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--concurrency` | — | integer `1..=16` | `4` | Concurrent requests in batch mode. |
@@ -157,10 +156,11 @@ These apply to every subcommand, before or after its name.
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
+| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
-| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
+| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 | `--render` | `render` | `auto`, `cef`, `cdp`, `cronet` | `auto` | Transport. |
@@ -184,7 +184,7 @@ These apply to every subcommand, before or after its name.
 - `--resources none` makes zero subresource requests and indexes resources into JSON and the `stderr` cue; `transcripts` fetches WebVTT/SRT and YouTube captions. `--tools manifest` appends `## Page Tools (WebMCP)`.
 - `--stage-resources`, `--stage` and `--referer` write content-addressed `0o600` files into `<state_dir>/artifacts/` (magic-byte validated, `256 MiB` LRU eviction). Copy resource IDs from the current page's manifest or cue.
 - `--focus` selects relevant sections even on short pages and reports misses. Exact identifiers and contiguous phrases take priority. CLI-only `--find <QUERY>` runs an exact case-insensitive phrase search over the complete extracted document (`8 KiB` default budget, single-match section auto-expand, and honest `find_result.certified_absent` only when the full source is complete). Use `--resources manifest --metadata-only` for a plain resource listing. Raw downloads reject `--max-bytes`. Use `--raw -o <path>` to save the response intact.
-- `--max-bytes` emits `Next-Offset:` / `next_offset` when more content remains; `--focus` uses it or a `16,000`-byte budget.
+- `--max-bytes` emits `Next-Offset:` / `next_offset` when more content remains; `--focus` uses it or an `8,000`-byte budget.
 - First-class formats: HTML, native Markdown, PDF (isolated supervised child worker with `## Page <n>` sections; scanned/image-only PDFs emit `content_outcome: "image_only_document"`, encrypted/corrupt PDFs exit `5`), structured JSON/NDJSON/CSV/TSV data (bounded Markdown tables/summaries in `clean`/`article`, fenced pretty blocks in `full`, verbatim via `--raw`), RSS/Atom/JSON feeds, WebVTT/SRT transcripts, and YouTube watch metadata/captions. OpenAPI 3.x and Swagger 2.0 JSON use individual method and path sections with parameters, request bodies, and response schemas.
 - Plain single-URL `pleb fetch` defaults to 32 KiB (32,768 bytes) on stdout, including one URL on stdin and `--no-navigate`. Continue from `Next-Offset` with `--offset <N>`, set `--max-bytes <N>`, or use `--scope full`. This default excludes `--json`, `--jsonl`, `--raw`, `-o`, `--focus`, `--find`, `--section`, `--outline`, and `--metadata-only`. It does not apply to `pleb extract` or MCP.
 - Multi-URL plain and `--jsonl` batches default to 32 KiB total on stdout, including headers and JSON escaping. Explicit `--scope full` disables this default. Explicit `--max-bytes` limits each URL separately. Fetch a truncated URL on its own to read more. Use `--max-entries <N>` with `pleb fetch` or `pleb extract` for RSS, Atom and JSON Feed digests (default 50). Byte limits keep whole entries.
@@ -203,7 +203,6 @@ These apply to every subcommand, before or after its name.
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | File in `<state_dir>/artifacts`. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
-| `--find` | — | string | — | Exact case-insensitive phrase search across the complete extracted document. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
@@ -217,10 +216,11 @@ These apply to every subcommand, before or after its name.
 | `--tools` | `tools` | `none`, `manifest` | `none` | WebMCP. |
 | `--no-images` | `no_images` | boolean | — | Drop images. |
 | `--no-links` | `no_links` | boolean | — | Unwrap links. |
-| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or a 16,000-byte budget. |
+| `--focus` | `focus` | string | — | Known term. Projects Markdown or text onto the sections relevant to the query, within `max_bytes` or an 8,000-byte budget. |
+| `--find` | `find` | string | — | Whole-doc phrase find. Exact case-insensitive phrase search across the complete extracted document, returning matched excerpts or certifying absence on complete acquisitions. |
 | `--section` | `sections` | list of string, at most `16` | — | Heading or #index. Each selector includes its subsections; several selectors return their union and exclude `offset`. |
 | `--outline` | `outline` | boolean | — | Inspect before sections. Lists each heading with the size of its subtree instead of the body. |
-| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
+| `--max-bytes` | `max_bytes` | integer `>= 1` | — | Byte cap. MCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP batch items default to 12000 bytes and share at most 120000 bytes. |
 | `--resource-kind` | `resource_kinds` | list of `diagram`, `image`, `transcript`, `document`, `dataset`, `schema`, at most `6` | — | Resource kinds to keep. |
 | `--metadata-only` | `metadata_only` | boolean | — | Omit body. |
 <!-- /pleb:reference -->
@@ -233,14 +233,14 @@ These apply to every subcommand, before or after its name.
 | CLI flag | MCP parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `<QUERY>` | `query` | string | — | Search query. |
-| `-n`, `--limit` | `limit` | integer `1..=20` | `8` | Result count. |
+| `-n`, `--limit` | `limit` | integer `1..=20` | `5` | Result count. |
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
 | `--freshness` | `freshness` | `day`, `week`, `month`, `year` | — | Recency filter. |
 | `--site` | `site` | string | — | Domain filter. Prepends `site:<domain>` to the query and drops results outside it. |
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
-| `--budget` | — | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `--provider auto` and `federated`. Without it, the policy saved with `pleb auth budget --policy` applies (MCP `pleb_search` follows it too), else `balanced`. |
+| `--budget` | `budget` | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `auto` and `federated` routing. Defaults to the policy saved with `pleb auth budget --policy`, else `balanced`. |
 <!-- /pleb:reference -->
 
 `federated` merges providers with deterministic RRF `k = 10` and waits `1.5s` after the first answer for the rest. Each provider request gets at most `10s`; `--timeout` bounds the `auto` chain. Results outside `--site` (or one inline `site:`) are dropped. Multi-excerpt quotes are suppressed unless `--extra-snippets` is set. Duplicate URL aliases collapse into `Also at:` / `alternate_urls`, and a `Provider | Results | Time` line goes to `stderr` unless `-q` or `--json` is set.
@@ -289,8 +289,8 @@ These apply to every subcommand, before or after its name.
   - `setup` prompts for each unconfigured search provider in a terminal (hidden input, Enter skips), stores the key, and verifies it with one query; `--providers` limits it to named providers, `--dialog` asks through a secure-input dialog (or `PLEB_ASKPASS`) when there is no terminal, and `--decline` records that the user wants no keys. `pleb setup --json`, `pleb status --json`, and `pleb_status` report `search_onboarding.state` (`pending`, `declined`, `configured`); agents offer keys only when it is `pending`. `export` prints one `PLEB_CREDENTIALS` value (`pleb-credentials-v1:...`, search keys by default) for containers and cloud sandboxes; precedence is provider variable -> `PLEB_CREDENTIALS` -> Keychain vault -> `credentials.json`. Agents in a local harness sandbox should use the MCP tools, which read stored keys outside the sandbox.
   - `init-web-bot-auth` generates a fresh Ed25519 keypair into secure storage, saves the validated `https://` agent URL, and prints only the public `/.well-known/http-message-signatures-directory` JSON. Interactive `set` reads `/dev/tty` with echo off. Expected formats: `web-bot-auth-jwk` expects an Ed25519 private OKP JWK JSON object (`kty`, `crv`, `d`, `x`; multi-line JSON allowed via `--stdin`); `web-bot-auth-agent` expects an `https://` URL (no whitespace/query/fragment); `cdp-access-host` expects bare `host[:port]` (no scheme/path); `searxng` expects an `http://` or `https://` base URL.
 - `pleb mcp` *(newline-delimited JSON-RPC 2.0 stdio MCP server exposing `pleb_fetch` — single `url`, passive `no_navigate`, or public batch `urls` (shared options) or `requests` (per-URL projection overrides), each with `1..=10` items (per-item `max_bytes` budget: `12000` bytes by default, at most `120000` divided by the item count; `256 KiB` total envelope cap) plus `no_cache` — `pleb_search` (`urls_only`, `extra_snippets`), `pleb_crawl` (`focus`, `max_attempts`, `max_output_bytes`, `no_cache`, `include_leaves`, `256 KiB` serialized wire cap), `pleb_map` (`max_attempts`, `no_cache`, `256 KiB` serialized wire cap), `pleb_extract` — offline inline `content` (`<= 1.5 MiB`) or confined `<state_dir>/artifacts/` `artifact_path` via pinned-FD `O_NOFOLLOW` + `0o600` + `st_nlink == 1` — `pleb_evidence` (local snapshots and citations), and `pleb_status`; oversized `> 4 MiB` lines return `-32600` without dropping the session)*
-  - The complete seven-tool `tools/list` response line is under 9,216 bytes, including the newline and a request ID of up to 1,024 serialized bytes.
-  - For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes with `Next-Offset` continuation. With `focus` and no explicit `max_bytes`, the default is `16000` bytes. Markdown fetches of at least 12,000 bytes with at least two headings emit a `Sections:` cue when unauthenticated.
+  - The complete seven-tool `tools/list` response line is under 12,288 bytes, including the newline and a request ID of up to 1,024 serialized bytes (`pleb mcp --profile core` exposes a three-tool surface under 4,096 bytes).
+  - For single-document MCP `pleb_fetch` and `pleb_extract`, `max_bytes` has a ceiling and default of `262144` content bytes with `Next-Offset` continuation. With `focus` and no explicit `max_bytes`, the default is `8000` bytes. Markdown fetches of at least 12,000 bytes with at least two headings emit a `Sections:` cue when unauthenticated.
 - `pleb setup [--target all|claude|codex] [--scope user|local|project] [--hooks redirect|fallback|none] [--skip-skill] [--force] [--remove] [--dry-run]` *(registers `pleb mcp`, Claude Code `WebFetch` hook — `redirect` by default, or `fallback`/`none` — and auto-refreshes unmodified managed `SKILL.md` copies into Claude Code and Codex)*
 - `pleb hook claude-webfetch --mode <redirect|fallback>` *(Claude Code `PreToolUse` `WebFetch` block on exit `2`, or `PostToolUseFailure` fallback hint on exit `0`)*
 - `pleb status [--json]`, `pleb daemon <status|stop|run>`, `pleb session clear`, `pleb skill print [--json]`, `pleb skill install [--dir <PATH>] [--force]`

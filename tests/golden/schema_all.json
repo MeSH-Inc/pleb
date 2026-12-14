@@ -5330,9 +5330,19 @@
               "null"
             ]
           },
+          "find": {
+            "default": null,
+            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "focus": {
             "default": null,
-            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -5352,7 +5362,7 @@
           },
           "max_bytes": {
             "default": null,
-            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
             "minimum": 1,
             "type": [
               "integer",
@@ -6713,7 +6723,7 @@
             }
           }
         ],
-        "description": "Fetch URLs. Use focus or outline then sections.\n\nPass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.",
+        "description": "Fetch URLs. Use focus, find, or outline then sections.\n\nPass exactly one of `url`, `urls` or `requests`; `url` may be omitted with `no_navigate`.",
         "oneOf": [
           {
             "allOf": [
@@ -7187,6 +7197,26 @@
                 },
                 {
                   "properties": {
+                    "find": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "maxItems": 0,
+                            "type": "array"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "find"
+                  ]
+                },
+                {
+                  "properties": {
                     "focus": {
                       "not": {
                         "anyOf": [
@@ -7348,9 +7378,19 @@
               "null"
             ]
           },
+          "find": {
+            "default": null,
+            "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+            "minLength": 1,
+            "pattern": "\\S",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "focus": {
             "default": null,
-            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+            "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -7371,7 +7411,7 @@
           },
           "max_bytes": {
             "default": null,
-            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+            "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
             "minimum": 1,
             "type": [
               "integer",
@@ -7736,9 +7776,19 @@
                     "null"
                   ]
                 },
+                "find": {
+                  "default": null,
+                  "description": "Whole-doc phrase find.\n\nExact case-insensitive phrase search across the complete extracted document,\nreturning matched excerpts or certifying absence on complete acquisitions.",
+                  "minLength": 1,
+                  "pattern": "\\S",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "focus": {
                   "default": null,
-                  "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or a 16,000-byte budget.",
+                  "description": "Known term.\n\nProjects Markdown or text onto the sections relevant to the query, within\n`max_bytes` or an 8,000-byte budget.",
                   "minLength": 1,
                   "pattern": "\\S",
                   "type": [
@@ -7748,7 +7798,7 @@
                 },
                 "max_bytes": {
                   "default": null,
-                  "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 16000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
+                  "description": "Byte cap.\n\nMCP caps single documents at 262144 bytes, the default, or 8000 with `focus`. MCP\nbatch items default to 12000 bytes and share at most 120000 bytes.",
                   "minimum": 1,
                   "type": [
                     "integer",
@@ -10949,6 +10999,20 @@
         "additionalProperties": false,
         "description": "Web search.",
         "properties": {
+          "budget": {
+            "default": null,
+            "description": "Credit budget policy.\n\nApplies to `auto` and `federated` routing. Defaults to the policy saved with\n`pleb auth budget --policy`, else `balanced`.",
+            "enum": [
+              "balanced",
+              "free-only",
+              "ignore",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "extra_snippets": {
             "default": false,
             "description": "Extra snippets.\n\nRequested from providers that support them.",
@@ -10970,7 +11034,7 @@
             ]
           },
           "limit": {
-            "default": 8,
+            "default": 5,
             "description": "Result count.",
             "maximum": 20,
             "minimum": 1,
