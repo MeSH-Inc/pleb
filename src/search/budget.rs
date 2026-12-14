@@ -276,7 +276,9 @@ pub(crate) fn evaluate(
         let bounds = match (s.cycle_start_epoch_secs, s.cycle_end_epoch_secs) {
             (Some(start), Some(end)) => Some((start, end)),
             (None, Some(end)) => Some((end.saturating_sub(ASSUMED_CYCLE_SECS), end)),
-            _ => Some(utc_month_bounds(now_secs)),
+            // No cycle reported (Tavily bills from the subscription date, not the calendar
+            // month): pacing against UTC month bounds would misjudge it, so skip pacing.
+            _ => None,
         };
         (
             Some(s.remaining),
@@ -920,6 +922,28 @@ mod tests {
             evaluate(p, None, Some(&paid), None, 1, now).0,
             BudgetStanding::Conserve
         );
+    }
+
+    #[test]
+    fn a_snapshot_without_a_cycle_is_not_paced_against_the_calendar_month() {
+        // Late in a UTC month with 5% left: calendar pacing would call this on pace or
+        // conserve depending on the day, though Tavily's cycle runs from the signup date.
+        let now = 1_798_675_200; // 2026-12-31T00:00:00Z
+        let entry = ProviderHealthEntry {
+            budget: Some(BudgetSnapshot {
+                remaining: 50,
+                limit: Some(1_000),
+                cycle_start_epoch_secs: None,
+                cycle_end_epoch_secs: None,
+                source: BudgetSource::UsageEndpoint,
+                observed_at_epoch_secs: now,
+            }),
+            ..ProviderHealthEntry::default()
+        };
+        let (standing, status) =
+            evaluate(ConcreteProvider::Tavily, Some(&entry), None, None, 1, now);
+        assert_eq!(standing, BudgetStanding::OnPace);
+        assert_eq!(status.unwrap().cycle_end_epoch_secs, None);
     }
 
     #[test]

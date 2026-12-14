@@ -485,6 +485,35 @@ fn strict_lexical_needle_detector_boundaries() {
     assert!(!is_lexical_needle("20x20 grid matrix"));
     assert!(!is_lexical_needle("how does rust async work"));
     assert!(!is_lexical_needle("code E03821 extra digit"));
+
+    // Diagnostic tokens an agent pastes from a failure route as exact.
+    for needle in [
+        "java.lang.NullPointerException spring boot",
+        "ModuleNotFoundError: No module named numpy",
+        "ECONNREFUSED 127.0.0.1:5432",
+        "CVE-2024-3094 xz",
+        "cve-2021-44228 log4j",
+        "TS2345 argument of type",
+        "LNK2019 unresolved external",
+        "panic at main.rs:42",
+    ] {
+        assert!(is_lexical_needle(needle), "{needle}");
+    }
+    // Prose that merely contains a slash, a capital word, or a time stays general.
+    for prose in [
+        "how does async/await work in python",
+        "TCP/IP vs OSI",
+        "HTTP/2 multiplexing explained",
+        "HTTP/1.1 keep-alive",
+        "i/o bound vs cpu bound",
+        "ERROR handling best practices",
+        "EMAIL templates",
+        "Error handling in rust",
+        "meeting at 10:30",
+        "version 1.2:3 notes",
+    ] {
+        assert!(!is_lexical_needle(prose), "{prose}");
+    }
 }
 
 #[tokio::test]
@@ -2492,4 +2521,53 @@ async fn hung_providers_neither_exhaust_auto_nor_hold_back_federated() {
 
     hung_srv.abort();
     tavily_srv.abort();
+}
+
+#[tokio::test]
+async fn http_400_naming_exhausted_credits_benches_the_provider() {
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let (serper_base, serper_reqs, serper_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(400, r#"{"message":"Not enough credits","statusCode":400}"#)
+    })
+    .await;
+    let (brave_base, _, brave_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"web":{"results":[{"title":"From Brave","url":"https://brave.example","description":"b"}]}}"#,
+        )
+    })
+    .await;
+    let endpoints = ProviderEndpoints {
+        serper_url: format!("{serper_base}/search"),
+        brave_url: format!("{brave_base}/web/search"),
+        ..ProviderEndpoints::default()
+    };
+    let _env = EnvGuard::new(&[("SERPER_API_KEY", "s-key"), ("BRAVE_API_KEY", "b-key")]);
+    let ctx = test_ctx(state_guard.path().to_path_buf());
+    let options = SearchOptions {
+        limit: SearchLimit::new(3).unwrap(),
+        provider: SearchProvider::Auto,
+        budget: Some(pleb::search::BudgetPolicy::Ignore),
+        ..SearchOptions::default()
+    };
+
+    // Exact queries try Serper first; its credit 400 falls through to Brave.
+    let first = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(first.provider, "brave");
+    let health = provider_health_summary(state_guard.path()).unwrap();
+    assert_eq!(health["serper"].last_error_status, Some(402));
+    assert!(health["serper"].cooldown_until_epoch_secs > 0);
+
+    // The next exact query skips Serper instead of paying a round trip to it again.
+    let second = search_with_endpoints(&ctx, "\"ECONNRESET\" undici", &options, &endpoints)
+        .await
+        .unwrap();
+    assert_eq!(second.provider, "brave");
+    assert_eq!(serper_reqs.lock().unwrap().len(), 1);
+
+    serper_srv.abort();
+    brave_srv.abort();
 }

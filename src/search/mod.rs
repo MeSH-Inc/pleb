@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
@@ -579,6 +580,117 @@ pub fn is_lexical_needle(raw_query: &str) -> bool {
         || has_scope_operator(raw_query)
         || has_error_or_hex_token(raw_query)
         || has_path_or_namespace_token(raw_query)
+        || has_diagnostic_token(raw_query)
+}
+
+/// POSIX/Node error names an agent pastes from a failure; matched exactly, since a general
+/// `E[A-Z]+` rule would also catch ordinary capitalized words such as `ERROR` or `EMAIL`.
+const ERRNO_NAMES: &[&str] = &[
+    "EACCES",
+    "EADDRINUSE",
+    "EADDRNOTAVAIL",
+    "EAGAIN",
+    "EBADF",
+    "EBUSY",
+    "ECANCELED",
+    "ECONNABORTED",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "EDQUOT",
+    "EEXIST",
+    "EHOSTUNREACH",
+    "EINVAL",
+    "EISDIR",
+    "ELOOP",
+    "EMFILE",
+    "ENAMETOOLONG",
+    "ENETUNREACH",
+    "ENFILE",
+    "ENOENT",
+    "ENOMEM",
+    "ENOSPC",
+    "ENOTDIR",
+    "ENOTEMPTY",
+    "ENOTFOUND",
+    "ENOTSUP",
+    "EPERM",
+    "EPIPE",
+    "EPROTO",
+    "EROFS",
+    "ESRCH",
+    "ETIMEDOUT",
+    "EXDEV",
+];
+
+/// Tokens that name one specific failure, so an exact-match index serves them best: errno
+/// names, CVE ids, compiler diagnostic codes (`TS2345`, `LNK2019`, `C2065`), exception
+/// type names (`TypeError`, `java.lang.NullPointerException`), and `file.ext:line`.
+fn has_diagnostic_token(query: &str) -> bool {
+    query.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | ',' | ';' | '\'' | '"' | '[' | ']' | '?' | '!' | '`'
+            )
+        });
+        let bare = token.trim_end_matches(':');
+        ERRNO_NAMES.contains(&bare)
+            || is_cve_id(bare)
+            || is_diagnostic_code(bare)
+            || is_exception_name(bare)
+            || is_file_line(token)
+    })
+}
+
+fn is_cve_id(token: &str) -> bool {
+    let Some(rest) = token
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("cve-"))
+        .and(token.get(4..))
+    else {
+        return false;
+    };
+    rest.split_once('-').is_some_and(|(year, id)| {
+        year.len() == 4
+            && year.bytes().all(|b| b.is_ascii_digit())
+            && id.len() >= 4
+            && id.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// One to three capitals then exactly four digits: `C2065`, `TS2345`, `LNK2019`, `SC2086`.
+fn is_diagnostic_code(token: &str) -> bool {
+    let letters = token.bytes().take_while(u8::is_ascii_uppercase).count();
+    (1..=3).contains(&letters)
+        && token.len() == letters + 4
+        && token.bytes().skip(letters).all(|b| b.is_ascii_digit())
+}
+
+/// A type name ending in `Error`, `Exception` or `Warning` with a capitalized stem, optionally
+/// package-qualified: `TypeError`, `ModuleNotFoundError`, `java.lang.NullPointerException`.
+fn is_exception_name(token: &str) -> bool {
+    let name = token.rsplit('.').next().unwrap_or(token);
+    ["Error", "Exception", "Warning"].iter().any(|suffix| {
+        name.strip_suffix(suffix).is_some_and(|stem| {
+            stem.starts_with(|c: char| c.is_ascii_uppercase())
+                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    })
+}
+
+/// `main.rs:42`, `src/lib.rs:10:5`: a file name with a lettered extension, then a line number.
+fn is_file_line(token: &str) -> bool {
+    let Some((file, line)) = token.split_once(':') else {
+        return false;
+    };
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && (1..=5).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+        && line.starts_with(|c: char| c.is_ascii_digit())
 }
 
 fn has_non_empty_quoted_phrase(query: &str) -> bool {
@@ -682,6 +794,14 @@ const PROSE_SLASH_PAIRS: &[&str] = &[
     "before/after",
     "pass/fail",
     "win/lose",
+    "async/await",
+    "tcp/ip",
+    "tcp/udp",
+    "i/o",
+    "ui/ux",
+    "http/https",
+    "get/set",
+    "request/response",
 ];
 
 fn has_path_or_namespace_token(query: &str) -> bool {
@@ -696,7 +816,8 @@ fn has_path_or_namespace_token(query: &str) -> bool {
             continue;
         }
         let lower = token.to_ascii_lowercase();
-        if PROSE_SLASH_PAIRS.contains(&lower.as_str()) {
+        // Protocol versions (`HTTP/2`, `HTTP/1.1`) read as prose, not a path.
+        if PROSE_SLASH_PAIRS.contains(&lower.as_str()) || lower.starts_with("http/") {
             continue;
         }
         let segments: Vec<&str> = token.split('/').filter(|s| !s.is_empty()).collect();
@@ -730,7 +851,17 @@ fn auto_candidate_order(raw_query: &str, options: &SearchOptions) -> [ConcretePr
             ConcreteProvider::Searxng,
             ConcreteProvider::DuckDuckGo,
         ],
-        (SearchMode::Exact, _, _) | (SearchMode::Auto, true, _) => [
+        // An exact query that also wants extra snippets: providers that return none go last.
+        (SearchMode::Exact, _, true) | (SearchMode::Auto, true, true) => [
+            ConcreteProvider::Serper,
+            ConcreteProvider::Brave,
+            ConcreteProvider::Tavily,
+            ConcreteProvider::Exa,
+            ConcreteProvider::Searxng,
+            ConcreteProvider::Firecrawl,
+            ConcreteProvider::DuckDuckGo,
+        ],
+        (SearchMode::Exact, _, false) | (SearchMode::Auto, true, false) => [
             ConcreteProvider::Searxng,
             ConcreteProvider::Serper,
             ConcreteProvider::Brave,
@@ -765,6 +896,60 @@ type SearchCredentials = (
     BTreeMap<ConcreteProvider, ResolvedCredential>,
     BTreeMap<ConcreteProvider, String>,
 );
+
+/// How long a long-lived process (the MCP server) reuses resolved credentials. The cache is
+/// also dropped whenever a credential file, a credential variable or the state dir changes.
+const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct CachedCredentials {
+    fingerprint: u64,
+    at: Instant,
+    value: Arc<SearchCredentials>,
+}
+
+static CREDENTIAL_CACHE: Mutex<Option<CachedCredentials>> = Mutex::new(None);
+
+/// A hash of everything credential resolution reads: the state dir, the stored files'
+/// size and mtime, and the provider and bundle variables. Values are hashed, never kept.
+fn credential_inputs_fingerprint(state_dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state_dir.hash(&mut hasher);
+    for name in ["credentials.enc", "credentials.json"] {
+        std::fs::metadata(state_dir.join(name))
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+            .hash(&mut hasher);
+    }
+    for provider in CredentialProvider::SEARCH_PROVIDERS {
+        std::env::var_os(provider.env_var()).hash(&mut hasher);
+    }
+    for name in [auth::bundle::BUNDLE_ENV, "PLEB_NO_KEYCHAIN"] {
+        std::env::var_os(name).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// [`resolve_all_credentials`], reused for a few minutes while its inputs are unchanged, so
+/// a long-lived MCP server does not unlock the Keychain vault on every search.
+fn cached_credentials(state_dir: &Path) -> Result<Arc<SearchCredentials>> {
+    let fingerprint = credential_inputs_fingerprint(state_dir);
+    let mut cache = CREDENTIAL_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = cache.as_ref() {
+        if cached.fingerprint == fingerprint && cached.at.elapsed() < CREDENTIAL_CACHE_TTL {
+            return Ok(Arc::clone(&cached.value));
+        }
+    }
+    let value = Arc::new(resolve_all_credentials(state_dir)?);
+    *cache = Some(CachedCredentials {
+        fingerprint,
+        at: Instant::now(),
+        value: Arc::clone(&value),
+    });
+    Ok(value)
+}
 
 fn resolve_all_credentials(state_dir: &Path) -> Result<SearchCredentials> {
     let mut creds = BTreeMap::new();
@@ -895,10 +1080,10 @@ pub async fn search_with_endpoints(
     // One credential read (a Keychain round trip when the vault is in use) serves the dispatch
     // and the usage refresh; it blocks, so it runs off the async workers.
     let state_dir = ctx.config.state_dir.clone();
-    let resolved = tokio::task::spawn_blocking(move || resolve_all_credentials(&state_dir))
+    let resolved = tokio::task::spawn_blocking(move || cached_credentials(&state_dir))
         .await
         .context("search credential resolution task failed")?;
-    let shared: Option<SearchCredentials> = match options.provider {
+    let shared: Option<Arc<SearchCredentials>> = match options.provider {
         SearchProvider::Auto | SearchProvider::Federated => Some(resolved?),
         // An explicit provider only needs its own key; a broken unrelated one must not fail it.
         _ => resolved.ok(),
@@ -907,11 +1092,11 @@ pub async fn search_with_endpoints(
     let dispatch = async {
         match options.provider {
             SearchProvider::Auto => {
-                let (creds, fingerprints) = shared.as_ref().expect("resolved for auto");
+                let (creds, fingerprints) = shared.as_deref().expect("resolved for auto");
                 search_auto(ctx, query, count, options, endpoints, creds, fingerprints).await
             }
             SearchProvider::Federated => {
-                let (creds, fingerprints) = shared.as_ref().expect("resolved for federated");
+                let (creds, fingerprints) = shared.as_deref().expect("resolved for federated");
                 search_federated(ctx, query, count, options, endpoints, creds, fingerprints).await
             }
             explicit => {
@@ -932,7 +1117,7 @@ pub async fn search_with_endpoints(
                     count,
                     options,
                     endpoints,
-                    shared.as_ref(),
+                    shared.as_deref(),
                 )
                 .await
             }
@@ -940,7 +1125,7 @@ pub async fn search_with_endpoints(
     };
     // Usage refreshes run beside the search and inform the next routing decision only.
     let refresh = async {
-        if let (Some(usage), Some((creds, fingerprints))) = (&endpoints.usage, shared.as_ref()) {
+        if let (Some(usage), Some((creds, fingerprints))) = (&endpoints.usage, shared.as_deref()) {
             refresh_stale_budgets_with(ctx, usage, false, creds, fingerprints).await;
         }
     };
@@ -1533,7 +1718,9 @@ async fn search_federated(
 
     successes.sort_by_key(|(slot, _, _)| *slot);
     let providers_used: Vec<&'static str> = successes.iter().map(|(_, p, _)| p.as_str()).collect();
-    let results = fuse_rrf(successes, options.extra_snippets);
+    let results = fuse_rrf(successes, options.extra_snippets, |provider| {
+        fusion_weight(provider, raw_query, options.mode)
+    });
     // Providers skipped for budget or cooldown, failed, or dropped, so none is a silent
     // omission (docs/34).
     let mut fallback_from: Vec<&'static str> = Vec::new();
@@ -1594,13 +1781,31 @@ fn merge_published_date(slot: &mut Option<String>, candidate: Option<String>) {
     }
 }
 
+/// How much one provider's ranking counts in federated fusion for this query: the provider
+/// built for the query's kind leads (Exa for semantic queries, Serper for exact ones).
+fn fusion_weight(provider: ConcreteProvider, raw_query: &str, mode: SearchMode) -> f64 {
+    let lexical = match mode {
+        SearchMode::Semantic => false,
+        SearchMode::Exact => true,
+        SearchMode::Auto => is_lexical_needle(raw_query),
+    };
+    match (mode, lexical, provider) {
+        (SearchMode::Semantic, _, ConcreteProvider::Exa) => 1.5,
+        (SearchMode::Semantic, _, ConcreteProvider::Tavily) => 1.2,
+        (_, true, ConcreteProvider::Serper) => 1.2,
+        _ => 1.0,
+    }
+}
+
 fn fuse_rrf(
     provider_results: Vec<(usize, ConcreteProvider, Vec<SearchResult>)>,
     include_extra_snippets: bool,
+    weight: impl Fn(ConcreteProvider) -> f64,
 ) -> Vec<SearchResult> {
     let mut fused: HashMap<String, FusedEntry> = HashMap::new();
 
-    for (slot, _provider, results) in provider_results {
+    for (slot, provider, results) in provider_results {
+        let provider_weight = weight(provider);
         let mut seen_in_provider: HashSet<String> = HashSet::new();
         for item in results {
             let canonical = url::Url::parse(&item.url)
@@ -1613,7 +1818,7 @@ fn fuse_rrf(
             }
             // Rank among this provider's distinct pages: its own duplicates take no position.
             let rank = seen_in_provider.len();
-            let contribution = 1.0 / (RRF_K + rank as f64);
+            let contribution = provider_weight / (RRF_K + rank as f64);
 
             match fused.get_mut(&canonical) {
                 Some(entry) => {
@@ -1780,6 +1985,7 @@ fn markdown_index_keys_and_provider_fusion() {
             (1, ConcreteProvider::Brave, vec![item("/foo/index.md")]),
         ],
         false,
+        |_| 1.0,
     );
     assert_eq!(results.len(), 2);
     assert!(results[0].url.contains("/foo/"));
@@ -2277,6 +2483,50 @@ pub fn format_results(response: &SearchResponse) -> String {
         out.push('\n');
     }
     out.trim_end().to_string()
+}
+
+#[test]
+fn exact_queries_with_extra_snippets_put_snippetless_providers_last() {
+    let order = auto_candidate_order(
+        "\"ECONNRESET\" undici",
+        &SearchOptions {
+            extra_snippets: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(order[0], ConcreteProvider::Serper);
+    assert_eq!(
+        &order[4..],
+        &[
+            ConcreteProvider::Searxng,
+            ConcreteProvider::Firecrawl,
+            ConcreteProvider::DuckDuckGo
+        ]
+    );
+}
+
+#[test]
+fn semantic_fusion_lets_exa_lead_a_tie_it_would_lose_on_slot_order() {
+    let item = |path: &str| SearchResult {
+        title: path.into(),
+        url: format!("https://example.org{path}"),
+        snippet: String::new(),
+        published_date: None,
+        extra_snippets: vec![],
+        alternate_urls: vec![],
+    };
+    let fused = |mode| {
+        fuse_rrf(
+            vec![
+                (0, ConcreteProvider::Brave, vec![item("/keyword")]),
+                (1, ConcreteProvider::Exa, vec![item("/neural")]),
+            ],
+            false,
+            |provider| fusion_weight(provider, "how do crdts converge", mode),
+        )
+    };
+    assert!(fused(SearchMode::Semantic)[0].url.ends_with("/neural"));
+    assert!(fused(SearchMode::Auto)[0].url.ends_with("/keyword"));
 }
 
 #[test]

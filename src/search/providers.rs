@@ -154,6 +154,27 @@ pub(crate) async fn execute_provider_request(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_ascii_lowercase());
 
+    // Some providers report spent credits as a plain 400 with the reason in the body. Read a
+    // small bounded prefix so such a key is benched like any other exhausted one instead of
+    // being retried first on every query.
+    if status_code == 400 {
+        if let Ok(body) =
+            crate::transport::encoding::read_http1_body_bounded(&mut resp, ERROR_BODY_PEEK_BYTES)
+                .await
+        {
+            if reports_exhausted_credits(&String::from_utf8_lossy(&body)) {
+                return Err(ProviderFailure::new(
+                    Some(402),
+                    86_400,
+                    format!(
+                        "{} search credits exhausted (HTTP 400 naming credits or quota)",
+                        provider.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
     Err(classify_http_failure(
         provider,
         status_code,
@@ -161,6 +182,28 @@ pub(crate) async fn execute_provider_request(
         content_type.as_deref(),
         now_secs,
     ))
+}
+
+const ERROR_BODY_PEEK_BYTES: usize = 8 * 1024;
+
+/// Whether an error body says the account is out of credits or quota, as opposed to the
+/// query being malformed.
+fn reports_exhausted_credits(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    [
+        "not enough credits",
+        "insufficient credits",
+        "out of credits",
+        "no credits",
+        "credits exhausted",
+        "credit limit",
+        "quota exceeded",
+        "exceeded your quota",
+        "usage limit",
+        "plan limit",
+    ]
+    .iter()
+    .any(|needle| body.contains(needle))
 }
 
 fn classify_http_failure(

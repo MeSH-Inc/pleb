@@ -82,6 +82,9 @@ Each candidate gets a `BudgetStanding`:
 
 Policies (`--budget`, else the saved policy, else `balanced`):
 
+- A snapshot without cycle bounds (Tavily `/usage` reports none, and bills from the signup date
+  rather than the UTC month) is not paced: it stays `on_pace` until its remaining credits fall
+  below the query cost.
 - `balanced`: skip `exhausted`; keep intent order among `unmetered | on_pace`, then `unknown`,
   then `conserve`, each in intent order; DuckDuckGo stays last. Credits pleb can see go before
   credits it cannot (a metered Brave plan, Serper or Exa without a declared budget), so a free
