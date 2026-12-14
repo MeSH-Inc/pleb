@@ -48,6 +48,8 @@ CLAP_ERROR_MARKERS = (
     "cannot be combined with",
     "unrecognized subcommand",
     "unknown option",
+    "requires --",
+    "must be used with",
 )
 
 
@@ -120,7 +122,11 @@ def parse_stderr_diagnostics(stderr_text: str, exit_code: int) -> tuple[bool, st
                     block_reason = obj["block_reason"]
 
     clap_err = False
-    if exit_code in (1, 2):
+    # 1/2 are legacy usage exits. Current exit 6 also covers policy refusals
+    # and invalid citations, so require a diagnostic, not the code alone.
+    if exit_code in (1, 2, 6) and error_kind in (None, "invalid_input", "invalid_url"):
+        if error_kind == "invalid_url" or (exit_code == 6 and "invalid URL" in stderr_text):
+            return True, error_kind, block_reason
         if error_kind == "invalid_input" and any(
             m in stderr_text for m in ("cannot be combined", "requires ", "invalid ", "expected ")
         ):
@@ -147,6 +153,7 @@ def extract_json_meta(subcommand: str, argv: list[str], stdout_buf: bytes) -> di
         fail_count = 0
         cached_hits = 0
         escalated_count = 0
+        challenge_urls: list[str] = []
         block_reasons: list[str] = []
         strategies: list[str] = []
         for line in text.splitlines():
@@ -161,9 +168,11 @@ def extract_json_meta(subcommand: str, argv: list[str], stdout_buf: bytes) -> di
                 continue
             if item.get("ok") is False:
                 fail_count += 1
+                if item.get("kind") == "challenge" and isinstance(item.get("url"), str):
+                    challenge_urls.append(sanitize_url(item["url"]))
                 if isinstance(item.get("block_reason"), str):
                     block_reasons.append(item["block_reason"])
-            else:
+            elif item.get("ok") is True and not item.get("omitted"):
                 ok_count += 1
                 if item.get("cached") is True:
                     cached_hits += 1
@@ -177,6 +186,8 @@ def extract_json_meta(subcommand: str, argv: list[str], stdout_buf: bytes) -> di
             "cached_hits": cached_hits,
             "escalated_count": escalated_count,
         }
+        if challenge_urls:
+            meta["challenge_urls"] = challenge_urls
         if block_reasons:
             meta["block_reasons"] = sorted(set(block_reasons))
         if strategies:
@@ -220,6 +231,10 @@ def extract_json_meta(subcommand: str, argv: list[str], stdout_buf: bytes) -> di
     ):
         if key in parsed and parsed[key] is not None:
             meta[key] = parsed[key]
+    if parsed.get("warning"):
+        meta["warning"] = True
+    if parsed.get("next_offset"):
+        meta["next_offset"] = parsed["next_offset"]
     if isinstance(parsed.get("results"), list):
         meta["results_count"] = len(parsed["results"])
     if isinstance(parsed.get("pages"), list):
@@ -337,7 +352,7 @@ def main() -> int:
 
     child_env = os.environ.copy()
     erg_state_dir = child_env.get("PLEB_ERG_STATE_DIR")
-    if erg_state_dir and not child_env.get("PLEB_HOME"):
+    if erg_state_dir:
         child_env["PLEB_HOME"] = erg_state_dir
 
     capture_stdout_limit = (

@@ -1,45 +1,29 @@
 #!/usr/bin/env bash
+# Isolate SREP from the personal installation, including provider keys and renderers.
 set -euo pipefail
-
-# Wave 0 pre-flight setup for a pleb Swarm Research Ergonomics Protocol (SREP) run.
-# Creates a short-path isolated state dir under /tmp/pe-<run-id>, preserves Keychain-wrapped
-# credentials.enc without inspecting secrets, installs the pleb-trace shim, and records
-# baseline pleb status.
-
+umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_ID="${1:-$(date +%y%m%d-%H%M)}"
-RUN_DIR="/tmp/pe-${RUN_ID}"
-
-PLEB_REAL="$(command -v pleb || true)"
-if [[ -z "${PLEB_REAL}" ]]; then
-    echo "error: pleb binary not found on PATH" >&2
-    exit 1
-fi
-
-mkdir -p "${RUN_DIR}/state" "${RUN_DIR}/bin" "${RUN_DIR}/traces" "${RUN_DIR}/reports" "${RUN_DIR}/captures" "${RUN_DIR}/dossiers" "${RUN_DIR}/state-snapshot"
-chmod 700 "${RUN_DIR}" "${RUN_DIR}/state"
-
-# Copy encrypted credential vault (0600, AES-256-GCM wrapped by Keychain vault-key)
-# without ever reading or printing its contents.
-if [[ -f "${HOME}/.pleb/credentials.enc" ]]; then
-    cp -p "${HOME}/.pleb/credentials.enc" "${RUN_DIR}/state/credentials.enc"
-    chmod 600 "${RUN_DIR}/state/credentials.enc"
-fi
-
-cat > "${RUN_DIR}/bin/pleb" <<EOF
-#!/usr/bin/env bash
-export PLEB_REAL="${PLEB_REAL}"
-export PLEB_TRACE_DIR="${RUN_DIR}/traces"
-export PLEB_ERG_STATE_DIR="${RUN_DIR}/state"
-exec python3 "${SCRIPT_DIR}/pleb_trace.py" "\$@"
-EOF
-chmod 755 "${RUN_DIR}/bin/pleb"
-
-# Snapshot baseline runtime status against the isolated state directory.
-PLEB_HOME="${RUN_DIR}/state" "${PLEB_REAL}" status --json > "${RUN_DIR}/baseline_status.json"
-
-echo "RUN_DIR=${RUN_DIR}"
-echo "PLEB_REAL=${PLEB_REAL}"
-echo "SHIM=${RUN_DIR}/bin/pleb"
-echo "STATE_DIR=${RUN_DIR}/state"
-echo "BASELINE=${RUN_DIR}/baseline_status.json"
+[[ "$RUN_ID" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || exit 2
+RUN_DIR="/tmp/pe-$RUN_ID"
+PLEB_REAL="${PLEB_REAL:-$(command -v pleb)}"
+[[ -x "$PLEB_REAL" && "$PLEB_REAL" == /* ]] || { echo 'Need absolute pleb path' >&2; exit 1; }
+mkdir "$RUN_DIR"
+mkdir "$RUN_DIR"/{bin,traces,reports,captures,dossiers,state-snapshot}
+STATE="/tmp/pleb-t-$$-1"
+mkdir -m 700 "$STATE"
+ln -s "$STATE" "$RUN_DIR/state"
+for name in pleb mcp-call; do
+    script=pleb_trace
+    [[ "$name" == pleb ]] || script=mcp_call
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'exec env -i PATH=%q HOME=%q PLEB_HOME=%q PLEB_REAL=%q PLEB_NO_KEYCHAIN=1 PLEB_NO_HOME_CEF=1 PLEB_TRACE_DIR=%q ' \
+            "$PATH" "$STATE" "$STATE" "$PLEB_REAL" "$RUN_DIR/traces"
+        printf 'PLEB_TRACE_WORKER="$PLEB_TRACE_WORKER" PLEB_TRACE_TASK="$PLEB_TRACE_TASK" python3 -B %q "$@"\n' "$SCRIPT_DIR/$script.py"
+    } > "$RUN_DIR/bin/$name"
+    chmod 700 "$RUN_DIR/bin/$name"
+done
+env -i PATH="$PATH" HOME="$STATE" PLEB_HOME="$STATE" PLEB_NO_KEYCHAIN=1 PLEB_NO_HOME_CEF=1 \
+    "$PLEB_REAL" status --json > "$RUN_DIR/baseline_status.json"
+printf 'RUN_DIR=%s\nPLEB_REAL=%s\nSTATE_DIR=%s\n' "$RUN_DIR" "$PLEB_REAL" "$STATE"

@@ -23,7 +23,7 @@ HELP_FLAGS = {"-h", "--help", "-V", "--version"}
 
 def is_help_call(rec: dict[str, Any]) -> bool:
     argv = rec.get("argv") or []
-    return any(tok in HELP_FLAGS for tok in argv) or rec.get("subcommand") == "help"
+    return any(tok in HELP_FLAGS for tok in argv) or rec.get("subcommand") == "help" or rec.get("tool") == "tools/list"
 
 
 def is_raw_or_file_write(rec: dict[str, Any]) -> bool:
@@ -50,7 +50,7 @@ def classify_repeat(prev: dict[str, Any], curr: dict[str, Any]) -> str:
     prev_exit = prev.get("exit_code", 0)
 
     # Retrying an active bot/CAPTCHA challenge violates the escalation contract.
-    if prev_exit == 2 and prev_br in CHALLENGE_REASONS:
+    if prev_br in CHALLENGE_REASONS or prev.get("error_kind") == "challenge":
         return "friction:challenge_retry"
 
     # Syntax error retry is always friction (already counted as syntax on prev).
@@ -63,6 +63,8 @@ def classify_repeat(prev: dict[str, Any], curr: dict[str, Any]) -> str:
             curr_argv, "--section", "--focus", "--offset"
         ):
             return "productive:outline_drilldown"
+        if has_flag(prev_argv, "--focus") and has_flag(curr_argv, "--outline", "--section"):
+            return "productive:focus_drilldown"
         if "Sections" in prev_cues and has_flag(curr_argv, "--section", "--focus", "--outline"):
             return "productive:section_drilldown"
         if ("UI-Gated" in prev_cues or "Warning" in prev_cues) and has_flag(
@@ -126,11 +128,12 @@ def load_traces(run_dir: str) -> dict[str, list[dict[str, Any]]]:
                     continue
                 try:
                     obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    obj["_line"] = line_no
-                    rows.append(obj)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Malformed trace {path}:{line_no}") from exc
+                if not isinstance(obj, dict) or not ("argv" in obj or "tool" in obj):
+                    raise ValueError(f"Missing invocation in {path}:{line_no}")
+                obj["_line"] = line_no
+                rows.append(obj)
         by_worker[worker] = rows
     return by_worker
 
@@ -178,6 +181,8 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
     cef_escalations = 0
     daemon_errors = 0
 
+    recent: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    challenges: defaultdict[str, set[str]] = defaultdict(set)
     for idx, rec in enumerate(rows):
         sub = rec.get("subcommand") or ""
         subcommand_counts[sub or "<none>"] += 1
@@ -195,7 +200,13 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
         bytes_by_task[task_id] += out_b + err_b
         calls_by_task[task_id] += 1
 
-        for cue in rec.get("cues") or []:
+        meta = rec.get("meta") or {}
+        cues = list(rec.get("cues") or [])
+        for key, cue in (("next_offset", "Next-Offset"), ("warning", "Warning"), ("ui_gates_count", "UI-Gated")):
+            if meta.get(key) and cue not in cues:
+                cues.append(cue)
+        rec = {**rec, "cues": cues}
+        for cue in cues:
             cue_counts[cue] += 1
         if rec.get("error_kind"):
             ek = str(rec["error_kind"])
@@ -205,7 +216,6 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
         if rec.get("block_reason"):
             block_reasons[str(rec["block_reason"])] += 1
 
-        meta = rec.get("meta") or {}
         cached = cache_observation(rec)
         if isinstance(cached, bool):
             json_cache_obs += 1
@@ -244,10 +254,14 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
                 }
             )
 
-        # Look back up to 3 non-help calls for same-URL repeats.
+        # A new task may legitimately revisit the same document.
         curr_urls = set(rec.get("urls") or [])
-        if curr_urls and not is_friction:
-            lookback = [r for r in rows[max(0, idx - 4) : idx] if not is_help_call(r)][-3:]
+        if curr_urls & challenges[task_id]:
+            is_friction = True
+            friction_tag = "friction:challenge_retry"
+            challenge_retries += 1
+        elif curr_urls and not is_friction:
+            lookback = recent[task_id][-3:]
             for prev in reversed(lookback):
                 if curr_urls & set(prev.get("urls") or []):
                     cls = classify_repeat(prev, rec)
@@ -261,6 +275,11 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
                         elif cls == "friction:evidence_capture_fallback":
                             evidence_fallbacks += 1
                     break
+
+        recent[task_id].append(rec)
+        if rec.get("block_reason") in CHALLENGE_REASONS or rec.get("error_kind") == "challenge":
+            challenges[task_id].update(curr_urls)
+        challenges[task_id].update(meta.get("challenge_urls", []))
 
         if is_friction:
             friction_calls += 1
@@ -278,7 +297,7 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
         # Record recovery pairs for every non-zero exit or actionable warning/UI-Gated cue.
         cues_set = set(rec.get("cues") or [])
         if exit_code != 0 or ("UI-Gated" in cues_set) or ("Warning" in cues_set):
-            next_rec = rows[idx + 1] if idx + 1 < len(rows) else None
+            next_rec = next((r for r in rows[idx + 1:] if (r.get("task_id") or "_untagged") == task_id and not is_help_call(r)), None)
             recovery_events.append(
                 {
                     "line": rec.get("_line"),
@@ -340,29 +359,26 @@ def analyze_cli_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any
 
 
 def analyze_mcp_worker(worker: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    total_calls = len(rows)
-    errors = sum(1 for r in rows if r.get("is_error"))
-    arg_errors = sum(
-        1 for r in rows if r.get("is_error") and r.get("error_kind") in ("invalid_input", "invalid_params")
-    )
-    resp_bytes = sum(int(r.get("resp_bytes", 0)) for r in rows)
-    wall_times = [int(r.get("wall_ms", 0)) for r in rows]
-    tools = Counter(str(r.get("tool") or "<unknown>") for r in rows)
-    error_kinds = Counter(str(r["error_kind"]) for r in rows if r.get("error_kind"))
-    return {
-        "worker": worker,
-        "surface": "mcp",
-        "total_calls": total_calls,
-        "non_help_calls": total_calls,
-        "syntax_errors": arg_errors,
-        "first_try_valid_rate": round(1.0 - (arg_errors / total_calls), 4) if total_calls else 1.0,
-        "error_calls": errors,
-        "resp_bytes_total": resp_bytes,
-        "wall_ms_p50": percentile(wall_times, 50),
-        "wall_ms_p95": percentile(wall_times, 95),
-        "tool_counts": dict(tools),
-        "error_kinds": dict(error_kinds),
-    }
+    # Score RPCs with the same task boundaries, recovery, repeat and size rules.
+    normalized = []
+    for rec in rows:
+        sub = rec["tool"].removeprefix("pleb_")
+        failed = bool(rec.get("is_error") or rec.get("rpc_code"))
+        normalized.append({
+            **rec, "subcommand": sub,
+            "argv": [sub, *rec.get("flags", [])],
+            "exit_code": int(failed),
+            "stdout_bytes": rec.get("resp_bytes", 0),
+            "clap_or_arg_error": failed and (
+                rec.get("rpc_code") in (-32601, -32602)
+                or rec.get("error_kind") in ("invalid_input", "invalid_params", "invalid_url")
+            ),
+        })
+    summary = analyze_cli_worker(worker, normalized)
+    summary.update(surface="mcp", resp_bytes_total=summary["stdout_bytes_total"],
+                   tool_counts=dict(Counter(r["tool"] for r in rows)),
+                   error_calls=sum(r["exit_code"] for r in normalized))
+    return summary
 
 
 def compute_overlap_urls(by_worker: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -391,20 +407,24 @@ def summarize_run(run_dir: str) -> dict[str, Any]:
     by_worker = load_traces(run_dir)
     worker_summaries: list[dict[str, Any]] = []
     for worker, rows in by_worker.items():
-        if rows and "tool" in rows[0] and "argv" not in rows[0]:
-            worker_summaries.append(analyze_mcp_worker(worker, rows))
-        else:
-            worker_summaries.append(analyze_cli_worker(worker, rows))
+        cli = [r for r in rows if "tool" not in r]
+        mcp = [r for r in rows if "tool" in r]
+        if cli:
+            worker_summaries.append(analyze_cli_worker(worker, cli))
+        if mcp:
+            worker_summaries.append(analyze_mcp_worker(worker, mcp))
 
     cli_workers = [w for w in worker_summaries if w["surface"] == "cli"]
-    total_non_help = sum(w["non_help_calls"] for w in cli_workers)
-    total_syntax = sum(w["syntax_errors"] for w in cli_workers)
-    total_friction = sum(w["friction_calls"] for w in cli_workers)
-    total_blowups = sum(w["context_blowup_count"] for w in cli_workers)
-    total_challenge_retries = sum(w["challenge_retries"] for w in cli_workers)
-    total_daemon_errors = sum(w["daemon_errors"] for w in cli_workers)
-    all_p50 = [w["wall_ms_p50"] for w in cli_workers if w["wall_ms_p50"] is not None]
-    all_p95 = [w["wall_ms_p95"] for w in cli_workers if w["wall_ms_p95"] is not None]
+    total_non_help = sum(w["non_help_calls"] for w in worker_summaries)
+    if not total_non_help:
+        raise ValueError("No scorable calls in traces")
+    total_syntax = sum(w["syntax_errors"] for w in worker_summaries)
+    total_friction = sum(w["friction_calls"] for w in worker_summaries)
+    total_blowups = sum(w["context_blowup_count"] for w in worker_summaries)
+    total_challenge_retries = sum(w["challenge_retries"] for w in worker_summaries)
+    total_daemon_errors = sum(w["daemon_errors"] for w in worker_summaries)
+    all_p50 = [w["wall_ms_p50"] for w in worker_summaries]
+    all_p95 = [w["wall_ms_p95"] for w in worker_summaries]
 
     # Mechanical subscores for D1, D2, D3 (ergo-scorer combines with D4-D7 audits).
     d1_rate = (1.0 - total_syntax / total_non_help) if total_non_help else 1.0
@@ -422,7 +442,9 @@ def summarize_run(run_dir: str) -> dict[str, Any]:
     mechanical = {
         "cli_workers": len(cli_workers),
         "mcp_workers": sum(1 for w in worker_summaries if w["surface"] == "mcp"),
-        "total_cli_non_help_calls": total_non_help,
+        "total_non_help_calls": total_non_help,
+        "total_cli_non_help_calls": sum(w["non_help_calls"] for w in cli_workers),
+        "total_mcp_non_help_calls": sum(w["non_help_calls"] for w in worker_summaries if w["surface"] == "mcp"),
         "total_syntax_errors": total_syntax,
         "first_try_valid_rate": round(d1_rate, 4),
         "d1_mechanical_score_of_15": lin_score(d1_rate, 0.97, 0.70, 15.0),
@@ -450,7 +472,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         "# SREP Mechanical Telemetry Summary",
         "",
         f"- **Run dir**: `{summary['run_dir']}`",
-        f"- **CLI non-help calls**: `{m['total_cli_non_help_calls']}` across `{m['cli_workers']}` CLI workers (`{m['mcp_workers']}` MCP workers)",
+        f"- **Non-help calls**: {m['total_non_help_calls']} ({m['total_cli_non_help_calls']} CLI, {m['total_mcp_non_help_calls']} MCP) across `{m['cli_workers']}` CLI workers (`{m['mcp_workers']}` MCP workers)",
         f"- **D1 First-Try Valid Rate**: `{m['first_try_valid_rate']:.1%}` (`{m['total_syntax_errors']}` syntax/arg errors) -> `{m['d1_mechanical_score_of_15']}/15`",
         f"- **D2 Friction Ratio**: `{m['friction_ratio']:.1%}` (`{m['total_friction_calls']}` friction calls) -> `{m['d2_mechanical_score_of_20']}/20`",
         f"- **D3 Context Blowups (>40 KiB)**: `{m['total_context_blowups']}`",
@@ -462,19 +484,12 @@ def render_markdown(summary: dict[str, Any]) -> str:
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for w in summary["workers"]:
-        if w["surface"] == "cli":
-            lines.append(
-                f"| `{w['worker']}` | cli | {w['non_help_calls']} | {w['help_calls']} | "
-                f"{w['syntax_errors']} | {w['friction_calls']} ({w['friction_ratio']:.0%}) | "
-                f"{w['productive_drilldowns']} | {w['context_blowup_count']} | "
-                f"{w['median_bytes_per_task']:,} | {w['wall_ms_p50']} | {w['wall_ms_p95']} |"
-            )
-        else:
-            lines.append(
-                f"| `{w['worker']}` | mcp | {w['total_calls']} | 0 | "
-                f"{w['syntax_errors']} | {w['error_calls']} err | - | - | "
-                f"{w['resp_bytes_total']:,} tot | {w['wall_ms_p50']} | {w['wall_ms_p95']} |"
-            )
+        lines.append(
+            f"| `{w['worker']}` | {w['surface']} | {w['non_help_calls']} | {w['help_calls']} | "
+            f"{w['syntax_errors']} | {w['friction_calls']} ({w['friction_ratio']:.0%}) | "
+            f"{w['productive_drilldowns']} | {w['context_blowup_count']} | "
+            f"{w['median_bytes_per_task']:,} | {w['wall_ms_p50']} | {w['wall_ms_p95']} |"
+        )
 
     if summary["overlap_urls"]:
         lines.extend(["", "## Cross-Worker Overlap URLs", ""])

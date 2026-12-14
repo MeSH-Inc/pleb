@@ -42,11 +42,10 @@ flowchart LR
 ### 3.1 Wave 0 — Isolated Harness Setup (`coordinator`)
 
 Run `bash bench/ergonomics/setup_run.sh [run-id]`, which:
-1. Allocates `/tmp/pe-<run-id>/{state,bin,traces,reports,captures,dossiers}` (`0o700` on `state`, staying safely beneath macOS's 104-byte Unix domain socket `sun_path` limit for `daemon.sock`).
-2. Copies `~/.pleb/credentials.enc` via `cp -p` (`0o600`, never decrypted or printed) if present. Because `VAULT_AAD` (`pleb-vault-v1`) binds to the macOS Keychain `pleb`/`vault-key` item rather than the filesystem path, the isolated swarm inherits configured search providers (Brave, Exa, Serper, Tavily) without touching `~/.pleb/daemon.sock`, `~/.pleb/page-cache/`, or `~/.pleb/evidence/`.
-3. Leaves `PLEB_NO_HOME_CEF` unset so local `~/.pleb/cef/pleb-renderer` (`v6-meta`) resolves normally.
-4. Installs `/tmp/pe-<run-id>/bin/pleb` invoking `bench/ergonomics/pleb_trace.py` with baked `PLEB_REAL`, `PLEB_TRACE_DIR`, and `PLEB_ERG_STATE_DIR` (exported as `PLEB_HOME` in the child environment so `argv` passes unmodified).
-5. Snapshots `PLEB_HOME=/tmp/pe-<run-id>/state pleb status --json > /tmp/pe-<run-id>/baseline_status.json`.
+1. Creates a fresh private `/tmp/pe-<run-id>` directory. Its `state` link points at a new mode-0700 `/tmp/pleb-t-<pid>-<seq>` directory. Record the printed state path for teardown.
+2. Pins the absolute binary from `PLEB_REAL` or PATH and sets a clean environment with an isolated HOME, `PLEB_NO_HOME_CEF=1` and `PLEB_NO_KEYCHAIN=1`. Public runs use keyless search. No personal storage or provider credentials are copied.
+3. Installs `bin/pleb` for CLI and `bin/mcp-call tools/list` or `bin/mcp-call pleb_fetch '{"url":"https://example.com/"}'` for MCP. Set `PLEB_TRACE_WORKER` and `PLEB_TRACE_TASK` for every invocation. The client negotiates a new stdio session per call. It records visible response bytes including structured errors and counts discovery as help. Use only public, nonsensitive tasks.
+4. Saves baseline status. Score CLI and MCP together and report both denominators. Repeated calls are compared within the same task and surface. Task credits, grounding, and the remaining dimensions still require independent audit.
 
 ### 3.2 Wave 1 — Parallel Field Research Matrix (8 Archetypes)
 
@@ -86,7 +85,7 @@ Before launching Wave 2, `coordinator` snapshots `/tmp/pe-<run-id>/state/{daemon
 | **D2** | **Efficiency & Friction Ratio** | **20** | `friction_calls / total_calls`, distinguishing productive drilldowns (`--outline`→`--section`, `UI-Gated`→`--reveal`, `Next-Offset`→`--offset`, `manifest`→`--stage-resources`) from friction retries (syntax fixes, blind URL re-fetches, `evidence capture` refusal workarounds, exit-4 reruns) | `<= 5%` / `20%` / `>= 45%` |
 | **D3** | **Context Economy & Signal** | **15** | Median `(stdout_bytes + stderr_bytes)` per verified task + **Context Blowups** (single non-`--raw` call `> 40 KiB` uncontrolled stdout) + audited boilerplate leakage | `0` blowups, `<= 24 KiB`/task / `2` blowups / `>= 5` blowups |
 | **D4** | **Acquisition & Extraction Fidelity** | **15** | `clean_usable_rate` across reachable non-walled public sources (prose, tables, code, math, PDF, CSV/JSON, feeds, YouTube) without silent drops or false `incomplete_shell`/`soft_404` | `>= 95%` / `75%` / `<= 50%` |
-| **D5** | **Failure Clarity & 1-Step Recovery** | **15** | `one_step_recovery_rate` on every non-zero exit (`1`/`2`/`3`/`5`) or warning/cue (`UI-Gated:`, `Sections:`, `incomplete_shell`, `image_only_document`, `evidence` refusal), with zero wasted retries on `exit 2` challenges | `>= 95%` / `75%` / `<= 50%` |
+| **D5** | **Failure Clarity & 1-Step Recovery** | **15** | `one_step_recovery_rate` on every non-zero exit or RPC error or warning/cue (`UI-Gated:`, `Sections:`, `incomplete_shell`, `image_only_document`, `evidence` refusal), with zero wasted retries on `exit 2` challenges | `>= 95%` / `75%` / `<= 50%` |
 | **D6** | **Swarm Concurrency & Shared State** | **10** | Zero daemon/lock errors across parallel workers, follow-up & overlap `page-cache` hit rate, graceful search cooldown failover, CEF `p95/p50` latency stability, evidence lock health | `0` errors, `>= 80%` follow-up cache hit / minor queuing / daemon or lock failures |
 | **D7** | **Discoverability & Surface Parity** | **10** | **Discoverability Gap** (`SEI(Skill-Guided) - SEI(Zero-Skill)`) on matched tasks + CLI vs. `pleb mcp` contract parity friction | `Gap <= 8 pts` & symmetric parity / `Gap 15 pts` / `Gap >= 25 pts` |
 
@@ -116,5 +115,5 @@ Every improvement card must verify: `ratchet == 1.000`, `untyped_error_matches =
 
 ## 6. Teardown and Closed-Loop Re-Score
 
-1. After `state-snapshot/` is captured and `pleb daemon stop` exits cleanly, verify `pgrep -f "/tmp/pe-<run-id>"` is empty and remove `/tmp/pe-<run-id>/state/` (erasing the temporary copy of `credentials.enc` while retaining `traces/`, `reports/`, `captures/`, `scorecard.json`, and `improvement-plan.md`).
+1. After `state-snapshot/` is captured and `pleb daemon stop` exits cleanly, verify `pgrep -f "/tmp/pe-<run-id>"` is empty and remove the recorded temporary state directory and its link (retaining `traces/`, `reports/`, `captures/`, `scorecard.json`, and `improvement-plan.md`).
 2. After Wave 3 fixes land on `main` and the host binary is synced (`cargo install --path . --features cronet --locked`), re-run the same dossier + 4 holdout tasks in `/tmp/pe-<run2>` and compare `scorecard.json` across `D1..D7`.

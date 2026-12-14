@@ -17,6 +17,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import mcp_call
 import pleb_trace  # noqa: E402
 import score_traces  # noqa: E402
 
@@ -34,7 +35,7 @@ if argv == ["fetch", "--json", "https://example.com/ok"]:
     sys.exit(0)
 if argv == ["fetch", "--bad-flag", "https://example.com/ok"]:
     sys.stderr.write("error: unexpected argument '--bad-flag' found\\n\\nUsage: pleb fetch [URL]...\\n")
-    sys.exit(2)
+    sys.exit(6)
 if argv == ["fetch", "-", "--jsonl"]:
     data = sys.stdin.read().splitlines()
     for u in data:
@@ -229,7 +230,7 @@ class TestErgonomicsHarness(unittest.TestCase):
         self.assertEqual(r2.returncode, 0)
 
         r3 = self.run_shim(["fetch", "--bad-flag", "https://example.com/ok"])
-        self.assertEqual(r3.returncode, 2)
+        self.assertEqual(r3.returncode, 6)
 
         r4 = self.run_shim(
             ["fetch", "-", "--jsonl"],
@@ -266,6 +267,45 @@ class TestErgonomicsHarness(unittest.TestCase):
             pleb_trace.sanitize_url("https://user:pass@example.com/path?x=1"),
             "https://example.com/path?x=1",
         )
+
+    def test_current_and_legacy_usage_and_policy_refusals(self):
+        for rc in (2, 6):
+            self.assertTrue(pleb_trace.parse_stderr_diagnostics("error: unexpected argument", rc)[0])
+        for diagnostic in ("--offset cannot be combined with --focus", "invalid URL: bad"):
+            self.assertTrue(pleb_trace.parse_stderr_diagnostics(diagnostic, 6)[0])
+        for kind in ("invalid_citation", "invalid_input"):
+            msg = json.dumps(dict(kind=kind, error="capture refused (set_cookie)"))
+            self.assertFalse(pleb_trace.parse_stderr_diagnostics(msg, 6)[0])
+
+    def test_mixed_surfaces_and_task_boundaries(self):
+        url = "https://example.com/doc"
+        def rpc(args, data, size=30):
+            return mcp_call.record("pleb_fetch", {"url": url, **args}, data, size, 2)
+        ok = {"result": {"structuredContent": {"cached": True}}}
+        rows = [dict(argv=["fetch", url], urls=[url], task_id="A1"),
+                rpc({"outline": True}, ok),
+                rpc({"sections": ["X"]}, ok, 50000),
+                rpc({}, {"error": {"code": -32602}}),
+                {**rpc({}, {"result": {"isError": True, "structuredContent": {
+                    "kind": "challenge", "block_reason": "bot_challenge"}}}), "task_id": "B"},
+                {**rpc({}, ok), "task_id": "B"},
+                {**rpc({}, ok), "task_id": "C"}]
+        with open(os.path.join(self.trace_dir, "one.jsonl"), "w") as stream:
+            for row in rows:
+                print(json.dumps(row), file=stream)
+        summary = score_traces.summarize_run(self.root)
+        agg = summary["mechanical_aggregate"]
+        self.assertEqual(agg["total_non_help_calls"], 7)
+        self.assertEqual(agg["total_syntax_errors"], 1)
+        self.assertEqual(agg["total_challenge_retries"], 1)
+        self.assertEqual(agg["total_context_blowups"], 1)
+        self.assertEqual(agg["total_friction_calls"], 2)
+        self.assertEqual(summary["workers"][1]["productive_drilldowns"], 1)
+        self.assertAlmostEqual(agg["first_try_valid_rate"], 6/7, places=4)
+
+    def test_empty_run_does_not_score_full_marks(self):
+        with self.assertRaises(ValueError):
+            score_traces.summarize_run(self.root)
 
     def test_score_traces_distinguishes_drilldown_vs_friction(self) -> None:
         w1 = [
