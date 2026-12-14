@@ -83,7 +83,7 @@ Compared against `main` on the dev split. All conditions must hold.
 7. **Other rows hold**: published metric ΔF1 ≥ 0, default-scope guard ΔF1 ≥ −0.002.
 8. **Line ceiling** from `docs/02` §2.3: Δ logical code lines ≤ min(120, 60 × newly solved fixtures).
 
-Commits aimed at a structure metric (tables, formulas, code) use the 545 subset instead: the targeted metric must rise on the 103-page dev subset, no other structure guard may fall by more than 0.01 there, and conditions 1, 2, 4, 5, 6 and 8 still apply on the full dev split. The dev subset is small (code-bearing pages number in the low dozens), so structure gains are provisional until the barrier.
+Commits aimed at a structure metric (tables, formulas, code) use the 545 subset instead: the targeted metric must rise on the 103-page dev subset, no other structure guard may fall by more than 0.01 there, and conditions 1, 2, 4, 5, 6 and 8 still apply on the full dev split. The dev subset is small (code-bearing pages number in the low dozens), so structure gains are provisional until the barrier. For these commits condition 6 is counted on the published row, not the climb row, and every page losing more than 0.10 F1 on either row is still opened. The climb row re-renders Markdown through a renderer that does not know math or other raw structure, so a commit that makes structure more faithful can lose points there with no content removed; H1 did (`docs/35` §A15).
 
 Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 ≥ −0.001 on dev and condition 5.
 
@@ -108,7 +108,7 @@ Sizes come from the first measurement at `a0a1672` (`docs/35` §A13), on the ful
 
 | # | Hill | Evidence at baseline | Seam | First target |
 | :-- | :--- | :--- | :--- | :--- |
-| H1 | **TeX escaped inside math delimiters** | `formula_edit` 0.186 against 0.29–0.31 for other heuristics; 66 of 98 TeX-bearing subset pages affected | `src/extract/` Markdown writer | `formula_edit` ≥ 0.31 with no other guard moving |
+| H1 | **TeX escaped inside math delimiters** | `formula_edit` 0.186 against 0.29–0.31 for other heuristics; 66 of 98 TeX-bearing subset pages affected | `src/extract/` Markdown writer | `formula_edit` ≥ 0.31 with no other guard moving. Landed 2026-12-14: dev `formula_edit` 0.174 → 0.264 |
 | H2 | **Article root: recover split bodies, then trim further** | The A12 descent gained +0.019 and holds on holdout, but 60 of 1,497 dev pages lose more than 0.10 recall (14 lose more than 0.50) where the body spans sibling containers. Before it, 25.3% of pages were over-inclusion with median output 1.16× annotated length | `src/extract/dom.rs` `narrow_article_root` and pruning | First: dev recall back to ≥ 0.835 and the tail guard back to ≤ 134, with no F1 loss. Then: climb metric +0.02 |
 | H3 | **Layout tables and table-adjacent chrome** | Table-tagged pages (47% of the set) score 0.571 against 0.726 without | table classification, data versus layout | Table slice +0.03 on dev |
 | H4 | **Misses** | 252 pages (3.2%) below 0.2 on both precision and recall; 7 empty outputs | root selection fallbacks | Halve the dev miss count |
@@ -149,5 +149,5 @@ Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout
 
 1. The 103-page dev subset is thin for structure metrics. If H1 or H6 gains prove too noisy to gate on, move the 545 subset to a 40/60 split before the first structure wave lands, not after.
 2. The published 545 leaderboard uses an LLM to split formulas. A one-off LLM-scored run would make `formula_edit` and `overall` comparable to the published rows; it costs API credit and sends benchmark pages to a provider, so it needs an explicit decision.
-3. The renormalised row depends on Python-Markdown. If a pattern is found where renormalisation itself drops content, fix the harness and re-baseline in one commit, separate from any `src/` change.
+3. The renormalised row depends on Python-Markdown, which is not math-aware: it strips the backslashes from `\(…\)` and `\[…\]` and reads `_` inside `$…$` as emphasis. Raw TeX therefore costs the climb row about 0.0004 on dev. Holding math spans out of the round trip was tried and dropped: without knowing which pages ship a typesetter it holds price pairs too and moved the dev baseline by 0.0044. A correct fix needs the harness to detect the typesetter itself, and must land with a re-baseline in one commit, separate from any `src/` change.
 4. The per-page bootstrap in condition 3 treats pages as independent. Resampling by host widens the dev interval by about 9% (`docs/37` §3.2), which is not worth a rule. Re-check before gating on any slice under about 200 pages.

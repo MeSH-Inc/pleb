@@ -376,6 +376,23 @@ Dev gate (`docs/36` §5), 1,497 dev pages, against the `1a3d497` extractor; cali
 - **Known losses that remain.** `9f41cc03` (F1 −0.070): rows of linked match results beside a short summary are removed. `75e98f94`, `8fb9c17a`, `3670b9fd` and `99e43e2c` lose 0.03–0.05 and were not opened.
 - Not measured for this commit: holdout, the 545 subset and Scrapinghub. They are scored at the wave barrier.
 
+### A15. H1: raw TeX on pages that ship a typesetter (2026-12-14)
+
+First commit taken through the `docs/36` loop. Pattern: a static fetch of a page that loads MathJax or KaTeX carries TeX source in text nodes between `$…$`, `$$…$$`, `\(…\)` and `\[…\]`, and the Markdown writer escaped it as prose (`\frac` → `\\frac`, `x_i` → `x\_i`). It appears on 19 dev-subset pages across 8 domains. Fix: when a `<script>` names MathJax or KaTeX, copy those spans verbatim and escape only the prose around them; a single `$` needs non-space on both inner sides and no digit after the closer, so prices stay prose. Fixtures `frontier_tex_typesetter_raw_math.html` and the inverse guard `frontier_tex_no_typesetter_literal_dollars.html`, both now `ratchet`. Net 59 logical lines.
+
+Dev split only, against the `1a3d497` extractor, the same base A14 used. The two changes were measured separately and touch different stages (A14 selects blocks, this one escapes text), so neither table includes the other:
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| `formula_edit` (103-page dev subset, `--scope article`) | 0.1742 | 0.2640 |
+| `text_edit` / `code_edit` / `table_edit` / `table_TEDS` | 0.7401 / 0.6324 / 0.2592 / 0.4937 | 0.7443 / 0.6324 / 0.2592 / 0.4937 |
+| Published row F1 (1,497 dev pages) | 0.6688 | 0.6702, Δ +0.0014 [+0.0005, +0.0026]; 9 pages gain > 0.10, 0 lose |
+| Default-scope row F1 | 0.6349 | 0.6364 |
+| Climb row F1 | 0.7192 | 0.7187, Δ −0.0004 [−0.0009, −0.0001]; 0 pages gain > 0.10, 2 lose |
+| Climb row recall / tail guard | 0.8235 / 152 | 0.8229 / 152 |
+
+The climb-row dip is the harness, not the extractor. Both losing pages were opened: nothing was removed, and the only difference is `\\(\\PageIndex{1}\\)` becoming `\(\PageIndex{1}\)`, which Python-Markdown then strips to `(\PageIndex{1})`. As first written, `docs/36` §5 condition 6 would have rejected the commit on that row; the owner approved counting condition 6 on the published row for structure commits, and `docs/36` §5 and §10 now say so. Holdout was not scored; the full 545-subset `formula_edit` and the holdout rows are due at the first wave barrier.
+
 ---
 
 ## Part B — The Field on 2026-12-13
