@@ -60,15 +60,39 @@ pub fn clean_url(url: &Url) -> Url {
     cleaned
 }
 
+/// Returns `true` when `url` carries presigned/cryptographically signed or
+/// credential-bearing query parameters whose query string must be preserved verbatim.
+pub fn has_signed_url_params(url: &Url) -> bool {
+    if crate::policy::page_cache::credential_query(url) {
+        return true;
+    }
+    let (mut has_sig, mut has_sas_or_exp, mut has_signature, mut has_policy_or_key) =
+        (false, false, false, false);
+    for (key, _) in url.query_pairs() {
+        match key.to_ascii_lowercase().as_str() {
+            "x-amz-algorithm" | "x-goog-algorithm" | "awsaccesskeyid" | "googleaccessid"
+            | "key-pair-id" | "x-oss-signature" | "x-cos-signature" | "x-obs-signature" => {
+                return true
+            }
+            "sig" => has_sig = true,
+            "sr" | "st" | "expires" | "expire" => has_sas_or_exp = true,
+            "signature" => has_signature = true,
+            "policy" | "exp" => has_policy_or_key = true,
+            _ => {}
+        }
+    }
+    (has_sig && has_sas_or_exp) || (has_signature && (has_sas_or_exp || has_policy_or_key))
+}
+
 /// Unwrap a single hop of a well-known tracking/outbound redirect URL (`/l`, `/l.php`,
 /// `/url`, `/out`, `/redirect`, `/away`, `/link`) carrying a target in `uddg`, `url`,
 /// `u`, `q`, `target`, `to`, or `dest`.
 ///
-/// Never recurses, rejects non-HTTP(S) targets or targets carrying credentials, and
-/// blocks public→local/private host pivots. Callers should preserve the outer URL
-/// whenever this returns `None`.
+/// Never recurses, preserves presigned/signed outer URLs verbatim, rejects non-HTTP(S)
+/// targets or targets carrying credentials, and blocks public→local/private host pivots.
+/// Callers should preserve the outer URL whenever this returns `None`.
 pub fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
-    if !matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https") || has_signed_url_params(url) {
         return None;
     }
     let trimmed_path = url.path().strip_suffix('/').unwrap_or(url.path());
@@ -115,12 +139,13 @@ pub fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
     None
 }
 
-/// Strip known tracking parameters without re-encoding queries that contain none.
+/// Strip known tracking parameters without re-encoding queries that contain none
+/// or disturbing presigned/signed URLs.
 pub fn strip_tracking_parameters(url: &mut Url) {
     let Some(query) = url.query() else {
         return;
     };
-    if query.is_empty() {
+    if query.is_empty() || has_signed_url_params(url) {
         return;
     }
 
@@ -356,6 +381,54 @@ mod percent_tests {
         assert_eq!(
             resolve_and_clean_url(raw, &base),
             ResolvedUrl::Resolved(raw.to_string())
+        );
+    }
+
+    #[test]
+    fn signed_urls_are_never_unwrapped_or_stripped_even_with_redirect_paths_or_tracking_params() {
+        // Signed outer URLs with redirect-shaped paths must NEVER be unwrapped or stripped.
+        for signed_outer in [
+            "https://files.example/link?url=https%3A%2F%2Fdest.example%2Fa&X-Amz-Signature=demo",
+            "https://files.example/link?url=https%3A%2F%2Fdest.example%2Fa&utm_source=mail&X-Amz-Signature=demo",
+            "https://storage.example/out?url=https%3A%2F%2Fdest.example%2Fb&X-Goog-Signature=abc123",
+            "https://blob.example/redirect?target=https%3A%2F%2Fdest.example%2Fc&sig=abc&sv=2024-01-01",
+            "https://cdn.example/away?to=https%3A%2F%2Fdest.example%2Fd&Signature=abc&Expires=1800000000",
+            "https://cdn.example/l?u=https%3A%2F%2Fdest.example%2Fe&Key-Pair-Id=APKAI&Policy=eyJ9",
+        ] {
+            let mut parsed = Url::parse(signed_outer).unwrap();
+            assert!(
+                has_signed_url_params(&parsed),
+                "expected signed URL detection for {signed_outer}"
+            );
+            assert!(
+                unwrap_tracking_redirect(&parsed).is_none(),
+                "must NOT unwrap signed outer URL {signed_outer}"
+            );
+            strip_tracking_parameters(&mut parsed);
+            assert_eq!(
+                parsed.as_str(),
+                signed_outer,
+                "must NOT alter signed outer URL query"
+            );
+        }
+
+        // Unsigned outer redirect pointing to a signed destination unwraps cleanly, and
+        // `strip_tracking_parameters` leaves the signed destination query verbatim (even with `utm_*`).
+        let wrapped_signed = Url::parse(
+            "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fs3.example.com%2Fobj%3Futm_source%3Demail%26X-Amz-Algorithm%3DAWS4-HMAC-SHA256%26X-Amz-Signature%3Da%252Bb%253Dc&rut=1",
+        )
+        .unwrap();
+        assert!(!has_signed_url_params(&wrapped_signed));
+        let mut unwrapped = unwrap_tracking_redirect(&wrapped_signed)
+            .expect("unsigned outer redirect to signed destination should unwrap");
+        let expected_signed_dest =
+            "https://s3.example.com/obj?utm_source=email&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=a%2Bb%3Dc";
+        assert_eq!(unwrapped.as_str(), expected_signed_dest);
+        strip_tracking_parameters(&mut unwrapped);
+        assert_eq!(
+            unwrapped.as_str(),
+            expected_signed_dest,
+            "signed unwrapped destination query must remain verbatim"
         );
     }
 }

@@ -458,9 +458,14 @@ impl ParsedHtml {
             }
         }
         if is_discourse_generator {
-            if let Some(topic_id) = discourse_topic_id(page_url) {
+            if let Some((topic_id, post_num)) = discourse_topic_target(page_url) {
                 let mut candidate = page_url.clone();
-                candidate.set_path(&format!("/raw/{topic_id}"));
+                match post_num {
+                    Some(post) if post > 1 => {
+                        candidate.set_path(&format!("/raw/{topic_id}/{post}"));
+                    }
+                    _ => candidate.set_path(&format!("/raw/{topic_id}")),
+                }
                 candidate.set_query(None);
                 candidate.set_fragment(None);
                 if crate::policy::is_safe_alternate_url(page_url, &candidate) {
@@ -1629,8 +1634,6 @@ struct PruneAncestors {
     in_button: bool,
     in_figure: bool,
     in_form: bool,
-    list_container: Option<NodeId>,
-    in_list_item: Option<NodeId>,
 }
 
 fn collect_collapsed_panel_ids<'a>(root: NodeRef<'a>) -> HashSet<&'a str> {
@@ -2543,7 +2546,12 @@ fn is_discourse_generator_content(content: &str) -> bool {
             .is_none_or(|b| !b.is_ascii_alphabetic())
 }
 
-fn discourse_topic_id(page_url: &Url) -> Option<&str> {
+fn discourse_topic_target(page_url: &Url) -> Option<(&str, Option<u64>)> {
+    for (k, v) in page_url.query_pairs() {
+        if k.eq_ignore_ascii_case("page") && v.trim() != "1" {
+            return None;
+        }
+    }
     let path = page_url.path();
     let trimmed = path.strip_suffix('/').unwrap_or(path);
     let rest = trimmed.strip_prefix('/')?;
@@ -2552,13 +2560,20 @@ fn discourse_topic_id(page_url: &Url) -> Option<&str> {
         return None;
     }
     let is_numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parse_post_num = |s: &str| -> Option<u64> {
+        if !is_numeric(s) {
+            return None;
+        }
+        let num = s.parse::<u64>().ok()?;
+        (num >= 1).then_some(num)
+    };
     let first = parts.next()?;
     if first.is_empty() {
         return None;
     }
     let Some(second) = parts.next() else {
         // `/t/<numeric_id>`
-        return is_numeric(first).then_some(first);
+        return is_numeric(first).then_some((first, None));
     };
     if second.is_empty() {
         return None;
@@ -2566,10 +2581,10 @@ fn discourse_topic_id(page_url: &Url) -> Option<&str> {
     let Some(third) = parts.next() else {
         // `/t/<numeric_id>/<post_num>` or `/t/<slug>/<numeric_id>`
         if is_numeric(first) && is_numeric(second) {
-            return Some(first);
+            return parse_post_num(second).map(|post| (first, Some(post)));
         }
         if !is_numeric(first) && is_numeric(second) {
-            return Some(second);
+            return Some((second, None));
         }
         return None;
     };
@@ -2577,7 +2592,11 @@ fn discourse_topic_id(page_url: &Url) -> Option<&str> {
         return None;
     }
     // `/t/<slug>/<numeric_id>/<post_num>`
-    (is_numeric(second) && is_numeric(third)).then_some(second)
+    if is_numeric(second) {
+        parse_post_num(third).map(|post| (second, Some(post)))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2632,16 +2651,15 @@ impl NonControlTextStats {
 struct PreSubtreeStats {
     has_code: bool,
     has_control: bool,
+    has_protected: bool,
     non_control_text: NonControlTextStats,
 }
 
 fn is_pre_interactive_control(el: &Element) -> bool {
-    matches!(
-        el.name(),
-        "button" | "input" | "select" | "textarea" | "label"
-    ) || el
-        .attr("role")
-        .is_some_and(|r| r.eq_ignore_ascii_case("button"))
+    matches!(el.name(), "button" | "input" | "select" | "textarea")
+        || el
+            .attr("role")
+            .is_some_and(|r| r.eq_ignore_ascii_case("button"))
 }
 
 fn is_pre_toolbar_block_tag(tag: &str) -> bool {
@@ -2699,6 +2717,7 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
                 };
                 if is_candidate
                     && !stats.has_code
+                    && !stats.has_protected
                     && stats.has_control
                     && stats.non_control_text.bytes <= PRE_TOOLBAR_MAX_NON_CONTROL_BYTES
                 {
@@ -2707,6 +2726,7 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
                 if let Some((_, _, parent)) = frames.last_mut() {
                     parent.has_code |= stats.has_code;
                     parent.has_control |= stats.has_control;
+                    parent.has_protected |= stats.has_protected;
                     parent.non_control_text.merge(stats.non_control_text);
                 }
             }
@@ -2721,24 +2741,30 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
                 }
                 Node::Element(el) => {
                     let tag = el.name();
-                    if is_inert_tag(tag) || tag == "pre" {
+                    if is_inert_tag(tag) {
+                        continue;
+                    }
+                    if tag == "pre" {
+                        if let Some((_, _, cur)) = frames.last_mut() {
+                            cur.has_protected = true;
+                        }
                         continue;
                     }
                     if tag == "code" {
                         if let Some((_, _, cur)) = frames.last_mut() {
                             cur.has_code = true;
+                            cur.has_protected = true;
                         }
                         continue;
                     }
+                    let is_protected = is_codemirror_line_or_gutter(el);
                     let is_ctrl = is_pre_interactive_control(el);
                     let child_in_control = in_control || is_ctrl;
-                    let is_candidate = !in_control
-                        && !is_ctrl
-                        && is_pre_toolbar_block_tag(tag)
-                        && !has_class_token(el, "cm-line")
-                        && !has_class_token(el, "line");
+                    let is_candidate =
+                        !in_control && !is_ctrl && !is_protected && is_pre_toolbar_block_tag(tag);
                     let init = PreSubtreeStats {
                         has_control: is_ctrl,
+                        has_protected: is_protected,
                         ..PreSubtreeStats::default()
                     };
                     frames.push((node.id(), is_candidate, init));
@@ -2807,6 +2833,9 @@ fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
         el.name(),
         "pre"
             | "code"
+            | "figcaption"
+            | "label"
+            | "caption"
             | "h1"
             | "h2"
             | "h3"
@@ -2839,6 +2868,15 @@ fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
         })
 }
 
+fn is_navigable_anchor(el: &Element) -> bool {
+    if el.name() != "a" {
+        return false;
+    }
+    el.attr("href")
+        .map(str::trim)
+        .is_some_and(|href| !href.is_empty() && !href.starts_with('#') && !is_javascript_href(href))
+}
+
 fn immediate_element_sibling<'a>(
     siblings: impl Iterator<Item = NodeRef<'a>>,
 ) -> Option<NodeRef<'a>> {
@@ -2853,25 +2891,30 @@ fn immediate_element_sibling<'a>(
     None
 }
 
-fn is_external_pre_sibling_toolbar(sib: NodeRef<'_>, rescued_ids: &HashSet<NodeId>) -> bool {
+fn external_pre_sibling_toolbar_targets(
+    sib: NodeRef<'_>,
+    rescued_ids: &HashSet<NodeId>,
+) -> Vec<NodeId> {
     let Node::Element(sib_el) = sib.value() else {
-        return false;
+        return Vec::new();
     };
     if rescued_ids.contains(&sib.id())
         || is_inert_tag(sib_el.name())
         || is_disallowed_external_toolbar_element(sib_el)
+        || is_navigable_anchor(sib_el)
     {
-        return false;
+        return Vec::new();
     }
 
     let sib_is_control = is_pre_interactive_control(sib_el);
     if sib_is_control
         && collapsed_node_text(sib).is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
     {
-        return false;
+        return Vec::new();
     }
 
     let mut has_control = sib_is_control;
+    let mut controls: Vec<NodeId> = Vec::new();
     let mut non_control_text = NonControlTextStats::default();
     let mut stack: Vec<(NodeRef<'_>, bool)> = sib
         .children()
@@ -2881,14 +2924,14 @@ fn is_external_pre_sibling_toolbar(sib: NodeRef<'_>, rescued_ids: &HashSet<NodeI
 
     while let Some((node, in_control)) = stack.pop() {
         if rescued_ids.contains(&node.id()) {
-            return false;
+            return Vec::new();
         }
         match node.value() {
             Node::Text(text) => {
                 if !in_control {
                     non_control_text.merge(NonControlTextStats::from_text(text));
                     if non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
-                        return false;
+                        return Vec::new();
                     }
                 }
             }
@@ -2896,12 +2939,18 @@ fn is_external_pre_sibling_toolbar(sib: NodeRef<'_>, rescued_ids: &HashSet<NodeI
                 if is_inert_tag(el.name()) {
                     continue;
                 }
-                if is_disallowed_external_toolbar_element(el) {
-                    return false;
+                if is_disallowed_external_toolbar_element(el) || is_navigable_anchor(el) {
+                    return Vec::new();
                 }
                 let is_ctrl = is_pre_interactive_control(el);
                 if is_ctrl {
                     has_control = true;
+                    if !in_control
+                        && collapsed_node_text(node)
+                            .is_none_or(|t| t.len() <= PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
+                    {
+                        controls.push(node.id());
+                    }
                 }
                 let child_in_control = in_control || is_ctrl;
                 for child in node.children().rev() {
@@ -2912,7 +2961,14 @@ fn is_external_pre_sibling_toolbar(sib: NodeRef<'_>, rescued_ids: &HashSet<NodeI
         }
     }
 
-    has_control && non_control_text.bytes <= PRE_TOOLBAR_MAX_NON_CONTROL_BYTES
+    if !has_control || non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
+        return Vec::new();
+    }
+    if sib_is_control || non_control_text.bytes == 0 {
+        vec![sib.id()]
+    } else {
+        controls
+    }
 }
 
 /// Collect immediate element siblings of `<pre>` inside a non-root code wrapper container
@@ -2939,8 +2995,10 @@ fn collect_external_pre_sibling_toolbar_ids(
     .into_iter()
     .flatten()
     {
-        if is_external_pre_sibling_toolbar(sib, rescued_ids) && pre_toolbars.insert(sib.id()) {
-            to_detach.push(sib.id());
+        for target in external_pre_sibling_toolbar_targets(sib, rescued_ids) {
+            if pre_toolbars.insert(target) {
+                to_detach.push(target);
+            }
         }
     }
 }
@@ -3167,13 +3225,6 @@ fn classify_micro_control_anchor(el: &Element, page_url: Option<&Url>) -> Option
     None
 }
 
-fn is_attached_to_root(doc: &Html, id: NodeId, root_id: NodeId) -> bool {
-    let Some(node) = doc.tree.get(id) else {
-        return false;
-    };
-    node.id() == root_id || node.ancestors().any(|a| a.id() == root_id)
-}
-
 fn prune_dom(
     doc: &mut Html,
     mode: ExtractionScope,
@@ -3187,7 +3238,7 @@ fn prune_dom(
     let mut selectors = Vec::new();
     let mut pre_toolbars: HashSet<NodeId> = HashSet::new();
     let mut micro_buttons: Vec<(NodeId, String)> = Vec::new();
-    let mut micro_anchors: Vec<(NodeId, String, Option<NodeId>, MicroAnchorKind)> = Vec::new();
+    let mut micro_anchors: Vec<(NodeId, String, MicroAnchorKind)> = Vec::new();
     hints.comparison_cells = super::html_markdown::comparison_cells(doc);
     hints.tex_typesetter = super::html_markdown::ships_tex_typesetter(doc);
     hints.cells.extend(&hints.comparison_cells);
@@ -3479,7 +3530,14 @@ fn prune_dom(
                     continue;
                 }
                 if !ctx.in_pre && !ctx.in_table && !ctx.in_heading && !rescued_ids.contains(&id) {
-                    if tag == "button" && el.attr("href").is_none() {
+                    if tag == "button"
+                        && !ctx.in_form
+                        && el.attr("href").is_none()
+                        && el.attr("formaction").is_none()
+                        && !el
+                            .attr("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("submit"))
+                    {
                         if let Some(label) = collapsed_node_text(node)
                             .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
                         {
@@ -3490,7 +3548,7 @@ fn prune_dom(
                             if let Some(label) = collapsed_node_text(node)
                                 .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
                             {
-                                micro_anchors.push((id, label, ctx.in_list_item, kind));
+                                micro_anchors.push((id, label, kind));
                             }
                         }
                     }
@@ -3506,7 +3564,6 @@ fn prune_dom(
                         .as_element()
                         .is_some_and(|e| matches!(e.name(), "th" | "thead" | "caption"))
                 });
-            let is_list = matches!(tag, "ul" | "ol");
             let child_ctx = PruneAncestors {
                 cell,
                 in_foreign_object: ctx.in_foreign_object
@@ -3524,18 +3581,6 @@ fn prune_dom(
                 in_button: ctx.in_button || tag == "button",
                 in_figure: ctx.in_figure || tag == "figure",
                 in_form: ctx.in_form || tag == "form",
-                list_container: if is_list {
-                    Some(id)
-                } else {
-                    ctx.list_container
-                },
-                in_list_item: if is_list {
-                    None
-                } else if tag == "li" {
-                    ctx.list_container
-                } else {
-                    ctx.in_list_item
-                },
             };
             for child in node.children().rev() {
                 stack.push((child, child_ctx));
@@ -3562,13 +3607,24 @@ fn prune_dom(
     }
 
     if !micro_buttons.is_empty() || !micro_anchors.is_empty() {
+        let mut live_ids: HashSet<NodeId> = HashSet::new();
+        if let Some(root) = doc.tree.get(doc_root_id) {
+            let mut walk = vec![root];
+            while let Some(node) = walk.pop() {
+                live_ids.insert(node.id());
+                for child in node.children() {
+                    walk.push(child);
+                }
+            }
+        }
+
         let mut micro_detach: Vec<NodeId> = Vec::new();
         let mut suppressed_buttons = 0usize;
         let mut suppressed_anchors = 0usize;
 
         let mut btn_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
         for (id, label) in micro_buttons {
-            if is_attached_to_root(doc, id, doc_root_id) {
+            if live_ids.contains(&id) {
                 btn_groups.entry(label).or_default().push(id);
             }
         }
@@ -3579,31 +3635,30 @@ fn prune_dom(
             }
         }
 
-        // Exclude `<li>` lists whose links with a label point to distinct destination `#fragment` hrefs.
-        let mut list_distinct_fragments: HashMap<(NodeId, String), HashSet<String>> =
-            HashMap::new();
-        let mut live_anchors: Vec<(NodeId, String, Option<NodeId>)> = Vec::new();
-        for (id, label, list_id, kind) in micro_anchors {
-            if !is_attached_to_root(doc, id, doc_root_id) {
+        // Globally exclude any label whose anchors point to >= 2 distinct non-empty `#fragment` targets.
+        let mut label_distinct_fragments: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut live_anchors: Vec<(NodeId, String)> = Vec::new();
+        for (id, label, kind) in micro_anchors {
+            if !live_ids.contains(&id) {
                 continue;
             }
-            if let (Some(lid), MicroAnchorKind::Fragment(frag)) = (list_id, kind) {
-                list_distinct_fragments
-                    .entry((lid, label.clone()))
-                    .or_default()
-                    .insert(frag);
+            if let MicroAnchorKind::Fragment(frag) = kind {
+                if frag.len() > 1 {
+                    label_distinct_fragments
+                        .entry(label.clone())
+                        .or_default()
+                        .insert(frag);
+                }
             }
-            live_anchors.push((id, label, list_id));
+            live_anchors.push((id, label));
         }
 
         let mut anchor_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
-        for (id, label, list_id) in live_anchors {
-            let excluded_distinct_list = list_id.is_some_and(|lid| {
-                list_distinct_fragments
-                    .get(&(lid, label.clone()))
-                    .is_some_and(|frags| frags.len() >= 2)
-            });
-            if !excluded_distinct_list {
+        for (id, label) in live_anchors {
+            let excluded_distinct_fragments = label_distinct_fragments
+                .get(&label)
+                .is_some_and(|frags| frags.len() >= 2);
+            if !excluded_distinct_fragments {
                 anchor_groups.entry(label).or_default().push(id);
             }
         }
@@ -7041,10 +7096,11 @@ mod meta_refresh_tests {
         // CodeMirror `.cm-line` wrappers inside `<code>` and bare `<pre>` stay intact.
         assert!(md.contains("const cm = 1;\nreturn cm;"), "{md}");
         assert!(md.contains("bare_pre_cm_line();"), "{md}");
-        // External immediate siblings of `<pre>` inside non-root code wrappers are stripped.
+        // External immediate siblings of `<pre>` inside non-root code wrappers strip Copy buttons
+        // while preserving non-empty header caption text (e.g. filenames/language labels).
         assert!(md.contains("echo external_next_sibling"), "{md}");
         assert!(md.contains("print(\"external_prev_sibling\")"), "{md}");
-        assert!(!md.contains("python\n\n```"), "{md}");
+        assert!(md.contains("python"), "{md}");
         assert!(md.contains("echo direct_btn_sibling"), "{md}");
         assert!(!md.contains("Copy"), "{md}");
         // Inverse guards: `<section>` sibling button, > 32 B sibling prose, and CodeMirror editor stay intact.
@@ -7164,12 +7220,16 @@ mod meta_refresh_tests {
                 "https://meta.discourse.org/raw/12345",
             ),
             (
-                "https://meta.discourse.org/t/12345/7",
+                "https://meta.discourse.org/t/12345/1",
                 "https://meta.discourse.org/raw/12345",
             ),
             (
+                "https://meta.discourse.org/t/12345/7",
+                "https://meta.discourse.org/raw/12345/7",
+            ),
+            (
                 "https://meta.discourse.org/t/12345/7/",
-                "https://meta.discourse.org/raw/12345",
+                "https://meta.discourse.org/raw/12345/7",
             ),
             (
                 "https://meta.discourse.org/t/my-topic-slug/12345",
@@ -7180,12 +7240,24 @@ mod meta_refresh_tests {
                 "https://meta.discourse.org/raw/12345",
             ),
             (
-                "https://meta.discourse.org/t/my-topic-slug/12345/9",
+                "https://meta.discourse.org/t/my-topic-slug/12345/1",
                 "https://meta.discourse.org/raw/12345",
             ),
             (
-                "https://meta.discourse.org/t/my-topic-slug/12345/9/",
+                "https://meta.discourse.org/t/my-topic-slug/12345?page=1",
                 "https://meta.discourse.org/raw/12345",
+            ),
+            (
+                "https://meta.discourse.org/t/my-topic-slug/12345/9",
+                "https://meta.discourse.org/raw/12345/9",
+            ),
+            (
+                "https://meta.discourse.org/t/my-topic-slug/12345/9/",
+                "https://meta.discourse.org/raw/12345/9",
+            ),
+            (
+                "https://meta.discourse.org/t/my-topic-slug/12345/9?page=1",
+                "https://meta.discourse.org/raw/12345/9",
             ),
         ] {
             let url = Url::parse(input).unwrap();
@@ -7199,12 +7271,19 @@ mod meta_refresh_tests {
             );
         }
 
-        // Non-numeric IDs, extra segments, non-topic paths, and credentialed URLs must return None.
+        // Non-numeric IDs, extra segments, non-topic paths, paginated pages (>1), post 0, and credentialed URLs must return None.
         for bad in [
             "https://meta.discourse.org/t/not-numeric",
             "https://meta.discourse.org/t/my-slug/not-numeric",
             "https://meta.discourse.org/t/my-slug/12345/not-numeric",
+            "https://meta.discourse.org/t/my-slug/12345/0",
+            "https://meta.discourse.org/t/12345/0",
             "https://meta.discourse.org/t/my-slug/12345/7/extra",
+            "https://meta.discourse.org/t/my-slug/12345?page=2",
+            "https://meta.discourse.org/t/my-slug/12345?PAGE=3",
+            "https://meta.discourse.org/t/my-slug/12345?page=1&page=2",
+            "https://meta.discourse.org/t/my-slug/12345?page=",
+            "https://meta.discourse.org/t/my-slug/12345/9?page=2",
             "https://meta.discourse.org/c/general/4",
             "https://meta.discourse.org/raw/12345",
             "https://user:pass@meta.discourse.org/t/slug/12345",
@@ -7240,5 +7319,192 @@ mod meta_refresh_tests {
             let doc = ParsedHtml::parse(ignored_html);
             assert!(doc.markdown_advertisement(&url, false).is_none());
         }
+    }
+
+    #[test]
+    fn micro_control_live_check_scales_linearly_on_deeply_nested_dom() {
+        let depth = 600usize;
+        let buttons = 600usize;
+        let mut html = String::with_capacity(depth * 24 + buttons * 32 + 128);
+        html.push_str("<!doctype html><html><body><main>");
+        for i in 0..depth {
+            if i % 2 == 0 {
+                html.push_str("<div>");
+            } else {
+                html.push_str("<marquee>");
+            }
+        }
+        html.push_str("<p>Deeply nested target prose survives intact.</p>");
+        for _ in 0..buttons {
+            html.push_str("<button type=\"button\">Reply</button>");
+        }
+        for i in (0..depth).rev() {
+            if i % 2 == 0 {
+                html.push_str("</div>");
+            } else {
+                html.push_str("</marquee>");
+            }
+        }
+        html.push_str("</main></body></html>");
+
+        let base = Url::parse("https://deep.example.org/thread").unwrap();
+        let started = std::time::Instant::now();
+        let (md, _, _) = ParsedHtml::parse(&html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "expected linear-time micro-control pruning on deeply nested DOM, took {elapsed:?}"
+        );
+        assert!(
+            md.contains("Deeply nested target prose survives intact."),
+            "{md}"
+        );
+        assert!(!md.contains("Reply"), "{md}");
+    }
+
+    #[test]
+    fn pre_internal_toolbar_preserves_nested_cm_line_and_nested_pre() {
+        let base = Url::parse("https://docs.example.dev/editor").unwrap();
+        let html = r#"<!doctype html><html><body><main>
+            <pre><code>first()</code><div><div class="cm-line"><button>▾</button>second()</div></div></pre>
+            <pre><code>outer_code()</code><div><button>Copy</button><pre><code>nested_pre_code()</code></pre></div></pre>
+            <pre><code>with_gutter()</code><div><div class="cm-gutters"><span role="button">▾</span></div><span>gutter_sibling_kept()</span></div></pre>
+        </main></body></html>"#;
+
+        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        assert!(md.contains("first()"), "{md}");
+        assert!(
+            md.contains("second()"),
+            "nested .cm-line must survive: {md}"
+        );
+        assert!(md.contains("outer_code()"), "{md}");
+        assert!(
+            md.contains("nested_pre_code()"),
+            "nested <pre> must survive: {md}"
+        );
+        assert!(md.contains("with_gutter()"), "{md}");
+        assert!(
+            md.contains("gutter_sibling_kept()"),
+            "wrapper containing .cm-gutters must survive: {md}"
+        );
+        assert!(!md.contains("Copy"), "{md}");
+        assert!(!md.contains('▾'), "{md}");
+    }
+
+    #[test]
+    fn external_pre_sibling_toolbar_preserves_figcaption_labels_links_and_filename_headers() {
+        let base = Url::parse("https://docs.example.dev/snippets").unwrap();
+        let html = r#"<!doctype html><html><body><main>
+            <figure>
+                <figcaption>Listing 1: <a href="/src/lib.rs">src/lib.rs</a> <button type="button">Copy</button></figcaption>
+                <pre><code class="language-rust">pub fn fig_code() {}</code></pre>
+            </figure>
+            <div class="code-block">
+                <label>Configuration File</label>
+                <pre><code class="language-toml">key = "val"</code></pre>
+            </div>
+            <div class="code-block">
+                <div class="code-header"><a href="/blob/main/app.rs">app.rs</a><button type="button">CopyLinkHdr</button></div>
+                <pre><code class="language-rust">fn linked_header() {}</code></pre>
+            </div>
+            <div class="code-block">
+                <div class="code-header"><span>src/main.rs</span><button type="button">CopyFileBtn</button></div>
+                <pre><code class="language-rust">fn filename_header() {}</code></pre>
+            </div>
+            <div class="code-block">
+                <pre><code class="language-sh">echo pure_toolbar</code></pre>
+                <div class="code-toolbar"><button type="button">CopyPure</button></div>
+            </div>
+        </main></body></html>"#;
+
+        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        // `<figcaption>` with navigable link stays intact.
+        assert!(md.contains("Listing 1:"), "{md}");
+        assert!(
+            md.contains("[src/lib.rs](https://docs.example.dev/src/lib.rs)"),
+            "{md}"
+        );
+        assert!(md.contains("pub fn fig_code() {}"), "{md}");
+        // `<label>` caption stays intact.
+        assert!(md.contains("Configuration File"), "{md}");
+        // External sibling containing a navigable `<a href="...">` is excluded from toolbar detaching.
+        assert!(
+            md.contains("[app.rs](https://docs.example.dev/blob/main/app.rs)"),
+            "{md}"
+        );
+        assert!(md.contains("CopyLinkHdr"), "{md}");
+        // External sibling header with filename text + button detaches ONLY the button, keeping `src/main.rs`.
+        assert!(md.contains("src/main.rs"), "filename must survive: {md}");
+        assert!(
+            !md.contains("CopyFileBtn"),
+            "copy button inside header must be detached: {md}"
+        );
+        // Pure control toolbar with zero non-control text is detached completely.
+        assert!(md.contains("echo pure_toolbar"), "{md}");
+        assert!(!md.contains("CopyPure"), "{md}");
+    }
+
+    #[test]
+    fn repeated_micro_controls_preserve_global_distinct_fragments_and_form_buttons() {
+        let base = Url::parse("https://docs.example.org/spec").unwrap();
+        let html = r##"<!doctype html><html><body><main>
+            <h1>Specification</h1>
+            <p>Clause A (<a href="#note-1">[1]</a>, see <a href="#sec-1">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <p>Clause B (<a href="#note-2">[1]</a>, see <a href="#sec-2">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <p>Clause C (<a href="#note-3">[1]</a>, see <a href="#sec-3">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <p>Clause D (<a href="#note-4">[1]</a>, see <a href="#sec-4">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <p>Clause E (<a href="#note-5">[1]</a>, see <a href="#sec-5">here</a>, <a href="#dup">SameFrag</a>).</p>
+            <form action="/a"><input name="item" value="1"><button type="button">Apply</button></form>
+            <form action="/b"><input name="item" value="2"><button type="button">Apply</button></form>
+            <form action="/c"><input name="item" value="3"><button type="button">Apply</button></form>
+            <div>
+                <button type="submit">SaveRow</button>
+                <button type="submit">SaveRow</button>
+                <button type="submit">SaveRow</button>
+                <button formaction="/x">RunTask</button>
+                <button formaction="/y">RunTask</button>
+                <button formaction="/z">RunTask</button>
+                <button type="button">NoiseBtn</button>
+                <button type="button">NoiseBtn</button>
+                <button type="button">NoiseBtn</button>
+            </div>
+        </main></body></html>"##;
+
+        let doc = crate::extract::extract_document(
+            html,
+            &base,
+            Some("text/html"),
+            &crate::extract::ExtractOptions::default(),
+        )
+        .unwrap();
+        // Distinct `#fragment` anchors outside `<li>` are preserved globally.
+        assert_eq!(doc.content.matches("[1]").count(), 5, "{}", doc.content);
+        assert_eq!(doc.content.matches("[here]").count(), 5, "{}", doc.content);
+        // Repeated anchors pointing to the exact same `#dup` fragment are still pruned.
+        assert!(!doc.content.contains("SameFrag"), "{}", doc.content);
+        // Buttons inside `<form>`, with `type="submit"`, or with `formaction` are preserved.
+        assert!(doc.content.contains("Apply"), "{}", doc.content);
+        assert!(doc.content.contains("SaveRow"), "{}", doc.content);
+        assert!(doc.content.contains("RunTask"), "{}", doc.content);
+        // Plain repeated buttons outside forms are still pruned.
+        assert!(!doc.content.contains("NoiseBtn"), "{}", doc.content);
     }
 }

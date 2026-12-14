@@ -3157,3 +3157,37 @@ fn is_block_element(tag: &str) -> bool {
             | "ul"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{extract_document, ExtractOptions};
+    use url::Url;
+
+    #[test]
+    fn rendered_links_preserve_signed_outer_redirect_and_signed_unwrapped_destination() {
+        let base = Url::parse("https://docs.example.org/downloads").unwrap();
+        let html = concat!(
+            "<!doctype html><html><head><title>Downloads</title></head><body><main>",
+            "<h1>Downloads</h1>",
+            "<p><a href=\"https://files.example/link?url=https%3A%2F%2Fdest.example%2Fa&amp;utm_source=x&amp;X-Amz-Signature=demo\">Signed Outer</a></p>",
+            "<p><a href=\"https://duckduckgo.com/l/?uddg=https%3A%2F%2Fs3.example.com%2Fobj%3Futm_source%3Dmail%26X-Amz-Signature%3Da%252Bb%253Dc&amp;rut=1\">Signed Target</a></p>",
+            "</main></body></html>"
+        );
+        let doc = extract_document(html, &base, Some("text/html"), &ExtractOptions::default())
+            .expect("extract downloads");
+        assert!(
+            doc.content.contains(
+                "[Signed Outer](https://files.example/link?url=https%3A%2F%2Fdest.example%2Fa&utm_source=x&X-Amz-Signature=demo)"
+            ),
+            "signed outer redirect-shaped URL must remain intact:\n{}",
+            doc.content
+        );
+        assert!(
+            doc.content.contains(
+                "[Signed Target](https://s3.example.com/obj?utm_source=mail&X-Amz-Signature=a%2Bb%3Dc)"
+            ),
+            "signed unwrapped destination URL must keep exact query including utm_source:\n{}",
+            doc.content
+        );
+    }
+}
