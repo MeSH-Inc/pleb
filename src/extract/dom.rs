@@ -2760,6 +2760,191 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
     }
 }
 
+fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
+    matches!(
+        el.name(),
+        "html"
+            | "body"
+            | "main"
+            | "article"
+            | "section"
+            | "form"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "blockquote"
+            | "dialog"
+    ) || el.attr("role").is_some_and(|r| {
+        matches!(
+            r.to_ascii_lowercase().as_str(),
+            "main" | "navigation" | "banner" | "contentinfo" | "complementary" | "region"
+        )
+    })
+}
+
+fn is_codemirror_line_or_gutter(el: &Element) -> bool {
+    has_class_token(el, "cm-line")
+        || has_class_token(el, "line")
+        || has_class_token(el, "cm-gutters")
+        || has_class_token(el, "cm-gutter")
+        || has_class_token(el, "cm-foldGutter")
+        || has_class_token(el, "cm-activeLineGutter")
+}
+
+fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
+    matches!(
+        el.name(),
+        "pre"
+            | "code"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "main"
+            | "article"
+            | "section"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "table"
+            | "form"
+    ) || is_codemirror_line_or_gutter(el)
+        || el.attr("role").is_some_and(|r| {
+            matches!(
+                r.to_ascii_lowercase().as_str(),
+                "tablist"
+                    | "tab"
+                    | "tabpanel"
+                    | "main"
+                    | "navigation"
+                    | "banner"
+                    | "contentinfo"
+                    | "complementary"
+                    | "region"
+            )
+        })
+}
+
+fn immediate_element_sibling<'a>(
+    siblings: impl Iterator<Item = NodeRef<'a>>,
+) -> Option<NodeRef<'a>> {
+    for sib in siblings {
+        match sib.value() {
+            Node::Element(_) => return Some(sib),
+            Node::Text(t) if t.trim().is_empty() => continue,
+            Node::Comment(_) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_external_pre_sibling_toolbar(sib: NodeRef<'_>, rescued_ids: &HashSet<NodeId>) -> bool {
+    let Node::Element(sib_el) = sib.value() else {
+        return false;
+    };
+    if rescued_ids.contains(&sib.id())
+        || is_inert_tag(sib_el.name())
+        || is_disallowed_external_toolbar_element(sib_el)
+    {
+        return false;
+    }
+
+    let sib_is_control = is_pre_interactive_control(sib_el);
+    if sib_is_control
+        && collapsed_node_text(sib).is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
+    {
+        return false;
+    }
+
+    let mut has_control = sib_is_control;
+    let mut non_control_text = NonControlTextStats::default();
+    let mut stack: Vec<(NodeRef<'_>, bool)> = sib
+        .children()
+        .rev()
+        .map(|child| (child, sib_is_control))
+        .collect();
+
+    while let Some((node, in_control)) = stack.pop() {
+        if rescued_ids.contains(&node.id()) {
+            return false;
+        }
+        match node.value() {
+            Node::Text(text) => {
+                if !in_control {
+                    non_control_text.merge(NonControlTextStats::from_text(text));
+                    if non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
+                        return false;
+                    }
+                }
+            }
+            Node::Element(el) => {
+                if is_inert_tag(el.name()) {
+                    continue;
+                }
+                if is_disallowed_external_toolbar_element(el) {
+                    return false;
+                }
+                let is_ctrl = is_pre_interactive_control(el);
+                if is_ctrl {
+                    has_control = true;
+                }
+                let child_in_control = in_control || is_ctrl;
+                for child in node.children().rev() {
+                    stack.push((child, child_in_control));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    has_control && non_control_text.bytes <= PRE_TOOLBAR_MAX_NON_CONTROL_BYTES
+}
+
+/// Collect immediate element siblings of `<pre>` inside a non-root code wrapper container
+/// (such as Prism/Docusaurus/VitePress `<div class="code-block"><pre>...</pre><div class="code-toolbar">...</div></div>`).
+fn collect_external_pre_sibling_toolbar_ids(
+    pre: NodeRef<'_>,
+    rescued_ids: &HashSet<NodeId>,
+    pre_toolbars: &mut HashSet<NodeId>,
+    to_detach: &mut Vec<NodeId>,
+) {
+    let Some(parent) = pre.parent() else {
+        return;
+    };
+    let Some(parent_el) = parent.value().as_element() else {
+        return;
+    };
+    if is_excluded_code_wrapper_parent(parent_el) {
+        return;
+    }
+    for sib in [
+        immediate_element_sibling(pre.prev_siblings()),
+        immediate_element_sibling(pre.next_siblings()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_external_pre_sibling_toolbar(sib, rescued_ids) && pre_toolbars.insert(sib.id()) {
+            to_detach.push(sib.id());
+        }
+    }
+}
+
 enum MicroAnchorKind {
     Placeholder,
     Fragment(String),
@@ -3085,9 +3270,9 @@ fn prune_dom(
 
             // Always strip inert elements and pre/heading noise controls.
             if is_inert_tag(tag)
+                || pre_toolbars.contains(&id)
                 || (ctx.in_pre
-                    && (pre_toolbars.contains(&id)
-                        || tag == "button"
+                    && (tag == "button"
                         || el.attr("role") == Some("button")
                         || has_class_token(el, "line-numbers-rows")))
                 || (ctx.in_heading && tag == "button")
@@ -3097,6 +3282,14 @@ fn prune_dom(
             }
             if tag == "pre" && !ctx.in_pre {
                 collect_pre_sibling_toolbar_ids(node, &mut pre_toolbars);
+                if clean_or_article {
+                    collect_external_pre_sibling_toolbar_ids(
+                        node,
+                        rescued_ids,
+                        &mut pre_toolbars,
+                        &mut to_detach,
+                    );
+                }
             }
 
             if clean_or_article {
@@ -6797,6 +6990,30 @@ mod meta_refresh_tests {
             </pre>
             <pre><code class="language-js"><div class="cm-line"><span role="button">▾</span><span>const cm = 1;</span></div><div class="cm-line"><span>return cm;</span></div></code></pre>
             <pre><div class="cm-line"><button>▾</button><span>bare_pre_cm_line();</span></div></pre>
+            <div class="code-block">
+                <pre><code class="language-bash">echo external_next_sibling</code></pre>
+                <div class="code-toolbar"><button type="button">Copy</button></div>
+            </div>
+            <div class="code-block">
+                <div class="code-header"><span>python</span><button type="button">Copy</button></div>
+                <pre><code class="language-python">print("external_prev_sibling")</code></pre>
+            </div>
+            <div class="code-block">
+                <pre><code class="language-sh">echo direct_btn_sibling</code></pre>
+                <button type="button">Copy</button>
+            </div>
+            <section>
+                <pre><code class="language-txt">section_code</code></pre>
+                <button type="button">SubmitForm</button>
+            </section>
+            <div class="code-block">
+                <pre><code class="language-txt">prose_sibling_code</code></pre>
+                <div class="prose-note">This sibling explanation exceeds thirty-two bytes of prose.<button type="button">ActionBtn</button></div>
+            </div>
+            <div class="cm-editor">
+                <div class="cm-gutters"><div class="cm-gutter cm-foldGutter"><span role="button">▾</span></div></div>
+                <pre><code class="language-rs"><div class="cm-line"><span>let kept_cm = 2;</span></div></code></pre>
+            </div>
         </main></body></html>"#;
 
         let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
@@ -6824,7 +7041,23 @@ mod meta_refresh_tests {
         // CodeMirror `.cm-line` wrappers inside `<code>` and bare `<pre>` stay intact.
         assert!(md.contains("const cm = 1;\nreturn cm;"), "{md}");
         assert!(md.contains("bare_pre_cm_line();"), "{md}");
+        // External immediate siblings of `<pre>` inside non-root code wrappers are stripped.
+        assert!(md.contains("echo external_next_sibling"), "{md}");
+        assert!(md.contains("print(\"external_prev_sibling\")"), "{md}");
+        assert!(!md.contains("python\n\n```"), "{md}");
+        assert!(md.contains("echo direct_btn_sibling"), "{md}");
         assert!(!md.contains("Copy"), "{md}");
+        // Inverse guards: `<section>` sibling button, > 32 B sibling prose, and CodeMirror editor stay intact.
+        assert!(
+            md.contains("section_code") && md.contains("SubmitForm"),
+            "{md}"
+        );
+        assert!(
+            md.contains("prose_sibling_code")
+                && md.contains("This sibling explanation exceeds thirty-two bytes of prose."),
+            "{md}"
+        );
+        assert!(md.contains("let kept_cm = 2;"), "{md}");
     }
 
     #[test]

@@ -2368,6 +2368,15 @@ fn bounded_single_match_region(
     }
 }
 
+/// Format the canonical 0-match absence message for `--find`, aligned with `certified_absent`.
+pub fn format_find_absence_message(query: &str, scope: &str, certified_absent: bool) -> String {
+    if certified_absent {
+        format!("No matches for \"{query}\" (certified absent across complete {scope} document).")
+    } else {
+        format!("No matches for \"{query}\" (document incomplete; absence not certified).")
+    }
+}
+
 /// Whole-document case-insensitive exact phrase search (`--find`).
 pub(super) fn apply_find(
     content: &str,
@@ -2432,14 +2441,7 @@ pub(super) fn apply_find(
 
     if total_matches == 0 {
         let certified_absent = complete;
-        let msg = if certified_absent {
-            format!(
-                "No matches for \"{phrase}\" (certified absent across complete {} document).",
-                scope.as_str()
-            )
-        } else {
-            format!("No matches for \"{phrase}\" (document incomplete; absence not certified).")
-        };
+        let msg = format_find_absence_message(phrase, scope.as_str(), certified_absent);
         let (out_content, out_truncated) = if max_bytes.is_some_and(|m| m < msg.len()) {
             let cut = floor_char_boundary(&msg, budget);
             (msg[..cut].to_string(), true)

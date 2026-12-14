@@ -23,7 +23,8 @@ pub use axtree::format_axtree_from_cdp_json;
 pub use charset::{decode_text_bytes, decode_text_bytes_cow};
 pub use dom::ParsedHtml;
 pub use focus::{
-    extract_outline, format_sections_cue, OutlineResult, PreSliceSections, SECTIONS_CUE_MIN_BYTES,
+    extract_outline, format_find_absence_message, format_sections_cue, OutlineResult,
+    PreSliceSections, SECTIONS_CUE_MIN_BYTES,
 };
 pub use markdown::truncate_markdown;
 pub use resources::{
@@ -382,6 +383,10 @@ impl FindResult {
 pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
     pub find_result: Option<FindResult>,
+    /// Trimmed `--find` query retained for deterministic absence-message regeneration
+    /// when acquisition provenance updates `certified_absent` after extraction.
+    #[doc(hidden)]
+    pub find_query: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_date: Option<String>,
@@ -416,6 +421,30 @@ pub fn format_provenance_line(
 }
 
 impl ExtractedDocument {
+    /// Attach acquisition provenance to `find_result` and keep 0-match absence
+    /// message text aligned with `certified_absent` (e.g. on `IncompleteShell` or
+    /// truncated upstream acquisitions).
+    pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
+        if let Some(ref mut find_result) = self.find_result {
+            find_result.finalize_provenance(digest, source_complete);
+            if find_result.total_matches == 0 {
+                if let Some(query) = self.find_query.as_deref() {
+                    let msg = focus::format_find_absence_message(
+                        query,
+                        &find_result.checked_scope,
+                        find_result.certified_absent,
+                    );
+                    self.content = if self.truncated && self.content.len() < msg.len() {
+                        let cut = floor_char_boundary(&msg, self.content.len());
+                        msg[..cut].to_string()
+                    } else {
+                        msg
+                    };
+                }
+            }
+        }
+    }
+
     pub(crate) fn filter_resources(&mut self, kinds: &[ResourceKind]) {
         if !kinds.is_empty() {
             self.resources
@@ -1397,6 +1426,7 @@ fn finalize_document(
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
         doc.pre_slice_sections = None;
+        doc.find_query = Some(query.trim().to_string());
         doc.find_result = Some(outcome.result);
         return;
     }
@@ -3050,4 +3080,29 @@ fn find_works_uniformly_across_html_feed_data_and_plain_text() {
     let json_fr = json_doc.find_result.as_ref().unwrap();
     assert_eq!(json_fr.total_matches, 0);
     assert!(json_fr.complete && json_fr.certified_absent);
+
+    // Finalizing provenance with `source_complete = false` (e.g. IncompleteShell) must
+    // flip `complete`/`certified_absent` to false AND rewrite the 0-match content message.
+    let mut incomplete_doc = extract_document(
+        "<html><body><div id=\"root\">Loading...</div></body></html>",
+        &html_url,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("clear_poison".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(incomplete_doc.content.contains("certified absent"));
+    let digest = "a".repeat(64);
+    incomplete_doc.finalize_find_provenance(digest.clone(), false);
+    let finalized = incomplete_doc.find_result.as_ref().unwrap();
+    assert_eq!(finalized.digest.as_deref(), Some(digest.as_str()));
+    assert!(!finalized.complete);
+    assert!(!finalized.certified_absent);
+    assert_eq!(
+        incomplete_doc.content,
+        "No matches for \"clear_poison\" (document incomplete; absence not certified)."
+    );
+    assert!(!incomplete_doc.content.contains("certified absent"));
 }
