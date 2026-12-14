@@ -1657,6 +1657,9 @@ pub(super) fn is_table_cell(el: &Element) -> bool {
 #[derive(Default)]
 pub(super) struct RenderHints {
     pub(super) math_only_nodes: HashSet<NodeId>,
+    /// The document loads MathJax or KaTeX, so raw TeX between math delimiters
+    /// in text nodes is source the page would typeset, not prose.
+    pub(super) tex_typesetter: bool,
     cells: HashSet<NodeId>,
     empty_cells: HashSet<NodeId>,
     comparison_cells: HashSet<NodeId>,
@@ -2368,6 +2371,7 @@ fn prune_dom(
     let mut orphan_candidates = HashSet::new();
     let mut selectors = Vec::new();
     hints.comparison_cells = super::html_markdown::comparison_cells(doc);
+    hints.tex_typesetter = super::html_markdown::ships_tex_typesetter(doc);
     hints.cells.extend(&hints.comparison_cells);
     let mut landmarks = HashMap::new();
     let mut tabs = Vec::new();

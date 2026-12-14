@@ -1,0 +1,20 @@
+<!-- pleb-fixture: {"tier":"frontier","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","url":"https://docs.example.org/templates/variables","expected_title":"Template Variables","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["$user\\_name and $home\\_dir$ literally","\\\\(a\\_1|b\\_2\\\\)","C:\\\\new\\_folder\\\\\\[backup\\]","$5\\_000 and $6\\_000"],"forbidden_substrings":["$user_name","$home_dir","\\(a_1","$5_000"],"minimum_output_bytes":600,"maximum_output_bytes":1300}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Template Variables</title>
+<script src="https://cdn.example.net/app/bundle.js"></script>
+</head>
+<body>
+<main>
+<article>
+<h1>Template Variables</h1>
+<p>These notes collect the standard results used in the first templating unit. Each result is stated once, with the symbols defined where they first appear, so that later sections can refer back to them without repeating the derivation.</p>
+<p>Readers who only need the final expressions can skip to the summary; the intermediate steps are kept because the same manipulation is reused when the nested case is introduced in the following chapter.</p>
+<p>This page does not load a typesetter, although some authors mention MathJax or KaTeX in passing when they describe their own sites.</p>
+<p>A shell template writes $user_name and $home_dir$ literally, and a regular expression such as \(a_1|b_2\) or a path like C:\new_folder\[backup] is ordinary text.</p>
+<p>Prices of $5_000 and $6_000 are also ordinary text.</p>
+</article>
+</main>
+</body>
+</html>

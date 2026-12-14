@@ -1,0 +1,24 @@
+<!-- pleb-fixture: {"tier":"frontier","status_code":200,"content_type":"text/html; charset=utf-8","expected_exit_code":0,"expected_response_classification":"ok","url":"https://notes.example.org/mechanics/kinetic-energy","expected_title":"Kinetic Energy Notes","variants":[{"name":"article_md","format":"markdown","scope":"article","expected_substrings":["$E_k = \\frac{1}{2} m v^2$","$m_0$","$$ E_{total} = \\sum_{i=1}^{n} \\frac{1}{2} m_i v_i^2 $$","\\(\\alpha_i * \\beta_j\\)","\\[ \\int_a^b f(x)\\,dx = F(b) - F(a) \\]","snake\\_case\\_name","\\[draft\\]","costs $5 while a pass\\_holder pays $10","$5/$10 per zone\\_pair","$ a\\_b $ pair","\\\\$c\\_d\\\\$ pair","unclosed $$ e\\_f are prose","a $5 fee beside $g_h$ still"],"forbidden_substrings":["\\\\frac","E\\_k","\\\\sum","\\\\alpha","\\\\int","MathJax ="],"minimum_output_bytes":700,"maximum_output_bytes":1700}]} -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>Kinetic Energy Notes</title>
+<script>MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']] } };</script>
+<script async src="https://cdn.example.net/npm/mathjax@3/es5/tex-chtml.js"></script>
+</head>
+<body>
+<main>
+<article>
+<h1>Kinetic Energy Notes</h1>
+<p>These notes collect the standard results used in the first mechanics unit. Each result is stated once, with the symbols defined where they first appear, so that later sections can refer back to them without repeating the derivation.</p>
+<p>Readers who only need the final expressions can skip to the summary; the intermediate steps are kept because the same manipulation is reused when the rotating case is introduced in the following chapter.</p>
+<p>The kinetic energy of a body is $E_k = \frac{1}{2} m v^2$ for rest mass $m_0$ and speed $v$.</p>
+<p>Summing over all particles gives</p>
+<p>$$ E_{total} = \sum_{i=1}^{n} \frac{1}{2} m_i v_i^2 $$</p>
+<p>The alternative delimiters \(\alpha_i * \beta_j\) and \[ \int_a^b f(x)\,dx = F(b) - F(a) \] are typeset as well.</p>
+<p>Outside math the identifier snake_case_name and the marker [draft] keep their escapes, and a ticket costs $5 while a pass_holder pays $10.</p>
+<p>A fare of $5/$10 per zone_pair, a spaced $ a_b $ pair, an escaped \$c_d\$ pair and an unclosed $$ e_f are prose, while a $5 fee beside $g_h$ still leaves the formula alone.</p>
+</article>
+</main>
+</body>
+</html>

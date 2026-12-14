@@ -265,7 +265,7 @@ fn render_steps<'a>(
 
                 match node.value() {
                     Node::Text(text) => {
-                        emit_text_node(text, &mut frames);
+                        emit_text_node(text, &mut frames, hooks.hints.tex_typesetter);
                     }
                     Node::Element(el) => {
                         handle_element(
@@ -381,7 +381,7 @@ fn handle_element<'a>(
                 if cell_label == "[icon]" {
                     push_inline_output(frames, &cell_label);
                 } else {
-                    emit_text_node(&cell_label, frames);
+                    emit_text_node(&cell_label, frames, false);
                 }
             } else if let Some(summary) = extract_svg_diagram_summary(node, el) {
                 let trimmed = summary.trim();
@@ -399,7 +399,7 @@ fn handle_element<'a>(
             CfEmailDecoded::ShareQuery => return,
             CfEmailDecoded::InlineAddress(addr) => {
                 if el.attr("data-cfemail").is_some() || is_cf_email_placeholder(node) {
-                    emit_text_node(&addr, frames);
+                    emit_text_node(&addr, frames, false);
                     return;
                 }
                 if tag == "a" {
@@ -661,7 +661,7 @@ fn handle_element<'a>(
                 RescuedPanelKind::Disclosure => "Disclosure",
             };
             let hashes = "#".repeat(lvl);
-            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()), false);
+            let escaped_label = escape_markdown_text(Cow::Borrowed(meta.label.trim()), false, true);
             prefix_blocks.push(format!("\n\n{hashes} {kind_label}: {escaped_label}\n\n"));
         }
     }
@@ -2684,7 +2684,7 @@ fn push_block_output(frames: &mut [Frame], s: &str) {
     top.trim_leading_spaces = !top.is_pre;
 }
 
-fn emit_text_node(text: &str, frames: &mut [Frame]) {
+fn emit_text_node(text: &str, frames: &mut [Frame], keep_tex: bool) {
     let heading = text.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && frames
             .iter()
@@ -2701,7 +2701,7 @@ fn emit_text_node(text: &str, frames: &mut [Frame]) {
         return;
     }
     let last_ends_with_space = !frame.pending_block_break && frame.buf.ends_with(' ');
-    let escaped = escape_markdown_text(Cow::Borrowed(text), heading);
+    let escaped = escape_prose_keeping_tex(text, heading, keep_tex);
     let compressed = compress_ascii_whitespace(&escaped);
     let to_add =
         if frame.trim_leading_spaces || (compressed.starts_with(' ') && last_ends_with_space) {
@@ -2751,13 +2751,86 @@ fn append_normalized(output: &mut String, content: &str, is_pre: bool) {
     output.push_str(slice);
 }
 
-fn escape_markdown_text(text: Cow<'_, str>, heading: bool) -> Cow<'_, str> {
+/// True when the document loads MathJax or KaTeX. Their auto-render pass
+/// typesets raw TeX found between `$…$`, `$$…$$`, `\(…\)` and `\[…\]` in text
+/// nodes, so a static fetch of such a page carries TeX source as text.
+pub(super) fn ships_tex_typesetter(doc: &super::html_tree::Html) -> bool {
+    let named = |s: &str| {
+        s.to_ascii_lowercase().contains("mathjax") || s.to_ascii_lowercase().contains("katex")
+    };
+    doc.elements().any(|(node, el)| {
+        el.name() == "script"
+            && (["src", "id", "type"]
+                .iter()
+                .any(|a| el.attr(a).is_some_and(named))
+                || node.text().any(named))
+    })
+}
+
+/// Byte ranges of TeX math in one text node, delimiters included.
+///
+/// `\(…\)`, `\[…\]` and a run of two or more `$` closed by the same run are
+/// taken as written. A single `$` opens math only when the next byte is not
+/// whitespace, and the next `$` closes it only when it follows a
+/// non-whitespace byte and is not followed by a digit or another `$`; this
+/// keeps prices such as `$5 and $10` as prose.
+fn tex_math_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let b = text.as_bytes();
+    let (mut spans, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let close = match (b[i], b.get(i + 1)) {
+            (b'\\', Some(b'(')) => "\\)",
+            (b'\\', Some(b'[')) => "\\]",
+            (b'$', _) => &text[i..i + b[i..].iter().take_while(|c| **c == b'$').count()],
+            (other, _) => {
+                i += 1 + usize::from(other == b'\\');
+                continue;
+            }
+        };
+        let body = i + close.len();
+        let inline_ok = |at: usize| {
+            close != "$"
+                || !(b[body].is_ascii_whitespace()
+                    || b[at - 1].is_ascii_whitespace()
+                    || matches!(b.get(at + 1), Some(b'0'..=b'9' | b'$')))
+        };
+        let end = text[body..].find(close).map(|at| body + at);
+        i = body;
+        if let Some(at) = end.filter(|&at| at > body && inline_ok(at)) {
+            i = at + close.len();
+            spans.push(body - close.len()..i);
+        }
+    }
+    spans
+}
+
+/// Escapes Markdown in prose and, when `keep_tex`, copies TeX math spans
+/// verbatim so `\frac` and `x_i` reach the reader as the page wrote them.
+fn escape_prose_keeping_tex(text: &str, heading: bool, keep_tex: bool) -> Cow<'_, str> {
+    let mut spans = tex_math_spans(if keep_tex { text } else { "" });
+    if spans.is_empty() {
+        return escape_markdown_text(Cow::Borrowed(text), heading, true);
+    }
+    spans.push(text.len()..text.len());
+    let (mut out, mut last) = (String::with_capacity(text.len() + 8), 0);
+    for span in spans {
+        let prose = Cow::Borrowed(&text[last..span.start]);
+        out.push_str(&escape_markdown_text(prose, heading, last == 0));
+        out.push_str(&text[span.clone()]);
+        last = span.end;
+    }
+    Cow::Owned(out)
+}
+
+/// `line_start` is false for prose that continues after a math span, where a
+/// leading `-`, `#` or digit cannot begin a Markdown block.
+fn escape_markdown_text(text: Cow<'_, str>, heading: bool, line_start: bool) -> Cow<'_, str> {
     let src = text.as_ref();
     let Some(first) = src.chars().next() else {
         return text;
     };
 
-    let need_leading = matches!(first, '=' | '~' | '>' | '-' | '+' | '#' | '0'..='9');
+    let need_leading = line_start && matches!(first, '=' | '~' | '>' | '-' | '+' | '#' | '0'..='9');
     let need_inline = src
         .bytes()
         .any(|b| matches!(b, b'\\' | b'*' | b'_' | b'`' | b'[' | b']'));
@@ -2778,6 +2851,7 @@ fn escape_markdown_text(text: Cow<'_, str>, heading: bool) -> Cow<'_, str> {
             }
         }
         match first {
+            _ if !line_start => {}
             '=' | '~' | '>' => out.insert(0, '\\'),
             '-' | '+' if out.as_bytes().get(1) == Some(&b' ') => out.insert(0, '\\'),
             '#' if is_markdown_atx_prefix(&out) => out.insert(0, '\\'),
