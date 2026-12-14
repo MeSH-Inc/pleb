@@ -409,7 +409,7 @@ fn is_login_wall(
     if metrics.prose_bytes >= 2000 {
         return false;
     }
-    if metrics.prose_bytes < 400 && metrics.has_password_input {
+    if metrics.prose_bytes < 400 && metrics.has_visible_password_input {
         return true;
     }
     if (metrics.prose_bytes < 600 || metrics.has_password_input)
@@ -976,6 +976,49 @@ mod tests {
                 &mut None,
             ),
             ResponseClassification::Ok
+        );
+
+        // Short (< 400 B) public page with a hidden/chrome/dialog login modal must stay Ok,
+        // while a short page with a visible password input still classifies as LoginWall.
+        for hidden_markup in [
+            r#"<div hidden><form><input type="password"><button>Sign in</button></form></div>"#,
+            r#"<dialog><form><input type="password"><button>Sign in</button></form></dialog>"#,
+            r#"<header><form><input type="password"><button>Sign in</button></form></header>"#,
+        ] {
+            let short_public = format!(
+                r#"<html><head><title>Status Notice</title></head><body>{hidden_markup}<main><h1>Service Status</h1><p>All regional endpoints are operating normally.</p></main></body></html>"#
+            );
+            let mut parsed_short = None;
+            assert_eq!(
+                classify_response_with_context(
+                    200,
+                    true,
+                    Some("https://status.example.com/"),
+                    Some("https://status.example.com/"),
+                    &short_public,
+                    &mut parsed_short,
+                ),
+                ResponseClassification::Ok,
+                "hidden short-page modal must stay Ok: {hidden_markup}"
+            );
+            let m = parsed_short.unwrap().text_metrics();
+            assert!(m.prose_bytes < 400 && m.has_password_input && !m.has_visible_password_input);
+        }
+
+        let short_visible_wall = r#"<html><head><title>Portal</title></head><body><main><p>Enter passcode to continue.</p><input type="password" name="pw"></main></body></html>"#;
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://portal.example.com/"),
+                Some("https://portal.example.com/"),
+                short_visible_wall,
+                &mut None,
+            ),
+            ResponseClassification::Blocked {
+                status: 200,
+                reason: BlockReason::LoginWall,
+            }
         );
 
         // Prose >= 2000 bytes never triggers non-redirect LoginWall.

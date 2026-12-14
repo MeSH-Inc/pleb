@@ -735,6 +735,7 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
 }
 
 fn parse_xml_feed(body: &str, limit: usize, require_explicit_close: bool) -> Option<ParsedFeed> {
+    detect_xml_feed_root(body)?;
     let (root, closed_explicitly) = parse_xml_root(body)?;
     if require_explicit_close && !closed_explicitly {
         return None;

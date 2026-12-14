@@ -257,55 +257,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     (out, false)
 }
 
-fn strip_cell_escapes_preserving_ws_controls(raw: &str) -> Cow<'_, str> {
-    let bytes = raw.as_bytes();
-    let mut has_ws_c0 = false;
-    let mut has_other_term_ctrl = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if matches!(b, 0x0B | 0x0C | 0x1C..=0x1F) {
-            has_ws_c0 = true;
-        } else if (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
-            || b == 0x7F
-            || (b == 0xC2
-                && bytes
-                    .get(idx + 1)
-                    .is_some_and(|&n| (0x80..=0x9F).contains(&n)))
-        {
-            has_other_term_ctrl = true;
-        }
-        if has_ws_c0 && has_other_term_ctrl {
-            break;
-        }
-    }
-    if !has_other_term_ctrl {
-        // No ESC/CSI/OSC/C1/non-whitespace C0 sequences exist; any bare VT/FF/FS..US
-        // controls are normalized directly to `' '` in `escape_cell_inner`.
-        return Cow::Borrowed(raw);
-    }
-    if !has_ws_c0 {
-        return super::strip_terminal_escapes_and_controls_cow(raw);
-    }
-    // Map bare whitespace/separator C0 controls (VT, FF, FS..US) to `\t` before
-    // stripping terminal escape sequences: `\t` is never a CSI/OSC delimiter byte,
-    // is consumed silently if inside an OSC body, and normalizes to `' '` below.
-    let mapped: String = raw
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '\u{000B}' | '\u{000C}' | '\u{001C}'..='\u{001F}') {
-                '\t'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    match super::strip_terminal_escapes_and_controls_cow(&mapped) {
-        Cow::Owned(cleaned) => Cow::Owned(cleaned),
-        Cow::Borrowed(_) => Cow::Owned(mapped),
-    }
-}
-
 fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool) {
-    let raw = strip_cell_escapes_preserving_ws_controls(raw);
+    let raw = super::strip_terminal_escapes_and_controls_cow(raw, super::BareControlMode::WsSpace);
     let raw = raw.as_ref();
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + if is_md { 16 } else { 8 }));
     let mut count = 0usize;
@@ -1590,7 +1543,7 @@ struct JsonRenderFlags {
 fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
     let wrapped = format!("<html><body>{fragment}</body></html>");
     let parsed = super::dom::ParsedHtml::parse(&wrapped);
-    let raw = if render.is_md {
+    let mut raw = if render.is_md {
         let base =
             ::url::Url::parse(super::url::OFFLINE_NO_BASE_URL).expect("valid offline sentinel URL");
         let (md, _, _) = parsed.into_markdown_with_gates(
@@ -1607,7 +1560,8 @@ fn render_embedded_html(fragment: &str, render: JsonRenderFlags) -> String {
             .trim()
             .to_string()
     };
-    super::strip_terminal_escapes_and_controls_cow(&raw).into_owned()
+    super::strip_terminal_escapes_and_controls(&mut raw);
+    raw
 }
 
 fn is_small_metadata_object(val: &Value) -> bool {

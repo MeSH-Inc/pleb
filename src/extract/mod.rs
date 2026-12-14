@@ -239,14 +239,6 @@ impl ExtractOptions {
         )
     }
 
-    /// Checks `--find` / `find` rules against output format and projection flags.
-    pub fn validate_find(&self) -> std::result::Result<(), &'static str> {
-        self.find.as_ref().map_or(Ok(()), |_| {
-            self.validate_projection()
-                .map_err(|_| "invalid projection combination with --find")
-        })
-    }
-
     pub fn has_projection_or_slice(&self) -> bool {
         self.max_bytes.is_some()
             || self.focus.is_some()
@@ -787,7 +779,6 @@ pub(crate) enum BareControlMode {
     Space,
     /// Replace whitespace/separator C0 controls (`\x0b`, `\x0c`, `\x1c..=\x1f`) with `' '`
     /// while dropping NUL, BEL, ESC, DEL, and other C0/C1 controls (data-cell semantics).
-    #[cfg_attr(not(test), allow(dead_code))]
     WsSpace,
 }
 
@@ -911,8 +902,11 @@ pub fn strip_terminal_escapes_and_controls(s: &mut String) {
     }
 }
 
-pub(super) fn strip_terminal_escapes_and_controls_cow(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, false, false, BareControlMode::Drop)
+pub(super) fn strip_terminal_escapes_and_controls_cow(
+    s: &str,
+    mode: BareControlMode,
+) -> std::borrow::Cow<'_, str> {
+    strip_escapes_and_controls_impl(s, false, false, false, mode)
 }
 
 /// Neutralize terminal escape sequences, C0/DEL/C1 controls, and lone `\r`

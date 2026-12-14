@@ -979,30 +979,12 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
     });
     let mime = extract::extract_mime(resp.content_type.as_deref());
-    let trimmed = body_text.trim_start_matches('\u{feff}').trim_start();
-    let is_xml_feed = matches!(
-        mime.as_deref(),
-        Some(
-            "application/rss+xml"
-                | "application/atom+xml"
-                | "application/rdf+xml"
-                | "application/xml"
-                | "text/xml"
-        )
-    );
-    // Barrier: drop `has_closing_xml_feed_tag` once `feed::is_parseable_feed` enforces XML root closure.
-    if trimmed.is_empty()
-        || !extract::feed::is_feed_document(mime.as_deref(), &body_text)
-        || (is_xml_feed && (!trimmed.starts_with('<') || !has_closing_xml_feed_tag(&body_text)))
-    {
+    if mime.is_none() || !extract::feed::is_parseable_feed(&body_text, mime.as_deref()) {
         return Ok(None);
     }
 
     let feed_final_url =
         url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
-    if !extract::feed::is_parseable_feed(&body_text, mime.as_deref()) {
-        return Ok(None);
-    }
 
     let digest =
         verify_acquired_digest(sha256_hex(&resp.body), options.expected_sha256.as_deref())?;
@@ -1033,34 +1015,6 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         mirror_metadata: None,
         navigational_links: Vec::new(),
     }))
-}
-
-fn has_closing_xml_feed_tag(body: &str) -> bool {
-    let bytes = body.as_bytes();
-    for needle in [
-        b"</feed".as_slice(),
-        b"</rss".as_slice(),
-        b"</rdf:rdf".as_slice(),
-    ] {
-        let mut start = 0;
-        while start + needle.len() < bytes.len() {
-            let Some(rel) = bytes[start..]
-                .windows(needle.len())
-                .position(|w| w.eq_ignore_ascii_case(needle))
-            else {
-                break;
-            };
-            let mut idx = start + rel + needle.len();
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < bytes.len() && bytes[idx] == b'>' {
-                return true;
-            }
-            start += rel + 1;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
