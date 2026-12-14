@@ -113,8 +113,9 @@ detect_host_target() {
 HOST_TARGET="$(detect_host_target)"
 if [[ -z "$TARGET" ]]; then
     TARGET="$HOST_TARGET"
-elif [[ "$TARGET" != "$HOST_TARGET" ]]; then
-    echo "Error: native packaging requires --target ($TARGET) to match host ($HOST_TARGET)." >&2
+elif [[ "$TARGET" != "$HOST_TARGET" ]] \
+    && ! [[ "$USE_CONTAINER" -eq 1 && "$TARGET" == *-unknown-linux-gnu ]]; then
+    echo "Error: native packaging requires --target ($TARGET) to match host ($HOST_TARGET); Linux targets may use --container from any host." >&2
     exit 1
 fi
 
@@ -145,11 +146,13 @@ case "$TARGET" in
         bash "$REPO_ROOT/scripts/download-cronet-macos.sh"
         ;;
     x86_64-unknown-linux-gnu)
-        bash "$REPO_ROOT/scripts/download-cronet-linux.sh"
+        # --container re-runs this script inside the target container, which downloads there.
+        [[ "$USE_CONTAINER" -eq 1 ]] || bash "$REPO_ROOT/scripts/download-cronet-linux.sh"
         LINUX_LIB_PATH="$REPO_ROOT/lib/linux_amd64/libcronet.so"
         ;;
     aarch64-unknown-linux-gnu)
-        bash "$REPO_ROOT/scripts/download-cronet-linux.sh"
+        # --container re-runs this script inside the target container, which downloads there.
+        [[ "$USE_CONTAINER" -eq 1 ]] || bash "$REPO_ROOT/scripts/download-cronet-linux.sh"
         LINUX_LIB_PATH="$REPO_ROOT/lib/linux_arm64/libcronet.so"
         ;;
 esac
@@ -169,16 +172,22 @@ if [[ "$USE_CONTAINER" -eq 1 ]]; then
         echo "Error: --container requires podman or docker on PATH." >&2
         exit 1
     fi
+    case "$TARGET" in
+        x86_64-unknown-linux-gnu) PLATFORM="linux/amd64" ;;
+        aarch64-unknown-linux-gnu) PLATFORM="linux/arm64" ;;
+    esac
     if [[ -z "$CONTAINER_IMAGE" ]]; then
-        CONTAINER_IMAGE="$DEFAULT_CONTAINER_TAG"
-        echo "Building Linux release container ${CONTAINER_IMAGE} from packaging/containers/Containerfile.linux-release..."
+        CONTAINER_IMAGE="${DEFAULT_CONTAINER_TAG}-${PLATFORM#linux/}"
+        echo "Building Linux release container ${CONTAINER_IMAGE} (${PLATFORM}) from packaging/containers/Containerfile.linux-release..."
         "$ENGINE" build \
+            --platform "$PLATFORM" \
             -f "${REPO_ROOT}/packaging/containers/Containerfile.linux-release" \
             -t "$CONTAINER_IMAGE" \
             "$REPO_ROOT"
     fi
     echo "Packaging ${TARGET} inside ${CONTAINER_IMAGE} via ${ENGINE}..."
     exec "$ENGINE" run --rm \
+        --platform "$PLATFORM" \
         -e CARGO_TARGET_DIR=/tmp/pleb-cargo-target \
         -v "${REPO_ROOT}:/src${MOUNT_OPT}" \
         -v "${OUT_DIR}:/out${MOUNT_OPT}" \
