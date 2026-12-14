@@ -672,3 +672,27 @@ async fn evidence_error_keeps_fetch_classification_and_fits_escaped_diagnostics(
     assert_eq!(payload["block_reason"], "origin_forbidden");
     assert_eq!(payload.as_object().unwrap().len(), 4);
 }
+
+#[test]
+fn not_found_error_points_at_the_url_not_the_tool_arguments() {
+    let missing = FetchError::HttpError {
+        url: "https://example.com/papers/missing".into(),
+        status: 404,
+    };
+    let result = tool_error_from_fetch(true, &missing);
+    let payload = &result["structuredContent"];
+    assert_eq!(payload["kind"], "http_error");
+    assert_eq!(payload["hint"], crate::fetch::NOT_FOUND_HINT);
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with(crate::fetch::NOT_FOUND_HINT));
+
+    // Other HTTP errors keep the kind's generic hint.
+    let failing = FetchError::HttpError {
+        url: "https://example.com/".into(),
+        status: 500,
+    };
+    let payload = &tool_error_from_fetch(true, &failing)["structuredContent"];
+    assert_eq!(payload["hint"], crate::fetch::recovery_hint("http_error"));
+}

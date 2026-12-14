@@ -44,9 +44,7 @@ impl CliError {
     pub(crate) fn from_fetch(err: FetchError) -> Self {
         Self {
             hint: match &err {
-                FetchError::HttpError { status: 404, .. } => {
-                    Some("Check the URL or use pleb map on the site root to find available pages.")
-                }
+                FetchError::HttpError { status: 404, .. } => crate::fetch::fetch_error_hint(&err),
                 FetchError::UnsupportedContentType { .. } => Some(
                     "Use --stage to save this asset or --raw -o <path> to download the response.",
                 ),

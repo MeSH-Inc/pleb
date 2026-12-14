@@ -615,7 +615,11 @@ pub(super) fn tool_success(text: String, structured: Option<Value>) -> Value {
 pub(super) fn tool_error(structured: bool, mut payload: Value) -> Value {
     if structured {
         payload.as_object_mut().unwrap().remove("exit_code");
-        let hint = crate::fetch::recovery_hint(payload["kind"].as_str().unwrap_or_default());
+        let hint = payload["hint"].as_str().map_or_else(
+            || crate::fetch::recovery_hint(payload["kind"].as_str().unwrap_or_default()),
+            |hint| hint,
+        );
+        let hint = hint.to_owned();
         payload["hint"] = json!(hint);
         let text = format!(
             "{}: {} {hint}",
@@ -639,6 +643,9 @@ pub(super) fn tool_error_from_fetch(structured: bool, err: &FetchError) -> Value
     });
     if let Some(reason) = err.block_reason() {
         payload["block_reason"] = json!(reason);
+    }
+    if let Some(hint) = crate::fetch::fetch_error_hint(err) {
+        payload["hint"] = json!(hint);
     }
     tool_error(structured, payload)
 }

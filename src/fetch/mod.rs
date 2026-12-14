@@ -775,6 +775,18 @@ pub enum FetchTarget {
     },
 }
 
+/// Recovery hint for an HTTP 404, shared by the CLI and MCP error payloads.
+pub const NOT_FOUND_HINT: &str =
+    "Check the URL or use pleb map on the site root to find available pages.";
+
+/// The hint for one fetch error when its kind alone would mislead.
+pub fn fetch_error_hint(err: &FetchError) -> Option<&'static str> {
+    match err {
+        FetchError::HttpError { status: 404, .. } => Some(NOT_FOUND_HINT),
+        _ => None,
+    }
+}
+
 pub fn recovery_hint(kind: &str) -> &'static str {
     match kind {
         "challenge" | "blocked" => {
