@@ -457,6 +457,8 @@ pub struct FetchOutput {
     pub warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_outcome: Option<crate::extract::FocusOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find_result: Option<crate::extract::FindResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<crate::extract::ResourceDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -486,8 +488,14 @@ impl FetchOutput {
         escalated: bool,
         cached: bool,
         start: Instant,
-        document: extract::ExtractedDocument,
+        mut document: extract::ExtractedDocument,
     ) -> Self {
+        if let Some(ref mut find_result) = document.find_result {
+            find_result.finalize_provenance(
+                acquired_sha256.clone(),
+                content_outcome == ContentOutcome::Complete,
+            );
+        }
         Self {
             url: url.to_string(),
             final_url,
@@ -511,6 +519,7 @@ impl FetchOutput {
             pre_slice_sections: document.pre_slice_sections,
             timing_ms: start.elapsed().as_millis() as u64,
             focus_outcome: document.focus_outcome,
+            find_result: document.find_result,
             warning: document.warning,
             resources: document.resources,
             sections: document.section_matches,
@@ -548,6 +557,8 @@ pub struct FetchMetadataOutput<'a> {
     warning: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus_outcome: Option<crate::extract::FocusOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    find_result: Option<&'a crate::extract::FindResult>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     resources: &'a [extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -579,6 +590,7 @@ impl<'a> From<&'a FetchOutput> for FetchMetadataOutput<'a> {
             timing_ms: res.timing_ms,
             content_bytes: res.content_bytes,
             focus_outcome: res.focus_outcome,
+            find_result: res.find_result.as_ref(),
             warning: res.warning.as_deref(),
             resources: &res.resources,
             sections: &res.sections,
@@ -1160,7 +1172,7 @@ fn validate_axtree_prereqs(
                     .to_string(),
             ));
         }
-        if ctx.config.proxy.is_some() {
+        if ctx.config.proxy.is_active() {
             return Err(FetchError::CdpUnavailable(
                 "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
                     .to_string(),
@@ -1230,7 +1242,7 @@ async fn fetch_attached_cdp(
             "--no-navigate requires --render cdp".to_string(),
         ));
     }
-    if ctx.config.proxy.is_some() {
+    if ctx.config.proxy.is_active() {
         return Err(FetchError::CdpUnavailable(
             "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
                 .to_string(),

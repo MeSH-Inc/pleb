@@ -79,6 +79,17 @@ pub enum StorageStateError {
     NoUsableCdpState,
 }
 
+/// Source for domain-pinned ephemeral authentication credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JarSource {
+    /// File-backed Playwright `storageState.json` (`0600` regular file).
+    Path(std::path::PathBuf),
+    /// Playwright `storageState.json` piped on `stdin` (`--storage-state -`).
+    Stdin,
+    /// Raw `Cookie:` header (`name=value; ...`) piped on `stdin` (`--cookie-header -`).
+    CookieHeaderStdin,
+}
+
 /// Canonical bare DNS host pin from `--cookie-domain`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CookieDomainPin {
@@ -633,6 +644,17 @@ impl PinnedCookieJar {
     ) -> Result<Self, StorageStateError> {
         let raw = read_storage_state_reader(reader)?;
         Self::from_json_bytes_at(raw.as_slice(), pin, now_unix_secs())
+    }
+
+    /// Parses and validates a raw `Cookie:` header (`name=value; ...`) from a
+    /// bounded reader (e.g. `stdin`) and pins every cookie to `pin`.
+    pub fn from_cookie_header_reader<R: Read>(
+        _reader: R,
+        _pin: CookieDomainPin,
+    ) -> Result<Self, StorageStateError> {
+        Err(StorageStateError::InvalidCookie(
+            "--cookie-header parsing is not yet implemented".to_string(),
+        ))
     }
 
     /// Parses and validates `storageState.json` bytes against `pin` at the

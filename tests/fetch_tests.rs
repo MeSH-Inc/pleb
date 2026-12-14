@@ -156,7 +156,7 @@ async fn localhost_google_challenge_precedes_meta_refresh() {
     let state = TempStateDir::new();
     let ctx = RuntimeContext::new(RuntimeConfig {
         state_dir: state.path().into(),
-        proxy: Some(format!("http://{addr}")),
+        proxy: pleb::transport::ProxyPolicy::Explicit(format!("http://{addr}")),
         no_web_bot_auth: true,
         ..Default::default()
     })
@@ -2614,7 +2614,7 @@ async fn fetch_cdp_render_escalation_challenge_proxy_and_batch_tools() {
         state_dir: proxy_state.path().to_path_buf(),
         cef_renderer_executable: Some(proxy_state.path().join("no-cef-renderer")),
         cdp_url: Some(cdp_ws.clone()),
-        proxy: Some("http://127.0.0.1:18080".to_string()),
+        proxy: pleb::transport::ProxyPolicy::Explicit("http://127.0.0.1:18080".to_string()),
         no_web_bot_auth: true,
         ..Default::default()
     })

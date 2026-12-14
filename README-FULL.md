@@ -677,7 +677,7 @@ Use the citation from the capture receipt in the read call. Run `pleb schema evi
 <!-- pleb:reference network -->
 | Flag | Environment variable | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--proxy` | `PLEB_PROXY` | string | — | SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`. |
+| `--proxy` | `PLEB_PROXY` | string | — | SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to read `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. |
 | `--timeout` | — | integer `>= 1` | `30` | Network request timeout in seconds. |
 | `--max-response-bytes` | — | integer `>= 1` | — | Maximum HTTP response body bytes to read; defaults to 16 MiB for documents and 128 MiB for raw output. |
 | `--cef-timeout` | — | integer `>= 1` | `60` | CEF render timeout in seconds. |
@@ -729,12 +729,14 @@ pleb search --urls-only "rust async runtime" | pleb fetch -
 | `--referer` | — | string | — | Parent page URL used to compute `Referer` and `Sec-Fetch-*` headers. |
 | `--raw` | — | boolean | — | Write the raw response bytes, without extraction, to stdout or `--output`. |
 | `--stage` | — | boolean | — | Stage one fetched asset into `<state_dir>/artifacts/` and print its local path. |
+| `--find` | — | string | — | Exact case-insensitive phrase search across the complete extracted document. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--concurrency` | — | integer `1..=16` | `4` | Concurrent requests in batch mode. |
 | `--jsonl` | — | boolean | — | Stream one JSON object per completed URL in batch mode. |
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
-| `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state`. |
+| `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
+| `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 | `--output-dir` | — | string | — | Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams\|all`. |
 | `--format` | `format` | `markdown`, `html`, `text`, `axtree` | `markdown` | Format. `axtree` returns the accessibility tree and requires CDP. |
 | `--resources` | `resources` | `none`, `manifest`, `transcripts`, `diagrams`, `all` | `none` | Assets. |
@@ -805,6 +807,7 @@ pleb extract ./spec.pdf --url https://example.com/spec.pdf --section "Page 2"
 | `<INPUT>` | — | string | — | Input file path, or `-` to read stdin. |
 | — | `artifact_path` | string | — | File in `<state_dir>/artifacts`. |
 | — | `content` | string | — | Inline text, at most 1.5 MiB. |
+| `--find` | — | string | — | Exact case-insensitive phrase search across the complete extracted document. |
 | `--max-entries` | — | integer `1..=10000` | — | Maximum feed entries (default 50). Byte limits keep whole entries. |
 | `-o`, `--output` | — | string | — | Write output to this file instead of stdout, only after success. |
 | `--max-input-bytes` | — | integer `>= 1` | `16777216` | Maximum raw input bytes to read before rejecting the input. |
@@ -887,7 +890,8 @@ Non-JSON searches emit a one-line `Provider: ... | Results: N/M | Time: ...ms` t
 | `--include-leaves` | `include_leaves` | boolean | — | Fetch document leaves. Also fetches discovered PDF, JSON, NDJSON, CSV, TSV and feed documents; otherwise they are only inventoried. |
 | `--robots` | `robots` | `respect`, `ignore` | `respect` | robots.txt policy. `respect` also honors the crawl delay. |
 | `--storage-state` | — | string | — | Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`. |
-| `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state`. |
+| `--cookie-header` | — | string | — | Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`. |
+| `--cookie-domain` | — | string | — | Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`. |
 <!-- /pleb:reference -->
 
 `pleb map <URL>` lists URLs discovered through sitemaps and links, or JSON with `--json`.

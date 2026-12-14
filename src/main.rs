@@ -30,7 +30,7 @@ use pleb::arguments::{Surface, ValidationContext};
 use pleb::auth;
 use pleb::cli::{
     AuthAction, Cli, Command, DaemonAction, ExtractCommandLine, FetchCommandLine, GlobalArguments,
-    HookAction, SearchCommandLine, SessionAction, SkillAction, StorageStateArguments,
+    HookAction, SearchCommandLine, SessionAction, SkillAction,
 };
 use pleb::context::{clear_state_dir, default_state_dir, RuntimeConfig, RuntimeContext};
 use pleb::crawl;
@@ -111,25 +111,11 @@ fn main() -> ExitCode {
         };
     }
 
-    let is_auth_cmd = matches!(
-        &cli.command,
-        Command::Fetch {
-            command_line: FetchCommandLine {
-                storage: StorageStateArguments {
-                    storage_state: Some(_),
-                    ..
-                },
-                ..
-            },
-            ..
-        } | Command::Crawl {
-            storage: StorageStateArguments {
-                storage_state: Some(_),
-                ..
-            },
-            ..
-        }
-    );
+    let is_auth_cmd = match &cli.command {
+        Command::Fetch { command_line, .. } => command_line.storage.is_authenticated(),
+        Command::Crawl { storage, .. } => storage.is_authenticated(),
+        _ => false,
+    };
     pleb::log::init(cli.global.verbose, is_auth_cmd);
     let json_error_mode = cli.global.json
         || matches!(
@@ -509,7 +495,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             unreachable!("sync commands are dispatched before runtime startup")
         }
         Command::Mcp { public_only, .. } => {
-            if public_only && config.proxy.is_some() {
+            if public_only && config.proxy.is_active() {
                 return Err(CliError::invalid_input(
                     "--public-only cannot be combined with --proxy",
                 ));
@@ -529,15 +515,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     referer,
                     raw,
                     stage,
+                    find,
                     output,
                     concurrency,
                     max_entries,
                     jsonl,
-                    storage:
-                        StorageStateArguments {
-                            storage_state,
-                            cookie_domain,
-                        },
+                    storage,
                     output_dir,
                 },
             arguments,
@@ -553,17 +536,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
             opts.extract.raw_available = true;
             opts.extract.max_entries = max_entries.map(|n| n.as_usize());
+            opts.extract.find = find.map(pleb::arguments::NonblankString::into_string);
+            opts.extract
+                .validate_projection()
+                .map_err(|error| CliError::invalid_argument(error, Surface::CliFetch))?;
             opts.referer = referer;
             let respect_robots = opts.respect_robots;
             let render = opts.render;
-            if storage_state.is_some() != cookie_domain.is_some() {
+            let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
+            let is_authenticated = auth_source.is_some();
+            if output_dir.is_some() && !is_authenticated {
                 return Err(CliError::invalid_input(
-                    "--storage-state and --cookie-domain must be provided together",
-                ));
-            }
-            if output_dir.is_some() && storage_state.is_none() {
-                return Err(CliError::invalid_input(
-                    "--output-dir can only be used with --storage-state",
+                    "--output-dir can only be used with --storage-state or --cookie-header",
                 ));
             }
             if metadata_only && !(json || jsonl || opts.resources == ResourcePolicy::Manifest) {
@@ -588,10 +572,9 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--expect-sha256 cannot be combined with batch mode",
                 ));
             }
-            let is_authenticated = storage_state.is_some();
-            if is_authenticated && is_stdin && storage_state.as_deref() == Some(Path::new("-")) {
+            if is_authenticated && is_stdin && storage.reads_stdin() {
                 return Err(CliError::invalid_input(
-                    "--storage-state - cannot be combined with reading URLs from stdin ('-')",
+                    "--storage-state - / --cookie-header - cannot be combined with reading URLs from stdin ('-')",
                 ));
             }
             let mut expected_attach_origin: Option<String> = None;
@@ -687,10 +670,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 urls
             };
 
-            let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
+            let ctx = if let Some((jar_source, cd_host)) = auth_source {
                 preflight_authenticated_context(
                     config,
-                    &ss_path,
+                    &jar_source,
                     &cd_host,
                     &target_urls,
                     render == RenderMode::Cdp,
@@ -757,6 +740,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     && opts.extract.scope != pleb::extract::ExtractionScope::Full
                     && opts.extract.max_bytes.is_none()
                     && opts.extract.focus.is_none()
+                    && opts.extract.find.is_none()
                     && opts.extract.sections.is_empty()
                     && !opts.extract.outline;
                 if default_page {
@@ -1148,6 +1132,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             command_line:
                 ExtractCommandLine {
                     input,
+                    find,
                     output,
                     max_input_bytes,
                     max_entries,
@@ -1163,6 +1148,10 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ));
             }
             plan.options.max_entries = max_entries.map(|n| n.as_usize());
+            plan.options.find = find.map(pleb::arguments::NonblankString::into_string);
+            plan.options
+                .validate_projection()
+                .map_err(|error| CliError::invalid_argument(error, Surface::CliExtract))?;
             let max_input_bytes = max_input_bytes.as_usize();
             let parsed_url = plan.base_url();
             // One byte past the limit detects oversized input.
@@ -1231,6 +1220,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 content_outcome,
                 acquired_sha256,
             } = offline;
+            if let Some(ref mut find_result) = doc.find_result {
+                find_result.finalize_provenance(
+                    acquired_sha256.clone(),
+                    content_outcome == fetch::ContentOutcome::Complete,
+                );
+            }
             let timing_ms = start.elapsed().as_millis() as u64;
             if metadata_only && !json {
                 (doc.content, doc.truncated, doc.next_offset) = plain_manifest(
@@ -1259,6 +1254,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     next_offset: doc.next_offset,
                     timing_ms,
                     focus_outcome: doc.focus_outcome,
+                    find_result: doc.find_result.as_ref(),
                     warning: doc.warning.as_deref(),
                     resources: &doc.resources,
                     sections: &doc.section_matches,
@@ -1436,24 +1432,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             unreachable!("sync auth commands are dispatched before runtime startup")
         }
         Command::Crawl {
-            arguments,
-            storage:
-                StorageStateArguments {
-                    storage_state,
-                    cookie_domain,
-                },
-            ..
+            arguments, storage, ..
         } => {
-            if storage_state.is_some() != cookie_domain.is_some() {
-                return Err(CliError::invalid_input(
-                    "--storage-state and --cookie-domain must be provided together",
-                ));
-            }
+            let auth_source = storage.jar_source().map_err(CliError::invalid_input)?;
             let CrawlPlan { url, options } = arguments.plan();
-            let ctx = if let (Some(ss_path), Some(cd_host)) = (storage_state, cookie_domain) {
+            let ctx = if let Some((jar_source, cd_host)) = auth_source {
                 preflight_authenticated_context(
                     config,
-                    &ss_path,
+                    &jar_source,
                     &cd_host,
                     std::slice::from_ref(&url),
                     false,
@@ -1576,6 +1562,7 @@ mod tests {
             content_bytes: content.len(),
             warning: None,
             focus_outcome: None,
+            find_result: None,
             content: Some(content),
             resources: vec![],
             sections: vec![],
@@ -1796,6 +1783,7 @@ mod tests {
             timing_ms: 0,
             warning: None,
             focus_outcome: None,
+            find_result: None,
             resources: vec![ResourceDescriptor {
                 identifier: "r_deadbeef".into(),
                 kind: ResourceKind::Diagram,

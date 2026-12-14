@@ -34,7 +34,7 @@ pub(super) fn page_cache_phase_a_eligible(
         || no_cache
         || !matches!(render_mode, RenderMode::Auto | RenderMode::Cronet)
         || capture_axtree
-        || ctx.config.proxy.is_some()
+        || ctx.config.proxy.is_active()
         || !page_cache_url_allowed(ctx, parsed)
     {
         return Ok(false);

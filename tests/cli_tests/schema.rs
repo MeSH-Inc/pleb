@@ -435,6 +435,7 @@ fn fetch_output() -> FetchOutput {
         timing_ms: 1,
         warning: None,
         focus_outcome: None,
+        find_result: None,
         resources: vec![],
         sections: vec![
             pleb::extract::SectionMatch {

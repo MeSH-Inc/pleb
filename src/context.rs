@@ -8,7 +8,8 @@ use std::time::Duration;
 use crate::auth::storage_state::PinnedCookieJar;
 use crate::policy::{robots::RobotsCache, SiteCache, SiteRules};
 use crate::transport::{
-    cdp::CdpRenderer, cef::CefRenderer, web_bot_auth::WebBotAuthSigner, TransportClient,
+    cdp::CdpRenderer, cef::CefRenderer, web_bot_auth::WebBotAuthSigner, ProxyPolicy,
+    TransportClient,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -48,7 +49,7 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub state_dir: PathBuf,
-    pub proxy: Option<String>,
+    pub proxy: ProxyPolicy,
     pub timeout: Duration,
     pub max_response_bytes: Option<usize>,
     pub cef_timeout: Duration,
@@ -92,14 +93,13 @@ pub fn sanitize_proxy_url_for_display(raw: &str) -> String {
 
 impl std::fmt::Debug for RuntimeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redacted_proxy = self.proxy.as_deref().map(sanitize_proxy_url_for_display);
         let redacted_cdp = self
             .cdp_url
             .as_deref()
             .map(crate::transport::cdp::sanitize_cdp_url_for_display);
         f.debug_struct("RuntimeConfig")
             .field("state_dir", &self.state_dir)
-            .field("proxy", &redacted_proxy)
+            .field("proxy", &self.proxy)
             .field("timeout", &self.timeout)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("cef_timeout", &self.cef_timeout)
@@ -147,7 +147,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             state_dir: default_state_dir(),
-            proxy: None,
+            proxy: ProxyPolicy::Direct,
             timeout: Duration::from_secs(30),
             max_response_bytes: None,
             cef_timeout: Duration::from_secs(60),
@@ -419,12 +419,7 @@ impl RuntimeContext {
         }
         #[cfg(feature = "cronet")]
         {
-            let has_explicit_proxy = self
-                .config
-                .proxy
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty());
-            if (!self.config.use_daemon || self.is_authenticated()) && has_explicit_proxy {
+            if self.config.proxy.is_active() {
                 return "http1";
             }
             "cronet"
@@ -447,8 +442,16 @@ impl RuntimeContext {
             return Ok(Arc::clone(client));
         }
         let client = if self.is_authenticated() {
-            TransportClient::new_ephemeral_direct(
-                self.config.proxy.as_deref(),
+            TransportClient::new_ephemeral_direct_with_policy(
+                self.config.proxy.clone(),
+                self.config.timeout,
+            )?
+        } else if self.config.proxy.is_active() {
+            // Any active ProxyPolicy (Explicit or Env) executes in-process via HTTP/1.1
+            // so Cronet never fails open and the daemon wire protocol needs zero churn.
+            TransportClient::new_direct_with_policy(
+                &self.config.state_dir.join("data"),
+                self.config.proxy.clone(),
                 self.config.timeout,
             )?
         } else {
@@ -456,24 +459,24 @@ impl RuntimeContext {
             if self.config.use_daemon {
                 TransportClient::new_daemon(
                     self.config.state_dir.clone(),
-                    self.config.proxy.clone(),
+                    None,
                     self.config.timeout,
                     self.config.daemon_idle_timeout,
                     self.config.verbose,
                 )
                 .with_daemon_executable(self.config.daemon_executable.clone())
             } else {
-                TransportClient::new_direct(
+                TransportClient::new_direct_with_policy(
                     &self.config.state_dir.join("data"),
-                    self.config.proxy.as_deref(),
+                    ProxyPolicy::Direct,
                     self.config.timeout,
                 )?
             }
             #[cfg(not(unix))]
             {
-                TransportClient::new_direct(
+                TransportClient::new_direct_with_policy(
                     &self.config.state_dir.join("data"),
-                    self.config.proxy.as_deref(),
+                    ProxyPolicy::Direct,
                     self.config.timeout,
                 )?
             }
@@ -496,8 +499,8 @@ impl RuntimeContext {
         if let Some(ref client) = *guard {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new(TransportClient::new_anonymous_cookieless(
-            self.config.proxy.as_deref(),
+        let client = Arc::new(TransportClient::new_anonymous_cookieless_with_policy(
+            self.config.proxy.clone(),
             self.config.timeout,
         )?);
         *guard = Some(Arc::clone(&client));
@@ -515,7 +518,7 @@ impl RuntimeContext {
             );
         }
 
-        let cef = CefRenderer::new(
+        let cef = CefRenderer::new_with_policy(
             config.state_dir.clone(),
             config.proxy.clone(),
             config.daemon_idle_timeout,
@@ -576,7 +579,7 @@ impl RuntimeContext {
     }
 
     pub fn cdp_renderer(&self) -> Option<Arc<CdpRenderer>> {
-        if self.config.proxy.is_some() {
+        if self.config.proxy.is_active() {
             return None;
         }
         let mut guard = self.cdp_renderer.lock().ok()?;
@@ -586,12 +589,8 @@ impl RuntimeContext {
         let is_authenticated = self.is_authenticated();
         let renderer = self.configured_cdp_url().map(|cdp_url| {
             Arc::new(
-                CdpRenderer::new(
-                    cdp_url,
-                    self.config.state_dir.clone(),
-                    self.config.proxy.clone(),
-                )
-                .with_env_only_access_creds(is_authenticated),
+                CdpRenderer::new(cdp_url, self.config.state_dir.clone(), None)
+                    .with_env_only_access_creds(is_authenticated),
             )
         });
         *guard = Some(renderer.clone());
@@ -613,17 +612,12 @@ impl RuntimeContext {
             header::ACCEPT_ENCODING,
             header::HeaderValue::from_static("gzip, deflate"),
         );
-        let mut builder = Http1Client::builder(crate::transport::shared_http1_tls_config()?)
+        let builder = Http1Client::builder(crate::transport::shared_http1_tls_config()?)
             .user_agent(concat!("pleb/", env!("CARGO_PKG_VERSION")))
             .default_headers(default_headers)
             .redirect_policy(RedirectPolicy::SameOrigin { max_hops: 5 })
-            .timeout(self.config.timeout);
-        if let Some(proxy_url) = self.config.proxy.as_deref() {
-            let trimmed = proxy_url.trim();
-            if !trimmed.is_empty() {
-                builder = builder.proxy(trimmed);
-            }
-        }
+            .timeout(self.config.timeout)
+            .proxy_policy(self.config.proxy.clone());
         let client = builder.build()?;
         *guard = Some(client.clone());
         Ok(client)
@@ -640,9 +634,12 @@ impl RuntimeContext {
             return Ok(Arc::clone(client));
         }
         let client = Arc::new(if self.is_authenticated() {
-            TransportClient::new_ephemeral_http1(self.config.proxy.as_deref(), self.config.timeout)?
+            TransportClient::new_ephemeral_http1_with_policy(
+                self.config.proxy.clone(),
+                self.config.timeout,
+            )?
         } else {
-            TransportClient::new_http1(self.config.proxy.as_deref(), self.config.timeout)?
+            TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
         });
         *guard = Some(Arc::clone(&client));
         Ok(client)

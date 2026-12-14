@@ -18,7 +18,7 @@ use crate::arguments::extract::ExtractArguments;
 use crate::arguments::fetch::FetchArguments;
 use crate::arguments::search::SearchArguments;
 use crate::arguments::traversal::{CrawlArguments, MapArguments};
-use crate::arguments::{BatchConcurrency, Bounded, ByteCount};
+use crate::arguments::{BatchConcurrency, Bounded, ByteCount, NonblankString};
 use crate::auth::bundle::CredentialGroup;
 use crate::auth::{CredentialProvider, CredentialStorage};
 use crate::context::RuntimeConfig;
@@ -87,7 +87,7 @@ impl Parser for Cli {
                 subcommand = arg.to_str().and_then(|name| cmd.find_subcommand(name));
             }
             if let (Some(sub), Some(value)) = (subcommand, input.peek()) {
-                if (arg == "--focus" || arg == "--section")
+                if (arg == "--focus" || arg == "--section" || arg == "--find")
                     && value
                         .to_str()
                         .is_some_and(|s| literal_selector(&cmd, sub, s))
@@ -137,11 +137,15 @@ fn literal_selector(root: &clap::Command, sub: &clap::Command, value: &str) -> b
 
 #[test]
 fn query_switch_collisions() {
-    for flag in ["--focus", "--section"] {
+    for flag in ["--focus", "--section", "--find"] {
         for value in ["-shm", "-v", "--max-connections"] {
             let parsed = Cli::try_parse_from(["pleb", "extract", flag, value, "-"]).unwrap();
             assert!(!parsed.global.verbose);
-            let Command::Extract { arguments, .. } = parsed.command else {
+            let Command::Extract {
+                command_line,
+                arguments,
+            } = parsed.command
+            else {
                 panic!()
             };
             let selector = arguments
@@ -149,6 +153,7 @@ fn query_switch_collisions() {
                 .focus
                 .as_ref()
                 .or_else(|| arguments.selection.sections.first())
+                .or(command_line.find.as_ref())
                 .unwrap();
             assert_eq!(selector.as_str(), value);
         }
@@ -258,12 +263,13 @@ pub struct SigningArguments {
 #[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 #[command(next_help_heading = "Network Options")]
 pub struct NetworkArguments {
-    /// SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`.
+    /// SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to read
+    /// `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`.
     #[arg(
         long,
         env = "PLEB_PROXY",
-        help = "SOCKS5/HTTP proxy URL",
-        long_help = "SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`"
+        help = "Proxy URL or `env`",
+        long_help = "SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`"
     )]
     pub proxy: Option<String>,
 
@@ -361,7 +367,7 @@ impl NetworkArguments {
         RuntimeConfig {
             state_dir,
             verbose,
-            proxy: nonblank(&self.proxy),
+            proxy: crate::transport::ProxyPolicy::from_arg(nonblank(&self.proxy).as_deref()),
             timeout: Duration::from_secs(self.timeout.get()),
             max_response_bytes: self.max_response_bytes.map(ByteCount::as_usize),
             cef_timeout: Duration::from_secs(self.cef_timeout.get()),
@@ -523,7 +529,7 @@ pub enum Command {
     },
 }
 
-/// Domain-pinned Playwright session handoff of `pleb fetch` and `pleb crawl`; command-line only.
+/// Domain-pinned Playwright session or raw `Cookie:` header handoff of `pleb fetch` and `pleb crawl`; command-line only.
 #[derive(clap::Args, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageStateArguments {
     /// Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin;
@@ -531,18 +537,80 @@ pub struct StorageStateArguments {
     #[arg(
         long,
         value_name = "PATH|-",
+        conflicts_with = "cookie_header",
         help = "Playwright storageState (0600)",
         long_help = "Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`"
     )]
     pub storage_state: Option<PathBuf>,
-    /// Bare DNS hostname that pins cookie eligibility for `--storage-state`.
+    /// Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`.
+    #[arg(
+        long,
+        value_name = "-",
+        conflicts_with = "storage_state",
+        requires = "cookie_domain",
+        hide_short_help = true,
+        long_help = "Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`"
+    )]
+    pub cookie_header: Option<PathBuf>,
+    /// Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`.
     #[arg(
         long,
         value_name = "HOST",
-        help = "Cookie host for --storage-state",
-        long_help = "Bare DNS hostname that pins cookie eligibility for `--storage-state`"
+        help = "Cookie host pin",
+        long_help = "Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`"
     )]
     pub cookie_domain: Option<String>,
+}
+
+impl StorageStateArguments {
+    /// Returns true if either `--storage-state` or `--cookie-header` is active.
+    pub fn is_authenticated(&self) -> bool {
+        self.storage_state.is_some() || self.cookie_header.is_some()
+    }
+
+    /// Returns true if authenticated credentials will be read from `stdin`.
+    pub fn reads_stdin(&self) -> bool {
+        self.storage_state.as_deref() == Some(std::path::Path::new("-"))
+            || self.cookie_header.is_some()
+    }
+
+    /// Validate and resolve the unified credential source and pinned cookie domain.
+    pub fn jar_source(
+        &self,
+    ) -> Result<Option<(crate::auth::storage_state::JarSource, String)>, &'static str> {
+        use crate::auth::storage_state::JarSource;
+        match (
+            &self.storage_state,
+            &self.cookie_header,
+            &self.cookie_domain,
+        ) {
+            (None, None, None) => Ok(None),
+            (None, None, Some(_)) => {
+                Err("--cookie-domain requires --storage-state or --cookie-header")
+            }
+            (Some(_), Some(_), _) => Err("--storage-state cannot be combined with --cookie-header"),
+            (Some(_), None, None) => {
+                Err("--storage-state and --cookie-domain must be provided together")
+            }
+            (None, Some(_), None) => {
+                Err("--cookie-header and --cookie-domain must be provided together")
+            }
+            (Some(path), None, Some(domain)) => {
+                let src = if path == std::path::Path::new("-") {
+                    JarSource::Stdin
+                } else {
+                    JarSource::Path(path.clone())
+                };
+                Ok(Some((src, domain.clone())))
+            }
+            (None, Some(path), Some(domain)) => {
+                if path != std::path::Path::new("-") {
+                    return Err("--cookie-header only accepts '-' to read from stdin");
+                }
+                Ok(Some((JarSource::CookieHeaderStdin, domain.clone())))
+            }
+        }
+    }
 }
 
 /// Command-line-only arguments of `pleb fetch`.
@@ -584,6 +652,17 @@ pub struct FetchCommandLine {
         ]
     )]
     pub stage: bool,
+    /// Exact case-insensitive phrase search across the complete extracted document.
+    #[arg(
+        long,
+        value_name = "QUERY",
+        help = "Whole-doc phrase find",
+        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence",
+        conflicts_with_all = [
+            "focus", "outline", "sections", "offset", "raw", "stage", "metadata_only",
+        ]
+    )]
+    pub find: Option<NonblankString>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(
         long,
@@ -651,6 +730,17 @@ pub struct ExtractCommandLine {
     /// Input file path, or `-` to read stdin.
     #[arg(value_name = "INPUT")]
     pub input: Option<PathBuf>,
+    /// Exact case-insensitive phrase search across the complete extracted document.
+    #[arg(
+        long,
+        value_name = "QUERY",
+        help = "Whole-doc phrase find",
+        long_help = "Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence",
+        conflicts_with_all = [
+            "focus", "outline", "sections", "offset", "metadata_only",
+        ]
+    )]
+    pub find: Option<NonblankString>,
     /// Maximum feed entries (default 50). Byte limits keep whole entries.
     #[arg(long, value_name = "N")]
     pub max_entries: Option<Bounded<1, 10000>>,

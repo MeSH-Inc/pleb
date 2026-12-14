@@ -285,7 +285,7 @@ pub async fn run(
     let pdf_worker = config.pdf_worker_executable.as_deref();
     match action {
         EvidenceAction::Capture(args) => {
-            if config.proxy.is_some()
+            if config.proxy.is_active()
                 || std::env::var("PLEB_PROXY").is_ok_and(|proxy| !proxy.trim().is_empty())
             {
                 return Err(CliError::invalid_input(

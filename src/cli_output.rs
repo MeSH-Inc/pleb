@@ -115,6 +115,8 @@ pub(crate) struct ExtractOutput<'a> {
     pub(crate) warning: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) focus_outcome: Option<pleb::extract::FocusOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) find_result: Option<&'a pleb::extract::FindResult>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub(crate) resources: &'a [pleb::extract::ResourceDescriptor],
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -195,11 +197,11 @@ pub(crate) fn build_cdp_status(
         .cdp_url
         .as_deref()
         .map(cdp::sanitize_cdp_url_for_display);
-    let proxy_blocked = configured && config.proxy.is_some();
+    let proxy_blocked = configured && config.proxy.is_active();
     let status_error = if let Some(raw) = config.cdp_url.as_deref() {
         if let Err(err) = cdp::validate_cdp_url(raw) {
             Some(err.to_string())
-        } else if config.proxy.is_some() {
+        } else if config.proxy.is_active() {
             Some("CDP renderer disabled while --proxy / PLEB_PROXY is active".to_string())
         } else {
             access.status_error.clone()
@@ -336,13 +338,13 @@ pub(crate) fn read_bounded_auth_batch_stdin() -> Result<Vec<String>, CliError> {
 
 pub(crate) fn preflight_authenticated_context(
     config: RuntimeConfig,
-    storage_state_path: &Path,
+    jar_source: &pleb::auth::storage_state::JarSource,
     cookie_domain: &str,
     target_urls: &[String],
     use_cdp: bool,
     output_dir: Option<PathBuf>,
 ) -> Result<RuntimeContext, CliError> {
-    use pleb::auth::storage_state::{now_unix_secs, CookieDomainPin, PinnedCookieJar};
+    use pleb::auth::storage_state::{now_unix_secs, CookieDomainPin, JarSource, PinnedCookieJar};
 
     let pin = CookieDomainPin::parse(cookie_domain)
         .map_err(|e| CliError::invalid_input(e.to_string()))?;
@@ -355,10 +357,17 @@ pub(crate) fn preflight_authenticated_context(
         validated_origins.push(origin);
     }
 
-    let jar = if storage_state_path == Path::new("-") {
-        PinnedCookieJar::from_reader(std::io::stdin().lock(), pin)
-    } else {
-        PinnedCookieJar::from_path(storage_state_path, pin)
+    let jar = match jar_source {
+        JarSource::Path(path) => PinnedCookieJar::from_path(path, pin),
+        JarSource::Stdin => PinnedCookieJar::from_reader(std::io::stdin().lock(), pin),
+        JarSource::CookieHeaderStdin => {
+            if std::io::stdin().is_terminal() {
+                return Err(CliError::invalid_input(
+                    "--cookie-header - requires piped stdin (refusing interactive terminal)",
+                ));
+            }
+            PinnedCookieJar::from_cookie_header_reader(std::io::stdin().lock(), pin)
+        }
     }
     .map_err(|e| CliError::invalid_input(e.to_string()))?;
 

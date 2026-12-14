@@ -314,7 +314,7 @@ impl ValidationContext {
             cdp_endpoint: config
                 .resolve_cdp_url()
                 .map(|url| CdpEndpoint::classify(&url)),
-            proxy: config.proxy.is_some(),
+            proxy: config.proxy.is_active(),
         }
     }
 }

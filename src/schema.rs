@@ -593,6 +593,7 @@ fn output_definitions() -> Value {
         "ui_gates": nonempty_array(reference("UiGateDescriptor")),
         "next_offset": count, "warning": string,
         "focus_outcome": focus_outcome,
+        "find_result": reference("FindResult"),
     });
     let fetch_required = json!({
         "url": string, "final_url": string, "status_code": status_code,
@@ -876,6 +877,20 @@ fn output_definitions() -> Value {
         }), json!({})),
     });
     // Assigned outside the literal above, which is at the `json!` recursion limit.
+    definitions["FindMatch"] = object(json!({"snippet": string}), json!({"section": string}));
+    definitions["FindResult"] = object(
+        json!({
+            "checked_scope": string,
+            "complete": boolean,
+            "certified_absent": boolean,
+            "total_matches": count,
+            "expanded": boolean,
+        }),
+        json!({
+            "digest": digest,
+            "matches": nonempty_array(reference("FindMatch")),
+        }),
+    );
     structured["SearchOnboarding"] = object(
         json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
         json!({

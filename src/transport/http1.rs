@@ -602,7 +602,7 @@ impl Http1Client {
             tls_config,
             user_agent: String::new(),
             default_headers: HeaderMap::new(),
-            proxy: None,
+            proxy_policy: crate::transport::ProxyPolicy::Direct,
             redirect_policy: RedirectPolicy::None,
             default_timeout: None,
         }
@@ -637,7 +637,7 @@ pub struct Http1ClientBuilder {
     tls_config: Arc<rustls::ClientConfig>,
     user_agent: String,
     default_headers: HeaderMap,
-    proxy: Option<String>,
+    proxy_policy: crate::transport::ProxyPolicy,
     redirect_policy: RedirectPolicy,
     default_timeout: Option<Duration>,
 }
@@ -653,8 +653,15 @@ impl Http1ClientBuilder {
         self
     }
 
+    #[cfg(test)]
     pub fn proxy(mut self, proxy_url: impl Into<String>) -> Self {
-        self.proxy = Some(proxy_url.into());
+        let raw = proxy_url.into();
+        self.proxy_policy = crate::transport::ProxyPolicy::from_explicit_opt(Some(&raw));
+        self
+    }
+
+    pub fn proxy_policy(mut self, policy: crate::transport::ProxyPolicy) -> Self {
+        self.proxy_policy = policy;
         self
     }
 
@@ -674,12 +681,7 @@ impl Http1ClientBuilder {
                 "user-agent contains invalid HTTP header octets".to_string(),
             ));
         }
-        let proxy = match self
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let proxy = match self.proxy_policy.explicit_url() {
             Some(raw) => Some(ProxyConfig::parse(raw)?),
             None => None,
         };

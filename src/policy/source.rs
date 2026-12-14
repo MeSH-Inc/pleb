@@ -18,6 +18,18 @@ pub struct RawSourceCandidate {
     pub kind: RawSourceKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedRewriteCandidate {
+    pub feed_url: Url,
+}
+
+/// Resolve deterministic feed rewrites (e.g. anonymous Reddit `.rss`) kept
+/// strictly separate from forge raw-source rewrites so `pleb evidence capture`
+/// is never silently redirected to a feed.
+pub fn resolve_feed_rewrite(_url: &Url) -> Option<FeedRewriteCandidate> {
+    None
+}
+
 /// Resolve deterministic raw-source URLs for supported code forges
 /// (GitHub blobs, GitLab blobs, and GitHub Gists).
 pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {

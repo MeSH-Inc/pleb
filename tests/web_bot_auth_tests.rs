@@ -1324,7 +1324,7 @@ async fn proxy_sentinel_secrets_redacted_across_debug_and_cef_refuses_credential
 
     // 1. RuntimeConfig::Debug redacts proxy credentials, query, and fragment.
     let cfg = RuntimeConfig {
-        proxy: Some(cred_proxy.clone()),
+        proxy: pleb::transport::ProxyPolicy::Explicit(cred_proxy.clone()),
         cdp_url: Some(format!("wss://cdp.example.com/ws?token={QUERY}")),
         ..RuntimeConfig::default()
     };

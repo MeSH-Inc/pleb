@@ -412,6 +412,7 @@ fn canary_evaluator_rejects_nonempty_shell_and_separates_challenges() {
         timing_ms: 0,
         warning: None,
         focus_outcome: None,
+        find_result: None,
         resources: Vec::new(),
         sections: Vec::new(),
         tools: Vec::new(),

@@ -128,6 +128,9 @@ Options:
       --stage
           Stage one fetched asset into `<state_dir>/artifacts/` and print its local path
 
+      --find <QUERY>
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
+
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 
@@ -145,8 +148,11 @@ Options:
       --storage-state <PATH|->
           Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`
 
+      --cookie-header <->
+          Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`
+
       --cookie-domain <HOST>
-          Bare DNS hostname that pins cookie eligibility for `--storage-state`
+          Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`
 
       --output-dir <DIR>
           Private (`0700`) directory that receives staged files of an authenticated `--stage`, `--stage-resources` or `--resources diagrams|all`
@@ -274,7 +280,7 @@ Options:
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 
@@ -348,6 +354,9 @@ Arguments:
           Input file path, or `-` to read stdin
 
 Options:
+      --find <QUERY>
+          Search the complete extracted document for an exact case-insensitive phrase, returning matched sections or certifying absence
+
       --max-entries <N>
           Maximum feed entries (default 50). Byte limits keep whole entries
 
@@ -512,7 +521,7 @@ Options:
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 
@@ -669,15 +678,18 @@ Options:
       --storage-state <PATH|->
           Playwright `storageState.json` file with mode `0600`, or `-` to read it from stdin; requires `--cookie-domain`
 
+      --cookie-header <->
+          Read a raw `Cookie:` header (`name=value; ...`) from stdin (`-` only); requires `--cookie-domain`
+
       --cookie-domain <HOST>
-          Bare DNS hostname that pins cookie eligibility for `--storage-state`
+          Bare DNS hostname that pins cookie eligibility for `--storage-state` or `--cookie-header`
 
   -h, --help
           Print help (see a summary with '-h')
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 
@@ -781,7 +793,7 @@ Options:
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 
@@ -914,7 +926,7 @@ Options:
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 
@@ -1018,7 +1030,7 @@ Options:
 
 Network Options:
       --proxy <PROXY>
-          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`
+          SOCKS5 or HTTP proxy URL, such as `socks5://localhost:1080`, or `env` to opt in to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
           
           [env: PLEB_PROXY=]
 

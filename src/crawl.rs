@@ -316,7 +316,7 @@ fn validate_public_seed(ctx: &RuntimeContext, parsed: &Url, public_only: bool) -
     if ctx.is_authenticated() {
         anyhow::bail!("public-only traversal cannot run in authenticated mode");
     }
-    if ctx.config.proxy.is_some() {
+    if ctx.config.proxy.is_active() {
         anyhow::bail!("public-only traversal cannot run when an explicit proxy is configured");
     }
     if !matches!(parsed.scheme(), "http" | "https") {

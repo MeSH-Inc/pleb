@@ -2333,7 +2333,7 @@ async fn capture_rejects_authentication_proxy_and_private_cli_inputs() {
     assert_eq!(result.kind(), "invalid_input");
     assert!(result.to_string().contains("authenticated"));
     let mut context = RuntimeContext::new(real_runtime(state)).unwrap();
-    context.config.proxy = Some("socks5://127.0.0.1:9".into());
+    context.config.proxy = pleb::transport::ProxyPolicy::Explicit("socks5://127.0.0.1:9".into());
     let result = capture_public_snapshot(
         &context,
         &collection,

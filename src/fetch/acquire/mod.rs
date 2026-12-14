@@ -417,7 +417,7 @@ pub(super) async fn acquire_page(
         )));
     }
     if render_mode == RenderMode::Cdp {
-        if ctx.config.proxy.is_some() {
+        if ctx.config.proxy.is_active() {
             return Err(FetchError::CdpUnavailable(
                 "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
                     .to_string(),

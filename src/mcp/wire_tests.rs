@@ -53,6 +53,7 @@ fn batch_item(url: &str, body: &str, metadata_only: bool) -> BatchItemResult {
             timing_ms: 1,
             warning: None,
             focus_outcome: None,
+            find_result: None,
             representation_url: None,
             feed_ends: None,
             pre_slice_sections: None,

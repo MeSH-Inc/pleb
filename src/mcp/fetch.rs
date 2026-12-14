@@ -423,6 +423,7 @@ pub(super) fn preflight_mcp_batch<'a>(
                     content_bytes: 0,
                     warning: None,
                     focus_outcome: None,
+                    find_result: None,
                     content: None,
                     resources: Vec::new(),
                     sections: Vec::new(),

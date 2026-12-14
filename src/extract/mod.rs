@@ -119,6 +119,17 @@ pub enum ExtractionScope {
     Full,
 }
 
+impl ExtractionScope {
+    /// Canonical lowercase name matching CLI/JSON contracts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Article => "article",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Hidden-panel reveal policy.
 ///
 /// Browser renders click matching controls before capture; every path then rescues
@@ -182,6 +193,8 @@ pub struct ExtractOptions {
     pub max_bytes: Option<usize>,
     pub max_entries: Option<usize>,
     pub focus: Option<String>,
+    /// Whole-document exact case-insensitive phrase search (CLI-only `--find`).
+    pub find: Option<String>,
     /// Crawls keep page metadata but omit unrelated body text.
     pub condense_focus_misses: bool,
     pub sections: Vec<String>,
@@ -202,6 +215,7 @@ impl Default for ExtractOptions {
             max_bytes: None,
             max_entries: None,
             focus: None,
+            find: None,
             condense_focus_misses: false,
             sections: Vec::new(),
             resource_kinds: Vec::new(),
@@ -213,19 +227,30 @@ impl Default for ExtractOptions {
 
 impl ExtractOptions {
     /// Checks the projection and slicing rules that argument validation enforces.
-    pub(crate) fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
+    pub fn validate_projection(&self) -> std::result::Result<(), ArgumentError> {
         crate::arguments::document::check_projection(
             self.format,
             self.focus.is_some(),
             self.sections.len(),
             self.outline,
             self.offset as u64,
-        )
+        )?;
+        if self.find.is_some() {
+            crate::arguments::document::check_find(
+                self.format,
+                self.focus.is_some(),
+                self.sections.len(),
+                self.outline,
+                self.offset as u64,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn has_projection_or_slice(&self) -> bool {
         self.max_bytes.is_some()
             || self.focus.is_some()
+            || self.find.is_some()
             || !self.sections.is_empty()
             || self.outline
             || self.offset > 0
@@ -236,6 +261,7 @@ impl ExtractOptions {
             && !self.outline
             && self.sections.is_empty()
             && self.focus.is_none()
+            && self.find.is_none()
     }
 
     pub fn sections_cue(
@@ -254,6 +280,7 @@ impl ExtractOptions {
         Self {
             max_bytes: None,
             focus: None,
+            find: None,
             sections: Vec::new(),
             outline: false,
             offset: 0,
@@ -319,9 +346,42 @@ pub enum FocusOutcome {
     NoMatch,
 }
 
+/// One section-anchored match returned by CLI-only `--find`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FindMatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    pub snippet: String,
+}
+
+/// Whole-document exact phrase search outcome returned by CLI-only `--find`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FindResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub checked_scope: String,
+    pub complete: bool,
+    pub certified_absent: bool,
+    pub total_matches: usize,
+    pub expanded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<FindMatch>,
+}
+
+impl FindResult {
+    /// Attach acquisition provenance and enforce completeness honesty (`certified_absent`
+    /// is true only when both extraction and upstream acquisition are complete with 0 matches).
+    pub fn finalize_provenance(&mut self, digest: String, source_complete: bool) {
+        self.digest = Some(digest);
+        self.complete &= source_complete;
+        self.certified_absent = self.complete && self.total_matches == 0;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
+    pub find_result: Option<FindResult>,
     pub title: Option<String>,
     pub author: Option<String>,
     pub published_date: Option<String>,

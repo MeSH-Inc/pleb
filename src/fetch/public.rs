@@ -45,7 +45,7 @@ pub(crate) fn public_egress(ctx: &RuntimeContext) -> Result<bool, PublicRequestE
     if ctx.is_authenticated() {
         return Err(PublicRequestError::AuthenticatedRuntime);
     }
-    if ctx.config.proxy.is_some() {
+    if ctx.config.proxy.is_active() {
         return Err(PublicRequestError::ExplicitProxy);
     }
     Ok(!ctx.config.allow_local_mcp_batch_for_tests)
@@ -320,7 +320,9 @@ mod tests {
     fn public_requests_reject_authenticated_and_proxy_runtimes() {
         let directory = StateDirectory::new();
         let proxy = RuntimeContext::new(RuntimeConfig {
-            proxy: Some("http://proxy.example.com:8080".to_owned()),
+            proxy: crate::transport::ProxyPolicy::Explicit(
+                "http://proxy.example.com:8080".to_owned(),
+            ),
             ..directory.config()
         })
         .unwrap();

@@ -5512,6 +5512,9 @@
                 "content_type": {
                   "type": "string"
                 },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -5587,6 +5590,59 @@
                 "timing_ms",
                 "title",
                 "truncated"
+              ],
+              "type": "object"
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
               ],
               "type": "object"
             },
@@ -8034,6 +8090,9 @@
                 "final_url": {
                   "type": "string"
                 },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -8149,6 +8208,59 @@
                 "incomplete_shell",
                 "image_only_document"
               ]
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
+              ],
+              "type": "object"
             },
             "ResourceDescriptor": {
               "properties": {
@@ -8407,6 +8519,9 @@
                 "final_url": {
                   "type": "string"
                 },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -8499,6 +8614,59 @@
                 "title",
                 "truncated",
                 "url"
+              ],
+              "type": "object"
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
               ],
               "type": "object"
             },
@@ -8833,6 +9001,9 @@
                 "final_url": {
                   "type": "string"
                 },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -8948,6 +9119,59 @@
                 "incomplete_shell",
                 "image_only_document"
               ]
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
+              ],
+              "type": "object"
             },
             "ResourceDescriptor": {
               "properties": {
@@ -9237,6 +9461,9 @@
                 "final_url": {
                   "type": "string"
                 },
+                "find_result": {
+                  "$ref": "#/$defs/FindResult"
+                },
                 "focus_outcome": {
                   "enum": [
                     "ranked",
@@ -9328,6 +9555,59 @@
                 "title",
                 "truncated",
                 "url"
+              ],
+              "type": "object"
+            },
+            "FindMatch": {
+              "properties": {
+                "section": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "snippet"
+              ],
+              "type": "object"
+            },
+            "FindResult": {
+              "properties": {
+                "certified_absent": {
+                  "type": "boolean"
+                },
+                "checked_scope": {
+                  "type": "string"
+                },
+                "complete": {
+                  "type": "boolean"
+                },
+                "digest": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "expanded": {
+                  "type": "boolean"
+                },
+                "matches": {
+                  "items": {
+                    "$ref": "#/$defs/FindMatch"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                },
+                "total_matches": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "certified_absent",
+                "checked_scope",
+                "complete",
+                "expanded",
+                "total_matches"
               ],
               "type": "object"
             },

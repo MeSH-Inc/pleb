@@ -283,7 +283,7 @@ pub struct CefRenderer {
     cache_dir: Option<PathBuf>,
     daemon_executable: Option<PathBuf>,
     renderer_executable: Option<PathBuf>,
-    proxy: Option<String>,
+    proxy: crate::transport::ProxyPolicy,
     idle_timeout: Duration,
     use_daemon: bool,
     verbose: bool,
@@ -300,7 +300,7 @@ impl CefRenderer {
             cache_dir: None,
             daemon_executable: None,
             renderer_executable: None,
-            proxy: None,
+            proxy: crate::transport::ProxyPolicy::Direct,
             idle_timeout: Duration::ZERO,
             use_daemon: false,
             verbose: false,
@@ -312,6 +312,22 @@ impl CefRenderer {
     pub fn new(
         state_dir: PathBuf,
         proxy: Option<String>,
+        idle_timeout: Duration,
+        use_daemon: bool,
+        verbose: bool,
+    ) -> Self {
+        Self::new_with_policy(
+            state_dir,
+            crate::transport::ProxyPolicy::from_explicit_opt(proxy.as_deref()),
+            idle_timeout,
+            use_daemon,
+            verbose,
+        )
+    }
+
+    pub fn new_with_policy(
+        state_dir: PathBuf,
+        proxy: crate::transport::ProxyPolicy,
         idle_timeout: Duration,
         use_daemon: bool,
         verbose: bool,
@@ -389,17 +405,15 @@ impl CefRenderer {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
         }
-        if let Some(ref proxy) = self.proxy {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                validate_cef_proxy_arg(trimmed)?;
-            }
+        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefStartupError)?;
+        if let Some(proxy) = resolved_proxy {
+            validate_cef_proxy_arg(proxy)?;
         }
         #[cfg(unix)]
         if self.use_daemon && self.renderer_executable.is_none() {
             return crate::daemon::daemon_cef_render_with_executable(
                 &self.state_dir,
-                self.proxy.as_deref(),
+                resolved_proxy,
                 timeout,
                 self.idle_timeout,
                 self.verbose,
@@ -593,12 +607,10 @@ impl CefRenderer {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
         }
 
-        if let Some(ref proxy) = self.proxy {
-            let trimmed = proxy.trim();
-            if !trimmed.is_empty() {
-                let sanitized = validate_cef_proxy_arg(trimmed)?;
-                cmd.arg(format!("--proxy-server={sanitized}"));
-            }
+        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefStartupError)?;
+        if let Some(proxy) = resolved_proxy {
+            let sanitized = validate_cef_proxy_arg(proxy)?;
+            cmd.arg(format!("--proxy-server={sanitized}"));
         }
 
         #[cfg(target_os = "linux")]

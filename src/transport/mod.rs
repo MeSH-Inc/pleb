@@ -8,8 +8,11 @@ pub(crate) mod encoding;
 pub(crate) mod http1;
 #[doc(hidden)]
 pub use http1::fuzz_parse_http1_bytes;
+pub mod proxy;
 pub mod reveal;
 pub mod web_bot_auth;
+
+pub use proxy::{NoProxyRule, ProxyPolicy};
 
 pub use reveal::{
     BrowserCaptureMetadata, CapturedDataset, RevealedPanelKind, RevealedPanelSnapshot,
@@ -630,14 +633,11 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
-fn build_http1_client(proxy: Option<&str>) -> Result<http1::Http1Client> {
-    let mut builder = http1::Http1Client::builder(shared_http1_tls_config()?)
+fn build_http1_client(proxy: &ProxyPolicy) -> Result<http1::Http1Client> {
+    let builder = http1::Http1Client::builder(shared_http1_tls_config()?)
         .user_agent(chrome_user_agent())
-        .redirect_policy(http1::RedirectPolicy::None);
-
-    if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.proxy(proxy_url);
-    }
+        .redirect_policy(http1::RedirectPolicy::None)
+        .proxy_policy(proxy.clone());
 
     Ok(builder.build()?)
 }
@@ -647,7 +647,7 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_http1_client(None)?;
+    let client = build_http1_client(&ProxyPolicy::Direct)?;
     let _ = CLIENT.set(client.clone());
     Ok(CLIENT.get().cloned().unwrap_or(client))
 }
@@ -658,11 +658,18 @@ impl TransportClient {
     }
 
     pub fn new_direct(storage_path: &Path, proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
+        Self::new_direct_with_policy(storage_path, ProxyPolicy::from_explicit_opt(proxy), timeout)
+    }
+
+    pub fn new_direct_with_policy(
+        storage_path: &Path,
+        proxy: ProxyPolicy,
+        timeout: Duration,
+    ) -> Result<Self> {
         // Cronet's prebuilt library ignores experimental "proxy_rules" and would silently
-        // fail open to direct egress. Route explicit --proxy traffic to the owned HTTP/1.1
+        // fail open to direct egress. Route any active proxy policy to the owned HTTP/1.1
         // client so proxy routing is enforced and fails closed when the proxy is unreachable.
-        if has_explicit_proxy {
+        if proxy.is_active() {
             return Self::new_http1_inner(proxy, timeout, true);
         }
         #[cfg(feature = "cronet")]
@@ -684,6 +691,10 @@ impl TransportClient {
     /// Build a direct owned HTTP/1.1 client used as a bounded fallback when
     /// primary HTTP/2 or QUIC connections reset across retries.
     pub fn new_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        Self::new_http1_with_policy(ProxyPolicy::from_explicit_opt(proxy), timeout)
+    }
+
+    pub fn new_http1_with_policy(proxy: ProxyPolicy, timeout: Duration) -> Result<Self> {
         Self::new_http1_inner(proxy, timeout, true)
     }
 
@@ -691,9 +702,12 @@ impl TransportClient {
     /// Cronet engine without `storage_path`, or cookieless single-hop HTTP/1.1 client)
     /// for authenticated sessions.
     pub fn new_ephemeral_direct(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
-        if has_explicit_proxy {
-            return Self::new_ephemeral_http1(proxy, timeout);
+        Self::new_ephemeral_direct_with_policy(ProxyPolicy::from_explicit_opt(proxy), timeout)
+    }
+
+    pub fn new_ephemeral_direct_with_policy(proxy: ProxyPolicy, timeout: Duration) -> Result<Self> {
+        if proxy.is_active() {
+            return Self::new_ephemeral_http1_with_policy(proxy, timeout);
         }
         #[cfg(feature = "cronet")]
         {
@@ -706,15 +720,19 @@ impl TransportClient {
         }
         #[cfg(not(feature = "cronet"))]
         {
-            Self::new_ephemeral_http1(proxy, timeout)
+            Self::new_ephemeral_http1_with_policy(proxy, timeout)
         }
     }
 
     /// Build an invocation-owned cookieless, single-hop HTTP/1.1 client
     /// for authenticated sessions.
     pub fn new_ephemeral_http1(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
-        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
-        let client = build_http1_client(proxy)?;
+        Self::new_ephemeral_http1_with_policy(ProxyPolicy::from_explicit_opt(proxy), timeout)
+    }
+
+    pub fn new_ephemeral_http1_with_policy(proxy: ProxyPolicy, timeout: Duration) -> Result<Self> {
+        let has_explicit_proxy = proxy.is_active();
+        let client = build_http1_client(&proxy)?;
         Ok(Self {
             backend: TransportBackend::Http1 {
                 client,
@@ -728,12 +746,19 @@ impl TransportClient {
     /// Build a separate anonymous cookieless HTTP/1.1 client (with standard
     /// safe redirect policy) for `robots.txt` lookups under authenticated mode.
     pub fn new_anonymous_cookieless(proxy: Option<&str>, timeout: Duration) -> Result<Self> {
+        Self::new_anonymous_cookieless_with_policy(ProxyPolicy::from_explicit_opt(proxy), timeout)
+    }
+
+    pub fn new_anonymous_cookieless_with_policy(
+        proxy: ProxyPolicy,
+        timeout: Duration,
+    ) -> Result<Self> {
         Self::new_http1_inner(proxy, timeout, false)
     }
 
-    fn new_http1_inner(proxy: Option<&str>, timeout: Duration, cookie_store: bool) -> Result<Self> {
-        let has_explicit_proxy = proxy.map(str::trim).is_some_and(|s| !s.is_empty());
-        let client = build_http1_client(proxy)?;
+    fn new_http1_inner(proxy: ProxyPolicy, timeout: Duration, cookie_store: bool) -> Result<Self> {
+        let has_explicit_proxy = proxy.is_active();
+        let client = build_http1_client(&proxy)?;
         let cookie_jar =
             cookie_store.then(|| Arc::new(std::sync::Mutex::new(SessionCookieJar::default())));
 
