@@ -308,6 +308,22 @@ Limits of this result:
 | Barrier | Commit | Climb dev / holdout / all | Published dev / holdout / all | code\_edit | table\_edit | table\_TEDS | text\_edit | formula\_edit | Scrapinghub F1 |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline, 2026-12-13 | `a0a1672` | 0.7010 / 0.7045 / 0.7038 | 0.6512 / 0.6534 / 0.6530 | 0.8199 | 0.3380 | 0.5180 | 0.7518 | 0.1860 | 0.862 |
+| After the A12 article-root change, 2026-12-13 | `1a3d497` | 0.7192 / 0.7240 / 0.7231 | 0.6688 / 0.6722 / 0.6715 | 0.8126 | 0.3676 | 0.5508 | 0.7749 | 0.1927 | 0.911 (A12) |
+
+#### Re-score after the A12 change
+
+The A12 article-root change landed while this section was being written, tuned on Scrapinghub and before `docs/36` existed. It was re-scored here from a clean build of `1a3d497` as the first use of the `compare` gate. The holdout pages had not been seen by anyone, so this is a blind test of that change.
+
+| Split | Pages | ΔF1 (climb) | 95% interval | ΔPrecision | ΔRecall | Pages gaining > 0.10 | Pages losing > 0.10 |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+| Dev | 1,497 | +0.0182 | [+0.0147, +0.0216] | +0.0403 | −0.0170 | 111 | 18 |
+| Holdout | 6,312 | +0.0195 | [+0.0178, +0.0211] | +0.0401 | −0.0150 | 470 | 46 |
+| All | 7,809 | +0.0192 | [+0.0178, +0.0207] | +0.0401 | −0.0154 | 581 | 64 |
+
+- **It generalises.** The holdout gain is as large as the dev gain, the published score rises 0.653 → 0.672 (now above Readability, 0.042 below magic-html), and `--scope clean` and the three calibration baselines are unchanged to four decimals.
+- **It costs recall, which Scrapinghub did not show.** Scrapinghub recall moved 0.977 → 0.976; here recall falls 0.015. On dev, 60 of 1,497 pages lose more than 0.10 recall and 14 lose more than 0.50, and those 60 pages account for 0.012 of the 0.017 drop. The worst case went from a perfect score to recall 0.28 (output 45,879 → 13,325 characters against 45,815 annotated): the descent chose one container of a body that is split across several.
+- **Gate verdict.** Under `docs/36` §5 this change passes the gain, ratio and other-row conditions and fails two: the recall floor (−0.017 against −0.005) and the rule that no dev loser may show main content removed. It stays on `main` because it predates the protocol and is net positive; recovering those pages is the first item under hill H2.
+- Structure metrics on the 545 subset: `text_edit` +0.023, `table_edit` +0.030, `table_TEDS` +0.033, `code_edit` −0.007. Empty outputs in text mode rose from 22 to 37 pages.
 
 ---
 
@@ -358,7 +374,7 @@ Everything in this part comes from public pages, registries and the GitHub API r
 | Question | Public reference point | `pleb` number |
 | :--- | :--- | :--- |
 | Article body extraction | Scrapinghub benchmark: rs_trafilatura 0.970, Trafilatura 0.958, Readability.js 0.947 F1 | **Measured: 0.862 → 0.911** (A11, A12); 0.059 behind the leader, all of it precision |
-| Mixed-page extraction incl. code and tables | WebMainBench: magic-html 0.714, Readability 0.654, Trafilatura 0.640 ROUGE-5 F1; model-based 0.85–0.91 | **Measured: 0.653** (A13) — level with Readability; code 0.820 and tables 0.338 lead the heuristic rows; precision and formula escaping trail |
+| Mixed-page extraction incl. code and tables | WebMainBench: magic-html 0.714, Readability 0.654, Trafilatura 0.640 ROUGE-5 F1; model-based 0.85–0.91 | **Measured: 0.653 → 0.672** (A13) — above Readability, 0.042 below magic-html; code 0.820 and tables 0.338 lead the heuristic rows; precision and formula escaping trail |
 | Unblock rate without evasion | Wick Cronet-only 17/25 | None recorded (`tests/unblock_canary_tests.rs` exists; no published rate) |
 | Live head-to-head vs Jina Reader and Firecrawl | — | Harness track exists, not run |
 | Search answer quality | AIMultiple: Parallel 87.0%, Exa 82.6%, Brave 77.9%, Tavily 70.6% ([page](https://aimultiple.com/agentic-search)) | None; `pleb` federates these providers, so its ceiling is theirs |
@@ -369,12 +385,12 @@ Everything in this part comes from public pages, registries and the GitHub API r
 
 On article-body extraction it is measurably behind: F1 0.911 (0.862 before the A12 climb) against 0.970 for the best deterministic extractor on the Scrapinghub benchmark, above goose3 and `dom_smoothie` and below Readability.js at 0.947. The deficit is boilerplate retained after and before the article on news pages, not lost content.
 
-On mixed pages it is mid-field among heuristic extractors and far from the model-based leaders: ROUGE-5 F1 0.653 on WebMainBench (A13), level with Readability, above Trafilatura, 0.061 below magic-html and 0.19–0.26 below the model rows. The predicted structural advantage is real but narrow: code fidelity (0.820) and table fidelity (0.338 / 0.518) beat every heuristic extractor and match a small model, while precision is again the weakest of the field and formulas are damaged by TeX escaping. Unblock rate remains unscored on any external benchmark.
+On mixed pages it is mid-field among heuristic extractors and far from the model-based leaders: ROUGE-5 F1 0.672 on WebMainBench after the A12 change (0.653 before; A13), above Readability and Trafilatura, 0.042 below magic-html and 0.17–0.24 below the model rows. The predicted structural advantage is real but narrow: code fidelity (0.820) and table fidelity (0.338 / 0.518) beat every heuristic extractor and match a small model, while precision is again the weakest of the field and formulas are damaged by TeX escaping. Unblock rate remains unscored on any external benchmark.
 
 ### B4. Next hills, in order of evidential value
 
 1. Close the article-precision gap found in A11. Capture the worst news pages (trailing related-article blocks, footers, wrong-article selection) as `frontier` fixtures and climb them structurally; re-score after each wave. Done: first score (0.862) and first climb (0.911, A12). Next: wrong-root selection on multi-`<article>` pages, then sibling teaser and comment blocks on landmark-free pages. Target: Readability.js parity (0.947) first, then 0.96.
-2. Climb WebMainBench under `docs/36`. Done: first score recorded (0.653 direct, 0.704 dialect-neutral; A13). Targets in order: pass magic-html (0.714) on the direct score, then 0.75; lift `formula_edit` above the heuristic rows by ending TeX escaping; lift `table_edit` past 0.40.
+2. Climb WebMainBench under `docs/36`. Done: first score (0.653 direct, 0.704 dialect-neutral) and re-score after the A12 change (0.672 / 0.723; A13). Next: recover the pages where A12 dropped body content (recall −0.015). Targets in order: pass magic-html (0.714) on the direct score, then 0.75; lift `formula_edit` above the heuristic rows by ending TeX escaping; lift `table_edit` past 0.40.
 3. Run the live track of `bench/task_eval` against Jina Reader and Firecrawl and record the result.
 4. Publish a no-evasion unblock rate from the canary set, stated beside Wick's Cronet-only figure.
 5. Resolve the `pleb_mcp_focus` 1/4 honest-unavailable result from A10.

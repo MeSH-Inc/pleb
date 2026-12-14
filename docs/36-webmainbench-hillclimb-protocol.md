@@ -1,6 +1,6 @@
 # 36 — WebMainBench Hill-Climb Protocol
 
-Status: proposed 2026-12-13. Baseline is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`). Harness and pins are in `bench/webmainbench/README.md`.
+Status: proposed 2026-12-13. The first measurement is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`); the reference for the next climb is `main` at `1a3d497`, re-scored in the same section. Harness and pins are in `bench/webmainbench/README.md`.
 
 This protocol governs how `pleb`'s extraction is improved against WebMainBench. It extends `docs/02` (two-tier corpus, lexicographic Pareto gate, generator–verifier separation, subtraction passes) and `AGENTS.md` (three-tier iteration); where this document is silent, those apply.
 
@@ -19,17 +19,17 @@ A change that raises the benchmark score without a fixture explaining the mechan
 
 All numbers come from `bench/webmainbench/score.py` and the benchmark's own scorers.
 
-| Role | Metric | Baseline (dev / holdout / all) |
+| Role | Metric | `main` at `1a3d497` (dev / holdout / all) |
 | :--- | :--- | :--- |
-| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7010 / 0.7045 / 0.7038 |
-| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6512 / 0.6534 / 0.6530 |
-| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8405 / 0.8389 / 0.8392 |
+| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7192 / 0.7240 / 0.7231 |
+| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6688 / 0.6722 / 0.6715 |
+| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8235 / 0.8239 / 0.8238 |
 | Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6388 / 0.6381 |
-| Structure guards (545 subset, all) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8199, 0.3380, 0.5180, 0.7518 |
-| Formula metric (545 subset, all) | `formula_edit`, no-LLM scorer | 0.1860 |
-| Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11) | 0.862 |
+| Structure guards (545 subset, all) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8126, 0.3676, 0.5508, 0.7749 |
+| Formula metric (545 subset, all) | `formula_edit`, no-LLM scorer | 0.1927 |
+| Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11, §A12) | 0.911 |
 
-Why the climb metric is the renormalised row: the published row loses 0.051 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
+Why the climb metric is the renormalised row: the published row loses about 0.05 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
 
 **Changing `pleb`'s Markdown dialect to raise the published score is out of scope for this protocol.** A dialect change needs its own justification from agent-task evidence (`bench/task_eval`, SREP).
 
@@ -94,18 +94,18 @@ A wave is 3–6 accepted climb commits or one week, whichever comes first. At th
 
 ## 7. Hills, in climbing order
 
-Sizes come from the baseline run (`docs/35` §A13). Order is by expected gain per unit of risk.
+Sizes come from the first measurement at `a0a1672` (`docs/35` §A13) unless a row says otherwise. Order is by expected gain per unit of risk.
 
 | # | Hill | Evidence at baseline | Seam | First target |
 | :-- | :--- | :--- | :--- | :--- |
 | H1 | **TeX escaped inside math delimiters** | `formula_edit` 0.186 against 0.29–0.31 for other heuristics; 66 of 98 TeX-bearing subset pages affected | `src/extract/` Markdown writer | `formula_edit` ≥ 0.31 with no other guard moving |
-| H2 | **Trailing and leading boilerplate** under `--scope article` | 25.3% of pages are over-inclusion; median output 1.16× annotated length, p90 2.65×; same finding as Scrapinghub | `src/extract/dom.rs` root selection and pruning | Climb metric +0.02; Scrapinghub rises with it |
+| H2 | **Article root: recover split bodies, then trim further** | The A12 descent gained +0.019 and holds on holdout, but 60 of 1,497 dev pages lose more than 0.10 recall (14 lose more than 0.50) where the body spans sibling containers. Before it, 25.3% of pages were over-inclusion with median output 1.16× annotated length | `src/extract/dom.rs` `narrow_article_root` and pruning | First: dev recall back to ≥ 0.835 with no F1 loss. Then: climb metric +0.02 |
 | H3 | **Layout tables and table-adjacent chrome** | Table-tagged pages (47% of the set) score 0.571 against 0.726 without | table classification, data versus layout | Table slice +0.03 on dev |
 | H4 | **Misses** | 252 pages (3.2%) below 0.2 on both precision and recall; 7 empty outputs | root selection fallbacks | Halve the dev miss count |
 | H5 | **Comment and thread boundaries** | Conversational pages: precision 0.544 at recall 0.783; already the best heuristic row | thread structure | Conversational slice +0.02 without recall loss |
 | H6 | **Table fidelity** | `table_edit` 0.338, `table_TEDS` 0.518; model leader 0.678 / 0.739 | table writer | `table_edit` ≥ 0.40 |
 
-H1 goes first because it is narrow, mechanical and nearly free of selection risk, which makes it the right dry run for the gate itself. H2 is the largest and overlaps the article-precision work already queued in `docs/35` §B4 item 1; that work should adopt this gate so that one change is not tuned on Scrapinghub and then re-tuned here.
+H1 goes first because it is narrow, mechanical and nearly free of selection risk, which makes it the right dry run for the gate itself. H2 is the largest and is the same work as `docs/35` §B4 item 1. Its first step is already known: the A12 change was tuned on Scrapinghub alone, where recall did not move, and the re-score here found the recall it costs on other page shapes. Further article-root changes should pass this gate before landing so that one benchmark's blind spot is not paid for on the other.
 
 Not hills under this protocol: Markdown dialect (§2), language-specific tokenisation, and the 2 pages whose recorded URL carries userinfo (rejecting credentials in `--url` is intended; the harness could strip them, but two pages do not move the score).
 
@@ -113,7 +113,8 @@ Not hills under this protocol: Markdown dialect (§2), language-specific tokenis
 
 | Milestone | Climb metric (all) | Published metric (all) | Meaning |
 | :--- | ---: | ---: | :--- |
-| Baseline | 0.704 | 0.653 | Level with Readability |
+| First measurement (`a0a1672`) | 0.704 | 0.653 | Level with Readability |
+| `main` at `1a3d497` | 0.723 | 0.672 | Above Readability, below magic-html |
 | M1 | 0.735 | ≥ 0.680 | Clear of every re-run heuristic baseline on content selection |
 | M2 | 0.765 | ≥ 0.714 | Published score passes magic-html |
 | M3 | 0.80 | ≥ 0.75 | Best deterministic extractor on the board by a margin |
