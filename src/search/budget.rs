@@ -424,9 +424,14 @@ pub(crate) fn parse_brave_rate_headers(
         values.last()?.parse().ok()
     }
     let remaining = month_value(remaining)?;
+    let limit = month_value(limit);
+    // Metered (pay-as-you-go) plans report a monthly limit of 0: no monthly cap to track.
+    if limit == Some(0) {
+        return None;
+    }
     Some(BudgetSnapshot {
         remaining,
-        limit: month_value(limit),
+        limit,
         cycle_start_epoch_secs: None,
         cycle_end_epoch_secs: month_value(reset).map(|secs| now_secs.saturating_add(secs)),
         source: BudgetSource::Header,
@@ -778,6 +783,10 @@ mod tests {
         assert_eq!(s.limit, Some(2000));
         assert_eq!(s.cycle_end_epoch_secs, Some(86_500));
         assert!(parse_brave_rate_headers(Some("1"), Some("1"), None, 0).is_none());
+        // Live metered plans answer `1, 0` for both: uncapped, not exhausted.
+        assert!(
+            parse_brave_rate_headers(Some("1, 0"), Some("1, 0"), Some("1, 86400"), 0).is_none()
+        );
     }
 
     #[test]

@@ -525,6 +525,14 @@ pub(crate) fn record_outcome_sync(
             entry.last_error_status = None;
             match observed {
                 Some(snapshot) => entry.budget = Some(snapshot),
+                // A header-reporting provider that stopped reporting a monthly cap is uncapped.
+                None if entry
+                    .budget
+                    .as_ref()
+                    .is_some_and(|b| b.source == super::budget::BudgetSource::Header) =>
+                {
+                    entry.budget = None;
+                }
                 None => {
                     if let Some(budget) = entry.budget.as_mut() {
                         budget.remaining = budget.remaining.saturating_sub(cost);

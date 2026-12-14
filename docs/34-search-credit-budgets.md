@@ -49,7 +49,7 @@ Out of scope: Firecrawl scraping (pleb fetches and extracts itself; search reque
 
 | Provider | Source | Refresh |
 |---|---|---|
-| brave | `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset` (second value = month) on every response | passive, free |
+| brave | `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset` (second value = month) on every response | passive, free; a monthly limit of `0` (metered plans, observed live 2026-12-13) means uncapped and drops the snapshot |
 | tavily | `GET https://api.tavily.com/usage` → `account.plan_usage` / `account.plan_limit` (fallback `key.usage` / `key.limit`) | usage endpoint, TTL 1 h |
 | firecrawl | `GET https://api.firecrawl.dev/v2/team/credit-usage` → `remainingCredits`, `planCredits`, `billingPeriodStart/End` | usage endpoint, TTL 1 h |
 | serper, exa | user budget (`pleb auth budget <p> --monthly N` or `--once N`), decremented locally | local |
