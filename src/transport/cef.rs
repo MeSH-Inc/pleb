@@ -1085,12 +1085,32 @@ fn append_stderr_tail(msg: String, tail: &Mutex<Vec<u8>>) -> String {
     }
 }
 
+/// The command that installs the CEF renderer for this binary: the install script shipped
+/// beside it (`<prefix>/share/pleb/scripts`, as Homebrew lays it out) when present, else the
+/// script in a source checkout, which crates.io installs do not have.
 pub fn rebuild_command_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "bash scripts/install-cef-mac.sh --force"
-    } else {
-        "bash scripts/install-cef-linux.sh --force"
-    }
+    static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HINT.get_or_init(|| {
+        let script = if cfg!(target_os = "macos") {
+            "install-cef-mac.sh"
+        } else {
+            "install-cef-linux.sh"
+        };
+        let shipped = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .ok()
+            .and_then(|exe| {
+                let prefix = exe.parent()?.parent()?;
+                let path = prefix.join("share/pleb/scripts").join(script);
+                path.is_file().then_some(path)
+            });
+        match shipped {
+            Some(path) => format!("bash \"{}\" --force", path.display()),
+            None => format!(
+                "bash scripts/{script} --force (from a checkout of https://github.com/MeSH-Inc/pleb)"
+            ),
+        }
+    })
 }
 
 pub fn probe_renderer_in(state_dir: &Path) -> RendererProbe {

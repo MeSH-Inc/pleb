@@ -492,7 +492,7 @@ Options:
       --site <SITE>
           Domain filter.
           
-          Prepends `site:<domain>` to the query.
+          Prepends `site:<domain>` to the query and drops results outside it.
 
       --urls-only
           Bare URLs only

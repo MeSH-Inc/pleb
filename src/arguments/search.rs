@@ -34,7 +34,7 @@ pub struct SearchArguments {
     pub freshness: Option<Freshness>,
     /// Domain filter.
     ///
-    /// Prepends `site:<domain>` to the query.
+    /// Prepends `site:<domain>` to the query and drops results outside it.
     #[arg(long)]
     #[serde(default)]
     pub site: Option<NonblankString>,

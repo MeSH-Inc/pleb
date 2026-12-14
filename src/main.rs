@@ -265,9 +265,11 @@ fn try_run_sync(cli: Cli) -> evidence_command::SyncDispatch<Cli> {
                     .collect();
             }
             if !remove {
-                report.search_onboarding = search::search_provider_statuses(&config.state_dir)
-                    .ok()
-                    .map(|statuses| search::search_onboarding(&config.state_dir, &statuses));
+                report.search_onboarding =
+                    Some(match search::search_provider_statuses(&config.state_dir) {
+                        Ok(statuses) => search::search_onboarding(&config.state_dir, &statuses),
+                        Err(err) => search::SearchOnboarding::unknown(err),
+                    });
             }
             if json {
                 print_json(&report)?;

@@ -242,6 +242,7 @@ fn record_reservation(
 pub(crate) async fn reserve_dispatch(
     state_dir: &Path,
     ordered_candidates: Vec<ConcreteProvider>,
+    conserve: Vec<ConcreteProvider>,
     fingerprints: BTreeMap<ConcreteProvider, String>,
     timeout_ms: u64,
 ) -> Result<DispatchDecision> {
@@ -250,6 +251,7 @@ pub(crate) async fn reserve_dispatch(
         reserve_dispatch_sync(
             &dir,
             &ordered_candidates,
+            &conserve,
             &fingerprints,
             now_epoch_ms(),
             timeout_ms,
@@ -259,9 +261,12 @@ pub(crate) async fn reserve_dispatch(
     .map_err(|e| anyhow::anyhow!("search state task failed: {e}"))?
 }
 
+/// `conserve` lists budget-conserved providers: a Brave burst never spills onto them, since
+/// waiting out Brave's pacing slot (at most about a second) costs less than their credits.
 pub fn reserve_dispatch_sync(
     state_dir: &Path,
     ordered_candidates: &[ConcreteProvider],
+    conserve: &[ConcreteProvider],
     fingerprints: &BTreeMap<ConcreteProvider, String>,
     now_ms: u64,
     timeout_ms: u64,
@@ -306,11 +311,11 @@ pub fn reserve_dispatch_sync(
         if let Some(&alt) = healthy
             .iter()
             .skip(1)
-            .find(|&&p| p != ConcreteProvider::DuckDuckGo)
+            .find(|&&p| p != ConcreteProvider::DuckDuckGo && !conserve.contains(&p))
         {
             selected = alt;
         } else {
-            // Brave is the only healthy configured provider: reserve next pacing slot.
+            // No other healthy provider worth spending on: reserve Brave's next pacing slot.
             let cap = timeout_ms.min(BRAVE_MAX_PACING_WAIT_MS);
             let raw_wait = brave_prev_ms
                 .saturating_add(BRAVE_BURST_WINDOW_MS)

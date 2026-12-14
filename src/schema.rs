@@ -881,8 +881,11 @@ fn output_definitions() -> Value {
     });
     // Assigned outside the literal above, which is at the `json!` recursion limit.
     structured["SearchOnboarding"] = object(
-        json!({"state": {"enum": ["pending", "declined", "configured"]}}),
-        json!({"missing": nonempty_array(reference("MissingSearchProvider")), "next": string}),
+        json!({"state": {"enum": ["pending", "declined", "configured", "unknown"]}}),
+        json!({
+            "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
+            "error": string,
+        }),
     );
     structured["MissingSearchProvider"] = object(
         json!({

@@ -541,7 +541,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
                   "text": "Fallback body text"
                 },
                 {
-                  "url": "https://crdt.tech/",
+                  "url": "https://www.inkandswitch.com/crdt/",
                   "text": "Fallback text only"
                 }
               ]
@@ -676,7 +676,7 @@ async fn tavily_serper_exa_searxng_protocol_and_mapping() {
     assert_eq!(resp.results.len(), 2);
     assert_eq!(resp.results[0].snippet, "Primary highlight");
     assert_eq!(resp.results[0].extra_snippets, vec!["Secondary highlight"]);
-    assert_eq!(resp.results[1].title, "https://crdt.tech/");
+    assert_eq!(resp.results[1].title, "https://www.inkandswitch.com/crdt/");
     assert_eq!(resp.results[1].snippet, "Fallback text only");
     let ereq = exa_reqs.lock().unwrap()[0].clone();
     assert_eq!(
@@ -1128,8 +1128,9 @@ async fn brave_burst_spillover_and_intent_routing() {
     let mut fps = std::collections::BTreeMap::new();
     fps.insert(pleb::search::ConcreteProvider::Brave, "b-fp".to_string());
     fps.insert(pleb::search::ConcreteProvider::Tavily, "t-fp".to_string());
-    let d1 = pleb::search::state::reserve_dispatch_sync(&burst_dir, &ordered, &fps, 10_000, 10_000)
-        .unwrap();
+    let d1 =
+        pleb::search::state::reserve_dispatch_sync(&burst_dir, &ordered, &[], &fps, 10_000, 10_000)
+            .unwrap();
     assert!(matches!(
         d1,
         pleb::search::state::DispatchDecision::Selected {
@@ -1141,6 +1142,7 @@ async fn brave_burst_spillover_and_intent_routing() {
     let d2 = pleb::search::state::reserve_dispatch_sync(
         &burst_dir,
         &ordered,
+        &[],
         &fps,
         10_000 + 1_099,
         10_000,
@@ -1154,9 +1156,41 @@ async fn brave_burst_spillover_and_intent_routing() {
             ..
         }
     ));
+    // 2b. A burst never spills onto a budget-conserved provider: Brave waits its slot instead.
+    let conserve_dir_guard = TempStateDir::new();
+    let conserve_dir = conserve_dir_guard.path().to_path_buf();
+    let conserved = [pleb::search::ConcreteProvider::Tavily];
+    pleb::search::state::reserve_dispatch_sync(
+        &conserve_dir,
+        &ordered,
+        &conserved,
+        &fps,
+        10_000,
+        10_000,
+    )
+    .unwrap();
+    let held = pleb::search::state::reserve_dispatch_sync(
+        &conserve_dir,
+        &ordered,
+        &conserved,
+        &fps,
+        10_000 + 1_000,
+        10_000,
+    )
+    .unwrap();
+    assert!(matches!(
+        held,
+        pleb::search::state::DispatchDecision::Selected {
+            provider: pleb::search::ConcreteProvider::Brave,
+            wait_ms: 100,
+            ..
+        }
+    ));
+
     let d3 = pleb::search::state::reserve_dispatch_sync(
         &burst_dir,
         &ordered,
+        &[],
         &fps,
         10_000 + 1_100,
         10_000,
@@ -1924,7 +1958,7 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     let (firecrawl_base, firecrawl_reqs, firecrawl_srv) = spawn_mock_server(|_, _| {
         MockHttpResponse::json(
             200,
-            r#"{"success":true,"data":{"web":[{"url":"https://firecrawl.example/a","title":"From Firecrawl","description":"f"}]}}"#,
+            r#"{"success":true,"data":{"web":[{"url":"https://docs.rs/tokio/a","title":"From Firecrawl","description":"f"}]}}"#,
         )
     })
     .await;
@@ -2002,7 +2036,7 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     .await
     .unwrap();
     assert_eq!(r.provider, "firecrawl");
-    assert_eq!(r.results[0].url, "https://firecrawl.example/a");
+    assert_eq!(r.results[0].url, "https://docs.rs/tokio/a");
     let req = firecrawl_reqs.lock().unwrap()[0].clone();
     assert_eq!(req.method, "POST");
     assert_eq!(req.target, "/v2/search");
@@ -2245,4 +2279,217 @@ async fn auto_continues_past_an_empty_free_provider_but_not_an_empty_metered_one
     searx_srv.abort();
     serper_srv.abort();
     ddg_srv.abort();
+}
+
+fn result_at(url: &str, title: &str, snippet: &str) -> SearchResult {
+    SearchResult {
+        title: title.to_string(),
+        url: url.to_string(),
+        snippet: snippet.to_string(),
+        published_date: None,
+        extra_snippets: vec![],
+        alternate_urls: vec![],
+    }
+}
+
+#[test]
+fn site_constraint_matches_host_subdomains_and_path_prefix() {
+    use pleb::search::result_matches_site;
+    assert!(result_matches_site(
+        "https://docs.rs/tokio/latest",
+        "docs.rs"
+    ));
+    assert!(result_matches_site("https://api.docs.rs/x", "docs.rs"));
+    assert!(result_matches_site(
+        "https://example.com/a",
+        "www.example.com"
+    ));
+    assert!(!result_matches_site("https://notdocs.rs/tokio", "docs.rs"));
+    assert!(!result_matches_site(
+        "https://docs.rs.evil.example/x",
+        "docs.rs"
+    ));
+    // A path limits results to that page or pages beneath it, on segment boundaries.
+    assert!(result_matches_site(
+        "https://docs.rs/tokio",
+        "docs.rs/tokio"
+    ));
+    assert!(result_matches_site(
+        "https://docs.rs/Tokio/latest/tokio/",
+        "docs.rs/tokio/"
+    ));
+    assert!(!result_matches_site(
+        "https://docs.rs/tokio-util/latest",
+        "docs.rs/tokio"
+    ));
+    assert!(!result_matches_site(
+        "https://docs.rs/serde",
+        "docs.rs/tokio"
+    ));
+    // Unparseable URLs are kept rather than silently dropped.
+    assert!(result_matches_site("not a url", "docs.rs"));
+}
+
+#[test]
+fn dedup_keys_ignore_scheme_www_and_mobile_but_keep_hash_routes() {
+    let snippet = "A snippet long enough to be considered but different per provider.";
+    let (kept, collapsed) = deduplicate_search_results(
+        vec![
+            result_at(
+                "https://en.wikipedia.org/wiki/Rust",
+                "Rust - Wikipedia",
+                snippet,
+            ),
+            result_at("https://en.m.wikipedia.org/wiki/Rust", "Rust", "other text"),
+            result_at("http://www.example.com/page", "Example page", snippet),
+            result_at("https://example.com/page", "Example", "other"),
+            result_at("https://app.example.org/#/guide/a", "Guide A", "a"),
+            result_at("https://app.example.org/#/guide/b", "Guide B", "b"),
+        ],
+        10,
+        false,
+    );
+    let urls: Vec<&str> = kept.iter().map(|r| r.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://en.wikipedia.org/wiki/Rust",
+            "http://www.example.com/page",
+            "https://app.example.org/#/guide/a",
+            "https://app.example.org/#/guide/b",
+        ]
+    );
+    assert_eq!(collapsed, 2);
+}
+
+#[test]
+fn shared_boilerplate_snippets_merge_only_across_hosts() {
+    let boilerplate = "Foo Forum is the community for Foo users to ask questions, share answers, and learn from each other about every part of Foo.";
+    let (kept, _) = deduplicate_search_results(
+        vec![
+            result_at(
+                "https://forum.foo.dev/t/configure-caching",
+                "How to configure caching in Foo - Foo Forum",
+                boilerplate,
+            ),
+            result_at(
+                "https://forum.foo.dev/t/configure-logging",
+                "How to configure logging in Foo - Foo Forum",
+                boilerplate,
+            ),
+        ],
+        10,
+        false,
+    );
+    assert_eq!(kept.len(), 2, "distinct threads on one host stay distinct");
+
+    let (kept, collapsed) = deduplicate_search_results(
+        vec![
+            result_at(
+                "https://forum.foo.dev/t/configure-caching",
+                "How to configure caching in Foo - Foo Forum",
+                boilerplate,
+            ),
+            result_at(
+                "https://mirror.example/foo/configure-caching",
+                "How to configure caching in Foo (mirror)",
+                boilerplate,
+            ),
+        ],
+        10,
+        false,
+    );
+    assert_eq!((kept.len(), collapsed), (1, 1), "a cross-post still merges");
+}
+
+/// A provider endpoint that accepts connections and never answers.
+async fn spawn_hung_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn hung_providers_neither_exhaust_auto_nor_hold_back_federated() {
+    let _lock = ENV_LOCK.lock().await;
+    let state_guard = TempStateDir::new();
+    let (hung_base, hung_srv) = spawn_hung_server().await;
+    let (tavily_base, _, tavily_srv) = spawn_mock_server(|_, _| {
+        MockHttpResponse::json(
+            200,
+            r#"{"results":[{"title":"From Tavily","url":"https://tavily.example","content":"t"}]}"#,
+        )
+    })
+    .await;
+    let endpoints = ProviderEndpoints {
+        serper_url: format!("{hung_base}/search"),
+        tavily_url: format!("{tavily_base}/search"),
+        ..ProviderEndpoints::default()
+    };
+    let _env = EnvGuard::new(&[("SERPER_API_KEY", "s-key"), ("TAVILY_API_KEY", "t-key")]);
+
+    // 1. Federated answers within the grace window after Tavily instead of waiting for Serper,
+    //    and reports Serper as dropped.
+    let ctx = test_ctx(state_guard.path().to_path_buf());
+    let started = std::time::Instant::now();
+    let resp = search_with_endpoints(
+        &ctx,
+        "rust async runtime",
+        &SearchOptions {
+            limit: SearchLimit::new(3).unwrap(),
+            provider: SearchProvider::Federated,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(resp.providers_used, vec!["tavily"]);
+    assert_eq!(resp.fallback_from, vec!["serper"]);
+
+    // 2. In auto, a hung first hop uses up a 1s --timeout; the rest are reported, not tried.
+    let short = RuntimeContext::new(RuntimeConfig {
+        state_dir: state_guard.path().to_path_buf(),
+        timeout: Duration::from_secs(1),
+        use_daemon: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let err = search_with_endpoints(
+        &short,
+        "\"ECONNRESET\" undici",
+        &SearchOptions {
+            limit: SearchLimit::new(3).unwrap(),
+            provider: SearchProvider::Auto,
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
+            ..SearchOptions::default()
+        },
+        &endpoints,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("serper: failed ("), "{err}");
+    assert!(err.contains("search timeout was used up"), "{err}");
+
+    hung_srv.abort();
+    tavily_srv.abort();
 }

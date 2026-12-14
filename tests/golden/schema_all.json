@@ -10730,7 +10730,7 @@
           },
           "site": {
             "default": null,
-            "description": "Domain filter.\n\nPrepends `site:<domain>` to the query.",
+            "description": "Domain filter.\n\nPrepends `site:<domain>` to the query and drops results outside it.",
             "minLength": 1,
             "pattern": "\\S",
             "type": [
@@ -11361,6 +11361,9 @@
             },
             "SearchOnboarding": {
               "properties": {
+                "error": {
+                  "type": "string"
+                },
                 "missing": {
                   "items": {
                     "$ref": "#/$defs/MissingSearchProvider"
@@ -11375,7 +11378,8 @@
                   "enum": [
                     "pending",
                     "declined",
-                    "configured"
+                    "configured",
+                    "unknown"
                   ]
                 }
               },
@@ -11829,6 +11833,9 @@
             },
             "SearchOnboarding": {
               "properties": {
+                "error": {
+                  "type": "string"
+                },
                 "missing": {
                   "items": {
                     "$ref": "#/$defs/MissingSearchProvider"
@@ -11843,7 +11850,8 @@
                   "enum": [
                     "pending",
                     "declined",
-                    "configured"
+                    "configured",
+                    "unknown"
                   ]
                 }
               },
@@ -12221,6 +12229,9 @@
             },
             "SearchOnboarding": {
               "properties": {
+                "error": {
+                  "type": "string"
+                },
                 "missing": {
                   "items": {
                     "$ref": "#/$defs/MissingSearchProvider"
@@ -12235,7 +12246,8 @@
                   "enum": [
                     "pending",
                     "declined",
-                    "configured"
+                    "configured",
+                    "unknown"
                   ]
                 }
               },

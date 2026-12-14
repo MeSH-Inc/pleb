@@ -481,7 +481,7 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         r#"{"web":{"results":[
             {"title":"Shared","url":"https://shared.example/doc","description":"short"},
             {"title":"Shared Dup","url":"https://shared.example/doc#frag","description":"dup should be ignored"},
-            {"title":"Tie Brave","url":"https://tie-z.example/page","description":"brave rank 3"}
+            {"title":"Tie Brave","url":"https://tie-z.example/page","description":"brave distinct rank 2"}
         ]}}"#,
         10,
     )
@@ -535,9 +535,10 @@ async fn adversarial_federated_partial_failure_dedup_and_deterministic_tie_break
         resp.results[0].snippet,
         "much richer exa snippet for shared doc"
     );
-    // Exa rank-2 (1/62) beats Brave rank-3 (1/63).
-    assert_eq!(resp.results[1].url, "https://tie-a.example/page");
-    assert_eq!(resp.results[2].url, "https://tie-z.example/page");
+    // Brave's own duplicate takes no rank, so its third entry is its rank 2, tied with Exa's
+    // rank 2; the tie breaks deterministically on provider slot (Brave is slot 0).
+    assert_eq!(resp.results[1].url, "https://tie-z.example/page");
+    assert_eq!(resp.results[2].url, "https://tie-a.example/page");
 
     let health = provider_health_summary(dir.path()).unwrap();
     let serper_health = health.get("serper").expect("serper health entry recorded");

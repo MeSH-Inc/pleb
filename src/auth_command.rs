@@ -413,7 +413,9 @@ fn read_hidden_tty_line(_prompt: &str) -> Result<Vec<u8>, CliError> {
 }
 
 const ASKPASS_ENV: &str = "PLEB_ASKPASS";
-const DIALOG_TIMEOUT_SECS: u32 = 600;
+/// Long enough to sign up and copy a key, short enough that an agent's command timeout and
+/// a forgotten dialog behind other windows do not leave the run hanging.
+const DIALOG_TIMEOUT_SECS: u32 = 180;
 
 /// AppleScript run handler: `argv` is the prompt, then the window title. It prints the hidden
 /// answer, or nothing when the user chooses Skip or the dialog times out.
@@ -508,6 +510,10 @@ fn read_hidden_dialog_line(prompt: &str) -> Result<Vec<u8>, CliError> {
         mut command,
         cancel_code,
     } = secret_dialog(prompt)?;
+    eprintln!(
+        "  Waiting for the pleb key dialog (closes after {} minutes; it may open behind other windows).",
+        DIALOG_TIMEOUT_SECS / 60
+    );
     auth::scrub_sensitive_env(&mut command);
     let output = command
         .stdin(std::process::Stdio::null())

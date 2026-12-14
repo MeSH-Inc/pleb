@@ -30,6 +30,8 @@ pub enum SearchOnboardingState {
     Declined,
     /// At least one search provider is configured.
     Configured,
+    /// The credential store could not be read; `error` says why.
+    Unknown,
 }
 
 /// A search provider without a credential, with what an agent needs to describe it.
@@ -50,6 +52,20 @@ pub struct SearchOnboarding {
     pub missing: Vec<MissingSearchProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SearchOnboarding {
+    /// Standing when provider statuses could not be resolved, so callers never omit the field.
+    pub fn unknown(error: impl std::fmt::Display) -> Self {
+        Self {
+            state: SearchOnboardingState::Unknown,
+            missing: Vec::new(),
+            next: None,
+            error: Some(format!("{error:#}")),
+        }
+    }
 }
 
 fn search_keys_declined(state_dir: &Path) -> bool {
@@ -95,6 +111,7 @@ pub fn search_onboarding(
             state,
             missing: Vec::new(),
             next: None,
+            error: None,
         };
     }
     let missing = CredentialProvider::SEARCH_PROVIDERS
@@ -114,5 +131,6 @@ pub fn search_onboarding(
         state,
         missing,
         next: Some(NEXT_STEP),
+        error: None,
     }
 }

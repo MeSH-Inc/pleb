@@ -46,7 +46,17 @@ const FIRECRAWL_SEARCH_ENDPOINT: &str = "https://api.firecrawl.dev/v2/search";
 const DDG_SEARCH_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 const MAX_EXTRA_SNIPPETS: usize = 5;
 const MAX_ALTERNATE_URLS: usize = 3;
-const RRF_K: f64 = 60.0;
+/// Reciprocal-rank-fusion constant. Lists here hold at most 20 results, so the usual k=60
+/// flattened ranks until agreement alone decided order (two providers' 20th result beat one
+/// provider's 1st); k=10 keeps a top hit above a pair of tail hits (1/11 > 2/30).
+const RRF_K: f64 = 10.0;
+/// Upper bound on one provider request. Search APIs answer in about a second; the fetch-sized
+/// `--timeout` (30 s by default) still caps the whole `auto` chain.
+const SEARCH_HOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `federated` waits for the other providers once the first one has answered.
+const FEDERATED_GRACE: Duration = Duration::from_millis(1_500);
+/// How long a search waits for an unfinished usage refresh after its own answer is ready.
+const REFRESH_GRACE: Duration = Duration::from_millis(750);
 
 /// Search provider routing.
 #[derive(
@@ -481,6 +491,53 @@ pub fn normalize_site(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
+/// The site results must come from: `--site`, else a single `site:` operator in the query.
+fn site_constraint(query: &str, site: Option<&str>) -> Option<String> {
+    if let Some(site) = site {
+        return normalize_site(site);
+    }
+    let mut inline = query.split_whitespace().filter_map(|token| {
+        let (prefix, value) = token.split_at_checked(5)?;
+        prefix.eq_ignore_ascii_case("site:").then_some(value)
+    });
+    let only = inline.next()?;
+    if inline.next().is_some() {
+        return None;
+    }
+    normalize_site(only)
+}
+
+/// Whether `url` lies within `site` (`host[/path]`): the host or a subdomain of it, and when
+/// `site` has a path, that path or a page beneath it. Unparseable URLs are kept.
+pub fn result_matches_site(url: &str, site: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (site_host, site_path) = site.split_once('/').unwrap_or((site, ""));
+    let site_host = site_host.to_ascii_lowercase();
+    let site_host = site_host.split(':').next().unwrap_or_default();
+    let site_host = site_host.strip_prefix("*.").unwrap_or(site_host);
+    let site_host = site_host.strip_prefix("www.").unwrap_or(site_host);
+    let host_matches = host == site_host
+        || host
+            .strip_suffix(site_host)
+            .is_some_and(|rest| rest.ends_with('.'));
+    if !host_matches {
+        return false;
+    }
+    let site_path = site_path.trim_matches('/').to_ascii_lowercase();
+    if site_path.is_empty() {
+        return true;
+    }
+    let path = parsed.path().trim_start_matches('/').to_ascii_lowercase();
+    path.strip_prefix(&site_path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 pub fn build_effective_query(query: &str, site: Option<&str>) -> String {
     match site.and_then(normalize_site) {
         Some(domain) => format!("site:{domain} {}", query.trim()),
@@ -887,8 +944,33 @@ pub async fn search_with_endpoints(
             refresh_stale_budgets_with(ctx, usage, false, creds, fingerprints).await;
         }
     };
-    let (response, ()) = tokio::join!(dispatch, refresh);
+    // The refresh only informs the next routing decision: it may not hold the answer back for
+    // more than a short grace once the search itself is done.
+    tokio::pin!(dispatch);
+    tokio::pin!(refresh);
+    let mut refreshed = false;
+    let response = loop {
+        tokio::select! {
+            response = &mut dispatch => break response,
+            () = &mut refresh, if !refreshed => refreshed = true,
+        }
+    };
+    if !refreshed {
+        let _ = tokio::time::timeout(REFRESH_GRACE, &mut refresh).await;
+    }
     let mut response = response?;
+    if let Some(site) = site_constraint(query, options.site.as_deref()) {
+        let before = response.results.len();
+        response
+            .results
+            .retain(|result| result_matches_site(&result.url, &site));
+        let dropped = before - response.results.len();
+        if dropped > 0 {
+            crate::log::warn!(
+                "dropped {dropped} search result(s) outside site:{site} that the provider returned anyway"
+            );
+        }
+    }
     let (deduped, collapsed) =
         deduplicate_search_results(response.results, count, options.extra_snippets);
     response.results = deduped;
@@ -1041,8 +1123,12 @@ async fn search_auto(
         .collect();
     let (configured_order, budget_skips) =
         budget_ranked(ctx, &intent_order, fingerprints, count, options).await?;
+    let conserve = budget_conserve_set(ctx, &configured_order, fingerprints, count, options)?;
 
     let timeout_ms = ctx.config.timeout.as_millis().min(u64::MAX as u128) as u64;
+    // The fetch-sized `--timeout` bounds the whole chain; each hop gets at most
+    // SEARCH_HOP_TIMEOUT, so one hung provider cannot use up every later candidate's time.
+    let deadline = Instant::now() + ctx.config.timeout;
     let mut tried = Vec::new();
     let mut attempts: Vec<ProviderAttempt> = budget_skips
         .into_iter()
@@ -1064,10 +1150,25 @@ async fn search_auto(
         if remaining.is_empty() {
             break;
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(250) {
+            for provider in remaining {
+                attempts.push(ProviderAttempt::Failed {
+                    provider,
+                    status: None,
+                    message: format!(
+                        "not tried: the {}s search timeout was used up",
+                        ctx.config.timeout.as_secs()
+                    ),
+                });
+            }
+            break;
+        }
 
         let decision = reserve_dispatch(
             &ctx.config.state_dir,
             remaining,
+            conserve.clone(),
             fingerprints.clone(),
             timeout_ms,
         )
@@ -1095,9 +1196,20 @@ async fn search_auto(
         let secret = creds.get(&provider).map(|c| c.value.as_str());
         let fp = fingerprints.get(&provider).cloned();
         let cost = budget::estimated_cost(provider, count, options);
-        match execute_concrete_provider(ctx, provider, secret, raw_query, count, options, endpoints)
-            .await
-        {
+        let hop = SEARCH_HOP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let outcome = tokio::time::timeout(
+            hop,
+            execute_concrete_provider(ctx, provider, secret, raw_query, count, options, endpoints),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ProviderFailure {
+                status: None,
+                cooldown_secs: 60,
+                message: format!("no answer within {}ms", hop.as_millis()),
+            })
+        });
+        match outcome {
             Ok(ProviderSuccess {
                 results,
                 observed_budget,
@@ -1296,14 +1408,15 @@ async fn search_federated(
         }
     } else {
         let client = ctx.http_client()?;
-        let timeout = ctx.config.timeout;
+        let timeout = ctx.config.timeout.min(SEARCH_HOP_TIMEOUT);
         let mut join_set: JoinSet<(
             usize,
             ConcreteProvider,
             Result<ProviderSuccess, ProviderFailure>,
         )> = JoinSet::new();
 
-        for (slot, provider, wait_ms) in reservation.selected {
+        let reservation_selected = reservation.selected;
+        for &(slot, provider, wait_ms) in &reservation_selected {
             let client = client.clone();
             let secret = creds
                 .get(&provider)
@@ -1325,7 +1438,29 @@ async fn search_federated(
             });
         }
 
-        while let Some(joined) = join_set.join_next().await {
+        // Once one provider has answered, the rest get FEDERATED_GRACE to join the fusion;
+        // a slow provider must not hold back an answer the others already gave.
+        let mut pending: Vec<ConcreteProvider> = Vec::new();
+        for (_, provider, _) in &reservation_selected {
+            pending.push(*provider);
+        }
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match grace_deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            join_set.abort_all();
+                            break;
+                        }
+                    }
+                }
+                None => join_set.join_next().await,
+            };
+            let Some(joined) = next else {
+                break;
+            };
             let (slot, provider, res) = match joined {
                 Ok(tuple) => tuple,
                 Err(err) => {
@@ -1333,12 +1468,15 @@ async fn search_federated(
                     continue;
                 }
             };
+            pending.retain(|&p| p != provider);
             let fp = fingerprints.get(&provider).cloned();
             match res {
                 Ok(ProviderSuccess {
                     results,
                     observed_budget,
                 }) => {
+                    grace_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
                     record_outcome(
                         &ctx.config.state_dir,
                         provider,
@@ -1375,6 +1513,18 @@ async fn search_federated(
                 }
             }
         }
+        // Abandoned requests may still be billed; they set no cooldown, since the provider
+        // was only slower than the others, not failing.
+        for provider in pending {
+            attempts.push(ProviderAttempt::Failed {
+                provider,
+                status: None,
+                message: format!(
+                    "dropped: no answer within {}ms of the first provider",
+                    FEDERATED_GRACE.as_millis()
+                ),
+            });
+        }
     }
 
     if successes.is_empty() {
@@ -1384,6 +1534,15 @@ async fn search_federated(
     successes.sort_by_key(|(slot, _, _)| *slot);
     let providers_used: Vec<&'static str> = successes.iter().map(|(_, p, _)| p.as_str()).collect();
     let results = fuse_rrf(successes, options.extra_snippets);
+    // Providers skipped for budget or cooldown, failed, or dropped, so none is a silent
+    // omission (docs/34).
+    let mut fallback_from: Vec<&'static str> = Vec::new();
+    for attempt in &attempts {
+        let name = attempt.provider().as_str();
+        if !providers_used.contains(&name) && !fallback_from.contains(&name) {
+            fallback_from.push(name);
+        }
+    }
 
     Ok(SearchResponse {
         provider: "federated",
@@ -1392,7 +1551,7 @@ async fn search_federated(
         timing_ms: 0,
         paced_ms: max_paced_ms,
         collapsed_duplicates: 0,
-        fallback_from: vec![],
+        fallback_from,
     })
 }
 
@@ -1443,7 +1602,7 @@ fn fuse_rrf(
 
     for (slot, _provider, results) in provider_results {
         let mut seen_in_provider: HashSet<String> = HashSet::new();
-        for (idx, item) in results.into_iter().enumerate() {
+        for item in results {
             let canonical = url::Url::parse(&item.url)
                 .ok()
                 .map(search_url_key)
@@ -1452,7 +1611,8 @@ fn fuse_rrf(
             if !seen_in_provider.insert(canonical.clone()) {
                 continue;
             }
-            let rank = idx + 1;
+            // Rank among this provider's distinct pages: its own duplicates take no position.
+            let rank = seen_in_provider.len();
             let contribution = 1.0 / (RRF_K + rank as f64);
 
             match fused.get_mut(&canonical) {
@@ -1540,14 +1700,54 @@ fn fuse_rrf(
         .collect()
 }
 
+/// Identity of a result page across providers. Case in the path is significant, and a trailing
+/// slash denotes a directory named index.md. The scheme, a leading `www.`, and a mobile `m.`
+/// label are not: providers disagree on them for the same page. A hash-route fragment
+/// (`#/guide`, `#!/guide`) names a distinct page and is kept.
 fn search_url_key(mut url: url::Url) -> String {
-    // Case is significant. A trailing slash denotes a directory named index.md.
+    let route = url
+        .fragment()
+        .filter(|fragment| fragment.starts_with('/') || fragment.starts_with("!/"))
+        .map(str::to_owned);
     if url.path().ends_with("/index.md") {
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop();
         }
     }
-    normalize_crawl_url(&url)
+    let normalized = normalize_crawl_url(&url);
+    let Ok(normalized) = url::Url::parse(&normalized) else {
+        return normalized;
+    };
+    let Some(host) = normalized.host_str() else {
+        return normalized.to_string();
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut labels: Vec<&str> = host.split('.').collect();
+    if labels.len() > 2 && labels[0] == "www" {
+        labels.remove(0);
+    }
+    if labels.len() > 2 {
+        if let Some(mobile) = labels[..labels.len() - 2]
+            .iter()
+            .position(|label| *label == "m" || *label == "mobile")
+        {
+            labels.remove(mobile);
+        }
+    }
+    let mut key = format!("//{}", labels.join("."));
+    if let Some(port) = normalized.port() {
+        key.push_str(&format!(":{port}"));
+    }
+    key.push_str(normalized.path());
+    if let Some(query) = normalized.query() {
+        key.push('?');
+        key.push_str(query);
+    }
+    if let Some(route) = route {
+        key.push('#');
+        key.push_str(&route);
+    }
+    key
 }
 
 #[test]
@@ -1594,6 +1794,7 @@ pub fn deduplicate_search_results(
 ) -> (Vec<SearchResult>, usize) {
     struct KeptEntry {
         canonical_url: String,
+        host: String,
         title_core: String,
         title_tokens: HashSet<String>,
         norm_snippet: String,
@@ -1608,6 +1809,10 @@ pub fn deduplicate_search_results(
             .ok()
             .map(search_url_key)
             .unwrap_or_else(|| item.url.clone());
+        let host = url::Url::parse(&item.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
         let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
         let title_tokens = significant_title_tokens(&title_core);
         let norm_snippet = normalize_dedup_text(&item.snippet);
@@ -1618,6 +1823,7 @@ pub fn deduplicate_search_results(
             .or_else(|| {
                 kept.iter().position(|entry| {
                     is_near_duplicate_result(
+                        entry.host == host,
                         &entry.title_core,
                         &entry.title_tokens,
                         &entry.norm_snippet,
@@ -1668,6 +1874,7 @@ pub fn deduplicate_search_results(
         }
         kept.push(KeptEntry {
             canonical_url,
+            host,
             title_core,
             title_tokens,
             norm_snippet,
@@ -1731,6 +1938,7 @@ fn shared_prefix_chars(a: &str, b: &str) -> usize {
 }
 
 fn is_near_duplicate_result(
+    same_host: bool,
     a_title: &str,
     a_tokens: &HashSet<String>,
     a_snippet: &str,
@@ -1752,12 +1960,19 @@ fn is_near_duplicate_result(
         return true;
     }
 
-    // Case 2: cross-post with slightly tweaked title but 96+ chars of verbatim shared snippet prefix
-    // and >= 60% containment on significant title tokens.
+    // Case 2: the same text under a slightly tweaked title, with 96+ chars of verbatim shared
+    // snippet prefix. Across hosts (a cross-post), >= 60% containment on significant title
+    // tokens suffices. Pages on one host often share a boilerplate description, so there the
+    // smaller title's tokens must all appear in the other (an alias URL, not a sibling page).
     if prefix >= 96 && !a_tokens.is_empty() && !b_tokens.is_empty() {
         let overlap = a_tokens.intersection(b_tokens).count();
         let smaller = a_tokens.len().min(b_tokens.len());
-        if overlap * 5 >= smaller * 3 {
+        let contained = if same_host {
+            overlap == smaller
+        } else {
+            overlap * 5 >= smaller * 3
+        };
+        if contained {
             return true;
         }
     }

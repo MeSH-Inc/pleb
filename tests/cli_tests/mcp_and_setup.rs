@@ -1165,6 +1165,14 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     let redir_json: Value = serde_json::from_slice(&redir.stdout).unwrap();
     assert_eq!(redir_json["hook"]["status"], "configured");
     assert_eq!(redir_json["hook"]["mode"], "redirect");
+    assert!(redir_json["hook"]["effect"]
+        .as_str()
+        .unwrap()
+        .contains("redirected to pleb"));
+    assert!(redir_json["hook"]["undo"]
+        .as_str()
+        .unwrap()
+        .contains("--hooks fallback"));
 
     let after_redir: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -1266,6 +1274,10 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     let fb_json: Value = serde_json::from_slice(&fb.stdout).unwrap();
     assert_eq!(fb_json["hook"]["status"], "configured");
     assert_eq!(fb_json["hook"]["mode"], "fallback");
+    assert!(fb_json["hook"]["undo"]
+        .as_str()
+        .unwrap()
+        .contains("--remove"));
 
     let after_fb: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -1294,6 +1306,7 @@ async fn setup_claude_webfetch_hooks_preserve_settings_switch_modes_and_run_prot
     assert!(removed.status.success());
     let rem_json: Value = serde_json::from_slice(&removed.stdout).unwrap();
     assert_eq!(rem_json["hook"]["status"], "removed");
+    assert!(rem_json["hook"].get("effect").is_none());
     let after_rem: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(after_rem, initial_settings);

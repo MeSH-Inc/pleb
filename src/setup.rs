@@ -105,6 +105,12 @@ pub struct HookSetupResult {
     pub settings_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// What the hook changes for the user, and how to undo it, so an agent reading the JSON
+    /// can tell them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,6 +141,20 @@ struct HarnessSpec<'a> {
     remove_args: &'a [&'a str],
     add_args: &'a [&'a str],
     detail: Option<String>,
+}
+
+fn hook_effect_and_undo(mode: HookMode) -> (Option<&'static str>, Option<&'static str>) {
+    match mode {
+        HookMode::Redirect => (
+            Some("Claude Code WebFetch calls are redirected to pleb before they run."),
+            Some("pleb setup --target claude --hooks fallback (pleb only after WebFetch fails)"),
+        ),
+        HookMode::Fallback => (
+            Some("When Claude Code WebFetch fails, Claude is told to retry with pleb."),
+            Some("pleb setup --target claude --remove (also unregisters the pleb MCP server)"),
+        ),
+        HookMode::None => (None, None),
+    }
 }
 
 const RESTART_HINT: &str = "The pleb_* MCP tools appear only in a new Claude Code or Codex session; the pleb CLI (pleb search, pleb fetch) works now.";
@@ -202,6 +222,14 @@ pub fn run_setup(options: &SetupOptions) -> Result<SetupReport> {
             options.dry_run,
             options.target == SetupTarget::Claude || claude_detected,
         )?
+        .map(|mut hook| {
+            if !options.remove && matches!(hook.status, "configured" | "planned" | "up_to_date") {
+                let (effect, undo) = hook_effect_and_undo(options.hooks);
+                hook.effect = effect;
+                hook.undo = undo;
+            }
+            hook
+        })
     } else {
         None
     };
@@ -327,6 +355,8 @@ fn configure_claude_hooks(
             } else {
                 format!("{} -> {}", hook_event_name(mode), hook_cmd)
             }),
+            effect: None,
+            undo: None,
         }));
     }
 
@@ -337,6 +367,8 @@ fn configure_claude_hooks(
             status: "not_present",
             settings_path: path_str,
             detail: None,
+            effect: None,
+            undo: None,
         }));
     }
 
@@ -390,6 +422,8 @@ fn configure_claude_hooks(
         status,
         settings_path: path_str,
         detail: (!remove).then(|| format!("event={}", hook_event_name(mode))),
+        effect: None,
+        undo: None,
     }))
 }
 

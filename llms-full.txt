@@ -234,13 +234,13 @@ These apply to every subcommand, before or after its name.
 | `--provider` | `provider` | `auto`, `brave`, `tavily`, `serper`, `exa`, `firecrawl`, `searxng`, `duckduckgo`, `federated` | `auto` | Search provider. |
 | `--mode` | `mode` | `auto`, `exact`, `semantic` | `auto` | Routing intent. |
 | `--freshness` | `freshness` | `day`, `week`, `month`, `year` | — | Recency filter. |
-| `--site` | `site` | string | — | Domain filter. Prepends `site:<domain>` to the query. |
+| `--site` | `site` | string | — | Domain filter. Prepends `site:<domain>` to the query and drops results outside it. |
 | `--urls-only` | `urls_only` | boolean | — | Bare URLs only. |
 | `--extra-snippets` | `extra_snippets` | boolean | — | Extra snippets. Requested from providers that support them. |
 | `--budget` | — | `balanced`, `free-only`, `ignore` | — | Credit budget policy. Applies to `--provider auto` and `federated`. Without it, the policy saved with `pleb auth budget --policy` applies (MCP `pleb_search` follows it too), else `balanced`. |
 <!-- /pleb:reference -->
 
-`federated` merges providers with deterministic RRF `k = 60`. Multi-excerpt quotes are suppressed unless `--extra-snippets` is set. Duplicate URL aliases collapse into `Also at:` / `alternate_urls`, and a `Provider | Results | Time` line goes to `stderr` unless `-q` or `--json` is set.
+`federated` merges providers with deterministic RRF `k = 10` and waits `1.5s` after the first answer for the rest. Each provider request gets at most `10s`; `--timeout` bounds the `auto` chain. Results outside `--site` (or one inline `site:`) are dropped. Multi-excerpt quotes are suppressed unless `--extra-snippets` is set. Duplicate URL aliases collapse into `Also at:` / `alternate_urls`, and a `Provider | Results | Time` line goes to `stderr` unless `-q` or `--json` is set.
 
 ### `pleb crawl` and `pleb map`
 
