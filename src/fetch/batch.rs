@@ -63,56 +63,58 @@ pub struct BatchItemSuccess {
 impl BatchItemSuccess {
     /// A final wire cut may be needed even after projection, due to JSON escaping.
     pub fn limit_content(&mut self, limit: usize, markdown: bool) {
-        let Some(text) = self.content.as_ref().filter(|text| text.len() > limit) else {
+        if self
+            .content
+            .as_deref()
+            .is_none_or(|text| text.len() <= limit)
+        {
             return;
-        };
-        if let Some(ends) = &self.feed_ends {
+        }
+        let (retained_source_bytes, next_offset) = if let Some(ends) = &self.feed_ends {
             let boundary = ends.iter().rev().find(|b| b.end <= limit);
             let end = boundary.map_or(0, |b| b.end);
-            self.content = Some(text[..end].to_owned());
-            self.content_bytes = end;
-            self.truncated = true;
-            self.next_offset = boundary.and_then(|b| b.next_offset);
-            for section in &mut self.sections {
-                section.retain_prefix(end);
+            if let Some(text) = &mut self.content {
+                text.truncate(end);
             }
-            if let Some(ref mut find) = self.find_result {
-                find.expanded = false;
-                self.next_offset = None;
-            }
-            return;
-        }
-        use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
-        let cut = apply_projection_or_slice(
-            text,
-            &ExtractOptions {
-                max_bytes: Some(limit),
-                format: if markdown {
-                    OutputFormat::Markdown
-                } else {
-                    OutputFormat::Text
+            (end, boundary.and_then(|b| b.next_offset))
+        } else {
+            use crate::extract::{apply_projection_or_slice, ExtractOptions, OutputFormat};
+            let cut = apply_projection_or_slice(
+                self.content.as_deref().unwrap_or(""),
+                &ExtractOptions {
+                    max_bytes: Some(limit),
+                    format: if markdown {
+                        OutputFormat::Markdown
+                    } else {
+                        OutputFormat::Text
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-        );
+            );
+            let retained = cut.slice_origin.source_bytes;
+            self.content = Some(cut.content);
+            // Ignore a reopened fence and synthetic closing/truncation markers.
+            let origin = self.slice_origin;
+            let progress = cut
+                .next_offset
+                .unwrap_or(retained)
+                .saturating_sub(origin.prefix_bytes)
+                .min(origin.source_bytes);
+            (
+                retained,
+                (progress > 0).then(|| origin.start_offset + progress),
+            )
+        };
         for section in &mut self.sections {
-            section.retain_prefix(cut.slice_origin.source_bytes);
+            section.retain_prefix(retained_source_bytes);
         }
-        self.content_bytes = cut.content.len();
-        self.content = Some(cut.content);
-        // Ignore a reopened fence and synthetic closing/truncation markers.
-        let origin = self.slice_origin;
-        let progress = cut
-            .next_offset
-            .unwrap_or(cut.slice_origin.source_bytes)
-            .saturating_sub(origin.prefix_bytes)
-            .min(origin.source_bytes);
-        self.next_offset = (progress > 0).then(|| origin.start_offset + progress);
+        self.content_bytes = self.content.as_deref().map_or(0, str::len);
+        self.truncated = true;
+        self.next_offset = next_offset;
         if let Some(ref mut find) = self.find_result {
             find.expanded = false;
             self.next_offset = None;
         }
-        self.truncated = true;
     }
 }
 

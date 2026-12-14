@@ -406,15 +406,18 @@ fn is_login_wall(
     requested_url: Option<&str>,
     final_url: Option<&str>,
 ) -> bool {
-    let redirect = is_login_redirect(requested_url, final_url);
-    if (metrics.prose_bytes < 600 && redirect)
-        || (metrics.prose_bytes < 400 && metrics.has_password_input)
-        || (metrics.prose_bytes < 2000 && metrics.has_password_input && redirect)
+    if metrics.prose_bytes >= 2000 {
+        return false;
+    }
+    if metrics.prose_bytes < 400 && metrics.has_password_input {
+        return true;
+    }
+    if (metrics.prose_bytes < 600 || metrics.has_password_input)
+        && is_login_redirect(requested_url, final_url)
     {
         return true;
     }
     metrics.prose_bytes >= 400
-        && metrics.prose_bytes < 2000
         && metrics.has_visible_login_form
         && requested_url.is_none_or(|r| !is_auth_path(r))
         && (final_url.is_some_and(is_auth_path)
@@ -483,22 +486,33 @@ fn login_segment_is_instructional(seg: &str, after_prefix: Option<&str>) -> bool
     contains_word_or_phrase(seg, "example") || contains_word_or_phrase(seg, "docs")
 }
 
+const TITLE_SEPARATORS: &[&str] = &[" - ", " :: ", ": ", "|", "—", "–", "·", "•"];
+
 fn title_is_login(title: &str) -> bool {
     let normalized = title.trim().to_ascii_lowercase();
     if normalized.is_empty() {
         return false;
     }
-    let mut segments: Vec<&str> = vec![normalized.as_str()];
-    for sep in [" - ", " :: ", ": ", "|", "—", "–", "·", "•"] {
-        segments = segments
-            .into_iter()
-            .flat_map(|seg| seg.split(sep))
-            .collect();
-    }
-    if title_is_instructional(&normalized, &segments) {
+    let root = normalized.as_str();
+    let mut split_buf: Vec<&str>;
+    let segments: &[&str] = if TITLE_SEPARATORS.iter().any(|sep| root.contains(sep)) {
+        split_buf = vec![root];
+        for sep in TITLE_SEPARATORS {
+            if root.contains(sep) {
+                split_buf = split_buf
+                    .into_iter()
+                    .flat_map(|seg| seg.split(sep))
+                    .collect();
+            }
+        }
+        &split_buf
+    } else {
+        std::slice::from_ref(&root)
+    };
+    if title_is_instructional(&normalized, segments) {
         return false;
     }
-    segments.into_iter().any(|raw| {
+    segments.iter().copied().any(|raw| {
         let seg = raw.trim();
         if matches!(
             seg,

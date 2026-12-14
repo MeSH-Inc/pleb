@@ -198,6 +198,13 @@ impl FetchError {
             _ => None,
         }
     }
+
+    pub fn cdp_proxy_bypass() -> Self {
+        Self::CdpUnavailable(
+            "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
+                .to_string(),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +248,31 @@ impl FetchOptions {
     /// Whether host rewrite rules and forge raw-source rewrites may replace the requested URL.
     pub fn applies_rewrites(&self) -> bool {
         self.source != SourceMode::Literal
+    }
+
+    /// Whether this request requires interactive browser actions (scrolling or browser reveal).
+    /// Reveal clicks controls only under a browser render; `--render cronet` rescues statically.
+    pub fn has_browser_actions(&self) -> bool {
+        self.scroll_steps > 0
+            || (self.extract.reveal != crate::extract::RevealPolicy::None
+                && self.render != RenderMode::Cronet)
+    }
+
+    /// Returns a conflict message if this fetch's render or browser options are incompatible
+    /// with `--storage-state` or `--cookie-header`.
+    pub fn authenticated_render_conflict(&self) -> Option<&'static str> {
+        if self.render == RenderMode::Cef {
+            return Some("CEF renderer cannot be used with --storage-state or --cookie-header");
+        }
+        let requires_cdp = self.has_browser_actions()
+            || self.wait_for_selector.is_some()
+            || self.extract.format == OutputFormat::Axtree;
+        if requires_cdp && self.render != RenderMode::Cdp {
+            return Some(
+                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state or --cookie-header",
+            );
+        }
+        None
     }
 }
 
@@ -315,6 +347,35 @@ pub enum OfflineExtractError {
     Extract(anyhow::Error),
 }
 
+pub(super) fn offline_html_outcome(
+    decoded: &str,
+    parsed: &mut Option<ParsedHtml>,
+) -> ContentOutcome {
+    if matches!(
+        crate::policy::classify_response_with_parsed(200, true, decoded, parsed),
+        crate::policy::ResponseClassification::JavaScriptShell { .. }
+    ) {
+        ContentOutcome::IncompleteShell
+    } else {
+        ContentOutcome::Complete
+    }
+}
+
+pub(super) fn extract_offline_html_draft(
+    raw_bytes: &[u8],
+    page_url: &url::Url,
+    content_type: Option<&str>,
+    options: &ExtractOptions,
+) -> anyhow::Result<(extract::ExtractedDocumentDraft, ContentOutcome)> {
+    let (decoded, lossy) = extract::decode_text_bytes_with_status(raw_bytes, content_type);
+    let mut parsed = None;
+    let content_outcome = offline_html_outcome(&decoded, &mut parsed);
+    let mut draft =
+        extract::extract_document_parsed_draft(&decoded, parsed, page_url, content_type, options)?;
+    draft.document.source_incomplete |= lossy;
+    Ok((draft, content_outcome))
+}
+
 /// Run the canonical §5.1 offline extraction pipeline (HTML/PDF/data/binary guard + projection).
 pub async fn extract_offline_bytes(
     raw_bytes: &[u8],
@@ -365,25 +426,20 @@ pub async fn extract_offline_bytes(
                 raw_bytes.len()
             )));
         }
-        let draft = extract::extract_document_bytes_draft(
-            raw_bytes,
-            parsed_url,
-            Some(&content_type),
-            extract_opts,
-        )
-        .map_err(OfflineExtractError::Extract)?;
-        let content_outcome = if extract::is_html_content_type(Some(&content_type)) {
-            let decoded = extract::decode_text_bytes_cow(raw_bytes, Some(&content_type));
-            if matches!(
-                crate::policy::classify_response_with_parsed(200, true, &decoded, &mut None),
-                crate::policy::ResponseClassification::JavaScriptShell { .. }
-            ) {
-                ContentOutcome::IncompleteShell
-            } else {
-                ContentOutcome::Complete
-            }
+        let (draft, content_outcome) = if extract::is_html_content_type(Some(&content_type)) {
+            extract_offline_html_draft(raw_bytes, parsed_url, Some(&content_type), extract_opts)
+                .map_err(OfflineExtractError::Extract)?
         } else {
-            ContentOutcome::Complete
+            (
+                extract::extract_document_bytes_draft(
+                    raw_bytes,
+                    parsed_url,
+                    Some(&content_type),
+                    extract_opts,
+                )
+                .map_err(OfflineExtractError::Extract)?,
+                ContentOutcome::Complete,
+            )
         };
         (
             draft.finalize(
@@ -503,14 +559,13 @@ impl FetchOutput {
         content_type: Option<String>,
         strategy: String,
         content_outcome: ContentOutcome,
-        source_complete: bool,
         acquired_sha256: String,
         escalated: bool,
         cached: bool,
         start: Instant,
         mut document: extract::ExtractedDocument,
     ) -> Self {
-        let complete = content_outcome == ContentOutcome::Complete && source_complete;
+        let complete = content_outcome == ContentOutcome::Complete;
         document.finalize_find_provenance(acquired_sha256.clone(), complete);
         document.finalize_focus_provenance(complete);
         Self {
@@ -637,7 +692,7 @@ pub async fn fetch_document_with_links(
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
     debug_assert!(
-        options.extract.validate_projection().is_ok() && options.extract.validate_find().is_ok(),
+        options.extract.validate_projection().is_ok(),
         "unvalidated projection"
     );
     let start = Instant::now();
@@ -777,7 +832,6 @@ impl AcquiredRepresentation {
     fn into_output(
         self,
         outcome: ContentOutcome,
-        source_complete: bool,
         escalated: bool,
         start: Instant,
         document: extract::ExtractedDocument,
@@ -790,7 +844,6 @@ impl AcquiredRepresentation {
             self.content_type,
             self.strategy,
             outcome,
-            source_complete,
             self.acquired_sha256,
             escalated,
             self.cached,
@@ -1192,10 +1245,7 @@ fn validate_axtree_prereqs(
             ));
         }
         if ctx.config.proxy.is_active() {
-            return Err(FetchError::CdpUnavailable(
-                "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
-                    .to_string(),
-            ));
+            return Err(FetchError::cdp_proxy_bypass());
         }
         if ctx.configured_cdp_url().is_none() {
             return Err(FetchError::CdpUnavailable(
@@ -1212,7 +1262,7 @@ pub async fn fetch_target(
     options: &FetchOptions,
 ) -> std::result::Result<FetchOutput, FetchError> {
     debug_assert!(
-        options.extract.validate_projection().is_ok() && options.extract.validate_find().is_ok(),
+        options.extract.validate_projection().is_ok(),
         "unvalidated projection"
     );
     let start = Instant::now();
@@ -1263,10 +1313,7 @@ async fn fetch_attached_cdp(
         ));
     }
     if ctx.config.proxy.is_active() {
-        return Err(FetchError::CdpUnavailable(
-            "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
-                .to_string(),
-        ));
+        return Err(FetchError::cdp_proxy_bypass());
     }
     if !matches!(
         options.resources,
@@ -1344,10 +1391,7 @@ async fn fetch_navigated_with_links(
     start: Instant,
     collect_links: bool,
 ) -> std::result::Result<FetchedNavigationDocument, FetchError> {
-    // Reveal clicks controls only under a browser render; `--render cronet` rescues statically.
-    let has_browser_actions = options.scroll_steps > 0
-        || (options.extract.reveal != crate::extract::RevealPolicy::None
-            && options.render != RenderMode::Cronet);
+    let has_browser_actions = options.has_browser_actions();
     if options.scroll_steps > MAX_SCROLL_STEPS {
         return Err(FetchError::Transport(anyhow::anyhow!(
             "--scroll exceeds maximum {} steps",
@@ -1355,18 +1399,12 @@ async fn fetch_navigated_with_links(
         )));
     }
     if ctx.is_authenticated() {
-        if options.render == RenderMode::Cef {
-            return Err(FetchError::CefUnavailable(
-                "CEF renderer cannot be used with --storage-state or --cookie-header".to_string(),
-            ));
-        }
-        if (has_browser_actions || options.wait_for_selector.is_some() || is_axtree)
-            && options.render != RenderMode::Cdp
-        {
-            return Err(FetchError::CdpUnavailable(
-                "browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp when using --storage-state or --cookie-header"
-                    .to_string(),
-            ));
+        if let Some(conflict) = options.authenticated_render_conflict() {
+            return Err(if options.render == RenderMode::Cef {
+                FetchError::CefUnavailable(conflict.to_string())
+            } else {
+                FetchError::CdpUnavailable(conflict.to_string())
+            });
         }
     }
 
@@ -1463,20 +1501,10 @@ async fn fetch_navigated_with_links(
         }
     }
 
-    if effective_source_mode == SourceMode::Auto
-        && options.source == SourceMode::Auto
-        && !ctx.is_authenticated()
-    {
+    if effective_source_mode == SourceMode::Auto && !ctx.is_authenticated() {
         if let Some(candidate) = resolve_feed_rewrite(&effective) {
-            if let Some(page) = try_fetch_feed_rewrite(
-                ctx,
-                &effective,
-                &candidate,
-                options,
-                start,
-                acquire::AcquisitionMode::Standard,
-            )
-            .await?
+            if let Some(page) =
+                try_fetch_feed_rewrite(ctx, &effective, &candidate, options, start).await?
             {
                 return extract_and_finalize_page_with_links(
                     ctx,
@@ -1659,7 +1687,6 @@ async fn extract_and_finalize_page_with_links(
         return Ok(FetchedNavigationDocument {
             output: representation.into_output(
                 page.content_outcome,
-                true,
                 page.escalated,
                 start,
                 pdf_res.document,
@@ -1669,13 +1696,13 @@ async fn extract_and_finalize_page_with_links(
     }
 
     let extract_url = page.extract_base_url.as_ref().unwrap_or(final_url_parsed);
-    let mut decoded_body_cache: Option<std::borrow::Cow<'_, str>> = None;
+    let mut decoded_body_cache: Option<(std::borrow::Cow<'_, str>, bool)> = None;
     let discovered_links_with_titles = if collect_links {
         if representation.strategy == "markdown_mirror" {
             std::mem::take(&mut representation.navigational_links)
         } else if extract::is_html_content_type(representation.content_type.as_deref()) {
-            let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes_cow(
+            let (body_text, _) = decoded_body_cache.get_or_insert_with(|| {
+                crate::extract::decode_text_bytes_with_status(
                     &representation.raw_bytes,
                     representation.content_type.as_deref(),
                 )
@@ -1690,8 +1717,8 @@ async fn extract_and_finalize_page_with_links(
                 "markdown_negotiated" | "markdown_mirror"
             )
         {
-            let body_text = decoded_body_cache.get_or_insert_with(|| {
-                crate::extract::decode_text_bytes_cow(
+            let (body_text, _) = decoded_body_cache.get_or_insert_with(|| {
+                crate::extract::decode_text_bytes_with_status(
                     &representation.raw_bytes,
                     representation.content_type.as_deref(),
                 )
@@ -1717,9 +1744,10 @@ async fn extract_and_finalize_page_with_links(
         Vec::new()
     };
 
-    let needs_enrichment = options.resources != ResourcePolicy::None
-        || !options.stage_resources.is_empty()
-        || options.tools == ToolPolicy::Manifest;
+    let needs_enrichment = !matches!(
+        options.resources,
+        ResourcePolicy::None | ResourcePolicy::Manifest
+    ) || !options.stage_resources.is_empty();
     let has_revealed_panels =
         !page.capture_meta.revealed_panels.is_empty() || page.capture_meta.reveal_capped;
     let initial_extract_opts = ExtractOptions {
@@ -1745,19 +1773,21 @@ async fn extract_and_finalize_page_with_links(
             &initial_extract_opts,
         )?
     } else if page.parsed.is_some() {
-        let body_text = decoded_body_cache.unwrap_or_else(|| {
-            crate::extract::decode_text_bytes_cow(
+        let (body_text, lossy) = decoded_body_cache.unwrap_or_else(|| {
+            crate::extract::decode_text_bytes_with_status(
                 &representation.raw_bytes,
                 representation.content_type.as_deref(),
             )
         });
-        extract::extract_document_parsed_draft(
+        let mut draft = extract::extract_document_parsed_draft(
             &body_text,
             page.parsed.take(),
             extract_url,
             representation.content_type.as_deref(),
             &initial_extract_opts,
-        )?
+        )?;
+        draft.document.source_incomplete |= lossy;
+        draft
     } else {
         extract::extract_document_bytes_draft(
             &representation.raw_bytes,
@@ -1850,12 +1880,11 @@ async fn extract_and_finalize_page_with_links(
         );
     }
 
+    let append_resources_manifest = options.resources == ResourcePolicy::Manifest;
     let append_tools_manifest = options.tools == ToolPolicy::Manifest;
-    // `enrich_document_resources` already appends the resource manifest when `ResourcePolicy::Manifest`,
-    // so only pass `append_tools_manifest` + final projection/slice here.
     let mut extracted = draft.finish(
         &options.extract,
-        false,
+        append_resources_manifest,
         append_tools_manifest,
         ctx.is_authenticated(),
     );
@@ -1863,13 +1892,7 @@ async fn extract_and_finalize_page_with_links(
 
     extracted.warning = warning;
     Ok(FetchedNavigationDocument {
-        output: representation.into_output(
-            page.content_outcome,
-            !reveal_capped,
-            page.escalated,
-            start,
-            extracted,
-        ),
+        output: representation.into_output(page.content_outcome, page.escalated, start, extracted),
         discovered_links_with_titles,
     })
 }
@@ -3116,7 +3139,7 @@ mod tests {
         )
         .unwrap();
         // Simulate reveal_capped=true propagation before finalizing.
-        draft.document.truncated = true;
+        draft.document.source_incomplete = true;
         let doc = draft.finish(&find_opts, false, false, false);
         let out = FetchOutput::from_document(
             url.as_str(),
@@ -3126,7 +3149,6 @@ mod tests {
             Some("text/html; charset=utf-8".to_string()),
             "cdp".to_string(),
             ContentOutcome::Complete,
-            false,
             sha256_hex(html),
             false,
             false,
@@ -3229,6 +3251,203 @@ mod tests {
             !fetched.resources.is_empty(),
             "resource descriptors should still be preserved in metadata"
         );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn unsupported_charset_non_ascii_html_denies_certified_absence_on_all_paths() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8600);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        // Build >600 bytes of HTML declared as windows-1251 containing non-ASCII bytes
+        // so live fetch classification populates `page.parsed` before extraction.
+        let mut raw_html = Vec::from(
+            b"<!doctype html><html><head><title>Win1251</title></head><body><main><h1>Report</h1><p>"
+                .as_slice(),
+        );
+        // Cyrillic "Привет мир " in windows-1251 (non-ASCII, invalid UTF-8).
+        raw_html.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, b' ']);
+        for _ in 0..20 {
+            raw_html.extend_from_slice(
+                b"Complete server-rendered paragraph body to trigger DOM classification. ",
+            );
+        }
+        raw_html.extend_from_slice(b"</p></main></body></html>");
+        assert!(raw_html.len() >= 600);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = raw_html.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1251\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let target_url = format!("http://{addr}/win1251");
+        let parsed_url = url::Url::parse(&target_url).unwrap();
+        let ct = "text/html; charset=windows-1251";
+        let find_opts = ExtractOptions {
+            find: Some("missing_token".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Direct bytes draft path.
+        let mut bytes_doc =
+            extract::extract_document_bytes_draft(&raw_html, &parsed_url, Some(ct), &find_opts)
+                .unwrap()
+                .finalize(&find_opts, false, false);
+        bytes_doc.finalize_find_provenance(sha256_hex(&raw_html), true);
+        let bytes_find = bytes_doc.find_result.as_ref().unwrap();
+        assert!(!bytes_find.complete);
+        assert!(!bytes_find.certified_absent);
+
+        // 2. Offline single-parse path (`extract_offline_bytes`).
+        let offline = extract_offline_bytes(
+            &raw_html,
+            &parsed_url,
+            ct.to_string(),
+            &find_opts,
+            false,
+            false,
+            None,
+        )
+        .await
+        .ok()
+        .expect("offline extract should succeed");
+        let offline_find = offline.document.find_result.as_ref().unwrap();
+        assert_eq!(offline_find, bytes_find);
+
+        // 3. Live fetch path with pre-parsed DOM (`extract_document_parsed_draft`).
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let fetched = fetch_document(
+            &ctx,
+            &target_url,
+            &FetchOptions {
+                extract: find_opts,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("live fetch should succeed");
+        let live_find = fetched.find_result.as_ref().unwrap();
+        assert_eq!(live_find, bytes_find);
+        assert!(!live_find.complete);
+        assert!(!live_find.certified_absent);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn find_with_staged_resources_stages_without_injecting_false_hits() {
+        use crate::context::{ensure_private_dir, RuntimeConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static SEQ: AtomicUsize = AtomicUsize::new(8700);
+        std::env::set_var("PLEB_NO_HOME_CEF", "1");
+        std::env::set_var("PLEB_NO_KEYCHAIN", "1");
+        let state_dir = std::path::PathBuf::from(format!(
+            "/tmp/pleb-t-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        ensure_private_dir(&state_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html = r#"<!doctype html><html><head><title>Diagram</title></head><body><main><h1>Overview</h1><p>Core prose without staging markers.</p><figure><img src="/diagram.png" alt="Architecture" width="800" height="400"></figure></main></body></html>"#;
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let html = html.as_bytes().to_vec();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body): (&str, &[u8]) = if path == "/diagram.png" {
+                        ("image/png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+                    } else {
+                        ("text/html; charset=utf-8", &html)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let ctx = RuntimeContext::new(RuntimeConfig {
+            state_dir: state_dir.clone(),
+            no_web_bot_auth: true,
+            use_daemon: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let fetched = fetch_document(
+            &ctx,
+            &format!("http://{addr}/page"),
+            &FetchOptions {
+                resources: ResourcePolicy::Diagrams,
+                extract: ExtractOptions {
+                    find: Some("Staged Resources".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fetch with --resources diagrams --find should succeed");
+
+        let find = fetched.find_result.as_ref().expect("find_result expected");
+        assert_eq!(find.total_matches, 0);
+        assert!(find.certified_absent);
+        let staged_path = fetched
+            .resources
+            .iter()
+            .find_map(|r| r.staged_path.as_deref())
+            .expect("diagram asset should still be staged on disk");
+        assert!(std::path::Path::new(staged_path).exists());
+        assert!(!fetched.content.contains(staged_path));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&state_dir);

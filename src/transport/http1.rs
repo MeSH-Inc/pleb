@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::transport::proxy::{select_env_proxy, unbracket_host, ParsedProxyUrl, ProxyScheme};
 use base64::Engine as _;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -376,13 +377,6 @@ pub enum RedirectPolicy {
     SameOrigin { max_hops: usize },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProxyScheme {
-    Http,
-    Https,
-    Socks5,
-}
-
 #[derive(Clone)]
 struct ProxyConfig {
     scheme: ProxyScheme,
@@ -410,46 +404,14 @@ impl fmt::Debug for ProxyConfig {
 
 impl ProxyConfig {
     fn parse(raw: &str) -> Result<Self, Http1Error> {
-        let trimmed = raw.trim();
-        if !trimmed.contains("://") {
-            return Err(Http1Error::Builder(
-                "invalid proxy URL: missing scheme (expected http://, https://, or socks5://)"
-                    .to_string(),
-            ));
-        }
-        let url = Url::parse(trimmed)
-            .map_err(|e| Http1Error::Builder(format!("invalid proxy URL: {e}")))?;
-        let scheme = match url.scheme() {
-            "http" => ProxyScheme::Http,
-            "https" => ProxyScheme::Https,
-            "socks5" | "socks5h" => ProxyScheme::Socks5,
-            _ => {
-                return Err(Http1Error::Builder(
-                    "unsupported proxy scheme (expected http://, https://, or socks5://)"
-                        .to_string(),
-                ));
-            }
-        };
-        let host = url
-            .host_str()
-            .map(unbracket_host)
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| Http1Error::Builder("proxy URL is missing host".to_string()))?
-            .to_owned();
-        let port = url
-            .port_or_known_default()
-            .or(match scheme {
-                ProxyScheme::Socks5 => Some(1080),
-                _ => None,
-            })
-            .ok_or_else(|| Http1Error::Builder("proxy URL is missing port".to_string()))?;
-        let username = (!url.username().is_empty()).then(|| percent_decode_str(url.username()));
-        let password = url.password().map(percent_decode_str);
-        let key = format!("{}://{host}:{port}", url.scheme());
+        let parsed = ParsedProxyUrl::parse(raw).map_err(Http1Error::Builder)?;
+        let key = parsed.endpoint_key();
+        let username = parsed.raw_username.as_deref().map(percent_decode_str);
+        let password = parsed.raw_password.as_deref().map(percent_decode_str);
         Ok(Self {
-            scheme,
-            host,
-            port,
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
             username,
             password,
             key,
@@ -493,12 +455,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn unbracket_host(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
 }
 
 enum HttpStream {
@@ -605,6 +561,10 @@ enum ResolvedProxyPolicy {
 }
 
 impl ResolvedProxyPolicy {
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Env { .. })
+    }
+
     fn for_url(&self, url: &Url) -> Option<&ProxyConfig> {
         match self {
             Self::Direct => None,
@@ -613,16 +573,7 @@ impl ResolvedProxyPolicy {
                 http_proxy,
                 https_proxy,
                 no_proxy,
-            } => {
-                if crate::transport::proxy::matches_no_proxy(url, no_proxy) {
-                    return None;
-                }
-                match url.scheme() {
-                    "https" => https_proxy.as_ref(),
-                    "http" => http_proxy.as_ref(),
-                    _ => None,
-                }
-            }
+            } => select_env_proxy(url, http_proxy.as_ref(), https_proxy.as_ref(), no_proxy),
         }
     }
 }
@@ -639,6 +590,10 @@ pub struct Http1Client {
 }
 
 impl Http1Client {
+    pub(crate) fn has_dynamic_proxy_routing(&self) -> bool {
+        self.proxy_policy.is_dynamic()
+    }
+
     pub(crate) fn is_proxied_for_url(&self, url: &Url) -> bool {
         self.proxy_policy.for_url(url).is_some()
     }
@@ -861,9 +816,6 @@ impl Http1RequestBuilder {
             // Drain/close the redirect response body cleanly before following.
             resp.drain_small_body().await;
 
-            // Never carry stale proxy credentials across redirect hops.
-            headers.remove(header::PROXY_AUTHORIZATION);
-
             if matches!(status, 301..=303) && method == Method::Post {
                 method = Method::Get;
                 body.clear();
@@ -918,9 +870,14 @@ async fn send_single_hop(
     } else {
         client.proxy_policy.for_url(url)
     };
+    if is_https && matches!(hop_proxy.map(|p| p.scheme), Some(ProxyScheme::Https)) {
+        return Err(Http1Error::Connect(
+            "TLS-in-TLS CONNECT tunneling through an https:// proxy is unsupported".to_string(),
+        ));
+    }
     let use_http_absolute_form = !is_https
         && matches!(
-            hop_proxy.map(|p| &p.scheme),
+            hop_proxy.map(|p| p.scheme),
             Some(ProxyScheme::Http | ProxyScheme::Https)
         );
     let allow_keep_alive = pinned_addrs.is_none();
@@ -1061,10 +1018,9 @@ fn serialize_request(
     }
 
     for (name, value) in &client.default_headers {
-        if !absolute_form
-            && name
-                .as_str()
-                .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
+        if name
+            .as_str()
+            .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
         {
             continue;
         }
@@ -1077,10 +1033,9 @@ fn serialize_request(
     }
 
     for (name, value) in request_headers {
-        if !absolute_form
-            && name
-                .as_str()
-                .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
+        if name
+            .as_str()
+            .eq_ignore_ascii_case(header::PROXY_AUTHORIZATION)
         {
             continue;
         }
@@ -1092,11 +1047,9 @@ fn serialize_request(
 
     if absolute_form {
         if let Some(auth) = hop_proxy.and_then(ProxyConfig::basic_auth_header) {
-            if !request_headers.contains_key(header::PROXY_AUTHORIZATION) {
-                buf.extend_from_slice(b"Proxy-Authorization: ");
-                buf.extend_from_slice(auth.as_bytes());
-                buf.extend_from_slice(b"\r\n");
-            }
+            buf.extend_from_slice(b"Proxy-Authorization: ");
+            buf.extend_from_slice(auth.as_bytes());
+            buf.extend_from_slice(b"\r\n");
         }
     }
 
@@ -1232,18 +1185,17 @@ async fn dial_target(
             )))
         }
         ProxyScheme::Https => {
-            let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
-            let mut proxy_tls = wrap_tls(tcp, &proxy.host, &client.tls_config, deadline).await?;
-            if !target_https {
-                return Ok(HttpStream::Tls(Box::new(proxy_tls)));
+            if target_https {
+                return Err(Http1Error::Connect(
+                    "TLS-in-TLS CONNECT tunneling through an https:// proxy is unsupported"
+                        .to_string(),
+                ));
             }
-            http_proxy_connect(&mut proxy_tls, proxy, target_host, target_port, deadline).await?;
-            // Nested TLS over an HTTPS proxy tunnel is uncommon; fail explicitly if requested.
-            Err(Http1Error::Connect(
-                "TLS-in-TLS CONNECT tunneling through an https:// proxy is unsupported".to_string(),
-            ))
+            let tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
+            let proxy_tls = wrap_tls(tcp, &proxy.host, &client.tls_config, deadline).await?;
+            Ok(HttpStream::Tls(Box::new(proxy_tls)))
         }
-        ProxyScheme::Socks5 => {
+        ProxyScheme::Socks5 | ProxyScheme::Socks5h => {
             let mut tcp = dial_tcp_host(&proxy.host, proxy.port, deadline).await?;
             socks5_handshake(&mut tcp, proxy, target_host, target_port, deadline).await?;
             if target_https {
@@ -2493,5 +2445,43 @@ mod tests {
 
         proxy_srv.abort();
         direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn https_proxy_rejects_https_target_before_dialing_proxy() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&proxy_accepts);
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = proxy_listener.accept().await {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let client = Http1Client::builder(test_tls_config())
+            .proxy_policy(crate::transport::ProxyPolicy::Explicit(format!(
+                "https://{proxy_addr}"
+            )))
+            .build()
+            .unwrap();
+
+        let err = match client.get("https://example.com/secret").send().await {
+            Ok(_) => panic!("expected HTTPS target through HTTPS proxy to fail fast"),
+            Err(err) => err,
+        };
+        assert!(err.is_connect(), "expected Http1Error::Connect, got: {err}");
+        assert!(
+            err.to_string().contains("TLS-in-TLS"),
+            "unexpected error message: {err}"
+        );
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            proxy_accepts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "HTTPS proxy must not be dialed before rejecting unsupported TLS-in-TLS CONNECT"
+        );
+        proxy_srv.abort();
     }
 }

@@ -321,6 +321,8 @@ pub async fn execute_signed_get(
     let mut chain_evidence = HttpCacheEvidence::default();
     let mut any_hop_signed = false;
 
+    let dynamic_proxy = client.has_dynamic_proxy_routing();
+
     for hop in 0..=MAX_SIGNED_REDIRECT_HOPS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -359,8 +361,9 @@ pub async fn execute_signed_get(
             ..Default::default()
         };
 
-        let hop_had_session_cookies =
-            !opts.stateless_anonymous && client.has_session_cookies_for(&current_url);
+        let hop_had_session_cookies = dynamic_proxy
+            && !opts.stateless_anonymous
+            && client.has_session_cookies_for(&current_url);
         let mut resp = client
             .get_with_request_options(current_url.as_str(), remaining, max_body_bytes, &hop_opts)
             .await?;
@@ -378,18 +381,19 @@ pub async fn execute_signed_get(
 
         if let Some(next_url) = resolve_hop_redirect(&resp, &origin_url, &current_url, hop, false)?
         {
-            let next_signed = signer.is_url_eligible(&next_url);
-            let has_session_cookies = !opts.stateless_anonymous
-                && (hop_had_session_cookies
-                    || client.has_session_cookies_for(&current_url)
-                    || client.has_session_cookies_for(&next_url));
-            if (any_hop_signed || next_signed || opts.public_only || has_session_cookies)
-                && client.is_proxied_for_url(&current_url) != client.is_proxied_for_url(&next_url)
-            {
-                return Err(anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    "redirect crossed proxy/direct boundary with credentials or public-only policy active",
-                )));
+            if dynamic_proxy {
+                let prev_proxied = client.is_proxied_for_url(&current_url);
+                let next_proxied = client.is_proxied_for_url(&next_url);
+                if prev_proxied != next_proxied {
+                    let next_signed = signer.is_url_eligible(&next_url);
+                    let has_session_cookies = !opts.stateless_anonymous
+                        && (hop_had_session_cookies
+                            || client.has_session_cookies_for(&current_url)
+                            || client.has_session_cookies_for(&next_url));
+                    if any_hop_signed || next_signed || opts.public_only || has_session_cookies {
+                        super::ensure_same_proxy_route(prev_proxied, next_proxied)?;
+                    }
+                }
             }
             current_url = next_url;
             continue;

@@ -23,14 +23,24 @@ pub struct FeedRewriteCandidate {
     pub feed_url: Url,
 }
 
-const REDDIT_EXCLUDED_ROOT_SEGMENTS: &[&str] = &[
-    "login", "register", "prefs", "settings", "message", "chat", "api", "media", "gallery", "poll",
-    "s",
-];
+fn ends_with_feed_or_json_ext(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".rss"))
+        || (bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".json"))
+}
 
-fn ends_with_feed_or_json_ext(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    lower.ends_with(".rss") || lower.ends_with(".json")
+fn canonical_reddit_sort(sort: &str) -> Option<&'static str> {
+    if sort.eq_ignore_ascii_case("new") {
+        Some("new")
+    } else if sort.eq_ignore_ascii_case("top") {
+        Some("top")
+    } else if sort.eq_ignore_ascii_case("hot") {
+        Some("hot")
+    } else if sort.eq_ignore_ascii_case("rising") {
+        Some("rising")
+    } else {
+        None
+    }
 }
 
 /// Resolve deterministic feed rewrites (e.g. anonymous Reddit `.rss`) kept
@@ -43,45 +53,23 @@ pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
     if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
         return None;
     }
-    let host = url.host_str()?.to_ascii_lowercase();
     if !matches!(
-        host.as_str(),
+        url.host_str()?,
         "reddit.com" | "www.reddit.com" | "old.reddit.com" | "new.reddit.com" | "np.reddit.com"
     ) {
         return None;
     }
 
-    let trimmed_path = url.path().trim_end_matches('/');
-    if ends_with_feed_or_json_ext(trimmed_path) {
+    if ends_with_feed_or_json_ext(url.path().trim_end_matches('/')) {
         return None;
     }
 
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
-    if let Some(&first) = segments.first() {
-        let first_lower = first.to_ascii_lowercase();
-        if REDDIT_EXCLUDED_ROOT_SEGMENTS.contains(&first_lower.as_str()) {
-            return None;
-        }
-    }
-    if segments
-        .last()
-        .is_some_and(|s| ends_with_feed_or_json_ext(s))
-    {
-        return None;
-    }
-
     let normalized_path = match segments.as_slice() {
         [] => String::new(),
         ["search"] => "search".to_string(),
         ["r", sub] => format!("r/{sub}"),
-        ["r", sub, sort]
-            if matches!(
-                sort.to_ascii_lowercase().as_str(),
-                "new" | "top" | "hot" | "rising"
-            ) =>
-        {
-            format!("r/{sub}/{}", sort.to_ascii_lowercase())
-        }
+        ["r", sub, sort] => format!("r/{sub}/{}", canonical_reddit_sort(sort)?),
         ["comments", id] => format!("comments/{id}"),
         ["comments", id, slug] => format!("comments/{id}/{slug}"),
         ["comments", id, slug, cid] => format!("comments/{id}/{slug}/{cid}"),
@@ -100,70 +88,78 @@ pub fn resolve_feed_rewrite(url: &Url) -> Option<FeedRewriteCandidate> {
     Some(FeedRewriteCandidate { feed_url })
 }
 
+fn forge_file_candidate(filename: &str, raw_url: String) -> Option<RawSourceCandidate> {
+    let kind = classify_filename(filename)?;
+    Some(RawSourceCandidate {
+        raw_url: Url::parse(&raw_url).ok()?,
+        filename: filename.to_string(),
+        kind,
+    })
+}
+
 /// Resolve deterministic raw-source URLs for supported code forges
 /// (GitHub blobs, GitLab blobs, GitHub Gists, and Codeberg/Forgejo files).
 pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host = url.host_str()?.to_ascii_lowercase();
+    let host = url.host_str()?;
+    if !matches!(
+        host,
+        "github.com"
+            | "www.github.com"
+            | "gitlab.com"
+            | "www.gitlab.com"
+            | "gist.github.com"
+            | "codeberg.org"
+            | "www.codeberg.org"
+    ) {
+        return None;
+    }
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
 
-    match host.as_str() {
+    match host {
         "github.com" | "www.github.com" => {
             if segments.len() < 5 || segments[2] != "blob" {
                 return None;
             }
-            let filename = (*segments.last()?).to_string();
-            let kind = classify_filename(&filename)?;
-            let ref_and_path = segments[3..].join("/");
-            let raw_url = Url::parse(&format!(
-                "https://raw.githubusercontent.com/{}/{}/{}",
-                segments[0], segments[1], ref_and_path
-            ))
-            .ok()?;
-            Some(RawSourceCandidate {
-                raw_url,
-                filename,
-                kind,
-            })
+            forge_file_candidate(
+                segments.last()?,
+                format!(
+                    "https://raw.githubusercontent.com/{}/{}/{}",
+                    segments[0],
+                    segments[1],
+                    segments[3..].join("/")
+                ),
+            )
         }
         "gitlab.com" | "www.gitlab.com" => {
             let dash_pos = segments.windows(2).position(|w| w == ["-", "blob"])?;
             if dash_pos < 2 || segments.len() < dash_pos + 4 {
                 return None;
             }
-            let filename = (*segments.last()?).to_string();
-            let kind = classify_filename(&filename)?;
-            let prefix = segments[..dash_pos].join("/");
-            let ref_and_path = segments[dash_pos + 2..].join("/");
-            let raw_url = Url::parse(&format!(
-                "https://gitlab.com/{}/-/raw/{}",
-                prefix, ref_and_path
-            ))
-            .ok()?;
-            Some(RawSourceCandidate {
-                raw_url,
-                filename,
-                kind,
-            })
+            forge_file_candidate(
+                segments.last()?,
+                format!(
+                    "https://gitlab.com/{}/-/raw/{}",
+                    segments[..dash_pos].join("/"),
+                    segments[dash_pos + 2..].join("/")
+                ),
+            )
         }
         "gist.github.com" => {
             if segments.len() != 2 {
                 return None;
             }
-            let user = segments[0];
-            let gist_id = segments[1];
+            let (user, gist_id) = (segments[0], segments[1]);
             if gist_id.len() < 8 || !gist_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return None;
             }
-            let raw_url = Url::parse(&format!(
-                "https://gist.githubusercontent.com/{}/{}/raw",
-                user, gist_id
-            ))
-            .ok()?;
             Some(RawSourceCandidate {
-                raw_url,
+                raw_url: Url::parse(&format!(
+                    "https://gist.githubusercontent.com/{user}/{gist_id}/raw"
+                ))
+                .ok()?,
                 filename: gist_id.to_string(),
                 kind: RawSourceKind::Code { language: None },
             })
@@ -176,19 +172,15 @@ pub fn resolve_raw_source_candidate(url: &Url) -> Option<RawSourceCandidate> {
             {
                 return None;
             }
-            let filename = (*segments.last()?).to_string();
-            let kind = classify_filename(&filename)?;
-            let ref_and_path = segments[3..].join("/");
-            let raw_url = Url::parse(&format!(
-                "https://codeberg.org/{}/{}/raw/{}",
-                segments[0], segments[1], ref_and_path
-            ))
-            .ok()?;
-            Some(RawSourceCandidate {
-                raw_url,
-                filename,
-                kind,
-            })
+            forge_file_candidate(
+                segments.last()?,
+                format!(
+                    "https://codeberg.org/{}/{}/raw/{}",
+                    segments[0],
+                    segments[1],
+                    segments[3..].join("/")
+                ),
+            )
         }
         _ => None,
     }

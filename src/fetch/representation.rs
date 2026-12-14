@@ -349,7 +349,7 @@ pub async fn project_representation_offline(
         None => Ok(url::Url::parse(crate::extract::url::OFFLINE_NO_BASE_URL)
             .expect("static offline sentinel URL is valid")),
     };
-    let mut draft = match recipe {
+    let (mut draft, html_outcome) = match recipe {
         ProjectionRecipe::Html { base_url } => {
             let inferred;
             let mime = if extract::is_html_content_type(content_type) {
@@ -358,41 +358,53 @@ pub async fn project_representation_offline(
                 inferred = extract::html_content_type(content_type);
                 Some(inferred.as_str())
             };
-            extract::extract_document_bytes_draft(
+            let (draft, outcome) = super::extract_offline_html_draft(
                 raw_bytes,
                 &base(base_url.as_deref())?,
                 mime,
                 options,
-            )?
+            )?;
+            (draft, Some(outcome))
         }
-        ProjectionRecipe::RawForgeCode { .. } | ProjectionRecipe::RawForgeMarkdown { .. } => {
-            raw_forge_draft(raw_bytes, recipe, content_type, options)?
-        }
+        ProjectionRecipe::RawForgeCode { .. } | ProjectionRecipe::RawForgeMarkdown { .. } => (
+            raw_forge_draft(raw_bytes, recipe, content_type, options)?,
+            None,
+        ),
         ProjectionRecipe::MarkdownMirror { mirror_url, .. } => {
             let url = base(Some(mirror_url))?;
-            markdown_draft(raw_bytes, content_type, &url, &url, options)?
+            (
+                markdown_draft(raw_bytes, content_type, &url, &url, options)?,
+                None,
+            )
         }
         ProjectionRecipe::NegotiatedMarkdown { base_url } => {
             let url = base(base_url.as_deref())?;
-            markdown_draft(raw_bytes, content_type, &url, &url, options)?
+            (
+                markdown_draft(raw_bytes, content_type, &url, &url, options)?,
+                None,
+            )
         }
         ProjectionRecipe::StructuredData {
             content_type: mime,
             base_url,
-        } => extract::extract_document_bytes_draft(
-            raw_bytes,
-            &base(base_url.as_deref())?,
-            mime.as_deref().or(content_type).or(Some("text/plain")),
-            options,
-        )?,
-        ProjectionRecipe::PlainText { content_type: mime } => {
+        } => (
+            extract::extract_document_bytes_draft(
+                raw_bytes,
+                &base(base_url.as_deref())?,
+                mime.as_deref().or(content_type).or(Some("text/plain")),
+                options,
+            )?,
+            None,
+        ),
+        ProjectionRecipe::PlainText { content_type: mime } => (
             extract::extract_document_bytes_draft(
                 raw_bytes,
                 &base(None)?,
                 mime.as_deref().or(content_type).or(Some("text/plain")),
                 options,
-            )?
-        }
+            )?,
+            None,
+        ),
         ProjectionRecipe::Pdf => unreachable!("PDF dispatched to the worker"),
     };
     let spans = std::mem::take(&mut draft.open_api_spans);
@@ -402,27 +414,16 @@ pub async fn project_representation_offline(
     } else {
         ProjectionUnitsHint::OpenApi { spans }
     };
-    let incomplete = matches!(recipe, ProjectionRecipe::Html { .. })
-        && (document.content.trim().is_empty()
-            || matches!(
-                crate::policy::classify_response_with_headers(
-                    200,
-                    true,
-                    None,
-                    None,
-                    &extract::decode_text_bytes(raw_bytes, content_type),
-                    &Default::default(),
-                    &mut None,
-                ),
-                crate::policy::ResponseClassification::JavaScriptShell { .. }
-            ));
+    let content_outcome = match html_outcome {
+        Some(ContentOutcome::Complete) if document.content.trim().is_empty() => {
+            ContentOutcome::IncompleteShell
+        }
+        Some(outcome) => outcome,
+        None => ContentOutcome::Complete,
+    };
     Ok(ProjectedRepresentation {
         document,
-        content_outcome: if incomplete {
-            ContentOutcome::IncompleteShell
-        } else {
-            ContentOutcome::Complete
-        },
+        content_outcome,
         units_hint,
     })
 }
@@ -434,22 +435,24 @@ pub(super) fn markdown_draft(
     link_base: &url::Url,
     options: &ExtractOptions,
 ) -> Result<extract::ExtractedDocumentDraft, FetchError> {
-    let decoded = extract::decode_text_bytes(bytes, content_type);
+    let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
     let body = if options.scope == extract::ExtractionScope::Full
         || options.format == extract::OutputFormat::Html
     {
-        &decoded
+        decoded.as_ref()
     } else {
         extract::native_markdown::strip_schema_footer(&decoded)
     };
-    Ok(extract::extract_document_core(
+    let mut draft = extract::extract_document_core(
         body,
         None,
         page_url,
         link_base,
         Some("text/markdown"),
         options,
-    )?)
+    )?;
+    draft.document.source_incomplete |= lossy;
+    Ok(draft)
 }
 
 pub(super) fn raw_forge_draft(
@@ -463,28 +466,42 @@ pub(super) fn raw_forge_draft(
             if options.scope == extract::ExtractionScope::Full && options.sections.is_empty() =>
         {
             // Preserve source whitespace and JSON key order, without Markdown fences.
-            let text = std::str::from_utf8(bytes)
-                .map(str::to_owned)
-                .unwrap_or_else(|_| extract::decode_text_bytes(bytes, content_type));
-            Ok(ExtractedDocument::plain(None, text, false).into())
+            let (text, lossy) = match std::str::from_utf8(bytes) {
+                Ok(text) => (text.to_owned(), false),
+                Err(_) => {
+                    let (decoded, lossy) =
+                        extract::decode_text_bytes_with_status(bytes, content_type);
+                    (decoded.into_owned(), lossy)
+                }
+            };
+            let mut draft: extract::ExtractedDocumentDraft =
+                ExtractedDocument::plain(None, text, false).into();
+            draft.document.source_incomplete |= lossy;
+            Ok(draft)
         }
-        ProjectionRecipe::RawForgeCode { filename, language } => Ok(extract::raw_code_draft(
-            filename,
-            &extract::decode_text_bytes(bytes, content_type),
-            language.as_deref(),
-            options,
-        )),
+        ProjectionRecipe::RawForgeCode { filename, language } => {
+            let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
+            let mut draft =
+                extract::raw_code_draft(filename, &decoded, language.as_deref(), options);
+            draft.document.source_incomplete |= lossy;
+            Ok(draft)
+        }
         ProjectionRecipe::RawForgeMarkdown {
             raw_url,
             logical_url,
-        } => Ok(extract::extract_document_core(
-            &extract::decode_text_bytes(bytes, content_type),
-            None,
-            &super::parse_http_url(raw_url)?,
-            &super::parse_http_url(logical_url)?,
-            Some("text/markdown"),
-            options,
-        )?),
+        } => {
+            let (decoded, lossy) = extract::decode_text_bytes_with_status(bytes, content_type);
+            let mut draft = extract::extract_document_core(
+                &decoded,
+                None,
+                &super::parse_http_url(raw_url)?,
+                &super::parse_http_url(logical_url)?,
+                Some("text/markdown"),
+                options,
+            )?;
+            draft.document.source_incomplete |= lossy;
+            Ok(draft)
+        }
         ProjectionRecipe::StructuredData {
             content_type: mime,
             base_url: Some(url),

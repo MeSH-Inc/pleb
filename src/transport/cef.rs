@@ -237,50 +237,18 @@ impl Drop for KillOnDrop {
 /// Refuses credential-bearing, query/fragment-bearing, or unsupported proxy URLs so
 /// secrets are never exposed on process argv (`ps` / `/proc/<pid>/cmdline`).
 pub(crate) fn validate_cef_proxy_arg(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if !trimmed.contains("://") {
-        return Err(anyhow::Error::new(CefProtocolError(
-            "invalid proxy URL: missing scheme (expected http://, https://, or socks5://)"
-                .to_string(),
-        )));
-    }
-    let parsed = url::Url::parse(trimmed).map_err(|_| {
-        anyhow::Error::new(CefProtocolError(
-            "CEF renderer received an invalid proxy URL".to_string(),
-        ))
-    })?;
-    match parsed.scheme() {
-        "http" | "https" | "socks5" | "socks5h" => {}
-        _ => {
-            return Err(anyhow::Error::new(CefProtocolError(
-                "unsupported proxy scheme (expected http://, https://, or socks5://)".to_string(),
-            )));
-        }
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    let parsed = crate::transport::proxy::ParsedProxyUrl::parse(raw).map_err(CefProtocolError)?;
+    if parsed.has_credentials() {
         return Err(anyhow::Error::new(CefProtocolError(
             "CEF renderer refuses credential-bearing proxy URLs to avoid exposing secrets in process argv; use an unauthenticated local proxy forwarder or --render cronet".to_string(),
         )));
     }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
+    if parsed.has_query_or_fragment() {
         return Err(anyhow::Error::new(CefProtocolError(
             "CEF renderer refuses proxy URLs containing query or fragment components".to_string(),
         )));
     }
-    let Some(host) = parsed.host_str() else {
-        return Err(anyhow::Error::new(CefProtocolError(
-            "CEF renderer proxy URL is missing a host".to_string(),
-        )));
-    };
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    Ok(match parsed.port() {
-        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
-        None => format!("{}://{formatted_host}", parsed.scheme()),
-    })
+    Ok(parsed.display_url())
 }
 
 /// Manages a persistent `pleb-renderer` CEF child process.
@@ -411,15 +379,17 @@ impl CefRenderer {
         if self.disabled {
             bail!("CEF rendering is disabled in authenticated mode");
         }
-        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefProtocolError)?;
-        if let Some(proxy) = resolved_proxy {
-            validate_cef_proxy_arg(proxy)?;
-        }
+        let sanitized_proxy = self
+            .proxy
+            .cef_proxy_url()
+            .map_err(CefProtocolError)?
+            .map(validate_cef_proxy_arg)
+            .transpose()?;
         #[cfg(unix)]
         if self.use_daemon && self.renderer_executable.is_none() {
             return crate::daemon::daemon_cef_render_with_executable(
                 &self.state_dir,
-                resolved_proxy,
+                sanitized_proxy.as_deref(),
                 timeout,
                 self.idle_timeout,
                 self.verbose,
@@ -430,7 +400,8 @@ impl CefRenderer {
             .await;
         }
 
-        self.render_direct(url, opts, timeout).await
+        self.render_direct(url, opts, timeout, sanitized_proxy.as_deref())
+            .await
     }
 
     async fn render_direct(
@@ -438,6 +409,7 @@ impl CefRenderer {
         url: &str,
         opts: &CefRenderOptions,
         timeout: Duration,
+        sanitized_proxy: Option<&str>,
     ) -> Result<CefRenderResult> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.daemon.lock().await;
@@ -456,7 +428,9 @@ impl CefRenderer {
                     url
                 ))));
             }
-            let spawned = self.spawn_and_await_ready(start_timeout).await?;
+            let spawned = self
+                .spawn_and_await_ready(start_timeout, sanitized_proxy)
+                .await?;
             *guard = Some(spawned);
         }
 
@@ -561,7 +535,11 @@ impl CefRenderer {
         }
     }
 
-    async fn spawn_and_await_ready(&self, timeout: Duration) -> Result<DaemonProcess> {
+    async fn spawn_and_await_ready(
+        &self,
+        timeout: Duration,
+        sanitized_proxy: Option<&str>,
+    ) -> Result<DaemonProcess> {
         let renderer_path = match self.probe() {
             RendererProbe::Ready(path) => path,
             RendererProbe::ProtocolMismatch {
@@ -613,9 +591,7 @@ impl CefRenderer {
             cmd.arg(format!("--cache-dir={}", cache_dir.display()));
         }
 
-        let resolved_proxy = self.proxy.cef_proxy_url().map_err(CefProtocolError)?;
-        if let Some(proxy) = resolved_proxy {
-            let sanitized = validate_cef_proxy_arg(proxy)?;
+        if let Some(sanitized) = sanitized_proxy {
             cmd.arg(format!("--proxy-server={sanitized}"));
         }
 

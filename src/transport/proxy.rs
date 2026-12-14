@@ -1,11 +1,179 @@
 //! Unified proxy routing policy (`Direct`, `Explicit`, or opt-in `Env`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
 use url::Url;
 
-use crate::context::sanitize_proxy_url_for_display;
+/// Supported proxy URL schemes shared across HTTP/1.1, CEF, and display sanitization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyScheme {
+    Http,
+    Https,
+    Socks5,
+    Socks5h,
+}
+
+impl ProxyScheme {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Socks5 => "socks5",
+            Self::Socks5h => "socks5h",
+        }
+    }
+
+    pub(crate) const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+            Self::Socks5 | Self::Socks5h => 1080,
+        }
+    }
+}
+
+/// Normalized, validated proxy URL shared by HTTP/1.1 dialing, CEF argv validation,
+/// credential-redacted display, and `HTTP_PROXY`/`HTTPS_PROXY` equivalence checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedProxyUrl {
+    pub(crate) scheme: ProxyScheme,
+    pub(crate) host: String,
+    pub(crate) explicit_port: Option<u16>,
+    pub(crate) port: u16,
+    pub(crate) raw_username: Option<String>,
+    pub(crate) raw_password: Option<String>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+impl ParsedProxyUrl {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if !trimmed.contains("://") {
+            return Err(
+                "invalid proxy URL: missing scheme (expected http://, https://, or socks5://)"
+                    .to_string(),
+            );
+        }
+        let url = Url::parse(trimmed).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        let scheme = match url.scheme() {
+            "http" => ProxyScheme::Http,
+            "https" => ProxyScheme::Https,
+            "socks5" => ProxyScheme::Socks5,
+            "socks5h" => ProxyScheme::Socks5h,
+            _ => {
+                return Err(
+                    "unsupported proxy scheme (expected http://, https://, or socks5://)"
+                        .to_string(),
+                );
+            }
+        };
+        let host = url
+            .host_str()
+            .map(unbracket_host)
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "proxy URL is missing host".to_string())?
+            .to_ascii_lowercase();
+        let explicit_port = url.port();
+        let port = url
+            .port_or_known_default()
+            .unwrap_or_else(|| scheme.default_port());
+        let raw_username = (!url.username().is_empty()).then(|| url.username().to_owned());
+        let raw_password = url.password().map(str::to_owned);
+        Ok(Self {
+            scheme,
+            host,
+            explicit_port,
+            port,
+            raw_username,
+            raw_password,
+            path: url.path().to_owned(),
+            query: url.query().map(str::to_owned),
+            fragment: url.fragment().map(str::to_owned),
+        })
+    }
+
+    fn bracketed_host(&self) -> Cow<'_, str> {
+        if self.host.contains(':') {
+            Cow::Owned(format!("[{}]", self.host))
+        } else {
+            Cow::Borrowed(&self.host)
+        }
+    }
+
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.raw_username.is_some() || self.raw_password.is_some()
+    }
+
+    pub(crate) fn has_query_or_fragment(&self) -> bool {
+        self.query.is_some() || self.fragment.is_some()
+    }
+
+    /// Credential-free, query-free `scheme://host[:explicit_port]` display form.
+    pub(crate) fn display_url(&self) -> String {
+        let host = self.bracketed_host();
+        match self.explicit_port {
+            Some(port) => format!("{}://{host}:{port}", self.scheme.as_str()),
+            None => format!("{}://{host}", self.scheme.as_str()),
+        }
+    }
+
+    /// Canonical `scheme://host:effective_port` key (e.g. for connection pool keys).
+    pub(crate) fn endpoint_key(&self) -> String {
+        format!(
+            "{}://{}:{}",
+            self.scheme.as_str(),
+            self.bracketed_host(),
+            self.port
+        )
+    }
+
+    pub(crate) fn is_equivalent_to(&self, other: &Self) -> bool {
+        let root = |p: &str| p.is_empty() || p == "/";
+        let paths_match = (root(&self.path) && root(&other.path)) || self.path == other.path;
+        self.scheme == other.scheme
+            && self.raw_username == other.raw_username
+            && self.raw_password == other.raw_password
+            && self.host == other.host
+            && self.port == other.port
+            && paths_match
+            && self.query == other.query
+            && self.fragment == other.fragment
+    }
+
+    /// Redact credentials, path, query, and fragment from a proxy URL for logs/Debug.
+    pub(crate) fn sanitize_for_display(raw: &str) -> String {
+        Self::parse(raw)
+            .map(|parsed| parsed.display_url())
+            .unwrap_or_else(|_| "[invalid-proxy-url]".to_string())
+    }
+}
+
+pub(crate) fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Shared per-URL scheme + `NO_PROXY` selection for both `ProxyPolicy::Env` and `ResolvedProxyPolicy::Env`.
+pub(crate) fn select_env_proxy<'a, T>(
+    url: &Url,
+    http_proxy: Option<&'a T>,
+    https_proxy: Option<&'a T>,
+    no_proxy: &[NoProxyRule],
+) -> Option<&'a T> {
+    if matches_no_proxy(url, no_proxy) {
+        return None;
+    }
+    match url.scheme() {
+        "https" => https_proxy,
+        "http" => http_proxy,
+        _ => None,
+    }
+}
 
 /// One parsed `NO_PROXY` / `no_proxy` bypass rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +212,7 @@ impl fmt::Debug for ProxyPolicy {
             Self::Direct => f.write_str("Direct"),
             Self::Explicit(raw) => f
                 .debug_tuple("Explicit")
-                .field(&sanitize_proxy_url_for_display(raw))
+                .field(&ParsedProxyUrl::sanitize_for_display(raw))
                 .finish(),
             Self::Env {
                 http_proxy,
@@ -54,11 +222,15 @@ impl fmt::Debug for ProxyPolicy {
                 .debug_struct("Env")
                 .field(
                     "http_proxy",
-                    &http_proxy.as_deref().map(sanitize_proxy_url_for_display),
+                    &http_proxy
+                        .as_deref()
+                        .map(ParsedProxyUrl::sanitize_for_display),
                 )
                 .field(
                     "https_proxy",
-                    &https_proxy.as_deref().map(sanitize_proxy_url_for_display),
+                    &https_proxy
+                        .as_deref()
+                        .map(ParsedProxyUrl::sanitize_for_display),
                 )
                 .field("no_proxy_rules", &no_proxy.len())
                 .finish(),
@@ -152,16 +324,8 @@ impl ProxyPolicy {
                 http_proxy,
                 https_proxy,
                 no_proxy,
-            } => {
-                if matches_no_proxy(url, no_proxy) {
-                    return None;
-                }
-                match url.scheme() {
-                    "https" => https_proxy.as_deref(),
-                    "http" => http_proxy.as_deref(),
-                    _ => None,
-                }
-            }
+            } => select_env_proxy(url, http_proxy.as_ref(), https_proxy.as_ref(), no_proxy)
+                .map(String::as_str),
         }
     }
 
@@ -204,25 +368,10 @@ fn proxy_urls_equivalent(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let (Ok(ua), Ok(ub)) = (Url::parse(a), Url::parse(b)) else {
+    let (Ok(pa), Ok(pb)) = (ParsedProxyUrl::parse(a), ParsedProxyUrl::parse(b)) else {
         return false;
     };
-    let effective_port = |u: &Url| {
-        u.port_or_known_default().or(match u.scheme() {
-            "socks5" | "socks5h" => Some(1080),
-            _ => None,
-        })
-    };
-    let path_is_root = |u: &Url| u.path().is_empty() || u.path() == "/";
-    let paths_match = (path_is_root(&ua) && path_is_root(&ub)) || ua.path() == ub.path();
-    ua.scheme() == ub.scheme()
-        && ua.username() == ub.username()
-        && ua.password() == ub.password()
-        && ua.host() == ub.host()
-        && effective_port(&ua) == effective_port(&ub)
-        && paths_match
-        && ua.query() == ub.query()
-        && ua.fragment() == ub.fragment()
+    pa.is_equivalent_to(&pb)
 }
 
 /// Parse a comma-separated `NO_PROXY` list into structured rules.
@@ -315,6 +464,9 @@ fn split_host_and_optional_port(token: &str) -> Option<(&str, Option<u16>)> {
 
 /// Evaluate whether `url` matches any rule in `no_proxy`.
 pub(crate) fn matches_no_proxy(url: &Url, no_proxy: &[NoProxyRule]) -> bool {
+    if no_proxy.is_empty() {
+        return false;
+    }
     let Some(raw_host) = url.host_str() else {
         return false;
     };

@@ -633,11 +633,11 @@ pub(crate) fn shared_cdp_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(CDP_TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc_cfg))
 }
 
-fn build_http1_client(proxy: &ProxyPolicy) -> Result<http1::Http1Client> {
+fn build_http1_client(proxy: ProxyPolicy) -> Result<http1::Http1Client> {
     let builder = http1::Http1Client::builder(shared_http1_tls_config()?)
         .user_agent(chrome_user_agent())
         .redirect_policy(http1::RedirectPolicy::None)
-        .proxy_policy(proxy.clone());
+        .proxy_policy(proxy);
 
     Ok(builder.build()?)
 }
@@ -647,7 +647,7 @@ fn shared_pinned_http1_client() -> Result<http1::Http1Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = build_http1_client(&ProxyPolicy::Direct)?;
+    let client = build_http1_client(ProxyPolicy::Direct)?;
     let _ = CLIENT.set(client.clone());
     Ok(CLIENT.get().cloned().unwrap_or(client))
 }
@@ -731,16 +731,7 @@ impl TransportClient {
     }
 
     pub fn new_ephemeral_http1_with_policy(proxy: ProxyPolicy, timeout: Duration) -> Result<Self> {
-        let has_explicit_proxy = proxy.is_active();
-        let client = build_http1_client(&proxy)?;
-        Ok(Self {
-            backend: TransportBackend::Http1 {
-                client,
-                cookie_jar: None,
-            },
-            default_timeout: timeout,
-            has_explicit_proxy,
-        })
+        Self::new_http1_inner(proxy, timeout, false)
     }
 
     /// Build a separate anonymous cookieless HTTP/1.1 client (with standard
@@ -758,7 +749,7 @@ impl TransportClient {
 
     fn new_http1_inner(proxy: ProxyPolicy, timeout: Duration, cookie_store: bool) -> Result<Self> {
         let has_explicit_proxy = proxy.is_active();
-        let client = build_http1_client(&proxy)?;
+        let client = build_http1_client(proxy)?;
         let cookie_jar =
             cookie_store.then(|| Arc::new(std::sync::Mutex::new(SessionCookieJar::default())));
 
@@ -826,6 +817,13 @@ impl TransportClient {
         }
     }
 
+    pub(crate) fn has_dynamic_proxy_routing(&self) -> bool {
+        match &self.backend {
+            TransportBackend::Http1 { client, .. } => client.has_dynamic_proxy_routing(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_proxied_for_url(&self, url: &url::Url) -> bool {
         match &self.backend {
             #[cfg(feature = "cronet")]
@@ -843,9 +841,7 @@ impl TransportClient {
                 ..
             } => {
                 let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .cookie_header_for(url, SessionCookieJar::now_unix_secs())
-                    .is_some()
+                guard.has_cookie_for(url, SessionCookieJar::now_unix_secs())
             }
             _ => false,
         }
@@ -1424,11 +1420,7 @@ async fn execute_http1_get(
     })
 }
 
-fn unbracket_host(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-}
+use proxy::unbracket_host;
 
 const MAX_SESSION_COOKIES: usize = 1024;
 
@@ -1650,10 +1642,56 @@ impl SessionCookieJar {
             });
         }
     }
+}
+
+pub(crate) fn ensure_same_proxy_route(prev_proxied: bool, next_proxied: bool) -> Result<()> {
+    if prev_proxied != next_proxied {
+        return Err(anyhow::Error::new(TransportError::new(
+            TransportErrorKind::RedirectBlocked,
+            "redirect crossed proxy/direct boundary with credentials or public-only policy active",
+        )));
+    }
+    Ok(())
+}
+
+fn cookie_matches_url(
+    cookie: &SessionCookie,
+    req_host: &str,
+    is_https: bool,
+    req_path: &str,
+) -> bool {
+    use crate::auth::storage_state::{domain_matches, rfc6265_path_matches};
+
+    if cookie.secure && !is_https {
+        return false;
+    }
+    let dom_ok = if cookie.host_only {
+        req_host == cookie.domain
+    } else {
+        domain_matches(req_host, &cookie.domain)
+    };
+    dom_ok && rfc6265_path_matches(req_path, &cookie.path)
+}
+
+impl SessionCookieJar {
+    fn has_cookie_for(&mut self, url: &url::Url, now_unix: f64) -> bool {
+        let Some(raw_host) = url.host_str() else {
+            return false;
+        };
+        self.cookies
+            .retain(|c| c.expires.is_none_or(|exp| exp > now_unix));
+        if self.cookies.is_empty() {
+            return false;
+        }
+        let req_host = unbracket_host(raw_host).to_ascii_lowercase();
+        let is_https = url.scheme().eq_ignore_ascii_case("https");
+        let req_path = url.path();
+        self.cookies
+            .iter()
+            .any(|c| cookie_matches_url(c, &req_host, is_https, req_path))
+    }
 
     fn cookie_header_for(&mut self, url: &url::Url, now_unix: f64) -> Option<String> {
-        use crate::auth::storage_state::{domain_matches, rfc6265_path_matches};
-
         let raw_host = url.host_str()?;
         let req_host = unbracket_host(raw_host).to_ascii_lowercase();
         let is_https = url.scheme().eq_ignore_ascii_case("https");
@@ -1665,17 +1703,7 @@ impl SessionCookieJar {
         let mut matched: Vec<&SessionCookie> = self
             .cookies
             .iter()
-            .filter(|c| {
-                if c.secure && !is_https {
-                    return false;
-                }
-                let dom_ok = if c.host_only {
-                    req_host == c.domain
-                } else {
-                    domain_matches(&req_host, &c.domain)
-                };
-                dom_ok && rfc6265_path_matches(req_path, &c.path)
-            })
+            .filter(|c| cookie_matches_url(c, &req_host, is_https, req_path))
             .collect();
 
         if matched.is_empty() {
@@ -1812,37 +1840,31 @@ async fn execute_http1_hops(
                 format!("blocked unsafe redirect to {target}"),
             )));
         }
-        let jar_has_cookie_for = |target_url: &url::Url| {
-            cookie_jar.is_some_and(|jar| {
-                let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .cookie_header_for(target_url, SessionCookieJar::now_unix_secs())
-                    .is_some()
-            })
-        };
-        let has_auth_or_public = opts.public_only
-            || opts.web_bot_auth.is_some()
-            || headers.contains_key(http1::header::AUTHORIZATION)
-            || headers.contains_key(http1::header::COOKIE)
-            || hop_headers_had_cookie
-            || current_parsed.as_ref().is_some_and(jar_has_cookie_for)
-            || jar_has_cookie_for(&target);
-        if has_auth_or_public {
+        if no_redirect_client.has_dynamic_proxy_routing() {
             let prev_proxied = current_parsed
                 .as_ref()
                 .is_some_and(|cur| no_redirect_client.is_proxied_for_url(cur));
             let next_proxied = no_redirect_client.is_proxied_for_url(&target);
             if prev_proxied != next_proxied {
-                return Err(anyhow::Error::new(TransportError::new(
-                    TransportErrorKind::RedirectBlocked,
-                    "blocked redirect crossing proxy/direct boundary",
-                )));
+                let has_jar_cookie = cookie_jar.is_some_and(|jar| {
+                    let mut guard = jar.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = SessionCookieJar::now_unix_secs();
+                    current_parsed
+                        .as_ref()
+                        .is_some_and(|cur| guard.has_cookie_for(cur, now))
+                        || guard.has_cookie_for(&target, now)
+                });
+                if hop_headers_had_cookie
+                    || headers.contains_key(http1::header::AUTHORIZATION)
+                    || has_jar_cookie
+                {
+                    ensure_same_proxy_route(prev_proxied, next_proxied)?;
+                }
             }
         }
-        // Never carry old representation validators or stale proxy credentials across a redirect hop.
+        // Never carry old representation validators across a redirect hop.
         headers.remove(http1::header::IF_NONE_MATCH);
         headers.remove(http1::header::IF_MODIFIED_SINCE);
-        headers.remove(http1::header::PROXY_AUTHORIZATION);
         if current_parsed
             .as_ref()
             .is_some_and(|prev| prev.origin() != target.origin())
@@ -2579,7 +2601,7 @@ mod tests {
         );
 
         // 3. Authenticated (Authorization header) proxy->direct AND direct->proxy redirects fail closed with RedirectBlocked.
-        let raw_h1 = build_http1_client(&policy).unwrap();
+        let raw_h1 = build_http1_client(policy).unwrap();
         let mut auth_headers = http1::header::HeaderMap::new();
         auth_headers.insert(
             http1::header::AUTHORIZATION,

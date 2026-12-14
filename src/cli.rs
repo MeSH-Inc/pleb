@@ -363,7 +363,7 @@ impl NetworkArguments {
         RuntimeConfig {
             state_dir,
             verbose,
-            proxy: crate::transport::ProxyPolicy::from_arg(nonblank(&self.proxy).as_deref()),
+            proxy: crate::transport::ProxyPolicy::from_arg(self.proxy.as_deref()),
             timeout: Duration::from_secs(self.timeout.get()),
             max_response_bytes: self.max_response_bytes.map(ByteCount::as_usize),
             cef_timeout: Duration::from_secs(self.cef_timeout.get()),

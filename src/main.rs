@@ -37,7 +37,7 @@ use pleb::crawl;
 #[cfg(unix)]
 use pleb::daemon;
 use pleb::daemon::daemon_status_json;
-use pleb::extract::{format_page_section, InDomRescue, OutputFormat, RevealPolicy};
+use pleb::extract::{format_page_section, InDomRescue, OutputFormat};
 use pleb::fetch::{self, BatchFetchOptions, BatchItemResult, FetchError, FetchMetadataOutput};
 use pleb::policy::{RenderMode, ResourcePolicy};
 use pleb::search;
@@ -573,7 +573,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     "--expect-sha256 cannot be combined with batch mode",
                 ));
             }
-            if is_authenticated && is_stdin && storage.reads_stdin() {
+            if is_stdin
+                && auth_source
+                    .as_ref()
+                    .is_some_and(|(src, _)| src.reads_stdin())
+            {
                 return Err(CliError::invalid_input(
                     "--storage-state - / --cookie-header - cannot be combined with reading URLs from stdin ('-')",
                 ));
@@ -618,24 +622,12 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
 
             if is_authenticated {
-                let format = opts.extract.format;
-                if render == RenderMode::Cef {
-                    return Err(CliError::invalid_input(
-                        "--storage-state / --cookie-header cannot be combined with --render cef",
-                    ));
+                if let Some(conflict) = opts.authenticated_render_conflict() {
+                    return Err(CliError::invalid_input(conflict));
                 }
                 if render == RenderMode::Cdp && (raw || stage) {
                     return Err(CliError::invalid_input(
                         "--storage-state / --cookie-header cannot combine --render cdp with --raw or --stage",
-                    ));
-                }
-                let requires_cdp = opts.scroll_steps > 0
-                    || (opts.extract.reveal != RevealPolicy::None && render != RenderMode::Cronet)
-                    || opts.wait_for_selector.is_some()
-                    || format == OutputFormat::Axtree;
-                if requires_cdp && render != RenderMode::Cdp {
-                    return Err(CliError::invalid_input(
-                        "with --storage-state or --cookie-header, browser-only options (--reveal, --scroll, --wait-for-selector, --format axtree) require explicit --render cdp",
                     ));
                 }
                 if render == RenderMode::Cdp {
@@ -661,10 +653,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             }
 
             if render == RenderMode::Cdp && config.proxy.is_active() {
-                return Err(CliError::from_fetch(FetchError::CdpUnavailable(
-                    "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
-                        .to_string(),
-                )));
+                return Err(CliError::from_fetch(FetchError::cdp_proxy_bypass()));
             }
 
             let stream_stdin = is_stdin && jsonl && !is_authenticated;
@@ -859,7 +848,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             ));
                         }
                         block.push('\n');
-                        eprint_terminal_block(&block);
+                        eprint!("{block}");
                     }
                     if let Some(ref path) = output {
                         write_cli_output_file(
@@ -1028,34 +1017,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                                     source_bytes: s.content_bytes,
                                 };
                             }
-                            if !quiet {
-                                let target = if batch_is_authenticated {
-                                    fetch::sanitize_diagnostic_origin(&s.url)
-                                } else {
-                                    fetch::diagnostic_path(&s.url)
-                                };
-                                if let Some(cue) = markdown_source_cue(source, &s.strategy) {
-                                    eprintln_terminal_line(&format!("[{target}] {cue}"));
-                                }
-                                if let Some(ref find) = s.find_result {
-                                    eprintln_terminal_line(&format!(
-                                        "[{target}] {}",
-                                        find_result_cue(find)
-                                    ));
-                                }
-                                if s.feed_ends.is_some() {
-                                    if let Some(cue) =
-                                        feed_cue(s.content_bytes, s.truncated, entry_limit)
-                                    {
-                                        eprintln_terminal_line(&format!("[{target}] {cue}"));
-                                    }
-                                }
-                                if let Some(ref warning) = s.warning {
-                                    eprintln_terminal_line(&format!(
-                                        "warning [{target}]: {warning}"
-                                    ));
-                                }
-                            }
                             let cue = pleb::extract::format_ui_gates_cue_with_details(
                                 &s.ui_gates,
                                 InDomRescue::for_document(
@@ -1095,25 +1056,58 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             let mut page = render(s);
                             let budget = share.saturating_sub(usize::from(printed_any));
                             if capped && page.len() > budget {
-                                let mut short = s.clone();
                                 let framing = page.len().saturating_sub(s.content_bytes)
                                     + " | Truncated: true | Next-Offset: ".len()
                                     + usize::MAX.to_string().len();
-                                short.limit_content(
+                                s.limit_content(
                                     budget.saturating_sub(framing),
                                     format == OutputFormat::Markdown,
                                 );
-                                page = render(&short);
+                                page = render(s);
                                 if page.len() > budget {
                                     page = format!(
                                         "[{}/{}] [... truncated; fetch this URL separately]\n",
                                         i + 1,
                                         total
                                     );
+                                    s.content_bytes = 0;
+                                    s.truncated = true;
+                                    s.next_offset = None;
+                                    if let Some(ref mut find) = s.find_result {
+                                        find.expanded = false;
+                                    }
                                 }
                                 if page.len() > budget {
                                     return Err(CliError::invalid_input(
                                         "32 KiB batch budget exhausted; pass --max-bytes per URL",
+                                    ));
+                                }
+                            }
+                            if !quiet {
+                                let target = if batch_is_authenticated {
+                                    fetch::sanitize_diagnostic_origin(&s.url)
+                                } else {
+                                    fetch::diagnostic_path(&s.url)
+                                };
+                                if let Some(cue) = markdown_source_cue(source, &s.strategy) {
+                                    eprintln_terminal_line(&format!("[{target}] {cue}"));
+                                }
+                                if let Some(ref find) = s.find_result {
+                                    eprintln_terminal_line(&format!(
+                                        "[{target}] {}",
+                                        find_result_cue(find)
+                                    ));
+                                }
+                                if s.feed_ends.is_some() {
+                                    if let Some(cue) =
+                                        feed_cue(s.content_bytes, s.truncated, entry_limit)
+                                    {
+                                        eprintln_terminal_line(&format!("[{target}] {cue}"));
+                                    }
+                                }
+                                if let Some(ref warning) = s.warning {
+                                    eprintln_terminal_line(&format!(
+                                        "warning [{target}]: {warning}"
                                     ));
                                 }
                             }
@@ -1230,10 +1224,6 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 content_outcome,
                 acquired_sha256,
             } = offline;
-            doc.finalize_find_provenance(
-                acquired_sha256.clone(),
-                content_outcome == fetch::ContentOutcome::Complete,
-            );
             let timing_ms = start.elapsed().as_millis() as u64;
             if metadata_only && !json {
                 (doc.content, doc.truncated, doc.next_offset) = plain_manifest(
@@ -1345,7 +1335,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     }
                     push_line(&format!("Bytes: {content_bytes} | Time: {timing_ms}ms"));
                     block.push('\n');
-                    eprint_terminal_block(&block);
+                    eprint!("{block}");
                 }
                 if let Some(ref path) = output {
                     write_file_atomic(path, doc.content.as_bytes())

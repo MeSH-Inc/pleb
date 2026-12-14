@@ -90,6 +90,13 @@ pub enum JarSource {
     CookieHeaderStdin,
 }
 
+impl JarSource {
+    /// Returns true if credentials are read from `stdin`.
+    pub const fn reads_stdin(&self) -> bool {
+        matches!(self, Self::Stdin | Self::CookieHeaderStdin)
+    }
+}
+
 /// Canonical bare DNS host pin from `--cookie-domain`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CookieDomainPin {
@@ -445,6 +452,22 @@ struct PinnedCookie {
     order: u64,
 }
 
+impl PinnedCookie {
+    fn to_cdp_seed(&self) -> CdpCookieSeed {
+        CdpCookieSeed {
+            name: self.name.clone(),
+            value: SecretString::new(self.value.as_str()),
+            domain: self.domain.clone(),
+            host_only: self.host_only,
+            path: self.path.clone(),
+            expires: self.expires,
+            http_only: self.http_only,
+            secure: self.secure,
+            same_site: self.same_site,
+        }
+    }
+}
+
 impl fmt::Debug for PinnedCookie {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedCookie")
@@ -594,7 +617,7 @@ pub(crate) fn read_storage_state_path(path: &Path) -> Result<ZeroizingBytes, Sto
         let cap_hint = (meta.len() as usize)
             .min(MAX_STORAGE_STATE_BYTES)
             .saturating_add(1);
-        read_storage_state_reader_with_capacity(file, cap_hint)
+        read_bounded_secret_reader(file, MAX_STORAGE_STATE_BYTES, cap_hint)
     }
     #[cfg(not(unix))]
     {
@@ -609,23 +632,22 @@ pub(crate) fn read_storage_state_path(path: &Path) -> Result<ZeroizingBytes, Sto
 pub(crate) fn read_storage_state_reader<R: Read>(
     reader: R,
 ) -> Result<ZeroizingBytes, StorageStateError> {
-    read_storage_state_reader_with_capacity(reader, 64 * 1024)
+    read_bounded_secret_reader(reader, MAX_STORAGE_STATE_BYTES, 64 * 1024)
 }
 
-fn read_storage_state_reader_with_capacity<R: Read>(
+fn read_bounded_secret_reader<R: Read>(
     reader: R,
+    limit: usize,
     initial_capacity: usize,
 ) -> Result<ZeroizingBytes, StorageStateError> {
-    let cap = initial_capacity.min(MAX_STORAGE_STATE_BYTES + 1);
+    let cap = initial_capacity.min(limit.saturating_add(1));
     let mut buf = ZeroizingBytes::new(Vec::with_capacity(cap));
-    let mut limited = reader.take(MAX_STORAGE_STATE_BYTES as u64 + 1);
+    let mut limited = reader.take(limit as u64 + 1);
     limited
         .read_to_end(&mut buf.0)
         .map_err(|err| StorageStateError::ReadFailed(err.kind().to_string()))?;
-    if buf.as_slice().len() > MAX_STORAGE_STATE_BYTES {
-        return Err(StorageStateError::InputTooLarge {
-            limit: MAX_STORAGE_STATE_BYTES,
-        });
+    if buf.as_slice().len() > limit {
+        return Err(StorageStateError::InputTooLarge { limit });
     }
     Ok(buf)
 }
@@ -654,16 +676,7 @@ impl PinnedCookieJar {
     ) -> Result<Self, StorageStateError> {
         const MAX_COOKIE_VALUE_BYTES: usize = 4096;
 
-        let mut buf = ZeroizingBytes::new(Vec::with_capacity(4096));
-        let mut limited = reader.take(MAX_COOKIE_HEADER_BYTES as u64 + 1);
-        limited
-            .read_to_end(&mut buf.0)
-            .map_err(|err| StorageStateError::ReadFailed(err.kind().to_string()))?;
-        if buf.as_slice().len() > MAX_COOKIE_HEADER_BYTES {
-            return Err(StorageStateError::InputTooLarge {
-                limit: MAX_COOKIE_HEADER_BYTES,
-            });
-        }
+        let buf = read_bounded_secret_reader(reader, MAX_COOKIE_HEADER_BYTES, 4096)?;
 
         let text = std::str::from_utf8(buf.as_slice()).map_err(|_| {
             StorageStateError::InvalidCookie("cookie header input must be valid UTF-8".to_string())
@@ -698,7 +711,7 @@ impl PinnedCookieJar {
         }
 
         let mut cookies = Vec::new();
-        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_names: HashSet<&str> = HashSet::new();
         let mut next_order = 0u64;
         let mut serialized_len = 0usize;
 
@@ -724,16 +737,10 @@ impl PinnedCookieJar {
                     "cookie '{name}' has invalid RFC 6265 value octets"
                 )));
             }
-            if pin.is_localhost()
-                && (starts_with_ascii_ci(name, "__Host-")
-                    || starts_with_ascii_ci(name, "__Secure-"))
-            {
-                return Err(StorageStateError::InvalidCookie(
-                    "__Host- and __Secure- cookie prefixes require HTTPS and cannot be used with a localhost HTTP pin"
-                        .to_string(),
-                ));
-            }
-            if !seen_names.insert(name.to_string()) {
+            let host_only = pin.is_localhost() || starts_with_ascii_ci(name, "__Host-");
+            let secure = !pin.is_localhost();
+            validate_cookie_prefixes(name, secure, host_only, "/")?;
+            if !seen_names.insert(name) {
                 return Err(StorageStateError::DuplicateCookieIdentity);
             }
             if cookies.len() >= MAX_PINNED_COOKIES {
@@ -753,17 +760,12 @@ impl PinnedCookieJar {
                 });
             }
 
-            let host_only = pin.is_localhost() || starts_with_ascii_ci(name, "__Host-");
-            let secure = !pin.is_localhost();
-            let path = "/".to_string();
-            validate_cookie_prefixes(name, secure, host_only, &path)?;
-
             cookies.push(PinnedCookie {
                 name: name.to_string(),
                 value: SecretString::new(value),
                 domain: pin.host().to_string(),
                 host_only,
-                path,
+                path: "/".to_string(),
                 expires: None,
                 http_only: false,
                 secure,
@@ -1033,9 +1035,10 @@ impl PinnedCookieJar {
         target_origin: &CanonicalOrigin,
         now_unix: f64,
     ) -> Result<(), StorageStateError> {
-        if !self
-            .cdp_cookies_for_origin(target_origin, now_unix)
-            .is_empty()
+        if self
+            .eligible_cdp_cookies_for_origin(target_origin, now_unix)
+            .next()
+            .is_some()
             || self
                 .origins
                 .get(target_origin)
@@ -1052,6 +1055,26 @@ impl PinnedCookieJar {
         self.origins.get(origin).map(Vec::as_slice)
     }
 
+    fn eligible_cdp_cookies_for_origin<'a>(
+        &'a self,
+        target_origin: &'a CanonicalOrigin,
+        now_unix: f64,
+    ) -> impl Iterator<Item = &'a PinnedCookie> {
+        self.cookies.iter().filter(move |c| {
+            if c.expires.is_some_and(|exp| exp <= now_unix) {
+                return false;
+            }
+            if c.secure && target_origin.scheme != "https" {
+                return false;
+            }
+            if c.host_only {
+                target_origin.host == c.domain
+            } else {
+                domain_matches(&target_origin.host, &c.domain)
+            }
+        })
+    }
+
     /// Returns non-expired cookies eligible for `target_origin` only (never
     /// seeding unrelated sibling-host cookies into the disposable CDP context).
     pub fn cdp_cookies_for_origin(
@@ -1059,32 +1082,8 @@ impl PinnedCookieJar {
         target_origin: &CanonicalOrigin,
         now_unix: f64,
     ) -> Vec<CdpCookieSeed> {
-        self.cookies
-            .iter()
-            .filter(|c| {
-                if c.expires.is_some_and(|exp| exp <= now_unix) {
-                    return false;
-                }
-                if c.secure && target_origin.scheme != "https" {
-                    return false;
-                }
-                if c.host_only {
-                    target_origin.host == c.domain
-                } else {
-                    domain_matches(&target_origin.host, &c.domain)
-                }
-            })
-            .map(|c| CdpCookieSeed {
-                name: c.name.clone(),
-                value: SecretString::new(c.value.as_str()),
-                domain: c.domain.clone(),
-                host_only: c.host_only,
-                path: c.path.clone(),
-                expires: c.expires,
-                http_only: c.http_only,
-                secure: c.secure,
-                same_site: c.same_site,
-            })
+        self.eligible_cdp_cookies_for_origin(target_origin, now_unix)
+            .map(PinnedCookie::to_cdp_seed)
             .collect()
     }
 
@@ -1093,17 +1092,7 @@ impl PinnedCookieJar {
         self.cookies
             .iter()
             .filter(|c| c.expires.is_none_or(|exp| exp > now_unix))
-            .map(|c| CdpCookieSeed {
-                name: c.name.clone(),
-                value: SecretString::new(c.value.as_str()),
-                domain: c.domain.clone(),
-                host_only: c.host_only,
-                path: c.path.clone(),
-                expires: c.expires,
-                http_only: c.http_only,
-                secure: c.secure,
-                same_site: c.same_site,
-            })
+            .map(PinnedCookie::to_cdp_seed)
             .collect()
     }
 
@@ -1610,12 +1599,12 @@ fn validate_cookie_prefixes(
 ) -> Result<(), StorageStateError> {
     if starts_with_ascii_ci(name, "__Secure-") && !secure {
         return Err(StorageStateError::InvalidCookie(
-            "cookie violates __Secure- prefix (requires secure=true)".to_string(),
+            "cookie violates __Secure- prefix (requires HTTPS / secure=true)".to_string(),
         ));
     }
     if starts_with_ascii_ci(name, "__Host-") && (!secure || !host_only || path != "/") {
         return Err(StorageStateError::InvalidCookie(
-            "cookie violates __Host- prefix (requires secure=true, host_only=true, path='/')"
+            "cookie violates __Host- prefix (requires HTTPS / secure=true, host_only=true, path='/')"
                 .to_string(),
         ));
     }

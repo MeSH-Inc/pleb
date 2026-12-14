@@ -1164,7 +1164,7 @@ pub async fn search_with_endpoints(
         }
     }
     let (deduped, collapsed) =
-        deduplicate_search_results(response.results, count, options.extra_snippets);
+        deduplicate_sanitized_search_results(response.results, count, options.extra_snippets);
     response.results = deduped;
     for result in &mut response.results {
         result.snippet = bounded_snippet(&result.snippet);
@@ -1567,7 +1567,8 @@ async fn search_federated(
         )
         .await
         {
-            Ok(results) => {
+            Ok(mut results) => {
+                sanitize_search_results(&mut results);
                 record_outcome(
                     &ctx.config.state_dir,
                     provider,
@@ -1664,9 +1665,10 @@ async fn search_federated(
             let fp = fingerprints.get(&provider).cloned();
             match res {
                 Ok(ProviderSuccess {
-                    results,
+                    mut results,
                     observed_budget,
                 }) => {
+                    sanitize_search_results(&mut results);
                     grace_deadline
                         .get_or_insert_with(|| tokio::time::Instant::now() + FEDERATED_GRACE);
                     record_outcome(
@@ -2029,9 +2031,24 @@ fn sanitize_search_result(result: &mut SearchResult) {
     result.alternate_urls.retain(|alt| !alt.trim().is_empty());
 }
 
+fn sanitize_search_results(results: &mut [SearchResult]) {
+    for result in results {
+        sanitize_search_result(result);
+    }
+}
+
 /// Collapse exact canonical-URL duplicates and near-duplicate URL aliases/cross-posts
 /// (preserving higher-ranked items and recording distinct alias URLs in `alternate_urls`).
 pub fn deduplicate_search_results(
+    mut results: Vec<SearchResult>,
+    limit: usize,
+    include_extra_snippets: bool,
+) -> (Vec<SearchResult>, usize) {
+    sanitize_search_results(&mut results);
+    deduplicate_sanitized_search_results(results, limit, include_extra_snippets)
+}
+
+fn deduplicate_sanitized_search_results(
     results: Vec<SearchResult>,
     limit: usize,
     include_extra_snippets: bool,
@@ -2048,16 +2065,17 @@ pub fn deduplicate_search_results(
     let mut kept: Vec<KeptEntry> = Vec::with_capacity(results.len().min(limit));
     let mut collapsed = 0usize;
 
-    for mut item in results {
-        sanitize_search_result(&mut item);
-        let canonical_url = url::Url::parse(&item.url)
-            .ok()
-            .map(search_url_key)
-            .unwrap_or_else(|| item.url.clone());
-        let host = url::Url::parse(&item.url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-            .unwrap_or_default();
+    for item in results {
+        let (canonical_url, host) = match url::Url::parse(&item.url) {
+            Ok(parsed) => {
+                let host = parsed
+                    .host_str()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                (search_url_key(parsed), host)
+            }
+            Err(_) => (item.url.clone(), String::new()),
+        };
         let title_core = normalize_dedup_text(strip_title_brand_suffix(&item.title));
         let title_tokens = significant_title_tokens(&title_core);
         let norm_snippet = normalize_dedup_text(&item.snippet);
@@ -2408,9 +2426,7 @@ async fn execute_concrete_provider(
         )
         .await?
     };
-    for result in &mut success.results {
-        sanitize_search_result(result);
-    }
+    sanitize_search_results(&mut success.results);
     Ok(success)
 }
 

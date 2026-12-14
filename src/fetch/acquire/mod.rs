@@ -197,6 +197,51 @@ pub(super) async fn check_capture_robots(
     Ok(())
 }
 
+pub(super) fn classification_error(
+    final_url: String,
+    classification: ResponseClassification,
+    diagnostics: &crate::transport::DiagnosticHeaders,
+) -> Option<FetchError> {
+    match classification {
+        ResponseClassification::Challenge {
+            status,
+            block_reason,
+            reason,
+        } => Some(FetchError::Challenge {
+            url: final_url,
+            status,
+            block_reason,
+            reason,
+        }),
+        ResponseClassification::RateLimited {
+            status,
+            retry_after_secs,
+        } => {
+            let base = match retry_after_secs {
+                Some(secs) => format!("rate limited by origin (Retry-After: {secs}s)"),
+                None => "rate limited by origin".to_string(),
+            };
+            Some(FetchError::Blocked {
+                url: final_url,
+                status,
+                reason: BlockReason::RateLimited,
+                detail: format_block_detail(&base, diagnostics),
+            })
+        }
+        ResponseClassification::Blocked { status, reason } => Some(FetchError::Blocked {
+            url: final_url,
+            status,
+            reason,
+            detail: format_block_detail("site blocked the request", diagnostics),
+        }),
+        ResponseClassification::HttpError { status } => Some(FetchError::HttpError {
+            url: final_url,
+            status,
+        }),
+        ResponseClassification::Ok | ResponseClassification::JavaScriptShell { .. } => None,
+    }
+}
+
 pub(super) fn reject_probe_challenge(
     response: &crate::transport::HttpResponse,
 ) -> Result<(), FetchError> {
@@ -465,10 +510,9 @@ async fn acquire_page_inner(
                 &html_key,
             )
     });
-    let cef_available = !evidence_capture
-        && !public_only
-        && ctx.cef.is_available()
-        && ctx.config.proxy.cef_proxy_url().is_ok();
+    let cef_proxy = ctx.config.proxy.cef_proxy_url();
+    let cef_available =
+        !evidence_capture && !public_only && ctx.cef.is_available() && cef_proxy.is_ok();
     let cdp_renderer = if evidence_capture || public_only {
         None
     } else {
@@ -479,7 +523,7 @@ async fn acquire_page_inner(
         wait_for_selector.or_else(|| rule.and_then(|r| r.wait_for_selector.as_deref()));
 
     if render_mode == RenderMode::Cef {
-        if let Err(reason) = ctx.config.proxy.cef_proxy_url() {
+        if let Err(reason) = cef_proxy {
             return Err(FetchError::CefUnavailable(reason));
         }
         if !cef_available {
@@ -491,10 +535,7 @@ async fn acquire_page_inner(
     }
     if render_mode == RenderMode::Cdp {
         if ctx.config.proxy.is_active() {
-            return Err(FetchError::CdpUnavailable(
-                "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
-                    .to_string(),
-            ));
+            return Err(FetchError::cdp_proxy_bypass());
         }
         if !cdp_available {
             return Err(FetchError::CdpUnavailable(
@@ -1767,34 +1808,11 @@ async fn acquire_page_inner(
                 detail: format_block_detail(&base, &diagnostics),
             })
         }
-        ResponseClassification::RateLimited {
-            status,
-            retry_after_secs,
-        } => {
-            let base = match retry_after_secs {
-                Some(secs) => format!("rate limited by origin (Retry-After: {secs}s)"),
-                None => "rate limited by origin".to_string(),
-            };
-            Err(FetchError::Blocked {
-                url: final_url,
-                status,
-                reason: BlockReason::RateLimited,
-                detail: format_block_detail(&base, &diagnostics),
-            })
+        other @ (ResponseClassification::RateLimited { .. }
+        | ResponseClassification::Challenge { .. }
+        | ResponseClassification::HttpError { .. }) => {
+            Err(classification_error(final_url, other, &diagnostics)
+                .expect("terminal classification always yields FetchError"))
         }
-        ResponseClassification::Challenge {
-            status,
-            block_reason,
-            reason,
-        } => Err(FetchError::Challenge {
-            url: final_url,
-            status,
-            block_reason,
-            reason,
-        }),
-        ResponseClassification::HttpError { status } => Err(FetchError::HttpError {
-            url: final_url,
-            status,
-        }),
     }
 }

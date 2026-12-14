@@ -767,6 +767,7 @@ fn output_definitions() -> Value {
         "sections": extract_optional["sections"],
         "next_offset": positive_count, "warning": string,
         "focus_outcome": focus_outcome,
+        "find_result": reference("FindResult"),
         "omitted_resources": positive_count, "omitted_tools": positive_count,
         "omitted_ui_gates": positive_count, "omitted_headers": positive_count,
     });

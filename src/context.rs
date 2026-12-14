@@ -96,21 +96,7 @@ pub struct RuntimeConfig {
 
 /// Redact credentials, query parameters, and fragments from a proxy URL for logs/Debug.
 pub fn sanitize_proxy_url_for_display(raw: &str) -> String {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return "[invalid-proxy-url]".to_string();
-    };
-    let Some(host) = parsed.host_str() else {
-        return "[invalid-proxy-url]".to_string();
-    };
-    let formatted_host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    match parsed.port() {
-        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
-        None => format!("{}://{formatted_host}", parsed.scheme()),
-    }
+    crate::transport::proxy::ParsedProxyUrl::sanitize_for_display(raw)
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -473,11 +459,7 @@ impl RuntimeContext {
         } else if self.config.proxy.is_active() {
             // Any active ProxyPolicy (Explicit or Env) executes in-process via HTTP/1.1
             // so Cronet never fails open and the daemon wire protocol needs zero churn.
-            TransportClient::new_direct_with_policy(
-                &self.config.state_dir.join("data"),
-                self.config.proxy.clone(),
-                self.config.timeout,
-            )?
+            TransportClient::new_http1_with_policy(self.config.proxy.clone(), self.config.timeout)?
         } else {
             #[cfg(unix)]
             if self.config.use_daemon {

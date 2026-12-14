@@ -554,9 +554,16 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         .as_ref()
                         .map_or(item.content_bytes, |cut| cut.text.len());
                     let next_offset = cut.as_ref().and_then(|cut| cut.next_offset);
-                    let item_truncated =
-                        item.truncated || cut.as_ref().is_some_and(|cut| cut.shortened);
+                    let shortened = cut.as_ref().is_some_and(|cut| cut.shortened);
+                    let item_truncated = item.truncated || shortened;
                     truncated |= item_truncated;
+                    let find_result = item.find_result.as_ref().map(|find| {
+                        let mut find = find.clone();
+                        if shortened {
+                            find.expanded = false;
+                        }
+                        find
+                    });
                     let _ = write!(
                         text,
                         "\n\n---\n## [{ordinal}/{total}] {}",
@@ -575,6 +582,9 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         if item.final_url != item.url {
                             let _ = write!(text, "\nFinal-URL: {}", wire_url(&item.final_url));
                         }
+                        if let Some(ref find) = find_result {
+                            let _ = write!(text, "\n{}", crate::extract::format_find_cue(find));
+                        }
                         if let Some(warning) = &item.warning {
                             let _ = write!(text, "\nWarning: {}", clamp_meta_field(warning, 240));
                         }
@@ -585,6 +595,7 @@ set_optional(&mut metadata, "focus_outcome", item.focus_outcome);
                         machine["content_bytes"] = json!(bytes);
                         machine["truncated"] = json!(item_truncated);
                         set_optional(machine, "next_offset", next_offset);
+                        set_optional(machine, "find_result", find_result.as_ref());
                         if !item.sections.is_empty() {
                             let mut sections = item.sections.clone();
                             if let Some(cut) = cut.as_ref().filter(|cut| cut.shortened) {
@@ -763,15 +774,11 @@ pub(super) async fn call_extract(
         }
     };
     let fetch::OfflineExtractResult {
-        document: mut doc,
+        document: doc,
         content_type,
         content_outcome,
         acquired_sha256,
     } = offline;
-    doc.finalize_find_provenance(
-        acquired_sha256.clone(),
-        content_outcome == ContentOutcome::Complete,
-    );
 
     let next_offset = visible_offset(doc.next_offset, doc.slice_origin, metadata_only);
     let bounded = if structured {
@@ -1140,4 +1147,99 @@ fn read_confined_artifact_bytes_and_type(
         )));
     }
     Ok((buf, effective_ct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::{FindMatch, FindResult};
+
+    fn sample_find_batch_item(content: String, expanded: bool) -> BatchItemResult {
+        BatchItemResult::Success(Box::new(BatchItemSuccess {
+            url: "https://example.org/docs".into(),
+            ok: true,
+            final_url: "https://example.org/docs".into(),
+            representation_url: None,
+            status_code: 200,
+            content_type: Some("text/html; charset=utf-8".into()),
+            title: Some("Docs".into()),
+            author: None,
+            published_date: None,
+            strategy: "network".into(),
+            content_outcome: ContentOutcome::Complete,
+            acquired_sha256: "a".repeat(64),
+            escalated: false,
+            cached: false,
+            truncated: false,
+            next_offset: None,
+            feed_ends: None,
+            slice_origin: Default::default(),
+            timing_ms: 5,
+            content_bytes: content.len(),
+            warning: None,
+            focus_outcome: None,
+            find_result: Some(FindResult {
+                digest: Some("a".repeat(64)),
+                checked_scope: "clean".into(),
+                complete: true,
+                certified_absent: false,
+                total_matches: 1,
+                expanded,
+                matches: vec![FindMatch {
+                    section: Some("Overview".into()),
+                    snippet: "exact needle hit".into(),
+                }],
+            }),
+            content: Some(content),
+            resources: Vec::new(),
+            sections: Vec::new(),
+            tools: Vec::new(),
+            ui_gates: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn mcp_batch_serializes_find_result_cue_and_clears_expanded_on_wire_cut() {
+        let req_id = json!(1);
+        let budget = WireBudget {
+            id: &req_id,
+            structured: true,
+        };
+
+        let uncut = format_mcp_batch_output(
+            budget,
+            vec![(
+                sample_find_batch_item("Full expanded body with exact needle hit.".into(), true),
+                None,
+            )],
+            true,
+        )
+        .unwrap();
+        let text = uncut["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Find: 1 match (expanded)"),
+            "expected expanded Find cue in MCP batch text: {text}"
+        );
+        let item_find = &uncut["structuredContent"]["items"][0]["find_result"];
+        assert_eq!(item_find["total_matches"], 1);
+        assert_eq!(item_find["expanded"], true);
+        assert_eq!(item_find["complete"], true);
+
+        let cut = format_mcp_batch_output(
+            budget,
+            vec![(sample_find_batch_item("x".repeat(4096), true), Some(64))],
+            true,
+        )
+        .unwrap();
+        let cut_text = cut["content"][0]["text"].as_str().unwrap();
+        assert!(
+            cut_text.contains("\nFind: 1 match\n") && !cut_text.contains("(expanded)"),
+            "expected non-expanded Find cue after wire cut: {cut_text}"
+        );
+        assert_eq!(
+            cut["structuredContent"]["items"][0]["find_result"]["expanded"],
+            false
+        );
+        assert_eq!(cut["structuredContent"]["items"][0]["truncated"], true);
+    }
 }

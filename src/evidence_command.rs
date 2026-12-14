@@ -205,13 +205,14 @@ pub fn try_run_sync(
                         };
                         let url = snapshot
                             .final_url
-                            .as_ref()
-                            .map(|url| format!(" {url}"))
+                            .as_deref()
+                            .map(|url| format!(" {}", format_terminal_stdout(url, stdout_is_tty)))
                             .unwrap_or_default();
-                        println_terminal(&format!(
+                        println!(
                             "- `{}` · {title} · {} {units} · {origin}{url}",
-                            snapshot.citation, snapshot.unit_count
-                        ));
+                            format_terminal_stdout(&snapshot.citation, stdout_is_tty),
+                            snapshot.unit_count
+                        );
                     }
                 }
             })?;

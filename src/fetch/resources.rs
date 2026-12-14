@@ -489,17 +489,6 @@ pub(super) async fn enrich_document_resources(
     warning: &mut Option<String>,
     options: &FetchOptions,
 ) -> std::result::Result<Vec<String>, FetchError> {
-    if options.resources == ResourcePolicy::Manifest
-        && options.extract.find.is_none()
-        && !resources.is_empty()
-    {
-        let manifest = extract::format_resource_manifest_markdown(resources);
-        if !manifest.trim().is_empty() {
-            content.push_str("\n\n");
-            content.push_str(manifest.trim());
-        }
-    }
-
     let (selected, missing_explicit) =
         select_resources(resources, final_url, authorized_origin, options);
     if selected.is_empty() {
@@ -571,6 +560,7 @@ pub(super) async fn enrich_document_resources(
             .collect();
         join_all_futures(futs).await
     };
+    let suppress_staging_markup = options.extract.find.is_some();
     let mut staged_lines: Vec<String> = Vec::new();
     let transcript_opts = ExtractOptions {
         format: if options.extract.format == OutputFormat::Text {
@@ -656,7 +646,7 @@ pub(super) async fn enrich_document_resources(
             Ok(staged) => {
                 let res = &mut resources[item.index];
                 let staged_path = record_staged_artifact(res, staged, &mut staged_lines);
-                if options.extract.format == OutputFormat::Markdown {
+                if !suppress_staging_markup && options.extract.format == OutputFormat::Markdown {
                     let needle = format!("({})", res.url);
                     if content.contains(&needle) {
                         *content = content.replace(&needle, &format!("({staged_path})"));
@@ -679,7 +669,7 @@ pub(super) async fn enrich_document_resources(
         }
     }
 
-    if !staged_lines.is_empty() {
+    if !suppress_staging_markup && !staged_lines.is_empty() {
         content.push_str("\n\n## Staged Resources\n\n");
         content.push_str(&staged_lines.join("\n"));
     }

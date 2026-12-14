@@ -346,13 +346,6 @@ pub(crate) fn preflight_authenticated_context(
 ) -> Result<RuntimeContext, CliError> {
     use pleb::auth::storage_state::{now_unix_secs, CookieDomainPin, JarSource, PinnedCookieJar};
 
-    if use_cdp && config.proxy.is_active() {
-        return Err(CliError::from_fetch(FetchError::CdpUnavailable(
-            "CDP renderer cannot be used with --proxy because WebSocket CDP connections would bypass the proxy"
-                .to_string(),
-        )));
-    }
-
     let pin = CookieDomainPin::parse(cookie_domain)
         .map_err(|e| CliError::invalid_input(e.to_string()))?;
 

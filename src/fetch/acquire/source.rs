@@ -512,7 +512,7 @@ async fn raw_source_output(
     .await?;
     let mut extracted = draft.finish(
         &options.extract,
-        false,
+        options.resources == crate::policy::ResourcePolicy::Manifest,
         options.tools == crate::fetch::ToolPolicy::Manifest,
         ctx.is_authenticated(),
     );
@@ -529,7 +529,6 @@ async fn raw_source_output(
         representation.content_type,
         representation.strategy,
         ContentOutcome::Complete,
-        true,
         representation.acquired_sha256,
         false,
         representation.cached,
@@ -845,17 +844,14 @@ pub(super) async fn try_fetch_markdown_mirror(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::fetch) async fn try_fetch_feed_rewrite(
     ctx: &RuntimeContext,
     effective_url: &url::Url,
     candidate: &FeedRewriteCandidate,
     options: &FetchOptions,
     start: Instant,
-    mode: AcquisitionMode<'_>,
 ) -> Result<Option<AcquiredPage>, FetchError> {
-    let evidence_capture = mode.is_public_capture();
-    if options.source != SourceMode::Auto || ctx.is_authenticated() || evidence_capture {
+    if options.source != SourceMode::Auto || ctx.is_authenticated() {
         return Ok(None);
     }
 
@@ -892,13 +888,13 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         max_bytes,
         &req_opts,
         None,
-        mode,
+        AcquisitionMode::Standard,
     )
     .await
     {
         Ok(resp) => resp,
         Err(err) => {
-            if is_terminal_acquisition_error(&err, evidence_capture) {
+            if is_terminal_acquisition_error(&err, false) {
                 return Err(map_acquisition_error(feed_str, err, max_bytes));
             }
             if options.public_only
@@ -912,6 +908,48 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
             return Ok(None);
         }
     };
+
+    if let Some(challenge) = crate::policy::classify::classify_definitive_challenge_headers(
+        resp.status,
+        &resp.diagnostics,
+    ) {
+        return Err(FetchError::Challenge {
+            url: resp.final_url,
+            status: resp.status,
+            block_reason: challenge.block_reason(),
+            reason: challenge.to_string(),
+        });
+    }
+
+    let is_html = resp.is_html()
+        || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
+    let mut decoded_body: Option<std::borrow::Cow<'_, str>> = None;
+    if is_html || matches!(resp.status, 403 | 429 | 503) {
+        let body_text = decoded_body.get_or_insert_with(|| {
+            extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
+        });
+        let classification = crate::policy::classify_response_with_headers(
+            resp.status,
+            is_html,
+            Some(feed_str),
+            Some(&resp.final_url),
+            body_text,
+            &resp.diagnostics,
+            &mut None,
+        );
+        if matches!(
+            classification,
+            crate::policy::ResponseClassification::Challenge { .. }
+        ) || matches!(resp.status, 403 | 429)
+        {
+            return Err(super::classification_error(
+                resp.final_url,
+                classification,
+                &resp.diagnostics,
+            )
+            .expect("challenge/403/429 classification always yields FetchError"));
+        }
+    }
 
     if options.respect_robots && resp.final_url != feed_str {
         let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
@@ -930,84 +968,16 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
         }
     }
 
-    super::reject_probe_challenge(&resp)?;
-    if matches!(resp.status, 403 | 429) {
-        let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
-        let is_html = resp.is_html()
-            || extract::has_positive_html_prefix(&resp.body, resp.content_type.as_deref());
-        let classification = crate::policy::classify_response_with_headers(
-            resp.status,
-            is_html,
-            Some(feed_str),
-            Some(&resp.final_url),
-            &body_text,
-            &resp.diagnostics,
-            &mut None,
-        );
-        let err = match classification {
-            crate::policy::ResponseClassification::Challenge {
-                status,
-                block_reason,
-                reason,
-            } => FetchError::Challenge {
-                url: resp.final_url,
-                status,
-                block_reason,
-                reason,
-            },
-            crate::policy::ResponseClassification::RateLimited {
-                status,
-                retry_after_secs,
-            } => {
-                let base = match retry_after_secs {
-                    Some(secs) => format!("rate limited by origin (Retry-After: {secs}s)"),
-                    None => "rate limited by origin".to_string(),
-                };
-                FetchError::Blocked {
-                    url: resp.final_url,
-                    status,
-                    reason: crate::policy::BlockReason::RateLimited,
-                    detail: super::escalation::format_block_detail(&base, &resp.diagnostics),
-                }
-            }
-            crate::policy::ResponseClassification::Blocked { status, reason } => {
-                FetchError::Blocked {
-                    url: resp.final_url,
-                    status,
-                    reason,
-                    detail: super::escalation::format_block_detail(
-                        "site blocked the request",
-                        &resp.diagnostics,
-                    ),
-                }
-            }
-            _ => FetchError::Blocked {
-                url: resp.final_url,
-                status: resp.status,
-                reason: if resp.status == 429 {
-                    crate::policy::BlockReason::RateLimited
-                } else {
-                    crate::policy::BlockReason::OriginForbidden
-                },
-                detail: super::escalation::format_block_detail(
-                    "site blocked the request",
-                    &resp.diagnostics,
-                ),
-            },
-        };
-        return Err(map_acquisition_error(feed_str, err.into(), max_bytes));
-    }
-
-    if resp.status != 200 {
+    if resp.status != 200
+        || is_html
+        || extract::detect_binary_content_full(resp.content_type.as_deref(), &resp.body).is_some()
+    {
         return Ok(None);
     }
 
-    let binary_or_html = probe_is_binary_or_html(&resp, true)?;
-    if binary_or_html || resp.is_html() {
-        return Ok(None);
-    }
-
-    let body_text = extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref());
+    let body_text = decoded_body.unwrap_or_else(|| {
+        extract::decode_text_bytes_cow(&resp.body, resp.content_type.as_deref())
+    });
     let mime = extract::extract_mime(resp.content_type.as_deref());
     let trimmed = body_text.trim_start_matches('\u{feff}').trim_start();
     let is_xml_feed = matches!(
@@ -1020,6 +990,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
                 | "text/xml"
         )
     );
+    // Barrier: drop `has_closing_xml_feed_tag` once `feed::is_parseable_feed` enforces XML root closure.
     if trimmed.is_empty()
         || !extract::feed::is_feed_document(mime.as_deref(), &body_text)
         || (is_xml_feed && (!trimmed.starts_with('<') || !has_closing_xml_feed_tag(&body_text)))
@@ -1166,6 +1137,15 @@ mod tests {
                         }
                         "/forbidden.rss" => "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied".to_string(),
                         "/ratelimit.rss" => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".to_string(),
+                        "/robots.txt" => {
+                            let body = "User-agent: *\nDisallow: /disallowed/\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/redir-challenge.rss" => "HTTP/1.1 302 Found\r\nLocation: /disallowed/challenge.rss\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                        "/disallowed/challenge.rss" => "HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html>cf</html>".to_string(),
                         "/challenge.rss" => "HTTP/1.1 403 Forbidden\r\nCF-Mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html>cf</html>".to_string(),
                         "/error-xml.rss" => {
                             let body = "<error>Unavailable</error>";
@@ -1199,17 +1179,10 @@ mod tests {
         let ok_cand = FeedRewriteCandidate {
             feed_url: url::Url::parse(&format!("http://{addr}/ok.rss")).unwrap(),
         };
-        let page = try_fetch_feed_rewrite(
-            &ctx,
-            &effective,
-            &ok_cand,
-            &auto_opts,
-            Instant::now(),
-            AcquisitionMode::Standard,
-        )
-        .await
-        .unwrap()
-        .expect("expected feed_rewrite page");
+        let page = try_fetch_feed_rewrite(&ctx, &effective, &ok_cand, &auto_opts, Instant::now())
+            .await
+            .unwrap()
+            .expect("expected feed_rewrite page");
         assert_eq!(page.strategy, "feed_rewrite");
         assert_eq!(page.final_url, effective.as_str());
         assert_eq!(
@@ -1226,7 +1199,6 @@ mod tests {
             },
             &auto_opts,
             Instant::now(),
-            AcquisitionMode::Standard,
         )
         .await
         .err()
@@ -1242,7 +1214,6 @@ mod tests {
             },
             &auto_opts,
             Instant::now(),
-            AcquisitionMode::Standard,
         )
         .await
         .err()
@@ -1265,12 +1236,30 @@ mod tests {
             },
             &auto_opts,
             Instant::now(),
-            AcquisitionMode::Standard,
         )
         .await
         .err()
         .expect("challenge must be terminal");
         assert!(matches!(err_chal, FetchError::Challenge { .. }));
+
+        // 4b. Challenge after redirect to robots-disallowed path still reports Challenge before robots.
+        let robots_opts = FetchOptions {
+            respect_robots: true,
+            ..Default::default()
+        };
+        let err_redir_chal = try_fetch_feed_rewrite(
+            &ctx,
+            &effective,
+            &FeedRewriteCandidate {
+                feed_url: url::Url::parse(&format!("http://{addr}/redir-challenge.rss")).unwrap(),
+            },
+            &robots_opts,
+            Instant::now(),
+        )
+        .await
+        .err()
+        .expect("redirected challenge must be terminal before robots check");
+        assert!(matches!(err_redir_chal, FetchError::Challenge { .. }));
 
         // 5. HTML 200, 404, and invalid HTTP 200 XML payloads gracefully return Ok(None) for HTML fallback.
         for path in [
@@ -1287,47 +1276,26 @@ mod tests {
                 },
                 &auto_opts,
                 Instant::now(),
-                AcquisitionMode::Standard,
             )
             .await
             .unwrap();
             assert!(res.is_none(), "expected Ok(None) for {path}");
         }
 
-        // 6. Guards: Literal, Negotiate, PublicEvidenceCapture, and authenticated runtime make ZERO requests.
+        // 6. Guards: Literal, Negotiate, and authenticated runtime make ZERO requests.
         let before_guards = hits.load(Ordering::SeqCst);
         for mode_src in [SourceMode::Literal, SourceMode::Negotiate] {
             let opts = FetchOptions {
                 source: mode_src,
                 ..Default::default()
             };
-            assert!(try_fetch_feed_rewrite(
-                &ctx,
-                &effective,
-                &ok_cand,
-                &opts,
-                Instant::now(),
-                AcquisitionMode::Standard,
-            )
-            .await
-            .unwrap()
-            .is_none());
+            assert!(
+                try_fetch_feed_rewrite(&ctx, &effective, &ok_cand, &opts, Instant::now())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
-        let robots_client =
-            TransportClient::new_anonymous_cookieless(None, ctx.config.timeout).unwrap();
-        assert!(try_fetch_feed_rewrite(
-            &ctx,
-            &effective,
-            &ok_cand,
-            &auto_opts,
-            Instant::now(),
-            AcquisitionMode::PublicEvidenceCapture {
-                robots_client: &robots_client,
-            },
-        )
-        .await
-        .unwrap()
-        .is_none());
 
         let pin = CookieDomainPin::parse("localhost").unwrap();
         let jar = PinnedCookieJar::from_json_bytes(
@@ -1341,8 +1309,7 @@ mod tests {
             &effective,
             &ok_cand,
             &auto_opts,
-            Instant::now(),
-            AcquisitionMode::Standard,
+            Instant::now()
         )
         .await
         .unwrap()
