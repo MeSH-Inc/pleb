@@ -908,6 +908,9 @@ fn format_user_budget(budget: &search::UserBudget) -> String {
         _ => {}
     }
     parts.push(if budget.paid { "paid" } else { "free" }.to_string());
+    if budget.builtin {
+        parts.push("built-in default".to_string());
+    }
     parts.join(", ")
 }
 
@@ -943,6 +946,7 @@ pub(crate) fn format_budget_status(budget: Option<&search::BudgetStatus>) -> Str
                 search::BudgetSource::Header => "from response headers",
                 search::BudgetSource::UsageEndpoint => "from usage endpoint",
                 search::BudgetSource::User => "declared",
+                search::BudgetSource::Default => "pleb's free-tier default",
             }
             .to_string(),
         );

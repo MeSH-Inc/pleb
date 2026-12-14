@@ -11359,6 +11359,51 @@
               ],
               "type": "object"
             },
+            "SearchBudgetStatus": {
+              "properties": {
+                "cycle_end_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "limit": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "observed_at_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paid": {
+                  "type": "boolean"
+                },
+                "remaining": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "source": {
+                  "enum": [
+                    "header",
+                    "usage_endpoint",
+                    "user",
+                    "default"
+                  ]
+                },
+                "standing": {
+                  "enum": [
+                    "unmetered",
+                    "on_pace",
+                    "unknown",
+                    "conserve",
+                    "exhausted"
+                  ]
+                }
+              },
+              "required": [
+                "paid",
+                "standing"
+              ],
+              "type": "object"
+            },
             "SearchOnboarding": {
               "properties": {
                 "error": {
@@ -11390,6 +11435,9 @@
             },
             "SearchProviderStatus": {
               "properties": {
+                "budget": {
+                  "$ref": "#/$defs/SearchBudgetStatus"
+                },
                 "configured": {
                   "type": "boolean"
                 },
@@ -11831,6 +11879,51 @@
               ],
               "type": "object"
             },
+            "SearchBudgetStatus": {
+              "properties": {
+                "cycle_end_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "limit": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "observed_at_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paid": {
+                  "type": "boolean"
+                },
+                "remaining": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "source": {
+                  "enum": [
+                    "header",
+                    "usage_endpoint",
+                    "user",
+                    "default"
+                  ]
+                },
+                "standing": {
+                  "enum": [
+                    "unmetered",
+                    "on_pace",
+                    "unknown",
+                    "conserve",
+                    "exhausted"
+                  ]
+                }
+              },
+              "required": [
+                "paid",
+                "standing"
+              ],
+              "type": "object"
+            },
             "SearchOnboarding": {
               "properties": {
                 "error": {
@@ -11862,6 +11955,9 @@
             },
             "SearchProviderStatus": {
               "properties": {
+                "budget": {
+                  "$ref": "#/$defs/SearchBudgetStatus"
+                },
                 "configured": {
                   "type": "boolean"
                 },
@@ -12227,6 +12323,51 @@
               ],
               "type": "object"
             },
+            "SearchBudgetStatus": {
+              "properties": {
+                "cycle_end_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "limit": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "observed_at_epoch_secs": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "paid": {
+                  "type": "boolean"
+                },
+                "remaining": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "source": {
+                  "enum": [
+                    "header",
+                    "usage_endpoint",
+                    "user",
+                    "default"
+                  ]
+                },
+                "standing": {
+                  "enum": [
+                    "unmetered",
+                    "on_pace",
+                    "unknown",
+                    "conserve",
+                    "exhausted"
+                  ]
+                }
+              },
+              "required": [
+                "paid",
+                "standing"
+              ],
+              "type": "object"
+            },
             "SearchOnboarding": {
               "properties": {
                 "error": {
@@ -12258,6 +12399,9 @@
             },
             "SearchProviderStatus": {
               "properties": {
+                "budget": {
+                  "$ref": "#/$defs/SearchBudgetStatus"
+                },
                 "configured": {
                   "type": "boolean"
                 },

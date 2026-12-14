@@ -52,7 +52,7 @@ Out of scope: Firecrawl scraping (pleb fetches and extracts itself; search reque
 | brave | `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset` (second value = month) on every response | passive, free; a monthly limit of `0` (metered plans, observed live 2026-12-13) means uncapped and drops the snapshot |
 | tavily | `GET https://api.tavily.com/usage` → `account.plan_usage` / `account.plan_limit` (fallback `key.usage` / `key.limit`) | usage endpoint, TTL 1 h |
 | firecrawl | `GET https://api.firecrawl.dev/v2/team/credit-usage` → `remainingCredits`, `planCredits`, `billingPeriodStart/End` | usage endpoint, TTL 1 h |
-| serper, exa | user budget (`pleb auth budget <p> --monthly N` or `--once N`), decremented locally | local |
+| serper, exa | user budget (`pleb auth budget <p> --monthly N` or `--once N`), decremented locally; without one, a built-in free-tier default | local |
 | searxng, duckduckgo | unmetered | — |
 
 - Every successful dispatch decrements the snapshot by the provider's estimated cost
@@ -85,9 +85,18 @@ Policies (`--budget`, else the saved policy, else `balanced`):
 - A snapshot without cycle bounds (Tavily `/usage` reports none, and bills from the signup date
   rather than the UTC month) is not paced: it stays `on_pace` until its remaining credits fall
   below the query cost.
+- Built-in defaults when nothing is declared (`source: default`): Serper's free credits are a
+  one-time signup pool of unknown remaining size, so Serper is `conserve`. Exa grants $10 of
+  credits each month (reset on the 1st, not carried over); pleb's `auto` search with highlights
+  for up to 10 results bills $7 per 1,000 requests, so the default is a monthly allowance of 1,428
+  requests, spent down locally. A default ranks as `unknown` while on pace (a guess never moves
+  a provider ahead of the intent order) and as `conserve`/`exhausted` once local spend runs
+  ahead. `free-only` needs a known balance, so it refuses an undeclared Serper. Exa's one-time onboarding bonus and promo-code credits
+  are not counted; declare the real balance with `pleb auth budget exa`, which replaces the
+  default (and `--clear` restores it).
 - `balanced`: skip `exhausted`; keep intent order among `unmetered | on_pace`, then `unknown`,
   then `conserve`, each in intent order; DuckDuckGo stays last. Credits pleb can see go before
-  credits it cannot (a metered Brave plan, Serper or Exa without a declared budget), so a free
+  credits it cannot (a metered Brave plan, a key not yet refreshed), so a free
   allowance is not left idle while an unseen balance is billed.
 - `free-only`: dispatch only `unmetered` providers and free (`!paid`) providers with a known
   remaining ≥ cost; `conserve` free pools still follow `on_pace` ones. DuckDuckGo stays last.

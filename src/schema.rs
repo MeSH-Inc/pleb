@@ -870,10 +870,6 @@ fn output_definitions() -> Value {
             "active_requests": count, "cronet_slots": count, "cef_renderers_alive": count,
         }), json!({})),
         "PageCacheStats": object(json!({"entries": count, "bytes": count}), json!({})),
-        "SearchProviderStatus": object(json!({
-            "configured": boolean, "source": credential_source, "cooldown_remaining_secs": count,
-            "month_requests": count, "last_error_status": nullable(&status_code),
-        }), json!({})),
         "CredentialSource": {"enum": ["environment", "keychain", "file"]},
         "SkillStatusEntry": object(json!({
             "path": string, "status": {"enum": ["up_to_date", "stale", "modified"]},
@@ -885,6 +881,24 @@ fn output_definitions() -> Value {
         json!({
             "missing": nonempty_array(reference("MissingSearchProvider")), "next": string,
             "error": string,
+        }),
+    );
+    structured["SearchProviderStatus"] = object(
+        json!({
+            "configured": boolean, "source": credential_source, "cooldown_remaining_secs": count,
+            "month_requests": count, "last_error_status": nullable(&status_code),
+        }),
+        json!({"budget": reference("SearchBudgetStatus")}),
+    );
+    structured["SearchBudgetStatus"] = object(
+        json!({
+            "standing": {"enum": ["unmetered", "on_pace", "unknown", "conserve", "exhausted"]},
+            "paid": boolean,
+        }),
+        json!({
+            "remaining": count, "limit": count, "cycle_end_epoch_secs": count,
+            "source": {"enum": ["header", "usage_endpoint", "user", "default"]},
+            "observed_at_epoch_secs": count,
         }),
     );
     structured["MissingSearchProvider"] = object(

@@ -64,6 +64,8 @@ pub enum BudgetSource {
     Header,
     UsageEndpoint,
     User,
+    /// pleb's built-in assumption about the provider's free tier; nothing was declared.
+    Default,
 }
 
 /// Remaining credits as last reported by the provider, decremented locally per dispatch.
@@ -106,6 +108,48 @@ pub struct UserBudget {
     pub spent: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub spent_period_key: String,
+    /// pleb's built-in free-tier assumption rather than a user declaration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+}
+
+/// Exa's free tier: $10 of credits each month, reset on the 1st and not carried over. pleb
+/// sends `auto` search with highlights for up to 10 results, billed at $7 per 1,000 requests,
+/// so the grant covers 1,428 requests. A one-time onboarding bonus or promo credits are extra;
+/// declare them with `pleb auth budget exa`.
+pub const EXA_FREE_MONTHLY_REQUESTS: u64 = 10_000 / 7;
+
+/// What pleb assumes about a provider's credits when the user declared nothing and the
+/// provider does not report them: Serper's free credits are a one-time signup pool of unknown
+/// remaining size, so they are conserved; Exa's renew monthly, so they are paced.
+pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
+    match provider {
+        ConcreteProvider::Serper => Some(UserBudget {
+            period: Some(AllowancePeriod::Once),
+            builtin: true,
+            ..UserBudget::default()
+        }),
+        ConcreteProvider::Exa => Some(UserBudget {
+            allowance: Some(EXA_FREE_MONTHLY_REQUESTS),
+            period: Some(AllowancePeriod::Monthly),
+            builtin: true,
+            ..UserBudget::default()
+        }),
+        _ => None,
+    }
+}
+
+/// Declared budgets, with built-in defaults filled in for providers that have none.
+pub(crate) fn effective_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
+    let mut budgets = read_user_budgets(state_dir);
+    for &provider in ConcreteProvider::ALL {
+        if let Some(default) = default_budget(provider) {
+            budgets
+                .entry(provider.as_str().to_string())
+                .or_insert(default);
+        }
+    }
+    budgets
 }
 
 impl UserBudget {
@@ -294,22 +338,34 @@ pub(crate) fn evaluate(
             u.remaining(now_secs),
             u.allowance,
             (!once).then(|| utc_month_bounds(now_secs)),
-            Some(BudgetSource::User),
+            Some(if u.builtin {
+                BudgetSource::Default
+            } else {
+                BudgetSource::User
+            }),
             None,
             once,
         )
     } else {
-        let standing = if paid {
+        // A one-time pool of unknown size cannot be refilled, so it is conserved like a paid one.
+        let one_time_pool = user.is_some_and(|u| u.period == Some(AllowancePeriod::Once));
+        let standing = if paid || one_time_pool {
             BudgetStanding::Conserve
         } else {
             BudgetStanding::Unknown
         };
-        let status = paid.then_some(BudgetStatus {
+        let status = (paid || one_time_pool).then_some(BudgetStatus {
             standing,
             remaining: None,
             limit: None,
             cycle_end_epoch_secs: None,
-            source: None,
+            source: user.map(|u| {
+                if u.builtin {
+                    BudgetSource::Default
+                } else {
+                    BudgetSource::User
+                }
+            }),
             observed_at_epoch_secs: None,
             paid,
         });
@@ -328,6 +384,9 @@ pub(crate) fn evaluate(
             {
                 BudgetStanding::Conserve
             }
+            // A built-in default is pleb's guess, not an observed balance: it may slow a
+            // provider that runs ahead of pace, but never moves it ahead of the intent order.
+            _ if source == Some(BudgetSource::Default) => BudgetStanding::Unknown,
             _ => BudgetStanding::OnPace,
         }
     };
@@ -366,8 +425,8 @@ pub(crate) fn rank(
         return (order.to_vec(), Vec::new());
     }
     // Providers with known headroom come first, then those whose credits cannot be seen (a
-    // metered Brave plan, Serper and Exa without a declared budget, a key not yet refreshed),
-    // then those to conserve. Within a tier the intent order holds.
+    // metered Brave plan, a key not yet refreshed, an Exa free-tier default), then those to
+    // conserve (including Serper's one-time signup pool). Within a tier the intent order holds.
     let mut first = Vec::new();
     let mut unknown = Vec::new();
     let mut later = Vec::new();
@@ -394,7 +453,14 @@ pub(crate) fn rank(
                     reason: format!("budget exhausted{reset}"),
                 });
             }
-            BudgetStanding::Unknown if policy == BudgetPolicy::FreeOnly => {
+            // Free-only needs a known balance: an unseen one may already be billing.
+            BudgetStanding::Unmetered => first.push(provider),
+            _ if policy == BudgetPolicy::FreeOnly
+                && match statuses.get(&provider) {
+                    Some(status) => status.remaining.is_none(),
+                    None => standing == BudgetStanding::Unknown,
+                } =>
+            {
                 skipped.push(BudgetSkip {
                     provider,
                     reason: "budget policy free-only: remaining credits unknown".to_string(),
@@ -922,6 +988,52 @@ mod tests {
             evaluate(p, None, Some(&paid), None, 1, now).0,
             BudgetStanding::Conserve
         );
+    }
+
+    #[test]
+    fn undeclared_serper_is_conserved_and_exa_is_paced_against_its_free_month() {
+        let now = 1_796_083_200; // 2026-12-01T00:00:00Z, start of a cycle
+        let serper = default_budget(ConcreteProvider::Serper).unwrap();
+        let (standing, status) =
+            evaluate(ConcreteProvider::Serper, None, Some(&serper), None, 1, now);
+        assert_eq!(standing, BudgetStanding::Conserve);
+        assert_eq!(status.unwrap().source, Some(BudgetSource::Default));
+
+        let mut exa = default_budget(ConcreteProvider::Exa).unwrap();
+        let (standing, status) = evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, now);
+        // A guessed balance ranks with unseen ones rather than ahead of the intent order.
+        assert_eq!(standing, BudgetStanding::Unknown);
+        let status = status.unwrap();
+        assert_eq!(status.remaining, Some(EXA_FREE_MONTHLY_REQUESTS));
+        assert_eq!(status.source, Some(BudgetSource::Default));
+
+        // Spending most of the month's grant on day one falls behind pace; the next month resets.
+        exa.record_spend(EXA_FREE_MONTHLY_REQUESTS - 10, now);
+        let (standing, _) = evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, now);
+        assert_eq!(standing, BudgetStanding::Conserve);
+        let next_month = now + 31 * 86_400;
+        let (standing, status) =
+            evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, next_month);
+        assert_eq!(standing, BudgetStanding::Unknown);
+        assert_eq!(status.unwrap().remaining, Some(EXA_FREE_MONTHLY_REQUESTS));
+
+        // A user declaration replaces the default.
+        let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-bd", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        declare_user_budget(
+            &dir,
+            "exa",
+            BudgetDeclaration::Allowance {
+                credits: 5_000,
+                period: AllowancePeriod::Monthly,
+            },
+        )
+        .unwrap();
+        let budgets = effective_user_budgets(&dir);
+        assert_eq!(budgets["exa"].allowance, Some(5_000));
+        assert!(!budgets["exa"].builtin);
+        assert!(budgets["serper"].builtin);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

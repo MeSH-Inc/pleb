@@ -1241,6 +1241,8 @@ async fn brave_burst_spillover_and_intent_routing() {
         &SearchOptions {
             limit: SearchLimit::new(3).unwrap(),
             provider: SearchProvider::Auto,
+            // Intent order only: under `balanced`, Serper's one-time pool is conserved.
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
             ..SearchOptions::default()
         },
         &endpoints,
@@ -1372,6 +1374,7 @@ async fn federated_rrf_merging_partial_failure_tie_breaking_and_zero_key_degrada
                 limit: SearchLimit::new(3).unwrap(),
                 provider: SearchProvider::Federated,
                 extra_snippets: true,
+                budget: Some(pleb::search::BudgetPolicy::Ignore),
                 ..SearchOptions::default()
             },
             &endpoints,
@@ -2148,7 +2151,8 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
     assert!(tavily_reqs.lock().unwrap().is_empty());
     assert_eq!(tavily_usage_reqs.lock().unwrap().len(), 1);
 
-    // 4. Serper has no usage report: balanced tries it, free-only refuses it.
+    // 4. Serper's free credits are a one-time pool of unknown size: balanced tries it after
+    //    providers with headroom, free-only refuses it.
     std::env::set_var("SERPER_API_KEY", "s-key");
     let free_only = search_with_endpoints(
         &ctx,
@@ -2225,7 +2229,7 @@ async fn credit_budgets_route_around_exhausted_and_unknown_providers() {
         &ctx,
         "how does rust async work",
         &SearchOptions {
-            budget: Some(BudgetPolicy::Ignore),
+            budget: Some(pleb::search::BudgetPolicy::Ignore),
             ..SearchOptions::default()
         },
         &endpoints,

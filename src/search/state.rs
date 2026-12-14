@@ -571,6 +571,13 @@ pub(crate) fn record_outcome_sync(
 
     if spent > 0 {
         let mut budgets = read_user_budgets(state_dir);
+        // A built-in default starts counting spend the first time it is used; the entry stays
+        // marked `builtin` until the user declares their own budget.
+        if let Some(default) = super::budget::default_budget(provider) {
+            budgets
+                .entry(provider.as_str().to_string())
+                .or_insert(default);
+        }
         if let Some(user) = budgets.get_mut(provider.as_str()) {
             if user.allowance.is_some() {
                 user.record_spend(spent, now_secs);

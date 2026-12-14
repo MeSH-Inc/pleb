@@ -422,7 +422,9 @@ fn build_search_provider_status_map(
     by_provider: &HashMap<CredentialProvider, Option<&ResolvedCredential>>,
 ) -> Result<BTreeMap<String, SearchProviderStatus>> {
     let health = provider_health_summary(state_dir)?;
-    let user_budgets = read_user_budgets(state_dir);
+    // Built-in free-tier defaults describe a key's credits, so they apply only once a key is set.
+    let declared_budgets = read_user_budgets(state_dir);
+    let effective_budgets = budget::effective_user_budgets(state_dir);
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -455,6 +457,11 @@ fn build_search_provider_status_map(
             .and_then(|concrete| {
                 let current_fp = cred.map(|r| key_fingerprint(r.value.as_str()));
                 let cost = budget::estimated_cost(concrete, 10, &SearchOptions::default());
+                let user_budgets = if cred.is_some() {
+                    &effective_budgets
+                } else {
+                    &declared_budgets
+                };
                 budget::evaluate(
                     concrete,
                     entry,
@@ -992,11 +999,11 @@ pub const fn provider_guide(provider: CredentialProvider) -> Option<ProviderGuid
         ),
         CredentialProvider::Serper => (
             "https://serper.dev/",
-            "Google results; strong for exact phrases and error codes",
+            "Google results; strong for exact phrases and error codes; free credits are a one-time signup pool",
         ),
         CredentialProvider::Exa => (
             "https://dashboard.exa.ai/api-keys",
-            "neural index; first choice for --mode semantic",
+            "neural index; first choice for --mode semantic; $10 of free credits each month",
         ),
         CredentialProvider::Firecrawl => (
             "https://www.firecrawl.dev/app/api-keys",
@@ -2209,7 +2216,7 @@ fn budget_standings(
     BTreeMap<ConcreteProvider, BudgetStatus>,
 ) {
     let entries = state::read_health_entries(&ctx.config.state_dir);
-    let user_budgets = read_user_budgets(&ctx.config.state_dir);
+    let user_budgets = budget::effective_user_budgets(&ctx.config.state_dir);
     let now_secs = state::now_epoch_secs();
     let mut standings = BTreeMap::new();
     let mut statuses = BTreeMap::new();
