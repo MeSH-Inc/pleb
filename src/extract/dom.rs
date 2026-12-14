@@ -751,15 +751,10 @@ impl ParsedHtml {
         let mut hints = RenderHints::default();
         let metrics = prune_dom(doc, mode, &rescued_ids, &mut hints);
 
-        let root_id = if let Some(baseline_root) = plan.baseline_root_id {
-            if doc.tree.get(baseline_root).is_some() {
-                baseline_root
-            } else {
-                select_root_id(doc, mode, &metrics)
-            }
-        } else {
-            select_root_id(doc, mode, &metrics)
-        };
+        let root_id = plan
+            .baseline_root_id
+            .filter(|id| doc.tree.get(*id).is_some())
+            .unwrap_or_else(|| select_root_id(doc, mode, &metrics));
         // Narrow on post-prune metrics: the baseline root was chosen while select
         // options and other detached text still counted as prose.
         let root_id = if mode == ExtractionScope::Article {
@@ -3791,8 +3786,7 @@ pub(crate) fn select_root_id(
 /// Descends from the landmark root while one container child holds the dominant
 /// share of its parent's non-link prose, shedding minor sibling containers such
 /// as share bars, comment forms and recirculation blocks. Stops where prose is
-/// split, where the parent has block content of its own, or before the kept
-/// share of the starting root would fall below the threshold.
+/// split or where the parent has block content of its own.
 fn narrow_article_root(
     doc: &Html,
     root_id: NodeId,
@@ -3804,7 +3798,6 @@ fn narrow_article_root(
             .map(|m| (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes))
             .unwrap_or(0)
     };
-    let root_bytes = content(root_id);
     let mut current = root_id;
     while let Some(node) = doc.tree.get(current) {
         let containers: Vec<(NodeId, usize)> = node
@@ -3823,7 +3816,6 @@ fn narrow_article_root(
         let direct = content(current).saturating_sub(nested);
         if bytes < ARTICLE_NARROW_MIN_BYTES
             || bytes * 100 < content(current) * ARTICLE_NARROW_SHARE_PERCENT
-            || bytes * 100 < root_bytes * ARTICLE_NARROW_ROOT_SHARE_PERCENT
             || direct * 100 > content(current) * ARTICLE_NARROW_DIRECT_PERCENT
         {
             break;
@@ -3837,8 +3829,6 @@ fn narrow_article_root(
 const ARTICLE_MIN_BODY_SHARE: usize = 4;
 const ARTICLE_NARROW_MIN_BYTES: usize = 600;
 const ARTICLE_NARROW_SHARE_PERCENT: usize = 80;
-/// Floor on the share of the starting root kept across the whole descent.
-const ARTICLE_NARROW_ROOT_SHARE_PERCENT: usize = 65;
 /// Above this share of direct block content the parent is itself the body.
 const ARTICLE_NARROW_DIRECT_PERCENT: usize = 5;
 
@@ -3892,11 +3882,7 @@ fn select_article_landmark_id(
         let Some(m) = metrics.get(&node.id()) else {
             continue;
         };
-        let text_len = m.prose_bytes + m.code_bytes;
-        if text_len < 150 {
-            continue;
-        }
-        let score = text_len.saturating_sub(m.link_text_bytes);
+        let score = (m.prose_bytes + m.code_bytes).saturating_sub(m.link_text_bytes);
         if score >= 150 && best.is_none_or(|(_, b)| score > b) {
             best = Some((node.id(), score));
         }
