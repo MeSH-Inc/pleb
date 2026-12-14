@@ -87,6 +87,17 @@ Commits aimed at a structure metric (tables, formulas, code) use the 545 subset 
 
 Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 ≥ −0.001 on dev and condition 5.
 
+**Repair commits** (owner-approved 2026-12-14). A commit whose purpose is to restore content that an earlier commit removed may land without a significant F1 gain. It replaces condition 3 with: the lower bound of the ΔF1 interval on the climb metric is at or above −0.001, Δrecall on the climb metric is above 0, and the tail guard count is strictly lower than on `main` with no discounts used. Every other condition applies unchanged. The commit message and the `docs/35` entry name the earlier commit being repaired. A repair counts towards the wave's commit total.
+
+### 5.1 Rules for running the gate
+
+1. **The base is current `main`.** If a commit touching `src/extract/` lands after a candidate's dev gate was run, the candidate is re-scored against the new `main` before it lands. A14 and A15 were each gated against `1a3d497` and never measured together; the first barrier is where that is found out.
+2. **A gate amendment is its own commit.** A change to this document that a candidate needs in order to pass lands first, separately, with the owner's approval recorded in its commit message. It never rides in the commit it enables. A14 (condition 5 discount) and A15 (condition 6 on the published row) each amended the gate in the commit that would otherwise have failed it; both amendments are re-read by the verifier at the first barrier.
+3. **Discounts are provisional.** A condition 5 discount is the author's verdict on a page the author benefits from discounting. The verifier re-opens every discounted page at the barrier (§6). An overturned discount is a condition 5 failure for that commit.
+4. **Threshold searches are recorded.** When a numeric threshold was chosen by trying values on dev, the `docs/35` entry lists the values tried and the score at each. Each value tried is a look at dev.
+5. **Fixture count.** A commit that adds or removes a file in `tests/corpus/` updates the count stated in `README.md`; `tests/cli_tests/documentation.rs` checks it.
+6. **Explicit binary.** Ad hoc checks name the binary under test by path. A Homebrew `pleb` earlier on `PATH` is a different build.
+
 ## 6. Wave barrier
 
 A wave is 3–6 accepted climb commits or one week, whichever comes first. At the barrier the verifier, who authored none of the wave's commits:
@@ -96,11 +107,14 @@ A wave is 3–6 accepted climb commits or one week, whichever comes first. At th
 3. Runs `compare` on the holdout split against the previous barrier's run.
 4. Re-scores Scrapinghub (`docs/35` §A11).
 5. Runs the whole-repo subtraction pass.
-6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and open, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, and the holdout look total (§3 rule 5).
+6. Re-opens every dev page discounted under condition 5 during the wave, and every dev loser a climb entry in `docs/35` records as not opened.
+7. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and open, the tail guard on dev and holdout, the four structure guards, `formula_edit`, Scrapinghub F1, the number of condition 5 discounts used and overturned, and the holdout look total (§3 rule 5).
 
 **Overfit test.** Let `g_dev` and `g_hold` be the wave's gain on the climb metric. The wave stands if `g_hold ≥ 0.5 × g_dev` and the holdout interval's lower bound is above 0. Otherwise the wave's commits are reverted one at a time, newest first, re-scoring dev and holdout (aggregates only), until the test passes; reverted fixtures return to `frontier`.
 
 **Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the open part of the 545 subset by more than 0.01. The tail guard count on holdout must not rise by more than 5 pages (0.1% of the split) against the previous barrier; the reference for the first barrier is 483. A breach of any of these is handled the same way.
+
+**Discount test.** If the verifier finds body text removed on a discounted page, the commit that used the discount is reverted first, before the overfit test is read.
 
 ## 7. Hills, in climbing order
 
@@ -140,10 +154,22 @@ Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout
 ## 9. Roles and concurrency
 
 - Single-hill work is Tier 1: one agent on `main`.
+- One author at a time per extractor file. `src/extract/dom.rs` and `src/extract/html_markdown.rs` each have a single owner between barriers, named in the assignment table below; a hill that needs both waits until both are free. Other sessions hand notes to the owner instead of editing.
+- Between a wave's last accepted commit and the end of its barrier, no commit touching `src/extract/` lands.
 - When five or more frontier fixtures from this protocol are open, run a Tier 2 wave: `corpus-verifier` owns `tests/` and the barrier, `author` climbs, `shepherd` rebases and runs the subtraction pass.
 - Authors never run the holdout or vault split. The verifier never authors `src/` changes in the same wave.
 - Benchmark runs use a binary built from a clean worktree of the commit under test, never the main checkout's `target/`, because other sessions leave uncommitted edits there. Offline `pleb extract` does not need the `cronet` feature.
 - The dataset, checkouts, virtual environment and result directories live outside the repository (`/Volumes/rabbitx10/build/wmb` when present).
+
+Assignments after barrier 1 (owner-approved 2026-12-14). Sessions are named by their title in the desktop app; an assignment lapses at the next barrier unless renewed.
+
+| Order | Hill | Session | Files |
+| :-- | :--- | :--- | :--- |
+| 1 | H2 remainder: wrong dominant container, link-heavy bodies, landmark-free root fallback | "Hills climbed record and SOTA comparison" | `src/extract/dom.rs` root selection |
+| 1 | H1 remainder, starting with a per-page classification of the dev `formula_edit` residue before any code; then H6 | "Pleb vs Trafilatura comparison" | `src/extract/html_markdown.rs` |
+| 2 | H3: data versus layout tables | "Permissive license rivals analysis" | `src/extract/dom.rs` prune pass, probably `src/extract/html_markdown.rs`; starts when both owners above have landed or shelved |
+
+Barrier 1 verifier: the "Goodharting risks in Pleb benchmarks" session, which authored no `src/` change in the wave.
 
 ## 10. Open questions
 
