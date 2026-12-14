@@ -399,6 +399,7 @@ pub async fn extract_offline_bytes(
         acquired_sha256.clone(),
         content_outcome == ContentOutcome::Complete,
     );
+    document.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
 
     Ok(OfflineExtractResult {
         document,
@@ -509,10 +510,9 @@ impl FetchOutput {
         start: Instant,
         mut document: extract::ExtractedDocument,
     ) -> Self {
-        document.finalize_find_provenance(
-            acquired_sha256.clone(),
-            content_outcome == ContentOutcome::Complete && source_complete,
-        );
+        let complete = content_outcome == ContentOutcome::Complete && source_complete;
+        document.finalize_find_provenance(acquired_sha256.clone(), complete);
+        document.finalize_focus_provenance(complete);
         Self {
             url: url.to_string(),
             final_url,
@@ -1789,7 +1789,7 @@ async fn extract_and_finalize_page_with_links(
         );
     }
     if reveal_capped {
-        extracted.truncated = true;
+        extracted.source_incomplete = true;
     }
 
     // Spec §4.2: disable passive XHR dataset indexing by default when

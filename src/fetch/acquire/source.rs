@@ -1029,17 +1029,7 @@ pub(in crate::fetch) async fn try_fetch_feed_rewrite(
 
     let feed_final_url =
         url::Url::parse(&resp.final_url).unwrap_or_else(|_| candidate.feed_url.clone());
-    let probe_opts = extract::ExtractOptions {
-        format: extract::OutputFormat::Text,
-        scope: extract::ExtractionScope::Clean,
-        max_entries: Some(1),
-        ..Default::default()
-    };
-    let parsed_feed =
-        extract::feed::extract_feed(&body_text, &feed_final_url, mime.as_deref(), &probe_opts)
-            .ok()
-            .is_some_and(|doc| doc.feed_ends.is_some());
-    if !parsed_feed {
+    if !extract::feed::is_parseable_feed(&body_text, mime.as_deref()) {
         return Ok(None);
     }
 
