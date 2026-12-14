@@ -1,0 +1,137 @@
+# 36 — WebMainBench Hill-Climb Protocol
+
+Status: proposed 2026-12-13. Baseline is `docs/35` §A13 (`pleb 1.0.0-rc.3` at `a0a1672`). Harness and pins are in `bench/webmainbench/README.md`.
+
+This protocol governs how `pleb`'s extraction is improved against WebMainBench. It extends `docs/02` (two-tier corpus, lexicographic Pareto gate, generator–verifier separation, subtraction passes) and `AGENTS.md` (three-tier iteration); where this document is silent, those apply.
+
+## 1. Purpose and the risk it manages
+
+WebMainBench is 7,809 real pages with human-annotated main content. That is large enough to tune against and therefore large enough to overfit. The ratchet corpus has 128 hand-written contracts that encode *why* an output is right; WebMainBench only says *how close* the output is to one annotator's answer under one tokenizer.
+
+So the two are kept in different roles:
+
+- **WebMainBench finds hills and measures them.** It is never a test in `cargo test` and never a source of fixtures by copy.
+- **The ratchet corpus holds the ground gained.** Every accepted change lands as a structural rule with a sanitized fixture and an inverse test, exactly as today.
+
+A change that raises the benchmark score without a fixture explaining the mechanism is rejected.
+
+## 2. Metrics
+
+All numbers come from `bench/webmainbench/score.py` and the benchmark's own scorers.
+
+| Role | Metric | Baseline (dev / holdout / all) |
+| :--- | :--- | :--- |
+| **Climb metric** | ROUGE-5 F1, `pleb-article-md-renorm` | 0.7010 / 0.7045 / 0.7038 |
+| **Published metric** | ROUGE-5 F1, `pleb-article-md` | 0.6512 / 0.6534 / 0.6530 |
+| Recall guard | ROUGE-5 recall, `pleb-article-md-renorm` | 0.8405 / 0.8389 / 0.8392 |
+| Default-scope guard | ROUGE-5 F1, `pleb-clean-md` | 0.6349 / 0.6388 / 0.6381 |
+| Structure guards (545 subset, all) | `code_edit`, `table_edit`, `table_TEDS`, `text_edit` | 0.8199, 0.3380, 0.5180, 0.7518 |
+| Formula metric (545 subset, all) | `formula_edit`, no-LLM scorer | 0.1860 |
+| Cross-benchmark guard | Scrapinghub F1, `--scope article --format text` (`docs/35` §A11) | 0.862 |
+
+Why the climb metric is the renormalised row: the published row loses 0.051 to Markdown dialect (fenced code, pipe tables, list markers) against a reference produced by `html2text`. Climbing that would mean making `pleb`'s Markdown look like `html2text`'s, which is worse for agents. The renormalised row removes dialect and leaves content selection. The published row is reported at every barrier and must not fall, but it is not optimised directly.
+
+**Changing `pleb`'s Markdown dialect to raise the published score is out of scope for this protocol.** A dialect change needs its own justification from agent-task evidence (`bench/task_eval`, SREP).
+
+## 3. Dev and holdout
+
+The dataset is split once, by page id, and the split never changes:
+
+- **Dev** — `sha256(track_id)[:8] % 5 == 0`: 1,497 pages of the full set, 103 of the 545 subset. Authors may open these pages, read outputs, and derive fixtures from them.
+- **Holdout** — the other 6,312 pages (442 of the subset). Scored only. Nobody opens a holdout page, its ground truth, or `pleb`'s output for it, and `compare --worst` is run on dev only.
+
+Rules:
+
+1. Holdout is scored only by the verifier and only at a wave barrier (§6), not per commit.
+2. Only aggregate holdout numbers are recorded: the summary table and the `compare` table. No per-page listing.
+3. If someone inspects a holdout page, it is recorded in the wave's entry in `docs/35` and the holdout result for that wave is reported as contaminated.
+4. The calibration baselines (`trafilatura-html-md`, `readability-html-md`, `magichtml-html-md`) run beside every scored `pleb` row. If any drifts more than 0.002 from its recorded value on the same split, the run is invalid and nothing is concluded from it.
+
+## 4. The loop for one hill
+
+This is the Tier 1 flywheel from `AGENTS.md` with a benchmark step at each end.
+
+1. **Pick.** Run `report --split dev` and choose a failure class from §7. Use `compare --worst` against the previous run, or sort dev pages by lowest F1 within the class, and read 10–20 of them.
+2. **Name the pattern.** State the defect as an HTML, ARIA or CSS pattern, not as a site. It must appear on at least 3 dev pages from at least 3 registrable domains. If it does not, it is not a hill; pick another.
+3. **Fixture first.** Write a minimal reproducer under 15 KB in `tests/corpus/frontier_<slug>.html` with the line-1 contract. The fixture is written from scratch around the pattern with placeholder prose; no dataset page, ground truth or third-party text is copied into the repository. Confirm `ratchet == 1.000` with the new `frontier` failure recorded before touching `src/`.
+4. **Structural fix** in `src/extract/` with an inverse false-positive test (a page that looks similar and must keep the content). No host names, no class-name lists taken from benchmark pages, no entries in `data/site-rules.json`.
+5. **Local gate.** `cargo fmt --check`, `cargo clippy --all-targets --features cronet -- -D warnings`, `cargo test --features cronet`, `ratchet == 1.000`, `untyped_error_matches == 0`.
+6. **Dev gate** (§5). Build a release binary from the clean candidate commit, run the `rouge` track on dev with the pleb strategies and calibration baselines, and run `compare` against the dev run of `main`.
+7. **Promote** the fixture to `ratchet` and land on `main`.
+
+A candidate gets two attempts at the dev gate. After the second failure the branch is reset and the hill is re-scoped or shelved with a note, per `docs/02` §4.1.
+
+## 5. Acceptance gate for a climb commit
+
+Compared against `main` on the dev split. All conditions must hold.
+
+1. **Standing gates** pass (`AGENTS.md`).
+2. **Mechanism**: at least one fixture moves `frontier → ratchet`, and the commit message names the pattern.
+3. **Gain is real**: for the climb metric, the lower bound of the paired bootstrap 95% interval on ΔF1 is above 0.
+4. **Recall is kept**: Δrecall on the climb metric ≥ −0.005. A precision gain bought with recall is the cheapest way to move this score and is the failure `pleb`'s users would notice.
+5. **No collateral damage**: pages losing more than 0.10 F1 number at most one fifth of pages gaining more than 0.10. Every such loser on dev is opened; if any shows main content removed, the commit is rejected regardless of the ratio.
+6. **Other rows hold**: published metric ΔF1 ≥ 0, default-scope guard ΔF1 ≥ −0.002.
+7. **Line ceiling** from `docs/02` §2.3: Δ logical code lines ≤ min(120, 60 × newly solved fixtures).
+
+Commits aimed at a structure metric (tables, formulas, code) use the 545 subset instead: the targeted metric must rise on the 103-page dev subset, no other structure guard may fall by more than 0.01 there, and conditions 1, 2, 4, 5 and 7 still apply on the full dev split. The dev subset is small (code-bearing pages number in the low dozens), so structure gains are provisional until the barrier.
+
+Subtraction commits follow `docs/02` §2.3 unchanged, plus: climb metric ΔF1 ≥ −0.001 on dev.
+
+## 6. Wave barrier
+
+A wave is 3–6 accepted climb commits or one week, whichever comes first. At the barrier the verifier, who authored none of the wave's commits:
+
+1. Builds a release binary from a clean worktree of `main`.
+2. Runs the full `rouge` track and the full `fine` track, with calibration baselines.
+3. Runs `compare` on the holdout split against the previous barrier's run.
+4. Re-scores Scrapinghub (`docs/35` §A11).
+5. Runs the whole-repo subtraction pass.
+6. Appends one row to the wave table in `docs/35` §A13: commit, climb metric and published metric on dev, holdout and all, the four structure guards, `formula_edit`, Scrapinghub F1.
+
+**Overfit test.** Let `g_dev` and `g_hold` be the wave's gain on the climb metric. The wave stands if `g_hold ≥ 0.5 × g_dev` and the holdout interval's lower bound is above 0. Otherwise the wave's commits are reverted one at a time, newest first, re-scoring dev and holdout (aggregates only), until the test passes; reverted fixtures return to `frontier`.
+
+**Guard test.** Scrapinghub F1 must not fall by more than 0.005, and no structure guard on the full 545 subset by more than 0.01. A breach is handled the same way.
+
+## 7. Hills, in climbing order
+
+Sizes come from the baseline run (`docs/35` §A13). Order is by expected gain per unit of risk.
+
+| # | Hill | Evidence at baseline | Seam | First target |
+| :-- | :--- | :--- | :--- | :--- |
+| H1 | **TeX escaped inside math delimiters** | `formula_edit` 0.186 against 0.29–0.31 for other heuristics; 66 of 98 TeX-bearing subset pages affected | `src/extract/` Markdown writer | `formula_edit` ≥ 0.31 with no other guard moving |
+| H2 | **Trailing and leading boilerplate** under `--scope article` | 25.3% of pages are over-inclusion; median output 1.16× annotated length, p90 2.65×; same finding as Scrapinghub | `src/extract/dom.rs` root selection and pruning | Climb metric +0.02; Scrapinghub rises with it |
+| H3 | **Layout tables and table-adjacent chrome** | Table-tagged pages (47% of the set) score 0.571 against 0.726 without | table classification, data versus layout | Table slice +0.03 on dev |
+| H4 | **Misses** | 252 pages (3.2%) below 0.2 on both precision and recall; 7 empty outputs | root selection fallbacks | Halve the dev miss count |
+| H5 | **Comment and thread boundaries** | Conversational pages: precision 0.544 at recall 0.783; already the best heuristic row | thread structure | Conversational slice +0.02 without recall loss |
+| H6 | **Table fidelity** | `table_edit` 0.338, `table_TEDS` 0.518; model leader 0.678 / 0.739 | table writer | `table_edit` ≥ 0.40 |
+
+H1 goes first because it is narrow, mechanical and nearly free of selection risk, which makes it the right dry run for the gate itself. H2 is the largest and overlaps the article-precision work already queued in `docs/35` §B4 item 1; that work should adopt this gate so that one change is not tuned on Scrapinghub and then re-tuned here.
+
+Not hills under this protocol: Markdown dialect (§2), language-specific tokenisation, and the 2 pages whose recorded URL carries userinfo (rejecting credentials in `--url` is intended; the harness could strip them, but two pages do not move the score).
+
+## 8. Targets and stopping
+
+| Milestone | Climb metric (all) | Published metric (all) | Meaning |
+| :--- | ---: | ---: | :--- |
+| Baseline | 0.704 | 0.653 | Level with Readability |
+| M1 | 0.735 | ≥ 0.680 | Clear of every re-run heuristic baseline on content selection |
+| M2 | 0.765 | ≥ 0.714 | Published score passes magic-html |
+| M3 | 0.80 | ≥ 0.75 | Best deterministic extractor on the board by a margin |
+
+The model-based rows (0.85–0.91) are not a target. Reaching them heuristically would take site-shaped rules, which §4 forbids.
+
+Stop and re-plan when two consecutive waves each gain less than 0.005 on holdout, or when a wave fails the overfit test twice. At that point the remaining gap is more likely annotation convention than extraction error, and the next step is a sampled disagreement audit on dev rather than another wave.
+
+## 9. Roles and concurrency
+
+- Single-hill work is Tier 1: one agent on `main`.
+- When five or more frontier fixtures from this protocol are open, run a Tier 2 wave: `corpus-verifier` owns `tests/` and the barrier, `author` climbs, `shepherd` rebases and runs the subtraction pass.
+- Authors never run the holdout split. The verifier never authors `src/` changes in the same wave.
+- Benchmark runs use a binary built from a clean worktree of the commit under test, never the main checkout's `target/`, because other sessions leave uncommitted edits there. Offline `pleb extract` does not need the `cronet` feature.
+- The dataset, checkouts, virtual environment and result directories live outside the repository (`/Volumes/rabbitx10/build/wmb` when present).
+
+## 10. Open questions
+
+1. The 103-page dev subset is thin for structure metrics. If H1 or H6 gains prove too noisy to gate on, move the 545 subset to a 40/60 split before the first structure wave lands, not after.
+2. The published 545 leaderboard uses an LLM to split formulas. A one-off LLM-scored run would make `formula_edit` and `overall` comparable to the published rows; it costs API credit and sends benchmark pages to a provider, so it needs an explicit decision.
+3. The renormalised row depends on Python-Markdown. If a pattern is found where renormalisation itself drops content, fix the harness and re-baseline in one commit, separate from any `src/` change.

@@ -1,6 +1,6 @@
 # 35 — Hill-Climb Record and SOTA Comparison
 
-Status: record as of 2026-12-13 (`main` at `d72ad44`, `pleb 1.0.0-rc.3`; measurements in A10 used a release binary built at `dedcac7`, `1.0.0-rc.2`; A12 used a clean build of `a0a1672`, `1.0.0-rc.3`).
+Status: record as of 2026-12-13 (`main` at `d72ad44`, `pleb 1.0.0-rc.3`; measurements in A10 used a release binary built at `dedcac7`, `1.0.0-rc.2`; A13 used a clean build of `a0a1672`, `1.0.0-rc.3`).
 
 This document records every hill `pleb` has climbed since the fork reset, the metric each climb moved, and where the result stands against the current field of agent web-acquisition tools. Part A is drawn from git history, `docs/01`–`docs/34`, and commands re-run on 2026-12-13. Part B is drawn from public sources fetched on 2026-12-13; each claim there carries its source and vendor-run numbers are labelled as such.
 
@@ -198,9 +198,28 @@ Reading the result:
 - The Markdown row is not a fair extraction score: link targets and image syntax count as false positives under this tokenizer. It is listed to show that the default output format cannot be scored on this benchmark as-is.
 - The benchmark grades news article bodies only. It says nothing about documentation, code, tables or challenge classification, which is where the ratchet corpus concentrates.
 
-### A12. WebMainBench (2026-12-13)
+### A12. First climb on the article-precision gap (2026-12-13)
 
-Second external benchmark, and the first that grades mixed pages: 7,809 human-annotated pages across 5,434 domains (ROUGE-5 F1 over jieba tokens against the annotated main content), plus a 545-page subset with calibrated Markdown ground truth scored separately for text, code, formulas and tables. Dataset revision `5da0972e`; scorers from `MinerU-HTML` at `4bdce7c` and `WebMainBench` at `996a4fe`; harness in `bench/webmainbench/`. The binary was built from a clean worktree at `a0a1672` (`1.0.0-rc.3`, no `cronet` feature, which offline `pleb extract` does not use). No flags or code were tuned.
+Cause: `--scope article` chose a root (`<article>`, `<main>`, or the highest-scoring `div`) and emitted all of it. With no landmark, the highest-scoring `div` is always the outermost wrapper, so the result was close to `--scope clean`.
+
+Fix (`narrow_article_root` in `src/extract/dom.rs`): from the chosen root, descend while a single container child holds at least 80% of its parent's non-link prose and at least 600 bytes. Minor siblings (byline, share bar, sign-up line, teasers, reply form) fall away; where prose is split across siblings the descent stops, so nothing is dropped. Fixture `frontier_article_body_container.html` failed before and passes after; `frontier_article_split_sections_kept.html` is the inverse guard. Corpus: `ratchet=130/130 (1.000)`.
+
+| | F1 | Precision | Recall | Exact-match accuracy |
+| :--- | ---: | ---: | ---: | ---: |
+| Before | 0.862 ± 0.012 | 0.771 | 0.977 | 0.011 |
+| After | 0.911 ± 0.011 | 0.853 | 0.976 | 0.238 |
+
+The share threshold was tried at 60, 70, 75 and 80. F1 ranged 0.907–0.916, inside the benchmark's own error bars; 80 was kept because it was the only setting that left recall unchanged. The benchmark pages informed the diagnosis, so this score is no longer a blind measurement. The fixtures are synthetic and contain no benchmark text.
+
+What remains, from the 23 pages where precision still trails Readability.js by more than 0.15:
+
+- Three pages score zero because the wrong `<article>` or a footer block is selected.
+- Pages with no landmark where the body shares a parent with long teaser or comment text, so no child reaches 80%.
+- Image captions and inline "related" lines inside the body. Captions are useful to an agent and are not a defect; the benchmark counts them as errors.
+
+### A13. WebMainBench (2026-12-13)
+
+Second external benchmark, and the first that grades mixed pages: 7,809 human-annotated pages across 5,434 domains (ROUGE-5 F1 over jieba tokens against the annotated main content), plus a 545-page subset with calibrated Markdown ground truth scored separately for text, code, formulas and tables. Dataset revision `5da0972e`; scorers from `MinerU-HTML` at `4bdce7c` and `WebMainBench` at `996a4fe`; harness in `bench/webmainbench/`. The binary was built from a clean worktree at `a0a1672` (`1.0.0-rc.3`, no `cronet` feature, which offline `pleb extract` does not use), which is before the A12 article-root change. No flags or code were tuned.
 
 **Harness calibration.** The three published heuristic baselines were re-run through the same harness and reproduced the leaderboard: Trafilatura 0.6403 (published 0.6402), Readability 0.6543 (0.6543), magic-html 0.7138 (0.7138).
 
@@ -290,25 +309,6 @@ Limits of this result:
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline, 2026-12-13 | `a0a1672` | 0.7010 / 0.7045 / 0.7038 | 0.6512 / 0.6534 / 0.6530 | 0.8199 | 0.3380 | 0.5180 | 0.7518 | 0.1860 | 0.862 |
 
-### A12. First climb on the article-precision gap (2026-12-13)
-
-Cause: `--scope article` chose a root (`<article>`, `<main>`, or the highest-scoring `div`) and emitted all of it. With no landmark, the highest-scoring `div` is always the outermost wrapper, so the result was close to `--scope clean`.
-
-Fix (`narrow_article_root` in `src/extract/dom.rs`): from the chosen root, descend while a single container child holds at least 80% of its parent's non-link prose and at least 600 bytes. Minor siblings (byline, share bar, sign-up line, teasers, reply form) fall away; where prose is split across siblings the descent stops, so nothing is dropped. Fixture `frontier_article_body_container.html` failed before and passes after; `frontier_article_split_sections_kept.html` is the inverse guard. Corpus: `ratchet=130/130 (1.000)`.
-
-| | F1 | Precision | Recall | Exact-match accuracy |
-| :--- | ---: | ---: | ---: | ---: |
-| Before | 0.862 ± 0.012 | 0.771 | 0.977 | 0.011 |
-| After | 0.911 ± 0.011 | 0.853 | 0.976 | 0.238 |
-
-The share threshold was tried at 60, 70, 75 and 80. F1 ranged 0.907–0.916, inside the benchmark's own error bars; 80 was kept because it was the only setting that left recall unchanged. The benchmark pages informed the diagnosis, so this score is no longer a blind measurement. The fixtures are synthetic and contain no benchmark text.
-
-What remains, from the 23 pages where precision still trails Readability.js by more than 0.15:
-
-- Three pages score zero because the wrong `<article>` or a footer block is selected.
-- Pages with no landmark where the body shares a parent with long teaser or comment text, so no child reaches 80%.
-- Image captions and inline "related" lines inside the body. Captions are useful to an agent and are not a defect; the benchmark counts them as errors.
-
 ---
 
 ## Part B — The Field on 2026-12-13
@@ -358,7 +358,7 @@ Everything in this part comes from public pages, registries and the GitHub API r
 | Question | Public reference point | `pleb` number |
 | :--- | :--- | :--- |
 | Article body extraction | Scrapinghub benchmark: rs_trafilatura 0.970, Trafilatura 0.958, Readability.js 0.947 F1 | **Measured: 0.862 → 0.911** (A11, A12); 0.059 behind the leader, all of it precision |
-| Mixed-page extraction incl. code and tables | WebMainBench: magic-html 0.714, Readability 0.654, Trafilatura 0.640 ROUGE-5 F1; model-based 0.85–0.91 | **Measured: 0.653** (A12) — level with Readability; code 0.820 and tables 0.338 lead the heuristic rows; precision and formula escaping trail |
+| Mixed-page extraction incl. code and tables | WebMainBench: magic-html 0.714, Readability 0.654, Trafilatura 0.640 ROUGE-5 F1; model-based 0.85–0.91 | **Measured: 0.653** (A13) — level with Readability; code 0.820 and tables 0.338 lead the heuristic rows; precision and formula escaping trail |
 | Unblock rate without evasion | Wick Cronet-only 17/25 | None recorded (`tests/unblock_canary_tests.rs` exists; no published rate) |
 | Live head-to-head vs Jina Reader and Firecrawl | — | Harness track exists, not run |
 | Search answer quality | AIMultiple: Parallel 87.0%, Exa 82.6%, Brave 77.9%, Tavily 70.6% ([page](https://aimultiple.com/agentic-search)) | None; `pleb` federates these providers, so its ceiling is theirs |
@@ -369,12 +369,12 @@ Everything in this part comes from public pages, registries and the GitHub API r
 
 On article-body extraction it is measurably behind: F1 0.911 (0.862 before the A12 climb) against 0.970 for the best deterministic extractor on the Scrapinghub benchmark, above goose3 and `dom_smoothie` and below Readability.js at 0.947. The deficit is boilerplate retained after and before the article on news pages, not lost content.
 
-On mixed pages it is mid-field among heuristic extractors and far from the model-based leaders: ROUGE-5 F1 0.653 on WebMainBench (A12), level with Readability, above Trafilatura, 0.061 below magic-html and 0.19–0.26 below the model rows. The predicted structural advantage is real but narrow: code fidelity (0.820) and table fidelity (0.338 / 0.518) beat every heuristic extractor and match a small model, while precision is again the weakest of the field and formulas are damaged by TeX escaping. Unblock rate remains unscored on any external benchmark.
+On mixed pages it is mid-field among heuristic extractors and far from the model-based leaders: ROUGE-5 F1 0.653 on WebMainBench (A13), level with Readability, above Trafilatura, 0.061 below magic-html and 0.19–0.26 below the model rows. The predicted structural advantage is real but narrow: code fidelity (0.820) and table fidelity (0.338 / 0.518) beat every heuristic extractor and match a small model, while precision is again the weakest of the field and formulas are damaged by TeX escaping. Unblock rate remains unscored on any external benchmark.
 
 ### B4. Next hills, in order of evidential value
 
 1. Close the article-precision gap found in A11. Capture the worst news pages (trailing related-article blocks, footers, wrong-article selection) as `frontier` fixtures and climb them structurally; re-score after each wave. Done: first score (0.862) and first climb (0.911, A12). Next: wrong-root selection on multi-`<article>` pages, then sibling teaser and comment blocks on landmark-free pages. Target: Readability.js parity (0.947) first, then 0.96.
-2. Climb WebMainBench under `docs/36`. Done: first score recorded (0.653 direct, 0.704 dialect-neutral; A12). Targets in order: pass magic-html (0.714) on the direct score, then 0.75; lift `formula_edit` above the heuristic rows by ending TeX escaping; lift `table_edit` past 0.40.
+2. Climb WebMainBench under `docs/36`. Done: first score recorded (0.653 direct, 0.704 dialect-neutral; A13). Targets in order: pass magic-html (0.714) on the direct score, then 0.75; lift `formula_edit` above the heuristic rows by ending TeX escaping; lift `table_edit` past 0.40.
 3. Run the live track of `bench/task_eval` against Jina Reader and Firecrawl and record the result.
 4. Publish a no-evasion unblock rate from the canary set, stated beside Wick's Cronet-only figure.
 5. Resolve the `pleb_mcp_focus` 1/4 honest-unavailable result from A10.
