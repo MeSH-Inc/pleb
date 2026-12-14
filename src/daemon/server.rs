@@ -13,7 +13,8 @@ use tokio::task::JoinSet;
 
 use super::protocol::{
     lock_path, read_bounded_line, socket_path, storage_key, write_frame, DaemonRequest,
-    DaemonResponseHeader, BUILD_ID, MAX_HEADER_LINE_BYTES, PROTOCOL_VERSION,
+    DaemonResponseHeader, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES,
+    MAX_DIGEST_META_BYTES, MAX_HEADER_LINE_BYTES, PROTOCOL_VERSION,
 };
 use crate::context::ensure_private_dir;
 use crate::transport::cef::{cef_startup_failure_kind, CefRenderOptions, CefRenderer};
@@ -27,6 +28,160 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DIGEST_ENTRIES: usize = 32;
+const MAX_DIGEST_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const DIGEST_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DigestBufferKey {
+    proxy_key: String,
+    request_url: String,
+    class_key: String,
+    sha256: String,
+}
+
+struct DigestBufferEntry {
+    body: Vec<u8>,
+    meta_json: Vec<u8>,
+    stored_at: Instant,
+    last_used: Instant,
+}
+
+impl DigestBufferEntry {
+    fn byte_len(&self) -> usize {
+        self.body.len().saturating_add(self.meta_json.len())
+    }
+}
+
+struct DigestBufferInner {
+    entries: HashMap<DigestBufferKey, DigestBufferEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_total_bytes: usize,
+    ttl: Duration,
+}
+
+impl DigestBufferInner {
+    fn new(max_entries: usize, max_total_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_entries,
+            max_total_bytes,
+            ttl,
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries.retain(|_, entry| {
+            if now.saturating_duration_since(entry.stored_at) >= ttl {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.byte_len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn store(
+        &mut self,
+        key: DigestBufferKey,
+        body: Vec<u8>,
+        meta_json: Vec<u8>,
+        now: Instant,
+    ) -> bool {
+        if body.len() > MAX_DIGEST_ENTRY_BYTES
+            || meta_json.is_empty()
+            || meta_json.len() > MAX_DIGEST_META_BYTES
+        {
+            return false;
+        }
+        let entry_bytes = body.len().saturating_add(meta_json.len());
+        if entry_bytes > self.max_total_bytes || self.max_entries == 0 {
+            return false;
+        }
+        self.prune_expired(now);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_total_bytes
+        {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.last_used, entry.stored_at))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(
+            key,
+            DigestBufferEntry {
+                body,
+                meta_json,
+                stored_at: now,
+                last_used: now,
+            },
+        );
+        true
+    }
+
+    fn lookup(&mut self, key: &DigestBufferKey, now: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.prune_expired(now);
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some((entry.body.clone(), entry.meta_json.clone()))
+    }
+}
+
+struct DigestBuffer {
+    inner: Mutex<DigestBufferInner>,
+}
+
+impl Default for DigestBuffer {
+    fn default() -> Self {
+        Self::new(MAX_DIGEST_ENTRIES, MAX_DIGEST_TOTAL_BYTES, DIGEST_TTL)
+    }
+}
+
+impl DigestBuffer {
+    fn new(max_entries: usize, max_total_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(DigestBufferInner::new(max_entries, max_total_bytes, ttl)),
+        }
+    }
+
+    fn store(&self, key: DigestBufferKey, body: Vec<u8>, meta_json: Vec<u8>, now: Instant) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        guard.store(key, body, meta_json, now)
+    }
+
+    fn lookup(&self, key: &DigestBufferKey, now: Instant) -> Option<(Vec<u8>, Vec<u8>)> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        guard.lookup(key, now)
+    }
+}
+
+fn is_valid_digest_key(proxy_key: &str, request_url: &str, class_key: &str, sha256: &str) -> bool {
+    !proxy_key.is_empty()
+        && proxy_key.len() <= 64
+        && !request_url.is_empty()
+        && request_url.len() <= 8192
+        && class_key.len() <= 1024
+        && sha256.len() == 64
+        && sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 struct SocketCleanupGuard {
     sock_path: PathBuf,
@@ -332,6 +487,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     };
 
     let pool = Arc::new(SlotPool::default());
+    let digest_buffer = Arc::new(DigestBuffer::default());
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let active_requests = Arc::new(AtomicUsize::new(0));
     let idle_notify = Arc::new(Notify::new());
@@ -385,6 +541,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                         };
                         let state_dir_c = state_dir.clone();
                         let pool_c = Arc::clone(&pool);
+                        let digest_buffer_c = Arc::clone(&digest_buffer);
                         let active_c = Arc::clone(&active_requests);
                         let notify_c = Arc::clone(&idle_notify);
                         let shutdown_tx_c = shutdown_tx.clone();
@@ -394,6 +551,7 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
                                 stream,
                                 state_dir_c,
                                 pool_c,
+                                digest_buffer_c,
                                 active_c,
                                 notify_c,
                                 shutdown_tx_c,
@@ -432,10 +590,12 @@ pub async fn run_daemon(state_dir: PathBuf, idle_timeout: Duration, verbose: boo
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     stream: UnixStream,
     state_dir: PathBuf,
     pool: Arc<SlotPool>,
+    digest_buffer: Arc<DigestBuffer>,
     active_requests: Arc<AtomicUsize>,
     idle_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -718,6 +878,132 @@ async fn handle_connection(
             }
             Ok(())
         }
+        DaemonRequest::DigestLookup {
+            proxy_key,
+            request_url,
+            class_key,
+            sha256,
+            expected_protocol_version,
+            expected_build_id,
+        } => {
+            if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
+                let hdr = DaemonResponseHeader::err(
+                    "daemon version mismatch",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            let _active = ActiveRequestGuard::new(active_requests, idle_notify);
+            if !is_valid_digest_key(&proxy_key, &request_url, &class_key, &sha256) {
+                let _ = write_frame(&mut write_half, &DaemonResponseHeader::ok_empty(), &[]).await;
+                return Ok(());
+            }
+            let key = DigestBufferKey {
+                proxy_key,
+                request_url,
+                class_key,
+                sha256: sha256.to_ascii_lowercase(),
+            };
+            if let Some((body, meta_json)) = digest_buffer.lookup(&key, Instant::now()) {
+                let mut combined = Vec::with_capacity(body.len() + meta_json.len());
+                combined.extend_from_slice(&body);
+                combined.extend_from_slice(&meta_json);
+                let mut hdr = DaemonResponseHeader::ok_empty();
+                hdr.body_bytes = combined.len();
+                hdr.meta_bytes = meta_json.len();
+                let _ = write_frame(&mut write_half, &hdr, &combined).await;
+            } else {
+                let _ = write_frame(&mut write_half, &DaemonResponseHeader::ok_empty(), &[]).await;
+            }
+            Ok(())
+        }
+        DaemonRequest::DigestStore {
+            proxy_key,
+            request_url,
+            class_key,
+            sha256,
+            body_bytes,
+            meta_bytes,
+            expected_protocol_version,
+            expected_build_id,
+        } => {
+            if is_version_mismatch(expected_protocol_version, expected_build_id.as_deref()) {
+                let hdr = DaemonResponseHeader::err(
+                    "daemon version mismatch",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            let _active = ActiveRequestGuard::new(active_requests, idle_notify);
+            if !is_valid_digest_key(&proxy_key, &request_url, &class_key, &sha256)
+                || body_bytes > MAX_DIGEST_ENTRY_BYTES
+                || meta_bytes == 0
+                || meta_bytes > MAX_DIGEST_META_BYTES
+            {
+                let hdr = DaemonResponseHeader::err(
+                    "invalid digest store frame",
+                    Some(TransportErrorKind::ProtocolMismatch),
+                    None,
+                );
+                let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                return Ok(());
+            }
+            let mut body = vec![0u8; body_bytes];
+            let mut meta_json = vec![0u8; meta_bytes];
+            let read_res = tokio::time::timeout(HEADER_READ_TIMEOUT, async {
+                if body_bytes > 0 {
+                    reader.read_exact(&mut body).await?;
+                }
+                reader.read_exact(&mut meta_json).await
+            })
+            .await;
+            match read_res {
+                Ok(Ok(_)) => {
+                    let digest_ok = crate::fetch::sha256_hex(&body).eq_ignore_ascii_case(&sha256);
+                    let meta_ok = serde_json::from_slice::<DigestBufferMetadata>(&meta_json)
+                        .is_ok_and(|meta| {
+                            crate::policy::page_cache::cache_urls_safe(
+                                &meta.request_url,
+                                &meta.final_url,
+                                meta.extract_base_url.as_deref(),
+                                &meta.redirect_urls,
+                            )
+                        });
+                    if digest_ok && meta_ok {
+                        let key = DigestBufferKey {
+                            proxy_key,
+                            request_url,
+                            class_key,
+                            sha256: sha256.to_ascii_lowercase(),
+                        };
+                        digest_buffer.store(key, body, meta_json, Instant::now());
+                    }
+                    let _ =
+                        write_frame(&mut write_half, &DaemonResponseHeader::ok_empty(), &[]).await;
+                }
+                Ok(Err(err)) => {
+                    let hdr = DaemonResponseHeader::err(
+                        format!("failed reading digest store payload: {err}"),
+                        Some(TransportErrorKind::ProtocolMismatch),
+                        None,
+                    );
+                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                }
+                Err(_) => {
+                    let hdr = DaemonResponseHeader::err(
+                        "timed out reading digest store payload",
+                        Some(TransportErrorKind::Timeout),
+                        None,
+                    );
+                    let _ = write_frame(&mut write_half, &hdr, &[]).await;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -752,5 +1038,93 @@ async fn shutdown_signal() {
         None => {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod digest_buffer_tests {
+    use super::*;
+
+    fn key(proxy: &str, url: &str, class: &str, digest_char: char) -> DigestBufferKey {
+        DigestBufferKey {
+            proxy_key: proxy.to_string(),
+            request_url: url.to_string(),
+            class_key: class.to_string(),
+            sha256: std::iter::repeat_n(digest_char, 64).collect(),
+        }
+    }
+
+    #[test]
+    fn digest_buffer_isolates_keys_and_enforces_lru_count_and_byte_caps() {
+        let base = Instant::now();
+        let buf = DigestBuffer::new(2, 200, Duration::from_secs(60));
+        let k1 = key("direct", "https://example.com/a", "c1", 'a');
+        let k2 = key("direct", "https://example.com/b", "c1", 'b');
+        let k3 = key("direct", "https://example.com/c", "c1", 'c');
+        let k1_other_proxy = key("proxy-1234", "https://example.com/a", "c1", 'a');
+        let k1_other_class = key("direct", "https://example.com/a", "c2", 'a');
+
+        assert!(buf.store(k1.clone(), vec![1u8; 40], b"{}".to_vec(), base));
+        assert!(buf.store(
+            k2.clone(),
+            vec![2u8; 40],
+            b"{}".to_vec(),
+            base + Duration::from_secs(1),
+        ));
+        // Touch k1 so k2 becomes the LRU entry.
+        assert_eq!(
+            buf.lookup(&k1, base + Duration::from_secs(2))
+                .map(|(b, _)| b),
+            Some(vec![1u8; 40])
+        );
+        // Key isolation: different proxy_key or class_key must miss.
+        assert!(buf
+            .lookup(&k1_other_proxy, base + Duration::from_secs(2))
+            .is_none());
+        assert!(buf
+            .lookup(&k1_other_class, base + Duration::from_secs(2))
+            .is_none());
+
+        // Inserting k3 at max_entries=2 evicts k2 (LRU) while keeping k1.
+        assert!(buf.store(
+            k3.clone(),
+            vec![3u8; 40],
+            b"{}".to_vec(),
+            base + Duration::from_secs(3),
+        ));
+        assert!(buf.lookup(&k2, base + Duration::from_secs(4)).is_none());
+        assert!(buf.lookup(&k1, base + Duration::from_secs(4)).is_some());
+        assert!(buf.lookup(&k3, base + Duration::from_secs(4)).is_some());
+
+        // Byte-budget eviction: inserting a 160-byte entry evicts older entries to stay <= 200B.
+        let k4 = key("direct", "https://example.com/d", "c1", 'd');
+        assert!(buf.store(
+            k4.clone(),
+            vec![4u8; 160],
+            b"{}".to_vec(),
+            base + Duration::from_secs(5),
+        ));
+        assert!(buf.lookup(&k1, base + Duration::from_secs(6)).is_none());
+        assert!(buf.lookup(&k3, base + Duration::from_secs(6)).is_none());
+        assert_eq!(
+            buf.lookup(&k4, base + Duration::from_secs(6))
+                .map(|(b, _)| b.len()),
+            Some(160)
+        );
+    }
+
+    #[test]
+    fn digest_buffer_expires_entries_at_ttl_and_rejects_oversized_payloads() {
+        let base = Instant::now();
+        let buf = DigestBuffer::new(4, 1024, Duration::from_secs(10));
+        let k1 = key("direct", "https://example.com/ttl", "c1", '1');
+        assert!(buf.store(k1.clone(), b"hello".to_vec(), b"{}".to_vec(), base));
+        assert!(buf.lookup(&k1, base + Duration::from_secs(9)).is_some());
+        assert!(buf.lookup(&k1, base + Duration::from_secs(10)).is_none());
+
+        // Entry larger than max_total_bytes or empty metadata is rejected.
+        let k2 = key("direct", "https://example.com/big", "c1", '2');
+        assert!(!buf.store(k2.clone(), vec![0u8; 2048], b"{}".to_vec(), base));
+        assert!(!buf.store(k2, b"ok".to_vec(), Vec::new(), base));
     }
 }

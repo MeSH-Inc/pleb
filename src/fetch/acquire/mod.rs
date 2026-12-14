@@ -11,8 +11,8 @@ pub(super) use source::{acquire_raw_source, try_fetch_feed_rewrite, try_fetch_ra
 
 use cache::{
     cache_navigation, cached_entry_to_acquired_page, can_admit_final_urls, check_cached_robots,
-    evict_stale, html_covers_markdown, page_cache_phase_a_eligible, page_cache_url_allowed,
-    revalidate_cached_page,
+    evict_stale, html_covers_markdown, maybe_store_daemon_digest, page_cache_phase_a_eligible,
+    page_cache_url_allowed, revalidate_cached_page, try_daemon_digest_lookup,
 };
 use escalation::{
     acquire_via_cdp, classify_cef_result, format_block_detail, is_non_fallback_render_error,
@@ -341,6 +341,71 @@ pub(super) async fn acquire_page(
 ) -> std::result::Result<AcquiredPage, FetchError> {
     let evidence_capture = mode.is_public_capture();
     let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
+    let expected_for_store = expected_sha256.filter(|_| !static_probe);
+    let effective_selector = wait_for_selector.or_else(|| {
+        parsed
+            .host_str()
+            .and_then(|host| ctx.rules.get(host))
+            .and_then(|r| r.wait_for_selector.as_deref())
+    });
+    let mut page = acquire_page_inner(
+        ctx,
+        override_client,
+        parsed,
+        render_mode,
+        source_mode,
+        wait_for_selector,
+        respect_robots,
+        capture_axtree,
+        reveal,
+        scroll_steps,
+        no_cache,
+        public_only,
+        authorized_origin,
+        collect_links,
+        expected_sha256,
+        mode,
+    )
+    .await?;
+    maybe_store_daemon_digest(
+        ctx,
+        parsed,
+        effective_selector,
+        reveal,
+        scroll_steps,
+        capture_axtree,
+        no_cache,
+        evidence_capture,
+        static_probe,
+        override_client.is_some(),
+        expected_for_store,
+        &mut page,
+    )
+    .await;
+    Ok(page)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_page_inner(
+    ctx: &RuntimeContext,
+    override_client: Option<&TransportClient>,
+    parsed: &url::Url,
+    render_mode: RenderMode,
+    source_mode: SourceMode,
+    wait_for_selector: Option<&str>,
+    respect_robots: bool,
+    capture_axtree: bool,
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    no_cache: bool,
+    public_only: bool,
+    authorized_origin: Option<&CanonicalOrigin>,
+    collect_links: bool,
+    expected_sha256: Option<&str>,
+    mode: AcquisitionMode<'_>,
+) -> std::result::Result<AcquiredPage, FetchError> {
+    let evidence_capture = mode.is_public_capture();
+    let static_probe = matches!(mode, AcquisitionMode::StaticReveal);
     // Only the selected representation must match. An incomplete static page
     // may still need browser rendering, but must never seed or renew the cache.
     let probe_pin = expected_sha256.filter(|_| static_probe);
@@ -458,6 +523,49 @@ pub(super) async fn acquire_page(
         )
     };
 
+    let max_bytes = ctx
+        .config
+        .max_response_bytes
+        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
+    let max_bytes = if evidence_capture {
+        max_bytes.min(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
+    } else {
+        max_bytes
+    };
+    let pdf_max_body_bytes = Some(
+        ctx.config
+            .max_response_bytes
+            .map(|limit| limit.min(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES))
+            .unwrap_or(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES),
+    );
+    if !fresh {
+        if let Some(page) = try_daemon_digest_lookup(
+            ctx,
+            parsed,
+            host,
+            render_mode,
+            source_mode,
+            effective_selector,
+            reveal,
+            scroll_steps,
+            respect_robots,
+            capture_axtree,
+            no_cache,
+            public_only,
+            collect_links,
+            evidence_capture,
+            static_probe,
+            override_client.is_some(),
+            expected_sha256,
+            max_bytes,
+            pdf_max_body_bytes,
+        )
+        .await?
+        {
+            return Ok(page);
+        }
+    }
+
     let mut fallback_used = false;
     if plan.primary == PrimaryTransport::Cdp {
         let Some(cdp) = cdp_renderer.as_deref() else {
@@ -529,21 +637,6 @@ pub(super) async fn acquire_page(
         }
     }
 
-    let max_bytes = ctx
-        .config
-        .max_response_bytes
-        .unwrap_or(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES);
-    let max_bytes = if evidence_capture {
-        max_bytes.min(DEFAULT_DOCUMENT_MAX_RESPONSE_BYTES)
-    } else {
-        max_bytes
-    };
-    let pdf_max_body_bytes = Some(
-        ctx.config
-            .max_response_bytes
-            .map(|limit| limit.min(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES))
-            .unwrap_or(crate::transport::DEFAULT_PDF_MAX_RESPONSE_BYTES),
-    );
     let mut cache_gen = None;
     let mut observed_revision = None;
     let mut stale_entry = None;

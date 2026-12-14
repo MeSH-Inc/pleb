@@ -10,7 +10,8 @@ use tokio::net::UnixStream;
 
 use super::protocol::{
     lock_path, log_path, read_frame_bounded, socket_path, DaemonRequest, DaemonResponseHeader,
-    DaemonStatus, BUILD_ID, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
+    DaemonStatus, DigestBufferMetadata, BUILD_ID, MAX_DIGEST_ENTRY_BYTES, MAX_DIGEST_META_BYTES,
+    MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
 use super::server::{stop_legacy_cef_daemon, DRAIN_TIMEOUT};
 use crate::context::ensure_private_dir;
@@ -316,6 +317,84 @@ pub async fn daemon_cef_render_with_executable(
     }
 }
 
+pub(crate) async fn daemon_digest_lookup(
+    state_dir: &Path,
+    proxy_key: &str,
+    request_url: &str,
+    class_key: &str,
+    sha256: &str,
+    max_body_bytes: usize,
+) -> Option<(Vec<u8>, DigestBufferMetadata)> {
+    if !is_daemon_running(state_dir) {
+        return None;
+    }
+    let sock = socket_path(state_dir);
+    let req = DaemonRequest::DigestLookup {
+        proxy_key: proxy_key.to_string(),
+        request_url: request_url.to_string(),
+        class_key: class_key.to_string(),
+        sha256: sha256.to_ascii_lowercase(),
+        expected_protocol_version: Some(PROTOCOL_VERSION),
+        expected_build_id: Some(BUILD_ID.to_string()),
+    };
+    let frame_limit = max_body_bytes
+        .min(MAX_DIGEST_ENTRY_BYTES)
+        .saturating_add(MAX_DIGEST_META_BYTES);
+    let (hdr, mut combined) = try_send_once(&sock, &req, Duration::from_secs(2), frame_limit)
+        .await
+        .ok()?;
+    if !hdr.ok
+        || hdr.protocol_version != PROTOCOL_VERSION
+        || hdr.build_id != BUILD_ID
+        || hdr.meta_bytes == 0
+        || hdr.meta_bytes > combined.len()
+        || hdr.meta_bytes > MAX_DIGEST_META_BYTES
+    {
+        return None;
+    }
+    let split = combined.len() - hdr.meta_bytes;
+    let meta: DigestBufferMetadata = serde_json::from_slice(&combined[split..]).ok()?;
+    combined.truncate(split);
+    if !crate::fetch::sha256_hex(&combined).eq_ignore_ascii_case(sha256) {
+        return None;
+    }
+    Some((combined, meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn daemon_digest_store(
+    state_dir: &Path,
+    proxy_key: &str,
+    request_url: &str,
+    class_key: &str,
+    sha256: &str,
+    body: &[u8],
+    meta: &DigestBufferMetadata,
+) {
+    if !is_daemon_running(state_dir) || body.len() > MAX_DIGEST_ENTRY_BYTES {
+        return;
+    }
+    let Ok(meta_json) = serde_json::to_vec(meta) else {
+        return;
+    };
+    if meta_json.is_empty() || meta_json.len() > MAX_DIGEST_META_BYTES {
+        return;
+    }
+    let sock = socket_path(state_dir);
+    let req = DaemonRequest::DigestStore {
+        proxy_key: proxy_key.to_string(),
+        request_url: request_url.to_string(),
+        class_key: class_key.to_string(),
+        sha256: sha256.to_ascii_lowercase(),
+        body_bytes: body.len(),
+        meta_bytes: meta_json.len(),
+        expected_protocol_version: Some(PROTOCOL_VERSION),
+        expected_build_id: Some(BUILD_ID.to_string()),
+    };
+    let _ =
+        try_send_once_with_payload(&sock, &req, body, &meta_json, Duration::from_secs(2), 0).await;
+}
+
 fn map_daemon_error(hdr: &DaemonResponseHeader, default_msg: &str, is_cef: bool) -> anyhow::Error {
     let msg = hdr.error.as_deref().unwrap_or(default_msg).to_string();
     if let Some(startup_failure) = hdr.cef_startup_failure {
@@ -538,6 +617,17 @@ async fn try_send_once(
     timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<(DaemonResponseHeader, Vec<u8>)> {
+    try_send_once_with_payload(sock_path, req, &[], &[], timeout, max_body_bytes).await
+}
+
+async fn try_send_once_with_payload(
+    sock_path: &Path,
+    req: &DaemonRequest,
+    payload_a: &[u8],
+    payload_b: &[u8],
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<(DaemonResponseHeader, Vec<u8>)> {
     let fut = async {
         {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -574,6 +664,12 @@ async fn try_send_once(
         let mut encoded = serde_json::to_string(req)?;
         encoded.push('\n');
         write_half.write_all(encoded.as_bytes()).await?;
+        if !payload_a.is_empty() {
+            write_half.write_all(payload_a).await?;
+        }
+        if !payload_b.is_empty() {
+            write_half.write_all(payload_b).await?;
+        }
         write_half.flush().await?;
 
         let mut reader = BufReader::new(read_half);

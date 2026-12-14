@@ -16,6 +16,34 @@ pub const LOCK_NAME: &str = "daemon.lock";
 pub const LOG_NAME: &str = "daemon.log";
 pub const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_FRAME_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_DIGEST_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DIGEST_META_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DigestBufferMetadata {
+    pub request_url: String,
+    pub final_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_base_url: Option<String>,
+    pub status_code: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub strategy: String,
+    #[serde(default)]
+    pub verified_public_egress: bool,
+    #[serde(default)]
+    pub markdown_discovery_checked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_urls: Vec<String>,
+    #[serde(default)]
+    pub had_redirects: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_metadata: Option<crate::policy::page_cache::MirrorMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigational_links: Option<crate::policy::page_cache::CachedNavigationLinks>,
+    #[serde(default)]
+    pub capture_meta: crate::transport::BrowserCaptureMetadata,
+}
 
 pub fn socket_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SOCKET_NAME)
@@ -95,6 +123,28 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_build_id: Option<String>,
     },
+    DigestLookup {
+        proxy_key: String,
+        request_url: String,
+        class_key: String,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_id: Option<String>,
+    },
+    DigestStore {
+        proxy_key: String,
+        request_url: String,
+        class_key: String,
+        sha256: String,
+        body_bytes: usize,
+        meta_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_id: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for DaemonRequest {
@@ -164,6 +214,42 @@ impl std::fmt::Debug for DaemonRequest {
                     .field("expected_build_id", expected_build_id)
                     .finish()
             }
+            Self::DigestLookup {
+                proxy_key,
+                request_url,
+                class_key,
+                sha256,
+                expected_protocol_version,
+                expected_build_id,
+            } => f
+                .debug_struct("DaemonRequest::DigestLookup")
+                .field("proxy_key", proxy_key)
+                .field("request_url", request_url)
+                .field("class_key", class_key)
+                .field("sha256", sha256)
+                .field("expected_protocol_version", expected_protocol_version)
+                .field("expected_build_id", expected_build_id)
+                .finish(),
+            Self::DigestStore {
+                proxy_key,
+                request_url,
+                class_key,
+                sha256,
+                body_bytes,
+                meta_bytes,
+                expected_protocol_version,
+                expected_build_id,
+            } => f
+                .debug_struct("DaemonRequest::DigestStore")
+                .field("proxy_key", proxy_key)
+                .field("request_url", request_url)
+                .field("class_key", class_key)
+                .field("sha256", sha256)
+                .field("body_bytes", body_bytes)
+                .field("meta_bytes", meta_bytes)
+                .field("expected_protocol_version", expected_protocol_version)
+                .field("expected_build_id", expected_build_id)
+                .finish(),
         }
     }
 }

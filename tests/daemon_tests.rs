@@ -1825,3 +1825,243 @@ async fn daemon_enforces_concurrent_connection_cap_and_rotates_oversized_log() {
     );
     assert_eq!(std::fs::read(&protected).unwrap(), b"do-not-overwrite");
 }
+
+#[tokio::test]
+async fn daemon_in_memory_digest_buffer_replays_pinned_reads_without_disk_writes_and_enforces_custody(
+) {
+    use pleb::arguments::Sha256Digest;
+    use pleb::auth::storage_state::{CookieDomainPin, PinnedCookieJar};
+    use pleb::context::{RuntimeConfig, RuntimeContext};
+    use pleb::extract::ExtractOptions;
+    use pleb::fetch::{fetch_document, FetchError, FetchOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let count_page_cache_files = |dir: &Path| -> usize {
+        let pc = dir.join("page-cache");
+        let Ok(rd) = std::fs::read_dir(&pc) else {
+            return 0;
+        };
+        rd.flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .count()
+    };
+
+    let wiki_hits = Arc::new(AtomicUsize::new(0));
+    let nostore_hits = Arc::new(AtomicUsize::new(0));
+    let wiki_hits_srv = Arc::clone(&wiki_hits);
+    let nostore_hits_srv = Arc::clone(&nostore_hits);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let wiki_html = "<html><head><title>Wiki Doc</title></head><body><main><h1>Wiki Doc</h1><h2>Overview</h2><p>Intro text.</p><h2>Details</h2><p>Unique section two detail payload.</p></main></body></html>";
+        let nostore_html = "<html><head><title>Secret Doc</title></head><body><main><h1>Secret Doc</h1><h2>Section A</h2><p>Ephemeral body.</p><h2>Section B</h2><p>Never store this.</p></main></body></html>";
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let wiki_hits_c = Arc::clone(&wiki_hits_srv);
+            let nostore_hits_c = Arc::clone(&nostore_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/wiki" => {
+                        wiki_hits_c.fetch_add(1, Ordering::SeqCst);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: private, max-age=60\r\nVary: Cookie\r\nSet-Cookie: sid=ephemeral; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            wiki_html.len(),
+                            wiki_html
+                        )
+                    }
+                    "/nostore" => {
+                        nostore_hits_c.fetch_add(1, Ordering::SeqCst);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: private, no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            nostore_html.len(),
+                            nostore_html
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: state.path().to_path_buf(),
+        timeout: Duration::from_secs(5),
+        cef_timeout: Duration::from_secs(5),
+        daemon_idle_timeout: Duration::from_secs(30),
+        use_daemon: true,
+        no_web_bot_auth: true,
+        allow_local_page_cache_for_tests: true,
+        daemon_executable: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+        cef_renderer_executable: Some(state.path().join("missing-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let wiki_url = format!("http://localhost:{}/wiki", addr.port());
+    let nostore_url = format!("http://localhost:{}/nostore", addr.port());
+
+    // 1. Outline fetch hits origin once; page-cache rejects Vary:Cookie/Set-Cookie/private (zero disk writes).
+    let outline_opts = FetchOptions {
+        extract: ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let outline = fetch_document(&ctx, &wiki_url, &outline_opts)
+        .await
+        .unwrap();
+    assert_eq!(wiki_hits.load(Ordering::SeqCst), 1);
+    assert!(!outline.cached);
+    let digest = outline.acquired_sha256.clone();
+    let digest_pin: Sha256Digest = digest.parse().unwrap();
+    assert_eq!(count_page_cache_files(state.path()), 0);
+
+    // 2. Pinned section read with --expect-sha256 replays from daemon RAM with zero origin hits.
+    let pinned_section_opts = FetchOptions {
+        expected_sha256: Some(digest_pin),
+        extract: ExtractOptions {
+            sections: vec!["#3".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let section = fetch_document(&ctx, &wiki_url, &pinned_section_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        wiki_hits.load(Ordering::SeqCst),
+        1,
+        "pinned digest read must hit in-memory daemon buffer without re-acquiring"
+    );
+    assert!(section.cached);
+    assert_eq!(section.acquired_sha256, digest);
+    assert!(
+        section
+            .content
+            .contains("Unique section two detail payload."),
+        "section content={}",
+        section.content
+    );
+    assert_eq!(count_page_cache_files(state.path()), 0);
+
+    // 3. Bare URL lookup without expected_sha256 MUST NOT hit the digest buffer.
+    let unpinned_opts = FetchOptions {
+        extract: ExtractOptions {
+            sections: vec!["#3".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let unpinned = fetch_document(&ctx, &wiki_url, &unpinned_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        wiki_hits.load(Ordering::SeqCst),
+        2,
+        "bare URL fetch must never replay from digest buffer"
+    );
+    assert!(!unpinned.cached);
+
+    // 4. --no-cache MUST bypass the digest buffer even with matching expected_sha256.
+    let mut no_cache_opts = pinned_section_opts.clone();
+    no_cache_opts.no_cache = true;
+    let fresh = fetch_document(&ctx, &wiki_url, &no_cache_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        wiki_hits.load(Ordering::SeqCst),
+        3,
+        "--no-cache must bypass daemon digest buffer"
+    );
+    assert!(!fresh.cached);
+
+    // 5. Wrong expected_sha256 misses the digest buffer and surfaces DigestMismatch.
+    let wrong_pin = FetchOptions {
+        expected_sha256: Some("0".repeat(64).parse::<Sha256Digest>().unwrap()),
+        ..Default::default()
+    };
+    let mismatch = fetch_document(&ctx, &wiki_url, &wrong_pin)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatch, FetchError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {mismatch:?}"
+    );
+    assert_eq!(wiki_hits.load(Ordering::SeqCst), 4);
+
+    // 6. Cache-Control: no-store MUST NEVER be stored or replayed, even with expected_sha256.
+    let ns_outline = fetch_document(&ctx, &nostore_url, &outline_opts)
+        .await
+        .unwrap();
+    assert_eq!(nostore_hits.load(Ordering::SeqCst), 1);
+    let ns_pinned = FetchOptions {
+        expected_sha256: Some(ns_outline.acquired_sha256.parse::<Sha256Digest>().unwrap()),
+        extract: ExtractOptions {
+            sections: vec!["#3".to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ns_second = fetch_document(&ctx, &nostore_url, &ns_pinned)
+        .await
+        .unwrap();
+    assert_eq!(
+        nostore_hits.load(Ordering::SeqCst),
+        2,
+        "Cache-Control: no-store must never be stored in daemon digest buffer"
+    );
+    assert!(!ns_second.cached);
+
+    // 7. Authenticated requests MUST NEVER store or replay from the daemon digest buffer.
+    let pin = CookieDomainPin::parse("localhost").unwrap();
+    let jar = PinnedCookieJar::from_cookie_header_reader(b"session=secret-token".as_slice(), pin)
+        .unwrap();
+    let auth_ctx = RuntimeContext::new_authenticated(
+        RuntimeConfig {
+            state_dir: state.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            cef_timeout: Duration::from_secs(5),
+            daemon_idle_timeout: Duration::from_secs(30),
+            use_daemon: true,
+            no_web_bot_auth: true,
+            daemon_executable: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_pleb"))),
+            cef_renderer_executable: Some(state.path().join("missing-cef")),
+            ..Default::default()
+        },
+        jar,
+        None,
+    )
+    .unwrap();
+    let auth_first = fetch_document(&auth_ctx, &wiki_url, &pinned_section_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        wiki_hits.load(Ordering::SeqCst),
+        5,
+        "authenticated fetch must never read from anonymous daemon digest buffer"
+    );
+    assert!(!auth_first.cached);
+
+    // Stop daemon and verify no page-cache files were ever written on disk.
+    assert!(daemon_stop(state.path()).await.unwrap());
+    assert_eq!(count_page_cache_files(state.path()), 0);
+}

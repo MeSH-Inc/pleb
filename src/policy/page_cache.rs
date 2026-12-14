@@ -106,7 +106,7 @@ pub(crate) fn credential_query(url: &url::Url) -> bool {
     sig && sas || signature && expires
 }
 
-fn cache_urls_safe(
+pub(crate) fn cache_urls_safe(
     request: &str,
     final_url: &str,
     base: Option<&str>,
@@ -406,7 +406,7 @@ fn cache_directive_value(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
-fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
+fn parse_cache_control_directives(headers: &[String]) -> CacheControlDirectives {
     let mut directives = CacheControlDirectives::default();
     for raw in headers {
         let mut quoted = false;
@@ -428,6 +428,19 @@ fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
         }
         directives.saw_invalid |= quoted;
     }
+    directives
+}
+
+/// Returns `true` when `Cache-Control` explicitly forbids storage (`no-store`)
+/// or contains malformed syntax. Permits `private` and `no-cache` for bounded
+/// in-memory, digest-pinned daemon replay.
+pub(crate) fn cache_control_forbids_digest_buffer(headers: &[String]) -> bool {
+    let directives = parse_cache_control_directives(headers);
+    directives.saw_no_store || directives.saw_invalid
+}
+
+fn evaluate_cache_control(headers: &[String]) -> CacheDirectiveEval {
+    let directives = parse_cache_control_directives(headers);
 
     let refusal = if directives.saw_no_store {
         Some(PublicCaptureRefusal::NoStore)

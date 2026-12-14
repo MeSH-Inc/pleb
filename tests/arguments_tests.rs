@@ -436,6 +436,42 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
             "--offset cannot be combined with --focus",
         ),
         (
+            vec!["--find", "q", "--format", "html"],
+            json!({"find": "q", "format": "html"}),
+            loopback,
+            "--find requires --format markdown or --format text",
+        ),
+        (
+            vec!["--outline", "--find", "q"],
+            json!({"outline": true, "find": "q"}),
+            loopback,
+            "--outline cannot be combined with --find",
+        ),
+        (
+            vec!["--section", "A", "--find", "q"],
+            json!({"sections": ["A"], "find": "q"}),
+            loopback,
+            "--section cannot be combined with --find",
+        ),
+        (
+            vec!["--offset", "1", "--find", "q"],
+            json!({"offset": 1, "find": "q"}),
+            loopback,
+            "--offset cannot be combined with --find",
+        ),
+        (
+            vec!["--find", "q", "--focus", "r"],
+            json!({"find": "q", "focus": "r"}),
+            loopback,
+            "--find cannot be combined with --focus",
+        ),
+        (
+            vec!["--find", "q", "--metadata-only"],
+            json!({"find": "q", "metadata_only": true}),
+            loopback,
+            "--find cannot be combined with --metadata-only",
+        ),
+        (
             [&passive[..], &["--scroll", "1"]].concat(),
             json!({"render": "cdp", "no_navigate": true, "scroll": 1}),
             loopback,
@@ -596,7 +632,7 @@ fn every_shared_rule_differs_across_surfaces_only_in_parameter_spelling() {
     // projection case repeats a fetch message on the extract surfaces.
     assert_eq!(
         rule_sites(),
-        21,
+        27,
         "a shared rule was added or removed; cover it here"
     );
     assert_eq!(distinct.len(), rule_sites() + 3);

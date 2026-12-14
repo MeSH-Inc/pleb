@@ -2,9 +2,14 @@ use std::time::Instant;
 
 use super::ensure_public_only_url;
 use crate::context::RuntimeContext;
-use crate::fetch::{acquired_digest, parse_http_url, AcquiredPage, ContentOutcome, FetchError};
-use crate::policy::page_cache::{now_unix_secs, CachedPageEntry, Refresh304Outcome};
-use crate::policy::RenderMode;
+use crate::fetch::{
+    acquired_digest, parse_http_url, sha256_hex, AcquiredPage, ContentOutcome, FetchError,
+};
+use crate::policy::page_cache::{
+    cache_control_forbids_digest_buffer, cache_urls_safe, now_unix_secs, CachedPageEntry,
+    PublicCaptureRefusal, Refresh304Outcome,
+};
+use crate::policy::{RenderMode, SourceMode};
 use crate::transport::HttpCacheEvidence;
 
 pub(super) fn page_cache_url_allowed(ctx: &RuntimeContext, target: &url::Url) -> bool {
@@ -52,15 +57,35 @@ pub(super) async fn check_cached_robots(
     respect_robots: bool,
     public_only: bool,
 ) -> std::result::Result<(), FetchError> {
+    check_cached_robots_urls(
+        ctx,
+        &entry.request_url,
+        &entry.final_url,
+        entry.extract_base_url.as_deref(),
+        &entry.redirect_urls,
+        fallback_host,
+        respect_robots,
+        public_only,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_cached_robots_urls(
+    ctx: &RuntimeContext,
+    request_url: &str,
+    final_url: &str,
+    extract_base_url: Option<&str>,
+    redirect_urls: &[String],
+    fallback_host: &str,
+    respect_robots: bool,
+    public_only: bool,
+) -> std::result::Result<(), FetchError> {
     if public_only {
-        for candidate in [
-            Some(&entry.request_url),
-            Some(&entry.final_url),
-            entry.extract_base_url.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(&entry.redirect_urls)
+        for candidate in [Some(request_url), Some(final_url), extract_base_url]
+            .into_iter()
+            .flatten()
+            .chain(redirect_urls.iter().map(String::as_str))
         {
             ensure_public_only_url(&parse_http_url(candidate)?)?;
         }
@@ -70,10 +95,10 @@ pub(super) async fn check_cached_robots(
     }
     let fresh_since = Some(Instant::now());
     let robots_client = ctx.robots_client().map_err(FetchError::Transport)?;
-    for candidate in std::iter::once(entry.request_url.as_str())
-        .chain(entry.redirect_urls.iter().map(String::as_str))
-        .chain(std::iter::once(entry.final_url.as_str()))
-        .chain(entry.extract_base_url.as_deref())
+    for candidate in std::iter::once(request_url)
+        .chain(redirect_urls.iter().map(String::as_str))
+        .chain(std::iter::once(final_url))
+        .chain(extract_base_url)
     {
         if !ctx
             .robots
@@ -217,4 +242,394 @@ pub(super) fn revalidate_cached_page(
         }
         Ok(Refresh304Outcome::Unusable) | Err(_) => Ok(None),
     }
+}
+
+#[cfg(unix)]
+fn digest_buffer_request_url(parsed: &url::Url) -> String {
+    let mut normalized = parsed.clone();
+    normalized.set_fragment(None);
+    normalized.into()
+}
+
+#[cfg(unix)]
+fn digest_buffer_class_key(
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    wait_for_selector: Option<&str>,
+) -> String {
+    format!(
+        "reveal={reveal:?}|scroll={scroll_steps}|wait={}",
+        wait_for_selector.unwrap_or("")
+    )
+}
+
+#[cfg(unix)]
+fn digest_buffer_eligible(
+    ctx: &RuntimeContext,
+    parsed: &url::Url,
+    no_cache: bool,
+    capture_axtree: bool,
+    evidence_capture: bool,
+    static_probe: bool,
+    has_override_client: bool,
+) -> std::result::Result<bool, FetchError> {
+    if evidence_capture
+        || static_probe
+        || no_cache
+        || capture_axtree
+        || has_override_client
+        || !ctx.config.use_daemon
+        || ctx.config.proxy.is_env()
+        || ctx.is_authenticated()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || crate::policy::page_cache::credential_query(parsed)
+    {
+        return Ok(false);
+    }
+    Ok(ctx
+        .web_bot_auth_signer_for_url(parsed)
+        .map_err(FetchError::Transport)?
+        .is_none())
+}
+
+#[cfg(unix)]
+fn digest_buffer_meta_compatible(
+    meta: &crate::daemon::protocol::DigestBufferMetadata,
+    render_mode: RenderMode,
+    source_mode: SourceMode,
+    collect_links: bool,
+    public_only: bool,
+    respect_robots: bool,
+) -> bool {
+    let render_ok = match render_mode {
+        RenderMode::Auto => meta.strategy != "cdp",
+        RenderMode::Cronet => !matches!(meta.strategy.as_str(), "cef" | "cdp"),
+        RenderMode::Cef => meta.strategy == "cef",
+        RenderMode::Cdp => false,
+    };
+    if !render_ok {
+        return false;
+    }
+    if source_mode == SourceMode::Literal
+        && matches!(
+            meta.strategy.as_str(),
+            "markdown_mirror" | "markdown_negotiated"
+        )
+    {
+        return false;
+    }
+    if source_mode != SourceMode::Literal
+        && !meta.markdown_discovery_checked
+        && !matches!(
+            meta.strategy.as_str(),
+            "markdown_mirror" | "markdown_negotiated" | "pdf" | "cef"
+        )
+    {
+        return false;
+    }
+    if meta.strategy == "markdown_mirror"
+        && (source_mode == SourceMode::Literal
+            || (collect_links && meta.navigational_links.is_none()))
+    {
+        return false;
+    }
+    if public_only && !meta.verified_public_egress {
+        return false;
+    }
+    if respect_robots
+        && (meta.had_redirects || meta.request_url != meta.final_url)
+        && meta.redirect_urls.is_empty()
+    {
+        return false;
+    }
+    cache_urls_safe(
+        &meta.request_url,
+        &meta.final_url,
+        meta.extract_base_url.as_deref(),
+        &meta.redirect_urls,
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_daemon_digest_lookup(
+    ctx: &RuntimeContext,
+    parsed: &url::Url,
+    host: &str,
+    render_mode: RenderMode,
+    source_mode: SourceMode,
+    wait_for_selector: Option<&str>,
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    respect_robots: bool,
+    capture_axtree: bool,
+    no_cache: bool,
+    public_only: bool,
+    collect_links: bool,
+    evidence_capture: bool,
+    static_probe: bool,
+    has_override_client: bool,
+    expected_sha256: Option<&str>,
+    max_bytes: usize,
+    pdf_max_body_bytes: Option<usize>,
+) -> std::result::Result<Option<AcquiredPage>, FetchError> {
+    let Some(expected) = expected_sha256 else {
+        return Ok(None);
+    };
+    if !digest_buffer_eligible(
+        ctx,
+        parsed,
+        no_cache,
+        capture_axtree,
+        evidence_capture,
+        static_probe,
+        has_override_client,
+    )? {
+        return Ok(None);
+    }
+    let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
+    let req_url = digest_buffer_request_url(parsed);
+    let class_key = digest_buffer_class_key(reveal, scroll_steps, wait_for_selector);
+    let rpc_limit = max_bytes.max(pdf_max_body_bytes.unwrap_or(0));
+    let Some((body, meta)) = crate::daemon::client::daemon_digest_lookup(
+        &ctx.config.state_dir,
+        &proxy_key,
+        &req_url,
+        &class_key,
+        expected,
+        rpc_limit,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    if !digest_buffer_meta_compatible(
+        &meta,
+        render_mode,
+        source_mode,
+        collect_links,
+        public_only,
+        respect_robots,
+    ) {
+        return Ok(None);
+    }
+    check_cached_robots_urls(
+        ctx,
+        &meta.request_url,
+        &meta.final_url,
+        meta.extract_base_url.as_deref(),
+        &meta.redirect_urls,
+        host,
+        respect_robots,
+        public_only,
+    )
+    .await?;
+    let entry_limit = crate::transport::effective_response_body_limit(
+        crate::transport::BodySizeLimits {
+            base: max_bytes,
+            pdf: pdf_max_body_bytes,
+        },
+        meta.content_type.as_deref(),
+        &meta.final_url,
+    );
+    if body.len() > entry_limit {
+        return Err(FetchError::ResponseTooLarge {
+            url: meta.final_url,
+            limit_bytes: entry_limit,
+        });
+    }
+    let extract_base_url = meta
+        .extract_base_url
+        .as_deref()
+        .and_then(|s| url::Url::parse(s).ok());
+    Ok(Some(AcquiredPage {
+        cache_evidence: None,
+        body,
+        acquired_sha256: Some(expected.to_ascii_lowercase()),
+        final_url: meta.final_url,
+        extract_base_url,
+        status_code: meta.status_code,
+        content_type: meta.content_type,
+        strategy: meta.strategy,
+        content_outcome: ContentOutcome::Complete,
+        escalated: false,
+        cached: true,
+        warning: None,
+        parsed: None,
+        axtree_text: None,
+        imperative_tools: Vec::new(),
+        capture_meta: meta.capture_meta,
+        pending_pdf_cache: None,
+        mirror_metadata: meta.mirror_metadata,
+        navigational_links: meta
+            .navigational_links
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|link| Some((url::Url::parse(&link.0).ok()?, link.1, link.2)))
+            .collect(),
+    }))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_daemon_digest_lookup(
+    _ctx: &RuntimeContext,
+    _parsed: &url::Url,
+    _host: &str,
+    _render_mode: RenderMode,
+    _source_mode: SourceMode,
+    _wait_for_selector: Option<&str>,
+    _reveal: crate::extract::RevealPolicy,
+    _scroll_steps: usize,
+    _respect_robots: bool,
+    _capture_axtree: bool,
+    _no_cache: bool,
+    _public_only: bool,
+    _collect_links: bool,
+    _evidence_capture: bool,
+    _static_probe: bool,
+    _has_override_client: bool,
+    _expected_sha256: Option<&str>,
+    _max_bytes: usize,
+    _pdf_max_body_bytes: Option<usize>,
+) -> std::result::Result<Option<AcquiredPage>, FetchError> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn maybe_store_daemon_digest(
+    ctx: &RuntimeContext,
+    parsed: &url::Url,
+    wait_for_selector: Option<&str>,
+    reveal: crate::extract::RevealPolicy,
+    scroll_steps: usize,
+    capture_axtree: bool,
+    no_cache: bool,
+    evidence_capture: bool,
+    static_probe: bool,
+    has_override_client: bool,
+    expected_sha256: Option<&str>,
+    page: &mut AcquiredPage,
+) {
+    if page.cached
+        || page.status_code != 200
+        || page.content_outcome != ContentOutcome::Complete
+        || page.strategy == "cdp"
+        || page.body.len() > crate::daemon::protocol::MAX_DIGEST_ENTRY_BYTES
+    {
+        return;
+    }
+    if !matches!(
+        digest_buffer_eligible(
+            ctx,
+            parsed,
+            no_cache,
+            capture_axtree,
+            evidence_capture,
+            static_probe,
+            has_override_client,
+        ),
+        Ok(true)
+    ) {
+        return;
+    }
+    if let Some(ev) = page.cache_evidence.as_ref() {
+        if matches!(
+            ev.first_refusal,
+            Some(
+                PublicCaptureRefusal::NoStore
+                    | PublicCaptureRefusal::AuthenticatedRequest
+                    | PublicCaptureRefusal::InvalidCacheControl
+            )
+        ) || cache_control_forbids_digest_buffer(&ev.cache_control)
+        {
+            return;
+        }
+    }
+    let req_url = digest_buffer_request_url(parsed);
+    let extract_base_str = page.extract_base_url.as_ref().map(|u| u.to_string());
+    let redirect_urls = page
+        .cache_evidence
+        .as_ref()
+        .map(|ev| ev.redirect_urls.clone())
+        .unwrap_or_default();
+    if !cache_urls_safe(
+        &req_url,
+        &page.final_url,
+        extract_base_str.as_deref(),
+        &redirect_urls,
+    ) {
+        return;
+    }
+    if let Ok(final_parsed) = url::Url::parse(&page.final_url) {
+        if !matches!(ctx.web_bot_auth_signer_for_url(&final_parsed), Ok(None)) {
+            return;
+        }
+    } else {
+        return;
+    }
+    let digest = page
+        .acquired_sha256
+        .get_or_insert_with(|| sha256_hex(&page.body))
+        .clone();
+    if expected_sha256.is_some_and(|exp| !digest.eq_ignore_ascii_case(exp)) {
+        return;
+    }
+    let verified_public_egress = page
+        .cache_evidence
+        .as_ref()
+        .is_some_and(|ev| ev.verified_public_egress);
+    let markdown_discovery_checked = page
+        .cache_evidence
+        .as_ref()
+        .is_some_and(|ev| ev.markdown_discovery_checked);
+    let had_redirects = !redirect_urls.is_empty() || req_url != page.final_url;
+    let meta = crate::daemon::protocol::DigestBufferMetadata {
+        request_url: req_url.clone(),
+        final_url: page.final_url.clone(),
+        extract_base_url: extract_base_str,
+        status_code: page.status_code,
+        content_type: page.content_type.clone(),
+        strategy: page.strategy.clone(),
+        verified_public_egress,
+        markdown_discovery_checked,
+        redirect_urls,
+        had_redirects,
+        mirror_metadata: page.mirror_metadata.clone(),
+        navigational_links: (page.strategy == "markdown_mirror")
+            .then(|| cache_navigation(&page.navigational_links)),
+        capture_meta: page.capture_meta.clone(),
+    };
+    let proxy_key = crate::daemon::protocol::storage_key(ctx.config.proxy.explicit_url());
+    let class_key = digest_buffer_class_key(reveal, scroll_steps, wait_for_selector);
+    crate::daemon::client::daemon_digest_store(
+        &ctx.config.state_dir,
+        &proxy_key,
+        &req_url,
+        &class_key,
+        &digest,
+        &page.body,
+        &meta,
+    )
+    .await;
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn maybe_store_daemon_digest(
+    _ctx: &RuntimeContext,
+    _parsed: &url::Url,
+    _wait_for_selector: Option<&str>,
+    _reveal: crate::extract::RevealPolicy,
+    _scroll_steps: usize,
+    _capture_axtree: bool,
+    _no_cache: bool,
+    _evidence_capture: bool,
+    _static_probe: bool,
+    _has_override_client: bool,
+    _expected_sha256: Option<&str>,
+    _page: &mut AcquiredPage,
+) {
 }
