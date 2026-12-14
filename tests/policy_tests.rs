@@ -1307,3 +1307,96 @@ fn site_cache_upgrades_v0_10_0_unversioned_map_and_handles_future_version_and_co
     sym_cache.record_at("https://sym.example/z", "cronet", 10, 1_000_400);
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }
+
+#[test]
+fn wave1_non_redirect_login_wall_and_adversarial_inverses() {
+    let prose_900 = "Resume your workspace dashboard session to review live deployment pipelines, inspect compliance logs, and manage role bindings across production clusters. ".repeat(6);
+    assert!(prose_900.len() >= 800 && prose_900.len() < 1200);
+
+    // Non-redirect HTTP 200 SaaS dashboard login gate (url == final_url) classifies as LoginWall.
+    let login_wall = format!(
+        r#"<!doctype html><html><head><title>Sign in — Example App</title></head><body><main><h1>Sign in</h1><p>{prose_900}</p><form action="/session" method="post"><input type="email" name="email"><input type="password" name="password"><button type="submit">Sign in</button></form></main></body></html>"#
+    );
+    let mut parsed_wall = None;
+    assert_eq!(
+        classify_response_with_context(
+            200,
+            true,
+            Some("https://app.example.com/dashboard"),
+            Some("https://app.example.com/dashboard"),
+            &login_wall,
+            &mut parsed_wall,
+        ),
+        ResponseClassification::Blocked {
+            status: 200,
+            reason: BlockReason::LoginWall,
+        }
+    );
+    assert!(parsed_wall.unwrap().text_metrics().has_visible_login_form);
+
+    // Direct navigation to /login preserves ResponseClassification::Ok even with login title + visible form.
+    let mut parsed_direct = None;
+    assert_eq!(
+        classify_response_with_context(
+            200,
+            true,
+            Some("https://app.example.com/login"),
+            Some("https://app.example.com/login"),
+            &login_wall,
+            &mut parsed_direct,
+        ),
+        ResponseClassification::Ok
+    );
+
+    // Adversarial inverse counterexamples: hidden/chrome/dialog/split/reset login forms must stay Ok,
+    // even when the page title itself looks like a login title.
+    for form_markup in [
+        r#"<header><div hidden><form><input type="password"><button type="submit">Sign in</button></form></div></header>"#,
+        r#"<header><form><input type="password"><button type="submit">Sign in</button></form></header>"#,
+        r#"<nav><form><input type="password"><button type="submit">Log in</button></form></nav>"#,
+        r#"<aside><form><input type="password"><button type="submit">Log in</button></form></aside>"#,
+        r#"<dialog open><form><input type="password"><button type="submit">Sign in</button></form></dialog>"#,
+        r#"<div role="dialog"><form><input type="password"><button type="submit">Sign in</button></form></div>"#,
+        r#"<div style="display:none"><form><input type="password"><button type="submit">Sign in</button></form></div>"#,
+        r#"<div aria-hidden="true"><form><input type="password"><button type="submit">Sign in</button></form></div>"#,
+        r#"<main><form><input type="password"></form><form><button type="submit">Sign in</button></form></main>"#,
+        r#"<main><form><input type="password"><button type="reset">Sign in</button></form></main>"#,
+    ] {
+        let html = format!(
+            r#"<!doctype html><html><head><title>Sign in — Docs</title></head><body>{form_markup}<main><h1>Release Notes</h1><p>{prose_900}</p></main></body></html>"#
+        );
+        let mut parsed = None;
+        assert_eq!(
+            classify_response_with_context(
+                200,
+                true,
+                Some("https://docs.example.com/releases/v1-4"),
+                Some("https://docs.example.com/releases/v1-4"),
+                &html,
+                &mut parsed,
+            ),
+            ResponseClassification::Ok,
+            "false-positive LoginWall for markup: {form_markup}"
+        );
+        assert!(
+            !parsed.unwrap().text_metrics().has_visible_login_form,
+            "has_visible_login_form should be false for markup: {form_markup}"
+        );
+    }
+
+    // Documentation page discussing authentication with a visible demo form (non-login title) stays Ok.
+    let docs_demo = format!(
+        r#"<!doctype html><html><head><title>Building a Sign-in Widget</title></head><body><main><h1>Widget Demo</h1><p>{prose_900}</p><form><input type="password"><button type="submit">Sign in</button></form></main></body></html>"#
+    );
+    assert_eq!(
+        classify_response_with_context(
+            200,
+            true,
+            Some("https://docs.example.com/tutorials/widget"),
+            Some("https://docs.example.com/tutorials/widget"),
+            &docs_demo,
+            &mut None,
+        ),
+        ResponseClassification::Ok
+    );
+}

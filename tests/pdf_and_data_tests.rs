@@ -946,3 +946,126 @@ fn offline_spanning_code_fence_preserves_literal_page_and_section() {
         }
     }
 }
+
+#[test]
+fn wave1_pdf_outline_and_structured_data_strip_esc_osc_c1_without_residue() {
+    use pleb::extract::extract_document_bytes;
+    use url::Url;
+
+    let encode_pdf_utf16be_hex = |text: &str| -> String {
+        let mut hex = String::from("FEFF");
+        for unit in text.encode_utf16() {
+            hex.push_str(&format!("{unit:04X}"));
+        }
+        hex
+    };
+
+    // 1. Supervised PDF extraction with ESC CSI, OSC 52, C1 CSI, C1 OSC, and literal `[31m` in /Outlines title.
+    let state = common::TempStateDir::new();
+    let stream = "BT /F1 12 Tf 72 720 Td (Body prose on page one.) Tj ET\n";
+    let outline_title_hex = encode_pdf_utf16be_hex(
+        "\x1b[31mChapter 1\x1b[0m \x1b]52;c;ZGF0YQ==\x07\u{009B}32mOverview\u{009B}0m \u{009D}0;spoof\u{009C}Literal [31m",
+    );
+    let pdf = assemble_pdf(
+        &[
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Outlines /First 7 0 R /Last 7 0 R >>".into(),
+            format!("<< /Title <{outline_title_hex}> /Parent 6 0 R /Dest [3 0 R /Fit] >>"),
+        ],
+        None,
+    );
+    let input = state.path().join("outline-esc.pdf");
+    std::fs::write(&input, pdf).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pleb"))
+        .env("PLEB_HOME", state.path())
+        .env("PLEB_NO_HOME_CEF", "1")
+        .args(["extract"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let md = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        md.contains("Chapter 1 Overview Literal [31m"),
+        "expected sanitized PDF outline preserving literal [31m: {md}"
+    );
+    for forbidden in [
+        "\x1b",
+        "\x07",
+        "\u{009B}",
+        "\u{009D}",
+        "\u{009C}",
+        "52;c;ZGF0YQ==",
+        "spoof",
+        "32mOverview",
+        "[31mChapter",
+    ] {
+        assert!(
+            !md.contains(forbidden),
+            "PDF outline leaked {forbidden:?}: {md}"
+        );
+    }
+
+    // 2. CSV, JSON, and NDJSON strip ESC/OSC/C1 in both Markdown and Text while preserving literal `[31m`.
+    let payloads: &[(&str, &str, &str)] = &[
+        (
+            "https://data.example.com/items.csv",
+            "text/csv",
+            "name,note\n\x1b[31mAlpha\x1b[0m,\x1b]52;c;ZGF0YQ==\x07ok literal [31m\n\u{009B}32mBeta\u{009B}0m,\u{009D}0;spoof\u{009C}clean\n",
+        ),
+        (
+            "https://data.example.com/items.json",
+            "application/json",
+            "{\"name\":\"\\u001b[31mAlpha\\u001b[0m\",\"note\":\"\\u001b]52;c;ZGF0YQ==\\u0007ok literal [31m\",\"extra\":\"\\u009b32mBeta\\u009b0m \\u009d0;spoof\\u009cclean\"}",
+        ),
+        (
+            "https://data.example.com/items.ndjson",
+            "application/x-ndjson",
+            "{\"name\":\"\\u001b[31mAlpha\\u001b[0m\",\"note\":\"\\u001b]52;c;ZGF0YQ==\\u0007ok literal [31m\"}\n{\"name\":\"\\u009b32mBeta\\u009b0m\",\"note\":\"\\u009d0;spoof\\u009cclean\"}\n",
+        ),
+    ];
+    for (url_str, mime, body) in payloads {
+        let url = Url::parse(url_str).unwrap();
+        for format in [OutputFormat::Markdown, OutputFormat::Text] {
+            let doc = extract_document_bytes(
+                body.as_bytes(),
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for forbidden in [
+                "\x1b",
+                "\x07",
+                "\u{009B}",
+                "\u{009D}",
+                "\u{009C}",
+                "52;c;ZGF0YQ==",
+                "spoof",
+                "[31mAlpha",
+                "32mBeta",
+            ] {
+                assert!(
+                    !doc.content.contains(forbidden),
+                    "{mime} {format:?} leaked {forbidden:?}: {:?}",
+                    doc.content
+                );
+            }
+            assert!(
+                doc.content.contains("Alpha")
+                    && doc.content.contains("ok literal [31m")
+                    && doc.content.contains("Beta")
+                    && doc.content.contains("clean"),
+                "{mime} {format:?} missing expected text: {:?}",
+                doc.content
+            );
+        }
+    }
+}

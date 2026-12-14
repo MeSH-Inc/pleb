@@ -7700,3 +7700,330 @@ fn nested_utilities_and_shared_preview_scale_linearly() {
         );
     }
 }
+
+#[test]
+fn wave1_feed_and_openapi_embedded_esc_osc_keep_offsets_and_strip_cleanly() {
+    let feed_url = Url::parse("https://releases.example.com/feed.xml").unwrap();
+    let rss = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<rss version=\"2.0\"><channel>",
+        "<title>\x1b[31mRelease \x1b]52;c;ZGF0YQ==\x07Feed [31m</title>",
+        "<link>https://releases.example.com/</link>",
+        "<description>Summary \u{009D}0;spoof\u{009C}notes.</description>",
+        "<item><title>\x1b[31mAlpha\x1b[0m Release</title>",
+        "<link>https://releases.example.com/alpha</link>",
+        "<description>First entry with literal [31m marker and \x1b]52;c;ZGF0YQ==\x07payload.</description></item>",
+        "<item><title>\u{009B}1mBeta\u{009B}0m Release</title>",
+        "<link>https://releases.example.com/beta</link>",
+        "<description>Second entry with \u{009D}0;spoof\u{009C}details and clear_offset_anchor.</description></item>",
+        "</channel></rss>",
+    );
+
+    // Default + paginated continuation across next_offset keeps exact UTF-8 boundaries and zero escape leaks.
+    let full = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(full.title.as_deref(), Some("Release Feed [31m"));
+    assert!(full.content.contains("literal [31m marker"));
+    for forbidden in [
+        "\x1b",
+        "\x07",
+        "\u{009B}",
+        "\u{009D}",
+        "\u{009C}",
+        "52;c;ZGF0YQ==",
+        "spoof",
+    ] {
+        assert!(
+            !full.content.contains(forbidden),
+            "feed content leaked {forbidden:?}: {:?}",
+            full.content
+        );
+    }
+
+    let first_page = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            max_bytes: Some(140),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let next_offset = first_page
+        .next_offset
+        .expect("truncated feed page must expose next_offset");
+    assert!(
+        next_offset > 0
+            && next_offset <= full.content.len()
+            && full.content.is_char_boundary(next_offset),
+        "invalid next_offset {next_offset} for len {}",
+        full.content.len()
+    );
+    let second_page = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            offset: next_offset,
+            max_bytes: Some(400),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        second_page.content.contains("Beta Release")
+            && second_page.content.contains("clear_offset_anchor"),
+        "continuation page missed second entry: {:?}",
+        second_page.content
+    );
+    assert!(!second_page.content.contains('\x1b') && !second_page.content.contains("spoof"));
+
+    // OpenAPI 3.0.3 with embedded ESC/OSC/C1 in title, summary, responses, schema, and unresolved $ref warning.
+    let api_url = Url::parse("https://api.example.com/openapi.json").unwrap();
+    let spec = serde_json::json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "\u{001b}[31mControl \u{001b}]52;c;ZGF0YQ==\u{0007}API [31m",
+            "version": "1.0.0"
+        },
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "listItems",
+                    "summary": "\u{001b}]52;c;ZGF0YQ==\u{0007}List items [31m",
+                    "responses": { "200": { "description": "\u{009b}32mOK\u{009b}0m" } }
+                }
+            },
+            "/broken/\u{001b}[31mref\u{001b}[0m": {
+                "$ref": "#/components/pathItems/Missing"
+            }
+        },
+        "components": {
+            "schemas": {
+                "\u{009d}0;spoof\u{009c}Item": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    for opts in [
+        ExtractOptions::default(),
+        ExtractOptions {
+            format: OutputFormat::Text,
+            ..Default::default()
+        },
+        ExtractOptions {
+            outline: true,
+            ..Default::default()
+        },
+        ExtractOptions {
+            sections: vec!["GET /items".into()],
+            ..Default::default()
+        },
+        ExtractOptions {
+            focus: Some("listItems".into()),
+            ..Default::default()
+        },
+    ] {
+        let doc =
+            extract_document_bytes(spec.as_bytes(), &api_url, Some("application/json"), &opts)
+                .unwrap();
+        for forbidden in [
+            "\x1b",
+            "\x07",
+            "\u{009B}",
+            "\u{009D}",
+            "\u{009C}",
+            "52;c;ZGF0YQ==",
+            "spoof",
+            "[31mControl",
+            "[31mref",
+            "32mOK",
+        ] {
+            assert!(
+                !doc.content.contains(forbidden),
+                "openapi content leaked {forbidden:?} for {opts:?}: {:?}",
+                doc.content
+            );
+            if let Some(warning) = doc.warning.as_deref() {
+                assert!(
+                    !warning.contains(forbidden),
+                    "openapi warning leaked {forbidden:?} for {opts:?}: {warning:?}"
+                );
+            }
+        }
+        assert!(
+            doc.content.contains("[31m"),
+            "literal [31m lost for {opts:?}: {:?}",
+            doc.content
+        );
+    }
+}
+
+#[test]
+fn wave1_charset_utf16_meta_and_xml_decl_counterexamples() {
+    // 8-bit HTML omitting charset= from Content-Type with misleading UTF-16* meta declarations
+    // and a non-UTF-8 byte in a comment must decode cleanly as UTF-8 (never UTF-16 gibberish).
+    for meta in [
+        r#"<meta charset="utf-16">"#,
+        r#"<meta charset="utf-16le">"#,
+        r#"<meta charset="utf-16be">"#,
+        r#"<meta http-equiv="Content-Type" content="text/html; charset=utf-16">"#,
+    ] {
+        let mut bytes =
+            format!("<!DOCTYPE html><html><head>{meta}<title>Café Notes</title></head><body><!-- ")
+                .into_bytes();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(
+            " --><main><h1>Café Notes</h1><p>Readable UTF-8 — résumé intact.</p></main></body></html>"
+                .as_bytes(),
+        );
+        let url = Url::parse("https://legacy.example.com/utf16").unwrap();
+        let doc =
+            extract_document_bytes(&bytes, &url, Some("text/html"), &ExtractOptions::default())
+                .unwrap();
+        assert_eq!(doc.title.as_deref(), Some("Café Notes"), "meta={meta}");
+        assert!(
+            doc.content.contains("Readable UTF-8 — résumé intact.")
+                && !doc.content.contains('\u{FFFD}'),
+            "meta={meta}: {:?}",
+            doc.content
+        );
+    }
+
+    // Single-quoted and double-quoted <?xml encoding="..."?> sniffing across XML / absent MIME types.
+    for (decl, ct) in [
+        (
+            r#"<?xml version="1.0" encoding='windows-1252'?>"#,
+            Some("application/xml"),
+        ),
+        (
+            r#"<?xml version="1.0" encoding="iso-8859-1"?>"#,
+            Some("text/xml"),
+        ),
+        (r#"<?xml version="1.0" encoding="windows-1252"?>"#, None),
+    ] {
+        let mut bytes = decl.as_bytes().to_vec();
+        bytes.extend_from_slice(b"<doc>Caf\xe9 \x93ok\x94 \x8012</doc>");
+        let decoded = decode_text_bytes(&bytes, ct);
+        assert!(
+            decoded.contains("Café “ok” €12") && !decoded.contains('\u{FFFD}'),
+            "decl={decl} ct={ct:?}: {decoded:?}"
+        );
+    }
+
+    // ASCII-sniffed <?xml encoding="utf-16"?> on 8-bit XML maps to UTF-8, while explicit UTF-16 header/BOM still works.
+    let xml_utf16_lie =
+        b"<?xml version=\"1.0\" encoding=\"utf-16\"?><!-- \xe9 --><doc>Caf\xc3\xa9</doc>";
+    let decoded_lie = decode_text_bytes(xml_utf16_lie, Some("application/xml"));
+    assert!(decoded_lie.contains("<doc>Café</doc>"), "{decoded_lie:?}");
+    let real_utf16_le = b"<\x00p\x00>\x00O\x00K\x00<\x00/\x00p\x00>\x00";
+    assert_eq!(
+        decode_text_bytes(real_utf16_le, Some("text/html; charset=utf-16le")),
+        "<p>OK</p>"
+    );
+}
+
+#[test]
+fn wave1_whole_doc_focus_literal_distinguishes_absent_vs_elsewhere_vs_truncated() {
+    use pleb::extract::FocusOutcome;
+
+    let filler =
+        "Operational architecture note covering connection pooling and graceful shutdown windows. "
+            .repeat(14);
+    let html = format!(
+        "<!doctype html><html><head><title>Pool Guide</title></head><body><main>\
+         <h1>Pool Guide</h1>\
+         <h2>Overview</h2>\
+         <p>Connection pooling coordinates alpha_lease_token worker leases with <a href=\"https://docs.example.com/hidden_href_token\">the docs</a>. {filler}</p>\
+         <h2>Recovery</h2>\
+         <p>Call drain_idle_sockets after rotating backend certificates. {filler}</p>\
+         </main></body></html>"
+    );
+    let url = Url::parse("https://docs.example.com/pool").unwrap();
+
+    // 1. Literal absent from entire extracted document (and literal hidden only inside link href).
+    for missing_literal in ["nonexistent_symbol_xyz", "hidden_href_token"] {
+        let doc = extract_document(
+            &html,
+            &url,
+            Some("text/html"),
+            &ExtractOptions {
+                focus: Some(format!("pooling {missing_literal}")),
+                max_bytes: Some(260),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.focus_outcome, Some(FocusOutcome::MissingLiteral));
+        let warn = doc.warning.as_deref().unwrap_or("");
+        assert!(
+            warn.contains("absent from entire extracted document")
+                && warn.contains(missing_literal)
+                && !warn.contains("present elsewhere"),
+            "literal={missing_literal}: {warn:?}"
+        );
+    }
+
+    // 2. Two literals in different sections separated by filler cannot both fit in a 100-byte excerpt,
+    //    so whichever section focus ranks first, the other literal is present elsewhere in the doc.
+    let elsewhere = extract_document(
+        &html,
+        &url,
+        Some("text/html"),
+        &ExtractOptions {
+            focus: Some("alpha_lease_token drain_idle_sockets".into()),
+            max_bytes: Some(100),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(elsewhere.focus_outcome, Some(FocusOutcome::MissingLiteral));
+    let warn = elsewhere.warning.as_deref().unwrap_or("");
+    assert!(
+        warn.contains("missing from excerpt")
+            && warn.contains("present elsewhere in extracted document")
+            && (warn.contains("alpha_lease_token") || warn.contains("drain_idle_sockets")),
+        "{warn:?}"
+    );
+
+    // 3. Pre-truncated feed (max_entries=1 hides entry 2) must NOT falsely claim whole-document absence.
+    let feed_url = Url::parse("https://news.example.com/rss.xml").unwrap();
+    let rss = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<rss version=\"2.0\"><channel><title>News</title>",
+        "<item><title>First</title><link>https://news.example.com/1</link><description>Pooling overview note.</description></item>",
+        "<item><title>Second</title><link>https://news.example.com/2</link><description>Contains drain_idle_sockets detail.</description></item>",
+        "</channel></rss>",
+    );
+    let truncated_feed = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            focus: Some("Pooling drain_idle_sockets".into()),
+            max_entries: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        truncated_feed.focus_outcome,
+        Some(FocusOutcome::MissingLiteral)
+    );
+    let feed_warn = truncated_feed.warning.as_deref().unwrap_or("");
+    assert!(
+        feed_warn.contains("focus literal missing from excerpt")
+            && !feed_warn.contains("absent from entire extracted document"),
+        "{feed_warn:?}"
+    );
+}
