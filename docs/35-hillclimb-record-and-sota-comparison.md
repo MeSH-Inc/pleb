@@ -506,6 +506,25 @@ Dev gate against `main` at the barrier (`b1-sub-dev-3889ea5`, 1,497 pages; calib
 
 As the diagnostic predicted, the benchmark number moves by 0.056 and the fidelity number by 0.008: most of the gain is pages leaving the average. Two near-zero pages fell on `formula_edit` (`dd4bd97e` 0.059 → 0.023, `c2348f33` 0.081 → 0.000); both are in the real-loss class and were not opened further. Holdout and the open 545 subset were not scored.
 
+### A18. H1 remainder, step 2: TeX from formula-renderer image alt text (2026-12-14)
+
+Pattern: a page that shows formulas as server-rendered images keeps the TeX source in the image's `alt` (WordPress `<img class="latex" src="…/latex.php?latex=…">`, CodeCogs `latex.codecogs.com`). With `--no-images` the formula was dropped; with images kept it was written as escaped image alt text, never as math. Fix (`tex_image_alt` in `src/extract/html_markdown.rs`): an `<img>` whose class list has the token `latex`, or whose `src` is one of those renderer endpoints, has its non-empty `alt` emitted as `$…$` in both image modes. An `alt` that already holds a `$` stays an image (an edge the verifier found before landing). Fixtures `frontier_tex_renderer_image_alt.html` (images on and off) and the inverse guard `frontier_tex_named_images_stay_images.html` (a `latex-logo` class, a figure whose alt mentions `x^2`, a dollar-bearing alt on a CodeCogs `src`), both `ratchet`. No existing ratchet expectation changed. Net 13 logical lines.
+
+Dev gate against `9e83577` (A17), 1,497 pages, scored on the binary that landed (`pleb-h1c2`); calibration baselines unchanged:
+
+| Metric | Before | After |
+| :--- | ---: | ---: |
+| Published row F1 | 0.6770 | 0.6769, Δ −0.0001 [−0.0002, +0.0000]; 0 pages gain > 0.10, 1 loses |
+| Climb row F1 | 0.7244 | 0.7243, Δ −0.0001 [−0.0002, +0.0000]; 0 / 1 |
+| Default-scope row F1 | 0.6380 | 0.6380 |
+| Climb row Δrecall / tail guard | | −0.0000 / 137 → 137 |
+| `formula_edit`, benchmark (103-page dev subset) | 0.3159 | 0.3245 |
+| `formula_edit`, 26 pages whose reference has a formula | 0.6682 | 0.6865 |
+| `text_edit` / `code_edit` / `table_edit` / `table_TEDS` | 0.7591 / 0.6324 / 0.2569 / 0.4937 | 0.7601 / 0.6324 / 0.2569 / 0.4937 |
+
+Exactly one dev page moved on any `pleb` row: `96601067` (blogphysica.wordpress.com), the page the fix targets. Published F1 0.8532 → 0.7528 (precision 0.846 → 0.673, recall 0.861 → 0.854); on the dev subset its `formula_edit` rose 0.054 → 0.530 and its `text_edit` 0.801 → 0.903. Opened by the author and diffed independently by the verifier: nothing was removed, and every changed line is the same sentence with its formulas restored (output 8,990 → 10,195 characters). The full-set ROUGE reference was built by `html2text`, which drops formula images, so restored math scores as lost precision there; the 545-subset reference has the formulas. Condition 6 therefore failed on its ratio alone (1 loser, 0 gainers), and the owner granted a one-time waiver for this commit, recorded in `docs/36` §5 "Waivers" (`e0fb8b0`). Holdout and the open 545 subset were not scored.
+
+
 
 ## Part B — The Field on 2026-12-13
 
