@@ -524,6 +524,22 @@ Dev gate against `9e83577` (A17), 1,497 pages, scored on the binary that landed 
 
 Exactly one dev page moved on any `pleb` row: `96601067` (blogphysica.wordpress.com), the page the fix targets. Published F1 0.8532 → 0.7528 (precision 0.846 → 0.673, recall 0.861 → 0.854); on the dev subset its `formula_edit` rose 0.054 → 0.530 and its `text_edit` 0.801 → 0.903. Opened by the author and diffed independently by the verifier: nothing was removed, and every changed line is the same sentence with its formulas restored (output 8,990 → 10,195 characters). The full-set ROUGE reference was built by `html2text`, which drops formula images, so restored math scores as lost precision there; the 545-subset reference has the formulas. Condition 6 therefore failed on its ratio alone (1 loser, 0 gainers), and the owner granted a one-time waiver for this commit, recorded in `docs/36` §5 "Waivers" (`e0fb8b0`). Holdout and the open 545 subset were not scored.
 
+### A19. H6 table fidelity: classified and shelved (2026-12-14)
+
+No code landed. Before writing any, the dev-subset table residue was classified page by page at `5c34446` with the benchmark's own table splitter (scratch scripts and per-page results in `/Volumes/rabbitx10/build/wmb/h6`, outside the repo). `table_edit` and `table_TEDS` average only over pages where the reference or the output yields a table: 22 of the 103 dev-subset pages, at 0.2569 and 0.4937.
+
+| Cause | Pages | Area |
+| :--- | ---: | :--- |
+| `pleb` writes a layout table as a Markdown table (empty header row, one cell holding headings, lists or a code fence) where the reference has no table; each scores 0 | 8 | H3, layout versus data tables |
+| A reference table is missing from the output: an article-dates block and a reference list fall outside the selected root, and one whole-page layout table is flattened, correctly, where the reference keeps it | 3 | root selection in `src/extract/dom.rs`; reference convention |
+| Partial matches. The reference writes simple tables as Markdown and tables with merged cells, nesting or block content as raw HTML, and `table_edit` compares that HTML character by character with `pleb`'s pipe tables | 11 | metric convention |
+
+If the 8 layout tables stopped being emitted as tables, dev `table_edit` would be about 0.40 by arithmetic alone (5.65 / 14), nearly all of it pages leaving the average. That belongs to H3.
+
+The one writer defect found: a cell that spans several rows is carried into the covered rows as an empty cell, so a row label such as "GAS" over an `R²` row and a `p`-value row is lost from the second row. No fixture covers row spans; the empty carry dates from the renderer rewrite (`9f57371`). Filling the label down, as `pandas.read_html` does, is a one-line change. A scratch build scored dev `table_edit` 0.2569 → 0.2545 (`0f5d90f8` 0.695 → 0.648, `70dc9279` 0.780 → 0.773), because the reference keeps the merged cell and the scorer drops empty cells. A structure commit must raise its target metric, so it cannot land as a climb. Writing HTML for merged-cell tables would match the reference's convention but is a dialect change, which `docs/36` §2 rules out without agent-task evidence.
+
+Owner decision, 2026-12-14: H6 is shelved. The row-span fill-down stays undone; it is a readability fix that would need its own justification outside this benchmark.
+
 
 
 ## Part B — The Field on 2026-12-13

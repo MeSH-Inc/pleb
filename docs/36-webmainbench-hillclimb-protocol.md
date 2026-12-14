@@ -136,7 +136,7 @@ Sizes come from the first measurement at `a0a1672` (`docs/35` §A13), on the ful
 | H3 | **Layout tables and table-adjacent chrome** | Table-tagged pages (47% of the set) score 0.571 against 0.726 without | table classification, data versus layout | Table slice +0.03 on dev |
 | H4 | **Misses** | 252 pages (3.2%) below 0.2 on both precision and recall; 7 empty outputs | root selection fallbacks | Halve the dev miss count |
 | H5 | **Comment and thread boundaries** | Conversational pages: precision 0.544 at recall 0.783; already the best heuristic row | thread structure | Conversational slice +0.02 without recall loss |
-| H6 | **Table fidelity** | `table_edit` 0.338, `table_TEDS` 0.518; model leader 0.678 / 0.739 | table writer | `table_edit` ≥ 0.40 |
+| H6 | **Table fidelity** | `table_edit` 0.338, `table_TEDS` 0.518; model leader 0.678 / 0.739 | table writer | `table_edit` ≥ 0.40 Shelved 2026-12-14: the gap is mostly H3 and the metric's HTML convention (`docs/35` §A19) |
 
 H1 goes first because it is narrow, mechanical and nearly free of selection risk, which makes it the right dry run for the gate itself. H2 is the largest and is the same work as `docs/35` §B4 item 1. Its first step is already known: the A12 change was tuned on Scrapinghub alone, where recall did not move, and the re-score here found the recall it costs on other page shapes. Further article-root changes should pass this gate before landing so that one benchmark's blind spot is not paid for on the other.
 
@@ -175,7 +175,7 @@ Assignments after barrier 1 (owner-approved 2026-12-14). Sessions are named by t
 | Order | Hill | Session | Files |
 | :-- | :--- | :--- | :--- |
 | 1 | H2 remainder: wrong dominant container, link-heavy bodies, landmark-free root fallback | "Hills climbed record and SOTA comparison" | `src/extract/dom.rs` root selection |
-| 1 | H1 remainder, starting with a per-page classification of the dev `formula_edit` residue before any code; then H6 | "Pleb vs Trafilatura comparison" | `src/extract/html_markdown.rs` |
+| 1 | H1 remainder, starting with a per-page classification of the dev `formula_edit` residue before any code; then H6. H1 steps 1 and 2 landed (`docs/35` §A17, §A18); MathML sized and deferred behind condition 6; H6 shelved (§A19) | "Pleb vs Trafilatura comparison" | `src/extract/html_markdown.rs` |
 | 2 | H3: data versus layout tables | "Permissive license rivals analysis" | `src/extract/dom.rs` prune pass, probably `src/extract/html_markdown.rs`; starts when both owners above have landed or shelved |
 
 Barrier 1 verifier: the "Goodharting risks in Pleb benchmarks" session, which authored no `src/` change in the wave.
