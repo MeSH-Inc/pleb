@@ -241,25 +241,10 @@ impl ExtractOptions {
 
     /// Checks `--find` / `find` rules against output format and projection flags.
     pub fn validate_find(&self) -> std::result::Result<(), &'static str> {
-        if self.find.is_none() {
-            return Ok(());
-        }
-        if !matches!(self.format, OutputFormat::Markdown | OutputFormat::Text) {
-            return Err("--find requires --format markdown or --format text");
-        }
-        if self.focus.is_some() {
-            return Err("--find cannot be combined with --focus");
-        }
-        if !self.sections.is_empty() {
-            return Err("--find cannot be combined with --section");
-        }
-        if self.outline {
-            return Err("--find cannot be combined with --outline");
-        }
-        if self.offset > 0 {
-            return Err("--find cannot be combined with --offset");
-        }
-        Ok(())
+        self.find.as_ref().map_or(Ok(()), |_| {
+            self.validate_projection()
+                .map_err(|_| "invalid projection combination with --find")
+        })
     }
 
     pub fn has_projection_or_slice(&self) -> bool {
@@ -426,9 +411,23 @@ pub fn format_find_cue(find: &FindResult) -> String {
     }
 }
 
+/// Inputs retained when `--focus` emits a whole-document absence claim, allowing
+/// `finalize_focus_provenance` to regenerate the warning cleanly if upstream
+/// acquisition turns out to be incomplete.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct WholeDocFocusSnapshot {
+    prior_warning: Option<String>,
+    missing_from_excerpt: Vec<String>,
+    scope: ExtractionScope,
+    authenticated: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDocument {
     pub focus_outcome: Option<FocusOutcome>,
+    #[doc(hidden)]
+    pub whole_doc_focus_absent: Option<WholeDocFocusSnapshot>,
     pub find_result: Option<FindResult>,
     /// Trimmed `--find` query retained for deterministic absence-message regeneration
     /// when acquisition provenance updates `certified_absent` after extraction.
@@ -478,8 +477,9 @@ impl ExtractedDocument {
     pub fn finalize_find_provenance(&mut self, digest: String, source_complete: bool) {
         let effective_complete = source_complete && !self.source_incomplete;
         if let Some(ref mut find_result) = self.find_result {
+            let prev_certified = find_result.certified_absent;
             find_result.finalize_provenance(digest, effective_complete);
-            if find_result.total_matches == 0 {
+            if find_result.total_matches == 0 && find_result.certified_absent != prev_certified {
                 if let Some(query) = self.find_query.as_deref() {
                     let msg = focus::format_find_absence_message(
                         query,
@@ -487,7 +487,7 @@ impl ExtractedDocument {
                         find_result.certified_absent,
                     );
                     self.content = if self.truncated && self.content.len() < msg.len() {
-                        let cut = floor_char_boundary(&msg, self.content.len());
+                        let cut = msg.floor_char_boundary(self.content.len());
                         msg[..cut].to_string()
                     } else {
                         msg
@@ -503,18 +503,17 @@ impl ExtractedDocument {
         if source_complete && !self.source_incomplete {
             return;
         }
-        if let Some(ref mut warning) = self.warning {
-            if warning.contains("absent from entire extracted document") {
-                *warning = warning
-                    .replace(
-                        "absent from entire extracted document",
-                        "absent from excerpt (acquisition incomplete)",
-                    )
-                    .replace(
-                        " (checked full extracted text; pass --scope full only if it may appear in pruned chrome or hidden markup)",
-                        "",
-                    );
-            }
+        if let Some(snapshot) = self.whole_doc_focus_absent.take() {
+            let warning = focus::format_missing_literal_warning(
+                &snapshot.missing_from_excerpt,
+                &focus::WholeDocLiteralCheck::Unknown,
+                snapshot.scope,
+                snapshot.authenticated,
+            );
+            self.warning = Some(match snapshot.prior_warning {
+                Some(prev) => format!("{prev}; {warning}"),
+                None => warning,
+            });
         }
     }
 
@@ -656,40 +655,35 @@ pub(crate) fn extract_document_bytes_draft(
         extract_document_core(decoded, None, page_url, page_url, content_type, options)
     };
     let mime = extract_mime(content_type);
-    let is_json_feed_candidate = mime.as_deref() == Some("application/json")
-        && body
-            .windows(b"jsonfeed.org/version/1".len())
-            .any(|w| w == b"jsonfeed.org/version/1");
-    if !is_json_feed_candidate {
-        if let Some(data_format) = effective_data_format(mime.as_deref(), page_url, body) {
-            let byte_truncated = body.len() > data::MAX_DATA_EXTRACT_BYTES;
-            let bounded = if byte_truncated {
-                &body[..data::MAX_DATA_EXTRACT_BYTES]
-            } else {
-                body
-            };
-            let (decoded, lossy_decode) = decode_text_bytes_with_status(bounded, content_type);
-            let mut draft = extract(&decoded)?;
-            if lossy_decode {
-                draft.document.source_incomplete = true;
-            }
-            if byte_truncated {
-                let doc = &mut draft.document;
-                doc.truncated = true;
-                let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
-                doc.warning = Some(match doc.warning.take() {
-                    Some(prev) if prev.contains(&size_warning) => prev,
-                    Some(prev) => format!("{size_warning}; {prev}"),
-                    None => size_warning,
-                });
-            }
-            return Ok(draft);
-        }
-    }
-    let (decoded, lossy_decode) = decode_text_bytes_with_status(body, content_type);
+    let oversized_data = (body.len() > data::MAX_DATA_EXTRACT_BYTES)
+        .then(|| effective_data_format(mime.as_deref(), page_url, body))
+        .flatten()
+        .filter(|&fmt| {
+            !(fmt == data::DataFormat::Json
+                && mime.as_deref() == Some("application/json")
+                && body
+                    .windows(b"jsonfeed.org/version/1".len())
+                    .any(|w| w == b"jsonfeed.org/version/1"))
+        });
+    let slice = if oversized_data.is_some() {
+        &body[..data::MAX_DATA_EXTRACT_BYTES]
+    } else {
+        body
+    };
+    let (decoded, lossy_decode) = decode_text_bytes_with_status(slice, content_type);
     let mut draft = extract(&decoded)?;
     if lossy_decode {
         draft.document.source_incomplete = true;
+    }
+    if let Some(data_format) = oversized_data {
+        let doc = &mut draft.document;
+        doc.truncated = true;
+        let size_warning = data::DataWarningKind::InputTooLarge.message(data_format);
+        doc.warning = Some(match doc.warning.take() {
+            Some(prev) if prev.contains(&size_warning) => prev,
+            Some(prev) => format!("{size_warning}; {prev}"),
+            None => size_warning,
+        });
     }
     Ok(draft)
 }
@@ -784,12 +778,25 @@ fn find_esc_sequence_end(bytes: &[u8], esc_idx: usize) -> usize {
     }
 }
 
+/// Policy for bare (non-escape-sequence) control characters outside `\t`, `\n`, `\r`, and NEL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BareControlMode {
+    /// Drop bare C0, DEL, and C1 control characters.
+    Drop,
+    /// Replace every bare C0, DEL, lone ESC, or C1 control character with `' '`.
+    Space,
+    /// Replace whitespace/separator C0 controls (`\x0b`, `\x0c`, `\x1c..=\x1f`) with `' '`
+    /// while dropping NUL, BEL, ESC, DEL, and other C0/C1 controls (data-cell semantics).
+    #[cfg_attr(not(test), allow(dead_code))]
+    WsSpace,
+}
+
 fn strip_escapes_and_controls_impl(
     input: &str,
     strip_concealed: bool,
     single_line: bool,
     normalize_cr: bool,
-    bare_control_to_space: bool,
+    bare_control: BareControlMode,
 ) -> std::borrow::Cow<'_, str> {
     let needs_work = input.chars().any(|c| {
         is_disallowed_terminal_control(c)
@@ -808,7 +815,7 @@ fn strip_escapes_and_controls_impl(
         let b = bytes[i];
         if b == 0x1B {
             let end = find_esc_sequence_end(bytes, i);
-            if bare_control_to_space && end == i + 1 {
+            if bare_control == BareControlMode::Space && end == i + 1 {
                 out.push(' ');
             }
             i = end;
@@ -840,7 +847,11 @@ fn strip_escapes_and_controls_impl(
             }
             if b >= 0x20 && b != 0x7F {
                 out.push(b as char);
-            } else if bare_control_to_space {
+            } else if match bare_control {
+                BareControlMode::Drop => false,
+                BareControlMode::Space => true,
+                BareControlMode::WsSpace => matches!(b, 0x0B | 0x0C | 0x1C..=0x1F),
+            } {
                 out.push(' ');
             }
             i += 1;
@@ -857,38 +868,23 @@ fn strip_escapes_and_controls_impl(
                 }
                 i += ch_len;
             }
-            0x9B => {
-                if let Some(end) = find_csi_end(bytes, i + ch_len) {
+            0x9B | 0x9D | 0x90 | 0x98 | 0x9E | 0x9F => {
+                let seq_end = match code {
+                    0x9B => find_csi_end(bytes, i + ch_len),
+                    0x9D => find_string_sequence_end(bytes, i + ch_len, true),
+                    _ => find_string_sequence_end(bytes, i + ch_len, false),
+                };
+                if let Some(end) = seq_end {
                     i = end;
                 } else {
-                    if bare_control_to_space {
-                        out.push(' ');
-                    }
-                    i += ch_len;
-                }
-            }
-            0x9D => {
-                if let Some(end) = find_string_sequence_end(bytes, i + ch_len, true) {
-                    i = end;
-                } else {
-                    if bare_control_to_space {
-                        out.push(' ');
-                    }
-                    i += ch_len;
-                }
-            }
-            0x90 | 0x98 | 0x9E | 0x9F => {
-                if let Some(end) = find_string_sequence_end(bytes, i + ch_len, false) {
-                    i = end;
-                } else {
-                    if bare_control_to_space {
+                    if bare_control == BareControlMode::Space {
                         out.push(' ');
                     }
                     i += ch_len;
                 }
             }
             0x80..=0x9F => {
-                if bare_control_to_space {
+                if bare_control == BareControlMode::Space {
                     out.push(' ');
                 }
                 i += ch_len;
@@ -909,32 +905,26 @@ fn strip_escapes_and_controls_impl(
 /// control characters in place, mapping NEL (`U+0085`) to `\n`.
 pub fn strip_terminal_escapes_and_controls(s: &mut String) {
     if let std::borrow::Cow::Owned(cleaned) =
-        strip_escapes_and_controls_impl(s, false, false, false, false)
+        strip_escapes_and_controls_impl(s, false, false, false, BareControlMode::Drop)
     {
         *s = cleaned;
     }
 }
 
 pub(super) fn strip_terminal_escapes_and_controls_cow(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, false, false, false)
-}
-
-pub(super) fn strip_terminal_escapes_and_controls_to_space_cow(
-    s: &str,
-) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, false, false, true)
+    strip_escapes_and_controls_impl(s, false, false, false, BareControlMode::Drop)
 }
 
 /// Neutralize terminal escape sequences, C0/DEL/C1 controls, and lone `\r`
 /// overwrites for multi-line terminal output while leaving plain text untouched.
 pub fn sanitize_terminal_text(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, false, true, false)
+    strip_escapes_and_controls_impl(s, false, false, true, BareControlMode::Drop)
 }
 
 /// Neutralize terminal escape sequences and all control characters (including
 /// `\r`, `\n`, `\t`) for single-line stderr cues and diagnostic lines.
 pub fn sanitize_terminal_line(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, false, true, false, false)
+    strip_escapes_and_controls_impl(s, false, true, false, BareControlMode::Drop)
 }
 
 /// Clean and article extraction drop concealed Unicode (tag characters and bidi
@@ -947,31 +937,59 @@ fn strips_concealed_unicode(options: &ExtractOptions) -> bool {
 
 fn strip_concealed_unicode(s: &mut String) {
     if let std::borrow::Cow::Owned(cleaned) =
-        strip_escapes_and_controls_impl(s, true, false, false, false)
+        strip_escapes_and_controls_impl(s, true, false, false, BareControlMode::Drop)
     {
         *s = cleaned;
     }
 }
 
 pub(super) fn strip_concealed_unicode_cow(s: &str) -> std::borrow::Cow<'_, str> {
-    strip_escapes_and_controls_impl(s, true, false, false, false)
+    strip_escapes_and_controls_impl(s, true, false, false, BareControlMode::Drop)
+}
+
+fn is_clean_single_line(s: &str) -> bool {
+    !s.starts_with(char::is_whitespace)
+        && !s.ends_with(char::is_whitespace)
+        && !s.contains("  ")
+        && !s
+            .chars()
+            .any(|c| (c.is_whitespace() && c != ' ') || c.is_control())
+}
+
+fn sanitize_single_line_text_inner(
+    raw: &str,
+    strip_concealed: bool,
+    mode: BareControlMode,
+) -> std::borrow::Cow<'_, str> {
+    let stripped = strip_escapes_and_controls_impl(raw, strip_concealed, false, false, mode);
+    if is_clean_single_line(&stripped) {
+        return stripped;
+    }
+    std::borrow::Cow::Owned(stripped.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Strip terminal escape sequences and normalize bare controls per `mode`, then
+/// collapse whitespace to single spaces for single-line metadata/cell text.
+pub(crate) fn sanitize_single_line_text(
+    raw: &str,
+    mode: BareControlMode,
+) -> std::borrow::Cow<'_, str> {
+    sanitize_single_line_text_inner(raw, false, mode)
 }
 
 fn sanitize_title_field(title: &mut Option<String>) {
     let Some(raw) = title.as_deref() else {
         return;
     };
-    let cleaned = strip_escapes_and_controls_impl(raw, true, false, false, true);
-    let needs_collapse =
-        matches!(cleaned, std::borrow::Cow::Owned(_)) || raw.chars().any(char::is_control);
-    if !needs_collapse {
-        return;
-    }
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        *title = None;
-    } else {
-        *title = Some(collapsed);
+    match sanitize_single_line_text_inner(raw, true, BareControlMode::Space) {
+        std::borrow::Cow::Borrowed(s) => {
+            if s.is_empty() {
+                *title = None;
+            }
+        }
+        std::borrow::Cow::Owned(cleaned) => {
+            *title = (!cleaned.is_empty()).then_some(cleaned);
+        }
     }
 }
 
@@ -1084,8 +1102,8 @@ pub(crate) fn extract_document_core(
     let draft = if native_markdown::is_markdown_mime(mime.as_deref()) {
         native_markdown::extract_native_markdown_with_bases(body, link_base_url, page_url, &inner)?
             .into()
-    } else if feed::is_feed_document(mime.as_deref(), body) {
-        feed::extract_feed(body, page_url, mime.as_deref(), options)?.into()
+    } else if let Some(doc) = feed::try_extract_feed(body, page_url, mime.as_deref(), options)? {
+        doc.into()
     } else if let Some(data_format) =
         effective_data_format(mime.as_deref(), page_url, body.as_bytes())
     {
@@ -1507,25 +1525,24 @@ fn finalize_document(
         doc.feed_ends = None;
         doc.slice_origin = SliceOrigin::default();
         doc.pre_slice_sections = None;
-        doc.find_query = Some(query.trim().to_string());
+        doc.find_query = (outcome.result.total_matches == 0).then(|| query.trim().to_string());
         doc.find_result = Some(outcome.result);
         return;
     }
-    let whole_doc_check =
-        focus::check_whole_document_literals(&doc.content, options, !source_truncated);
     doc.pre_slice_sections = if options.shows_sections_cue() {
         PreSliceSections::scan(&doc.content, doc.content.len())
     } else {
         None
     };
     if doc.feed_ends.is_some() {
-        feed::project(doc, options, redact_authenticated_misses);
+        let pre_projection = feed::project(doc, options, redact_authenticated_misses);
         if doc.feed_ends.is_some() {
             focus::annotate_with_whole_doc(
                 doc,
                 options,
                 redact_authenticated_misses,
-                &whole_doc_check,
+                pre_projection.as_deref(),
+                !source_truncated,
             );
             return;
         }
@@ -1662,15 +1679,24 @@ fn finalize_document(
             .has_projection_or_slice()
             .then(|| project(&doc.content)),
     };
-    if let Some(projection) = projection {
+    let pre_projection = if let Some(projection) = projection {
         if options.condense_focus_misses && projection.content == "[No focus matches]" {
             doc.truncated = false;
         }
-        apply_document_projection(doc, projection);
-    } else if !is_outline {
-        doc.slice_origin.source_bytes = doc.content.len();
-    }
-    focus::annotate_with_whole_doc(doc, options, redact_authenticated_misses, &whole_doc_check);
+        Some(apply_document_projection(doc, projection))
+    } else {
+        if !is_outline {
+            doc.slice_origin.source_bytes = doc.content.len();
+        }
+        None
+    };
+    focus::annotate_with_whole_doc(
+        doc,
+        options,
+        redact_authenticated_misses,
+        pre_projection.as_deref(),
+        !source_truncated,
+    );
     if let (Some(matched), [selector]) = (single, options.sections.as_slice()) {
         let bytes = if matched {
             doc.slice_origin.source_bytes
@@ -1721,8 +1747,8 @@ fn sanitize_extracted_document(doc: &mut ExtractedDocument, options: &ExtractOpt
     }
 }
 
-fn apply_document_projection(doc: &mut ExtractedDocument, projection: ProjectionResult) {
-    doc.content = projection.content;
+fn apply_document_projection(doc: &mut ExtractedDocument, projection: ProjectionResult) -> String {
+    let previous = std::mem::replace(&mut doc.content, projection.content);
     doc.truncated |= projection.truncated;
     doc.next_offset = projection.next_offset;
     doc.slice_origin = projection.slice_origin;
@@ -1732,6 +1758,7 @@ fn apply_document_projection(doc: &mut ExtractedDocument, projection: Projection
             None => warning,
         });
     }
+    previous
 }
 
 /// Detect binary payloads by MIME type or leading magic/NUL bytes (for missing/octet-stream MIMEs,
@@ -2102,7 +2129,10 @@ pub(crate) fn truncate_utf8_with_offset(text: &str, max_bytes: usize) -> (String
     (out, truncated, resume)
 }
 
-fn truncate_utf8_with_source(text: &str, max_bytes: usize) -> (String, bool, usize, usize) {
+pub(super) fn truncate_utf8_with_source(
+    text: &str,
+    max_bytes: usize,
+) -> (String, bool, usize, usize) {
     if text.len() <= max_bytes {
         return (text.to_string(), false, text.len(), text.len());
     }
@@ -2140,19 +2170,11 @@ pub(crate) fn choose_boundary_cut(text: &str, limit: usize) -> usize {
 }
 
 pub(crate) fn ceil_char_boundary(text: &str, offset: usize) -> usize {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset += 1;
-    }
-    offset
+    text.ceil_char_boundary(offset)
 }
 
 pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
+    s.floor_char_boundary(max_bytes)
 }
 
 fn heading_matches_title(heading: &str, title: &str) -> bool {
@@ -2693,6 +2715,26 @@ fn terminal_escape_and_control_sanitization_covers_csi_osc_c1_unterminated_and_n
     let plain_line = sanitize_terminal_line("single line [31m");
     assert!(matches!(plain_line, std::borrow::Cow::Borrowed(_)));
     assert_eq!(plain_line, "single line [31m");
+
+    // 4. sanitize_single_line_text covers Drop, Space, and WsSpace bare-control modes.
+    let clean_single = sanitize_single_line_text("Already clean", BareControlMode::WsSpace);
+    assert!(matches!(clean_single, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(clean_single, "Already clean");
+    assert_eq!(
+        sanitize_single_line_text(
+            "a\x00b\x07c\x0bd\x0ce\x1cf\x1b]0;hide\x0bme\x07g",
+            BareControlMode::WsSpace
+        ),
+        "abc d e fg"
+    );
+    assert_eq!(
+        sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Drop),
+        "abb"
+    );
+    assert_eq!(
+        sanitize_single_line_text("a\x00b\x0cb", BareControlMode::Space),
+        "a b b"
+    );
 }
 
 #[test]
@@ -3269,7 +3311,7 @@ fn completeness_honesty_for_lossy_charset_and_focus_provenance() {
     complete_focus.finalize_focus_provenance(false);
     let downgraded = complete_focus.warning.as_deref().unwrap();
     assert!(
-        downgraded.contains("absent from excerpt (acquisition incomplete)")
+        downgraded.contains("focus literal missing from excerpt")
             && !downgraded.contains("absent from entire extracted document")
             && !downgraded.contains("checked full extracted text"),
         "{downgraded:?}"

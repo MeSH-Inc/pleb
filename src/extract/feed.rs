@@ -19,47 +19,68 @@ pub fn is_feed_document(mime: Option<&str>, body: &str) -> bool {
             | "application/feed+json",
         ) => true,
         Some("application/xml" | "text/xml") => detect_xml_feed_root(body).is_some(),
-        Some("application/json") => looks_like_json_feed(body),
+        Some("application/json") => parse_json_feed(body, 0, true).is_some(),
         _ => false,
     }
 }
 
-/// Returns `true` only when `body` actually parses as a supported XML (RSS/Atom/RDF)
-/// or JSON Feed for the given `Content-Type` header (or when `content_type` is absent).
-pub fn is_parseable_feed(body: &str, content_type: Option<&str>) -> bool {
+/// Returns `true` only when `body` actually parses as a supported XML (RSS/Atom/RDF,
+/// with an explicitly closed root element) or JSON Feed for the given `Content-Type`
+/// header (or when `content_type` is absent).
+pub(crate) fn is_parseable_feed(body: &str, content_type: Option<&str>) -> bool {
     let mime = super::extract_mime(content_type);
     match mime.as_deref() {
-        Some("application/feed+json") => parse_json_feed(body, 1).is_some(),
-        Some("application/json") => {
-            looks_like_json_feed(body) && parse_json_feed(body, 1).is_some()
-        }
+        Some("application/feed+json") => parse_json_feed(body, 1, false).is_some(),
+        Some("application/json") => parse_json_feed(body, 1, true).is_some(),
         Some(
             "application/rss+xml"
             | "application/atom+xml"
             | "application/rdf+xml"
             | "application/xml"
             | "text/xml",
-        ) => parse_xml_feed(body, 1).is_some(),
-        None => {
-            parse_xml_feed(body, 1).is_some()
-                || (looks_like_json_feed(body) && parse_json_feed(body, 1).is_some())
-        }
+        ) => parse_xml_feed(body, 1, true).is_some(),
+        None => parse_xml_feed(body, 1, true).is_some() || parse_json_feed(body, 1, true).is_some(),
         _ => false,
     }
 }
 
-fn looks_like_json_feed(body: &str) -> bool {
-    body.contains("jsonfeed.org/version/1")
-        && serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| {
-                let obj = v.as_object()?;
-                let ver = obj.get("version")?.as_str()?;
-                let valid = ver.starts_with("https://jsonfeed.org/version/1")
-                    || ver.starts_with("http://jsonfeed.org/version/1");
-                Some(valid && obj.get("items").is_some_and(serde_json::Value::is_array))
-            })
-            .unwrap_or(false)
+/// Single-pass feed detection and extraction used by `extract_document_core` so
+/// `application/json` JSON Feeds are never parsed more than once.
+pub(super) fn try_extract_feed(
+    body: &str,
+    page_url: &Url,
+    mime: Option<&str>,
+    options: &ExtractOptions,
+) -> Result<Option<ExtractedDocument>> {
+    match mime {
+        Some(
+            "application/rss+xml"
+            | "application/atom+xml"
+            | "application/rdf+xml"
+            | "application/feed+json",
+        ) => Ok(Some(extract_feed(body, page_url, mime, options)?)),
+        Some("application/xml" | "text/xml") if detect_xml_feed_root(body).is_some() => {
+            Ok(Some(extract_feed(body, page_url, mime, options)?))
+        }
+        Some("application/json") => {
+            let passthrough =
+                options.scope == ExtractionScope::Full || options.format == OutputFormat::Html;
+            let limit = if passthrough {
+                0
+            } else {
+                options.max_entries.unwrap_or(MAX_FEED_ITEMS)
+            };
+            let Some(feed) = parse_json_feed(body, limit, true) else {
+                return Ok(None);
+            };
+            Ok(Some(if passthrough {
+                ExtractedDocument::plain(None, body.to_string(), false)
+            } else {
+                render_parsed_feed(feed, page_url, options)
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub fn extract_feed(
@@ -73,18 +94,25 @@ pub fn extract_feed(
     }
 
     let limit = options.max_entries.unwrap_or(MAX_FEED_ITEMS);
-    let parsed = if matches!(mime, Some("application/feed+json" | "application/json")) {
-        parse_json_feed(body, limit)
-    } else {
-        parse_xml_feed(body, limit)
+    let parsed = match mime {
+        Some("application/feed+json") => parse_json_feed(body, limit, false),
+        Some("application/json") => parse_json_feed(body, limit, true),
+        _ => parse_xml_feed(body, limit, false),
     };
 
-    let Some(feed) = parsed else {
-        return Ok(ExtractedDocument::plain(None, body.to_string(), false));
-    };
+    Ok(match parsed {
+        Some(feed) => render_parsed_feed(feed, page_url, options),
+        None => ExtractedDocument::plain(None, body.to_string(), false),
+    })
+}
 
+fn render_parsed_feed(
+    feed: ParsedFeed,
+    page_url: &Url,
+    options: &ExtractOptions,
+) -> ExtractedDocument {
     let inner = options.without_projection_or_slice();
-    let skip_excerpt = options.find.is_some();
+    let prefer_full_body = options.find.is_some();
     let budget = if options.focus.is_none()
         && options.find.is_none()
         && options.sections.is_empty()
@@ -96,10 +124,10 @@ pub fn extract_feed(
         usize::MAX
     };
     let total = feed.total_entries;
-    let (parts, any_excerpted) = match options.format {
+    let (parts, any_omitted) = match options.format {
         // Fragments are compacted separately so adjacent equal entry titles survive.
-        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner, skip_excerpt)?,
-        OutputFormat::Text => render_feed_text(&feed, page_url, &inner, skip_excerpt),
+        OutputFormat::Markdown => render_feed_markdown(&feed, page_url, &inner, prefer_full_body),
+        OutputFormat::Text => render_feed_text(&feed, page_url, &inner, prefer_full_body),
         OutputFormat::Html | OutputFormat::Axtree => unreachable!(),
     };
     let header = parts.len() - feed.items.len();
@@ -166,12 +194,12 @@ pub fn extract_feed(
     // warrants a warning, even if the user also supplied an entry cap.
     let warning = warning.filter(|_| clipped || options.max_entries.is_none());
     let mut doc = ExtractedDocument::plain(feed.title, rendered, truncated).with_warning(warning);
-    doc.source_incomplete |= any_excerpted;
+    doc.source_incomplete |= any_omitted;
     if !options.outline {
         doc.feed_ends = Some(ends);
         doc.next_offset = resume;
     }
-    Ok(doc)
+    doc
 }
 
 fn oversized_part(minimum: usize) -> String {
@@ -180,11 +208,16 @@ fn oversized_part(minimum: usize) -> String {
 
 // The header and each entry are atomic, including embedded headings and
 // paragraph breaks. Select parts before spending any of the output budget.
-pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, redact: bool) {
+// Returns the pre-projection content when projection replaced `doc.content`.
+pub(super) fn project(
+    doc: &mut ExtractedDocument,
+    options: &ExtractOptions,
+    redact: bool,
+) -> Option<String> {
     use super::focus;
     if options.sections.is_empty() && options.focus.is_none() && options.offset == 0 {
         doc.slice_origin.source_bytes = doc.content.len();
-        return;
+        return None;
     }
     let ends = doc.feed_ends.take().unwrap();
     let source = std::mem::take(&mut doc.content);
@@ -210,7 +243,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
         );
         if !matches.iter().any(|m| m.matched) {
             doc.content = source;
-            return;
+            return None;
         }
         masks.fill(0);
         for (h, mask) in headings.iter().zip(membership) {
@@ -250,12 +283,12 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
             doc.focus_outcome = Some(super::FocusOutcome::NoMatch);
             if options.condense_focus_misses {
                 doc.truncated = false;
-                super::apply_document_projection(doc, super::focus_stub(budget));
+                let _ = super::apply_document_projection(doc, super::focus_stub(budget));
                 doc.feed_ends = Some(vec![FeedBoundary {
                     end: doc.content.len(),
                     next_offset: None,
                 }]);
-                return;
+                return Some(source);
             }
             doc.warning = Some("focus query matched no entries, showing feed prefix".into());
         }
@@ -322,6 +355,7 @@ pub(super) fn project(doc: &mut ExtractedDocument, options: &ExtractOptions, red
     doc.truncated |= clipped;
     doc.slice_origin.source_bytes = doc.content.len();
     doc.feed_ends = Some(output_ends);
+    Some(source)
 }
 
 struct ParsedFeed {
@@ -335,7 +369,8 @@ struct FeedItem {
     title: String,
     link: Option<String>,
     published: Option<String>,
-    body: Option<FeedBody>,
+    summary: Option<FeedBody>,
+    content: Option<FeedBody>,
 }
 
 enum FeedBody {
@@ -406,19 +441,43 @@ fn excerpt(mut body: String, markdown: bool) -> (String, bool) {
     (body, true)
 }
 
+fn select_and_render_item_body(
+    item: &FeedItem,
+    prefer_full_body: bool,
+    mut render: impl FnMut(&FeedBody) -> String,
+) -> (String, bool) {
+    let (primary, secondary) = if prefer_full_body {
+        (item.content.as_ref(), item.summary.as_ref())
+    } else {
+        (item.summary.as_ref(), item.content.as_ref())
+    };
+    let primary_rendered = primary.map(&mut render).unwrap_or_default();
+    if !primary_rendered.is_empty() {
+        let omitted_full = !prefer_full_body
+            && secondary.is_some_and(|full| {
+                let full_rendered = render(full);
+                !full_rendered.is_empty()
+                    && full_rendered != primary_rendered
+                    && !primary_rendered.contains(full_rendered.as_str())
+            });
+        return (primary_rendered, omitted_full);
+    }
+    (secondary.map(render).unwrap_or_default(), false)
+}
+
 fn render_feed_markdown(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-    skip_excerpt: bool,
-) -> Result<(Vec<String>, bool)> {
+    prefer_full_body: bool,
+) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
-    let mut any_excerpted = false;
+    let mut any_omitted = false;
     if let Some(title) = &feed.title {
         parts.push(format!("# {title}"));
     }
     if let Some(desc) = &feed.description {
-        let cleaned = clean_fragment_markdown(desc, true, page_url, options)?;
+        let cleaned = clean_fragment_markdown(desc, true, page_url, options);
         if !cleaned.is_empty() && feed.title.as_deref() != Some(cleaned.as_str()) {
             parts.push(cleaned);
         }
@@ -452,36 +511,36 @@ fn render_feed_markdown(
             section.push_str(&format!("\n*{published}*"));
         }
 
-        if let Some(body) = &item.body {
-            let rendered_body = match body {
-                FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options)?,
-                FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options)?,
-            };
-            if !rendered_body.is_empty() {
-                section.push_str("\n\n");
-                if skip_excerpt {
-                    section.push_str(&rendered_body);
-                } else {
-                    let (excerpted_body, excerpted) = excerpt(rendered_body, true);
-                    any_excerpted |= excerpted;
-                    section.push_str(&excerpted_body);
-                }
+        let (rendered_body, omitted_full) =
+            select_and_render_item_body(item, prefer_full_body, |body| match body {
+                FeedBody::Html(html) => clean_fragment_markdown(html, true, page_url, options),
+                FeedBody::Plain(text) => clean_fragment_markdown(text, false, page_url, options),
+            });
+        any_omitted |= omitted_full;
+        if !rendered_body.is_empty() {
+            section.push_str("\n\n");
+            if prefer_full_body {
+                section.push_str(&rendered_body);
+            } else {
+                let (excerpted_body, excerpted) = excerpt(rendered_body, true);
+                any_omitted |= excerpted;
+                section.push_str(&excerpted_body);
             }
         }
         parts.push(section);
     }
 
-    Ok((parts, any_excerpted))
+    (parts, any_omitted)
 }
 
 fn render_feed_text(
     feed: &ParsedFeed,
     page_url: &Url,
     options: &ExtractOptions,
-    skip_excerpt: bool,
+    prefer_full_body: bool,
 ) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
-    let mut any_excerpted = false;
+    let mut any_omitted = false;
     if let Some(title) = &feed.title {
         parts.push(title.clone());
     }
@@ -505,25 +564,25 @@ fn render_feed_text(
         if let Some(published) = &item.published {
             lines.push(published.clone());
         }
-        if let Some(body) = &item.body {
-            let text = match body {
+        let (text, omitted_full) =
+            select_and_render_item_body(item, prefer_full_body, |body| match body {
                 FeedBody::Html(html) => clean_fragment_text(html, true),
                 FeedBody::Plain(plain) => clean_fragment_text(plain, false),
-            };
-            if !text.is_empty() {
-                if skip_excerpt {
-                    lines.push(text);
-                } else {
-                    let (excerpted_body, excerpted) = excerpt(text, false);
-                    any_excerpted |= excerpted;
-                    lines.push(excerpted_body);
-                }
+            });
+        any_omitted |= omitted_full;
+        if !text.is_empty() {
+            if prefer_full_body {
+                lines.push(text);
+            } else {
+                let (excerpted_body, excerpted) = excerpt(text, false);
+                any_omitted |= excerpted;
+                lines.push(excerpted_body);
             }
         }
         parts.push(lines.join("\n"));
     }
 
-    (parts, any_excerpted)
+    (parts, any_omitted)
 }
 
 fn clean_fragment_markdown(
@@ -531,10 +590,10 @@ fn clean_fragment_markdown(
     may_be_html: bool,
     page_url: &Url,
     options: &ExtractOptions,
-) -> Result<String> {
+) -> String {
     let trimmed = fragment.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
     let body = if may_be_html && looks_like_html_fragment(trimmed) {
         let wrapped = format!("<html><body>{trimmed}</body></html>");
@@ -549,7 +608,7 @@ fn clean_fragment_markdown(
     } else {
         compact_markdown(trimmed)
     };
-    Ok(super::markdown::demote_nested_headings(body.trim()))
+    super::markdown::demote_nested_headings(body.trim())
 }
 
 fn clean_fragment_text(fragment: &str, may_be_html: bool) -> String {
@@ -589,14 +648,25 @@ fn json_trimmed_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str)
         .map(str::to_string)
 }
 
-fn parse_json_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
+fn parse_json_feed(body: &str, limit: usize, require_version: bool) -> Option<ParsedFeed> {
+    if require_version && !body.contains("jsonfeed.org/version/1") {
+        return None;
+    }
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     let obj = val.as_object()?;
+    if require_version {
+        let ver = obj.get("version")?.as_str()?;
+        if !ver.starts_with("https://jsonfeed.org/version/1")
+            && !ver.starts_with("http://jsonfeed.org/version/1")
+        {
+            return None;
+        }
+    }
+    let arr = obj.get("items")?.as_array()?;
     let title = json_trimmed_str(obj, "title").map(|s| collapse_inline(&s));
     let description = json_trimmed_str(obj, "description");
 
     let mut items = Vec::new();
-    let arr = obj.get("items")?.as_array()?;
     let entries = arr.iter().filter_map(serde_json::Value::as_object);
     let total_entries = entries.clone().count();
     for item_obj in entries.take(limit) {
@@ -608,15 +678,16 @@ fn parse_json_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
         let published = json_trimmed_str(item_obj, "date_published")
             .or_else(|| json_trimmed_str(item_obj, "date_modified"));
         let summary = json_trimmed_str(item_obj, "summary").map(FeedBody::Plain);
-        let body = summary
-            .or_else(|| json_trimmed_str(item_obj, "content_html").map(FeedBody::Html))
+        let content = json_trimmed_str(item_obj, "content_html")
+            .map(FeedBody::Html)
             .or_else(|| json_trimmed_str(item_obj, "content_text").map(FeedBody::Plain));
 
         items.push(FeedItem {
             title: item_title,
             link,
             published,
-            body,
+            summary,
+            content,
         });
     }
 
@@ -663,8 +734,11 @@ fn detect_xml_feed_root(body: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
-    let root = parse_xml_root(body)?;
+fn parse_xml_feed(body: &str, limit: usize, require_explicit_close: bool) -> Option<ParsedFeed> {
+    let (root, closed_explicitly) = parse_xml_root(body)?;
+    if require_explicit_close && !closed_explicitly {
+        return None;
+    }
     let root_name = root.name.to_ascii_lowercase();
 
     if root_name == "rss" {
@@ -703,13 +777,14 @@ fn parse_xml_feed(body: &str, limit: usize) -> Option<ParsedFeed> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let summary = entry.child("summary").and_then(extract_atom_body);
-            let body = summary.or_else(|| entry.child("content").and_then(extract_atom_body));
+            let content = entry.child("content").and_then(extract_atom_body);
 
             items.push(FeedItem {
                 title: item_title,
                 link,
                 published,
-                body,
+                summary,
+                content,
             });
         }
 
@@ -772,8 +847,7 @@ fn parse_rss_channel(
             .map(str::to_string);
         let content = item
             .child_text("content:encoded")
-            .filter(|s| !s.trim().is_empty());
-        let body = content
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| item.child_text("description"))
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -783,7 +857,8 @@ fn parse_rss_channel(
             title: item_title,
             link,
             published,
-            body,
+            summary: None,
+            content,
         });
     }
 
@@ -859,12 +934,13 @@ impl XmlElement {
     }
 }
 
-fn parse_xml_root(input: &str) -> Option<XmlElement> {
+fn parse_xml_root(input: &str) -> Option<(XmlElement, bool)> {
     let mut pos = 0usize;
     let s = input.trim_start_matches('\u{FEFF}');
     let bytes = s.as_bytes();
     let mut stack: Vec<XmlElement> = Vec::new();
     let mut root: Option<XmlElement> = None;
+    let mut closed_explicitly = false;
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
@@ -921,6 +997,7 @@ fn parse_xml_root(input: &str) -> Option<XmlElement> {
                         }
                     }
                     if root.is_some() {
+                        closed_explicitly = true;
                         break;
                     }
                 }
@@ -980,7 +1057,7 @@ fn parse_xml_root(input: &str) -> Option<XmlElement> {
         }
     }
 
-    root
+    root.map(|el| (el, closed_explicitly))
 }
 
 pub(crate) fn find_tag_end(rest: &str) -> Option<usize> {
@@ -1318,6 +1395,149 @@ mod tests {
             Some("application/json")
         ));
         assert!(!is_parseable_feed(valid_rss, Some("text/html")));
+
+        // Truncated XML (EOF recovery), commented closing tags, and self-closing roots are rejected.
+        assert!(!is_parseable_feed(
+            "<feed><title>T</title><entry><title>A</title></entry>",
+            Some("application/atom+xml")
+        ));
+        assert!(!is_parseable_feed(
+            "<feed><title>T</title><!-- </feed> -->",
+            Some("application/atom+xml")
+        ));
+        assert!(!is_parseable_feed("<feed/>", Some("application/atom+xml")));
+        assert!(!is_parseable_feed(
+            "<rss version=\"2.0\"><channel><title>T</title><item><title>A</title></item></channel>",
+            Some("application/rss+xml")
+        ));
+    }
+
+    #[test]
+    fn atom_and_json_feed_full_body_find_and_summary_incomplete_honesty() {
+        let url = Url::parse("https://example.org/feed").unwrap();
+        let atom = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+            <title>Engineering</title>
+            <entry>
+                <title>Mutex Update</title>
+                <summary>Short summary about locks.</summary>
+                <content type="html">&lt;p&gt;Full article mentioning clear_poison_token in detail.&lt;/p&gt;</content>
+            </entry>
+            <entry>
+                <title>Summary Only</title>
+                <summary>Fallback summary_only_token works when content is absent.</summary>
+            </entry>
+        </feed>"#;
+        let json_feed = serde_json::json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Engineering",
+            "items": [
+                {
+                    "title": "Mutex Update",
+                    "summary": "Short summary about locks.",
+                    "content_html": "<p>Full article mentioning clear_poison_token in detail.</p>"
+                },
+                {
+                    "title": "Summary Only",
+                    "summary": "Fallback summary_only_token works when content is absent."
+                }
+            ]
+        })
+        .to_string();
+
+        for (mime, body) in [
+            ("application/atom+xml", atom),
+            ("application/feed+json", json_feed.as_str()),
+            ("application/json", json_feed.as_str()),
+        ] {
+            // Ordinary projection renders summary-first and marks `source_incomplete = true`.
+            let ordinary = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                ordinary.source_incomplete,
+                "{mime}: expected source_incomplete when full body omitted"
+            );
+            assert!(
+                ordinary.content.contains("Short summary about locks.")
+                    && !ordinary.content.contains("clear_poison_token"),
+                "{mime}: {}",
+                ordinary.content
+            );
+
+            // `--focus` refuses whole-document absence claim when full body was omitted.
+            let focus_doc = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    focus: Some("locks clear_poison_token".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let warn = focus_doc.warning.as_deref().unwrap_or("");
+            assert!(
+                warn.contains("focus literal missing from excerpt")
+                    && !warn.contains("absent from entire extracted document"),
+                "{mime}: {warn:?}"
+            );
+
+            // `--find` searches full body when available, falls back to summary when absent,
+            // and certifies absence when absent from full content.
+            let found_full = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some("clear_poison_token".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr_full = found_full.find_result.as_ref().unwrap();
+            assert_eq!(fr_full.total_matches, 1, "{mime}");
+            assert!(fr_full.complete && !fr_full.certified_absent, "{mime}");
+            assert!(
+                found_full.content.contains("clear_poison_token")
+                    || found_full.content.contains("clear\\_poison\\_token"),
+                "{mime}: {}",
+                found_full.content
+            );
+
+            let found_fallback = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some("summary_only_token".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                found_fallback.find_result.as_ref().unwrap().total_matches,
+                1,
+                "{mime}"
+            );
+
+            let absent = crate::extract::extract_document(
+                body,
+                &url,
+                Some(mime),
+                &ExtractOptions {
+                    find: Some("never_present_token".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let fr_abs = absent.find_result.as_ref().unwrap();
+            assert_eq!(fr_abs.total_matches, 0, "{mime}");
+            assert!(fr_abs.complete && fr_abs.certified_absent, "{mime}");
+        }
     }
 }
 

@@ -51,7 +51,9 @@ use std::borrow::Cow;
 /// `utf-16*` declarations map to UTF-8. Unknown encodings fall back to lossy
 /// UTF-8 decoding.
 pub fn decode_text_bytes(body: &[u8], content_type: Option<&str>) -> String {
-    decode_text_bytes_cow(body, content_type).into_owned()
+    decode_text_bytes_with_status(body, content_type)
+        .0
+        .into_owned()
 }
 
 /// Zero-copy variant of [`decode_text_bytes`] that borrows `body` when it is valid UTF-8.
@@ -131,7 +133,7 @@ enum KnownCharset {
     Utf16Be,
 }
 
-pub(crate) fn is_utf16_le_label(label: &str) -> bool {
+fn is_utf16_le_label(label: &str) -> bool {
     matches!(
         label,
         "utf-16"
@@ -144,11 +146,11 @@ pub(crate) fn is_utf16_le_label(label: &str) -> bool {
     )
 }
 
-pub(crate) fn is_utf16_be_label(label: &str) -> bool {
+fn is_utf16_be_label(label: &str) -> bool {
     matches!(label, "utf-16be" | "unicodefffe")
 }
 
-pub(crate) fn is_utf16_label(label: &str) -> bool {
+pub(super) fn is_utf16_label(label: &str) -> bool {
     is_utf16_le_label(label) || is_utf16_be_label(label)
 }
 
@@ -328,80 +330,90 @@ fn sniff_meta_charset(body: &[u8]) -> Option<String> {
     None
 }
 
-fn parse_meta_tag_charset(tag: &[u8]) -> Option<String> {
-    let mut i = 0;
-    let mut is_content_type = false;
-    let mut content_value: Option<String> = None;
-
-    while i < tag.len() {
-        while i < tag.len() && (tag[i].is_ascii_whitespace() || tag[i] == b'/') {
-            i += 1;
+fn next_ascii_attr<'a>(bytes: &'a [u8], i: &mut usize, delim: u8) -> Option<(&'a [u8], &'a [u8])> {
+    while *i < bytes.len() {
+        while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == delim) {
+            *i += 1;
         }
-        if i >= tag.len() {
-            break;
+        if *i >= bytes.len() {
+            return None;
         }
-
-        let name_start = i;
-        while i < tag.len() && !tag[i].is_ascii_whitespace() && tag[i] != b'=' && tag[i] != b'/' {
-            i += 1;
+        let name_start = *i;
+        while *i < bytes.len()
+            && !bytes[*i].is_ascii_whitespace()
+            && bytes[*i] != b'='
+            && bytes[*i] != delim
+        {
+            *i += 1;
         }
-        let name = &tag[name_start..i];
-
-        while i < tag.len() && tag[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= tag.len() || tag[i] != b'=' {
+        let name = &bytes[name_start..*i];
+        if name.is_empty() {
+            *i += 1;
             continue;
         }
-        i += 1; // skip '='
-
-        while i < tag.len() && tag[i].is_ascii_whitespace() {
-            i += 1;
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
         }
-        if i >= tag.len() {
-            break;
+        if *i >= bytes.len() || bytes[*i] != b'=' {
+            continue;
         }
-
-        let val_bytes = if tag[i] == b'"' || tag[i] == b'\'' {
-            let quote = tag[i];
-            i += 1;
-            let start = i;
-            while i < tag.len() && tag[i] != quote {
-                i += 1;
+        *i += 1; // skip '='
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i >= bytes.len() {
+            return None;
+        }
+        let val = if bytes[*i] == b'"' || bytes[*i] == b'\'' {
+            let quote = bytes[*i];
+            *i += 1;
+            let start = *i;
+            while *i < bytes.len() && bytes[*i] != quote {
+                *i += 1;
             }
-            let slice = &tag[start..i];
-            if i < tag.len() {
-                i += 1;
+            let slice = &bytes[start..*i];
+            if *i < bytes.len() {
+                *i += 1;
             }
             slice
         } else {
-            let start = i;
-            while i < tag.len() && !tag[i].is_ascii_whitespace() {
-                i += 1;
+            let start = *i;
+            while *i < bytes.len() && !bytes[*i].is_ascii_whitespace() {
+                *i += 1;
             }
-            &tag[start..i]
+            &bytes[start..*i]
         };
+        return Some((name, val));
+    }
+    None
+}
 
+fn parse_meta_tag_charset(tag: &[u8]) -> Option<String> {
+    let mut i = 0;
+    let mut is_content_type = false;
+    let mut content_value: Option<&str> = None;
+
+    while let Some((name, val_bytes)) = next_ascii_attr(tag, &mut i, b'/') {
         if name.eq_ignore_ascii_case(b"charset") {
             let val = std::str::from_utf8(val_bytes).ok()?.trim();
             if !val.is_empty() {
                 return Some(val.to_ascii_lowercase());
             }
         } else if name.eq_ignore_ascii_case(b"http-equiv") {
-            if let Ok(val) = std::str::from_utf8(val_bytes) {
-                if val.trim().eq_ignore_ascii_case("content-type") {
-                    is_content_type = true;
-                }
+            if std::str::from_utf8(val_bytes)
+                .is_ok_and(|val| val.trim().eq_ignore_ascii_case("content-type"))
+            {
+                is_content_type = true;
             }
         } else if name.eq_ignore_ascii_case(b"content") {
             if let Ok(val) = std::str::from_utf8(val_bytes) {
-                content_value = Some(val.to_string());
+                content_value = Some(val);
             }
         }
     }
 
     if is_content_type {
-        if let Some(ref content) = content_value {
+        if let Some(content) = content_value {
             return extract_charset_from_content_type(Some(content));
         }
     }
@@ -426,55 +438,7 @@ fn sniff_xml_encoding(body: &[u8]) -> Option<String> {
 
 fn parse_xml_decl_encoding(decl: &[u8]) -> Option<String> {
     let mut i = 0;
-    while i < decl.len() {
-        while i < decl.len() && decl[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= decl.len() {
-            break;
-        }
-        let name_start = i;
-        while i < decl.len() && !decl[i].is_ascii_whitespace() && decl[i] != b'=' && decl[i] != b'?'
-        {
-            i += 1;
-        }
-        let name = &decl[name_start..i];
-        if name.is_empty() {
-            i += 1;
-            continue;
-        }
-        while i < decl.len() && decl[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= decl.len() || decl[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < decl.len() && decl[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= decl.len() {
-            break;
-        }
-        let val_bytes = if decl[i] == b'"' || decl[i] == b'\'' {
-            let quote = decl[i];
-            i += 1;
-            let start = i;
-            while i < decl.len() && decl[i] != quote {
-                i += 1;
-            }
-            let slice = &decl[start..i];
-            if i < decl.len() {
-                i += 1;
-            }
-            slice
-        } else {
-            let start = i;
-            while i < decl.len() && !decl[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &decl[start..i]
-        };
+    while let Some((name, val_bytes)) = next_ascii_attr(decl, &mut i, b'?') {
         if name.eq_ignore_ascii_case(b"encoding") {
             let val = std::str::from_utf8(val_bytes).ok()?.trim();
             if !val.is_empty() {

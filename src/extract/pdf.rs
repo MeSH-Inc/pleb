@@ -122,7 +122,7 @@ struct PdfWorkerResponseMeta {
     #[serde(default)]
     truncated: bool,
     #[serde(default)]
-    pub has_incomplete_pages: bool,
+    has_incomplete_pages: bool,
     #[serde(default)]
     outcome: Option<ContentOutcome>,
     #[serde(default)]
@@ -479,8 +479,7 @@ fn finalize_pdf_worker_response(
     if !page_starts.is_empty() {
         draft.selection = super::AppliedSelection::PdfPages;
     }
-    let mut doc = draft.finish(options, false, false, redact_authenticated_misses);
-    doc.finalize_focus_provenance(content_outcome == ContentOutcome::Complete);
+    let doc = draft.finish(options, false, false, redact_authenticated_misses);
 
     PdfExtractionResult {
         document: doc,
@@ -799,29 +798,21 @@ fn write_worker_response(resp: &PdfWorkerResponse) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_outline_title(raw: &str) -> String {
-    let stripped = super::strip_terminal_escapes_and_controls_to_space_cow(raw);
-    let mut out = String::new();
-    let mut char_count = 0usize;
-    let mut last_space = false;
-    for ch in super::pdf_engine::expand_ligatures(stripped.into_owned()).chars() {
-        if char_count >= 120 {
+fn sanitize_outline_title(raw: &str) -> std::borrow::Cow<'_, str> {
+    let cleaned = super::sanitize_single_line_text(raw, super::BareControlMode::Space);
+    let expanded = if cleaned.contains(|c| ('ﬀ'..='ﬆ').contains(&c)) {
+        std::borrow::Cow::Owned(super::pdf_engine::expand_ligatures(cleaned.into_owned()))
+    } else {
+        cleaned
+    };
+    match expanded.char_indices().nth(120) {
+        Some((byte_idx, _)) => {
+            let mut out = expanded[..byte_idx].trim_end().to_owned();
             out.push('…');
-            break;
+            std::borrow::Cow::Owned(out)
         }
-        if ch.is_whitespace() || ch.is_control() {
-            if !out.is_empty() && !last_space {
-                out.push(' ');
-                char_count += 1;
-                last_space = true;
-            }
-        } else {
-            last_space = false;
-            out.push(ch);
-            char_count += 1;
-        }
+        None => expanded,
     }
-    out.trim().to_string()
 }
 
 fn render_outline_items(
@@ -921,7 +912,7 @@ fn extract_pdf_in_worker(req: &PdfWorkerRequestHeader, pdf_bytes: Vec<u8>) -> Pd
         }
         let non_ws = page_text.chars().filter(|ch| !ch.is_whitespace()).count();
         if non_ws == 0 {
-            if doc.page_has_images(page_idx) {
+            if !has_unextracted_image_page && doc.page_has_images(page_idx) {
                 has_unextracted_image_page = true;
             }
             continue;
