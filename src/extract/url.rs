@@ -18,6 +18,16 @@ pub(crate) const OFFLINE_NO_BASE_URL: &str = "pleb-offline://none/";
 
 /// Resolve a raw `href`/`src` attribute against `base` and strip tracking query parameters.
 pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
+    resolve_and_clean_url_inner(raw, base, false)
+}
+
+/// Resolve a rendered anchor `href` against `base`, unwrapping at most one hop of
+/// well-known tracking redirects before stripping tracking query parameters.
+pub(super) fn resolve_and_clean_anchor_url(raw: &str, base: &Url) -> ResolvedUrl {
+    resolve_and_clean_url_inner(raw, base, true)
+}
+
+fn resolve_and_clean_url_inner(raw: &str, base: &Url, unwrap_redirect: bool) -> ResolvedUrl {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return ResolvedUrl::Drop;
@@ -31,23 +41,26 @@ pub fn resolve_and_clean_url(raw: &str, base: &Url) -> ResolvedUrl {
         return ResolvedUrl::Resolved(trimmed.to_string());
     }
 
-    if base.scheme() == "pleb-offline" {
-        if let Ok(mut abs) = Url::parse(trimmed) {
-            if matches!(abs.scheme(), "javascript" | "vbscript" | "data") {
-                return ResolvedUrl::UnwrapText;
-            }
-            strip_tracking_parameters(&mut abs);
-            return ResolvedUrl::Resolved(abs.to_string());
+    let mut resolved = if base.scheme() == "pleb-offline" {
+        match Url::parse(trimmed) {
+            Ok(abs) => abs,
+            Err(_) => return ResolvedUrl::Resolved(trimmed.to_string()),
         }
-        return ResolvedUrl::Resolved(trimmed.to_string());
-    }
-
-    let Ok(mut resolved) = base.join(trimmed) else {
-        return ResolvedUrl::UnwrapText;
+    } else {
+        match base.join(trimmed) {
+            Ok(joined) => joined,
+            Err(_) => return ResolvedUrl::UnwrapText,
+        }
     };
 
     if matches!(resolved.scheme(), "javascript" | "vbscript" | "data") {
         return ResolvedUrl::UnwrapText;
+    }
+
+    if unwrap_redirect {
+        if let Some(unwrapped) = unwrap_tracking_redirect(&resolved) {
+            resolved = unwrapped;
+        }
     }
 
     strip_tracking_parameters(&mut resolved);
@@ -60,28 +73,89 @@ pub fn clean_url(url: &Url) -> Url {
     cleaned
 }
 
-/// Returns `true` when `url` carries presigned/cryptographically signed or
-/// credential-bearing query parameters whose query string must be preserved verbatim.
-pub fn has_signed_url_params(url: &Url) -> bool {
-    if crate::policy::page_cache::credential_query(url) {
-        return true;
-    }
-    let (mut has_sig, mut has_sas_or_exp, mut has_signature, mut has_policy_or_key) =
-        (false, false, false, false);
-    for (key, _) in url.query_pairs() {
-        match key.to_ascii_lowercase().as_str() {
-            "x-amz-algorithm" | "x-goog-algorithm" | "awsaccesskeyid" | "googleaccessid"
-            | "key-pair-id" | "x-oss-signature" | "x-cos-signature" | "x-obs-signature" => {
-                return true
+/// Incremental single-pass detector for credential-bearing (matching
+/// `crate::policy::page_cache::credential_query`) and cloud presigned URL parameters.
+#[derive(Default)]
+struct SignedParamState {
+    signed: bool,
+    has_sig: bool,
+    has_sas: bool,
+    has_sas_or_exp: bool,
+    has_signature: bool,
+    has_policy_or_exp: bool,
+}
+
+impl SignedParamState {
+    const MAX_KEY_LEN: usize = 20;
+
+    fn observe_key(&mut self, key: &str) -> bool {
+        if self.signed {
+            return true;
+        }
+        let len = key.len();
+        if !(2..=Self::MAX_KEY_LEN).contains(&len) {
+            return false;
+        }
+        let mut buf = [0u8; Self::MAX_KEY_LEN];
+        for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &buf[..len] {
+            b"x-amz-signature"
+            | b"x-amz-credential"
+            | b"x-amz-security-token"
+            | b"x-amz-algorithm"
+            | b"x-goog-signature"
+            | b"x-goog-credential"
+            | b"x-goog-algorithm"
+            | b"awsaccesskeyid"
+            | b"googleaccessid"
+            | b"key-pair-id"
+            | b"x-oss-signature"
+            | b"x-cos-signature"
+            | b"x-obs-signature"
+            | b"access_token"
+            | b"auth_token"
+            | b"id_token"
+            | b"api_key"
+            | b"apikey"
+            | b"token" => {
+                self.signed = true;
             }
-            "sig" => has_sig = true,
-            "sr" | "st" | "expires" | "expire" => has_sas_or_exp = true,
-            "signature" => has_signature = true,
-            "policy" | "exp" => has_policy_or_key = true,
+            b"sig" => self.has_sig = true,
+            b"se" | b"sp" | b"sv" => self.has_sas = true,
+            b"sr" | b"st" | b"expires" | b"expire" => self.has_sas_or_exp = true,
+            b"signature" => self.has_signature = true,
+            b"policy" | b"exp" => self.has_policy_or_exp = true,
             _ => {}
         }
+        self.is_signed()
     }
-    (has_sig && has_sas_or_exp) || (has_signature && (has_sas_or_exp || has_policy_or_key))
+
+    fn is_signed(&self) -> bool {
+        self.signed
+            || (self.has_sig && (self.has_sas || self.has_sas_or_exp))
+            || (self.has_signature && (self.has_sas_or_exp || self.has_policy_or_exp))
+    }
+}
+
+/// Returns `true` when `url` carries presigned/cryptographically signed or
+/// credential-bearing query parameters whose query string must be preserved verbatim.
+fn has_signed_url_params(url: &Url) -> bool {
+    let Some(query) = url.query() else {
+        return false;
+    };
+    let mut state = SignedParamState::default();
+    for segment in query.split('&') {
+        let raw_key = segment.split('=').next().unwrap_or(segment);
+        if !raw_key.is_empty() {
+            let decoded = percent_decode(raw_key).unwrap_or(Cow::Borrowed(raw_key));
+            if state.observe_key(&decoded) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Unwrap a single hop of a well-known tracking/outbound redirect URL (`/l`, `/l.php`,
@@ -91,8 +165,8 @@ pub fn has_signed_url_params(url: &Url) -> bool {
 /// Never recurses, preserves presigned/signed outer URLs verbatim, rejects non-HTTP(S)
 /// targets or targets carrying credentials, and blocks public→local/private host pivots.
 /// Callers should preserve the outer URL whenever this returns `None`.
-pub fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
-    if !matches!(url.scheme(), "http" | "https") || has_signed_url_params(url) {
+fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     let trimmed_path = url.path().strip_suffix('/').unwrap_or(url.path());
@@ -107,7 +181,7 @@ pub fn unwrap_tracking_redirect(url: &Url) -> Option<Url> {
     ]
     .iter()
     .any(|p| trimmed_path.eq_ignore_ascii_case(p));
-    if !is_redirect_path {
+    if !is_redirect_path || url.query().is_none_or(str::is_empty) || has_signed_url_params(url) {
         return None;
     }
     let src_host = url.host_str()?;
@@ -145,36 +219,43 @@ pub fn strip_tracking_parameters(url: &mut Url) {
     let Some(query) = url.query() else {
         return;
     };
-    if query.is_empty() || has_signed_url_params(url) {
+    if query.is_empty() {
         return;
     }
 
-    let mut matched_any = false;
+    let mut signed = SignedParamState::default();
+    let mut first_tracking_idx: Option<usize> = None;
     let mut kept: Vec<&str> = Vec::new();
 
-    for segment in query.split('&') {
+    for (idx, segment) in query.split('&').enumerate() {
         let raw_key = segment.split('=').next().unwrap_or(segment);
-        if !raw_key.is_empty() && is_tracking_parameter_key(raw_key) {
-            matched_any = true;
-        } else {
+        if !raw_key.is_empty() {
+            let decoded = percent_decode(raw_key).unwrap_or(Cow::Borrowed(raw_key));
+            if signed.observe_key(&decoded) {
+                return;
+            }
+            if is_tracking_parameter_key(&decoded) {
+                if first_tracking_idx.is_none() {
+                    first_tracking_idx = Some(idx);
+                    kept.extend(query.split('&').take(idx).filter(|s| !s.is_empty()));
+                }
+                continue;
+            }
+        }
+        if first_tracking_idx.is_some() && !segment.is_empty() {
             kept.push(segment);
         }
     }
 
-    if !matched_any {
+    if first_tracking_idx.is_none() {
         return;
     }
 
-    if kept.iter().all(|s| s.is_empty()) {
+    if kept.is_empty() {
         url.set_query(None);
     } else {
-        let updated: Vec<&str> = kept.into_iter().filter(|s| !s.is_empty()).collect();
-        if updated.is_empty() {
-            url.set_query(None);
-        } else {
-            let joined = updated.join("&");
-            url.set_query(Some(&joined));
-        }
+        let joined = kept.join("&");
+        url.set_query(Some(&joined));
     }
 }
 
@@ -194,23 +275,32 @@ pub fn normalize_crawl_url(url: &Url) -> String {
 }
 
 fn has_non_navigable_scheme(raw: &str) -> bool {
-    let prefix: String = raw
-        .chars()
-        .filter(|&c| !c.is_ascii_control() && !c.is_ascii_whitespace())
-        .take(16)
-        .collect::<String>()
-        .to_ascii_lowercase();
-
-    prefix.starts_with("javascript:")
-        || prefix.starts_with("vbscript:")
-        || prefix.starts_with("data:")
+    let mut buf = [0u8; 11];
+    let mut len = 0usize;
+    for ch in raw.chars() {
+        if ch.is_ascii_control() || ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() {
+            break;
+        }
+        buf[len] = (ch as u8).to_ascii_lowercase();
+        len += 1;
+        if len == buf.len() {
+            break;
+        }
+    }
+    let prefix = &buf[..len];
+    prefix.starts_with(b"javascript:")
+        || prefix.starts_with(b"vbscript:")
+        || prefix.starts_with(b"data:")
 }
 
-fn is_tracking_parameter_key(raw_key: &str) -> bool {
-    let decoded = percent_decode(raw_key)
-        .map(|cow| cow.to_ascii_lowercase())
-        .unwrap_or_else(|_| raw_key.to_ascii_lowercase());
-    decoded.starts_with("utm_") || TRACKING_PARAMETERS.contains(&decoded.as_str())
+fn is_tracking_parameter_key(decoded_key: &str) -> bool {
+    (decoded_key.len() >= 4 && decoded_key.as_bytes()[..4].eq_ignore_ascii_case(b"utm_"))
+        || TRACKING_PARAMETERS
+            .iter()
+            .any(|p| decoded_key.eq_ignore_ascii_case(p))
 }
 
 /// Percent-encode every byte except RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
@@ -430,5 +520,33 @@ mod percent_tests {
             expected_signed_dest,
             "signed unwrapped destination query must remain verbatim"
         );
+    }
+
+    #[test]
+    fn anchor_url_helper_unwraps_strips_and_preserves_signed_in_single_pass() {
+        let base = Url::parse("https://duckduckgo.com/").unwrap();
+        let raw_redir = "https://duckduckgo.com/l/?utm_source=serp&uddg=https%3A%2F%2Fexample.org%2Fdoc%3Futm_medium%3Demail%26id%3D7";
+        // Anchor helper unwraps redirect and strips tracking params from destination.
+        assert_eq!(
+            resolve_and_clean_anchor_url(raw_redir, &base),
+            ResolvedUrl::Resolved("https://example.org/doc?id=7".to_string())
+        );
+        // Shared helper strips tracking params from outer URL without unwrapping.
+        assert_eq!(
+            resolve_and_clean_url(raw_redir, &base),
+            ResolvedUrl::Resolved(
+                "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc%3Futm_medium%3Demail%26id%3D7"
+                    .to_string()
+            )
+        );
+        // Tracking param before credential/signed param leaves query verbatim.
+        let mut with_token =
+            Url::parse("https://api.example.com/v1?utm_source=cli&access_token=secret&fbclid=1")
+                .unwrap();
+        let before = with_token.as_str().to_string();
+        assert!(crate::policy::page_cache::credential_query(&with_token));
+        assert!(has_signed_url_params(&with_token));
+        strip_tracking_parameters(&mut with_token);
+        assert_eq!(with_token.as_str(), before);
     }
 }

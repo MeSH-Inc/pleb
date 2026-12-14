@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use url::Url;
@@ -21,6 +22,7 @@ pub struct DomTextMetrics {
     pub script_count: usize,
     pub has_empty_spa_root: bool,
     pub has_password_input: bool,
+    pub has_visible_password_input: bool,
     pub has_visible_login_form: bool,
 }
 
@@ -414,11 +416,15 @@ impl ParsedHtml {
     }
 
     pub(crate) fn markdown_advertisement(&self, page_url: &Url, allow_self: bool) -> Option<Url> {
-        let base = self.effective_base_url(page_url);
+        let head = self
+            .doc
+            .elements()
+            .find_map(|(node, el)| (el.name() == "head").then_some(node))?;
+        let mut base: Option<Url> = None;
         let mut is_discourse_generator = false;
-        for (node, el) in self.doc.elements() {
+        for (_, el) in head.elements() {
             let tag = el.name();
-            if tag == "meta" && !is_discourse_generator && has_ancestor_tag(node, "head") {
+            if tag == "meta" && !is_discourse_generator {
                 if el
                     .attr("name")
                     .is_some_and(|n| n.trim().eq_ignore_ascii_case("generator"))
@@ -430,7 +436,7 @@ impl ParsedHtml {
                 }
                 continue;
             }
-            if tag != "link" || !has_ancestor_tag(node, "head") {
+            if tag != "link" {
                 continue;
             }
             let Some(rel) = el.attr("rel") else {
@@ -446,7 +452,8 @@ impl ParsedHtml {
             let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let Ok(mut resolved) = base.join(href) else {
+            let base_url = base.get_or_insert_with(|| self.effective_base_url(page_url));
+            let Ok(mut resolved) = base_url.join(href) else {
                 continue;
             };
             resolved.set_fragment(None);
@@ -674,6 +681,7 @@ impl ParsedHtml {
             script_count: scan.script_count,
             has_empty_spa_root,
             has_password_input: scan.has_password_input,
+            has_visible_password_input: scan.has_visible_password_input,
             has_visible_login_form: scan.has_visible_login_form,
         }
     }
@@ -1332,6 +1340,7 @@ struct TextMetricsScan {
     script_count: usize,
     unhidden_visible_text_len: usize,
     has_password_input: bool,
+    has_visible_password_input: bool,
     has_visible_login_form: bool,
     spa_root_ids: Vec<NodeId>,
     form_stack: Vec<FormLoginState>,
@@ -1504,19 +1513,23 @@ fn walk_node_metrics(
                         if is_inert_tag(tag) || tag == "svg" {
                             continue;
                         }
-                        let child_in_hidden = in_hidden
-                            || tag == "head"
-                            || classify_element_visibility(el) != ElementVisibility::Visible;
-                        let is_login_excluded_el =
-                            matches!(tag, "header" | "nav" | "aside" | "dialog")
+                        let (child_in_hidden, child_in_login_excluded) = if scan.is_some() {
+                            let hidden = in_hidden
+                                || tag == "head"
+                                || classify_element_visibility(el) != ElementVisibility::Visible;
+                            let login_excluded = in_login_excluded
+                                || hidden
+                                || matches!(tag, "header" | "nav" | "aside" | "dialog")
                                 || el.attr("role").is_some_and(|r| {
                                     eq_any_ci(
                                         r.trim(),
                                         &["navigation", "search", "banner", "dialog"],
                                     )
                                 });
-                        let child_in_login_excluded =
-                            in_login_excluded || child_in_hidden || is_login_excluded_el;
+                            (hidden, login_excluded)
+                        } else {
+                            (false, false)
+                        };
                         let mut exits_form = false;
                         let mut exits_button = false;
                         if let Some(s) = scan.as_deref_mut() {
@@ -1525,6 +1538,7 @@ fn walk_node_metrics(
                                     if ty.eq_ignore_ascii_case("password") {
                                         s.has_password_input = true;
                                         if !child_in_login_excluded {
+                                            s.has_visible_password_input = true;
                                             if let Some(form) = s.form_stack.last_mut() {
                                                 form.has_visible_password = true;
                                             }
@@ -2786,6 +2800,15 @@ fn collect_pre_sibling_toolbar_ids(pre: NodeRef<'_>, out: &mut HashSet<NodeId>) 
     }
 }
 
+const PRE_TOOLBAR_LANDMARK_ROLES: &[&str] = &[
+    "main",
+    "navigation",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+];
+
 fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
     matches!(
         el.name(),
@@ -2811,12 +2834,9 @@ fn is_excluded_code_wrapper_parent(el: &Element) -> bool {
             | "aside"
             | "blockquote"
             | "dialog"
-    ) || el.attr("role").is_some_and(|r| {
-        matches!(
-            r.to_ascii_lowercase().as_str(),
-            "main" | "navigation" | "banner" | "contentinfo" | "complementary" | "region"
-        )
-    })
+    ) || el
+        .attr("role")
+        .is_some_and(|r| eq_any_ci(r, PRE_TOOLBAR_LANDMARK_ROLES))
 }
 
 fn is_codemirror_line_or_gutter(el: &Element) -> bool {
@@ -2853,18 +2873,8 @@ fn is_disallowed_external_toolbar_element(el: &Element) -> bool {
             | "form"
     ) || is_codemirror_line_or_gutter(el)
         || el.attr("role").is_some_and(|r| {
-            matches!(
-                r.to_ascii_lowercase().as_str(),
-                "tablist"
-                    | "tab"
-                    | "tabpanel"
-                    | "main"
-                    | "navigation"
-                    | "banner"
-                    | "contentinfo"
-                    | "complementary"
-                    | "region"
-            )
+            eq_any_ci(r, PRE_TOOLBAR_LANDMARK_ROLES)
+                || eq_any_ci(r, &["tablist", "tab", "tabpanel"])
         })
 }
 
@@ -2914,6 +2924,7 @@ fn external_pre_sibling_toolbar_targets(
     }
 
     let mut has_control = sib_is_control;
+    let mut has_oversized_control = false;
     let mut controls: Vec<NodeId> = Vec::new();
     let mut non_control_text = NonControlTextStats::default();
     let mut stack: Vec<(NodeRef<'_>, bool)> = sib
@@ -2945,11 +2956,14 @@ fn external_pre_sibling_toolbar_targets(
                 let is_ctrl = is_pre_interactive_control(el);
                 if is_ctrl {
                     has_control = true;
-                    if !in_control
-                        && collapsed_node_text(node)
-                            .is_none_or(|t| t.len() <= PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
-                    {
-                        controls.push(node.id());
+                    if !in_control {
+                        if collapsed_node_text(node)
+                            .is_some_and(|t| t.len() > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES)
+                        {
+                            has_oversized_control = true;
+                        } else {
+                            controls.push(node.id());
+                        }
                     }
                 }
                 let child_in_control = in_control || is_ctrl;
@@ -2964,7 +2978,9 @@ fn external_pre_sibling_toolbar_targets(
     if !has_control || non_control_text.bytes > PRE_TOOLBAR_MAX_NON_CONTROL_BYTES {
         return Vec::new();
     }
-    if sib_is_control || non_control_text.bytes == 0 {
+    if sib_is_control
+        || (non_control_text.bytes == 0 && !controls.is_empty() && !has_oversized_control)
+    {
         vec![sib.id()]
     } else {
         controls
@@ -3004,143 +3020,107 @@ fn collect_external_pre_sibling_toolbar_ids(
 }
 
 enum MicroAnchorKind {
-    Placeholder,
+    ActionOrPlaceholder,
     Fragment(String),
-    SamePageAction,
 }
 
 fn is_javascript_href(raw: &str) -> bool {
-    let prefix: String = raw
-        .chars()
-        .filter(|&c| !c.is_ascii_control() && !c.is_ascii_whitespace())
-        .take(11)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    prefix.starts_with("javascript:")
+    const TARGET: &[u8; 11] = b"javascript:";
+    let mut matched = 0usize;
+    for ch in raw.chars() {
+        if ch.is_ascii_control() || ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() || (ch as u8).to_ascii_lowercase() != TARGET[matched] {
+            return false;
+        }
+        matched += 1;
+        if matched == TARGET.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shared_micro_action_token(token: &str) -> bool {
+    matches!(
+        token,
+        "vote"
+            | "upvote"
+            | "downvote"
+            | "unvote"
+            | "reply"
+            | "flag"
+            | "report"
+            | "hide"
+            | "unhide"
+            | "fave"
+            | "favorite"
+            | "unfavorite"
+            | "bookmark"
+            | "unbookmark"
+            | "save"
+            | "unsave"
+            | "like"
+            | "unlike"
+            | "share"
+            | "follow"
+            | "unfollow"
+            | "subscribe"
+            | "unsubscribe"
+            | "mute"
+            | "unmute"
+            | "block"
+            | "unblock"
+            | "edit"
+            | "delete"
+            | "remove"
+            | "quote"
+            | "collapse"
+            | "expand"
+            | "toggle"
+            | "react"
+            | "star"
+            | "unstar"
+            | "pin"
+            | "unpin"
+            | "watch"
+            | "unwatch"
+            | "dismiss"
+            | "helpful"
+            | "thank"
+            | "copy"
+            | "permalink"
+    )
 }
 
 fn is_action_only_query<'a>(
-    pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
-    base_pairs: &[(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)],
+    pairs: impl Iterator<Item = (Cow<'a, str>, Cow<'a, str>)>,
+    base_pairs: &HashSet<(Cow<'a, str>, Cow<'a, str>)>,
 ) -> bool {
     let mut has_action = false;
     for (k, v) in pairs {
-        if base_pairs.iter().any(|(bk, bv)| bk == &k && bv == &v) {
+        if !base_pairs.is_empty()
+            && base_pairs.contains(&(Cow::Borrowed(k.as_ref()), Cow::Borrowed(v.as_ref())))
+        {
             continue;
         }
         let key = k.to_ascii_lowercase();
-        let val = v.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "vote"
-                | "upvote"
-                | "downvote"
-                | "unvote"
-                | "reply"
-                | "replyto"
-                | "replytocom"
-                | "flag"
-                | "report"
-                | "hide"
-                | "unhide"
-                | "fave"
-                | "favorite"
-                | "unfavorite"
-                | "bookmark"
-                | "unbookmark"
-                | "save"
-                | "unsave"
-                | "like"
-                | "unlike"
-                | "share"
-                | "follow"
-                | "unfollow"
-                | "subscribe"
-                | "unsubscribe"
-                | "mute"
-                | "unmute"
-                | "block"
-                | "unblock"
-                | "edit"
-                | "delete"
-                | "remove"
-                | "quote"
-                | "collapse"
-                | "expand"
-                | "toggle"
-                | "react"
-                | "reaction"
-                | "star"
-                | "unstar"
-                | "pin"
-                | "unpin"
-                | "watch"
-                | "unwatch"
-                | "dismiss"
-                | "helpful"
-                | "thank"
-                | "thanks"
-                | "copy"
-                | "permalink"
-        ) {
+        if is_shared_micro_action_token(&key)
+            || matches!(
+                key.as_str(),
+                "replyto" | "replytocom" | "reaction" | "thanks"
+            )
+        {
             has_action = true;
         } else if matches!(
             key.as_str(),
             "action" | "do" | "op" | "act" | "cmd" | "verb"
         ) {
-            if matches!(
-                val.as_str(),
-                "vote"
-                    | "upvote"
-                    | "downvote"
-                    | "unvote"
-                    | "reply"
-                    | "flag"
-                    | "report"
-                    | "hide"
-                    | "unhide"
-                    | "fave"
-                    | "favorite"
-                    | "unfavorite"
-                    | "bookmark"
-                    | "unbookmark"
-                    | "save"
-                    | "unsave"
-                    | "like"
-                    | "unlike"
-                    | "share"
-                    | "follow"
-                    | "unfollow"
-                    | "subscribe"
-                    | "unsubscribe"
-                    | "mute"
-                    | "unmute"
-                    | "block"
-                    | "unblock"
-                    | "edit"
-                    | "delete"
-                    | "remove"
-                    | "quote"
-                    | "collapse"
-                    | "expand"
-                    | "toggle"
-                    | "react"
-                    | "star"
-                    | "unstar"
-                    | "pin"
-                    | "unpin"
-                    | "watch"
-                    | "unwatch"
-                    | "dismiss"
-                    | "helpful"
-                    | "thank"
-                    | "copy"
-                    | "permalink"
-                    | "mark"
-                    | "close"
-                    | "reopen"
-                    | "comment"
-            ) {
+            let val = v.to_ascii_lowercase();
+            if is_shared_micro_action_token(&val)
+                || matches!(val.as_str(), "mark" | "close" | "reopen" | "comment")
+            {
                 has_action = true;
             } else {
                 return false;
@@ -3185,26 +3165,41 @@ fn is_action_only_query<'a>(
     has_action
 }
 
-fn classify_micro_control_anchor(el: &Element, page_url: Option<&Url>) -> Option<MicroAnchorKind> {
+fn cached_base_pairs<'a, 'u>(
+    cache: &'a mut Option<HashSet<(Cow<'u, str>, Cow<'u, str>)>>,
+    page_url: Option<&'u Url>,
+) -> &'a HashSet<(Cow<'u, str>, Cow<'u, str>)> {
+    cache.get_or_insert_with(|| {
+        page_url
+            .map(|u| u.query_pairs().collect())
+            .unwrap_or_default()
+    })
+}
+
+fn classify_micro_control_anchor<'u>(
+    el: &Element,
+    page_url: Option<&'u Url>,
+    base_pairs_cache: &mut Option<HashSet<(Cow<'u, str>, Cow<'u, str>)>>,
+) -> Option<MicroAnchorKind> {
     let raw = el.attr("href").unwrap_or("").trim();
     if raw.is_empty() || raw == "#" || is_javascript_href(raw) {
-        return Some(MicroAnchorKind::Placeholder);
+        return Some(MicroAnchorKind::ActionOrPlaceholder);
     }
     if raw.starts_with('#') {
         return Some(MicroAnchorKind::Fragment(raw.to_owned()));
     }
+    if !raw.contains('?') {
+        return None;
+    }
     if let Some(query_part) = raw.strip_prefix('?') {
         let query_only = query_part.split('#').next().unwrap_or(query_part);
-        let base_pairs: Vec<_> = page_url
-            .map(|u| u.query_pairs().collect())
-            .unwrap_or_default();
         if !query_only.is_empty()
             && is_action_only_query(
                 ::url::form_urlencoded::parse(query_only.as_bytes()),
-                &base_pairs,
+                cached_base_pairs(base_pairs_cache, page_url),
             )
         {
-            return Some(MicroAnchorKind::SamePageAction);
+            return Some(MicroAnchorKind::ActionOrPlaceholder);
         }
         return None;
     }
@@ -3218,11 +3213,43 @@ fn classify_micro_control_anchor(el: &Element, page_url: Option<&Url>) -> Option
         return None;
     }
     let query = resolved.query().filter(|q| !q.is_empty())?;
-    let base_pairs: Vec<_> = base.query_pairs().collect();
-    if is_action_only_query(::url::form_urlencoded::parse(query.as_bytes()), &base_pairs) {
-        return Some(MicroAnchorKind::SamePageAction);
+    if is_action_only_query(
+        ::url::form_urlencoded::parse(query.as_bytes()),
+        cached_base_pairs(base_pairs_cache, page_url),
+    ) {
+        return Some(MicroAnchorKind::ActionOrPlaceholder);
     }
     None
+}
+
+fn is_attached_to_root(
+    doc: &Html,
+    root_id: NodeId,
+    id: NodeId,
+    memo: &mut HashMap<NodeId, bool>,
+) -> bool {
+    if let Some(&attached) = memo.get(&id) {
+        return attached;
+    }
+    let mut path = Vec::new();
+    let mut cur = id;
+    let attached = loop {
+        if cur == root_id {
+            break true;
+        }
+        if let Some(&cached) = memo.get(&cur) {
+            break cached;
+        }
+        path.push(cur);
+        match doc.tree.get(cur).and_then(|node| node.parent()) {
+            Some(parent) => cur = parent.id(),
+            None => break false,
+        }
+    };
+    for node_id in path {
+        memo.insert(node_id, attached);
+    }
+    attached
 }
 
 fn prune_dom(
@@ -3237,8 +3264,9 @@ fn prune_dom(
     let mut orphan_candidates = HashSet::new();
     let mut selectors = Vec::new();
     let mut pre_toolbars: HashSet<NodeId> = HashSet::new();
-    let mut micro_buttons: Vec<(NodeId, String)> = Vec::new();
-    let mut micro_anchors: Vec<(NodeId, String, MicroAnchorKind)> = Vec::new();
+    let mut btn_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
+    let mut anchor_groups: HashMap<String, Vec<(NodeId, Option<String>)>> = HashMap::new();
+    let mut base_pairs_cache: Option<HashSet<(Cow<'_, str>, Cow<'_, str>)>> = None;
     hints.comparison_cells = super::html_markdown::comparison_cells(doc);
     hints.tex_typesetter = super::html_markdown::ships_tex_typesetter(doc);
     hints.cells.extend(&hints.comparison_cells);
@@ -3324,7 +3352,9 @@ fn prune_dom(
                 || pre_toolbars.contains(&id)
                 || (ctx.in_pre
                     && (tag == "button"
-                        || el.attr("role") == Some("button")
+                        || el
+                            .attr("role")
+                            .is_some_and(|r| r.eq_ignore_ascii_case("button"))
                         || has_class_token(el, "line-numbers-rows")))
                 || (ctx.in_heading && tag == "button")
             {
@@ -3541,14 +3571,20 @@ fn prune_dom(
                         if let Some(label) = collapsed_node_text(node)
                             .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
                         {
-                            micro_buttons.push((id, label));
+                            btn_groups.entry(label).or_default().push(id);
                         }
                     } else if tag == "a" {
-                        if let Some(kind) = classify_micro_control_anchor(el, page_url) {
+                        if let Some(kind) =
+                            classify_micro_control_anchor(el, page_url, &mut base_pairs_cache)
+                        {
                             if let Some(label) = collapsed_node_text(node)
                                 .filter(|s| s.chars().count() <= MICRO_CONTROL_MAX_LABEL_CHARS)
                             {
-                                micro_anchors.push((id, label, kind));
+                                let frag = match kind {
+                                    MicroAnchorKind::Fragment(f) => Some(f),
+                                    MicroAnchorKind::ActionOrPlaceholder => None,
+                                };
+                                anchor_groups.entry(label).or_default().push((id, frag));
                             }
                         }
                     }
@@ -3606,66 +3642,49 @@ fn prune_dom(
         return HashMap::new();
     }
 
-    if !micro_buttons.is_empty() || !micro_anchors.is_empty() {
-        let mut live_ids: HashSet<NodeId> = HashSet::new();
-        if let Some(root) = doc.tree.get(doc_root_id) {
-            let mut walk = vec![root];
-            while let Some(node) = walk.pop() {
-                live_ids.insert(node.id());
-                for child in node.children() {
-                    walk.push(child);
-                }
-            }
-        }
-
+    if !btn_groups.is_empty() || !anchor_groups.is_empty() {
+        let mut attached_memo: HashMap<NodeId, bool> = HashMap::new();
         let mut micro_detach: Vec<NodeId> = Vec::new();
         let mut suppressed_buttons = 0usize;
         let mut suppressed_anchors = 0usize;
 
-        let mut btn_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
-        for (id, label) in micro_buttons {
-            if live_ids.contains(&id) {
-                btn_groups.entry(label).or_default().push(id);
+        for mut ids in btn_groups.into_values() {
+            if ids.len() < MICRO_BUTTON_MIN_REPEATS {
+                continue;
             }
-        }
-        for ids in btn_groups.into_values() {
+            ids.retain(|&id| is_attached_to_root(doc, doc_root_id, id, &mut attached_memo));
             if ids.len() >= MICRO_BUTTON_MIN_REPEATS {
                 suppressed_buttons += ids.len();
                 micro_detach.extend(ids);
             }
         }
 
-        // Globally exclude any label whose anchors point to >= 2 distinct non-empty `#fragment` targets.
-        let mut label_distinct_fragments: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut live_anchors: Vec<(NodeId, String)> = Vec::new();
-        for (id, label, kind) in micro_anchors {
-            if !live_ids.contains(&id) {
+        for entries in anchor_groups.into_values() {
+            if entries.len() < MICRO_ANCHOR_MIN_REPEATS {
                 continue;
             }
-            if let MicroAnchorKind::Fragment(frag) = kind {
-                if frag.len() > 1 {
-                    label_distinct_fragments
-                        .entry(label.clone())
-                        .or_default()
-                        .insert(frag);
+            let mut live_ids = Vec::with_capacity(entries.len());
+            let mut first_frag: Option<String> = None;
+            let mut distinct_frags = false;
+            for (id, frag) in entries {
+                if !is_attached_to_root(doc, doc_root_id, id, &mut attached_memo) {
+                    continue;
                 }
+                if let Some(f) = frag {
+                    if let Some(first) = &first_frag {
+                        if first != &f {
+                            distinct_frags = true;
+                            break;
+                        }
+                    } else {
+                        first_frag = Some(f);
+                    }
+                }
+                live_ids.push(id);
             }
-            live_anchors.push((id, label));
-        }
-
-        let mut anchor_groups: HashMap<String, Vec<NodeId>> = HashMap::new();
-        for (id, label) in live_anchors {
-            let excluded_distinct_fragments = label_distinct_fragments
-                .get(&label)
-                .is_some_and(|frags| frags.len() >= 2);
-            if !excluded_distinct_fragments {
-                anchor_groups.entry(label).or_default().push(id);
-            }
-        }
-        for ids in anchor_groups.into_values() {
-            if ids.len() >= MICRO_ANCHOR_MIN_REPEATS {
-                suppressed_anchors += ids.len();
-                micro_detach.extend(ids);
+            if !distinct_frags && live_ids.len() >= MICRO_ANCHOR_MIN_REPEATS {
+                suppressed_anchors += live_ids.len();
+                micro_detach.extend(live_ids);
             }
         }
 
@@ -7506,5 +7525,80 @@ mod meta_refresh_tests {
         assert!(doc.content.contains("RunTask"), "{}", doc.content);
         // Plain repeated buttons outside forms are still pruned.
         assert!(!doc.content.contains("NoiseBtn"), "{}", doc.content);
+    }
+
+    #[test]
+    fn external_pre_sibling_toolbar_preserves_wrapped_oversized_controls() {
+        let base = Url::parse("https://docs.example.dev/toolbar").unwrap();
+        let html = r#"<!doctype html><html><body><main>
+            <div class="code-block">
+                <pre><code class="language-rust">fn kept_with_oversized() {}</code></pre>
+                <div><button>Very long descriptive action label over thirty two bytes</button></div>
+            </div>
+            <div class="code-block">
+                <pre><code class="language-rust">fn kept_with_mixed() {}</code></pre>
+                <div><button>CopyMix</button><button>Another very long descriptive button label exceeding limit</button></div>
+            </div>
+        </main></body></html>"#;
+
+        let (md, _, _) = ParsedHtml::parse(html).into_markdown_with_gates(
+            ExtractionScope::Clean,
+            RevealPolicy::None,
+            &base,
+            true,
+            true,
+        );
+        assert!(md.contains("fn kept_with_oversized() {}"), "{md}");
+        assert!(
+            md.contains("Very long descriptive action label over thirty two bytes"),
+            "wrapped oversized button must survive external toolbar pruning: {md}"
+        );
+        assert!(md.contains("fn kept_with_mixed() {}"), "{md}");
+        assert!(
+            md.contains("Another very long descriptive button label exceeding limit"),
+            "oversized sibling control in mixed wrapper must survive: {md}"
+        );
+        assert!(
+            !md.contains("CopyMix"),
+            "short control in mixed wrapper is still pruned: {md}"
+        );
+    }
+
+    #[test]
+    fn visible_password_input_metric_tracks_visibility_and_excluded_containers() {
+        // Standalone visible password input (even outside <form> or with non-login submit) sets has_visible_password_input.
+        for html in [
+            r#"<main><input type="password" name="pw"></main>"#,
+            r#"<main><form><input type="password"><button>Sign up</button></form></main>"#,
+            r#"<main><form><input type="password"><button>Log in</button></form></main>"#,
+        ] {
+            let m = ParsedHtml::parse(html).text_metrics();
+            assert!(m.has_password_input, "expected has_password_input: {html}");
+            assert!(
+                m.has_visible_password_input,
+                "expected has_visible_password_input: {html}"
+            );
+        }
+
+        // Hidden elements and excluded chrome containers keep has_visible_password_input == false.
+        for html in [
+            r#"<div hidden><input type="password"></div>"#,
+            r#"<div style="display:none"><input type="password"></div>"#,
+            r#"<div aria-hidden="true"><input type="password"></div>"#,
+            r#"<main><input type="password" hidden></main>"#,
+            r#"<header><input type="password"></header>"#,
+            r#"<nav><input type="password"></nav>"#,
+            r#"<aside><input type="password"></aside>"#,
+            r#"<dialog open><input type="password"></dialog>"#,
+            r#"<div role="dialog"><input type="password"></div>"#,
+            r#"<div role="navigation"><input type="password"></div>"#,
+        ] {
+            let m = ParsedHtml::parse(html).text_metrics();
+            assert!(m.has_password_input, "expected has_password_input: {html}");
+            assert!(
+                !m.has_visible_password_input,
+                "must NOT set has_visible_password_input: {html}"
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -155,6 +156,25 @@ impl BoundedWriter {
         self.truncated || self.buf.len() >= self.limit
     }
 
+    fn remaining(&self) -> usize {
+        if self.truncated {
+            0
+        } else {
+            self.limit.saturating_sub(self.buf.len())
+        }
+    }
+
+    /// Check whether the writer is full right before emitting a remaining item;
+    /// if so, record structural truncation so exact-budget exhaustion never hides omissions.
+    fn check_full_before_item(&mut self) -> bool {
+        if self.is_full() {
+            self.mark_structural_truncation();
+            true
+        } else {
+            false
+        }
+    }
+
     fn push_str(&mut self, s: &str) -> bool {
         if self.truncated {
             if !s.is_empty() {
@@ -237,8 +257,32 @@ fn truncate_chars(s: &str, max_chars: usize) -> (String, bool) {
     (out, false)
 }
 
-fn strip_cell_escapes_preserving_ws_controls(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.bytes().any(|b| matches!(b, 0x0B | 0x0C | 0x1C..=0x1F)) {
+fn strip_cell_escapes_preserving_ws_controls(raw: &str) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let mut has_ws_c0 = false;
+    let mut has_other_term_ctrl = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, 0x0B | 0x0C | 0x1C..=0x1F) {
+            has_ws_c0 = true;
+        } else if (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            || b == 0x7F
+            || (b == 0xC2
+                && bytes
+                    .get(idx + 1)
+                    .is_some_and(|&n| (0x80..=0x9F).contains(&n)))
+        {
+            has_other_term_ctrl = true;
+        }
+        if has_ws_c0 && has_other_term_ctrl {
+            break;
+        }
+    }
+    if !has_other_term_ctrl {
+        // No ESC/CSI/OSC/C1/non-whitespace C0 sequences exist; any bare VT/FF/FS..US
+        // controls are normalized directly to `' '` in `escape_cell_inner`.
+        return Cow::Borrowed(raw);
+    }
+    if !has_ws_c0 {
         return super::strip_terminal_escapes_and_controls_cow(raw);
     }
     // Map bare whitespace/separator C0 controls (VT, FF, FS..US) to `\t` before
@@ -254,13 +298,16 @@ fn strip_cell_escapes_preserving_ws_controls(raw: &str) -> std::borrow::Cow<'_, 
             }
         })
         .collect();
-    std::borrow::Cow::Owned(super::strip_terminal_escapes_and_controls_cow(&mapped).into_owned())
+    match super::strip_terminal_escapes_and_controls_cow(&mapped) {
+        Cow::Owned(cleaned) => Cow::Owned(cleaned),
+        Cow::Borrowed(_) => Cow::Owned(mapped),
+    }
 }
 
-pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
+fn escape_cell_inner(raw: &str, max_chars: usize, is_md: bool) -> (String, bool) {
     let raw = strip_cell_escapes_preserving_ws_controls(raw);
     let raw = raw.as_ref();
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 16));
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars + if is_md { 16 } else { 8 }));
     let mut count = 0usize;
     let mut last_space = false;
     let mut truncated = false;
@@ -270,12 +317,8 @@ pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
             truncated = true;
             break;
         }
-        let normalized = if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
-            ' '
-        } else {
-            ch
-        };
-        if normalized == ' ' {
+        let is_ws_ctrl = matches!(ch, '\n' | '\r' | '\t') || ch.is_control();
+        if is_ws_ctrl || (is_md && ch == ' ') {
             if !cleaned.is_empty() && !last_space {
                 cleaned.push(' ');
                 count += 1;
@@ -284,50 +327,49 @@ pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
             continue;
         }
         last_space = false;
-        match normalized {
-            '|' => cleaned.push_str("\\|"),
-            '`' => cleaned.push_str("\\`"),
-            '\\' => cleaned.push_str("\\\\"),
-            c => cleaned.push(c),
+        if is_md {
+            match ch {
+                '|' => cleaned.push_str("\\|"),
+                '`' => cleaned.push_str("\\`"),
+                '\\' => cleaned.push_str("\\\\"),
+                c => cleaned.push(c),
+            }
+        } else {
+            cleaned.push(ch);
         }
         count += 1;
     }
-    let trimmed = cleaned.trim();
-    let escaped_html = escape_html_tags_in_md_cell(trimmed);
-    let result = if escaped_html.starts_with('#') {
-        format!("\\{escaped_html}")
-    } else {
-        escaped_html.into_owned()
+    cleaned.truncate(cleaned.trim_end().len());
+    let lead = cleaned.len() - cleaned.trim_start().len();
+    if lead > 0 {
+        cleaned.drain(..lead);
+    }
+    if !is_md {
+        return (cleaned, truncated);
+    }
+    let result = match escape_html_tags_in_md_cell(&cleaned) {
+        Cow::Owned(mut s) => {
+            if s.starts_with('#') {
+                s.insert(0, '\\');
+            }
+            s
+        }
+        Cow::Borrowed(_) => {
+            if cleaned.starts_with('#') {
+                cleaned.insert(0, '\\');
+            }
+            cleaned
+        }
     };
     (result, truncated)
 }
 
+pub(super) fn escape_md_cell(raw: &str, max_chars: usize) -> (String, bool) {
+    escape_cell_inner(raw, max_chars, true)
+}
+
 fn escape_text_cell(raw: &str, max_chars: usize) -> (String, bool) {
-    let raw = strip_cell_escapes_preserving_ws_controls(raw);
-    let raw = raw.as_ref();
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars + 8));
-    let mut count = 0usize;
-    let mut last_space = false;
-    let mut truncated = false;
-    for ch in raw.chars() {
-        if count >= max_chars {
-            cleaned.push('…');
-            truncated = true;
-            break;
-        }
-        if matches!(ch, '\n' | '\r' | '\t') || ch.is_control() {
-            if !cleaned.is_empty() && !last_space {
-                cleaned.push(' ');
-                count += 1;
-                last_space = true;
-            }
-        } else {
-            last_space = false;
-            cleaned.push(ch);
-            count += 1;
-        }
-    }
-    (cleaned.trim().to_string(), truncated)
+    escape_cell_inner(raw, max_chars, false)
 }
 
 fn escape_html_bounded(raw: &str, budget: usize) -> (String, bool) {
@@ -402,6 +444,18 @@ fn pretty_json_bounded(val: &Value, max_bytes: usize) -> (String, bool) {
     }
     let text = String::from_utf8(bytes).unwrap_or_default();
     (text, w.truncated)
+}
+
+fn scalar_summary_cow(val: &Value) -> Cow<'_, str> {
+    match val {
+        Value::Null => Cow::Borrowed("null"),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Array(arr) if arr.is_empty() => Cow::Borrowed("[]"),
+        Value::Object(map) if map.is_empty() => Cow::Borrowed("{}"),
+        _ => Cow::Owned(scalar_summary(val)),
+    }
 }
 
 fn scalar_summary(val: &Value) -> String {
@@ -586,11 +640,11 @@ fn render_full_mode(
 
 fn collect_object_columns(items: &[&serde_json::Map<String, Value>]) -> (Vec<String>, bool) {
     let mut cols: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut wide = false;
     for map in items.iter().take(MAX_DATA_TABLE_ROWS) {
         for key in map.keys() {
-            if seen.insert(key.clone()) {
+            if seen.insert(key.as_str()) {
                 if cols.len() >= MAX_DATA_TABLE_COLS {
                     wide = true;
                 } else {
@@ -608,7 +662,7 @@ fn write_md_table(
     rows: &[Vec<String>],
     total_rows: usize,
 ) {
-    if headers.is_empty() || w.is_full() {
+    if headers.is_empty() || w.check_full_before_item() {
         return;
     }
     let header_cells: Vec<String> = headers
@@ -619,7 +673,7 @@ fn write_md_table(
     w.push_line(&format!("| {} |", header_cells.join(" | ")));
     w.push_line(&format!("| {} |", sep_cells.join(" | ")));
     for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         let mut cells = Vec::with_capacity(headers.len());
@@ -644,7 +698,7 @@ fn write_text_table(
     rows: &[Vec<String>],
     total_rows: usize,
 ) {
-    if headers.is_empty() || w.is_full() {
+    if headers.is_empty() || w.check_full_before_item() {
         return;
     }
     let header_cells: Vec<String> = headers
@@ -653,7 +707,7 @@ fn write_text_table(
         .collect();
     w.push_line(&header_cells.join("\t"));
     for row in rows.iter().take(MAX_DATA_TABLE_ROWS) {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         let mut cells = Vec::with_capacity(headers.len());
@@ -679,13 +733,13 @@ fn write_vertical_records_md(
 ) {
     let hashes = "#".repeat(heading_level.clamp(2, 6));
     for (idx, pairs) in records.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         w.push_line(&format!("{hashes} Record {}", idx + 1));
         w.push_line("");
         for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
-            if w.is_full() {
+            if w.check_full_before_item() {
                 break;
             }
             let ek = w.escape_md_cell(k, MAX_DATA_CELL_CHARS);
@@ -708,12 +762,12 @@ fn write_vertical_records_text(
     total_rows: usize,
 ) {
     for (idx, pairs) in records.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         w.push_line(&format!("[Record {}]", idx + 1));
         for (k, v) in pairs.iter().take(MAX_DATA_TOP_KEYS) {
-            if w.is_full() {
+            if w.check_full_before_item() {
                 break;
             }
             let ek = w.escape_text_cell(k, MAX_DATA_CELL_CHARS);
@@ -737,6 +791,19 @@ fn write_json_array(
     heading_level: usize,
     depth: usize,
 ) {
+    let obj_refs: Vec<&serde_json::Map<String, Value>> =
+        arr.iter().filter_map(Value::as_object).collect();
+    write_json_array_with_objs(w, arr, &obj_refs, is_md, heading_level, depth);
+}
+
+fn write_json_array_with_objs(
+    w: &mut BoundedWriter,
+    arr: &[Value],
+    obj_refs: &[&serde_json::Map<String, Value>],
+    is_md: bool,
+    heading_level: usize,
+    depth: usize,
+) {
     if arr.is_empty() {
         w.push_line(if is_md { "_Empty array._" } else { "(empty)" });
         return;
@@ -751,10 +818,8 @@ fn write_json_array(
         ));
         return;
     }
-    let obj_refs: Vec<&serde_json::Map<String, Value>> =
-        arr.iter().filter_map(Value::as_object).collect();
     if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
-        let (cols, wide) = collect_object_columns(&obj_refs);
+        let (cols, wide) = collect_object_columns(obj_refs);
         if !cols.is_empty() && !wide {
             let mut lossy = false;
             let rows: Vec<Vec<String>> = obj_refs
@@ -819,7 +884,7 @@ fn write_json_array(
     }
 
     for (idx, item) in arr.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         if is_lossy_scalar_summary(item) {
@@ -857,6 +922,8 @@ const JSON_DISTILL_MAX_TABLE_COLS: usize = 8;
 const JSON_DISTILL_MAX_VERTICAL_COLS: usize = 12;
 const JSON_DISTILL_MAX_FLATTEN_SUBKEYS: usize = 32;
 const JSON_DISTILL_MAX_RAW_KEYS: usize = 512;
+const MAX_OMITTED_COL_FOOTER_BYTES: usize = 2048;
+const MAX_OMITTED_COL_CANDIDATES: usize = 700;
 const MAX_EMBEDDED_HTML_BYTES: usize = 4096;
 
 const PRIMARY_TITLE_KEYS: &[&str] = &[
@@ -985,10 +1052,26 @@ fn format_epoch_annotation(raw: i64) -> Option<String> {
     ))
 }
 
-fn format_json_scalar(key: &str, val: &Value) -> String {
-    if is_date_key(key) {
+fn format_json_scalar_with_date(is_date: bool, val: &Value) -> String {
+    if is_date {
         if let Value::Number(n) = val {
             if let Some(raw) = n.as_i64() {
+                if let Some(annotated) = format_epoch_annotation(raw) {
+                    return annotated;
+                }
+            }
+        }
+    }
+    scalar_summary(val)
+}
+
+fn format_json_scalar(key: &str, val: &Value) -> String {
+    if let Value::Number(n) = val {
+        if let Some(raw) = n.as_i64() {
+            if ((1_000_000_000..=4_000_000_000).contains(&raw)
+                || (1_000_000_000_000..=4_000_000_000_000).contains(&raw))
+                && is_date_key(key)
+            {
                 if let Some(annotated) = format_epoch_annotation(raw) {
                     return annotated;
                 }
@@ -1008,34 +1091,52 @@ struct ParsedHtmlTag<'a> {
     preceded_by_ident: bool,
 }
 
+fn lower_ascii_bytes<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a [u8]> {
+    let len = s.len();
+    if len == 0 || len > N {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(&buf[..len])
+}
+
 fn is_known_html_bool_attr(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("data-")
-        || lower.starts_with("aria-")
-        || matches!(
-            lower.as_str(),
-            "hidden"
-                | "reversed"
-                | "ismap"
-                | "nowrap"
-                | "noshade"
-                | "open"
-                | "disabled"
-                | "checked"
-                | "readonly"
-                | "required"
-                | "multiple"
-                | "selected"
-                | "download"
-                | "defer"
-                | "async"
-                | "controls"
-                | "loop"
-                | "muted"
-                | "playsinline"
-                | "itemscope"
-                | "inert"
-        )
+    if name.len() >= 5
+        && (name.as_bytes()[..5].eq_ignore_ascii_case(b"data-")
+            || name.as_bytes()[..5].eq_ignore_ascii_case(b"aria-"))
+    {
+        return true;
+    }
+    let mut buf = [0u8; 11];
+    let Some(lower) = lower_ascii_bytes(name, &mut buf) else {
+        return false;
+    };
+    matches!(
+        lower,
+        b"hidden"
+            | b"reversed"
+            | b"ismap"
+            | b"nowrap"
+            | b"noshade"
+            | b"open"
+            | b"disabled"
+            | b"checked"
+            | b"readonly"
+            | b"required"
+            | b"multiple"
+            | b"selected"
+            | b"download"
+            | b"defer"
+            | b"async"
+            | b"controls"
+            | b"loop"
+            | b"muted"
+            | b"playsinline"
+            | b"itemscope"
+            | b"inert"
+    )
 }
 
 fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
@@ -1119,6 +1220,7 @@ fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
                     i += 1;
                 }
                 let attr_name = &s[attr_start..i];
+                let attr_end = i;
                 while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
@@ -1176,6 +1278,7 @@ fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
                         has_src_attr = true;
                     }
                 } else {
+                    i = attr_end;
                     let valid_bool_end = match bytes.get(i).copied() {
                         Some(b'>') => true,
                         Some(b'/') => bytes.get(i + 1) == Some(&b'>'),
@@ -1202,157 +1305,185 @@ fn parse_html_tag_at(s: &str, lt: usize) -> Option<ParsedHtmlTag<'_>> {
     })
 }
 
-fn is_embedded_html_tag(lower: &str) -> bool {
+fn is_embedded_html_tag(name: &str) -> bool {
+    let mut buf = [0u8; 10];
+    lower_ascii_bytes(name, &mut buf).is_some_and(is_embedded_html_tag_lower)
+}
+
+fn is_embedded_html_tag_lower(lower: &[u8]) -> bool {
     matches!(
         lower,
-        "p" | "br"
-            | "div"
-            | "span"
-            | "a"
-            | "ul"
-            | "ol"
-            | "li"
-            | "pre"
-            | "code"
-            | "strong"
-            | "em"
-            | "b"
-            | "i"
-            | "blockquote"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "table"
-            | "tr"
-            | "td"
-            | "th"
-            | "img"
-            | "hr"
-            | "dl"
-            | "dt"
-            | "dd"
+        b"p" | b"br"
+            | b"div"
+            | b"span"
+            | b"a"
+            | b"ul"
+            | b"ol"
+            | b"li"
+            | b"pre"
+            | b"code"
+            | b"strong"
+            | b"em"
+            | b"b"
+            | b"i"
+            | b"blockquote"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"table"
+            | b"tr"
+            | b"td"
+            | b"th"
+            | b"img"
+            | b"hr"
+            | b"dl"
+            | b"dt"
+            | b"dd"
     )
 }
 
-fn is_gfm_html_tag(lower: &str) -> bool {
-    is_embedded_html_tag(lower)
+fn is_gfm_html_tag(name: &str) -> bool {
+    let mut buf = [0u8; 10];
+    let Some(lower) = lower_ascii_bytes(name, &mut buf) else {
+        return false;
+    };
+    is_embedded_html_tag_lower(lower)
         || matches!(
             lower,
-            "mark"
-                | "script"
-                | "style"
-                | "iframe"
-                | "svg"
-                | "math"
-                | "canvas"
-                | "object"
-                | "embed"
-                | "video"
-                | "audio"
-                | "source"
-                | "details"
-                | "summary"
-                | "dialog"
-                | "template"
-                | "noscript"
-                | "form"
-                | "input"
-                | "button"
-                | "select"
-                | "option"
-                | "textarea"
-                | "label"
-                | "fieldset"
-                | "legend"
-                | "thead"
-                | "tbody"
-                | "tfoot"
-                | "caption"
-                | "colgroup"
-                | "col"
-                | "del"
-                | "ins"
-                | "sub"
-                | "sup"
-                | "small"
-                | "kbd"
-                | "samp"
-                | "var"
-                | "abbr"
-                | "cite"
-                | "q"
-                | "s"
-                | "u"
-                | "font"
-                | "center"
-                | "marquee"
-                | "nav"
-                | "main"
-                | "article"
-                | "section"
-                | "header"
-                | "footer"
-                | "aside"
-                | "figure"
-                | "figcaption"
-                | "link"
-                | "meta"
-                | "base"
-                | "title"
-                | "head"
-                | "body"
-                | "html"
+            b"mark"
+                | b"script"
+                | b"style"
+                | b"iframe"
+                | b"svg"
+                | b"math"
+                | b"canvas"
+                | b"object"
+                | b"embed"
+                | b"video"
+                | b"audio"
+                | b"source"
+                | b"details"
+                | b"summary"
+                | b"dialog"
+                | b"template"
+                | b"noscript"
+                | b"form"
+                | b"input"
+                | b"button"
+                | b"select"
+                | b"option"
+                | b"textarea"
+                | b"label"
+                | b"fieldset"
+                | b"legend"
+                | b"thead"
+                | b"tbody"
+                | b"tfoot"
+                | b"caption"
+                | b"colgroup"
+                | b"col"
+                | b"del"
+                | b"ins"
+                | b"sub"
+                | b"sup"
+                | b"small"
+                | b"kbd"
+                | b"samp"
+                | b"var"
+                | b"abbr"
+                | b"cite"
+                | b"q"
+                | b"s"
+                | b"u"
+                | b"font"
+                | b"center"
+                | b"marquee"
+                | b"nav"
+                | b"main"
+                | b"article"
+                | b"section"
+                | b"header"
+                | b"footer"
+                | b"aside"
+                | b"figure"
+                | b"figcaption"
+                | b"link"
+                | b"meta"
+                | b"base"
+                | b"title"
+                | b"head"
+                | b"body"
+                | b"html"
         )
 }
 
-fn escape_html_tags_in_md_cell(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('<') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let bytes = s.as_bytes();
-    let mut closing_positions: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut scan = 0;
-    while let Some(rel) = s[scan..].find('<') {
-        let lt = scan + rel;
-        if let Some(tag) = parse_html_tag_at(s, lt) {
-            if tag.is_closing {
-                let lower = tag.name.to_ascii_lowercase();
-                if is_gfm_html_tag(&lower) {
-                    closing_positions.insert(lower, lt);
-                }
-            }
-            scan = tag.end + 1;
-        } else {
-            scan = lt + 1;
-        }
-    }
+enum HtmlToken<'a> {
+    Comment {
+        start: usize,
+        end: usize,
+    },
+    Tag {
+        start: usize,
+        tag: ParsedHtmlTag<'a>,
+    },
+}
 
-    let mut escape_spans: Vec<(usize, usize)> = Vec::new();
+fn scan_html_tokens(
+    s: &str,
+    include_comments: bool,
+) -> (Vec<HtmlToken<'_>>, HashMap<unicase::Ascii<&'_ str>, usize>) {
+    let mut tokens = Vec::new();
+    let mut closing_positions: HashMap<unicase::Ascii<&str>, usize> = HashMap::new();
     let mut i = 0;
     while let Some(rel) = s[i..].find('<') {
         let lt = i + rel;
-        if s[lt..].starts_with("<!--") {
+        if include_comments && s[lt..].starts_with("<!--") {
             let end = s[lt + 4..]
                 .find("-->")
                 .map(|off| lt + 4 + off + 2)
                 .unwrap_or(lt + 3);
-            escape_spans.push((lt, end));
+            tokens.push(HtmlToken::Comment { start: lt, end });
             i = end + 1;
             continue;
         }
         if let Some(tag) = parse_html_tag_at(s, lt) {
-            let lower = tag.name.to_ascii_lowercase();
-            if is_gfm_html_tag(&lower) {
-                let is_void_br_hr = matches!(lower.as_str(), "br" | "hr")
+            let next = tag.end + 1;
+            if is_gfm_html_tag(tag.name) {
+                if tag.is_closing {
+                    closing_positions.insert(unicase::Ascii::new(tag.name), lt);
+                }
+                tokens.push(HtmlToken::Tag { start: lt, tag });
+            }
+            i = next;
+        } else {
+            i = lt + 1;
+        }
+    }
+    (tokens, closing_positions)
+}
+
+fn escape_html_tags_in_md_cell(s: &str) -> Cow<'_, str> {
+    if !s.contains('<') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let (tokens, closing_positions) = scan_html_tokens(s, true);
+
+    let mut escape_spans: Vec<(usize, usize)> = Vec::new();
+    for token in tokens {
+        match token {
+            HtmlToken::Comment { start, end } => escape_spans.push((start, end)),
+            HtmlToken::Tag { start, tag } => {
+                let is_void_br_hr = (tag.name.eq_ignore_ascii_case("br")
+                    || tag.name.eq_ignore_ascii_case("hr"))
                     && (tag.is_self_closing
                         || !tag.preceded_by_ident
                         || tag.name.bytes().all(|b| b.is_ascii_lowercase()));
                 let has_matching_close = closing_positions
-                    .get(&lower)
+                    .get(&unicase::Ascii::new(tag.name))
                     .is_some_and(|&close_pos| close_pos > tag.end);
                 let should_escape = if tag.is_closing {
                     true
@@ -1367,17 +1498,14 @@ fn escape_html_tags_in_md_cell(s: &str) -> std::borrow::Cow<'_, str> {
                             && tag.name.bytes().all(|b| b.is_ascii_lowercase()))
                 };
                 if should_escape {
-                    escape_spans.push((lt, tag.end));
+                    escape_spans.push((start, tag.end));
                 }
             }
-            i = tag.end + 1;
-            continue;
         }
-        i = lt + 1;
     }
 
     if escape_spans.is_empty() {
-        return std::borrow::Cow::Borrowed(s);
+        return Cow::Borrowed(s);
     }
 
     let mut out = String::with_capacity(s.len() + escape_spans.len() * 6);
@@ -1398,43 +1526,38 @@ fn escape_html_tags_in_md_cell(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out.push_str(&s[cursor..]);
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
 fn looks_like_embedded_html(s: &str) -> bool {
     if s.len() > MAX_EMBEDDED_HTML_BYTES || !s.contains('<') || !s.contains('>') {
         return false;
     }
-    let mut open_tags: Vec<(String, usize, bool)> = Vec::new();
-    let mut close_tags: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let (tokens, closing_positions) = scan_html_tokens(s, false);
     let mut structural_count = 0usize;
     let mut anchored_lower_p_count = 0usize;
 
-    let mut i = 0;
-    while let Some(rel) = s[i..].find('<') {
-        let lt = i + rel;
-        let Some(tag) = parse_html_tag_at(s, lt) else {
-            i = lt + 1;
+    for token in tokens {
+        let HtmlToken::Tag { tag, .. } = token else {
             continue;
         };
-        let lower = tag.name.to_ascii_lowercase();
-        if !is_embedded_html_tag(&lower) {
-            i = tag.end + 1;
+        if tag.is_closing || !is_embedded_html_tag(tag.name) {
             continue;
         }
-        if tag.is_closing {
-            close_tags.insert(lower, lt);
-            i = tag.end + 1;
-            continue;
+        if closing_positions
+            .get(&unicase::Ascii::new(tag.name))
+            .is_some_and(|&pos| pos > tag.end)
+        {
+            return true;
         }
         // Unambiguous void HTML tags (`<br>`, `<br/>`, `<hr>`, `<img src=...>`).
-        if matches!(lower.as_str(), "br" | "hr") {
+        if tag.name.eq_ignore_ascii_case("br") || tag.name.eq_ignore_ascii_case("hr") {
             let is_lower = tag.name.bytes().all(|b| b.is_ascii_lowercase());
             if tag.is_self_closing || !tag.preceded_by_ident || is_lower {
                 return true;
             }
         }
-        if lower == "img" && tag.has_src_attr {
+        if tag.name.eq_ignore_ascii_case("img") && tag.has_src_attr {
             return true;
         }
         // Count unambiguous structural / multi-letter open tags (never bare single-letter
@@ -1443,7 +1566,7 @@ fn looks_like_embedded_html(s: &str) -> bool {
             if tag.has_attrs || !tag.preceded_by_ident {
                 structural_count += 1;
             }
-        } else if lower == "p" {
+        } else if tag.name.eq_ignore_ascii_case("p") {
             let is_lower = tag.name.bytes().all(|b| b.is_ascii_lowercase());
             if tag.has_attrs || (!tag.preceded_by_ident && is_lower) {
                 structural_count += 1;
@@ -1451,16 +1574,8 @@ fn looks_like_embedded_html(s: &str) -> bool {
                 anchored_lower_p_count += 1;
             }
         }
-        open_tags.push((lower, tag.end, tag.has_attrs));
-        i = tag.end + 1;
     }
 
-    if open_tags
-        .iter()
-        .any(|(name, open_end, _)| close_tags.get(name).is_some_and(|&pos| pos > *open_end))
-    {
-        return true;
-    }
     structural_count >= 2
         || (structural_count >= 1 && structural_count + anchored_lower_p_count >= 2)
 }
@@ -1549,7 +1664,7 @@ fn write_envelope_metadata(
     is_md: bool,
 ) {
     let mut emit_kv = |k: &str, v: &Value| {
-        if w.is_full() {
+        if w.check_full_before_item() {
             return;
         }
         if is_lossy_scalar_summary(v) {
@@ -1590,135 +1705,302 @@ fn write_envelope_metadata(
     }
 }
 
-enum DistilledPath {
-    Top(String),
-    Nested(String, String),
+/// Borrowed column path and disambiguated display name avoiding quadratic
+/// string cloning when flattening nested sub-keys under large parent keys.
+#[derive(Clone, Copy)]
+enum DistilledPath<'a> {
+    Top(&'a str),
+    Nested {
+        parent: &'a str,
+        sub: &'a str,
+        arrow: bool,
+        suffix: u32,
+    },
 }
 
-struct DistilledCol {
-    name: String,
-    path: DistilledPath,
-    is_nested: bool,
-}
-
-impl DistilledCol {
-    fn get<'a>(&self, map: &'a serde_json::Map<String, Value>) -> Option<&'a Value> {
-        match &self.path {
-            DistilledPath::Top(k) => map.get(k),
-            DistilledPath::Nested(parent, child) => map.get(parent)?.as_object()?.get(child),
+fn format_suffix_bytes(mut val: u32, buf: &mut [u8; 12]) -> &[u8] {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
         }
     }
+    pos -= 1;
+    buf[pos] = b'#';
+    &buf[pos..]
 }
 
-struct CollectedDistilledCols {
-    cols: Vec<DistilledCol>,
-    dropped_cols: Vec<String>,
-    truncated_keys: bool,
-    seen_raw: HashSet<String>,
-    flattened_subkeys: std::collections::HashMap<String, HashSet<String>>,
+impl<'a> DistilledPath<'a> {
+    fn is_nested(self) -> bool {
+        matches!(self, Self::Nested { .. })
+    }
+
+    fn get(self, map: &'a serde_json::Map<String, Value>) -> Option<&'a Value> {
+        match self {
+            Self::Top(k) => map.get(k),
+            Self::Nested { parent, sub, .. } => map.get(parent)?.as_object()?.get(sub),
+        }
+    }
+
+    fn as_slices<'b>(self, suffix_buf: &'b mut [u8; 12]) -> [&'b [u8]; 4]
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Top(s) => [s.as_bytes(), b"", b"", b""],
+            Self::Nested {
+                parent,
+                sub,
+                arrow,
+                suffix,
+            } => {
+                let sep: &[u8] = if arrow { b"->" } else { b"." };
+                let tail = if suffix > 0 {
+                    format_suffix_bytes(suffix, suffix_buf)
+                } else {
+                    b""
+                };
+                [parent.as_bytes(), sep, sub.as_bytes(), tail]
+            }
+        }
+    }
+
+    fn is_date_key(self) -> bool {
+        match self {
+            Self::Top(k) => is_date_key(k),
+            Self::Nested { sub, suffix: 0, .. } => is_date_key(sub),
+            Self::Nested { sub, suffix, .. } => is_date_key(&format!("{sub}#{suffix}")),
+        }
+    }
+
+    fn to_bounded_cow(self, max_chars: usize) -> Cow<'a, str> {
+        let Self::Nested {
+            parent,
+            sub,
+            arrow,
+            suffix,
+        } = self
+        else {
+            let Self::Top(k) = self else { unreachable!() };
+            return Cow::Borrowed(k);
+        };
+        let need = max_chars.saturating_add(1);
+        if parent.len() >= need {
+            let (mut visible, mut last_sp) = (0usize, true);
+            for (idx, &b) in parent.as_bytes().iter().enumerate() {
+                if !(0x20..=0x7e).contains(&b) {
+                    break;
+                }
+                if b == b' ' {
+                    if !last_sp {
+                        visible += 1;
+                        last_sp = true;
+                    }
+                } else {
+                    visible += 1;
+                    last_sp = false;
+                }
+                if visible >= need {
+                    return Cow::Borrowed(&parent[..idx + 1]);
+                }
+            }
+        }
+        let sep = if arrow { "->" } else { "." };
+        let mut out = String::with_capacity(
+            parent.len() + sep.len() + sub.len() + if suffix > 0 { 8 } else { 0 },
+        );
+        out.push_str(parent);
+        out.push_str(sep);
+        out.push_str(sub);
+        if suffix > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "#{suffix}");
+        }
+        Cow::Owned(out)
+    }
 }
 
-fn allocate_flattened_col_name(
-    parent: &str,
-    sub: &str,
-    reserved_top: &HashSet<String>,
-    used: &mut HashSet<String>,
+impl PartialEq for DistilledPath<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Self::Top(a), Self::Top(b)) = (*self, *other) {
+            return a == b;
+        }
+        let (mut buf_a, mut buf_b) = ([0u8; 12], [0u8; 12]);
+        let (a, b) = (self.as_slices(&mut buf_a), other.as_slices(&mut buf_b));
+        let len_a: usize = a.iter().map(|s| s.len()).sum();
+        let len_b: usize = b.iter().map(|s| s.len()).sum();
+        len_a == len_b
+            && a.into_iter()
+                .flat_map(|s| s.iter().copied())
+                .eq(b.into_iter().flat_map(|s| s.iter().copied()))
+    }
+}
+
+impl Eq for DistilledPath<'_> {}
+
+impl std::hash::Hash for DistilledPath<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut buf = [0u8; 12];
+        for slice in self.as_slices(&mut buf) {
+            if !slice.is_empty() {
+                state.write(slice);
+            }
+        }
+        state.write_u8(0xff);
+    }
+}
+
+fn escape_col_name(
+    w: &mut BoundedWriter,
+    path: DistilledPath<'_>,
+    is_md: bool,
+    max_chars: usize,
 ) -> String {
-    let dotted = format!("{parent}.{sub}");
-    if !reserved_top.contains(&dotted) && !used.contains(&dotted) {
-        used.insert(dotted.clone());
-        return dotted;
+    let raw = path.to_bounded_cow(max_chars);
+    if is_md {
+        w.escape_md_cell(raw.as_ref(), max_chars)
+    } else {
+        w.escape_text_cell(raw.as_ref(), max_chars)
     }
-    let arrow = format!("{parent}->{sub}");
-    if !reserved_top.contains(&arrow) && !used.contains(&arrow) {
-        used.insert(arrow.clone());
-        return arrow;
+}
+
+struct DistilledCol<'a> {
+    path: DistilledPath<'a>,
+    is_date: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ColHtmlScan {
+    Unknown,
+    Clean,
+    FirstHit(usize),
+}
+
+struct CollectedDistilledCols<'a> {
+    cols: Vec<DistilledCol<'a>>,
+    dropped_cols: Vec<DistilledPath<'a>>,
+    dropped_overflow: usize,
+    truncated_keys: bool,
+    seen_raw: HashSet<DistilledPath<'a>>,
+    flattened_subkeys: HashMap<&'a str, HashSet<&'a str>>,
+}
+
+fn allocate_flattened_col_path<'a>(
+    parent: &'a str,
+    sub: &'a str,
+    seen_raw: &HashSet<DistilledPath<'a>>,
+    used: &mut HashSet<DistilledPath<'a>>,
+) -> DistilledPath<'a> {
+    for (arrow, suffix) in [(false, 0u32), (true, 0u32)] {
+        let candidate = DistilledPath::Nested {
+            parent,
+            sub,
+            arrow,
+            suffix,
+        };
+        if !seen_raw.contains(&candidate) && !used.contains(&candidate) {
+            used.insert(candidate);
+            return candidate;
+        }
     }
-    let mut suffix = 2usize;
+    let mut suffix = 2u32;
     loop {
-        let candidate = format!("{parent}->{sub}#{suffix}");
-        if !reserved_top.contains(&candidate) && !used.contains(&candidate) {
-            used.insert(candidate.clone());
+        let candidate = DistilledPath::Nested {
+            parent,
+            sub,
+            arrow: true,
+            suffix,
+        };
+        if !seen_raw.contains(&candidate) && !used.contains(&candidate) {
+            used.insert(candidate);
             return candidate;
         }
         suffix += 1;
     }
 }
 
-fn collect_distilled_columns(
-    items: &[&serde_json::Map<String, Value>],
-    flatten_nested: bool,
-) -> CollectedDistilledCols {
+fn collect_distilled_columns<'a>(
+    items: &[&'a serde_json::Map<String, Value>],
+) -> CollectedDistilledCols<'a> {
     let sample_len = items.len().min(MAX_DATA_TABLE_ROWS);
-    let mut raw_keys: Vec<String> = Vec::new();
-    let mut seen_raw = HashSet::new();
+    let mut raw_keys: Vec<&'a str> = Vec::new();
+    let mut seen_raw: HashSet<DistilledPath<'a>> = HashSet::new();
     let mut truncated_keys = false;
     for map in &items[..sample_len] {
         for key in map.keys() {
-            if !seen_raw.contains(key) {
+            let top = DistilledPath::Top(key.as_str());
+            if !seen_raw.contains(&top) {
                 if raw_keys.len() >= JSON_DISTILL_MAX_RAW_KEYS {
                     truncated_keys = true;
                     continue;
                 }
-                seen_raw.insert(key.clone());
-                raw_keys.push(key.clone());
+                seen_raw.insert(top);
+                raw_keys.push(key.as_str());
             }
         }
     }
 
-    let is_wide = raw_keys.len() > JSON_WIDE_COL_THRESHOLD;
-    if !flatten_nested || !is_wide {
+    if raw_keys.len() <= JSON_WIDE_COL_THRESHOLD {
         let cols = raw_keys
             .into_iter()
-            .map(|k| DistilledCol {
-                name: k.clone(),
-                path: DistilledPath::Top(k),
-                is_nested: false,
+            .map(|k| {
+                let path = DistilledPath::Top(k);
+                DistilledCol {
+                    path,
+                    is_date: path.is_date_key(),
+                }
             })
             .collect();
         return CollectedDistilledCols {
             cols,
             dropped_cols: Vec::new(),
+            dropped_overflow: 0,
             truncated_keys,
             seen_raw,
-            flattened_subkeys: std::collections::HashMap::new(),
+            flattened_subkeys: HashMap::new(),
         };
     }
 
-    let reserved_top: HashSet<String> = raw_keys.iter().cloned().collect();
-    let mut used_names: HashSet<String> = HashSet::new();
+    let mut used_names: HashSet<DistilledPath<'a>> = HashSet::new();
     let mut cols = Vec::new();
-    let mut dropped_cols = Vec::new();
-    let mut flattened_subkeys: std::collections::HashMap<String, HashSet<String>> =
-        std::collections::HashMap::new();
+    let mut dropped_cols: Vec<DistilledPath<'a>> = Vec::new();
+    let mut dropped_overflow = 0usize;
+    let mut flattened_subkeys: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
 
     for key in raw_keys {
         let mut has_object = false;
         let mut all_object_or_null = true;
-        let mut subkeys: Vec<String> = Vec::new();
-        let mut seen_sub = HashSet::new();
-        let mut dropped_cap_subs: Vec<String> = Vec::new();
-        let mut seen_dropped_cap = HashSet::new();
-        let mut non_scalar_subs: Vec<String> = Vec::new();
-        let mut seen_non_scalar = HashSet::new();
+        let mut subkeys: Vec<&'a str> = Vec::new();
+        let mut seen_sub: HashSet<&'a str> = HashSet::new();
+        let mut dropped_cap_subs: Vec<&'a str> = Vec::new();
+        let mut local_dropped_overflow = 0usize;
+        let mut non_scalar_subs: Vec<&'a str> = Vec::new();
+        let mut seen_non_scalar: HashSet<&'a str> = HashSet::new();
+        let remaining_dropped_cap = MAX_OMITTED_COL_CANDIDATES.saturating_sub(dropped_cols.len());
         for map in &items[..sample_len] {
-            match map.get(&key) {
+            match map.get(key) {
                 None | Some(Value::Null) => {}
                 Some(Value::Object(sub)) => {
                     has_object = true;
                     for (sk, sv) in sub {
+                        let sk = sk.as_str();
                         if is_scalar(sv)
                             || matches!(sv, Value::Array(a) if a.len() <= 8 && a.iter().all(is_scalar))
                         {
-                            if seen_sub.insert(sk.clone()) {
+                            if seen_sub.insert(sk) {
                                 if subkeys.len() < JSON_DISTILL_MAX_FLATTEN_SUBKEYS {
-                                    subkeys.push(sk.clone());
-                                } else if seen_dropped_cap.insert(sk.clone()) {
-                                    dropped_cap_subs.push(sk.clone());
+                                    subkeys.push(sk);
+                                } else if dropped_cap_subs.len() < remaining_dropped_cap {
+                                    dropped_cap_subs.push(sk);
+                                } else {
+                                    local_dropped_overflow += 1;
                                 }
                             }
-                        } else if seen_non_scalar.insert(sk.clone()) {
-                            non_scalar_subs.push(sk.clone());
+                        } else if seen_non_scalar.insert(sk) {
+                            non_scalar_subs.push(sk);
                         }
                     }
                 }
@@ -1729,64 +2011,93 @@ fn collect_distilled_columns(
             }
         }
         if has_object && all_object_or_null && !subkeys.is_empty() {
-            let subkey_set: HashSet<String> = subkeys.iter().cloned().collect();
+            let subkey_set: HashSet<&'a str> = subkeys.iter().copied().collect();
             for sk in subkeys {
-                let name = allocate_flattened_col_name(&key, &sk, &reserved_top, &mut used_names);
+                let path = allocate_flattened_col_path(key, sk, &seen_raw, &mut used_names);
                 cols.push(DistilledCol {
-                    name,
-                    path: DistilledPath::Nested(key.clone(), sk),
-                    is_nested: true,
+                    path,
+                    is_date: path.is_date_key(),
                 });
             }
-            for sk in dropped_cap_subs {
-                let name = allocate_flattened_col_name(&key, &sk, &reserved_top, &mut used_names);
-                dropped_cols.push(name);
+            if !dropped_cap_subs.is_empty() || local_dropped_overflow > 0 {
                 truncated_keys = true;
             }
-            for sk in non_scalar_subs {
-                if !subkey_set.contains(&sk) && !seen_dropped_cap.contains(&sk) {
-                    let name =
-                        allocate_flattened_col_name(&key, &sk, &reserved_top, &mut used_names);
-                    dropped_cols.push(name);
-                    truncated_keys = true;
+            for sk in dropped_cap_subs.into_iter().chain(
+                non_scalar_subs
+                    .into_iter()
+                    .filter(|sk| !seen_sub.contains(sk)),
+            ) {
+                truncated_keys = true;
+                if dropped_cols.len() < MAX_OMITTED_COL_CANDIDATES {
+                    dropped_cols.push(allocate_flattened_col_path(
+                        key,
+                        sk,
+                        &seen_raw,
+                        &mut used_names,
+                    ));
+                } else {
+                    dropped_overflow += 1;
                 }
             }
+            dropped_overflow += local_dropped_overflow;
             flattened_subkeys.insert(key, subkey_set);
         } else {
-            used_names.insert(key.clone());
+            let path = DistilledPath::Top(key);
+            used_names.insert(path);
             cols.push(DistilledCol {
-                name: key.clone(),
-                path: DistilledPath::Top(key),
-                is_nested: false,
+                path,
+                is_date: path.is_date_key(),
             });
         }
     }
     CollectedDistilledCols {
         cols,
         dropped_cols,
+        dropped_overflow,
         truncated_keys,
         seen_raw,
         flattened_subkeys,
     }
 }
 
-fn write_omitted_columns_footer(w: &mut BoundedWriter, omitted_names: &[String], is_md: bool) {
-    if omitted_names.is_empty() || w.is_full() {
+fn write_omitted_columns_footer(
+    w: &mut BoundedWriter,
+    omitted_names: &[DistilledPath<'_>],
+    extra_omitted: usize,
+    is_md: bool,
+) {
+    let total = omitted_names.len() + extra_omitted;
+    if total == 0 || w.check_full_before_item() {
         return;
     }
+    let footer_cap = MAX_OMITTED_COL_FOOTER_BYTES.min(w.remaining());
+    let mut body = String::new();
+    let mut emitted = 0usize;
+    for &path in omitted_names {
+        let escaped = escape_col_name(w, path, is_md, 128);
+        let sep_len = if emitted == 0 { 0 } else { 2 };
+        if emitted > 0 && body.len() + sep_len + escaped.len() > footer_cap {
+            break;
+        }
+        if emitted > 0 {
+            body.push_str(", ");
+        }
+        body.push_str(&escaped);
+        emitted += 1;
+    }
+    let remaining = total.saturating_sub(emitted);
+    if remaining > 0 {
+        w.mark_structural_truncation();
+        if emitted > 0 {
+            body.push_str(", ");
+        }
+        body.push_str(&format!("... (+{remaining} more)"));
+    }
     if is_md {
-        let escaped: Vec<String> = omitted_names
-            .iter()
-            .map(|name| w.escape_md_cell(name, 128))
-            .collect();
         w.push_line("");
-        w.push_line(&format!("_Omitted columns: {}._", escaped.join(", ")));
+        w.push_line(&format!("_Omitted columns: {body}._"));
     } else {
-        let escaped: Vec<String> = omitted_names
-            .iter()
-            .map(|name| w.escape_text_cell(name, 128))
-            .collect();
-        w.push_line(&format!("[Omitted columns: {}]", escaped.join(", ")));
+        w.push_line(&format!("[Omitted columns: {body}]"));
     }
 }
 
@@ -1800,70 +2111,77 @@ fn is_empty_json_cell(val: Option<&Value>) -> bool {
 
 fn write_shared_fields_block(
     w: &mut BoundedWriter,
-    constant_fields: &[(String, String)],
-    empty_fields: &[String],
+    constant_fields: &[(DistilledPath<'_>, String)],
+    empty_fields: &[DistilledPath<'_>],
     is_md: bool,
     heading_level: usize,
 ) {
-    if (constant_fields.is_empty() && empty_fields.is_empty()) || w.is_full() {
+    if (constant_fields.is_empty() && empty_fields.is_empty()) || w.check_full_before_item() {
         return;
     }
     if is_md {
         let hashes = "#".repeat(heading_level.clamp(2, 6));
         w.push_line(&format!("{hashes} Shared fields"));
         w.push_line("");
-        for (k, v) in constant_fields {
-            if w.is_full() {
-                break;
-            }
-            let ek = w.escape_md_cell(k, MAX_DATA_CELL_CHARS);
-            let ev = w.escape_md_cell(v, MAX_DATA_CELL_CHARS);
-            w.push_line(&format!("- **{ek}**: {ev}"));
+    } else {
+        w.push_line("[Shared fields]");
+    }
+    for (k, v) in constant_fields {
+        if w.check_full_before_item() {
+            break;
         }
-        if !empty_fields.is_empty() && !w.is_full() {
-            let names: Vec<String> = empty_fields
-                .iter()
-                .map(|name| w.escape_md_cell(name, 128))
-                .collect();
+        let ek = escape_col_name(w, *k, is_md, MAX_DATA_CELL_CHARS);
+        let ev = if is_md {
+            w.escape_md_cell(v, MAX_DATA_CELL_CHARS)
+        } else {
+            w.escape_text_cell(v, MAX_DATA_CELL_CHARS)
+        };
+        if is_md {
+            w.push_line(&format!("- **{ek}**: {ev}"));
+        } else {
+            w.push_line(&format!("{ek}: {ev}"));
+        }
+    }
+    if !empty_fields.is_empty() && !w.check_full_before_item() {
+        let names: Vec<String> = empty_fields
+            .iter()
+            .map(|&name| escape_col_name(w, name, is_md, 128))
+            .collect();
+        if is_md {
             w.push_line(&format!(
                 "- **Empty/null in all records**: {}",
                 names.join(", ")
             ));
-        }
-        w.push_line("");
-    } else {
-        w.push_line("[Shared fields]");
-        for (k, v) in constant_fields {
-            if w.is_full() {
-                break;
-            }
-            let ek = w.escape_text_cell(k, MAX_DATA_CELL_CHARS);
-            let ev = w.escape_text_cell(v, MAX_DATA_CELL_CHARS);
-            w.push_line(&format!("{ek}: {ev}"));
-        }
-        if !empty_fields.is_empty() && !w.is_full() {
-            let names: Vec<String> = empty_fields
-                .iter()
-                .map(|name| w.escape_text_cell(name, 128))
-                .collect();
+        } else {
             w.push_line(&format!("Empty/null in all records: {}", names.join(", ")));
         }
-        w.push_line("");
     }
+    w.push_line("");
 }
 
-fn write_distilled_vertical_records(
+fn write_distilled_vertical_records<'a>(
     w: &mut BoundedWriter,
-    items: &[&serde_json::Map<String, Value>],
-    cols: &[&DistilledCol],
+    items: &[&'a serde_json::Map<String, Value>],
+    cols: &[(&DistilledCol<'a>, ColHtmlScan)],
     total_rows: usize,
     render: JsonRenderFlags,
     heading_level: usize,
 ) {
+    if items.is_empty() || w.check_full_before_item() {
+        return;
+    }
     let is_md = render.is_md;
     let hashes = "#".repeat(heading_level.clamp(2, 6));
+    let rendered_cols: Vec<(&DistilledCol<'a>, ColHtmlScan, String)> = cols
+        .iter()
+        .take(MAX_DATA_TOP_KEYS)
+        .map(|&(col, html_scan)| {
+            let escaped = escape_col_name(w, col.path, is_md, MAX_DATA_CELL_CHARS);
+            (col, html_scan, escaped)
+        })
+        .collect();
     for (idx, map) in items.iter().take(MAX_DATA_TABLE_ROWS).enumerate() {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         if is_md {
@@ -1872,16 +2190,23 @@ fn write_distilled_vertical_records(
         } else {
             w.push_line(&format!("[Record {}]", idx + 1));
         }
-        for col in cols.iter().take(MAX_DATA_TOP_KEYS) {
-            if w.is_full() {
+        for (col, html_scan, ek) in &rendered_cols {
+            if w.check_full_before_item() {
                 break;
             }
-            let val = col.get(map);
+            let val = col.path.get(map);
             if let Some(Value::String(raw_html)) = val {
-                if looks_like_embedded_html(raw_html) {
+                let is_html = match *html_scan {
+                    ColHtmlScan::Clean => false,
+                    ColHtmlScan::FirstHit(hit_row) if idx < hit_row => false,
+                    ColHtmlScan::FirstHit(hit_row) if idx == hit_row => true,
+                    ColHtmlScan::FirstHit(_) | ColHtmlScan::Unknown => {
+                        looks_like_embedded_html(raw_html)
+                    }
+                };
+                if is_html {
                     let rendered = render_embedded_html(raw_html, render);
                     if is_md {
-                        let ek = w.escape_md_cell(&col.name, MAX_DATA_CELL_CHARS);
                         if rendered.contains('\n') {
                             w.push_line(&format!("- **{ek}**:"));
                             w.push_line("");
@@ -1890,14 +2215,11 @@ fn write_distilled_vertical_records(
                         } else {
                             w.push_line(&format!("- **{ek}**: {rendered}"));
                         }
+                    } else if rendered.contains('\n') {
+                        w.push_line(&format!("{ek}:"));
+                        w.push_line(&rendered);
                     } else {
-                        let ek = w.escape_text_cell(&col.name, MAX_DATA_CELL_CHARS);
-                        if rendered.contains('\n') {
-                            w.push_line(&format!("{ek}:"));
-                            w.push_line(&rendered);
-                        } else {
-                            w.push_line(&format!("{ek}: {rendered}"));
-                        }
+                        w.push_line(&format!("{ek}: {rendered}"));
                     }
                     continue;
                 }
@@ -1907,15 +2229,13 @@ fn write_distilled_vertical_records(
                     if is_lossy_scalar_summary(v) {
                         w.mark_structural_truncation();
                     }
-                    format_json_scalar(&col.name, v)
+                    format_json_scalar_with_date(col.is_date, v)
                 })
                 .unwrap_or_default();
             if is_md {
-                let ek = w.escape_md_cell(&col.name, MAX_DATA_CELL_CHARS);
                 let ev = w.escape_md_cell(&formatted, MAX_DATA_CELL_CHARS);
                 w.push_line(&format!("- **{ek}**: {ev}"));
             } else {
-                let ek = w.escape_text_cell(&col.name, MAX_DATA_CELL_CHARS);
                 let ev = w.escape_text_cell(&formatted, MAX_DATA_CELL_CHARS);
                 w.push_line(&format!("{ek}: {ev}"));
             }
@@ -1944,7 +2264,19 @@ fn write_distilled_json_array(
     render: JsonRenderFlags,
     heading_level: usize,
     depth: usize,
-    allow_distill: bool,
+) {
+    let obj_refs: Vec<&serde_json::Map<String, Value>> =
+        arr.iter().filter_map(Value::as_object).collect();
+    write_distilled_json_array_with_objs(w, arr, &obj_refs, render, heading_level, depth);
+}
+
+fn write_distilled_json_array_with_objs(
+    w: &mut BoundedWriter,
+    arr: &[Value],
+    obj_refs: &[&serde_json::Map<String, Value>],
+    render: JsonRenderFlags,
+    heading_level: usize,
+    depth: usize,
 ) {
     let is_md = render.is_md;
     if arr.is_empty() {
@@ -1961,37 +2293,37 @@ fn write_distilled_json_array(
         ));
         return;
     }
-    let obj_refs: Vec<&serde_json::Map<String, Value>> =
-        arr.iter().filter_map(Value::as_object).collect();
     if obj_refs.is_empty() || obj_refs.len() != arr.len() {
-        write_json_array(w, arr, is_md, heading_level, depth);
+        write_json_array_with_objs(w, arr, obj_refs, is_md, heading_level, depth);
         return;
     }
 
-    let collected = collect_distilled_columns(&obj_refs, allow_distill);
+    let collected = collect_distilled_columns(obj_refs);
     let all_cols = collected.cols;
     if all_cols.is_empty() {
-        write_json_array(w, arr, is_md, heading_level, depth);
+        write_json_array_with_objs(w, arr, obj_refs, is_md, heading_level, depth);
         return;
     }
 
     let sample_len = obj_refs.len().min(MAX_DATA_TABLE_ROWS);
     let mut dropped_cols = collected.dropped_cols;
-    let mut structural_omission = collected.truncated_keys || !dropped_cols.is_empty();
+    let dropped_overflow = collected.dropped_overflow;
+    let mut structural_omission =
+        collected.truncated_keys || !dropped_cols.is_empty() || dropped_overflow > 0;
     let mut has_unseen_tail_keys = false;
     if obj_refs.len() > sample_len {
         structural_omission = true;
         'tail: for map in &obj_refs[sample_len..] {
             for (k, v) in *map {
-                if !collected.seen_raw.contains(k) {
+                if !collected.seen_raw.contains(&DistilledPath::Top(k.as_str())) {
                     has_unseen_tail_keys = true;
                     break 'tail;
                 }
-                if let Some(sub_set) = collected.flattened_subkeys.get(k) {
+                if let Some(sub_set) = collected.flattened_subkeys.get(k.as_str()) {
                     match v {
                         Value::Null => {}
                         Value::Object(sub) => {
-                            if sub.keys().any(|sk| !sub_set.contains(sk)) {
+                            if sub.keys().any(|sk| !sub_set.contains(sk.as_str())) {
                                 has_unseen_tail_keys = true;
                                 break 'tail;
                             }
@@ -2006,28 +2338,29 @@ fn write_distilled_json_array(
         }
     }
 
-    let hoist = allow_distill
-        && obj_refs.len() >= JSON_DISTILL_MIN_HOIST_ROWS
-        && all_cols.len() > JSON_WIDE_COL_THRESHOLD;
-    let mut constant_fields: Vec<(String, String)> = Vec::new();
-    let mut empty_fields: Vec<String> = Vec::new();
+    let hoist =
+        obj_refs.len() >= JSON_DISTILL_MIN_HOIST_ROWS && all_cols.len() > JSON_WIDE_COL_THRESHOLD;
+    let mut constant_fields: Vec<(DistilledPath<'_>, String)> = Vec::new();
+    let mut empty_fields: Vec<DistilledPath<'_>> = Vec::new();
     let mut varying_indices: Vec<usize> = Vec::new();
 
     if hoist {
         for (idx, col) in all_cols.iter().enumerate() {
-            let first_raw = col.get(obj_refs[0]);
-            let all_same_typed = obj_refs[1..].iter().all(|map| col.get(map) == first_raw);
+            let first_raw = col.path.get(obj_refs[0]);
+            let all_same_typed = obj_refs[1..]
+                .iter()
+                .all(|map| col.path.get(map) == first_raw);
             if !all_same_typed {
                 varying_indices.push(idx);
                 continue;
             }
             if is_empty_json_cell(first_raw) {
-                empty_fields.push(col.name.clone());
+                empty_fields.push(col.path);
             } else if let Some(v) = first_raw {
                 if is_lossy_scalar_summary(v) {
                     varying_indices.push(idx);
                 } else {
-                    constant_fields.push((col.name.clone(), format_json_scalar(&col.name, v)));
+                    constant_fields.push((col.path, format_json_scalar_with_date(col.is_date, v)));
                 }
             } else {
                 varying_indices.push(idx);
@@ -2071,7 +2404,7 @@ fn write_distilled_json_array(
                     format!("[All {} records share the scalar fields above]", arr.len())
                 };
                 w.push_line(&note);
-                write_omitted_columns_footer(w, &dropped_cols, is_md);
+                write_omitted_columns_footer(w, &dropped_cols, dropped_overflow, is_md);
             } else {
                 let note = if is_md {
                     format!("_All {} records share the fields above._", arr.len())
@@ -2086,37 +2419,44 @@ fn write_distilled_json_array(
         varying_indices.extend(0..all_cols.len());
     }
 
-    let has_embedded_html = allow_distill
-        && varying_indices.iter().any(|&idx| {
-            let col = &all_cols[idx];
-            obj_refs[..sample_len].iter().any(
-                |map| matches!(col.get(map), Some(Value::String(s)) if looks_like_embedded_html(s)),
-            )
-        });
-    let use_vertical =
-        has_embedded_html || (!allow_distill && all_cols.len() > MAX_DATA_TABLE_COLS);
+    let mut col_html_scan = vec![ColHtmlScan::Unknown; all_cols.len()];
+    let mut use_vertical = false;
+    for &idx in &varying_indices {
+        let col = &all_cols[idx];
+        let mut hit_row = None;
+        for (row_idx, map) in obj_refs[..sample_len].iter().enumerate() {
+            if matches!(col.path.get(map), Some(Value::String(s)) if looks_like_embedded_html(s)) {
+                hit_row = Some(row_idx);
+                break;
+            }
+        }
+        if let Some(row_idx) = hit_row {
+            col_html_scan[idx] = ColHtmlScan::FirstHit(row_idx);
+            use_vertical = true;
+            break;
+        }
+        col_html_scan[idx] = ColHtmlScan::Clean;
+    }
 
-    let max_display_cols = if !allow_distill {
-        MAX_DATA_TABLE_COLS
-    } else if use_vertical {
+    let max_display_cols = if use_vertical {
         JSON_DISTILL_MAX_VERTICAL_COLS
     } else {
         JSON_DISTILL_MAX_TABLE_COLS
     };
 
-    let (selected_indices, mut omitted_names): (Vec<usize>, Vec<String>) =
-        if allow_distill && varying_indices.len() > max_display_cols {
+    let (selected_indices, mut omitted_names): (Vec<usize>, Vec<DistilledPath<'_>>) =
+        if varying_indices.len() > max_display_cols {
             let mut scored: Vec<(usize, f64)> = varying_indices
                 .iter()
                 .map(|&idx| {
                     let col = &all_cols[idx];
                     let mut present = 0usize;
                     let mut total_width = 0usize;
-                    let mut distinct: HashSet<String> = HashSet::new();
+                    let mut distinct: HashSet<Cow<'_, str>> = HashSet::new();
                     for map in &obj_refs[..sample_len] {
-                        let raw_v = col.get(map);
+                        let raw_v = col.path.get(map);
                         if !is_empty_json_cell(raw_v) {
-                            let raw_text = scalar_summary(raw_v.unwrap());
+                            let raw_text = scalar_summary_cow(raw_v.unwrap());
                             present += 1;
                             total_width += raw_text.chars().count();
                             distinct.insert(raw_text);
@@ -2128,7 +2468,7 @@ fn write_distilled_json_array(
                         let avg_width = (total_width as f64 / present as f64).max(1.0);
                         (distinct.len() as f64 / present as f64) / avg_width
                     };
-                    let score = if col.is_nested {
+                    let score = if col.path.is_nested() {
                         base_score * 0.25
                     } else {
                         base_score
@@ -2144,10 +2484,10 @@ fn write_distilled_json_array(
                 .collect();
             kept.sort_unstable();
             let kept_set: HashSet<usize> = kept.iter().copied().collect();
-            let omitted: Vec<String> = varying_indices
+            let omitted: Vec<DistilledPath<'_>> = varying_indices
                 .iter()
                 .filter(|idx| !kept_set.contains(idx))
-                .map(|&idx| all_cols[idx].name.clone())
+                .map(|&idx| all_cols[idx].path)
                 .collect();
             (kept, omitted)
         } else {
@@ -2156,24 +2496,34 @@ fn write_distilled_json_array(
 
     omitted_names.append(&mut dropped_cols);
 
-    if structural_omission || arr.len() > MAX_DATA_TABLE_ROWS || !omitted_names.is_empty() {
+    if structural_omission
+        || arr.len() > MAX_DATA_TABLE_ROWS
+        || !omitted_names.is_empty()
+        || dropped_overflow > 0
+    {
         w.mark_structural_truncation();
     }
 
-    let selected_cols: Vec<&DistilledCol> =
-        selected_indices.iter().map(|&i| &all_cols[i]).collect();
-
     if use_vertical {
+        let selected_cols: Vec<(&DistilledCol<'_>, ColHtmlScan)> = selected_indices
+            .iter()
+            .map(|&i| (&all_cols[i], col_html_scan[i]))
+            .collect();
         write_distilled_vertical_records(
             w,
-            &obj_refs,
+            obj_refs,
             &selected_cols,
             arr.len(),
             render,
             heading_level,
         );
     } else {
-        let headers: Vec<String> = selected_cols.iter().map(|c| c.name.clone()).collect();
+        let selected_cols: Vec<&DistilledCol<'_>> =
+            selected_indices.iter().map(|&i| &all_cols[i]).collect();
+        let headers: Vec<String> = selected_cols
+            .iter()
+            .map(|c| c.path.to_bounded_cow(MAX_DATA_CELL_CHARS).into_owned())
+            .collect();
         let mut lossy = false;
         let rows: Vec<Vec<String>> = obj_refs
             .iter()
@@ -2182,12 +2532,13 @@ fn write_distilled_json_array(
                 selected_cols
                     .iter()
                     .map(|c| {
-                        c.get(m)
+                        c.path
+                            .get(m)
                             .map(|v| {
                                 if is_lossy_scalar_summary(v) {
                                     lossy = true;
                                 }
-                                format_json_scalar(&c.name, v)
+                                format_json_scalar_with_date(c.is_date, v)
                             })
                             .unwrap_or_default()
                     })
@@ -2204,7 +2555,7 @@ fn write_distilled_json_array(
         }
     }
 
-    write_omitted_columns_footer(w, &omitted_names, is_md);
+    write_omitted_columns_footer(w, &omitted_names, dropped_overflow, is_md);
 }
 
 fn write_json_object(
@@ -2263,7 +2614,7 @@ fn write_json_object(
             write_md_table(w, &headers, &scalar_rows, scalar_rows.len());
         } else {
             for row in &scalar_rows {
-                if w.is_full() {
+                if w.check_full_before_item() {
                     break;
                 }
                 let k = w.escape_text_cell(&row[0], MAX_DATA_CELL_CHARS);
@@ -2276,7 +2627,7 @@ fn write_json_object(
 
     let hashes = "#".repeat(heading_level.clamp(2, 6));
     for (key, raw_html) in html_fields {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         let rendered = render_embedded_html(raw_html, render);
@@ -2294,7 +2645,7 @@ fn write_json_object(
     }
 
     for (key, val) in nested {
-        if w.is_full() {
+        if w.check_full_before_item() {
             break;
         }
         if is_md {
@@ -2314,7 +2665,6 @@ fn write_json_object(
                         render,
                         (heading_level + 1).min(6),
                         depth + 1,
-                        true,
                     );
                 } else {
                     write_json_array(w, arr, is_md, (heading_level + 1).min(6), depth + 1);
@@ -2330,23 +2680,7 @@ fn write_json_object(
                     distill,
                 );
             }
-            _ => {
-                if is_lossy_scalar_summary(val) {
-                    w.mark_structural_truncation();
-                }
-                let s = if distill {
-                    format_json_scalar(key, val)
-                } else {
-                    scalar_summary(val)
-                };
-                if is_md {
-                    let cell = w.escape_md_cell(&s, MAX_DATA_CELL_CHARS);
-                    w.push_line(&cell);
-                } else {
-                    let cell = w.escape_text_cell(&s, MAX_DATA_CELL_CHARS);
-                    w.push_line(&cell);
-                }
-            }
+            _ => {}
         }
         w.push_line("");
     }
@@ -2444,24 +2778,8 @@ fn project_json(
     match &val {
         Value::Object(map) => {
             if let Some((container_key, arr)) = detect_single_array_envelope(map) {
-                if is_md {
-                    let escaped_key = w.escape_md_cell(container_key, 128);
-                    w.push_line(&format!("- Container: {escaped_key} ({} items)", arr.len()));
-                } else {
-                    let escaped_key = w.escape_text_cell(container_key, 128);
-                    w.push_line(&format!("Container: {escaped_key} ({} items)", arr.len()));
-                }
-                write_envelope_metadata(&mut w, map, container_key, is_md);
-                w.push_line("");
-                if is_md {
-                    w.push_line("## Records");
-                    w.push_line("");
-                }
-                if allow_distill {
-                    write_distilled_json_array(&mut w, arr, render, 3, 0, true);
-                } else {
-                    write_json_array(&mut w, arr, is_md, 3, 0);
-                }
+                selection =
+                    project_json_array(&mut w, arr, options, render, Some((map, container_key)));
             } else {
                 if is_md {
                     w.push_line(&format!("- Top-level keys: {}", map.len()));
@@ -2474,162 +2792,7 @@ fn project_json(
             }
         }
         Value::Array(arr) => {
-            let obj_refs: Vec<&serde_json::Map<String, Value>> =
-                arr.iter().filter_map(Value::as_object).collect();
-            let (cols, wide) = if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
-                collect_object_columns(&obj_refs)
-            } else {
-                (Vec::new(), false)
-            };
-            let emit_column_stats =
-                !wide && (options.focus.is_some() || cols.len() <= JSON_WIDE_COL_THRESHOLD);
-            let mut summary = String::new();
-            let mut focus = RowFocus::new(options);
-            let phrase = options
-                .focus
-                .as_deref()
-                .and_then(super::focus::priority_phrase);
-            let mut preferred = Vec::new();
-            let focused = (arr.len() > MAX_DATA_TABLE_ROWS || !focus.atomic.is_empty())
-                && options.focus.is_some()
-                && arr.len() == obj_refs.len();
-            if emit_column_stats || focused {
-                let mut stats: Vec<ColumnStats> =
-                    cols.iter().map(|_| ColumnStats::default()).collect();
-                for (row, obj) in arr.iter().zip(&obj_refs) {
-                    if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
-                        if phrase.is_some()
-                            && json_hit(row, &|s| {
-                                phrase
-                                    .as_deref()
-                                    .and_then(|p| super::focus::literal_span(s, p))
-                            })
-                            .is_some()
-                        {
-                            preferred.push(row);
-                        } else if focus.scanning() {
-                            let rank = focus.json_rank(row);
-                            if rank.0 > 0 {
-                                focus.insert(row, rank);
-                            }
-                        }
-                    }
-                    if emit_column_stats {
-                        for (col, stat) in cols.iter().zip(&mut stats) {
-                            if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
-                                stat.observe(&scalar_summary(value));
-                            }
-                        }
-                    }
-                }
-                if emit_column_stats {
-                    for (col, stat) in cols.iter().zip(stats) {
-                        summary.push_str(&stat.summary(col, arr.len(), is_md));
-                        summary.push('\n');
-                    }
-                }
-            }
-            let budget = options
-                .max_bytes
-                .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
-            let preferred_count = preferred.len();
-            preferred.extend(
-                focus
-                    .hits
-                    .iter()
-                    .copied()
-                    .take(MAX_DATA_TABLE_ROWS - preferred_count),
-            );
-            focus.hits = preferred;
-            if focused && focus.hits.is_empty() {
-                focus.hits = arr
-                    .iter()
-                    .filter(|row| focus.matches_key(row))
-                    .take(MAX_DATA_TABLE_ROWS)
-                    .collect();
-            }
-            let matched = focused && !focus.hits.is_empty();
-            if focused {
-                selection = super::AppliedSelection::Rows { matched };
-            }
-            let summary_at = w.len();
-            if is_md {
-                w.push_line(&format!("- Items: {}", arr.len()));
-                if !cols.is_empty() {
-                    let preview: Vec<String> = cols
-                        .iter()
-                        .take(12)
-                        .map(|c| escape_md_cell(c, 64).0)
-                        .collect();
-                    let extra = if wide || cols.len() > 12 { ", …" } else { "" };
-                    w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
-                }
-                w.push_line("");
-                w.push_line("## Records");
-                w.push_line("");
-            } else {
-                w.push_line(&format!("Items: {}", arr.len()));
-                w.push_line("");
-            }
-            if matched {
-                // Keep full small tables. Switch to matching path/value pairs when
-                // the table would summarize a nested hit or bury it beyond the cap.
-                let selected: Vec<_> = focus.hits.iter().map(|v| (*v).clone()).collect();
-                w.push_line(&format!(
-                    "Showing {} matching rows of {} total",
-                    selected.len(),
-                    arr.len()
-                ));
-                write_json_array(&mut w, &selected, is_md, 3, 0);
-                if wide
-                    || w.truncated
-                    || w.len() > budget
-                    || selected.iter().any(|row| {
-                        row.as_object().is_some_and(|m| {
-                            m.len() > MAX_DATA_TABLE_COLS
-                                || m.values().any(|v| {
-                                    !is_scalar(v)
-                                        || v.as_str().is_some_and(|s| s.len() > MAX_DATA_CELL_CHARS)
-                                })
-                        })
-                    })
-                {
-                    w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
-                    summary.clear();
-                    for (i, row) in focus.hits.iter().enumerate() {
-                        let hit = json_hit(row, &|s| {
-                            if i < preferred_count {
-                                phrase
-                                    .as_deref()
-                                    .and_then(|p| super::focus::literal_span(s, p))
-                            } else {
-                                focus.hit(s)
-                            }
-                        });
-                        if let Some((path, value, start, end)) = hit {
-                            if !write_focus_cell(&mut w, is_md, budget, &path, &value, start..end) {
-                                break;
-                            }
-                        } else if let Some(key) = row
-                            .as_object()
-                            .and_then(|m| m.keys().find(|k| focus.hit(k).is_some()))
-                        {
-                            w.push_line(key);
-                        }
-                    }
-                }
-                w.mark_structural_truncation();
-            } else if allow_distill {
-                write_distilled_json_array(&mut w, arr, render, 3, 0, true);
-            } else {
-                write_json_array(&mut w, arr, is_md, 3, 0);
-            }
-            if !summary.is_empty()
-                && (!matched || (budget >= 512 && w.len() + summary.len() <= budget))
-                && w.len() + summary.len() <= MAX_DATA_OUTPUT_BYTES
-            {
-                w.buf.insert_str(summary_at, &summary);
-            }
+            selection = project_json_array(&mut w, arr, options, render, None);
         }
         _ => {
             let s = scalar_summary(&val);
@@ -2665,6 +2828,200 @@ fn project_json(
         selection,
         ..document.into()
     }
+}
+
+fn project_json_array(
+    w: &mut BoundedWriter,
+    arr: &[Value],
+    options: &ExtractOptions,
+    render: JsonRenderFlags,
+    envelope: Option<(&serde_json::Map<String, Value>, &str)>,
+) -> super::AppliedSelection {
+    let is_md = render.is_md;
+    let allow_distill = options.focus.is_none();
+    let obj_refs: Vec<&serde_json::Map<String, Value>> =
+        arr.iter().filter_map(Value::as_object).collect();
+    let (cols, wide) = if !obj_refs.is_empty() && obj_refs.len() == arr.len() {
+        collect_object_columns(&obj_refs)
+    } else {
+        (Vec::new(), false)
+    };
+    let emit_column_stats = envelope.is_none()
+        && !wide
+        && (options.focus.is_some() || cols.len() <= JSON_WIDE_COL_THRESHOLD);
+    let mut summary = String::new();
+    let mut focus = RowFocus::new(options);
+    let phrase = options
+        .focus
+        .as_deref()
+        .and_then(super::focus::priority_phrase);
+    let mut preferred = Vec::new();
+    let focused = (arr.len() > MAX_DATA_TABLE_ROWS || !focus.atomic.is_empty())
+        && options.focus.is_some()
+        && arr.len() == obj_refs.len();
+    if emit_column_stats || focused {
+        let mut stats: Vec<ColumnStats> = cols.iter().map(|_| ColumnStats::default()).collect();
+        for (row, obj) in arr.iter().zip(&obj_refs) {
+            if focused && preferred.len() < MAX_DATA_TABLE_ROWS {
+                if phrase.is_some()
+                    && json_hit(row, &|s| {
+                        phrase
+                            .as_deref()
+                            .and_then(|p| super::focus::literal_span(s, p))
+                    })
+                    .is_some()
+                {
+                    preferred.push(row);
+                } else if focus.scanning() {
+                    let rank = focus.json_rank(row);
+                    if rank.0 > 0 {
+                        focus.insert(row, rank);
+                    }
+                }
+            }
+            if emit_column_stats {
+                for (col, stat) in cols.iter().zip(&mut stats) {
+                    if let Some(value) = obj.get(col).filter(|v| !v.is_null()) {
+                        stat.observe(&scalar_summary_cow(value));
+                    }
+                }
+            }
+        }
+        if emit_column_stats {
+            for (col, stat) in cols.iter().zip(stats) {
+                summary.push_str(&stat.summary(col, arr.len(), is_md));
+                summary.push('\n');
+            }
+        }
+    }
+    let budget = options
+        .max_bytes
+        .unwrap_or(super::focus::DEFAULT_FOCUS_MAX_BYTES);
+    let preferred_count = preferred.len();
+    preferred.extend(
+        focus
+            .hits
+            .iter()
+            .copied()
+            .take(MAX_DATA_TABLE_ROWS - preferred_count),
+    );
+    focus.hits = preferred;
+    if focused && focus.hits.is_empty() {
+        focus.hits = arr
+            .iter()
+            .filter(|row| focus.matches_key(row))
+            .take(MAX_DATA_TABLE_ROWS)
+            .collect();
+    }
+    let matched = focused && !focus.hits.is_empty();
+    let envelope_meta_matched = !matched
+        && focused
+        && envelope.is_some_and(|(map, container_key)| {
+            map.iter().any(|(k, v)| {
+                k != container_key
+                    && (focus.hit(k).is_some() || focus.json_rank(v).0 > 0 || focus.matches_key(v))
+            })
+        });
+    let selection = if focused && !envelope_meta_matched {
+        super::AppliedSelection::Rows { matched }
+    } else {
+        super::AppliedSelection::None
+    };
+
+    let summary_at = w.len();
+    if let Some((map, container_key)) = envelope {
+        if is_md {
+            let escaped_key = w.escape_md_cell(container_key, 128);
+            w.push_line(&format!("- Container: {escaped_key} ({} items)", arr.len()));
+        } else {
+            let escaped_key = w.escape_text_cell(container_key, 128);
+            w.push_line(&format!("Container: {escaped_key} ({} items)", arr.len()));
+        }
+        write_envelope_metadata(w, map, container_key, is_md);
+        w.push_line("");
+        if is_md {
+            w.push_line("## Records");
+            w.push_line("");
+        }
+    } else if is_md {
+        w.push_line(&format!("- Items: {}", arr.len()));
+        if !cols.is_empty() {
+            let preview: Vec<String> = cols
+                .iter()
+                .take(12)
+                .map(|c| escape_md_cell(c, 64).0)
+                .collect();
+            let extra = if wide || cols.len() > 12 { ", …" } else { "" };
+            w.push_line(&format!("- Columns: {}{}", preview.join(", "), extra));
+        }
+        w.push_line("");
+        w.push_line("## Records");
+        w.push_line("");
+    } else {
+        w.push_line(&format!("Items: {}", arr.len()));
+        w.push_line("");
+    }
+
+    if matched {
+        // Keep full small tables. Switch to matching path/value pairs when
+        // the table would summarize a nested hit or bury it beyond the cap.
+        let selected: Vec<_> = focus.hits.iter().map(|v| (*v).clone()).collect();
+        w.push_line(&format!(
+            "Showing {} matching rows of {} total",
+            selected.len(),
+            arr.len()
+        ));
+        write_json_array(w, &selected, is_md, 3, 0);
+        if wide
+            || w.truncated
+            || w.len() > budget
+            || selected.iter().any(|row| {
+                row.as_object().is_some_and(|m| {
+                    m.len() > MAX_DATA_TABLE_COLS
+                        || m.values().any(|v| {
+                            !is_scalar(v)
+                                || v.as_str().is_some_and(|s| s.len() > MAX_DATA_CELL_CHARS)
+                        })
+                })
+            })
+        {
+            *w = BoundedWriter::new(MAX_DATA_OUTPUT_BYTES);
+            summary.clear();
+            for (i, row) in focus.hits.iter().enumerate() {
+                let hit = json_hit(row, &|s| {
+                    if i < preferred_count {
+                        phrase
+                            .as_deref()
+                            .and_then(|p| super::focus::literal_span(s, p))
+                    } else {
+                        focus.hit(s)
+                    }
+                });
+                if let Some((path, value, start, end)) = hit {
+                    if !write_focus_cell(w, is_md, budget, &path, &value, start..end) {
+                        break;
+                    }
+                } else if let Some(key) = row
+                    .as_object()
+                    .and_then(|m| m.keys().find(|k| focus.hit(k).is_some()))
+                {
+                    w.push_line(key);
+                }
+            }
+        }
+        w.mark_structural_truncation();
+    } else if allow_distill {
+        write_distilled_json_array_with_objs(w, arr, &obj_refs, render, 3, 0);
+    } else {
+        write_json_array_with_objs(w, arr, &obj_refs, is_md, 3, 0);
+    }
+    if !summary.is_empty()
+        && (!matched || (budget >= 512 && w.len() + summary.len() <= budget))
+        && w.len() + summary.len() <= MAX_DATA_OUTPUT_BYTES
+    {
+        w.buf.insert_str(summary_at, &summary);
+    }
+    selection
 }
 
 fn write_focus_cell(
@@ -3587,7 +3944,7 @@ fn project_delimited(
             w.push_line("## Schema");
             w.push_line("");
             for (idx, col) in headers.iter().take(MAX_DATA_TOP_KEYS).enumerate() {
-                if w.is_full() {
+                if w.check_full_before_item() {
                     break;
                 }
                 let cell = w.escape_md_cell(col, MAX_DATA_CELL_CHARS);
@@ -5018,4 +5375,160 @@ fn date_epoch_keys_reject_non_date_suffixes_and_cells_preserve_bare_control_spac
         .0,
         "Chapter One Two End"
     );
+}
+
+#[test]
+fn flattened_large_parent_key_with_many_subkeys_stays_bounded() {
+    // Borrowed DistilledPath Hash/Eq must treat `Top("owner.name")` and `Nested("owner", "name")` equally.
+    let mut set = HashSet::new();
+    set.insert(DistilledPath::Top("owner.name"));
+    assert!(set.contains(&DistilledPath::Nested {
+        parent: "owner",
+        sub: "name",
+        arrow: false,
+        suffix: 0,
+    }));
+
+    let huge_parent = "p".repeat(64 * 1024);
+    let mut sub = serde_json::Map::new();
+    for i in 0..4_000usize {
+        sub.insert(format!("k{i:04}"), serde_json::json!(i));
+    }
+    let mut r1 = serde_json::Map::new();
+    r1.insert("a".into(), serde_json::json!(1));
+    r1.insert("b".into(), serde_json::json!(2));
+    r1.insert("c".into(), serde_json::json!(3));
+    r1.insert("d".into(), serde_json::json!(4));
+    r1.insert(huge_parent.clone(), Value::Object(sub.clone()));
+    let mut r2 = r1.clone();
+    r2.insert("a".into(), serde_json::json!(2));
+
+    let payload = serde_json::to_string(&Value::Array(vec![Value::Object(r1), Value::Object(r2)]))
+        .expect("serialize payload");
+    let doc = extract_structured_data(&payload, DataFormat::Json, &ExtractOptions::default());
+    assert!(doc.truncated, "excess subkeys must mark doc.truncated=true");
+    assert!(
+        doc.content.contains("... (+") && doc.content.contains(" more)"),
+        "omitted columns footer must cap and append (+N more):\n{}",
+        doc.content
+    );
+    assert!(
+        doc.content.len() < 32 * 1024,
+        "output must remain tiny and bounded, got {} bytes",
+        doc.content.len()
+    );
+}
+
+#[test]
+fn json_envelope_focus_finds_row_beyond_table_cap_and_reports_absent_cleanly() {
+    let mut items = Vec::with_capacity(210);
+    for i in 0..210usize {
+        let note = if i == 205 {
+            "exclusive_row_205_needle_xyz"
+        } else {
+            "routine_entry"
+        };
+        items.push(serde_json::json!({
+            "id": i,
+            "note": note
+        }));
+    }
+    let payload = serde_json::json!({
+        "meta": "v1",
+        "items": items
+    })
+    .to_string();
+
+    let hit_doc = extract_structured_data(
+        &payload,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("exclusive_row_205_needle_xyz".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        hit_doc.content.contains("exclusive_row_205_needle_xyz"),
+        "focus must surface row 205 inside single-array envelope:\n{}",
+        hit_doc.content
+    );
+    assert!(
+        hit_doc.content.contains("- meta: v1"),
+        "envelope metadata should remain visible:\n{}",
+        hit_doc.content
+    );
+    assert!(
+        hit_doc
+            .content
+            .contains("Showing 1 matching rows of 210 total"),
+        "{}",
+        hit_doc.content
+    );
+    assert!(hit_doc.truncated);
+
+    let miss_doc = extract_structured_data(
+        &payload,
+        DataFormat::Json,
+        &ExtractOptions {
+            focus: Some("definitely_missing_token_999".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        miss_doc.focus_outcome,
+        Some(super::FocusOutcome::NoMatch),
+        "absent focus needle in envelope must report NoMatch"
+    );
+}
+
+#[test]
+fn embedded_html_parses_boolean_attributes_before_other_attributes() {
+    let img = r#"<img hidden src="diagram.png">"#;
+    let parsed = parse_html_tag_at(img, 0).expect("boolean attr followed by src must parse");
+    assert_eq!(parsed.name, "img");
+    assert!(parsed.has_attrs);
+    assert!(parsed.has_src_attr);
+    assert!(looks_like_embedded_html(img));
+    assert_eq!(
+        escape_md_cell(img, 128).0,
+        r#"&lt;img hidden src="diagram.png"&gt;"#
+    );
+
+    // Boolean attribute at tag end / self-closing still works; unknown bare word is rejected.
+    assert!(parse_html_tag_at("<img hidden>", 0).is_some());
+    assert!(parse_html_tag_at("<img hidden/>", 0).is_some());
+    assert!(parse_html_tag_at(r#"<img unknown src="diagram.png">"#, 0).is_none());
+}
+
+#[test]
+fn exact_output_budget_exhaustion_marks_omitted_items_without_marking_exact_fit() {
+    let headers = vec!["k".to_string(), "v".to_string()];
+    let two_rows = vec![
+        vec!["a".to_string(), "1".to_string()],
+        vec!["b".to_string(), "2".to_string()],
+    ];
+    let mut measure = BoundedWriter::new(1024);
+    write_md_table(&mut measure, &headers, &two_rows, two_rows.len());
+    let exact_len = measure.len();
+    assert!(!measure.is_truncated());
+
+    // Exact fit for 2 rows: must NOT be marked truncated.
+    let mut exact = BoundedWriter::new(exact_len);
+    write_md_table(&mut exact, &headers, &two_rows, two_rows.len());
+    assert_eq!(exact.len(), exact_len);
+    assert!(
+        !exact.is_truncated(),
+        "exact-fitting final row must not be marked truncated"
+    );
+
+    // Exact budget filled by 2 rows with a 3rd row remaining: MUST mark structural truncation.
+    let mut three_rows = two_rows.clone();
+    three_rows.push(vec!["c".to_string(), "3".to_string()]);
+    let mut overflow = BoundedWriter::new(exact_len);
+    write_md_table(&mut overflow, &headers, &three_rows, three_rows.len());
+    assert!(
+        overflow.is_truncated(),
+        "unrendered remaining row after exact budget fill must mark structural truncation"
+    );
+    assert!(!overflow.buf.contains("| c | 3 |"));
 }
