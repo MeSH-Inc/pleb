@@ -152,13 +152,28 @@ pub(crate) fn default_budget(provider: ConcreteProvider) -> Option<UserBudget> {
 pub(crate) fn effective_user_budgets(state_dir: &Path) -> BTreeMap<String, UserBudget> {
     let mut budgets = read_user_budgets(state_dir);
     for &provider in ConcreteProvider::ALL {
-        if let Some(default) = default_budget(provider) {
-            budgets
-                .entry(provider.as_str().to_string())
-                .or_insert(default);
-        }
+        apply_default_budget(&mut budgets, provider);
     }
     budgets
+}
+
+/// Adds the built-in default for a provider with no declaration, and keeps a stored default's
+/// allowance and period current (they follow pleb's version and the Exa search type) while
+/// leaving its recorded spend alone.
+pub(crate) fn apply_default_budget(
+    budgets: &mut BTreeMap<String, UserBudget>,
+    provider: ConcreteProvider,
+) {
+    let Some(default) = default_budget(provider) else {
+        return;
+    };
+    let entry = budgets
+        .entry(provider.as_str().to_string())
+        .or_insert_with(|| default.clone());
+    if entry.builtin {
+        entry.allowance = default.allowance;
+        entry.period = default.period;
+    }
 }
 
 impl UserBudget {
@@ -1030,6 +1045,17 @@ mod tests {
             evaluate(ConcreteProvider::Exa, None, Some(&exa), None, 1, next_month);
         assert_eq!(standing, BudgetStanding::Unknown);
         assert_eq!(status.unwrap().remaining, Some(exa_free_monthly_requests()));
+
+        // A stored default (written when spend was first recorded) follows the current
+        // allowance rather than the one in force when it was saved.
+        let mut stale = BTreeMap::new();
+        let mut old = default_budget(ConcreteProvider::Exa).unwrap();
+        old.allowance = Some(1_428);
+        old.record_spend(480, now);
+        stale.insert("exa".to_string(), old);
+        apply_default_budget(&mut stale, ConcreteProvider::Exa);
+        assert_eq!(stale["exa"].allowance, Some(exa_free_monthly_requests()));
+        assert_eq!(stale["exa"].spent, 480);
 
         // A user declaration replaces the default.
         let dir = std::path::PathBuf::from(format!("/tmp/pleb-t-{}-bd", std::process::id()));
