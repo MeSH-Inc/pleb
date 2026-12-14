@@ -1067,3 +1067,282 @@ async fn differential_rfc6265bis_cookie_fidelity_and_zero_state_bleed_on_interru
         "interrupted authenticated fetch must leave zero state_dir files or directories"
     );
 }
+
+#[tokio::test]
+async fn wave2_cli_cookie_header_stdin_fetch_crawl_scrubbing_and_refusals() {
+    use std::process::Stdio;
+    use std::sync::Mutex;
+
+    type CookieLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_cookies: CookieLog = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_cookies);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let cookie = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("cookie")
+                        .then(|| v.trim().to_string())
+                });
+                seen.lock().unwrap().push((path.clone(), cookie));
+                let resp = match path.as_str() {
+                    "/robots.txt" => {
+                        let body = "User-agent: *\nAllow: /\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/index" => {
+                        let body = "<!doctype html><html><head><title>Auth Index</title></head><body><main><h1>Auth Index</h1><p>Welcome <a href=\"/page2\">next page</a>.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        let body = "<!doctype html><html><head><title>Page Two</title></head><body><main><h1>Page Two</h1><p>Protected inner content verified.</p></main></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_pleb");
+    let root = TempStateDir::new();
+    let unused_state = root.path().join("ephemeral-state");
+    let run_piped = |args: &[&str], stdin_payload: &str| {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let payload = stdin_payload.as_bytes().to_vec();
+        let state_path = unused_state.clone();
+        async move {
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.env("PLEB_NO_HOME_CEF", "1")
+                .env("PLEB_NO_KEYCHAIN", "1")
+                .env_remove("PLEB_CDP_URL");
+            common::scrub_proxy_env_tokio(&mut cmd);
+            cmd.arg("--state-dir")
+                .arg(&state_path)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn pleb");
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(&payload).await.unwrap();
+                stdin.shutdown().await.unwrap();
+            }
+            child.wait_with_output().await.unwrap()
+        }
+    };
+
+    let index_url = format!("http://localhost:{port}/index");
+    let secret = "EPHEMERAL_COOKIE_SECRET_991";
+
+    // 1. `pleb fetch --verbose --cookie-header - --cookie-domain localhost <url>`:
+    //    delivers cookies on pin, writes ZERO disk state, scrubs secret from `--verbose` logs.
+    let fetch_out = run_piped(
+        &[
+            "--verbose",
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cronet",
+            "--cookie-header",
+            "-",
+            "--cookie-domain",
+            "localhost",
+            &index_url,
+        ],
+        &format!("Cookie: session={secret}; theme=dark\n"),
+    )
+    .await;
+    assert_eq!(
+        fetch_out.status.code(),
+        Some(0),
+        "fetch --cookie-header - failed: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fetch_out.stdout).contains("Auth Index"));
+    assert!(
+        !String::from_utf8_lossy(&fetch_out.stderr).contains(secret),
+        "verbose stderr leaked cookie secret"
+    );
+    assert!(
+        !unused_state.exists(),
+        "ephemeral --cookie-header - fetch must write zero state_dir files"
+    );
+
+    // 2. `pleb crawl --cookie-header - --cookie-domain localhost <url>`:
+    //    fetches `/robots.txt` cookieless, sends cookies on crawled pages, writes ZERO disk state.
+    let crawl_out = run_piped(
+        &[
+            "--json",
+            "crawl",
+            "--max-pages",
+            "2",
+            "--depth",
+            "1",
+            "--cookie-header",
+            "-",
+            "--cookie-domain",
+            "localhost",
+            &index_url,
+        ],
+        &format!("Cookie: session={secret}; theme=dark\n"),
+    )
+    .await;
+    assert_eq!(
+        crawl_out.status.code(),
+        Some(0),
+        "crawl --cookie-header - failed: {}",
+        String::from_utf8_lossy(&crawl_out.stderr)
+    );
+    let crawl_json: serde_json::Value = serde_json::from_slice(&crawl_out.stdout).unwrap();
+    assert_eq!(crawl_json["pages"].as_array().unwrap().len(), 2);
+    assert!(
+        !unused_state.exists(),
+        "ephemeral --cookie-header - crawl must write zero state_dir files"
+    );
+    {
+        let log = seen_cookies.lock().unwrap();
+        assert!(
+            log.iter().any(|(p, c)| p == "/robots.txt" && c.is_none()),
+            "robots.txt must be fetched cookieless: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(p, c)| p == "/page2"
+                && c.as_deref() == Some(&format!("session={secret}; theme=dark"))),
+            "crawled page must receive piped cookies: {log:?}"
+        );
+    }
+
+    // 3. All required refusals (exit 6):
+    //    - non-`-` value (`--cookie-header file.txt`)
+    //    - `fetch -` batch stdin collision
+    //    - `--no-navigate` conflict
+    //    - `--storage-state` conflict
+    //    - `__Host-` / `__Secure-` prefix on localhost HTTP pin
+    //    - missing `--cookie-domain`
+    let dummy_storage = root.path().join("dummy.json");
+    std::fs::write(&dummy_storage, b"{}").unwrap();
+    let refusal_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "--json",
+                "fetch",
+                "--cookie-header",
+                "file.txt",
+                "--cookie-domain",
+                "localhost",
+                &index_url,
+            ],
+            "session=abc\n",
+        ),
+        (
+            &[
+                "--json",
+                "fetch",
+                "--cookie-header",
+                "-",
+                "--cookie-domain",
+                "localhost",
+                "-",
+            ],
+            "session=abc\n",
+        ),
+        (
+            &[
+                "--json",
+                "fetch",
+                "--no-navigate",
+                "--render",
+                "cdp",
+                "--cookie-header",
+                "-",
+                "--cookie-domain",
+                "localhost",
+                &index_url,
+            ],
+            "session=abc\n",
+        ),
+        (
+            &[
+                "--json",
+                "fetch",
+                "--storage-state",
+                dummy_storage.to_str().unwrap(),
+                "--cookie-header",
+                "-",
+                "--cookie-domain",
+                "localhost",
+                &index_url,
+            ],
+            "session=abc\n",
+        ),
+        (
+            &[
+                "--json",
+                "fetch",
+                "--cookie-header",
+                "-",
+                "--cookie-domain",
+                "localhost",
+                &index_url,
+            ],
+            "__Host-sid=abc\n",
+        ),
+        (
+            &[
+                "--json",
+                "fetch",
+                "--cookie-header",
+                "-",
+                "--cookie-domain",
+                "localhost",
+                &index_url,
+            ],
+            "__Secure-sid=abc\n",
+        ),
+        (
+            &["--json", "fetch", "--cookie-header", "-", &index_url],
+            "session=abc\n",
+        ),
+    ];
+    for (args, payload) in refusal_cases {
+        let out = run_piped(args, payload).await;
+        assert_eq!(
+            out.status.code(),
+            Some(6),
+            "expected exit 6 for {args:?} with {payload:?}, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    server.abort();
+}

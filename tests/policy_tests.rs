@@ -1400,3 +1400,110 @@ fn wave1_non_redirect_login_wall_and_adversarial_inverses() {
         ResponseClassification::Ok
     );
 }
+
+#[test]
+fn wave2_codeberg_raw_source_and_reddit_feed_rewrite_policies_stay_disjoint() {
+    use pleb::policy::{resolve_feed_rewrite, resolve_raw_source_candidate, RawSourceKind};
+
+    // 1. Codeberg/Forgejo raw-source rewrites across branch, tag, and commit refs.
+    for (input, expected_raw, expected_name) in [
+        (
+            "https://codeberg.org/forgejo/forgejo/src/branch/main/README.md",
+            "https://codeberg.org/forgejo/forgejo/raw/branch/main/README.md",
+            "README.md",
+        ),
+        (
+            "https://www.codeberg.org/org/repo/src/tag/v1.2.0/src/lib.rs",
+            "https://codeberg.org/org/repo/raw/tag/v1.2.0/src/lib.rs",
+            "lib.rs",
+        ),
+        (
+            "https://codeberg.org/org/repo/src/commit/deadbeef/data/metrics.json",
+            "https://codeberg.org/org/repo/raw/commit/deadbeef/data/metrics.json",
+            "metrics.json",
+        ),
+    ] {
+        let u = Url::parse(input).unwrap();
+        let cand = resolve_raw_source_candidate(&u).unwrap_or_else(|| panic!("expected {input}"));
+        assert_eq!(cand.raw_url.as_str(), expected_raw);
+        assert_eq!(cand.filename, expected_name);
+        assert!(resolve_feed_rewrite(&u).is_none());
+    }
+    let rs = resolve_raw_source_candidate(
+        &Url::parse("https://codeberg.org/org/repo/src/branch/main/src/lib.rs").unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rs.kind,
+        RawSourceKind::Code {
+            language: Some("rust")
+        }
+    ));
+
+    // Rejected Codeberg URLs (directory trailing slash, binary ext, non-src, unsupported ref type, missing file).
+    for rejected in [
+        "https://codeberg.org/org/repo/src/branch/main/src/",
+        "https://codeberg.org/org/repo/src/branch/main/logo.png",
+        "https://codeberg.org/org/repo/src/tree/main/README.md",
+        "https://codeberg.org/org/repo/src/branch/main",
+        "https://codeberg.org/org/repo/issues/42",
+    ] {
+        assert!(
+            resolve_raw_source_candidate(&Url::parse(rejected).unwrap()).is_none(),
+            "must reject Codeberg URL: {rejected}"
+        );
+    }
+
+    // 2. Reddit `.rss` feed rewrites stay strictly separate from `resolve_raw_source_candidate`
+    //    so `pleb evidence capture` is never redirected to a feed.
+    for (input, expected_feed) in [
+        ("https://reddit.com/", "https://www.reddit.com/.rss"),
+        (
+            "https://old.reddit.com/r/rust/",
+            "https://www.reddit.com/r/rust.rss",
+        ),
+        (
+            "https://new.reddit.com/r/rust/top/?t=week",
+            "https://www.reddit.com/r/rust/top.rss?t=week",
+        ),
+        (
+            "https://www.reddit.com/r/rust/comments/1abcde/title/#frag",
+            "https://www.reddit.com/r/rust/comments/1abcde/title.rss",
+        ),
+        (
+            "https://np.reddit.com/user/rustacean/",
+            "https://www.reddit.com/user/rustacean.rss",
+        ),
+        (
+            "https://www.reddit.com/search?q=async+rust",
+            "https://www.reddit.com/search.rss?q=async+rust",
+        ),
+    ] {
+        let u = Url::parse(input).unwrap();
+        let feed = resolve_feed_rewrite(&u).unwrap_or_else(|| panic!("expected feed for {input}"));
+        assert_eq!(feed.feed_url.as_str(), expected_feed);
+        assert!(
+            resolve_raw_source_candidate(&u).is_none(),
+            "Reddit URL must never resolve as raw forge candidate: {input}"
+        );
+    }
+
+    // Excluded Reddit paths (already feed/json, shortlinks, auth/account, media/gallery, custom port/userinfo).
+    for excluded in [
+        "https://www.reddit.com/r/rust.rss",
+        "https://www.reddit.com/r/rust.json",
+        "https://www.reddit.com/login",
+        "https://www.reddit.com/s/AbCdEf",
+        "https://www.reddit.com/r/rust/s/AbCdEf",
+        "https://www.reddit.com/gallery/1abcde",
+        "https://www.reddit.com/api/v1/me",
+        "https://redd.it/1abcde",
+        "https://user:pass@www.reddit.com/r/rust",
+        "https://www.reddit.com:8443/r/rust",
+    ] {
+        assert!(
+            resolve_feed_rewrite(&Url::parse(excluded).unwrap()).is_none(),
+            "must exclude Reddit URL: {excluded}"
+        );
+    }
+}

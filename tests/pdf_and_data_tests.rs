@@ -1069,3 +1069,182 @@ fn wave1_pdf_outline_and_structured_data_strip_esc_osc_c1_without_residue() {
         }
     }
 }
+
+#[test]
+fn wave2_additive_json_distillation_envelopes_hoisting_epochs_html_and_inverses() {
+    use pleb::extract::extract_document_bytes;
+    use url::Url;
+
+    let json_url = Url::parse("https://api.example.org/v1/items.json").unwrap();
+
+    // 1. Single-array envelope unwraps cleanly, hoists wide constant/empty fields,
+    //    flattens 1-level nested objects, emits additive epoch timestamps, and lists omitted columns.
+    let envelope = serde_json::json!({
+        "has_more": true,
+        "quota_remaining": 299,
+        "items": [
+            {
+                "id": 101,
+                "title": "Alpha",
+                "priority": "p1",
+                "score": 10,
+                "region": "us",
+                "status": "open",
+                "kind": "issue",
+                "created_at": 1700000000_i64,
+                "updated_at": 1700000000000_i64,
+                "closed_reason": null,
+                "owner": {"login": "alice", "tier": "pro", "bio": "Very long narrative biography payload that should be scored lower than compact columns A."},
+                "blob": "Very long unstructured payload text that should be omitted from narrow table rendering A."
+            },
+            {
+                "id": 102,
+                "title": "Beta",
+                "priority": "p2",
+                "score": 20,
+                "region": "eu",
+                "status": "open",
+                "kind": "issue",
+                "created_at": 1700086400_i64,
+                "updated_at": 1700086400000_i64,
+                "closed_reason": null,
+                "owner": {"login": "bob", "tier": "pro", "bio": "Very long narrative biography payload that should be scored lower than compact columns B."},
+                "blob": "Very long unstructured payload text that should be omitted from narrow table rendering B."
+            },
+            {
+                "id": 103,
+                "title": "Gamma",
+                "priority": "p3",
+                "score": 30,
+                "region": "ap",
+                "status": "open",
+                "kind": "issue",
+                "created_at": 1700172800_i64,
+                "updated_at": 1700172800000_i64,
+                "closed_reason": null,
+                "owner": {"login": "carol", "tier": "pro", "bio": "Very long narrative biography payload that should be scored lower than compact columns C."},
+                "blob": "Very long unstructured payload text that should be omitted from narrow table rendering C."
+            }
+        ]
+    });
+    let doc = extract_document_bytes(
+        envelope.to_string().as_bytes(),
+        &json_url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(doc.content.contains("Shared fields"), "{}", doc.content);
+    assert!(
+        doc.content.contains("- **status**: open"),
+        "{}",
+        doc.content
+    );
+    assert!(
+        doc.content.contains("- **owner.tier**: pro"),
+        "{}",
+        doc.content
+    );
+    assert!(doc.content.contains("closed_reason"), "{}", doc.content);
+    assert!(
+        doc.content.contains("1700000000 (2023-11-14 22:13:20 UTC)")
+            && doc
+                .content
+                .contains("1700000000000 (2023-11-14 22:13:20 UTC)"),
+        "expected additive epoch annotations: {}",
+        doc.content
+    );
+    assert!(doc.content.contains("owner.login"), "{}", doc.content);
+    assert!(
+        doc.content.contains("_Omitted columns:") && doc.truncated,
+        "{}",
+        doc.content
+    );
+
+    // 2. Inverse: JSON:API `{data, included}` has two array siblings and MUST NOT be unwrapped.
+    let jsonapi = serde_json::json!({
+        "data": [{"id": "1", "type": "articles"}, {"id": "2", "type": "articles"}],
+        "included": [{"id": "9", "type": "people", "name": "Ada"}]
+    });
+    let jsonapi_doc = extract_document_bytes(
+        jsonapi.to_string().as_bytes(),
+        &json_url,
+        Some("application/vnd.api+json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        jsonapi_doc.content.contains("## data") && jsonapi_doc.content.contains("## included"),
+        "JSON:API {{data, included}} must preserve both sibling arrays: {}",
+        jsonapi_doc.content
+    );
+
+    // 3. Inverse: focused Gentoo array preserves existing focus projection without constant hoisting.
+    let mut gentoo_rows: Vec<serde_json::Value> = (0..30)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "distro": "Ubuntu",
+                "arch": "x86_64",
+                "channel": "stable",
+                "tier": "lts",
+                "score": i
+            })
+        })
+        .collect();
+    gentoo_rows.push(serde_json::json!({
+        "id": 31,
+        "distro": "Gentoo",
+        "arch": "x86_64",
+        "channel": "stable",
+        "tier": "lts",
+        "score": 343
+    }));
+    let focused_gentoo = extract_document_bytes(
+        serde_json::to_string(&gentoo_rows).unwrap().as_bytes(),
+        &json_url,
+        Some("application/json"),
+        &ExtractOptions {
+            focus: Some("Gentoo".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        focused_gentoo.content.contains("Gentoo")
+            && !focused_gentoo.content.contains("Shared fields"),
+        "focused JSON array must not hoist Shared fields: {}",
+        focused_gentoo.content
+    );
+
+    // 4. Embedded HTML renders cleanly ONLY in vertical per-record layout (never inside GFM pipe tables),
+    //    and non-HTML literal strings keep `<T>` / entities uncorrupted.
+    let html_items = serde_json::json!({
+        "items": [
+            {"id": 1, "title": "Vec<String> &amp; Co", "body": "<p>Use <code>Arc&lt;T&gt;</code> &amp; <strong>Mutex</strong>.</p>"},
+            {"id": 2, "title": "Plain title", "body": "<p>Second item paragraph.</p>"}
+        ]
+    });
+    let html_doc = extract_document_bytes(
+        html_items.to_string().as_bytes(),
+        &json_url,
+        Some("application/json"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        html_doc.content.contains("### Record 1"),
+        "{}",
+        html_doc.content
+    );
+    assert!(
+        !html_doc.content.contains("| id | title | body |"),
+        "{}",
+        html_doc.content
+    );
+    assert!(
+        html_doc.content.contains("`Arc<T>`") && html_doc.content.contains("**Mutex**"),
+        "embedded HTML should render cleanly in per-record layout: {}",
+        html_doc.content
+    );
+}

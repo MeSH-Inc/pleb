@@ -1451,3 +1451,117 @@ for raw in sys.stdin:
         "expected normalized --proxy-server arg, got {argv:?}"
     );
 }
+
+#[tokio::test]
+async fn wave2_signed_get_blocks_proxy_direct_boundary_crossings_under_env_proxy() {
+    use pleb::transport::ProxyPolicy;
+
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_srv = Arc::clone(&direct_hits);
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+    let direct_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = direct_listener.accept().await {
+            let hits = Arc::clone(&direct_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:65434/proxied-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let proxy_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let hits = Arc::clone(&proxy_hits_srv);
+            let direct_port = direct_addr.port();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{direct_port}/direct-hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let jwk = SecretString::new(rfc8037_jwk_json());
+    let agent = SecretString::new("https://agent.example.org/");
+    let signer = WebBotAuthSigner::from_credentials(&jwk, &agent)
+        .unwrap()
+        .with_allow_loopback_for_test(true);
+
+    let policy = ProxyPolicy::from_env_vars(
+        Some(&format!("http://{proxy_addr}")),
+        Some(&format!("http://{proxy_addr}")),
+        Some(&format!("127.0.0.1:{}", direct_addr.port())),
+    );
+    let client = TransportClient::new_http1_with_policy(policy, Duration::from_secs(5)).unwrap();
+
+    // 1. Direct (NO_PROXY) -> proxied HTTPS redirect must fail closed with RedirectBlocked
+    //    before contacting the proxy.
+    let d2p = execute_signed_get(
+        &client,
+        &format!("http://{direct_addr}/start"),
+        Duration::from_secs(5),
+        64 * 1024,
+        &RequestHeaderOptions::default(),
+        Some(&signer),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&d2p),
+        Some(TransportErrorKind::RedirectBlocked),
+        "expected RedirectBlocked for direct->proxy signed redirect, got {d2p:#}"
+    );
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "proxy must NOT be contacted after blocked direct->proxy signed redirect"
+    );
+
+    // 2. Proxied -> direct (NO_PROXY) HTTPS redirect must fail closed with RedirectBlocked
+    //    before contacting the direct server again.
+    let p2d = execute_signed_get(
+        &client,
+        "http://127.0.0.1:65434/start",
+        Duration::from_secs(5),
+        64 * 1024,
+        &RequestHeaderOptions::default(),
+        Some(&signer),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        transport_error_kind(&p2d),
+        Some(TransportErrorKind::RedirectBlocked),
+        "expected RedirectBlocked for proxy->direct signed redirect, got {p2d:#}"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        direct_hits.load(Ordering::SeqCst),
+        1,
+        "direct server must NOT be contacted after blocked proxy->direct signed redirect"
+    );
+
+    proxy_srv.abort();
+    direct_srv.abort();
+}

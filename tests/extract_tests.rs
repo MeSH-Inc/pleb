@@ -8027,3 +8027,315 @@ fn wave1_whole_doc_focus_literal_distinguishes_absent_vs_elsewhere_vs_truncated(
         "{feed_warn:?}"
     );
 }
+
+#[test]
+fn wave2_pre_sibling_toolbars_repeated_buttons_and_rendered_link_unwrap_inverses() {
+    let base = Url::parse("https://docs.example.org/guide").unwrap();
+
+    // 1. `<pre>` sibling toolbars (both inside `<pre>` alongside `<code>` and as wrapper
+    //    siblings of `<pre>`) are stripped while CodeMirror `.cm-line` fold widgets and
+    //    `frontier_code_block_line_wrappers.html` stay intact.
+    let pre_html = r#"<!doctype html><html><head><title>Code Guide</title></head><body><main>
+        <h1>Code Guide</h1>
+        <p>Inspect the examples below.</p>
+        <div class="code-block">
+            <pre><code>fn wrapper_sib() -> u32 { 7 }</code></pre>
+            <div class="code-toolbar"><button type="button">Copy</button></div>
+        </div>
+        <div class="code-block">
+            <div class="toolbar"><span>bash</span><button type="button">Copy code</button></div>
+            <pre><code>echo wrapped_ok</code></pre>
+        </div>
+        <pre>
+            <div class="code-header"><span>rust</span><button type="button">Copy</button></div>
+            <code class="language-rust">fn inner_sib() -> bool { true }</code>
+        </pre>
+        <pre><code class="language-js"><div class="cm-line"><span role="button">▾</span><span>const fold_kept = 42;</span></div><div class="cm-line"><span>export default fold_kept;</span></div></code></pre>
+    </main></body></html>"#;
+    let pre_doc = extract_document(
+        pre_html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .expect("extract pre_html");
+    assert!(pre_doc.content.contains("fn wrapper_sib() -> u32 { 7 }"));
+    assert!(pre_doc.content.contains("echo wrapped_ok"));
+    assert!(pre_doc.content.contains("fn inner_sib() -> bool { true }"));
+    assert!(pre_doc.content.contains("const fold_kept = 42;"));
+    assert!(pre_doc.content.contains("export default fold_kept;"));
+    assert!(!pre_doc.content.contains("Copy"), "{}", pre_doc.content);
+    assert!(pre_doc.warning.is_none(), "{:?}", pre_doc.warning);
+
+    // Verify `frontier_code_block_line_wrappers.html` still preserves every CodeMirror line cleanly.
+    let cm_raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/frontier_code_block_line_wrappers.html"),
+    )
+    .unwrap();
+    let cm_body = cm_raw.split_once('\n').unwrap().1;
+    let cm_doc = extract_document(
+        cm_body,
+        &Url::parse("https://docs.example.dev/guides/install").unwrap(),
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(cm_doc
+        .content
+        .contains("function ChatRoom() {\n  return null;\n}"));
+
+    // 2. Repeated href-less buttons and `#`/action links are pruned with zero warning/content clutter,
+    //    while distinct-href arXiv `[pdf]` and rustdoc `source` links stay intact.
+    let repeated_html = r##"<!doctype html><html><head><title>Papers</title></head><body><main>
+        <h1>Papers</h1>
+        <ul>
+            <li>Alpha study <a href="/pdf/2501.00001">[pdf]</a> <a href="/src/a.rs">source</a> <button type="button">Copy</button> <a href="#share">Share</a></li>
+            <li>Beta study <a href="/pdf/2501.00002">[pdf]</a> <a href="/src/b.rs">source</a> <button type="button">Copy</button> <a href="#share">Share</a></li>
+            <li>Gamma study <a href="/pdf/2501.00003">[pdf]</a> <a href="/src/c.rs">source</a> <button type="button">Copy</button> <a href="#share">Share</a></li>
+            <li>Delta study <a href="/pdf/2501.00004">[pdf]</a> <a href="/src/d.rs">source</a> <button type="button">Copy</button> <a href="#share">Share</a></li>
+            <li>Epsilon study <a href="/pdf/2501.00005">[pdf]</a> <a href="/src/e.rs">source</a> <a href="#share">Share</a></li>
+        </ul>
+    </main></body></html>"##;
+    let rep_doc = extract_document(
+        repeated_html,
+        &Url::parse("https://arxiv.example.org/list/cs.SE/recent").unwrap(),
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        rep_doc.warning.is_none(),
+        "no warning clutter: {:?}",
+        rep_doc.warning
+    );
+    assert!(!rep_doc.content.contains("Copy"), "{}", rep_doc.content);
+    assert!(!rep_doc.content.contains("Share"), "{}", rep_doc.content);
+    assert_eq!(
+        rep_doc.content.matches("[pdf]").count(),
+        5,
+        "{}",
+        rep_doc.content
+    );
+    assert_eq!(
+        rep_doc.content.matches("[source]").count(),
+        5,
+        "{}",
+        rep_doc.content
+    );
+    assert!(rep_doc.content.contains("/pdf/2501.00001") && rep_doc.content.contains("/src/e.rs"));
+
+    // 3. Rendered-link tracking redirect unwrap: public redirect unwraps cleanly, while
+    //    `ratchet_signed_urls.html`, `<img src>`, `navigation_links` (crawl), userinfo,
+    //    non-HTTP(S), and public->private literal traps stay untouched.
+    let redir_html = r#"<!doctype html><html><head><title>Refs</title></head><body><main>
+        <h1>Refs</h1>
+        <p><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Fserde%2Flatest%2Fserde%2F%3Futm_source%3Dddg&amp;rut=1">Serde</a></p>
+        <p><a href="https://tracker.example.org/out?url=https%3A%2F%2Fuser%3Apass%40secret.example.org%2F">Cred Trap</a></p>
+        <p><a href="https://tracker.example.org/out?url=http%3A%2F%2F127.0.0.1%2Fadmin">Loopback Trap</a></p>
+        <p><a href="https://tracker.example.org/out?url=http%3A%2F%2F169.254.169.254%2Flatest%2F">Metadata Trap</a></p>
+        <p><a href="https://tracker.example.org/redirect?target=javascript%3Aalert(1)">JS Trap</a></p>
+        <p><img src="https://tracker.example.org/out?url=https%3A%2F%2Fcdn.example.org%2Fimg.png" alt="Chart"></p>
+    </main></body></html>"#;
+    let redir_base = Url::parse("https://results.example.org/page").unwrap();
+    let parsed_redir = ParsedHtml::parse(redir_html);
+    let nav_links = parsed_redir.links(&redir_base);
+    assert!(
+        nav_links
+            .iter()
+            .any(|u| u.as_str().starts_with("https://duckduckgo.com/l/?uddg=")),
+        "navigation links for crawl must NOT unwrap tracking redirects: {nav_links:?}"
+    );
+    let redir_doc = extract_document(
+        redir_html,
+        &redir_base,
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(redir_doc
+        .content
+        .contains("https://docs.rs/serde/latest/serde/)"));
+    assert!(!redir_doc.content.contains("utm_source="));
+    assert!(!redir_doc.content.contains("duckduckgo.com/l/"));
+    assert!(!redir_doc.content.contains("user:pass@secret.example.org"));
+    assert!(!redir_doc.content.contains("http://127.0.0.1/admin"));
+    assert!(!redir_doc.content.contains("http://169.254.169.254/"));
+    assert!(!redir_doc.content.contains("javascript:alert"));
+    assert!(
+        redir_doc.content.contains(
+            "![Chart](https://tracker.example.org/out?url=https%3A%2F%2Fcdn.example.org%2Fimg.png)"
+        ),
+        "img src must never be unwrapped: {}",
+        redir_doc.content
+    );
+
+    // `ratchet_signed_urls.html` signed query URLs remain completely intact.
+    let signed_raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/ratchet_signed_urls.html"),
+    )
+    .unwrap();
+    let signed_body = signed_raw.split_once('\n').unwrap().1;
+    let signed_doc = extract_document(
+        signed_body,
+        &Url::parse("https://cdn.example.com/assets").unwrap(),
+        Some("text/html"),
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert!(signed_doc.content.contains("X-Amz-Signature="));
+}
+
+#[test]
+fn wave2_find_exact_phrase_absence_single_expand_and_multi_match_behavior() {
+    let base = Url::parse("https://docs.example.org/manual").unwrap();
+    let filler = "Background architecture paragraph explaining routing invariants. ".repeat(14);
+    let html = format!(
+        r#"<!doctype html><html><head><title>Manual</title></head><body><main>
+        <h1>Manual</h1>
+        <h2>Overview</h2><p>Alpha token appears here and beta token appears later in another sentence.</p>
+        <h2>Alpha Section</h2><p>Unique exact phrase: connection_pool_limit applies to idle sockets.</p><p>{filler}</p>
+        <h2>Retry One</h2><p>First repeated_token occurrence in retry one. {filler}</p>
+        <h2>Retry Two</h2><p>Second repeated_token occurrence in retry two. {filler}</p>
+        <h2>Retry Three</h2><p>Third repeated_token occurrence in retry three. {filler}</p>
+    </main></body></html>"#
+    );
+
+    // 1. Exact case-insensitive phrase match — NO all_terms fallback when terms are split!
+    let split_miss = extract_document(
+        &html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("alpha token beta token".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr_miss = split_miss.find_result.as_ref().expect("find_result");
+    assert_eq!(fr_miss.total_matches, 0);
+    assert!(fr_miss.complete && fr_miss.certified_absent && !fr_miss.expanded);
+    assert!(split_miss.content.len() < 500, "{}", split_miss.content);
+    assert!(split_miss
+        .content
+        .contains("certified absent across complete clean document"));
+
+    // 2. Single case-insensitive match auto-expands enclosing section (and bounds to max_bytes).
+    let single = extract_document(
+        &html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("CONNECTION_POOL_LIMIT".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr_single = single.find_result.as_ref().unwrap();
+    assert_eq!(fr_single.total_matches, 1);
+    assert!(fr_single.complete && !fr_single.certified_absent && fr_single.expanded);
+    assert!(
+        single.content.contains("## Alpha Section")
+            && single.content.contains("connection\\_pool\\_limit"),
+        "{}",
+        single.content
+    );
+    assert!(!single.content.contains("## Retry One"));
+
+    let single_tight = extract_document(
+        &html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("connection_pool_limit".into()),
+            max_bytes: Some(180),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        single_tight.content.len() <= 180,
+        "len={}",
+        single_tight.content.len()
+    );
+    assert!(
+        single_tight.content.contains("connection\\_pool\\_limit"),
+        "{}",
+        single_tight.content
+    );
+    assert!(single_tight.truncated);
+
+    // 3. Multi-match expands when within budget, or returns deduplicated section-anchored snippets + exact count when exceeding budget.
+    let multi_fit = extract_document(
+        &html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("repeated_token".into()),
+            max_bytes: Some(16_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr_fit = multi_fit.find_result.as_ref().unwrap();
+    assert_eq!(fr_fit.total_matches, 3);
+    assert!(fr_fit.expanded && !multi_fit.truncated);
+    assert!(
+        multi_fit.content.contains("## Retry One") && multi_fit.content.contains("## Retry Three")
+    );
+
+    let multi_snip = extract_document(
+        &html,
+        &base,
+        Some("text/html"),
+        &ExtractOptions {
+            find: Some("repeated_token".into()),
+            max_bytes: Some(500),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr_snip = multi_snip.find_result.as_ref().unwrap();
+    assert_eq!(fr_snip.total_matches, 3);
+    assert!(!fr_snip.expanded);
+    assert!(multi_snip.content.len() <= 500, "{}", multi_snip.content);
+    assert!(multi_snip.content.contains("Found 3 matches"));
+    assert!(fr_snip
+        .matches
+        .iter()
+        .any(|m| m.section.as_deref() == Some("Retry One")));
+
+    // 4. Truncated feed (`max_entries = 1`) must mark complete=false & certified_absent=false,
+    //    AND `content` must match (never claiming certified absent).
+    let feed_url = Url::parse("https://news.example.org/feed.xml").unwrap();
+    let rss = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<rss version=\"2.0\"><channel><title>Changelog</title>",
+        "<item><title>Entry 1</title><link>https://news.example.org/1</link><description>First release note.</description></item>",
+        "<item><title>Entry 2</title><link>https://news.example.org/2</link><description>Hidden late_entry_marker.</description></item>",
+        "</channel></rss>",
+    );
+    let trunc_feed = extract_document(
+        rss,
+        &feed_url,
+        Some("application/rss+xml"),
+        &ExtractOptions {
+            find: Some("late_entry_marker".into()),
+            max_entries: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fr_feed = trunc_feed.find_result.as_ref().unwrap();
+    assert_eq!(fr_feed.total_matches, 0);
+    assert!(!fr_feed.complete && !fr_feed.certified_absent);
+    assert!(
+        trunc_feed
+            .content
+            .contains("document incomplete; absence not certified")
+            && !trunc_feed.content.contains("certified absent"),
+        "{}",
+        trunc_feed.content
+    );
+}

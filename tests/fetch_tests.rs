@@ -5839,3 +5839,266 @@ async fn fetch_raw_and_staged_asset_enforce_post_redirect_robots_and_challenge_c
 
     server.abort();
 }
+
+#[tokio::test]
+async fn wave2_discourse_raw_mirror_and_env_proxy_routing_cache_and_public_only_custody() {
+    use pleb::transport::ProxyPolicy;
+
+    // 1. Discourse `<meta name="generator">` loopback fetch negotiates `/raw/<id>` mirror end-to-end.
+    let disc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let disc_addr = disc_listener.local_addr().unwrap();
+    let disc_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = disc_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/raw/12345" {
+                    let body = "alice | 2026-12-14 00:00:00 UTC | #1\n\nDiscourse raw mirror body DISCOURSE_RAW_TEST_882.";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = concat!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\">",
+                        "<meta name=\"generator\" content=\"Discourse 3.4.0 - https://github.com/discourse/discourse\">",
+                        "<title>Topic Slug</title></head><body><main><h1>Topic Slug</h1>",
+                        "<p>HTML fallback topic body with enough prose to pass classification without shell warnings.</p>",
+                        "</main></body></html>"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let disc_state = TempStateDir::new();
+    let disc_ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: disc_state.path().to_path_buf(),
+        use_daemon: false,
+        no_web_bot_auth: true,
+        cef_renderer_executable: Some(disc_state.path().join("no-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+    let topic_url = format!("http://{disc_addr}/t/topic-slug/12345");
+    let disc_out = fetch_document(
+        &disc_ctx,
+        &topic_url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(disc_out.strategy, "markdown_mirror");
+    assert_eq!(
+        disc_out.representation_url.as_deref(),
+        Some(format!("http://{disc_addr}/raw/12345").as_str())
+    );
+    assert!(disc_out.content.contains("DISCOURSE_RAW_TEST_882"));
+
+    // `--source literal` bypasses Discourse raw mirror synthesis.
+    let disc_lit = fetch_document(
+        &disc_ctx,
+        &topic_url,
+        &FetchOptions {
+            render: RenderMode::Cronet,
+            source: SourceMode::Literal,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_ne!(disc_lit.strategy, "markdown_mirror");
+    assert!(disc_lit.content.contains("HTML fallback topic body"));
+    disc_srv.abort();
+
+    // 2. `--proxy env` loopback routing:
+    //    - routes non-bypassed HTTP targets through HTTP_PROXY (with Proxy-Authorization)
+    //    - bypasses NO_PROXY (`host:port`) directly without leaking Proxy-Authorization on redirect
+    //    - bypasses page-cache (never caches or replays under ProxyPolicy::Env)
+    //    - fails closed on `--public-only`
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_srv = Arc::clone(&direct_hits);
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+    let direct_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = direct_listener.accept().await {
+            let hits = Arc::clone(&direct_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    !req.lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:")),
+                    "direct server must never receive Proxy-Authorization: {req}"
+                );
+                let body = "<html><head><title>Direct Target</title></head><body><main><h1>Direct Target</h1><p>Served directly via bypass rule.</p></main></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let proxy_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let hits = Arc::clone(&proxy_hits_srv);
+            let direct_port = direct_addr.port();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                assert!(
+                    req.lines().any(|l| l
+                        .to_ascii_lowercase()
+                        .starts_with("proxy-authorization: basic ")),
+                    "proxy hop expected Proxy-Authorization: {req}"
+                );
+                let resp = if first.contains("/redir-to-direct") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{direct_port}/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    let body = "<html><head><title>Proxied Target</title></head><body><main><h1>Proxied Target</h1><p>Served through env proxy.</p></main></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: public, max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let env_state = TempStateDir::new();
+    let policy = ProxyPolicy::from_env_vars(
+        Some(&format!("http://proxyuser:proxypass@{proxy_addr}")),
+        None,
+        Some(&format!(
+            "127.0.0.1:{}, *.bypass.internal, 10.0.0.0/8, [::1]:9999",
+            direct_addr.port()
+        )),
+    );
+    assert!(policy
+        .for_url(&url::Url::parse("http://sub.bypass.internal/a").unwrap())
+        .is_none());
+    assert!(policy
+        .for_url(&url::Url::parse("http://10.1.2.3/a").unwrap())
+        .is_none());
+    assert!(policy
+        .for_url(&url::Url::parse("http://[::1]:9999/a").unwrap())
+        .is_none());
+
+    let env_ctx = RuntimeContext::new(RuntimeConfig {
+        state_dir: env_state.path().to_path_buf(),
+        proxy: policy,
+        use_daemon: false,
+        no_web_bot_auth: true,
+        cef_renderer_executable: Some(env_state.path().join("no-cef")),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Non-bypassed URL routes through HTTP_PROXY and never admits to page-cache.
+    let proxied_1 = fetch_document(
+        &env_ctx,
+        "http://127.0.0.1:65430/via-proxy",
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(proxied_1.content.contains("Served through env proxy."));
+    assert!(!proxied_1.cached);
+    let proxied_2 = fetch_document(
+        &env_ctx,
+        "http://127.0.0.1:65430/via-proxy",
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !proxied_2.cached,
+        "ProxyPolicy::Env must never replay page-cache"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+
+    // NO_PROXY bypassed URL hits direct server directly.
+    let bypassed = fetch_document(
+        &env_ctx,
+        &format!("http://{direct_addr}/direct"),
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(bypassed
+        .content
+        .contains("Served directly via bypass rule."));
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+
+    // Redirect proxy -> NO_PROXY direct strips Proxy-Authorization and succeeds cleanly.
+    let hopped = fetch_document(
+        &env_ctx,
+        "http://127.0.0.1:65430/redir-to-direct",
+        &FetchOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(hopped.content.contains("Served directly via bypass rule."));
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
+
+    // `--public-only` fails closed under ProxyPolicy::Env.
+    let pub_err = fetch_document(
+        &env_ctx,
+        "https://example.com/",
+        &FetchOptions {
+            public_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            pub_err,
+            FetchError::InvalidInput(_) | FetchError::Transport(_)
+        ),
+        "expected fail-closed public_only error under ProxyPolicy::Env, got {pub_err:?}"
+    );
+
+    proxy_srv.abort();
+    direct_srv.abort();
+}

@@ -4115,7 +4115,8 @@ async fn wave1_cli_authenticated_vs_unauthenticated_login_wall_hint_and_pipe_exa
 
     let private_url = format!("http://localhost:{port}/private");
     let raw_esc_url = format!("http://localhost:{port}/raw-esc");
-    let expected_hint = "Session cookies expired or rejected; refresh --storage-state.";
+    let expected_hint =
+        "Session cookies expired or rejected; refresh --storage-state or --cookie-header.";
     let pleb_bin = env!("CARGO_BIN_EXE_pleb");
 
     let run = |args: Vec<String>| {
@@ -4263,6 +4264,388 @@ async fn wave1_cli_authenticated_vs_unauthenticated_login_wall_hint_and_pipe_exa
     .await;
     assert_eq!(clean_out.status.code(), Some(0));
     assert_eq!(String::from_utf8(clean_out.stdout).unwrap(), "raw-ok");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wave2_cli_find_incomplete_shell_honesty_conflicts_and_hyphenated_queries() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let js_shell_raw = fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/ratchet_js_shell.html"),
+    )
+    .unwrap();
+    let js_shell_body = js_shell_raw.split_once('\n').unwrap().1.to_string();
+    let rich_html = concat!(
+        "<!doctype html><html><head><title>CLI Flags</title></head><body><main>",
+        "<h1>CLI Flags</h1>",
+        "<h2>Verbose Output</h2><p>Pass -v to inspect detailed diagnostics during troubleshooting.</p>",
+        "<h2>Connection Limits</h2><p>Set --max-connections to cap concurrent worker sockets cleanly.</p>",
+        "</main></body></html>"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let js_clone = js_shell_body.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let js_body = js_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/js-shell" => js_body.as_str(),
+                    "/flags" => rich_html,
+                    _ => "<html><body>not found</body></html>",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(pleb_bin);
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PLEB_CDP_URL");
+        crate::common::scrub_proxy_env_tokio(&mut cmd);
+        cmd.arg("--state-dir").arg(state.path()).args(args);
+        cmd
+    };
+
+    let shell_url = format!("http://127.0.0.1:{port}/js-shell");
+    let flags_url = format!("http://127.0.0.1:{port}/flags");
+
+    // 1. IncompleteShell (`--render cronet` on JS shell): JSON & plain stdout MUST agree with
+    //    `complete == false && certified_absent == false` (never claiming certified absent!).
+    let shell_json = run(&[
+        "--json",
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cronet",
+        "--find",
+        "nonexistent_shell_needle",
+        &shell_url,
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(shell_json.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&shell_json.stdout).unwrap();
+    assert_eq!(parsed["content_outcome"], "incomplete_shell");
+    assert_eq!(parsed["find_result"]["complete"], false);
+    assert_eq!(parsed["find_result"]["certified_absent"], false);
+    assert_eq!(parsed["find_result"]["total_matches"], 0);
+    let json_content = parsed["content"].as_str().unwrap();
+    assert!(
+        json_content.contains("(document incomplete; absence not certified).")
+            && !json_content.contains("certified absent"),
+        "JSON content contradicted certified_absent=false: {json_content}"
+    );
+
+    let shell_plain = run(&[
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cronet",
+        "--find",
+        "nonexistent_shell_needle",
+        &shell_url,
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(shell_plain.status.code(), Some(0));
+    let plain_stdout = String::from_utf8_lossy(&shell_plain.stdout);
+    let plain_stderr = String::from_utf8_lossy(&shell_plain.stderr);
+    assert!(
+        plain_stdout.contains("(document incomplete; absence not certified).")
+            && !plain_stdout.contains("certified absent"),
+        "plain stdout contradicted incomplete shell: {plain_stdout}"
+    );
+    assert!(
+        plain_stderr.contains("Find: 0 matches (incomplete document; absence not certified)"),
+        "{plain_stderr}"
+    );
+
+    // 2. Complete document: 0-match certified absent (< 500 B), plus hyphenated queries (`-v`, `--max-connections`).
+    let complete_miss = run(&[
+        "--json",
+        "fetch",
+        "--no-daemon",
+        "--render",
+        "cronet",
+        "--find",
+        "completely_absent_phrase",
+        &flags_url,
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(complete_miss.status.code(), Some(0));
+    let miss_json: serde_json::Value = serde_json::from_slice(&complete_miss.stdout).unwrap();
+    assert_eq!(miss_json["find_result"]["complete"], true);
+    assert_eq!(miss_json["find_result"]["certified_absent"], true);
+    assert_eq!(miss_json["find_result"]["total_matches"], 0);
+    assert!(miss_json["content"].as_str().unwrap().len() < 500);
+
+    for (query, expected_section) in [
+        ("-v", "Verbose Output"),
+        ("--max-connections", "Connection Limits"),
+    ] {
+        let hit = run(&[
+            "--json",
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cronet",
+            "--find",
+            query,
+            &flags_url,
+        ])
+        .output()
+        .await
+        .unwrap();
+        assert_eq!(
+            hit.status.code(),
+            Some(0),
+            "hyphenated --find {query} failed: {}",
+            String::from_utf8_lossy(&hit.stderr)
+        );
+        let hit_json: serde_json::Value = serde_json::from_slice(&hit.stdout).unwrap();
+        assert_eq!(hit_json["find_result"]["total_matches"], 1, "{hit_json}");
+        assert_eq!(hit_json["find_result"]["expanded"], true, "{hit_json}");
+        assert!(
+            hit_json["content"]
+                .as_str()
+                .unwrap()
+                .contains(expected_section),
+            "{hit_json}"
+        );
+    }
+
+    // 3. CLI conflict rejections for `--find` (all must exit 6 / invalid_input).
+    let conflict_cases: &[&[&str]] = &[
+        &["--json", "fetch", "--find", "q", "--focus", "q", &flags_url],
+        &["--json", "fetch", "--find", "q", "--outline", &flags_url],
+        &[
+            "--json",
+            "fetch",
+            "--find",
+            "q",
+            "--section",
+            "Verbose",
+            &flags_url,
+        ],
+        &[
+            "--json", "fetch", "--find", "q", "--offset", "10", &flags_url,
+        ],
+        &["--json", "fetch", "--find", "q", "--raw", &flags_url],
+        &["--json", "fetch", "--find", "q", "--stage", &flags_url],
+        &[
+            "--json",
+            "fetch",
+            "--find",
+            "q",
+            "--metadata-only",
+            &flags_url,
+        ],
+        &[
+            "--json", "fetch", "--find", "q", "--format", "html", &flags_url,
+        ],
+    ];
+    for args in conflict_cases {
+        let out = run(args).output().await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(6),
+            "expected exit 6 for {args:?}, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wave2_cli_proxy_env_custody_guards_and_ambient_default_ignored() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = "<html><head><title>Direct OK</title></head><body><main><h1>Direct OK</h1><p>Reached origin directly.</p></main></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let state = TempStateDir::new();
+    let pleb_bin = env!("CARGO_BIN_EXE_pleb");
+    let target = format!("http://127.0.0.1:{port}/ok");
+    let base_cmd = || {
+        let mut cmd = Command::new(pleb_bin);
+        cmd.env("PLEB_NO_HOME_CEF", "1")
+            .env("PLEB_NO_KEYCHAIN", "1")
+            .env_remove("PLEB_CDP_URL");
+        crate::common::scrub_proxy_env_tokio(&mut cmd);
+        cmd.arg("--state-dir").arg(state.path());
+        cmd
+    };
+
+    // 1. Ambient HTTP_PROXY / HTTPS_PROXY pointing to dead port MUST be ignored without `--proxy env` / `PLEB_PROXY=env`.
+    let ambient = base_cmd()
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .args([
+            "--json",
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cronet",
+            &target,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        ambient.status.code(),
+        Some(0),
+        "ambient HTTP_PROXY must be ignored by default: {}",
+        String::from_utf8_lossy(&ambient.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ambient.stdout).contains("Reached origin directly."));
+
+    // 2. `--proxy env` + `--render cef` refuses when NO_PROXY is set OR when HTTP_PROXY != HTTPS_PROXY.
+    let cef_no_proxy = base_cmd()
+        .env("HTTP_PROXY", "http://127.0.0.1:8080")
+        .env("HTTPS_PROXY", "http://127.0.0.1:8080")
+        .env("NO_PROXY", "localhost")
+        .args([
+            "--json",
+            "fetch",
+            "--no-daemon",
+            "--proxy",
+            "env",
+            "--render",
+            "cef",
+            &target,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(cef_no_proxy.status.code(), Some(8));
+    let cef_no_proxy_err: serde_json::Value = serde_json::from_slice(&cef_no_proxy.stderr).unwrap();
+    assert_eq!(cef_no_proxy_err["kind"], "cef_unavailable");
+    assert!(cef_no_proxy_err["error"]
+        .as_str()
+        .unwrap()
+        .contains("NO_PROXY"));
+
+    let cef_split = base_cmd()
+        .env("HTTP_PROXY", "http://127.0.0.1:8080")
+        .env("HTTPS_PROXY", "http://127.0.0.1:8443")
+        .args([
+            "--json",
+            "fetch",
+            "--no-daemon",
+            "--proxy",
+            "env",
+            "--render",
+            "cef",
+            &target,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(cef_split.status.code(), Some(8));
+    let cef_split_err: serde_json::Value = serde_json::from_slice(&cef_split.stderr).unwrap();
+    assert_eq!(cef_split_err["kind"], "cef_unavailable");
+    assert!(cef_split_err["error"]
+        .as_str()
+        .unwrap()
+        .contains("HTTP_PROXY"));
+
+    // 3. Fail-closed custody under PLEB_PROXY=env: mcp --public-only, evidence capture, --render cdp, and status --json.
+    let mcp_pub = base_cmd()
+        .env("PLEB_PROXY", "env")
+        .args(["--json", "mcp", "--public-only"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(mcp_pub.status.code(), Some(6));
+
+    let ev_cap = base_cmd()
+        .env("PLEB_PROXY", "env")
+        .args(["--json", "evidence", "capture", "demo", &target])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(ev_cap.status.code(), Some(6));
+
+    let cdp_blocked = base_cmd()
+        .env("PLEB_PROXY", "env")
+        .args([
+            "--json",
+            "fetch",
+            "--no-daemon",
+            "--render",
+            "cdp",
+            "--cdp-url",
+            "ws://127.0.0.1:9222/devtools/browser/test",
+            &target,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(cdp_blocked.status.code(), Some(8));
+    let cdp_err: serde_json::Value = serde_json::from_slice(&cdp_blocked.stderr).unwrap();
+    assert_eq!(cdp_err["kind"], "cdp_unavailable");
+
+    let status_out = base_cmd()
+        .env("PLEB_PROXY", "env")
+        .env("PLEB_CDP_URL", "ws://127.0.0.1:9222/devtools/browser/test")
+        .args(["--json", "status"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(0));
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["cdp_renderer"]["proxy_blocked"], true);
 
     server.abort();
 }

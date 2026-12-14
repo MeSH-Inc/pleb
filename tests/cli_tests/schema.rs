@@ -830,10 +830,67 @@ fn every_output_and_error_entry_validates_real_serialized_payloads() {
     assert!(offline_metadata.get("content").is_none());
     let mut invalid_extract = offline_metadata.clone();
     invalid_extract["sections"][0]["warning"] = json!(false);
+
+    // Wave 2: validate real serialized FetchOutput and ExtractOutput payloads with `find_result: Some(...)`.
+    let mut fetch_with_find_absent = output.clone();
+    fetch_with_find_absent.sections.clear();
+    fetch_with_find_absent.truncated = false;
+    fetch_with_find_absent.next_offset = None;
+    fetch_with_find_absent.content =
+        "No matches for \"missing_phrase\" (certified absent across complete clean document)."
+            .into();
+    fetch_with_find_absent.content_bytes = fetch_with_find_absent.content.len();
+    fetch_with_find_absent.find_result = Some(pleb::extract::FindResult {
+        digest: Some("0".repeat(64)),
+        checked_scope: "clean".into(),
+        complete: true,
+        certified_absent: true,
+        total_matches: 0,
+        expanded: false,
+        matches: Vec::new(),
+    });
+    let mut fetch_with_find_hits = output.clone();
+    fetch_with_find_hits.sections.clear();
+    fetch_with_find_hits.truncated = false;
+    fetch_with_find_hits.next_offset = None;
+    fetch_with_find_hits.find_result = Some(pleb::extract::FindResult {
+        digest: Some("0".repeat(64)),
+        checked_scope: "clean".into(),
+        complete: true,
+        certified_absent: false,
+        total_matches: 1,
+        expanded: true,
+        matches: vec![pleb::extract::FindMatch {
+            section: Some("Manual".into()),
+            snippet: "Manual content.".into(),
+        }],
+    });
+    let fetch_find_absent_json = serialized(&fetch_with_find_absent);
+    let fetch_find_hits_json = serialized(&fetch_with_find_hits);
+    let mut invalid_fetch_find = fetch_find_hits_json.clone();
+    invalid_fetch_find["find_result"]["matches"] = json!([]);
+    check_entry(
+        "fetch with find_result",
+        &fetch["cli_json"],
+        &[fetch_find_absent_json, fetch_find_hits_json],
+        &[invalid_fetch_find],
+    );
+
+    let offline_find_hit = extract(&["--find", "Manual content"]);
+    let offline_find_miss = extract(&["--find", "no_such_wave2_phrase"]);
+    assert_eq!(offline_find_hit["find_result"]["total_matches"], 1);
+    assert_eq!(offline_find_hit["find_result"]["expanded"], true);
+    assert_eq!(offline_find_miss["find_result"]["total_matches"], 0);
+    assert_eq!(offline_find_miss["find_result"]["certified_absent"], true);
     check_entry(
         "extract",
         &operations["extract"]["outputs"]["cli_json"],
-        &[offline, offline_metadata],
+        &[
+            offline,
+            offline_metadata,
+            offline_find_hit,
+            offline_find_miss,
+        ],
         &[invalid_extract],
     );
 
