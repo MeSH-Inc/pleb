@@ -634,7 +634,7 @@ pub(crate) fn parse_rfc3339(raw: &str) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
-/// Usage endpoints queried by [`refresh_stale_budgets`].
+/// Usage endpoints queried by [`super::refresh_stale_budgets`].
 #[derive(Debug, Clone)]
 pub struct UsageEndpoints {
     pub tavily_url: String,

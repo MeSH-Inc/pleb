@@ -10,7 +10,7 @@
 
 ## 2. Chromium Cronet (`libcronet.a` / `libcronet.so` via `MeSH-Inc` mirror / `SagerNet/cronet-go`)
 
-Prebuilt Cronet release archives link Chromium 154.0.8037.49 Cronet binaries pinned in `data/native-deps.json` (mirrored on `MeSH-Inc/pleb` release `native-cronet-154.0.8037.49`, built from `SagerNet/cronet-go` commit `2767273ce7ab`, https://github.com/SagerNet/cronet-go).
+Prebuilt Cronet release archives link Chromium 154.0.8037.49 Cronet binaries pinned in `data/native-deps.json` (mirrored on `MeSH-Inc/pleb` release `native-cronet-154.0.8037.49`, built from the BSD-3-Clause `SagerNet/naiveproxy` Chromium fork pinned by `SagerNet/cronet-go` commit `2767273ce7ab`, https://github.com/SagerNet/cronet-go). Only the BSD-3-Clause Chromium/Cronet C/C++ library (`libcronet.a` / `libcronet.so`) is linked; none of `cronet-go`'s GPLv3 Go bindings are included or linked.
 
 Chromium is distributed under the BSD 3-Clause License:
 
