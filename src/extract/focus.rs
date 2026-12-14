@@ -562,8 +562,12 @@ pub(super) fn focused_projection_with_source(
     }
 
     let phrase = priority_phrase(query);
+    let (quoted_literals, all_literals) = extract_query_literals(query);
     // Score exact preamble hits alongside the headings before dropping context.
-    let exact_intro = phrase_span(&preamble, phrase.as_deref()).is_some();
+    let exact_intro = phrase_span(&preamble, phrase.as_deref()).is_some()
+        || quoted_literals
+            .iter()
+            .any(|lit| phrase_span(&preamble, Some(lit)).is_some());
     if exact_intro {
         // The headingless first block competes for bytes like any other
         // hit, but cannot become a parent of a real heading.
@@ -576,12 +580,24 @@ pub(super) fn focused_projection_with_source(
             },
         );
     }
+    let heading_labels: Vec<String> = sections
+        .iter()
+        .map(|s| strip_inline_markdown_links(&s.heading))
+        .collect();
     let mut scores = bm25_section_scores(&sections, &query_terms);
-    prioritize_matches(&mut scores, phrase.as_deref(), |i, p| {
-        let section = &sections[i];
-        phrase_span(&section.body, Some(p)).is_some()
-            || phrase_span(&strip_inline_markdown_links(&section.heading), Some(p)).is_some()
+    prioritize_matches(&mut scores, phrase.as_deref(), &all_literals, |i, p| {
+        phrase_span(&sections[i].body, Some(p)).is_some()
+            || phrase_span(&heading_labels[i], Some(p)).is_some()
     });
+    let anchored = prune_unanchored_sections(
+        &sections,
+        &heading_labels,
+        &mut scores,
+        phrase.as_deref(),
+        &quoted_literals,
+        &all_literals,
+        query_terms.len(),
+    );
     // HTML listings before the first heading would otherwise be discarded
     // whenever a later heading mentions the same identifier.
     if is_markdown
@@ -646,7 +662,7 @@ pub(super) fn focused_projection_with_source(
                 TimestampMode::Disabled
             },
         );
-        let scores = block_scores(&blocks, &query_terms, phrase.as_deref());
+        let scores = block_scores(&blocks, &query_terms, phrase.as_deref(), &all_literals);
         if let Some(&winner) = rank_indices(&scores).first() {
             if winner + 1 < blocks.len() {
                 needed += TRAILING.len();
@@ -664,12 +680,15 @@ pub(super) fn focused_projection_with_source(
                 .is_some_and(|next| next.level > sections[idx].level)
     };
     // Preserve the document title and short parent context for selected hits.
+    // Long H1 intros that did not match the query keep only their title line so
+    // unrelated leads or infoboxes do not crowd out or dilute focused answers.
     let first = usize::from(exact_intro);
     if sections[first].level == 1 && !empty_parent(first) {
         let is_toc_intro = sections[first].body.len() > 512
             && is_link_heavy_markdown(&sections[first].body)
             && ranked.first().copied() != Some(first);
-        if is_toc_intro {
+        let unmatched_long_intro = scores[first] == 0.0 && sections[first].body.len() > 300;
+        if is_toc_intro || unmatched_long_intro {
             if selection.try_add(&[first], Some(0), max_bytes / 3) {
                 overrides.insert(first, String::new());
             }
@@ -677,6 +696,12 @@ pub(super) fn focused_projection_with_source(
             selection.try_add(&[first], None, max_bytes / 3);
         }
     }
+    let section_terms = section_term_sets(&sections, &heading_labels, &index);
+    let top_term_count = section_terms[top].len();
+    let top_score = scores[top];
+    let mut covered_terms = BTreeSet::new();
+    let mut selected_hits = 0usize;
+    let mut noise_skipped = vec![false; sections.len()];
     for &idx in &ranked {
         if scores[idx] == 0.0 {
             break;
@@ -705,7 +730,23 @@ pub(super) fn focused_projection_with_source(
                     }
                 }
             }
+            if overrides.get(&idx).is_none_or(|s| !s.is_empty()) {
+                covered_terms.extend(section_terms[idx].iter().copied());
+                selected_hits += 1;
+            }
             continue;
+        }
+        if !anchored && selected_hits > 0 && idx != top {
+            let adds_new_term = section_terms[idx]
+                .iter()
+                .any(|term_id| !covered_terms.contains(term_id));
+            let fewer_terms = section_terms[idx].len() < top_term_count;
+            let weak_partial = fewer_terms && scores[idx] < top_score * 0.30;
+            let weak_tail = selected_hits >= 4 && scores[idx] < top_score * 0.25;
+            if !adds_new_term && (weak_partial || weak_tail) {
+                noise_skipped[idx] = true;
+                continue;
+            }
         }
         let parent = selection.metadata[idx].parent;
         let added = [idx, parent.unwrap_or(idx)];
@@ -716,6 +757,8 @@ pub(super) fn focused_projection_with_source(
             overrides.insert(p, String::new());
         }
         if selection.try_add(added, None, max_bytes) {
+            covered_terms.extend(section_terms[idx].iter().copied());
+            selected_hits += 1;
             continue;
         }
         // Do not let the optional collapsed-section cue crowd out a
@@ -723,6 +766,8 @@ pub(super) fn focused_projection_with_source(
         if exact_intro && selection.show_marker && !selection.omitted.is_empty() {
             selection.show_marker = false;
             if selection.try_add(added, None, max_bytes) {
+                covered_terms.extend(section_terms[idx].iter().copied());
+                selected_hits += 1;
                 continue;
             }
         }
@@ -737,6 +782,8 @@ pub(super) fn focused_projection_with_source(
             selection.show_marker = false;
             room = selection.body_capacity(indices, max_bytes);
             if selection.try_add(indices, None, max_bytes) {
+                covered_terms.extend(section_terms[idx].iter().copied());
+                selected_hits += 1;
                 continue;
             }
         }
@@ -749,6 +796,8 @@ pub(super) fn focused_projection_with_source(
                     && selection.try_add(indices, Some(compressed.len()), max_bytes)
                 {
                     overrides.insert(idx, compressed);
+                    covered_terms.extend(section_terms[idx].iter().copied());
+                    selected_hits += 1;
                 }
             }
         }
@@ -820,7 +869,9 @@ pub(super) fn focused_projection_with_source(
         let truncated = repaired
             || lost_preamble
             || scores.iter().enumerate().any(|(idx, &score)| {
-                score > 0.0 && (!selection.selected[idx] || overrides.contains_key(&idx))
+                score > 0.0
+                    && !noise_skipped[idx]
+                    && (!selection.selected[idx] || overrides.contains_key(&idx))
             });
         return Some((rendered, truncated));
     }
@@ -1549,15 +1600,191 @@ fn first_hit(content: &str, index: &QueryTermIndex<'_>) -> Option<(usize, usize)
     hit
 }
 
+// Extract explicit literal anchors shared by ranking and missing-literal annotation:
+// double-quoted phrases, atomic identifiers (snake_case, camelCase, dotted), and `vN` versions.
+fn extract_query_literals(query: &str) -> (Vec<String>, Vec<String>) {
+    let mut quoted_phrases: Vec<String> = Vec::new();
+    let mut literals: Vec<String> = Vec::new();
+    for (i, part) in query.split('"').enumerate() {
+        let quoted = i % 2 == 1;
+        let mut push_literal = |word: &str, is_quoted: bool| {
+            if !word.is_empty()
+                && word.len() <= 128
+                && !word.contains(char::is_control)
+                && literals.len() < 8
+                && !literals.iter().any(|s| s == word)
+            {
+                literals.push(word.to_owned());
+                if is_quoted {
+                    quoted_phrases.push(word.to_owned());
+                }
+            }
+        };
+        if quoted {
+            push_literal(part.trim(), true);
+        } else {
+            for word in part.split_whitespace() {
+                let token = word
+                    .trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
+                    .trim_end_matches('.');
+                if atomic_identifier(token)
+                    || token
+                        .strip_prefix('v')
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    push_literal(token, false);
+                }
+            }
+        }
+    }
+    (quoted_phrases, literals)
+}
+
+fn section_term_sets(
+    sections: &[SectionBlock<'_>],
+    heading_labels: &[String],
+    index: &QueryTermIndex<'_>,
+) -> Vec<Vec<usize>> {
+    sections
+        .iter()
+        .zip(heading_labels)
+        .map(|(section, heading)| {
+            let mut present = BTreeSet::new();
+            for text in [heading.as_str(), section.body.as_ref()] {
+                for_each_term_span(text, |_, _, term| {
+                    if let Some(&id) = index.map.get(term) {
+                        present.insert(id);
+                    }
+                });
+            }
+            present.into_iter().collect()
+        })
+        .collect()
+}
+
+// Keep descendant subsections of a heading that matched an anchor or phrase so
+// structured subtrees (e.g. `## Claude Code` -> `### Release history`) stay intact.
+fn keep_matching_heading_descendants(
+    sections: &[SectionBlock<'_>],
+    heading_hits: &[bool],
+    scores: &[f64],
+    keep: &mut [bool],
+) {
+    for (i, &hit) in heading_hits.iter().enumerate() {
+        if !hit || sections[i].heading.is_empty() {
+            continue;
+        }
+        let parent_level = sections[i].level;
+        for j in (i + 1)..sections.len() {
+            if sections[j].level <= parent_level {
+                break;
+            }
+            if scores[j] > 0.0 {
+                keep[j] = true;
+            }
+        }
+    }
+}
+
+// When the query's exact contiguous phrase, a double-quoted phrase, or an explicit
+// literal in a short anchor query hits in one or more sections, suppress unrelated
+// sections that only share generic background terms (leaving them in the collapsed map).
+fn prune_unanchored_sections(
+    sections: &[SectionBlock<'_>],
+    heading_labels: &[String],
+    scores: &mut [f64],
+    phrase: Option<&str>,
+    quoted_literals: &[String],
+    all_literals: &[String],
+    query_term_count: usize,
+) -> bool {
+    if let Some(p) = phrase {
+        let mut exact_hit = vec![false; sections.len()];
+        let mut exact_heading = vec![false; sections.len()];
+        for i in 0..sections.len() {
+            let in_heading = phrase_span(&heading_labels[i], Some(p)).is_some();
+            let in_body = phrase_span(&sections[i].body, Some(p)).is_some();
+            exact_heading[i] = in_heading;
+            exact_hit[i] = in_heading || in_body;
+        }
+        if exact_hit.iter().any(|&h| h) {
+            keep_matching_heading_descendants(sections, &exact_heading, scores, &mut exact_hit);
+            for (score, &keep) in scores.iter_mut().zip(&exact_hit) {
+                if !keep {
+                    *score = 0.;
+                }
+            }
+            return true;
+        }
+    }
+
+    let anchor_set: &[String] = if !quoted_literals.is_empty() {
+        quoted_literals
+    } else if query_term_count <= 6 && !all_literals.is_empty() {
+        all_literals
+    } else {
+        return false;
+    };
+
+    let mut anchor_hit = vec![false; sections.len()];
+    let mut anchor_heading = vec![false; sections.len()];
+    for lit in anchor_set {
+        let mut lit_any = false;
+        let mut lit_hits = vec![false; sections.len()];
+        let mut lit_headings = vec![false; sections.len()];
+        for i in 0..sections.len() {
+            let in_heading = phrase_span(&heading_labels[i], Some(lit)).is_some();
+            let in_body = phrase_span(&sections[i].body, Some(lit)).is_some();
+            if in_heading || in_body {
+                lit_any = true;
+                lit_hits[i] = true;
+                lit_headings[i] = in_heading;
+            }
+        }
+        if lit_any {
+            for i in 0..sections.len() {
+                anchor_hit[i] |= lit_hits[i];
+                anchor_heading[i] |= lit_headings[i];
+            }
+        }
+    }
+    if anchor_hit.iter().any(|&h| h) {
+        keep_matching_heading_descendants(sections, &anchor_heading, scores, &mut anchor_hit);
+        for (score, &keep) in scores.iter_mut().zip(&anchor_hit) {
+            if !keep {
+                *score = 0.;
+            }
+        }
+        return true;
+    }
+    false
+}
+
 // Rank contiguous hits against one another. A single atomic identifier
 // requires a bounded match even if the individual terms scored highly.
 fn prioritize_matches(
     scores: &mut [f64],
     phrase: Option<&str>,
+    literals: &[String],
     matches: impl Fn(usize, &str) -> bool,
 ) {
+    let base_max = scores.iter().copied().fold(0., f64::max);
+    let literal_bonus = base_max + 1.;
+    for lit in literals {
+        if phrase.is_some_and(|p| p == lit) {
+            continue;
+        }
+        let lit_hits: Vec<_> = (0..scores.len()).map(|i| matches(i, lit)).collect();
+        if lit_hits.iter().any(|&h| h) {
+            for (score, hit) in scores.iter_mut().zip(lit_hits) {
+                if hit {
+                    *score += literal_bonus;
+                }
+            }
+        }
+    }
     let Some(p) = phrase else { return };
-    if p.contains(' ') {
+    if literals.is_empty() && p.contains(' ') {
         for token in p.split_whitespace().filter(|t| atomic_identifier(t)) {
             for (i, score) in scores.iter_mut().enumerate() {
                 if matches(i, token) {
@@ -1596,40 +1823,6 @@ pub(super) enum WholeDocLiteralCheck {
     Unknown,
 }
 
-fn extract_focus_literals(query: &str) -> Vec<String> {
-    let mut literals: Vec<String> = Vec::new();
-    for (i, part) in query.split('"').enumerate() {
-        let quoted = i % 2 == 1;
-        let mut check = |word: &str| {
-            if !word.is_empty()
-                && word.len() <= 128
-                && !word.contains(char::is_control)
-                && literals.len() < 8
-                && !literals.iter().any(|s| s == word)
-            {
-                literals.push(word.to_owned());
-            }
-        };
-        if quoted {
-            check(part.trim());
-        } else {
-            for word in part.split_whitespace() {
-                let token = word
-                    .trim_matches(['`', ',', ';', ':', '(', ')', '[', ']', '?', '!'])
-                    .trim_end_matches('.');
-                if atomic_identifier(token)
-                    || token
-                        .strip_prefix('v')
-                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    check(token);
-                }
-            }
-        }
-    }
-    literals
-}
-
 /// Check requested literal focus anchors (`atomic_identifier` / quoted phrases)
 /// against the full pre-projection extracted document before slicing/truncation.
 pub(super) fn check_whole_document_literals(
@@ -1643,7 +1836,7 @@ pub(super) fn check_whole_document_literals(
     let Some(query) = options.focus.as_deref() else {
         return WholeDocLiteralCheck::Unknown;
     };
-    let mut literals = extract_focus_literals(query);
+    let (_, mut literals) = extract_query_literals(query);
     if literals.is_empty() {
         return WholeDocLiteralCheck::Unknown;
     }
@@ -1654,8 +1847,8 @@ pub(super) fn check_whole_document_literals(
     }
 }
 
-/// Only explicit literals warrant a warning. Never count a collapsed heading
-/// or hidden link destination as visible evidence.
+/// Only explicit literals warrant a warning. Never infer absence from the
+/// source, or count a collapsed heading or hidden link destination as evidence.
 #[cfg(test)]
 pub(super) fn annotate(
     doc: &mut super::ExtractedDocument,
@@ -1679,7 +1872,7 @@ pub(super) fn annotate_with_whole_doc(
         return;
     }
     doc.focus_outcome = Some(FocusOutcome::Ranked);
-    let mut literals = extract_focus_literals(query);
+    let (_, mut literals) = extract_query_literals(query);
     if literals.is_empty() {
         return;
     }
@@ -2116,9 +2309,14 @@ fn definition_excerpt(text: &str, allowance: usize) -> Option<Cow<'_, str>> {
     (end + '…'.len_utf8() <= allowance).then(|| Cow::Owned(format!("{}…", &text[..end])))
 }
 
-fn block_scores(blocks: &[String], terms: &[String], phrase: Option<&str>) -> Vec<f64> {
+fn block_scores(
+    blocks: &[String],
+    terms: &[String],
+    phrase: Option<&str>,
+    literals: &[String],
+) -> Vec<f64> {
     let mut scores = bm25_block_scores(blocks, terms);
-    prioritize_matches(&mut scores, phrase, |i, p| {
+    prioritize_matches(&mut scores, phrase, literals, |i, p| {
         phrase_span(&blocks[i], Some(p)).is_some()
     });
     scores
@@ -2135,7 +2333,8 @@ fn compress_blocks(
 ) -> Option<String> {
     let mut blocks = split_subblocks(body, timestamps);
     let phrase = priority_phrase(query);
-    let mut scores = block_scores(&blocks, query_terms, phrase.as_deref());
+    let (_, literals) = extract_query_literals(query);
+    let mut scores = block_scores(&blocks, query_terms, phrase.as_deref(), &literals);
 
     // Rank the untouched blocks. Reserve the strongest match before
     // allocating space to a definition or signature at the start.
@@ -4134,7 +4333,7 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         "Routine operational telemetry note explaining buffer tuning and keepalive heartbeats. "
             .repeat(12);
     let full_md = format!(
-        "# Mutex Guide\n\n## Overview\n\nMutex locking coordinates shared state across worker threads. {filler}\n\n## Recovery\n\nCall clear_poison after handling a panicked guard.\n"
+        "# Mutex Guide\n\n## Overview\n\nMutex locking via into_inner coordinates shared state across worker threads. {filler}\n\n## Recovery\n\nCall clear_poison after handling a panicked guard.\n"
     );
 
     // 1. Literal absent from the entire extracted document.
@@ -4164,8 +4363,8 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
 
     // 2. Literal missing from excerpt because of tight budget, but present elsewhere in document.
     let opts_elsewhere = super::ExtractOptions {
-        focus: Some("Mutex locking coordinates shared state clear_poison".into()),
-        max_bytes: Some(180),
+        focus: Some("Mutex into_inner clear_poison".into()),
+        max_bytes: Some(140),
         ..Default::default()
     };
     let doc_elsewhere = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
@@ -4190,10 +4389,8 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
 
     // 3. Mixed query: one literal absent from entire document, one present elsewhere outside excerpt.
     let opts_mixed = super::ExtractOptions {
-        focus: Some(
-            "Mutex locking coordinates shared state nonexistent_method clear_poison".into(),
-        ),
-        max_bytes: Some(180),
+        focus: Some("Mutex into_inner nonexistent_method clear_poison".into()),
+        max_bytes: Some(140),
         ..Default::default()
     };
     let doc_mixed = super::ExtractedDocumentDraft::from(super::ExtractedDocument::plain(
@@ -4240,5 +4437,93 @@ fn whole_document_literal_verification_distinguishes_absent_vs_elsewhere() {
         warn_partial.contains("focus literal missing from excerpt")
             && !warn_partial.contains("entire extracted document"),
         "{warn_partial}"
+    );
+}
+
+#[test]
+fn quoted_and_exact_phrase_focus_prunes_background_sections_and_long_unmatched_intro() {
+    let lead = format!(
+        "Claude is a family of models initially released in March 2023. {}",
+        "Background overview text about the broader product family. ".repeat(10)
+    );
+    let doc = format!(
+        "# Claude (language model)\n\n{lead}\n\n\
+         ## Claude 1\n\nClaude 1 launched in March 2023 with general code assistance.\n\n\
+         ## Claude Code\n\nClaude Code is a command-line coding agent.\n\n\
+         ### Release history\n\nPreview launched February 2025; general availability followed in May 2025 for code workflows.\n\n\
+         ## Benchmarks\n\nClaude scores well on code benchmarks."
+    );
+    let (focused, truncated) = focused_projection(&doc, "Claude Code", 16_000, true).unwrap();
+    assert!(!truncated, "{focused}");
+    assert!(focused.starts_with("# Claude (language model)\n\n## Claude Code"));
+    assert!(focused.contains("February 2025") && focused.contains("May 2025"));
+    assert!(
+        !focused.contains("March 2023") && !focused.contains("## Benchmarks"),
+        "{focused}"
+    );
+    assert!(focused.contains("Collapsed sections: Claude 1 | Benchmarks"));
+
+    let wal = format!(
+        "# SQLite WAL\n\n{}\n\n\
+         ## Checkpointing\n\nSQLite WAL checkpoints move frames back into the database.\n\n\
+         ## Read-Only Databases\n\nSQLite WAL supports read-only media via the immutable query parameter.\n\n\
+         ## Concurrency\n\nSQLite WAL allows concurrent readers and one writer.",
+        "General WAL architecture introduction. ".repeat(15)
+    );
+    let (quoted, _) = focused_projection(
+        &wal,
+        r#"SQLite WAL "immutable query parameter""#,
+        16_000,
+        true,
+    )
+    .unwrap();
+    assert!(
+        quoted.contains("## Read-Only Databases")
+            && quoted.contains("immutable query parameter")
+            && !quoted.contains("## Checkpointing")
+            && !quoted.contains("## Concurrency"),
+        "{quoted}"
+    );
+}
+
+#[test]
+fn short_anchor_queries_suppress_sibling_noise_while_preserving_missing_literal_fallback() {
+    let doc = "# Struct Mutex\n\n\
+        ## fn lock\n\nMutex lock returns a poison error if panicked.\n\n\
+        ## fn try_lock\n\nMutex try_lock fails if poisoned.\n\n\
+        ## fn clear_poison\n\nMutex clear_poison clears the poisoned state since 1.77.0.";
+    let (present, truncated) =
+        focused_projection(doc, "Mutex poison clear_poison", 16_000, true).unwrap();
+    assert!(!truncated, "{present}");
+    assert!(
+        present.contains("## fn clear_poison")
+            && !present.contains("## fn lock")
+            && !present.contains("## fn try_lock"),
+        "{present}"
+    );
+
+    // Inverse check: when the anchor is absent, BM25 still returns matching context so
+    // `annotate()` can emit `MissingLiteral` rather than falling back to `NoMatch`.
+    let (absent, _) = focused_projection(doc, "Mutex poison repair_panic", 16_000, true).unwrap();
+    assert!(absent.contains("poison"), "{absent}");
+}
+
+#[test]
+fn bm25_tail_pruning_drops_redundant_tails_but_keeps_new_term_coverage() {
+    let filler = "unrelated context sentence here. ".repeat(60);
+    let doc = format!(
+        "## Primary\n\nsparse slots sparse slots sparse slots sparse slots.\n\n\
+         ## Second Facet\n\n{filler}callback preserves indices.\n\n\
+         ## Weak Noise\n\n{filler}sparse once in passing."
+    );
+    let (focused, _) =
+        focused_projection(&doc, "sparse slots callback indices", 16_000, true).unwrap();
+    assert!(
+        focused.contains("## Primary") && focused.contains("## Second Facet"),
+        "secondary section covering new query terms must survive tail pruning:\n{focused}"
+    );
+    assert!(
+        !focused.contains("## Weak Noise"),
+        "redundant weak single-term tail should be collapsed:\n{focused}"
     );
 }
